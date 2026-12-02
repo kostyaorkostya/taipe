@@ -25,7 +25,7 @@ use futures_util::future::{Either, select};
 use local_event::Event;
 use serde::Deserialize;
 use taipe_core::log::IdentityId;
-use taipe_ipc::{Client, Clock, Monotonic, Unanswered};
+use taipe_ipc::{Client, Monotonic, SharedClock, Unanswered};
 use taipe_wire::Random;
 use taipe_wire::auth::{ConnectionId, FenceVoucher, Ticket, Voucher};
 use taipe_wire::message::MAX_MESSAGE;
@@ -251,7 +251,7 @@ pub(crate) struct Gate {
     tasks: Cell<usize>,
     task_ended: Event,
     random: Rc<dyn Random>,
-    clock: Rc<dyn Clock>,
+    clock: Rc<dyn SharedClock>,
 }
 
 impl Gate {
@@ -274,7 +274,7 @@ impl Gate {
         max_recent: usize,
         connection_ttl: Duration,
         random: Rc<dyn Random>,
-        clock: Rc<dyn Clock>,
+        clock: Rc<dyn SharedClock>,
     ) -> Self {
         let recent = Recent::new(max_recent, connection_ttl);
         Self {
@@ -313,7 +313,7 @@ impl Gate {
     }
 
     /// Returns the clock the front tells the time by.
-    pub fn clock(&self) -> &Rc<dyn Clock> {
+    pub fn clock(&self) -> &Rc<dyn SharedClock> {
         &self.clock
     }
 
@@ -825,7 +825,7 @@ struct KeyHolderCalls {
     in_flight: Cell<bool>,
     /// Notified when a call leaves the queue or its answer arrives.
     changed: Event,
-    clock: Rc<dyn Clock>,
+    clock: Rc<dyn SharedClock>,
 }
 
 impl KeyHolderCalls {
@@ -836,7 +836,7 @@ impl KeyHolderCalls {
         client: Client<KeyHolder>,
         recent: Recent,
         max_idle: usize,
-        clock: Rc<dyn Clock>,
+        clock: Rc<dyn SharedClock>,
     ) -> Rc<Self> {
         Rc::new(Self {
             client,
@@ -1465,7 +1465,7 @@ mod tests {
                 None,
                 INCARNATION,
                 MAX_FRAME,
-                &taipe_ipc::SystemClock,
+                &taipe_core::clock::SystemClock,
                 |request, reply| match request {
                     Request::Admit(admit) => {
                         let admitted = admitted.clone().expect("asked to admit");
@@ -1623,7 +1623,7 @@ mod tests {
                 None,
                 INCARNATION,
                 MAX_FRAME,
-                &taipe_ipc::SystemClock,
+                &taipe_core::clock::SystemClock,
                 |request, reply| {
                     let Request::Authorize(authorize) = request else {
                         panic!("{request:?} is not asked");
@@ -1840,7 +1840,7 @@ mod tests {
             fences().await.0.acl.clone(),
             answering_nothing().await,
             std::rc::Rc::new(taipe_wire::OsRandom),
-            std::rc::Rc::new(taipe_ipc::SystemClock),
+            std::rc::Rc::new(taipe_core::clock::SystemClock),
         )
         .unwrap();
         let handshaken = handshaken(config.limits());
@@ -1864,7 +1864,7 @@ mod tests {
             fences().await.0.acl.clone(),
             vec![answering_nothing().await],
             std::rc::Rc::new(taipe_wire::OsRandom),
-            std::rc::Rc::new(taipe_ipc::SystemClock),
+            std::rc::Rc::new(taipe_core::clock::SystemClock),
         )
         .unwrap();
         let handshaken = handshaken(config.limits());
@@ -2698,7 +2698,7 @@ mod tests {
                     None,
                     INCARNATION,
                     MAX_FRAME,
-                    &taipe_ipc::SystemClock,
+                    &taipe_core::clock::SystemClock,
                     |request, reply| {
                         let key_holder::Request::Handshake(handshake) = request;
                         seen_tx.send(handshake.hello.clone()).unwrap();
@@ -2777,7 +2777,7 @@ mod tests {
             held.client.clone(),
             Recent::new(1, TTL),
             MAX_IDLE,
-            std::rc::Rc::new(taipe_ipc::SystemClock),
+            std::rc::Rc::new(taipe_core::clock::SystemClock),
         );
         let in_flight = call(&calls, 0, vec![0], later());
         assert_eq!(held.asked().await, [0]);
@@ -2806,7 +2806,7 @@ mod tests {
             held.client.clone(),
             Recent::new(1, TTL),
             MAX_IDLE,
-            std::rc::Rc::new(taipe_ipc::SystemClock),
+            std::rc::Rc::new(taipe_core::clock::SystemClock),
         );
         let in_flight = call(&calls, 0, vec![0], later());
         assert_eq!(held.asked().await, [0]);
@@ -2837,7 +2837,7 @@ mod tests {
             held.client.clone(),
             Recent::new(1, TTL),
             MAX_IDLE,
-            std::rc::Rc::new(taipe_ipc::SystemClock),
+            std::rc::Rc::new(taipe_core::clock::SystemClock),
         );
         let in_flight = call(&calls, 0, vec![0], later());
         assert_eq!(held.asked().await, [0]);
@@ -2867,7 +2867,12 @@ mod tests {
                 TTL,
                 std::sync::Arc::new(taipe_wire::OsRandom),
             )
-            .serve(&mut theirs, INCARNATION, MAX_FRAME, &taipe_ipc::SystemClock)
+            .serve(
+                &mut theirs,
+                INCARNATION,
+                MAX_FRAME,
+                &taipe_core::clock::SystemClock,
+            )
         });
         let stream = compio::net::UnixStream::from_std(ours).unwrap();
         let (key_holder, driver) = Client::<KeyHolder>::connect(stream, INCARNATION, MAX_FRAME)
@@ -2883,7 +2888,7 @@ mod tests {
             1,
             TTL,
             std::rc::Rc::new(taipe_wire::OsRandom),
-            std::rc::Rc::new(taipe_ipc::SystemClock),
+            std::rc::Rc::new(taipe_core::clock::SystemClock),
         );
         let (_, hello) = ClientHandshake::<ingest::Limits>::start(
             &[7; 32],

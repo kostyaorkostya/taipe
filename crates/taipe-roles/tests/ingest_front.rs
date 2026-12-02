@@ -13,6 +13,7 @@ use compio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use compio::net::UnixStream;
 use curve25519_dalek::MontgomeryPoint;
 use futures_util::future::join;
+use taipe_core::clock::SystemClock;
 use taipe_core::index::Timestamp;
 use taipe_core::log::conformance::{OneTopic, records};
 use taipe_core::log::{
@@ -22,7 +23,7 @@ use taipe_core::log::{
 use taipe_core::registry::{
     Access, Capabilities, Change, MemoryRegistry, Operation, OperationId, PublicKey, RegistryWrite,
 };
-use taipe_ipc::{Client, IncarnationId, Monotonic, SystemClock};
+use taipe_ipc::{Client, IncarnationId, Monotonic};
 use taipe_roles::acl::{self, Acl};
 use taipe_roles::ingest::front::{Accepting, Config, Front, Source};
 use taipe_roles::ingest::{self, Ingest, Worker};
@@ -168,7 +169,7 @@ async fn acl_server_with(registry: &MemoryRegistry, caps: acl::Caps) -> Client<A
             support::vouchers(),
             caps,
             started,
-            &taipe_ipc::SystemClock,
+            &taipe_core::clock::SystemClock,
         )
         .serve(&mut theirs, INCARNATION, MAX_FRAME)
         .unwrap();
@@ -266,7 +267,7 @@ async fn front_lasting<L>(
         acl,
         client,
         std::rc::Rc::new(taipe_wire::OsRandom),
-        std::rc::Rc::new(taipe_ipc::SystemClock),
+        std::rc::Rc::new(taipe_core::clock::SystemClock),
     )
     .unwrap();
     (Rc::new(front), Running { served, driver })
@@ -306,7 +307,7 @@ async fn front_with(config: Config) -> (Rc<Front>, MemoryRegistry, Running) {
         acl,
         client,
         std::rc::Rc::new(taipe_wire::OsRandom),
-        std::rc::Rc::new(taipe_ipc::SystemClock),
+        std::rc::Rc::new(taipe_core::clock::SystemClock),
     )
     .unwrap();
     (Rc::new(front), registry, Running { served, driver })
@@ -1254,7 +1255,7 @@ fn a_budget_too_small_for_two_windows_of_the_largest_requests_is_refused() {
                 acl,
                 client,
                 std::rc::Rc::new(taipe_wire::OsRandom),
-                std::rc::Rc::new(taipe_ipc::SystemClock)
+                std::rc::Rc::new(taipe_core::clock::SystemClock)
             ),
             Err(taipe_roles::ingest::front::ConfigError::BudgetTooSmall)
         ));
@@ -1454,7 +1455,7 @@ async fn stalled_front(config: Config) -> Rc<Front> {
             None,
             INCARNATION,
             MAX_FRAME,
-            &taipe_ipc::SystemClock,
+            &taipe_core::clock::SystemClock,
             |_, _| {
                 loop {
                     thread::park();
@@ -1477,7 +1478,7 @@ async fn stalled_front(config: Config) -> Rc<Front> {
             acl,
             client,
             std::rc::Rc::new(taipe_wire::OsRandom),
-            std::rc::Rc::new(taipe_ipc::SystemClock),
+            std::rc::Rc::new(taipe_core::clock::SystemClock),
         )
         .unwrap(),
     )
@@ -1577,7 +1578,7 @@ impl Held {
                 None,
                 INCARNATION,
                 MAX_FRAME,
-                &taipe_ipc::SystemClock,
+                &taipe_core::clock::SystemClock,
                 |request, reply| {
                     let key_holder::Request::Handshake(handshake) = request;
                     seen_tx.send(handshake.candidates.clone()).unwrap();
@@ -1624,7 +1625,7 @@ async fn front_holding(
         acl,
         client,
         std::rc::Rc::new(taipe_wire::OsRandom),
-        std::rc::Rc::new(taipe_ipc::SystemClock),
+        std::rc::Rc::new(taipe_core::clock::SystemClock),
     )
     .unwrap();
     (Rc::new(front), Running { served, driver })
@@ -1667,14 +1668,14 @@ impl HeldAcl {
                 support::vouchers(),
                 caps,
                 started,
-                &taipe_ipc::SystemClock,
+                &taipe_core::clock::SystemClock,
             );
             let _ = taipe_ipc::serve::<Acl>(
                 &mut theirs,
                 None,
                 INCARNATION,
                 MAX_FRAME,
-                &taipe_ipc::SystemClock,
+                &taipe_core::clock::SystemClock,
                 |request, reply| {
                     if asked_tx.send(request.clone()).is_err() || go_rx.recv().is_err() {
                         return Err(taipe_ipc::Error::Closed);
@@ -1856,7 +1857,7 @@ async fn a_hello_its_key_holder_fails_to_answer_gets_no_reply() {
             None,
             INCARNATION,
             MAX_FRAME,
-            &taipe_ipc::SystemClock,
+            &taipe_core::clock::SystemClock,
             |_, _| Err(taipe_ipc::Error::Closed),
         );
     });
@@ -1889,7 +1890,7 @@ async fn a_hello_whose_ticket_its_acl_server_fails_to_answer_gets_no_reply() {
             None,
             INCARNATION,
             MAX_FRAME,
-            &taipe_ipc::SystemClock,
+            &taipe_core::clock::SystemClock,
             |_, _| Err(taipe_ipc::Error::Closed),
         );
     });
@@ -1913,7 +1914,7 @@ async fn a_hello_whose_ticket_its_acl_server_fails_to_answer_gets_no_reply() {
             acl,
             worker,
             std::rc::Rc::new(taipe_wire::OsRandom),
-            std::rc::Rc::new(taipe_ipc::SystemClock),
+            std::rc::Rc::new(taipe_core::clock::SystemClock),
         )
         .unwrap(),
     );
@@ -2378,14 +2379,14 @@ async fn expiring_acl() -> Client<Acl> {
             support::vouchers(),
             caps,
             started,
-            &taipe_ipc::SystemClock,
+            &taipe_core::clock::SystemClock,
         );
         let _ = taipe_ipc::serve::<Acl>(
             &mut theirs,
             None,
             INCARNATION,
             MAX_FRAME,
-            &taipe_ipc::SystemClock,
+            &taipe_core::clock::SystemClock,
             |request, reply| match request {
                 acl::Request::Authorize(authorize) => reply.answer(authorize, |authorize| {
                     let voucher = server.authorize_at(&authorize, Monotonic::now())?;
@@ -2460,7 +2461,7 @@ async fn a_request_its_worker_leaves_unanswered_is_unavailable_and_ends_the_conn
                 None,
                 INCARNATION,
                 MAX_FRAME,
-                &taipe_ipc::SystemClock,
+                &taipe_core::clock::SystemClock,
                 |_, _| Err(taipe_ipc::Error::Closed),
             );
             MemoryLogs::default()
@@ -2524,7 +2525,7 @@ fn scripted_worker(
             None,
             INCARNATION,
             MAX_FRAME,
-            &taipe_ipc::SystemClock,
+            &taipe_core::clock::SystemClock,
             |request, reply| {
                 let _ = asked.send(request.clone());
                 match request {
@@ -2605,14 +2606,14 @@ async fn refusing_acl() -> Client<Acl> {
             support::vouchers(),
             caps(&CONFIG),
             started,
-            &taipe_ipc::SystemClock,
+            &taipe_core::clock::SystemClock,
         );
         let _ = taipe_ipc::serve::<Acl>(
             &mut theirs,
             None,
             INCARNATION,
             MAX_FRAME,
-            &taipe_ipc::SystemClock,
+            &taipe_core::clock::SystemClock,
             |request, reply| match request {
                 acl::Request::Authorize(authorize)
                     if authorize.id == 0 && authorize.method == auth::Method::Head =>
@@ -2653,7 +2654,7 @@ async fn requests_read_after_one_the_acl_server_refuses_are_not_sent_to_the_work
             acl,
             client,
             std::rc::Rc::new(taipe_wire::OsRandom),
-            std::rc::Rc::new(taipe_ipc::SystemClock),
+            std::rc::Rc::new(taipe_core::clock::SystemClock),
         )
         .unwrap(),
     );
@@ -2738,7 +2739,7 @@ fn unhelpful_worker(unhelpful: Unhelpful) -> (UnixStream, Served) {
             None,
             INCARNATION,
             MAX_FRAME,
-            &taipe_ipc::SystemClock,
+            &taipe_core::clock::SystemClock,
             |request, reply| match (request, unhelpful) {
                 (ingest::Request::Head(head), _) => reply.answer(head, |head| {
                     Ok(given(wire::Answer::Head(None), &head.forwarded))
@@ -2779,7 +2780,7 @@ async fn unhelpful_front(unhelpful: Unhelpful, registry: &MemoryRegistry) -> (Rc
         acl,
         client,
         std::rc::Rc::new(taipe_wire::OsRandom),
-        std::rc::Rc::new(taipe_ipc::SystemClock),
+        std::rc::Rc::new(taipe_core::clock::SystemClock),
     )
     .unwrap();
     (Rc::new(front), running)
@@ -2885,7 +2886,7 @@ fn denying_worker() -> (UnixStream, Served, std::sync::mpsc::Receiver<Bytes>) {
             None,
             INCARNATION,
             MAX_FRAME,
-            &taipe_ipc::SystemClock,
+            &taipe_core::clock::SystemClock,
             |request, reply| {
                 let ingest::Request::Head(head) = request else {
                     panic!("{request:?} is not asked");
@@ -2939,14 +2940,14 @@ async fn holding_acl(
             support::vouchers(),
             caps(&CONFIG),
             started,
-            &taipe_ipc::SystemClock,
+            &taipe_core::clock::SystemClock,
         );
         let _ = taipe_ipc::serve::<Acl>(
             &mut theirs,
             None,
             INCARNATION,
             MAX_FRAME,
-            &taipe_ipc::SystemClock,
+            &taipe_core::clock::SystemClock,
             |request, reply| {
                 if let acl::Request::Authorize(acl::Authorize { id, .. }) = &request
                     && *id == held
@@ -2987,7 +2988,7 @@ async fn a_request_vouched_for_after_its_workers_own_denial_is_not_run_and_goes_
             acl,
             client,
             std::rc::Rc::new(taipe_wire::OsRandom),
-            std::rc::Rc::new(taipe_ipc::SystemClock),
+            std::rc::Rc::new(taipe_core::clock::SystemClock),
         )
         .unwrap(),
     );

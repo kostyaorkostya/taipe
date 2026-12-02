@@ -7,10 +7,11 @@ use std::time::{Duration, Instant};
 
 use compio::net::UnixStream;
 use serde::{Deserialize, Serialize};
+use taipe_core::clock::SystemClock;
 use taipe_ipc::frame::write_frame;
 use taipe_ipc::{
-    Cancels, Client, Error, Handler, IncarnationId, Method, Protocol, Reply, Sent, Share,
-    SystemClock, Tick, Unanswered, serve,
+    Cancels, Client, Error, Handler, IncarnationId, Method, Protocol, Reply, Sent, Share, Tick,
+    Unanswered, serve,
 };
 
 const INCARNATION: IncarnationId = IncarnationId([7; 32]);
@@ -105,7 +106,7 @@ fn start<P: Protocol<Request = Request>>(
             None,
             incarnation,
             max,
-            &taipe_ipc::SystemClock,
+            &taipe_core::clock::SystemClock,
             dispatch(handle),
         )
     });
@@ -357,7 +358,7 @@ async fn a_channel_runs_over_any_splittable_stream() {
                 None,
                 INCARNATION,
                 MAX,
-                &taipe_ipc::SystemClock,
+                &taipe_core::clock::SystemClock,
                 dispatch(echo),
             )
         });
@@ -465,7 +466,7 @@ fn a_client_that_stops_inside_a_frame_is_truncated() {
             None,
             INCARNATION,
             MAX,
-            &taipe_ipc::SystemClock,
+            &taipe_core::clock::SystemClock,
             dispatch(echo),
         )
     });
@@ -602,7 +603,7 @@ async fn hanging_up_ends_the_driver_while_the_server_end_stays_open() {
                 None,
                 INCARNATION,
                 MAX,
-                &taipe_ipc::SystemClock,
+                &taipe_core::clock::SystemClock,
                 dispatch(echo),
             )
         });
@@ -701,7 +702,7 @@ fn a_hello_shorter_than_an_incarnation_id_is_refused() {
             None,
             IncarnationId([0; 32]),
             MAX,
-            &taipe_ipc::SystemClock,
+            &taipe_core::clock::SystemClock,
             dispatch(echo),
         )
     });
@@ -760,7 +761,7 @@ fn start_cancellable() -> (UnixStream, Cancels, Server, Seen, Arc<AtomicBool>) {
                 Some(&theirs_cancels),
                 INCARNATION,
                 MAX,
-                &taipe_ipc::SystemClock,
+                &taipe_core::clock::SystemClock,
                 |request, reply| {
                     let Request::Say(Say(bytes)) = request else {
                         unreachable!()

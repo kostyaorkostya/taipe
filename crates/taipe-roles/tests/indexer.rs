@@ -31,7 +31,7 @@ fn indexer(batch: usize) -> Indexer {
 }
 
 fn scheduler(batch: usize) -> Scheduler {
-    Scheduler::new(indexer(batch), Box::new(taipe_ipc::SystemClock))
+    Scheduler::new(indexer(batch), Box::new(taipe_core::clock::SystemClock))
 }
 
 #[derive(Clone)]
@@ -47,17 +47,13 @@ impl Clock {
     }
 }
 
-impl taipe_ipc::Clock for Clock {
+impl taipe_core::clock::Clock for Clock {
     fn now(&self) -> Instant {
         self.0.get()
     }
 
-    fn monotonic(&self) -> taipe_ipc::Monotonic {
-        taipe_ipc::Clock::monotonic(&taipe_ipc::SystemClock)
-    }
-
     fn wall(&self) -> jiff::Timestamp {
-        taipe_ipc::Clock::wall(&taipe_ipc::SystemClock)
+        taipe_core::clock::Clock::wall(&taipe_core::clock::SystemClock)
     }
 }
 

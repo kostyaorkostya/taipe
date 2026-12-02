@@ -15,7 +15,7 @@ use futures_util::future::{Either, select, try_join};
 use local_event::Event;
 use serde::Deserialize;
 use taipe_core::log::{IdentityId, TopicId};
-use taipe_ipc::{Client, Clock, Method, Unanswered};
+use taipe_ipc::{Client, Method, SharedClock, Unanswered};
 use taipe_wire::auth::{Authenticated, ConnectionId, DenialVoucher, Forwarded, Sent, Voucher};
 use taipe_wire::noise::{KEY_LEN, Transport};
 use taipe_wire::query::{self as wire, QueryServer, Reason, Request, Unauthenticated};
@@ -252,7 +252,7 @@ struct Work {
     workers: Vec<Client<Queries>>,
     retry_after: RetryAfter,
     random: Rc<dyn Random>,
-    clock: Rc<dyn Clock>,
+    clock: Rc<dyn SharedClock>,
     scheduler: RefCell<Scheduler<Job>>,
     /// Notified when a request is queued or done.
     changed: Event,
@@ -355,7 +355,7 @@ impl Front {
         acl: Client<Acl>,
         workers: Vec<Client<Queries>>,
         random: Rc<dyn Random>,
-        clock: Rc<dyn Clock>,
+        clock: Rc<dyn SharedClock>,
     ) -> Result<Self, ConfigError> {
         if workers.is_empty() {
             return Err(ConfigError::NoWorker);

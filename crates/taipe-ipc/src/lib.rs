@@ -15,11 +15,11 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 pub use client::{Client, Pending, PollClient, Submitted};
-pub use deadline::Monotonic;
+pub use deadline::{Monotonic, SharedClock};
 pub use hello::{Hello, IncarnationId};
 pub use serve::{
-    ChannelId, Channels, Clock, Ended, Failed, Handler, Interest, Ran, Reply, Sent, Server, Share,
-    Stream, SystemClock, Tick, serve,
+    ChannelId, Channels, Ended, Failed, Handler, Interest, Ran, Reply, Sent, Server, Share, Stream,
+    Tick, serve,
 };
 pub use stop::{CANCEL_SLOTS, Cancels, Stop, Unanswered};
 

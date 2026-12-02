@@ -100,7 +100,12 @@ fn key_holder_call(bencher: Bencher, keys: u8) {
     let (server, request) = hello(keys);
     let (ours, mut theirs) = net::UnixStream::pair().expect("a socketpair");
     thread::spawn(move || {
-        server.serve(&mut theirs, INCARNATION, MAX_FRAME, &taipe_ipc::SystemClock)
+        server.serve(
+            &mut theirs,
+            INCARNATION,
+            MAX_FRAME,
+            &taipe_core::clock::SystemClock,
+        )
     });
     let runtime = Runtime::new().expect("a runtime");
     let client = runtime.block_on(async {
@@ -174,7 +179,7 @@ fn acl_server(writer: IdentityId, started: jiff::Timestamp) -> (Runtime, Client<
             vouchers,
             caps,
             started,
-            &taipe_ipc::SystemClock,
+            &taipe_core::clock::SystemClock,
         )
         .serve(&mut theirs, INCARNATION, MAX_FRAME)
     });

@@ -1,6 +1,6 @@
 use std::marker::PhantomData;
-use std::time::Instant;
 
+use taipe_core::clock::Clock;
 use tracing::{debug, debug_span};
 use zeroize::Zeroize;
 
@@ -8,37 +8,7 @@ use super::share::{ChannelId, Share, Shares};
 use super::{Handler, Reply, unanswered};
 use crate::frame::{FrameReader, read_message};
 use crate::stop::{Cancels, Stop};
-use crate::{Call, Error, Hello, IncarnationId, Monotonic, Protocol};
-
-/// Tells the time.
-pub trait Clock {
-    /// Returns the time on this process's monotonic clock.
-    fn now(&self) -> Instant;
-
-    /// Returns the time on the monotonic clock the server's processes share.
-    fn monotonic(&self) -> Monotonic;
-
-    /// Returns the time of day, for what is compared across hosts or
-    /// reboots.
-    fn wall(&self) -> jiff::Timestamp;
-}
-
-/// The system's clocks.
-pub struct SystemClock;
-
-impl Clock for SystemClock {
-    fn now(&self) -> Instant {
-        Instant::now()
-    }
-
-    fn monotonic(&self) -> Monotonic {
-        Monotonic::now()
-    }
-
-    fn wall(&self) -> jiff::Timestamp {
-        jiff::Timestamp::now()
-    }
-}
+use crate::{Call, Error, Hello, IncarnationId, Protocol};
 
 /// The server ends of several channels, each bound to its protocol, that
 /// one thread serves with handlers of type `H`: it takes the bytes each

@@ -15,9 +15,10 @@ use taipe_core::log::{
     Trainable, Trained,
 };
 
+use taipe_core::clock::SystemClock;
 use taipe_core::index::Timestamp;
 use taipe_core::registry::{Change, MemoryRegistry, Operation, OperationId, RegistryWrite};
-use taipe_ipc::{Client, IncarnationId, Monotonic, SystemClock};
+use taipe_ipc::{Client, IncarnationId, Monotonic};
 use taipe_redact::Rule;
 use taipe_roles::Unchecked;
 use taipe_roles::ingest::Channels;
@@ -104,7 +105,7 @@ trait Checked<'a> {
 
 impl<'a> Checked<'a> for Worker<'a> {
     fn checked(&mut self) -> Serving<'_, 'a> {
-        self.serving(&KEYS, CEILING, &taipe_ipc::SystemClock)
+        self.serving(&KEYS, CEILING, &taipe_core::clock::SystemClock)
     }
 }
 
@@ -1220,7 +1221,7 @@ fn a_worker_ticks_only_when_its_sync_is_due_while_an_unarchiving_is_in_progress(
     assert_eq!(worker.next_tick(later(1400)), Duration::ZERO);
     assert_eq!(
         taipe_ipc::Tick::next_tick(
-            &worker.serving(&KEYS, 1, &taipe_ipc::SystemClock),
+            &worker.serving(&KEYS, 1, &taipe_core::clock::SystemClock),
             later(400)
         ),
         Some(Duration::from_millis(600))
@@ -1967,7 +1968,7 @@ fn the_worker_refuses_an_append_past_its_own_line_ceiling() {
     );
     let log = Log::start();
     let appended = worker
-        .serving(&KEYS, 259, &taipe_ipc::SystemClock)
+        .serving(&KEYS, 259, &taipe_core::clock::SystemClock)
         .append(request);
     let logged = log.take();
     assert_eq!(appended.said, Said::Unchecked(Unchecked::Rejected));

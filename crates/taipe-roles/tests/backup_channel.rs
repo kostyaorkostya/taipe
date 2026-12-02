@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use compio::net::UnixStream;
+use taipe_core::clock::SystemClock;
 use taipe_core::index::Timestamp;
 use taipe_core::log::conformance::{MIB, push, records, stream};
 use taipe_core::log::section::{self, Section};
@@ -19,7 +20,7 @@ use taipe_core::registry::{
     Audited, Change, MemoryRegistry, MemoryRegistryReader, Operation, OperationId, Registry,
     RegistryRead, RegistryWrite,
 };
-use taipe_ipc::{Client, Ended as Closed, IncarnationId, Server, Share, SystemClock};
+use taipe_ipc::{Client, Ended as Closed, IncarnationId, Server, Share};
 use taipe_roles::ingest::backup::{Backup, BackupError, Ended, Finish, Service, Store, Stored};
 use taipe_roles::ingest::{
     self, BackupShare, Config, Ingest, LogError, RestoreMarker, Train, TrainError, Worker,
@@ -205,7 +206,7 @@ fn a_restore_section_stored_in_several_calls_ends_at_its_end_with_the_trainable_
     };
 
     let stored = store_all(
-        &mut worker.serving_restore(&mut marker, &taipe_ipc::SystemClock),
+        &mut worker.serving_restore(&mut marker, &taipe_core::clock::SystemClock),
         calls(RESTORE, section, &entries(&source), 7),
     );
 
@@ -240,13 +241,13 @@ fn an_unarchiving_section_stored_in_several_calls_is_moved_into_place() {
     let last = calls.pop().unwrap();
 
     for stored in store_all(
-        &mut worker.serving(&KEYS, CEILING, &taipe_ipc::SystemClock),
+        &mut worker.serving(&KEYS, CEILING, &taipe_core::clock::SystemClock),
         calls,
     ) {
         assert_eq!(stored.unwrap().ended, None);
     }
     let stored = worker
-        .serving(&KEYS, CEILING, &taipe_ipc::SystemClock)
+        .serving(&KEYS, CEILING, &taipe_core::clock::SystemClock)
         .store(last)
         .unwrap();
 
@@ -272,7 +273,7 @@ fn a_restore_section_ending_elsewhere_is_refused_and_holds_no_end() {
         topic: TOPIC,
         end: end(&source),
     };
-    let mut serving = worker.serving_restore(&mut marker, &taipe_ipc::SystemClock);
+    let mut serving = worker.serving_restore(&mut marker, &taipe_core::clock::SystemClock);
 
     let mut stored = store_all(&mut serving, calls(RESTORE, section, &all[..15], 5));
     let reason = refused(stored.pop().unwrap());
@@ -316,7 +317,7 @@ fn an_unarchiving_section_ending_elsewhere_is_refused_and_its_staged_log_dropped
         };
 
         let mut stored = store_all(
-            &mut worker.serving(&KEYS, CEILING, &taipe_ipc::SystemClock),
+            &mut worker.serving(&KEYS, CEILING, &taipe_core::clock::SystemClock),
             calls(UNARCHIVING, section, sent, 5),
         );
 
@@ -355,7 +356,7 @@ fn a_call_naming_an_operation_not_in_progress_is_refused_and_stores_nothing() {
         let mut worker = Worker::new(&mut logs, &mut reader, config())
             .unwrap()
             .restoring();
-        let mut serving = worker.serving_restore(&mut marker, &taipe_ipc::SystemClock);
+        let mut serving = worker.serving_restore(&mut marker, &taipe_core::clock::SystemClock);
 
         let reason = refused(serving.store(calls(ELSEWHERE, section, &all, 10).remove(0)));
 
@@ -380,7 +381,7 @@ fn a_continuing_call_naming_another_operation_is_refused_and_ends_the_section() 
         end: end(&source),
     };
     let mut calls = calls(RESTORE, section, &entries(&source), 10);
-    let mut serving = worker.serving_restore(&mut marker, &taipe_ipc::SystemClock);
+    let mut serving = worker.serving_restore(&mut marker, &taipe_core::clock::SystemClock);
     serving.store(calls.remove(0)).unwrap();
     let mut stray = calls[0].clone();
     stray.operation = ELSEWHERE;
@@ -406,7 +407,7 @@ fn a_call_that_opens_no_section_and_continues_none_is_refused() {
         .restoring();
 
     let stored = worker
-        .serving_restore(&mut marker, &taipe_ipc::SystemClock)
+        .serving_restore(&mut marker, &taipe_core::clock::SystemClock)
         .store(Store {
             operation: RESTORE,
             opens: None,
@@ -428,7 +429,7 @@ fn an_unarchivings_call_for_another_topic_is_refused() {
     let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
 
     let stored = worker
-        .serving(&KEYS, CEILING, &taipe_ipc::SystemClock)
+        .serving(&KEYS, CEILING, &taipe_core::clock::SystemClock)
         .store(calls(UNARCHIVING, whole(OTHER), &[], 1).remove(0));
 
     assert_eq!(
@@ -457,7 +458,7 @@ fn a_backup_or_an_archiving_stores_no_section() {
         let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
 
         let stored = worker
-            .serving(&KEYS, CEILING, &taipe_ipc::SystemClock)
+            .serving(&KEYS, CEILING, &taipe_core::clock::SystemClock)
             .store(calls(ELSEWHERE, whole(TOPIC), &[], 1).remove(0));
 
         assert_eq!(
@@ -480,7 +481,7 @@ fn a_restore_section_opens_no_log_for_a_topic_that_is_not_live() {
     let log = Log::start();
 
     let stored = worker
-        .serving_restore(&mut marker, &taipe_ipc::SystemClock)
+        .serving_restore(&mut marker, &taipe_core::clock::SystemClock)
         .store(calls(RESTORE, whole(TOPIC), &[], 1).remove(0));
 
     assert_eq!(refused(stored), "the topic is not live");
@@ -502,7 +503,7 @@ fn a_restore_section_sent_twice_leaves_the_first_in_the_log_and_to_finish() {
     let mut reader = registry.reader();
     let mut marker = marked();
     let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
-    let mut serving = worker.serving_restore(&mut marker, &taipe_ipc::SystemClock);
+    let mut serving = worker.serving_restore(&mut marker, &taipe_core::clock::SystemClock);
     for call in [
         calls(
             RESTORE,
@@ -549,7 +550,7 @@ fn a_worker_serving_its_front_stores_no_restore_section() {
     let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
 
     let stored = worker
-        .serving(&KEYS, CEILING, &taipe_ipc::SystemClock)
+        .serving(&KEYS, CEILING, &taipe_core::clock::SystemClock)
         .store(calls(RESTORE, whole(TOPIC), &[], 1).remove(0));
 
     assert_eq!(refused(stored), "the server is not in restore mode");
@@ -569,7 +570,7 @@ fn a_sections_first_call_starts_its_staged_log_afresh() {
         end: end(&source),
     };
     let all = entries(&source);
-    let mut serving = worker.serving(&KEYS, CEILING, &taipe_ipc::SystemClock);
+    let mut serving = worker.serving(&KEYS, CEILING, &taipe_core::clock::SystemClock);
     let mut cut = calls(UNARCHIVING, section, &all, 10);
     cut.truncate(2);
     for stored in store_all(&mut serving, cut) {
@@ -637,7 +638,7 @@ fn finishing_is_refused_while_a_live_topic_has_no_section_stored() {
         let mut worker = Worker::new(&mut logs, &mut reader, config())
             .unwrap()
             .restoring();
-        let mut serving = worker.serving_restore(&mut marker, &taipe_ipc::SystemClock);
+        let mut serving = worker.serving_restore(&mut marker, &taipe_core::clock::SystemClock);
         for stored in store_all(&mut serving, calls(RESTORE, section, &entries(&source), 4)) {
             stored.unwrap();
         }
@@ -669,7 +670,7 @@ fn finishing_removes_the_marker_and_answers_finished_again_once_it_is_gone() {
     let mut worker = Worker::new(&mut logs, &mut reader, config())
         .unwrap()
         .restoring();
-    let mut serving = worker.serving_restore(&mut marker, &taipe_ipc::SystemClock);
+    let mut serving = worker.serving_restore(&mut marker, &taipe_core::clock::SystemClock);
     for call in [
         calls(RESTORE, section, &entries(&source), 4),
         calls(RESTORE, whole(OTHER), &[], 1),
@@ -716,7 +717,7 @@ fn finishing_answers_finished_once_the_markers_removal_is_durable() {
     let mut worker = Worker::new(&mut logs, &mut reader, config())
         .unwrap()
         .restoring();
-    let mut serving = worker.serving_restore(&mut marker, &taipe_ipc::SystemClock);
+    let mut serving = worker.serving_restore(&mut marker, &taipe_core::clock::SystemClock);
     for call in [
         calls(RESTORE, whole(TOPIC), &[], 1),
         calls(RESTORE, whole(OTHER), &[], 1),
@@ -814,7 +815,7 @@ fn finishing_is_refused_while_a_live_topics_log_ends_past_its_section() {
     let mut reader = registry.reader();
     let mut marker = marked();
     let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
-    let mut serving = worker.serving_restore(&mut marker, &taipe_ipc::SystemClock);
+    let mut serving = worker.serving_restore(&mut marker, &taipe_core::clock::SystemClock);
     for call in [
         calls(RESTORE, section, &all[..10], 4),
         calls(RESTORE, whole(OTHER), &[], 1),
@@ -826,7 +827,7 @@ fn finishing_is_refused_while_a_live_topics_log_ends_past_its_section() {
     more.set(Some(all[10..].to_vec()));
 
     let finished = worker
-        .serving_restore(&mut marker, &taipe_ipc::SystemClock)
+        .serving_restore(&mut marker, &taipe_core::clock::SystemClock)
         .finish(Finish { operation: RESTORE });
 
     assert_eq!(
@@ -854,7 +855,7 @@ fn a_worker_restarted_during_a_restore_refuses_to_finish_it() {
         let mut worker = Worker::new(&mut logs, &mut reader, config())
             .unwrap()
             .restoring();
-        let mut serving = worker.serving_restore(&mut marker, &taipe_ipc::SystemClock);
+        let mut serving = worker.serving_restore(&mut marker, &taipe_core::clock::SystemClock);
         for call in [
             calls(RESTORE, section, &entries(&source), 4),
             calls(RESTORE, whole(OTHER), &[], 1),
@@ -870,7 +871,7 @@ fn a_worker_restarted_during_a_restore_refuses_to_finish_it() {
         .restoring();
 
     let finished = restarted
-        .serving_restore(&mut marker, &taipe_ipc::SystemClock)
+        .serving_restore(&mut marker, &taipe_core::clock::SystemClock)
         .finish(Finish { operation: RESTORE });
 
     assert!(
@@ -891,7 +892,7 @@ fn finishing_is_refused_until_the_replay_ended() {
     let mut worker = Worker::new(&mut logs, &mut reader, config())
         .unwrap()
         .restoring();
-    let mut serving = worker.serving_restore(&mut marker, &taipe_ipc::SystemClock);
+    let mut serving = worker.serving_restore(&mut marker, &taipe_core::clock::SystemClock);
     for call in calls(RESTORE, whole(TOPIC), &[], 1) {
         serving.store(call).unwrap();
     }
@@ -906,7 +907,7 @@ fn finishing_is_refused_until_the_replay_ended() {
     marker.present = false;
     assert_eq!(
         worker
-            .serving_restore(&mut marker, &taipe_ipc::SystemClock)
+            .serving_restore(&mut marker, &taipe_core::clock::SystemClock)
             .finish(Finish { operation: RESTORE }),
         Err(BackupError::Refused(
             "the restore's replay has not ended".into()
@@ -918,7 +919,7 @@ fn finishing_is_refused_until_the_replay_ended() {
     registry.end_replay().unwrap();
     assert_eq!(
         worker
-            .serving_restore(&mut marker, &taipe_ipc::SystemClock)
+            .serving_restore(&mut marker, &taipe_core::clock::SystemClock)
             .finish(Finish { operation: RESTORE }),
         Ok(())
     );
@@ -940,7 +941,7 @@ fn a_fresh_worker_answers_the_restore_in_progress_finished_once_its_marker_is_go
 
     assert_eq!(
         worker
-            .serving_restore(&mut marker, &taipe_ipc::SystemClock)
+            .serving_restore(&mut marker, &taipe_core::clock::SystemClock)
             .finish(Finish {
                 operation: ELSEWHERE
             }),
@@ -951,7 +952,7 @@ fn a_fresh_worker_answers_the_restore_in_progress_finished_once_its_marker_is_go
     assert!(!marker.durable);
     assert_eq!(
         worker
-            .serving_restore(&mut marker, &taipe_ipc::SystemClock)
+            .serving_restore(&mut marker, &taipe_core::clock::SystemClock)
             .finish(Finish { operation: RESTORE }),
         Ok(())
     );
@@ -977,7 +978,7 @@ fn finishing_whose_registry_read_fails_leaves_the_marker() {
         };
         failing.set(true);
         let finished = worker
-            .serving_restore(&mut marker, &taipe_ipc::SystemClock)
+            .serving_restore(&mut marker, &taipe_core::clock::SystemClock)
             .finish(Finish { operation: RESTORE });
         assert!(
             matches!(&finished, Err(BackupError::Storage(_))),
@@ -1009,7 +1010,7 @@ fn no_store_changes_a_log_once_the_restore_finished() {
         end: end(&source),
     };
     let mut cut = calls(RESTORE, third, &all, 10);
-    let mut serving = worker.serving_restore(&mut marker, &taipe_ipc::SystemClock);
+    let mut serving = worker.serving_restore(&mut marker, &taipe_core::clock::SystemClock);
     for call in [
         calls(RESTORE, whole(TOPIC), &[], 1),
         calls(RESTORE, whole(OTHER), &[], 1),
@@ -1053,7 +1054,7 @@ fn a_worker_outside_restore_mode_answers_a_restore_finished() {
     let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
 
     let finished = worker
-        .serving(&KEYS, CEILING, &taipe_ipc::SystemClock)
+        .serving(&KEYS, CEILING, &taipe_core::clock::SystemClock)
         .finish(Finish { operation: RESTORE });
 
     assert_eq!(finished, Ok(()));
@@ -1078,7 +1079,7 @@ fn a_staged_log_trains_and_keeps_its_dictionary_in_place() {
         topic: TOPIC,
         end: end(&source),
     };
-    let mut serving = worker.serving(&KEYS, CEILING, &taipe_ipc::SystemClock);
+    let mut serving = worker.serving(&KEYS, CEILING, &taipe_core::clock::SystemClock);
     let stored = serving
         .store(Store {
             operation: UNARCHIVING,
@@ -1123,7 +1124,7 @@ fn a_restored_log_trains_and_a_training_of_no_stored_log_is_refused() {
     let mut worker = Worker::new(&mut logs, &mut reader, config())
         .unwrap()
         .restoring();
-    let mut serving = worker.serving_restore(&mut marker, &taipe_ipc::SystemClock);
+    let mut serving = worker.serving_restore(&mut marker, &taipe_core::clock::SystemClock);
     assert_eq!(
         Service::train(&mut serving, train(0)),
         Err(TrainError::Log(LogError::UnknownTopic))
@@ -1172,7 +1173,7 @@ fn a_training_outside_a_restore_or_an_unarchiving_of_its_topic_is_refused() {
         let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
 
         let trained = Service::train(
-            &mut worker.serving(&KEYS, CEILING, &taipe_ipc::SystemClock),
+            &mut worker.serving(&KEYS, CEILING, &taipe_core::clock::SystemClock),
             train(0),
         );
 
@@ -1230,7 +1231,8 @@ async fn a_restore_is_stored_and_finished_over_the_backup_channel() {
         server
             .channel::<Backup>(&mut theirs, INCARNATION, Share::WHOLE, None, MAX_FRAME)
             .unwrap();
-        let ended = server.serve(&mut worker.serving_restore(&mut marker, &taipe_ipc::SystemClock));
+        let ended =
+            server.serve(&mut worker.serving_restore(&mut marker, &taipe_core::clock::SystemClock));
         drop(worker);
         (
             ended.map_err(|failed| failed.error.to_string()),
@@ -1306,7 +1308,8 @@ async fn a_serving_worker_stores_over_the_backup_channel_bound_beside_the_fronts
         let backup = server
             .channel::<Backup>(&mut theirs, INCARNATION, backup_share, None, MAX_FRAME)
             .unwrap();
-        let ended = server.serve(&mut worker.serving(&KEYS, CEILING, &taipe_ipc::SystemClock));
+        let ended =
+            server.serve(&mut worker.serving(&KEYS, CEILING, &taipe_core::clock::SystemClock));
         drop(worker);
         (
             ended
@@ -1346,7 +1349,7 @@ fn a_backup_train_trains_the_unarchived_log_in_place_until_the_commit() {
         topic: TOPIC,
         end: end(&source),
     };
-    let mut serving = worker.serving(&KEYS, CEILING, &taipe_ipc::SystemClock);
+    let mut serving = worker.serving(&KEYS, CEILING, &taipe_core::clock::SystemClock);
     let stored = store_all(
         &mut serving,
         calls(UNARCHIVING, section, &entries(&source), 800),
@@ -1375,7 +1378,7 @@ fn a_failed_training_of_a_staged_log_holds_back_neither_its_next_staged_log_nor_
         let mut logs = MemoryLogs::default();
         let mut reader = registry.reader();
         let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
-        let mut serving = worker.serving(&KEYS, CEILING, &taipe_ipc::SystemClock);
+        let mut serving = worker.serving(&KEYS, CEILING, &taipe_core::clock::SystemClock);
         let staged = Store {
             operation: UNARCHIVING,
             opens: Some(section),
@@ -1432,12 +1435,12 @@ fn a_backup_train_refuses_a_log_no_store_of_its_operation_made() {
         let trained = if restoring {
             worker = worker.restoring();
             Service::train(
-                &mut worker.serving_restore(&mut marker, &taipe_ipc::SystemClock),
+                &mut worker.serving_restore(&mut marker, &taipe_core::clock::SystemClock),
                 train(0),
             )
         } else {
             Service::train(
-                &mut worker.serving(&KEYS, CEILING, &taipe_ipc::SystemClock),
+                &mut worker.serving(&KEYS, CEILING, &taipe_core::clock::SystemClock),
                 train(0),
             )
         };
@@ -1475,7 +1478,9 @@ fn a_restoring_worker_syncs_at_its_ticks() {
         server
             .channel::<Backup>(&mut theirs, INCARNATION, Share::WHOLE, None, MAX_FRAME)
             .unwrap();
-        drop(server.serve(&mut worker.serving_restore(&mut marker, &taipe_ipc::SystemClock)));
+        drop(
+            server.serve(&mut worker.serving_restore(&mut marker, &taipe_core::clock::SystemClock)),
+        );
     });
     let deadline = Instant::now() + WAIT;
     while reads.load(Ordering::Relaxed) < 5 {
@@ -1511,7 +1516,7 @@ fn a_backup_train_trains_no_log_of_another_unarchiving_of_its_topic() {
         let mut logs = MemoryLogs::default();
         let mut reader = registry.reader();
         let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
-        let mut serving = worker.serving(&KEYS, CEILING, &taipe_ipc::SystemClock);
+        let mut serving = worker.serving(&KEYS, CEILING, &taipe_core::clock::SystemClock);
         serving
             .store(Store {
                 operation: UNARCHIVING,
@@ -1552,7 +1557,7 @@ fn a_call_with_an_entry_its_log_refuses_ends_its_section_and_a_new_opening_is_ta
         end: end(&source),
     };
     let all = entries(&source);
-    let mut serving = worker.serving(&KEYS, CEILING, &taipe_ipc::SystemClock);
+    let mut serving = worker.serving(&KEYS, CEILING, &taipe_core::clock::SystemClock);
     let mut cut = calls(UNARCHIVING, section, &all, 5).into_iter();
     serving.store(cut.next().unwrap()).unwrap();
     let mut broken = cut.next().unwrap();
@@ -1593,7 +1598,7 @@ fn a_call_continuing_a_restore_section_whose_log_is_gone_is_refused() {
     };
     let mut cut = calls(RESTORE, section, &entries(&source), 10);
     worker
-        .serving_restore(&mut marker, &taipe_ipc::SystemClock)
+        .serving_restore(&mut marker, &taipe_core::clock::SystemClock)
         .store(cut.remove(0))
         .unwrap();
     registry
@@ -1602,7 +1607,7 @@ fn a_call_continuing_a_restore_section_whose_log_is_gone_is_refused() {
     assert_eq!(worker.sync().removed, [TOPIC]);
 
     let stored = worker
-        .serving_restore(&mut marker, &taipe_ipc::SystemClock)
+        .serving_restore(&mut marker, &taipe_core::clock::SystemClock)
         .store(cut.remove(0));
 
     assert_eq!(refused(stored), "the topic has no log");
@@ -1635,7 +1640,7 @@ fn a_store_failed_mid_section_leaves_the_section_unended_and_the_restore_unfinis
     let mut logs = MemoryLogs::default();
     let mut marker = marked();
     let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
-    let mut serving = worker.serving_restore(&mut marker, &taipe_ipc::SystemClock);
+    let mut serving = worker.serving_restore(&mut marker, &taipe_core::clock::SystemClock);
     serving
         .store(calls(RESTORE, whole(OTHER), &[], 1).remove(0))
         .unwrap();

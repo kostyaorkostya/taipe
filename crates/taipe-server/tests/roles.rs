@@ -14,6 +14,7 @@ use compio::BufResult;
 use compio::io::{AsyncRead, AsyncWriteExt};
 use compio::net::UnixStream;
 use curve25519_dalek::MontgomeryPoint;
+use taipe_core::clock::SystemClock;
 use taipe_core::index::conformance::Lines;
 use taipe_core::index::{IndexRead, Indexer, Parsers, Step, Timestamp, Watch};
 use taipe_core::log::conformance::{push, stream};
@@ -27,7 +28,6 @@ use taipe_core::search::{Interrupt, PlainSeal, Query, Search as _};
 use taipe_ipc::frame::{FrameReader, write_frame, write_message};
 use taipe_ipc::{
     CANCEL_SLOTS, Cancels, Client, IncarnationId, Monotonic, PollClient, Protocol, Stream,
-    SystemClock,
 };
 use taipe_redact::Rule;
 use taipe_roles::acl::{self, Acl, Unauthorized};
@@ -68,8 +68,8 @@ const INCARNATION: IncarnationId = IncarnationId([3; 32]);
 const MAX_FRAME: usize = 1 << 20;
 
 /// The system's clocks, as a query worker shares them between its lanes.
-fn shared_clock() -> std::sync::Arc<dyn taipe_ipc::Clock + Send + Sync> {
-    std::sync::Arc::new(taipe_ipc::SystemClock)
+fn shared_clock() -> std::sync::Arc<dyn taipe_ipc::SharedClock + Send + Sync> {
+    std::sync::Arc::new(taipe_core::clock::SystemClock)
 }
 
 fn lines(log: &mut dyn log::LogWrite, path: &str, lines: &[&str]) {
@@ -414,13 +414,15 @@ struct AnsweredOrder {
     order: Arc<Mutex<Vec<usize>>>,
 }
 
-impl taipe_ipc::Clock for AnsweredOrder {
+impl taipe_ipc::SharedClock for AnsweredOrder {
     fn monotonic(&self) -> taipe_ipc::Monotonic {
-        taipe_ipc::Clock::monotonic(&taipe_ipc::SystemClock)
+        taipe_ipc::SharedClock::monotonic(&taipe_core::clock::SystemClock)
     }
+}
 
+impl taipe_core::clock::Clock for AnsweredOrder {
     fn wall(&self) -> jiff::Timestamp {
-        taipe_ipc::Clock::wall(&taipe_ipc::SystemClock)
+        taipe_core::clock::Clock::wall(&taipe_core::clock::SystemClock)
     }
 
     fn now(&self) -> Instant {
@@ -614,13 +616,9 @@ async fn ingest_serves_the_backup_server_beside_its_front_until_either_closes() 
 /// The system's clock, counting how often it is read.
 struct CountedClock(Arc<AtomicUsize>);
 
-impl taipe_ipc::Clock for CountedClock {
-    fn monotonic(&self) -> taipe_ipc::Monotonic {
-        taipe_ipc::Clock::monotonic(&taipe_ipc::SystemClock)
-    }
-
+impl taipe_core::clock::Clock for CountedClock {
     fn wall(&self) -> jiff::Timestamp {
-        taipe_ipc::Clock::wall(&taipe_ipc::SystemClock)
+        taipe_core::clock::Clock::wall(&taipe_core::clock::SystemClock)
     }
 
     fn now(&self) -> Instant {
@@ -903,7 +901,7 @@ fn sqlite_indexes_are_built_and_follow_their_logs() {
     let log = logs.create(TOPIC).unwrap();
     lines(log, "a", &["first line"]);
     let mut topics = SqliteIndexes::new(data.path());
-    let mut scheduler = Scheduler::new(lines_indexer(), Box::new(taipe_ipc::SystemClock));
+    let mut scheduler = Scheduler::new(lines_indexer(), Box::new(taipe_core::clock::SystemClock));
 
     settle(&mut scheduler, &mut topics);
     assert!(!scheduler.round(&mut topics, &Unwatched).worked);
@@ -923,7 +921,7 @@ fn sqlite_indexes_go_once_their_logs_are_removed() {
     lines(logs.create(TOPIC).unwrap(), "a", &["first line"]);
     lines(logs.create(OTHER).unwrap(), "a", &["other line"]);
     let mut topics = SqliteIndexes::new(data.path());
-    let mut scheduler = Scheduler::new(lines_indexer(), Box::new(taipe_ipc::SystemClock));
+    let mut scheduler = Scheduler::new(lines_indexer(), Box::new(taipe_core::clock::SystemClock));
     settle(&mut scheduler, &mut topics);
     assert!(index_path(data.path(), TOPIC).is_file());
 
@@ -972,15 +970,15 @@ fn an_index_removal_cut_short_is_finished_by_the_next_discovery() {
     let mut logs = SqliteLogs::new(data.path());
     lines(logs.create(TOPIC).unwrap(), "a", &["line"]);
     let mut topics = SqliteIndexes::new(data.path());
-    let mut scheduler = Scheduler::new(lines_indexer(), Box::new(taipe_ipc::SystemClock));
+    let mut scheduler = Scheduler::new(lines_indexer(), Box::new(taipe_core::clock::SystemClock));
     settle(&mut scheduler, &mut topics);
     drop(topics);
     log::Logs::remove(&mut logs, TOPIC).unwrap();
     let staged = interrupt_removal(&index_path(data.path(), TOPIC));
 
     let mut topics = SqliteIndexes::new(data.path());
-    let round =
-        Scheduler::new(lines_indexer(), Box::new(taipe_ipc::SystemClock)).discover(&mut topics);
+    let round = Scheduler::new(lines_indexer(), Box::new(taipe_core::clock::SystemClock))
+        .discover(&mut topics);
     assert_eq!(round.removed, [TOPIC]);
     assert!(!staged.exists());
 }
@@ -1014,7 +1012,7 @@ fn the_indexer_indexes_claude_code_transcripts_until_stopped() {
             checks.set(checks.get() + 1);
             checks.get() > 20
         },
-        Box::new(taipe_ipc::SystemClock),
+        Box::new(taipe_core::clock::SystemClock),
     )
     .unwrap();
 
@@ -1512,7 +1510,7 @@ async fn an_acl_server_answers_from_the_control_database_as_it_changes() {
             &mut theirs,
             INCARNATION,
             MAX_FRAME,
-            &taipe_ipc::SystemClock,
+            &taipe_core::clock::SystemClock,
         )
     });
     let (client, driver) =
@@ -1659,7 +1657,12 @@ fn key_holder<L: Limits + Send + 'static>(
             ttl,
             std::sync::Arc::new(taipe_wire::OsRandom),
         )
-        .serve(&mut theirs, INCARNATION, MAX_FRAME, &taipe_ipc::SystemClock)
+        .serve(
+            &mut theirs,
+            INCARNATION,
+            MAX_FRAME,
+            &taipe_core::clock::SystemClock,
+        )
     });
     (ours, served)
 }
@@ -1789,7 +1792,7 @@ async fn a_collector_appends_through_the_assembled_ingest_server() {
             &mut acl_theirs,
             INCARNATION,
             MAX_FRAME,
-            &taipe_ipc::SystemClock,
+            &taipe_core::clock::SystemClock,
         )
     });
     let (key_holder_ours, key_holder) = key_holder(front::Config::default().limits());
@@ -1813,7 +1816,7 @@ async fn a_collector_appends_through_the_assembled_ingest_server() {
             let _ = stopped.await;
         },
         std::rc::Rc::new(taipe_wire::OsRandom),
-        std::rc::Rc::new(taipe_ipc::SystemClock),
+        std::rc::Rc::new(taipe_core::clock::SystemClock),
     ));
 
     arrivals.listening().await;
@@ -1983,7 +1986,7 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
             &mut acl_theirs,
             INCARNATION,
             MAX_FRAME,
-            &taipe_ipc::SystemClock,
+            &taipe_core::clock::SystemClock,
         )
     });
     let (key_holder_ours, key_holder) = key_holder(query::front::Config::default().limits());
@@ -2007,7 +2010,7 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
             let _ = stopped.await;
         },
         std::rc::Rc::new(taipe_wire::OsRandom),
-        std::rc::Rc::new(taipe_ipc::SystemClock),
+        std::rc::Rc::new(taipe_core::clock::SystemClock),
     ));
 
     arrivals.listening().await;
@@ -2116,7 +2119,7 @@ async fn front_beside(
             &mut acl_theirs,
             INCARNATION,
             MAX_FRAME,
-            &taipe_ipc::SystemClock,
+            &taipe_core::clock::SystemClock,
         )
     });
     let acl = UnixStream::from_std(acl_ours).unwrap();
@@ -2149,7 +2152,7 @@ async fn front_beside(
             MAX_FRAME,
             stop,
             std::rc::Rc::new(taipe_wire::OsRandom),
-            std::rc::Rc::new(taipe_ipc::SystemClock),
+            std::rc::Rc::new(taipe_core::clock::SystemClock),
         )
         .await;
         joined(worker).await.unwrap();
@@ -2193,7 +2196,7 @@ async fn front_beside(
             MAX_FRAME,
             stop,
             std::rc::Rc::new(taipe_wire::OsRandom),
-            std::rc::Rc::new(taipe_ipc::SystemClock),
+            std::rc::Rc::new(taipe_core::clock::SystemClock),
         )
         .await;
         joined(worker).await.unwrap();

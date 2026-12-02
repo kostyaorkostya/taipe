@@ -10,8 +10,9 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use taipe_core::clock::Clock;
 use taipe_core::log::Trained;
-use taipe_ipc::{Clock, Pending, PollClient};
+use taipe_ipc::{Pending, PollClient};
 use taipe_roles::backup::{Answer, Backup, Batching, Channel, Connection, InFlight, Next};
 use taipe_roles::ingest::TrainError;
 use taipe_roles::ingest::backup::{Backup as Protocol, BackupError, Request, Stored};
@@ -566,13 +567,14 @@ mod tests {
     use std::thread;
 
     use taipe_backup::Convert;
+    use taipe_core::clock::SystemClock;
     use taipe_core::index::Timestamp;
     use taipe_core::log::conformance::{push, section_of, stream};
     use taipe_core::log::section::Section;
     use taipe_core::log::{LogWrite, MemoryLog, MemoryLogs, StorageError, TopicId};
     use taipe_core::registry::{Change, MemoryRegistry, Operation, OperationId, RegistryWrite};
     use taipe_core::search::MemoryReaders;
-    use taipe_ipc::{IncarnationId, Server, Share, SystemClock};
+    use taipe_ipc::{IncarnationId, Server, Share};
     use taipe_proto::backup::v1::{Record, record};
     use taipe_roles::ingest::{BackupShare, Config, RestoreMarker, Worker};
     use taipe_wire::admin::Reason;
@@ -1240,12 +1242,8 @@ mod tests {
     struct Counted(std::sync::atomic::AtomicUsize);
 
     impl Clock for Counted {
-        fn monotonic(&self) -> taipe_ipc::Monotonic {
-            taipe_ipc::Clock::monotonic(&taipe_ipc::SystemClock)
-        }
-
         fn wall(&self) -> jiff::Timestamp {
-            taipe_ipc::Clock::wall(&taipe_ipc::SystemClock)
+            taipe_core::clock::Clock::wall(&taipe_core::clock::SystemClock)
         }
 
         fn now(&self) -> Instant {
@@ -1373,12 +1371,8 @@ mod tests {
     }
 
     impl Clock for Ahead {
-        fn monotonic(&self) -> taipe_ipc::Monotonic {
-            taipe_ipc::Clock::monotonic(&taipe_ipc::SystemClock)
-        }
-
         fn wall(&self) -> jiff::Timestamp {
-            taipe_ipc::Clock::wall(&taipe_ipc::SystemClock)
+            taipe_core::clock::Clock::wall(&taipe_core::clock::SystemClock)
         }
 
         fn now(&self) -> Instant {

@@ -194,7 +194,7 @@ fn restore(file: &[u8]) -> (MemoryRegistry, MemoryLogs) {
         .unwrap()
         .restoring();
     let mut marker = Marker(true);
-    let mut service = worker.serving_restore(&mut marker, &taipe_ipc::SystemClock);
+    let mut service = worker.serving_restore(&mut marker, &taipe_core::clock::SystemClock);
     let mut channel = Direct::new(&mut service);
     let mut in_flight = InFlight::new(BATCHING);
     let none = MemoryLogs::default();

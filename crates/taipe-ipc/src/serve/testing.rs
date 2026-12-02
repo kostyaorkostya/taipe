@@ -4,11 +4,11 @@ use std::time::{Duration, Instant};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use super::{Clock, Handler, Reply, Sent, Tick};
+use taipe_core::clock::Clock;
+
+use super::{Handler, Reply, Sent, Tick};
 use crate::frame::{FrameReader, read_message, write_message};
-use crate::{
-    Answer, Call, Envelope, Error, Hello, IncarnationId, Method, Monotonic, Protocol, Unanswered,
-};
+use crate::{Answer, Call, Envelope, Error, Hello, IncarnationId, Method, Protocol, Unanswered};
 
 pub(crate) const INCARNATION: IncarnationId = IncarnationId([3; 32]);
 pub(crate) const MAX: usize = 4096;
@@ -73,10 +73,6 @@ impl ManualClock {
 impl Clock for ManualClock {
     fn now(&self) -> Instant {
         self.0.get()
-    }
-
-    fn monotonic(&self) -> Monotonic {
-        Monotonic::from_instant(self.0.get(), &super::SystemClock)
     }
 
     fn wall(&self) -> jiff::Timestamp {

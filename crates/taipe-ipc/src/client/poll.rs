@@ -312,7 +312,7 @@ mod tests {
                 None,
                 INCARNATION,
                 MAX,
-                &crate::SystemClock,
+                &taipe_core::clock::SystemClock,
                 |Say(bytes), reply| reply.answer(Say(bytes), |Say(bytes)| bytes),
             )
         });

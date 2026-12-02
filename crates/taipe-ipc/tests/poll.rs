@@ -64,7 +64,7 @@ fn start(
             cancels.as_ref(),
             INCARNATION,
             MAX,
-            &taipe_ipc::SystemClock,
+            &taipe_core::clock::SystemClock,
             |Say(bytes), reply| {
                 let said = answer(bytes, reply.stop());
                 reply.answer(Say(said), |Say(said)| said)

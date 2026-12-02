@@ -340,7 +340,7 @@ fn a_session_prefix_names_one_session_or_is_refused_with_its_input() {
     let mut worker = Worker::new(
         &mut readers,
         &PlainSeal,
-        std::sync::Arc::new(taipe_ipc::SystemClock),
+        std::sync::Arc::new(taipe_core::clock::SystemClock),
     );
     let filtered = |sessions: Vec<HandlePrefix>, exclude_sessions: Vec<HandlePrefix>| Searching {
         topic: TOPIC,
@@ -456,7 +456,7 @@ fn search_finds_what_the_index_holds() {
     let mut worker = Worker::new(
         &mut readers,
         &PlainSeal,
-        std::sync::Arc::new(taipe_ipc::SystemClock),
+        std::sync::Arc::new(taipe_core::clock::SystemClock),
     );
     let page = worker
         .search(search(&["alpha5"]), &Interrupt::NEVER)
@@ -471,7 +471,7 @@ fn a_search_or_show_of_a_topic_without_a_log_is_unavailable() {
     let mut worker = Worker::new(
         &mut readers,
         &PlainSeal,
-        std::sync::Arc::new(taipe_ipc::SystemClock),
+        std::sync::Arc::new(taipe_core::clock::SystemClock),
     );
     let mut unknown = search(&["alpha5"]);
     unknown.topic = OTHER;
@@ -497,7 +497,7 @@ fn a_topic_not_indexed_yet_refuses_search_and_show() {
     let mut worker = Worker::new(
         &mut readers,
         &PlainSeal,
-        std::sync::Arc::new(taipe_ipc::SystemClock),
+        std::sync::Arc::new(taipe_core::clock::SystemClock),
     );
     assert_eq!(
         worker.search(search(&["alpha5"]), &Interrupt::NEVER),
@@ -509,7 +509,7 @@ fn a_topic_not_indexed_yet_refuses_search_and_show() {
         &mut Worker::new(
             &mut indexed,
             &PlainSeal,
-            std::sync::Arc::new(taipe_ipc::SystemClock),
+            std::sync::Arc::new(taipe_core::clock::SystemClock),
         ),
         "alpha5",
     );
@@ -565,7 +565,7 @@ fn a_search_its_worker_cannot_run_as_asked_is_invalid_with_its_reason() {
     let Ok(Answered::Authenticated(answer)) = Worker::new(
         &mut readers,
         &PlainSeal,
-        std::sync::Arc::new(taipe_ipc::SystemClock),
+        std::sync::Arc::new(taipe_core::clock::SystemClock),
     )
     .serving(&KEYS)
     .search(unset, &Interrupt::NEVER) else {
@@ -596,7 +596,7 @@ fn a_search_whose_voucher_holds_runs_to_its_end() {
         Worker::new(
             &mut readers,
             &PlainSeal,
-            std::sync::Arc::new(taipe_ipc::SystemClock),
+            std::sync::Arc::new(taipe_core::clock::SystemClock),
         )
         .serving(&KEYS),
         expiring(&["alpha5"], Duration::from_secs(1)),
@@ -699,7 +699,7 @@ fn a_search_stops_once_its_voucher_expires() {
             Worker::new(
                 &mut stalling,
                 &PlainSeal,
-                std::sync::Arc::new(taipe_ipc::SystemClock)
+                std::sync::Arc::new(taipe_core::clock::SystemClock)
             )
             .serving(&KEYS),
             expiring(&["alpha5"], Duration::from_millis(500)),
@@ -730,7 +730,7 @@ fn a_forwarded_request_that_fails_a_check_is_rejected_or_expired_and_reported_by
     let mut worker = Worker::new(
         &mut readers,
         &PlainSeal,
-        std::sync::Arc::new(taipe_ipc::SystemClock),
+        std::sync::Arc::new(taipe_core::clock::SystemClock),
     );
     let mut forged = Search::from(search(&["alpha5"]));
     forged.forwarded.voucher.authorized.topic = OTHER;
@@ -782,7 +782,7 @@ fn show_refuses_a_value_that_is_no_entry_reference_as_invalid() {
     let mut worker = Worker::new(
         &mut readers,
         &PlainSeal,
-        std::sync::Arc::new(taipe_ipc::SystemClock),
+        std::sync::Arc::new(taipe_core::clock::SystemClock),
     );
     for value in ["", "0d54d8fc", "zyx.1", &"z".repeat(65)] {
         assert!(
@@ -808,7 +808,7 @@ fn show_resolves_a_printed_reference_or_any_start_of_the_chain_and_marks_the_ent
     let mut worker = Worker::new(
         &mut readers,
         &PlainSeal,
-        std::sync::Arc::new(taipe_ipc::SystemClock),
+        std::sync::Arc::new(taipe_core::clock::SystemClock),
     );
     let printed = hit(&mut worker, "alpha5");
     assert_eq!(printed, full[..8]);
@@ -855,7 +855,7 @@ fn an_ambiguous_reference_is_refused_with_the_entries_it_could_name() {
     let refused = Worker::new(
         &mut readers,
         &PlainSeal,
-        std::sync::Arc::new(taipe_ipc::SystemClock),
+        std::sync::Arc::new(taipe_core::clock::SystemClock),
     )
     .show(show(&prefix, 0, 0));
     assert_eq!(
@@ -879,7 +879,7 @@ fn a_reference_the_index_has_not_reached_is_not_indexed_and_one_nothing_starts_w
     let mut worker = Worker::new(
         &mut readers,
         &PlainSeal,
-        std::sync::Arc::new(taipe_ipc::SystemClock),
+        std::sync::Arc::new(taipe_core::clock::SystemClock),
     );
     assert_eq!(worker.show(show(&past, 0, 0)), Err(Failure::NotIndexed));
     assert_eq!(
@@ -911,7 +911,7 @@ fn past_the_entries_show_reads_beyond_the_position_a_reference_is_not_indexed() 
             Worker::new(
                 &mut readers,
                 &PlainSeal,
-                std::sync::Arc::new(taipe_ipc::SystemClock)
+                std::sync::Arc::new(taipe_core::clock::SystemClock)
             )
             .show(show(&unknown, 0, 0)),
             Err(refused)
@@ -990,7 +990,7 @@ fn show_reads_one_entry_more_than_the_bound_past_the_position() {
         Worker::new(
             &mut recording,
             &PlainSeal,
-            std::sync::Arc::new(taipe_ipc::SystemClock)
+            std::sync::Arc::new(taipe_core::clock::SystemClock)
         )
         .show(show(&unknown, 0, 0)),
         Err(Failure::NotIndexed)
@@ -1056,7 +1056,7 @@ fn a_show_of_a_topic_without_an_index_reads_no_log() {
         Worker::new(
             &mut unreadable,
             &PlainSeal,
-            std::sync::Arc::new(taipe_ipc::SystemClock)
+            std::sync::Arc::new(taipe_core::clock::SystemClock)
         )
         .show(show(&entry, 0, 0)),
         Err(Failure::NotIndexed)
@@ -1069,7 +1069,7 @@ fn an_invalid_query_is_refused_with_its_reason() {
     let refused = Worker::new(
         &mut readers,
         &PlainSeal,
-        std::sync::Arc::new(taipe_ipc::SystemClock),
+        std::sync::Arc::new(taipe_core::clock::SystemClock),
     )
     .search(search(&[""]), &Interrupt::NEVER);
     assert!(
@@ -1084,7 +1084,7 @@ fn show_gives_the_entry_with_context_from_its_own_stream() {
     let mut worker = Worker::new(
         &mut readers,
         &PlainSeal,
-        std::sync::Arc::new(taipe_ipc::SystemClock),
+        std::sync::Arc::new(taipe_core::clock::SystemClock),
     );
 
     let a5 = hit(&mut worker, "alpha5");
@@ -1110,7 +1110,7 @@ fn show_refuses_a_reference_the_log_does_not_hold() {
     let mut worker = Worker::new(
         &mut readers,
         &PlainSeal,
-        std::sync::Arc::new(taipe_ipc::SystemClock),
+        std::sync::Arc::new(taipe_core::clock::SystemClock),
     );
     let a5 = hit(&mut worker, "alpha5");
 
@@ -1141,7 +1141,7 @@ fn show_context_skips_the_streams_in_between() {
             &Worker::new(
                 &mut readers,
                 &PlainSeal,
-                std::sync::Arc::new(taipe_ipc::SystemClock)
+                std::sync::Arc::new(taipe_core::clock::SystemClock)
             )
             .show(show(alpha2, 1, 1))
             .unwrap()
@@ -1173,7 +1173,7 @@ fn show_context_stays_within_its_generation() {
             &Worker::new(
                 &mut readers,
                 &PlainSeal,
-                std::sync::Arc::new(taipe_ipc::SystemClock)
+                std::sync::Arc::new(taipe_core::clock::SystemClock)
             )
             .show(show(alpha2, 5, 5))
             .unwrap()
@@ -1206,7 +1206,7 @@ fn show_marks_a_stub_and_gives_only_what_it_keeps() {
     let shown = Worker::new(
         &mut readers,
         &PlainSeal,
-        std::sync::Arc::new(taipe_ipc::SystemClock),
+        std::sync::Arc::new(taipe_core::clock::SystemClock),
     )
     .show(show(entry, 0, 0))
     .unwrap();
@@ -1232,7 +1232,7 @@ fn an_index_of_another_topic_refuses_search_and_show() {
     let mut worker = Worker::new(
         &mut readers,
         &PlainSeal,
-        std::sync::Arc::new(taipe_ipc::SystemClock),
+        std::sync::Arc::new(taipe_core::clock::SystemClock),
     );
     let log = Log::start();
     let searched = worker.search(search(&["alpha5"]), &Interrupt::NEVER);
@@ -1323,7 +1323,7 @@ fn show_refuses_an_entry_the_log_replaced_while_it_read() {
         Worker::new(
             &mut rolled_back,
             &PlainSeal,
-            std::sync::Arc::new(taipe_ipc::SystemClock)
+            std::sync::Arc::new(taipe_core::clock::SystemClock)
         )
         .show(show(x1, 1, 1)),
         Err(Failure::Stale(Some(Input::Entry)))
@@ -1425,7 +1425,7 @@ fn show_refuses_an_entry_the_log_and_the_index_rolled_back_after_it_resolved() {
         Worker::new(
             &mut reindexed,
             &PlainSeal,
-            std::sync::Arc::new(taipe_ipc::SystemClock)
+            std::sync::Arc::new(taipe_core::clock::SystemClock)
         )
         .show(show(x1, 1, 1)),
         Err(Failure::Stale(Some(Input::Entry)))
@@ -1510,7 +1510,7 @@ fn show_refuses_an_entry_the_index_dropped_while_it_read() {
         Worker::new(
             &mut rewinding,
             &PlainSeal,
-            std::sync::Arc::new(taipe_ipc::SystemClock)
+            std::sync::Arc::new(taipe_core::clock::SystemClock)
         )
         .show(show(alpha5, 1, 1)),
         Err(Failure::Stale(Some(Input::Entry)))
@@ -1527,7 +1527,7 @@ fn an_index_without_a_header_is_not_searched_yet() {
         Worker::new(
             &mut readers,
             &PlainSeal,
-            std::sync::Arc::new(taipe_ipc::SystemClock)
+            std::sync::Arc::new(taipe_core::clock::SystemClock)
         )
         .search(search(&["alpha5"]), &Interrupt::NEVER),
         Err(Failure::NotIndexed)
@@ -1540,7 +1540,7 @@ fn show_refuses_more_context_than_the_cap() {
     let mut worker = Worker::new(
         &mut readers,
         &PlainSeal,
-        std::sync::Arc::new(taipe_ipc::SystemClock),
+        std::sync::Arc::new(taipe_core::clock::SystemClock),
     );
     let a5 = hit(&mut worker, "alpha5");
     assert!(matches!(
@@ -1561,7 +1561,7 @@ async fn search_and_show_answer_over_the_channel() {
         Worker::new(
             &mut readers,
             &PlainSeal,
-            std::sync::Arc::new(taipe_ipc::SystemClock),
+            std::sync::Arc::new(taipe_core::clock::SystemClock),
         )
         .serve(&mut theirs, None, &KEYS, INCARNATION, MAX_FRAME)
     });
@@ -1601,7 +1601,7 @@ fn an_interrupted_search_is_refused_as_interrupted() {
         Worker::new(
             &mut readers,
             &PlainSeal,
-            std::sync::Arc::new(taipe_ipc::SystemClock)
+            std::sync::Arc::new(taipe_core::clock::SystemClock)
         )
         .search(search(&["alpha5"]), &Interrupt::NEVER.or_when(|| true)),
         Err(Failure::Deadline)
@@ -1619,7 +1619,7 @@ async fn a_search_past_its_deadline_is_unanswered_and_the_next_answered() {
             Worker::new(
                 &mut readers,
                 &PlainSeal,
-                std::sync::Arc::new(taipe_ipc::SystemClock),
+                std::sync::Arc::new(taipe_core::clock::SystemClock),
             )
             .serve(&mut theirs, Some(&cancels), &KEYS, INCARNATION, MAX_FRAME)
         }
@@ -1666,7 +1666,7 @@ fn entries_without_docs_are_passed_over_and_not_counted() {
     let mut worker = Worker::new(
         &mut readers,
         &PlainSeal,
-        std::sync::Arc::new(taipe_ipc::SystemClock),
+        std::sync::Arc::new(taipe_core::clock::SystemClock),
     );
     let a1 = hit(&mut worker, "alpha1");
     let shown = worker.show(show(a1, 1, 1)).unwrap();
@@ -1686,7 +1686,7 @@ fn context_stops_where_the_index_has_not_reached() {
     let mut worker = Worker::new(
         &mut readers,
         &PlainSeal,
-        std::sync::Arc::new(taipe_ipc::SystemClock),
+        std::sync::Arc::new(taipe_core::clock::SystemClock),
     );
     let a1 = hit(&mut worker, "alpha1");
     let shown = worker.show(show(a1, 3, 3)).unwrap();
@@ -1706,7 +1706,7 @@ fn paging_through_a_long_entry_reads_it_whole() {
     let mut worker = Worker::new(
         &mut readers,
         &PlainSeal,
-        std::sync::Arc::new(taipe_ipc::SystemClock),
+        std::sync::Arc::new(taipe_core::clock::SystemClock),
     );
 
     let mut read = String::new();
@@ -1748,7 +1748,7 @@ fn context_entries_are_cut_to_their_share() {
     let mut worker = Worker::new(
         &mut readers,
         &PlainSeal,
-        std::sync::Arc::new(taipe_ipc::SystemClock),
+        std::sync::Arc::new(taipe_core::clock::SystemClock),
     );
     let alpha = hit(&mut worker, "alpha");
     let shown = worker.show(show(alpha, 1, 1)).unwrap();
@@ -1776,7 +1776,7 @@ fn show_refuses_a_place_outside_the_entrys_text() {
     let mut worker = Worker::new(
         &mut readers,
         &PlainSeal,
-        std::sync::Arc::new(taipe_ipc::SystemClock),
+        std::sync::Arc::new(taipe_core::clock::SystemClock),
     );
     let named = hit(&mut worker, "héllo");
     for (doc, offset) in [(1, 0), (0, 2), (0, 6), (0, 7)] {
@@ -1843,7 +1843,7 @@ fn an_answer_counts_its_texts_and_names_against_its_sizes_and_nothing_else() {
     let mut worker = Worker::new(
         &mut readers,
         &PlainSeal,
-        std::sync::Arc::new(taipe_ipc::SystemClock),
+        std::sync::Arc::new(taipe_core::clock::SystemClock),
     );
     let counted_for_entry_and_doc = 128 + 128;
     let mut budget = SHOW_BYTES - 64 - ENTRY_BYTES;
@@ -1924,7 +1924,7 @@ fn the_largest_show_fits_one_message() {
     let shown = Worker::new(
         &mut readers,
         &PlainSeal,
-        std::sync::Arc::new(taipe_ipc::SystemClock),
+        std::sync::Arc::new(taipe_core::clock::SystemClock),
     )
     .show(show(named, MAX_CONTEXT, MAX_CONTEXT))
     .unwrap();
@@ -1937,7 +1937,7 @@ fn a_cursor_of_another_order_is_refused() {
     let mut worker = Worker::new(
         &mut readers,
         &PlainSeal,
-        std::sync::Arc::new(taipe_ipc::SystemClock),
+        std::sync::Arc::new(taipe_core::clock::SystemClock),
     );
     let newest = Query {
         order: taipe_core::search::Order::Newest,
@@ -1996,7 +1996,7 @@ fn a_search_its_acl_server_denied_is_answered_denied_under_its_connections_respo
     let mut worker = Worker::new(
         &mut readers,
         &PlainSeal,
-        std::sync::Arc::new(taipe_ipc::SystemClock),
+        std::sync::Arc::new(taipe_core::clock::SystemClock),
     );
     let deny = denied_search(&["alpha5"]);
     let hash = deny.denied.voucher.hash;
@@ -2016,7 +2016,7 @@ fn a_denial_whose_request_or_voucher_was_altered_gets_no_answer() {
     let mut worker = Worker::new(
         &mut readers,
         &PlainSeal,
-        std::sync::Arc::new(taipe_ipc::SystemClock),
+        std::sync::Arc::new(taipe_core::clock::SystemClock),
     );
     let mut altered_bytes = denied_search(&["alpha5"]);
     let mut bytes = altered_bytes.denied.bytes.to_vec();
@@ -2120,7 +2120,7 @@ fn an_answer_past_what_a_message_holds_is_unavailable_and_reported_as_an_error()
     let mut worker = Worker::new(
         &mut swollen,
         &PlainSeal,
-        std::sync::Arc::new(taipe_ipc::SystemClock),
+        std::sync::Arc::new(taipe_core::clock::SystemClock),
     );
     let log = Log::start();
     let searched = worker
@@ -2191,7 +2191,7 @@ fn the_worker_seals_each_cursor_under_a_fresh_nonce_and_opens_its_own() {
     let mut worker = Worker::new(
         &mut readers,
         &seal,
-        std::sync::Arc::new(taipe_ipc::SystemClock),
+        std::sync::Arc::new(taipe_core::clock::SystemClock),
     );
     let first = worker.search(alphas(None), &Interrupt::NEVER).unwrap();
     let again = worker.search(alphas(None), &Interrupt::NEVER).unwrap();
@@ -2213,7 +2213,7 @@ fn an_edited_cursor_and_one_from_before_a_restart_are_stale() {
     let old = Worker::new(
         &mut readers,
         &before,
-        std::sync::Arc::new(taipe_ipc::SystemClock),
+        std::sync::Arc::new(taipe_core::clock::SystemClock),
     )
     .search(alphas(None), &Interrupt::NEVER)
     .unwrap()
@@ -2223,7 +2223,7 @@ fn an_edited_cursor_and_one_from_before_a_restart_are_stale() {
     let mut worker = Worker::new(
         &mut readers,
         &seal,
-        std::sync::Arc::new(taipe_ipc::SystemClock),
+        std::sync::Arc::new(taipe_core::clock::SystemClock),
     );
     let next = worker
         .search(alphas(None), &Interrupt::NEVER)
@@ -2247,7 +2247,7 @@ fn a_search_whose_cursor_cannot_be_sealed_is_unavailable() {
     let mut worker = Worker::new(
         &mut readers,
         &seal,
-        std::sync::Arc::new(taipe_ipc::SystemClock),
+        std::sync::Arc::new(taipe_core::clock::SystemClock),
     );
     assert_eq!(
         worker.search(alphas(None), &Interrupt::NEVER),
@@ -2270,7 +2270,7 @@ fn a_search_with_a_cursor_and_a_time_range_is_invalid() {
     let mut worker = Worker::new(
         &mut readers,
         &seal,
-        std::sync::Arc::new(taipe_ipc::SystemClock),
+        std::sync::Arc::new(taipe_core::clock::SystemClock),
     );
     let next = worker.search(alphas(None), &Interrupt::NEVER).unwrap().next;
     let mut both = alphas(next);
@@ -2318,7 +2318,7 @@ fn an_ambiguous_session_on_a_later_page_flags_the_cursors_session_under_the_work
     let next = Worker::new(
         &mut earlier,
         &seal,
-        std::sync::Arc::new(taipe_ipc::SystemClock),
+        std::sync::Arc::new(taipe_core::clock::SystemClock),
     )
     .search(
         Searching {
@@ -2342,7 +2342,7 @@ fn an_ambiguous_session_on_a_later_page_flags_the_cursors_session_under_the_work
     }) = Worker::new(
         &mut readers,
         &seal,
-        std::sync::Arc::new(taipe_ipc::SystemClock),
+        std::sync::Arc::new(taipe_core::clock::SystemClock),
     )
     .search(later, &Interrupt::NEVER)
     else {

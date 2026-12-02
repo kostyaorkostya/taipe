@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
+use taipe_core::clock::Clock;
 use taipe_core::log::{
     self, Appended, Corrupt, End, LogWrite, Logs, StorageError, StreamId, TopicId, Trainable,
     Trained, section::Section,
@@ -9,7 +10,7 @@ use taipe_core::log::{
 use taipe_core::registry::{
     Operation, OperationId, Registry, RegistryRead, RestoreRecord, Topic, TopicState,
 };
-use taipe_ipc::{Clock, Handler, IncarnationId, Reply, Sent, Server, Share, Stream, Tick};
+use taipe_ipc::{Handler, IncarnationId, Reply, Sent, Server, Share, SharedClock, Stream, Tick};
 use taipe_redact::{RedactionRules, Rule, RuleError};
 use taipe_wire::auth::{Authenticated, Authorized, Method, WorkerKeys};
 use taipe_wire::ingest::{self as wire, Answer};
@@ -267,7 +268,7 @@ impl<'a> Worker<'a> {
         line_ceiling: u64,
         incarnation: IncarnationId,
         max_frame: usize,
-        clock: &dyn Clock,
+        clock: &dyn SharedClock,
     ) -> Result<Peer, ServeError> {
         let mut server = Server::new(clock);
         let on = |peer| move |error| ServeError::new(Some(peer), error);
@@ -309,7 +310,7 @@ impl<'a> Worker<'a> {
         &'w mut self,
         keys: &'w WorkerKeys,
         line_ceiling: u64,
-        clock: &'w dyn Clock,
+        clock: &'w dyn SharedClock,
     ) -> Serving<'w, 'a> {
         Serving {
             worker: self,
@@ -636,7 +637,7 @@ pub struct Serving<'w, 'a> {
     worker: &'w mut Worker<'a>,
     keys: &'w WorkerKeys,
     line_ceiling: u64,
-    clock: &'w dyn Clock,
+    clock: &'w dyn SharedClock,
 }
 
 impl Handler<Ingest> for Serving<'_, '_> {

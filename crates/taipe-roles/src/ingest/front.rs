@@ -16,7 +16,7 @@ use futures_util::{FutureExt, StreamExt};
 use local_event::Event;
 use serde::Deserialize;
 use taipe_core::log::{IdentityId, TopicId, Trainable};
-use taipe_ipc::{Client, Clock, Method};
+use taipe_ipc::{Client, Method, SharedClock};
 use taipe_wire::Random;
 use taipe_wire::auth::{
     Authenticated, ConnectionId, DenialVoucher, FenceVoucher, Forwarded, Sent, Voucher,
@@ -234,7 +234,7 @@ impl Front {
         acl: Client<crate::acl::Acl>,
         worker: Client<Ingest>,
         random: Rc<dyn Random>,
-        clock: Rc<dyn Clock>,
+        clock: Rc<dyn SharedClock>,
     ) -> Result<Self, ConfigError> {
         config.validate()?;
         let work = Rc::new(Work {

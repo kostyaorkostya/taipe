@@ -6,7 +6,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use taipe_core::log::IdentityId;
 use taipe_core::registry::{Access, Denied, Registry, RegistryRead};
-use taipe_ipc::{Clock, IncarnationId, Monotonic, serve};
+use taipe_ipc::{IncarnationId, Monotonic, SharedClock, serve};
 use taipe_wire::auth::{
     Authorized, ConnectionId, Listener, Method, Ticket, TicketKey, Unopened, Voucher, VoucherKey,
 };
@@ -124,7 +124,7 @@ pub struct Server<'a> {
     tickets: Tickets,
     vouchers: Vouchers,
     started: jiff::Timestamp,
-    clock: &'a dyn Clock,
+    clock: &'a dyn SharedClock,
     accepted: HashMap<IdentityId, Accepted>,
     /// Identities reported as reaching the server through a previous key.
     on_previous: HashSet<IdentityId>,
@@ -336,7 +336,7 @@ impl<'a> Server<'a> {
         vouchers: Vouchers,
         caps: Caps,
         started: jiff::Timestamp,
-        clock: &'a dyn Clock,
+        clock: &'a dyn SharedClock,
     ) -> Self {
         Self {
             registry,

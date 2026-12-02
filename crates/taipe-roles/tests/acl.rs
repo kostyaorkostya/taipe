@@ -105,7 +105,7 @@ fn capped(registry: &mut dyn RegistryRead, config: Config, caps: Caps) -> Server
         vouchers(),
         caps,
         started(),
-        &taipe_ipc::SystemClock,
+        &taipe_core::clock::SystemClock,
     )
 }
 
@@ -751,7 +751,7 @@ fn query_server(reader: &mut dyn RegistryRead) -> Server<'_> {
         vouchers(),
         roomy(),
         started(),
-        &taipe_ipc::SystemClock,
+        &taipe_core::clock::SystemClock,
     )
 }
 
@@ -1195,7 +1195,7 @@ fn an_admit_through_the_service_uses_the_clocks_of_the_moment() {
         vouchers(),
         roomy(),
         now - SignedDuration::from_secs(60),
-        &taipe_ipc::SystemClock,
+        &taipe_core::clock::SystemClock,
     );
     let minted = Admit {
         ticket: Ticket::seal(
@@ -1385,7 +1385,7 @@ fn query_connections_are_never_fenced() {
         vouchers(),
         roomy(),
         started(),
-        &taipe_ipc::SystemClock,
+        &taipe_core::clock::SystemClock,
     );
     let now = after_start(60);
     for second in [10, 20] {
@@ -1569,7 +1569,7 @@ fn an_answer_fencing_as_many_connections_as_a_frame_holds_fits_it() {
                 None,
                 INCARNATION,
                 frame,
-                &taipe_ipc::SystemClock,
+                &taipe_core::clock::SystemClock,
                 |request, reply| {
                     let Request::Admit(admit) = request else {
                         panic!("only admits are sent");

@@ -7,7 +7,7 @@ use taipe_core::search::{
     self, Ambiguous, CursorSeal, Input, Interrupt, MAX_READ_AROUND, MAX_READ_PAST, Page, Readers,
     Shown,
 };
-use taipe_ipc::{Cancels, Clock, IncarnationId, Monotonic, serve};
+use taipe_ipc::{Cancels, IncarnationId, Monotonic, SharedClock, serve};
 use taipe_wire::auth::{Authenticated, Authorized, Method, WorkerKeys};
 use taipe_wire::query::{self as wire, Answer, ShowArgs};
 use tracing::{debug, error};
@@ -24,14 +24,14 @@ use crate::Unchecked;
 pub struct Worker<'a> {
     readers: &'a mut dyn Readers,
     seal: &'a dyn CursorSeal,
-    clock: Arc<dyn Clock + Send + Sync>,
+    clock: Arc<dyn SharedClock + Send + Sync>,
 }
 
 impl<'a> Worker<'a> {
     pub fn new(
         readers: &'a mut dyn Readers,
         seal: &'a dyn CursorSeal,
-        clock: Arc<dyn Clock + Send + Sync>,
+        clock: Arc<dyn SharedClock + Send + Sync>,
     ) -> Self {
         Self {
             readers,

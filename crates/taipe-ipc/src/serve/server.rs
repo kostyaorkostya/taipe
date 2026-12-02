@@ -4,7 +4,9 @@ use std::time::Duration;
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
-use super::channels::{Channels, Clock};
+use taipe_core::clock::Clock;
+
+use super::channels::Channels;
 use super::share::{ChannelId, Share};
 use super::{Handler, READ_CHUNK, Tick};
 use crate::stop::Cancels;
@@ -211,12 +213,12 @@ mod tests {
 
     use super::*;
     use crate::frame::FrameReader;
-    use crate::serve::channels::SystemClock;
     use crate::serve::testing::{
         Echo, INCARNATION, MAX, ManualClock, Put, Recorder, Say, Seen, Store, answers, call, hello,
         put, say,
     };
     use crate::serve::{Reply, Sent};
+    use taipe_core::clock::SystemClock;
 
     const BOUND: Duration = Duration::from_secs(10);
 
@@ -593,7 +595,7 @@ mod tests {
                 None,
                 INCARNATION,
                 MAX,
-                &crate::SystemClock,
+                &SystemClock,
                 |request, reply| reply.answer(request, |Say::Say(bytes)| bytes),
             )
             .map_err(|error| error.to_string())
@@ -613,7 +615,7 @@ mod tests {
                 None,
                 INCARNATION,
                 MAX,
-                &crate::SystemClock,
+                &SystemClock,
                 |request, reply| reply.answer(request, |Say::Say(bytes)| bytes),
             )
             .map_err(|error| match error {

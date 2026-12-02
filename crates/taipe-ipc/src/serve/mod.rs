@@ -2,6 +2,8 @@ use std::io::{ErrorKind, Read, Write};
 use std::marker::PhantomData;
 use std::time::{Duration, Instant};
 
+use taipe_core::clock::Clock;
+
 use crate::frame::{write_message, write_secret_message};
 use crate::stop::{Cancels, Stop, Unanswered};
 use crate::{Answer, Envelope, Error, IncarnationId, Method, Protocol};
@@ -12,7 +14,7 @@ mod share;
 #[cfg(test)]
 mod testing;
 
-pub use channels::{Channels, Clock, Interest, Ran, SystemClock};
+pub use channels::{Channels, Interest, Ran};
 pub use server::{Ended, Failed, Server, Stream};
 pub use share::{ChannelId, Share};
 

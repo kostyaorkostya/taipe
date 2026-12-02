@@ -79,7 +79,12 @@ pub async fn key_holder<L: Limits + Send + 'static>(
             ttl,
             std::sync::Arc::new(taipe_wire::OsRandom),
         )
-        .serve(&mut theirs, incarnation, max_frame, &taipe_ipc::SystemClock)
+        .serve(
+            &mut theirs,
+            incarnation,
+            max_frame,
+            &taipe_core::clock::SystemClock,
+        )
         .unwrap();
     });
     let stream = UnixStream::from_std(ours).unwrap();

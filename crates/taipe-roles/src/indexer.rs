@@ -6,11 +6,11 @@ use std::thread;
 use std::time::Duration;
 
 use serde::Deserialize;
+use taipe_core::clock::Clock;
 use taipe_core::index::{
     Heartbeat, IndexError, Indexer, Indexes, Indexing, Parsers, Skips, Step, Watch,
 };
 use taipe_core::log::{Lsn, ReadLimit, TopicId};
-use taipe_ipc::Clock;
 use tracing::{debug, info, warn};
 
 use crate::fair::{Fair, nanos};

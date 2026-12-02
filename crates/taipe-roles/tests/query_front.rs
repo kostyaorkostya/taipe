@@ -171,14 +171,14 @@ async fn acl_server_asking(
             vouchers,
             caps,
             started,
-            &taipe_ipc::SystemClock,
+            &taipe_core::clock::SystemClock,
         );
         let _ = taipe_ipc::serve::<Acl>(
             &mut theirs,
             None,
             INCARNATION,
             MAX_FRAME,
-            &taipe_ipc::SystemClock,
+            &taipe_core::clock::SystemClock,
             |request, reply| match (asked(&request), request) {
                 (Asked::Answer, request) => acl::dispatch(&mut server, request, reply),
                 (Asked::Refuse(error), acl::Request::Authorize(authorize)) => {
@@ -369,7 +369,7 @@ async fn workers(lanes: usize, searched: &Searched) -> Vec<Client<Queries>> {
             Worker::new(
                 &mut readers,
                 &PlainSeal,
-                std::sync::Arc::new(taipe_ipc::SystemClock),
+                std::sync::Arc::new(taipe_core::clock::SystemClock),
             )
             .serve(
                 &mut theirs,
@@ -443,7 +443,7 @@ async fn front_lasting(
             acl,
             workers,
             std::rc::Rc::new(taipe_wire::OsRandom),
-            std::rc::Rc::new(taipe_ipc::SystemClock),
+            std::rc::Rc::new(taipe_core::clock::SystemClock),
         )
         .unwrap(),
     );
@@ -1171,7 +1171,7 @@ async fn a_request_its_worker_leaves_unanswered_is_unavailable_and_the_connectio
             None,
             INCARNATION,
             MAX_FRAME,
-            &taipe_ipc::SystemClock,
+            &taipe_core::clock::SystemClock,
             |_, _| Err(taipe_ipc::Error::Closed),
         );
     });
@@ -1207,7 +1207,7 @@ async fn budgets_too_short_to_run_are_refused() {
             acl,
             workers(1, &Searched::default()).await,
             std::rc::Rc::new(taipe_wire::OsRandom),
-            std::rc::Rc::new(taipe_ipc::SystemClock)
+            std::rc::Rc::new(taipe_core::clock::SystemClock)
         )
         .is_err()
     );
@@ -1320,7 +1320,7 @@ async fn unhelpful_worker(rejects: bool) -> Client<Queries> {
             None,
             INCARNATION,
             MAX_FRAME,
-            &taipe_ipc::SystemClock,
+            &taipe_core::clock::SystemClock,
             |request, reply| match request {
                 taipe_roles::query::Request::Deny(deny) if rejects => reply.answer(deny, |_| None),
                 taipe_roles::query::Request::Deny(_) => Err(taipe_ipc::Error::Closed),
@@ -1382,7 +1382,7 @@ async fn recording_worker(asks: &Asks, searched: &Searched) -> (Client<Queries>,
         let mut worker = Worker::new(
             &mut readers,
             &PlainSeal,
-            std::sync::Arc::new(taipe_ipc::SystemClock),
+            std::sync::Arc::new(taipe_core::clock::SystemClock),
         );
         let keys = support::worker_keys();
         let mut serving = worker.serving(&keys);
@@ -1392,7 +1392,7 @@ async fn recording_worker(asks: &Asks, searched: &Searched) -> (Client<Queries>,
             None,
             INCARNATION,
             MAX_FRAME,
-            &taipe_ipc::SystemClock,
+            &taipe_core::clock::SystemClock,
             |request, reply| {
                 let asked = match &request {
                     taipe_roles::query::Request::Search(_) => "search",
@@ -1409,8 +1409,8 @@ async fn recording_worker(asks: &Asks, searched: &Searched) -> (Client<Queries>,
                     &mut serving,
                     request,
                     reply,
-                    &(std::sync::Arc::new(taipe_ipc::SystemClock)
-                        as std::sync::Arc<dyn taipe_ipc::Clock + Send + Sync>),
+                    &(std::sync::Arc::new(taipe_core::clock::SystemClock)
+                        as std::sync::Arc<dyn taipe_ipc::SharedClock + Send + Sync>),
                 )
             },
         );

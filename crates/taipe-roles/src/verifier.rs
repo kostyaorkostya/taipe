@@ -5,11 +5,11 @@ use std::thread;
 use std::time::Duration;
 
 use serde::Deserialize;
+use taipe_core::clock::Clock;
 use taipe_core::index::{
     Finding, Heartbeat, IndexRead, Parsers, ScrubbedLog, Verifiable, Verifier,
 };
 use taipe_core::log::{Lsn, ReadLimit, StorageError, TopicId};
-use taipe_ipc::Clock;
 use tracing::{debug, error, info, warn};
 
 use crate::indexer::{TopicBeat, Watchdog};
@@ -757,7 +757,7 @@ mod tests {
                 &progress,
                 Some((TOPIC, Lsn(9))),
                 &stop,
-                &taipe_ipc::SystemClock,
+                &taipe_core::clock::SystemClock,
             );
         });
         assert!(progress.parsed().contains(&Lsn(5)));

@@ -12,7 +12,19 @@ use std::time::{Duration, Instant};
 use rustix::time::{ClockId, clock_gettime};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::{Clock, SystemClock};
+use taipe_core::clock::{Clock, SystemClock};
+
+/// A clock that also reads the monotonic clock the server's processes
+/// share.
+pub trait SharedClock: Clock {
+    fn monotonic(&self) -> Monotonic;
+}
+
+impl SharedClock for SystemClock {
+    fn monotonic(&self) -> Monotonic {
+        Monotonic::now()
+    }
+}
 
 /// A time on `CLOCK_MONOTONIC`, in nanoseconds, which the server's processes
 /// share.
@@ -28,7 +40,7 @@ impl Monotonic {
     /// Returns `instant` on the shared clock, as `clock` tells the two
     /// apart.
     #[must_use]
-    pub fn from_instant(instant: Instant, clock: &dyn Clock) -> Self {
+    pub fn from_instant(instant: Instant, clock: &dyn SharedClock) -> Self {
         let (now, shared) = (clock.now(), Duration::from_nanos(clock.monotonic().0));
         Self::of(match instant.checked_duration_since(now) {
             Some(ahead) => shared.saturating_add(ahead),
@@ -39,7 +51,7 @@ impl Monotonic {
     /// Returns this time as an [`Instant`], as `clock` tells the two apart;
     /// `None` if it is too far ahead to be one.
     #[must_use]
-    pub fn to_instant(self, clock: &dyn Clock) -> Option<Instant> {
+    pub fn to_instant(self, clock: &dyn SharedClock) -> Option<Instant> {
         let (now, shared) = (clock.now(), Duration::from_nanos(clock.monotonic().0));
         let at = Duration::from_nanos(self.0);
         match at.checked_sub(shared) {
@@ -87,12 +99,14 @@ mod tests {
             self.0
         }
 
-        fn monotonic(&self) -> Monotonic {
-            Monotonic(1_000_000_000_000)
-        }
-
         fn wall(&self) -> jiff::Timestamp {
             jiff::Timestamp::UNIX_EPOCH
+        }
+    }
+
+    impl SharedClock for Fixed {
+        fn monotonic(&self) -> Monotonic {
+            Monotonic(1_000_000_000_000)
         }
     }
 
