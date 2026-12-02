@@ -18,7 +18,7 @@ use hex::FromHex;
 use rustix::fs::{SealFlags, fcntl_get_seals};
 use rustix::process::{Signal, getppid, set_parent_process_death_signal};
 use taipe_core::log::StorageError;
-use taipe_ipc::{CANCEL_SLOTS, Cancels, IncarnationId, PollClient, Stream, SystemClock};
+use taipe_ipc::{CANCEL_SLOTS, Cancels, Clock, IncarnationId, PollClient, Stream, SystemClock};
 use taipe_log::report_failure;
 use taipe_roles::Mode;
 use taipe_roles::ingest::{self, backup::Backup};
@@ -210,6 +210,7 @@ impl Child {
                     &seal,
                     self.incarnation,
                     ServerConfig::CHANNEL_FRAME,
+                    &(Arc::new(SystemClock) as Arc<dyn Clock + Send + Sync>),
                 )?;
                 Ok(())
             }

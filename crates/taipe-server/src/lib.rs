@@ -23,6 +23,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -276,8 +277,8 @@ impl ingest::RestoreMarker for RestoringMarker {
 /// Runs the query worker on the logs and indexes under `config.data`, a
 /// thread for each of `channels` with readers of its own, until the query
 /// front closes them all, stopping the requests it marks in each channel's
-/// cancels table. It checks the front's requests with `keys`, and seals
-/// and opens cursors with `seal`.
+/// cancels table. It checks the front's requests with `keys`, seals and
+/// opens cursors with `seal`, and tells searches' deadlines by `clock`.
 ///
 /// # Errors
 ///
@@ -289,16 +290,18 @@ pub fn query(
     seal: &dyn CursorSeal,
     incarnation: IncarnationId,
     max_frame: usize,
+    clock: &Arc<dyn Clock + Send + Sync>,
 ) -> Result<(), taipe_ipc::Error> {
     thread::scope(|scope| {
         let threads: Vec<_> = channels
             .into_iter()
             .enumerate()
             .map(|(lane, (mut stream, cancels))| {
+                let clock = Arc::clone(clock);
                 scope.spawn(move || {
                     let _span = info_span!("query", lane).entered();
                     let mut readers = SqliteReaders::new(&config.data);
-                    query::Worker::new(&mut readers, seal).serve(
+                    query::Worker::new(&mut readers, seal, clock).serve(
                         &mut stream,
                         Some(&cancels),
                         keys,

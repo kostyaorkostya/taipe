@@ -8,7 +8,6 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
 
 use std::collections::HashSet;
 
@@ -1677,19 +1676,15 @@ pub fn interrupt_after(checks: usize) -> (Interrupt, Arc<AtomicUsize>) {
 
 pub fn an_interrupted_search_does_not_start(index: &mut dyn Searchable) {
     load(index, &needles());
-    for interrupt in [
-        Interrupt::new(Some(Instant::now())),
-        Interrupt::NEVER.or_when(|| true),
-    ] {
-        for query in thorough() {
-            assert!(
-                matches!(
-                    index.search(&query, &PlainSeal, &interrupt),
-                    Err(SearchError::Interrupted)
-                ),
-                "{interrupt:?} {query:?}"
-            );
-        }
+    let interrupt = Interrupt::NEVER.or_when(|| true);
+    for query in thorough() {
+        assert!(
+            matches!(
+                index.search(&query, &PlainSeal, &interrupt),
+                Err(SearchError::Interrupted)
+            ),
+            "{query:?}"
+        );
     }
 }
 

@@ -1,4 +1,5 @@
 use std::io::{Read, Write};
+use std::sync::Arc;
 
 use taipe_core::index::{Checkpoint, EntryResolution, RefPrefix};
 use taipe_core::log::{ReadLimit, StorageError, TopicId};
@@ -6,7 +7,7 @@ use taipe_core::search::{
     self, Ambiguous, CursorSeal, Input, Interrupt, MAX_READ_AROUND, MAX_READ_PAST, Page, Readers,
     Shown,
 };
-use taipe_ipc::{Cancels, IncarnationId, Monotonic, serve};
+use taipe_ipc::{Cancels, Clock, IncarnationId, Monotonic, serve};
 use taipe_wire::auth::{Authenticated, Authorized, Method, WorkerKeys};
 use taipe_wire::query::{self as wire, Answer, ShowArgs};
 use tracing::{debug, error};
@@ -18,15 +19,25 @@ use super::{
 use crate::Unchecked;
 
 /// Searches and reads every topic in `readers`, one request at a time,
-/// sealing and opening cursors with `seal`.
+/// sealing and opening cursors with `seal` and telling a search's deadline
+/// by `clock`.
 pub struct Worker<'a> {
     readers: &'a mut dyn Readers,
     seal: &'a dyn CursorSeal,
+    clock: Arc<dyn Clock + Send + Sync>,
 }
 
 impl<'a> Worker<'a> {
-    pub fn new(readers: &'a mut dyn Readers, seal: &'a dyn CursorSeal) -> Self {
-        Self { readers, seal }
+    pub fn new(
+        readers: &'a mut dyn Readers,
+        seal: &'a dyn CursorSeal,
+        clock: Arc<dyn Clock + Send + Sync>,
+    ) -> Self {
+        Self {
+            readers,
+            seal,
+            clock,
+        }
     }
 
     /// Answers the query front's requests on `stream` until it closes, as
@@ -44,9 +55,10 @@ impl<'a> Worker<'a> {
         incarnation: IncarnationId,
         max_frame: usize,
     ) -> Result<(), taipe_ipc::Error> {
+        let clock = Arc::clone(&self.clock);
         let mut serving = self.serving(keys);
         serve::<Queries>(stream, cancels, incarnation, max_frame, |request, reply| {
-            dispatch(&mut serving, request, reply)
+            dispatch(&mut serving, request, reply, &clock)
         })
     }
 
@@ -115,7 +127,9 @@ impl Service for Serving<'_, '_> {
                 let until = Monotonic(authorized.expiry)
                     .to_instant()
                     .expect("an `Instant` holds any `u64` of nanoseconds past now");
-                let interrupt = interrupt.clone().or_by(until);
+                let interrupt = interrupt
+                    .clone()
+                    .or_when(super::passed(until, &self.worker.clock));
                 self.worker.search_topic(topic, &search.query, &interrupt)
             }
             Err(detail) => {

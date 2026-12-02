@@ -7,10 +7,13 @@ mod seal;
 mod show;
 mod worker;
 
+use std::sync::Arc;
+use std::time::Instant;
+
 use serde::{Deserialize, Serialize};
 use taipe_core::log::Lsn;
 use taipe_core::search::{Ambiguous, Input, Interrupt};
-use taipe_ipc::{Method, Protocol, Reply, Sent, Stop};
+use taipe_ipc::{Clock, Method, Protocol, Reply, Sent, Stop};
 use taipe_wire::auth::{Authenticated, DenialVoucher, Forwarded};
 
 use crate::Unchecked;
@@ -109,7 +112,7 @@ pub trait Service {
 }
 
 /// Answers `request` with the `service` method it names. A search stops
-/// once the request's deadline passes or its caller cancels it.
+/// once the request's deadline passes by `clock` or its caller cancels it.
 ///
 /// # Errors
 ///
@@ -118,10 +121,11 @@ pub fn dispatch<'a>(
     service: &mut impl Service,
     request: Request,
     reply: Reply<'a, Queries>,
+    clock: &Arc<dyn Clock + Send + Sync>,
 ) -> Result<Sent<'a>, taipe_ipc::Error> {
     match request {
         Request::Search(request) => {
-            let interrupt = interrupt(reply.stop());
+            let interrupt = interrupt(reply.stop(), clock);
             reply.answer(request, |request| service.search(request, &interrupt))
         }
         Request::Show(request) => reply.answer(request, |request| service.show(request)),
@@ -129,9 +133,22 @@ pub fn dispatch<'a>(
     }
 }
 
-fn interrupt(stop: &Stop) -> Interrupt {
+fn interrupt(stop: &Stop, clock: &Arc<dyn Clock + Send + Sync>) -> Interrupt {
+    let interrupt = match stop.deadline() {
+        Some(deadline) => Interrupt::NEVER.or_when(passed(deadline, clock)),
+        None => Interrupt::NEVER,
+    };
     let stop = stop.clone();
-    Interrupt::new(stop.deadline()).or_when(move || stop.cancelled())
+    interrupt.or_when(move || stop.cancelled())
+}
+
+/// Returns whether `deadline` has passed by `clock`.
+fn passed(
+    deadline: Instant,
+    clock: &Arc<dyn Clock + Send + Sync>,
+) -> impl Fn() -> bool + Send + Sync + 'static {
+    let clock = Arc::clone(clock);
+    move || clock.now() >= deadline
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, thiserror::Error)]

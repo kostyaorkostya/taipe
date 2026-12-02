@@ -357,15 +357,19 @@ async fn workers(lanes: usize, searched: &Searched) -> Vec<Client<Queries>> {
         let searched = Arc::clone(searched);
         thread::spawn(move || {
             let mut readers = readers(searched);
-            Worker::new(&mut readers, &PlainSeal)
-                .serve(
-                    &mut theirs,
-                    Some(&theirs_cancels),
-                    &support::worker_keys(),
-                    INCARNATION,
-                    MAX_FRAME,
-                )
-                .unwrap();
+            Worker::new(
+                &mut readers,
+                &PlainSeal,
+                std::sync::Arc::new(taipe_ipc::SystemClock),
+            )
+            .serve(
+                &mut theirs,
+                Some(&theirs_cancels),
+                &support::worker_keys(),
+                INCARNATION,
+                MAX_FRAME,
+            )
+            .unwrap();
         });
         let (client, driver) = Client::<Queries>::connect_cancellable(
             UnixStream::from_std(ours).unwrap(),
@@ -1349,7 +1353,11 @@ async fn recording_worker(asks: &Asks, searched: &Searched) -> (Client<Queries>,
     let (asks, searched) = (Arc::clone(asks), Arc::clone(searched));
     thread::spawn(move || {
         let mut readers = readers(searched);
-        let mut worker = Worker::new(&mut readers, &PlainSeal);
+        let mut worker = Worker::new(
+            &mut readers,
+            &PlainSeal,
+            std::sync::Arc::new(taipe_ipc::SystemClock),
+        );
         let keys = support::worker_keys();
         let mut serving = worker.serving(&keys);
         let mut held = Some(held);
@@ -1370,7 +1378,13 @@ async fn recording_worker(asks: &Asks, searched: &Searched) -> (Client<Queries>,
                     }
                 };
                 asks.lock().unwrap().push(asked);
-                taipe_roles::query::dispatch(&mut serving, request, reply)
+                taipe_roles::query::dispatch(
+                    &mut serving,
+                    request,
+                    reply,
+                    &(std::sync::Arc::new(taipe_ipc::SystemClock)
+                        as std::sync::Arc<dyn taipe_ipc::Clock + Send + Sync>),
+                )
             },
         );
     });

@@ -775,6 +775,8 @@ async fn query_searches_and_shows_from_sqlite() {
             &PlainSeal,
             INCARNATION,
             MAX_FRAME,
+            &(std::sync::Arc::new(taipe_ipc::SystemClock)
+                as std::sync::Arc<dyn taipe_ipc::Clock + Send + Sync>),
         )
     });
     let mut clients = Vec::new();
@@ -1934,6 +1936,8 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
             &PlainSeal,
             INCARNATION,
             MAX_FRAME,
+            &(std::sync::Arc::new(taipe_ipc::SystemClock)
+                as std::sync::Arc<dyn taipe_ipc::Clock + Send + Sync>),
         )
     });
     let (acl_ours, mut acl_theirs) = net::UnixStream::pair().unwrap();
@@ -2131,6 +2135,8 @@ async fn front_beside(
                 &PlainSeal,
                 INCARNATION,
                 MAX_FRAME,
+                &(std::sync::Arc::new(taipe_ipc::SystemClock)
+                    as std::sync::Arc<dyn taipe_ipc::Clock + Send + Sync>),
             )
         });
         let channels = QueryFrontChannels {

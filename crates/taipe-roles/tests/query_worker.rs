@@ -337,7 +337,11 @@ fn a_session_prefix_names_one_session_or_is_refused_with_its_input() {
         .collect();
     let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
     let mut readers = readers(&[("a", &lines)], true);
-    let mut worker = Worker::new(&mut readers, &PlainSeal);
+    let mut worker = Worker::new(
+        &mut readers,
+        &PlainSeal,
+        std::sync::Arc::new(taipe_ipc::SystemClock),
+    );
     let filtered = |sessions: Vec<HandlePrefix>, exclude_sessions: Vec<HandlePrefix>| Searching {
         topic: TOPIC,
         query: Query {
@@ -449,7 +453,11 @@ const STREAMS: &[(&str, &[&str])] = &[
 #[test]
 fn search_finds_what_the_index_holds() {
     let mut readers = readers(STREAMS, true);
-    let mut worker = Worker::new(&mut readers, &PlainSeal);
+    let mut worker = Worker::new(
+        &mut readers,
+        &PlainSeal,
+        std::sync::Arc::new(taipe_ipc::SystemClock),
+    );
     let page = worker
         .search(search(&["alpha5"]), &Interrupt::NEVER)
         .unwrap();
@@ -460,7 +468,11 @@ fn search_finds_what_the_index_holds() {
 #[test]
 fn a_search_or_show_of_a_topic_without_a_log_is_unavailable() {
     let mut readers = readers(STREAMS, true);
-    let mut worker = Worker::new(&mut readers, &PlainSeal);
+    let mut worker = Worker::new(
+        &mut readers,
+        &PlainSeal,
+        std::sync::Arc::new(taipe_ipc::SystemClock),
+    );
     let mut unknown = search(&["alpha5"]);
     unknown.topic = OTHER;
     let entry = hit(&mut worker, "alpha5");
@@ -482,14 +494,25 @@ fn a_search_or_show_of_a_topic_without_a_log_is_unavailable() {
 #[test]
 fn a_topic_not_indexed_yet_refuses_search_and_show() {
     let mut readers = readers(STREAMS, false);
-    let mut worker = Worker::new(&mut readers, &PlainSeal);
+    let mut worker = Worker::new(
+        &mut readers,
+        &PlainSeal,
+        std::sync::Arc::new(taipe_ipc::SystemClock),
+    );
     assert_eq!(
         worker.search(search(&["alpha5"]), &Interrupt::NEVER),
         Err(Failure::NotIndexed)
     );
 
     let mut indexed = self::readers(STREAMS, true);
-    let entry = hit(&mut Worker::new(&mut indexed, &PlainSeal), "alpha5");
+    let entry = hit(
+        &mut Worker::new(
+            &mut indexed,
+            &PlainSeal,
+            std::sync::Arc::new(taipe_ipc::SystemClock),
+        ),
+        "alpha5",
+    );
     assert_eq!(worker.show(show(entry, 0, 0)), Err(Failure::NotIndexed));
 }
 
@@ -539,10 +562,13 @@ fn a_search_its_worker_cannot_run_as_asked_is_invalid_with_its_reason() {
         ..v1::SearchRequest::default()
     });
     let hash = unset.forwarded.voucher.authorized.hash;
-    let Ok(Answered::Authenticated(answer)) = Worker::new(&mut readers, &PlainSeal)
-        .serving(&KEYS)
-        .search(unset, &Interrupt::NEVER)
-    else {
+    let Ok(Answered::Authenticated(answer)) = Worker::new(
+        &mut readers,
+        &PlainSeal,
+        std::sync::Arc::new(taipe_ipc::SystemClock),
+    )
+    .serving(&KEYS)
+    .search(unset, &Interrupt::NEVER) else {
         panic!("not answered");
     };
     let invalid = wire::Answer::Invalid("the order is unset".to_owned())
@@ -567,7 +593,12 @@ fn expiring(terms: &[&str], after: Duration) -> Search {
 fn a_search_whose_voucher_holds_runs_to_its_end() {
     let mut readers = readers(STREAMS, true);
     let page = searched(
-        Worker::new(&mut readers, &PlainSeal).serving(&KEYS),
+        Worker::new(
+            &mut readers,
+            &PlainSeal,
+            std::sync::Arc::new(taipe_ipc::SystemClock),
+        )
+        .serving(&KEYS),
         expiring(&["alpha5"], Duration::from_secs(1)),
         &Interrupt::NEVER,
     )
@@ -665,7 +696,12 @@ fn a_search_stops_once_its_voucher_expires() {
     let started = Instant::now();
     assert_eq!(
         searched(
-            Worker::new(&mut stalling, &PlainSeal).serving(&KEYS),
+            Worker::new(
+                &mut stalling,
+                &PlainSeal,
+                std::sync::Arc::new(taipe_ipc::SystemClock)
+            )
+            .serving(&KEYS),
             expiring(&["alpha5"], Duration::from_millis(500)),
             &Interrupt::NEVER,
         ),
@@ -691,7 +727,11 @@ fn failed_a_check_at(logged: &str, level: &str) {
 fn a_forwarded_request_that_fails_a_check_is_rejected_or_expired_and_reported_by_whose_doing_it_is()
 {
     let mut readers = readers(STREAMS, true);
-    let mut worker = Worker::new(&mut readers, &PlainSeal);
+    let mut worker = Worker::new(
+        &mut readers,
+        &PlainSeal,
+        std::sync::Arc::new(taipe_ipc::SystemClock),
+    );
     let mut forged = Search::from(search(&["alpha5"]));
     forged.forwarded.voucher.authorized.topic = OTHER;
     let mut bad_mac = Search::from(search(&["alpha5"]));
@@ -739,7 +779,11 @@ fn a_forwarded_request_that_fails_a_check_is_rejected_or_expired_and_reported_by
 #[test]
 fn show_refuses_a_value_that_is_no_entry_reference_as_invalid() {
     let mut readers = readers(STREAMS, true);
-    let mut worker = Worker::new(&mut readers, &PlainSeal);
+    let mut worker = Worker::new(
+        &mut readers,
+        &PlainSeal,
+        std::sync::Arc::new(taipe_ipc::SystemClock),
+    );
     for value in ["", "0d54d8fc", "zyx.1", &"z".repeat(65)] {
         assert!(
             matches!(worker.show(show(value, 0, 0)), Err(Failure::Invalid(_))),
@@ -761,7 +805,11 @@ fn show_resolves_a_printed_reference_or_any_start_of_the_chain_and_marks_the_ent
         .map(|lsn| reference(&log, lsn)[..8].to_owned())
         .collect();
     let mut readers = indexed(log);
-    let mut worker = Worker::new(&mut readers, &PlainSeal);
+    let mut worker = Worker::new(
+        &mut readers,
+        &PlainSeal,
+        std::sync::Arc::new(taipe_ipc::SystemClock),
+    );
     let printed = hit(&mut worker, "alpha5");
     assert_eq!(printed, full[..8]);
     for given in [
@@ -804,7 +852,12 @@ fn an_ambiguous_reference_is_refused_with_the_entries_it_could_name() {
         )
         .expect("40 entries share a first letter");
     let mut readers = worker_over(log, Some(index));
-    let refused = Worker::new(&mut readers, &PlainSeal).show(show(&prefix, 0, 0));
+    let refused = Worker::new(
+        &mut readers,
+        &PlainSeal,
+        std::sync::Arc::new(taipe_ipc::SystemClock),
+    )
+    .show(show(&prefix, 0, 0));
     assert_eq!(
         refused,
         Err(Failure::Ambiguous {
@@ -823,7 +876,11 @@ fn a_reference_the_index_has_not_reached_is_not_indexed_and_one_nothing_starts_w
     let held = reference(&log, 2);
     let index = index_of(&log, Lsn(10));
     let mut readers = worker_over(log, Some(index));
-    let mut worker = Worker::new(&mut readers, &PlainSeal);
+    let mut worker = Worker::new(
+        &mut readers,
+        &PlainSeal,
+        std::sync::Arc::new(taipe_ipc::SystemClock),
+    );
     assert_eq!(worker.show(show(&past, 0, 0)), Err(Failure::NotIndexed));
     assert_eq!(
         worker.show(show(&past[..10], 0, 0)),
@@ -851,7 +908,12 @@ fn past_the_entries_show_reads_beyond_the_position_a_reference_is_not_indexed() 
         let mut readers = worker_over(log, Some(index));
         let unknown = letters(&Digest::of(b"no such history"));
         assert_eq!(
-            Worker::new(&mut readers, &PlainSeal).show(show(&unknown, 0, 0)),
+            Worker::new(
+                &mut readers,
+                &PlainSeal,
+                std::sync::Arc::new(taipe_ipc::SystemClock)
+            )
+            .show(show(&unknown, 0, 0)),
             Err(refused)
         );
     }
@@ -925,7 +987,12 @@ fn show_reads_one_entry_more_than_the_bound_past_the_position() {
     };
     let unknown = letters(&Digest::of(b"no such history"));
     assert_eq!(
-        Worker::new(&mut recording, &PlainSeal).show(show(&unknown, 0, 0)),
+        Worker::new(
+            &mut recording,
+            &PlainSeal,
+            std::sync::Arc::new(taipe_ipc::SystemClock)
+        )
+        .show(show(&unknown, 0, 0)),
         Err(Failure::NotIndexed)
     );
     assert_eq!(recording.asked.into_inner(), [MAX_READ_PAST + 1]);
@@ -986,7 +1053,12 @@ fn a_show_of_a_topic_without_an_index_reads_no_log() {
     let entry = reference(&log, 2);
     let mut unreadable = Unreadable(log);
     assert_eq!(
-        Worker::new(&mut unreadable, &PlainSeal).show(show(&entry, 0, 0)),
+        Worker::new(
+            &mut unreadable,
+            &PlainSeal,
+            std::sync::Arc::new(taipe_ipc::SystemClock)
+        )
+        .show(show(&entry, 0, 0)),
         Err(Failure::NotIndexed)
     );
 }
@@ -994,7 +1066,12 @@ fn a_show_of_a_topic_without_an_index_reads_no_log() {
 #[test]
 fn an_invalid_query_is_refused_with_its_reason() {
     let mut readers = readers(STREAMS, true);
-    let refused = Worker::new(&mut readers, &PlainSeal).search(search(&[""]), &Interrupt::NEVER);
+    let refused = Worker::new(
+        &mut readers,
+        &PlainSeal,
+        std::sync::Arc::new(taipe_ipc::SystemClock),
+    )
+    .search(search(&[""]), &Interrupt::NEVER);
     assert!(
         matches!(&refused, Err(Failure::Invalid(reason)) if reason.contains("empty")),
         "{refused:?}"
@@ -1004,7 +1081,11 @@ fn an_invalid_query_is_refused_with_its_reason() {
 #[test]
 fn show_gives_the_entry_with_context_from_its_own_stream() {
     let mut readers = readers(STREAMS, true);
-    let mut worker = Worker::new(&mut readers, &PlainSeal);
+    let mut worker = Worker::new(
+        &mut readers,
+        &PlainSeal,
+        std::sync::Arc::new(taipe_ipc::SystemClock),
+    );
 
     let a5 = hit(&mut worker, "alpha5");
     let shown = worker.show(show(a5, 2, 3)).unwrap();
@@ -1026,7 +1107,11 @@ fn show_gives_the_entry_with_context_from_its_own_stream() {
 #[test]
 fn show_refuses_a_reference_the_log_does_not_hold() {
     let mut readers = readers(STREAMS, true);
-    let mut worker = Worker::new(&mut readers, &PlainSeal);
+    let mut worker = Worker::new(
+        &mut readers,
+        &PlainSeal,
+        std::sync::Arc::new(taipe_ipc::SystemClock),
+    );
     let a5 = hit(&mut worker, "alpha5");
 
     let wrong_chain = letters(&Digest::of(b"another history"));
@@ -1053,9 +1138,13 @@ fn show_context_skips_the_streams_in_between() {
     let mut readers = indexed(log);
     assert_eq!(
         texts(
-            &Worker::new(&mut readers, &PlainSeal)
-                .show(show(alpha2, 1, 1))
-                .unwrap()
+            &Worker::new(
+                &mut readers,
+                &PlainSeal,
+                std::sync::Arc::new(taipe_ipc::SystemClock)
+            )
+            .show(show(alpha2, 1, 1))
+            .unwrap()
         ),
         ["alpha1", "alpha2", "alpha3"]
     );
@@ -1081,9 +1170,13 @@ fn show_context_stays_within_its_generation() {
     let mut readers = indexed(log);
     assert_eq!(
         texts(
-            &Worker::new(&mut readers, &PlainSeal)
-                .show(show(alpha2, 5, 5))
-                .unwrap()
+            &Worker::new(
+                &mut readers,
+                &PlainSeal,
+                std::sync::Arc::new(taipe_ipc::SystemClock)
+            )
+            .show(show(alpha2, 5, 5))
+            .unwrap()
         ),
         ["alpha2", "alpha3"]
     );
@@ -1110,9 +1203,13 @@ fn show_marks_a_stub_and_gives_only_what_it_keeps() {
     let entry = reference(&log, 1);
 
     let mut readers = indexed(log);
-    let shown = Worker::new(&mut readers, &PlainSeal)
-        .show(show(entry, 0, 0))
-        .unwrap();
+    let shown = Worker::new(
+        &mut readers,
+        &PlainSeal,
+        std::sync::Arc::new(taipe_ipc::SystemClock),
+    )
+    .show(show(entry, 0, 0))
+    .unwrap();
     assert!(shown.entries[0].stub);
     let kept = format!("{}{}", &line[..1024], &line[at..line.len() - 1]);
     assert_eq!(texts(&shown), [kept]);
@@ -1132,7 +1229,11 @@ fn an_index_of_another_topic_refuses_search_and_show() {
     let alpha5 = reference(&log, 6);
 
     let mut readers = worker_over(log, Some(index));
-    let mut worker = Worker::new(&mut readers, &PlainSeal);
+    let mut worker = Worker::new(
+        &mut readers,
+        &PlainSeal,
+        std::sync::Arc::new(taipe_ipc::SystemClock),
+    );
     let log = Log::start();
     let searched = worker.search(search(&["alpha5"]), &Interrupt::NEVER);
     let logged = log.take();
@@ -1219,7 +1320,12 @@ fn show_refuses_an_entry_the_log_replaced_while_it_read() {
         index,
     };
     assert_eq!(
-        Worker::new(&mut rolled_back, &PlainSeal).show(show(x1, 1, 1)),
+        Worker::new(
+            &mut rolled_back,
+            &PlainSeal,
+            std::sync::Arc::new(taipe_ipc::SystemClock)
+        )
+        .show(show(x1, 1, 1)),
         Err(Failure::Stale(Some(Input::Entry)))
     );
 }
@@ -1316,7 +1422,12 @@ fn show_refuses_an_entry_the_log_and_the_index_rolled_back_after_it_resolved() {
         log: after,
     };
     assert_eq!(
-        Worker::new(&mut reindexed, &PlainSeal).show(show(x1, 1, 1)),
+        Worker::new(
+            &mut reindexed,
+            &PlainSeal,
+            std::sync::Arc::new(taipe_ipc::SystemClock)
+        )
+        .show(show(x1, 1, 1)),
         Err(Failure::Stale(Some(Input::Entry)))
     );
 }
@@ -1396,7 +1507,12 @@ fn show_refuses_an_entry_the_index_dropped_while_it_read() {
     let alpha5 = reference(&log, 6);
     let mut rewinding = Rewinding { log, index };
     assert_eq!(
-        Worker::new(&mut rewinding, &PlainSeal).show(show(alpha5, 1, 1)),
+        Worker::new(
+            &mut rewinding,
+            &PlainSeal,
+            std::sync::Arc::new(taipe_ipc::SystemClock)
+        )
+        .show(show(alpha5, 1, 1)),
         Err(Failure::Stale(Some(Input::Entry)))
     );
 }
@@ -1408,7 +1524,12 @@ fn an_index_without_a_header_is_not_searched_yet() {
 
     let mut readers = worker_over(log, Some(MemoryIndex::new()));
     assert_eq!(
-        Worker::new(&mut readers, &PlainSeal).search(search(&["alpha5"]), &Interrupt::NEVER),
+        Worker::new(
+            &mut readers,
+            &PlainSeal,
+            std::sync::Arc::new(taipe_ipc::SystemClock)
+        )
+        .search(search(&["alpha5"]), &Interrupt::NEVER),
         Err(Failure::NotIndexed)
     );
 }
@@ -1416,7 +1537,11 @@ fn an_index_without_a_header_is_not_searched_yet() {
 #[test]
 fn show_refuses_more_context_than_the_cap() {
     let mut readers = readers(STREAMS, true);
-    let mut worker = Worker::new(&mut readers, &PlainSeal);
+    let mut worker = Worker::new(
+        &mut readers,
+        &PlainSeal,
+        std::sync::Arc::new(taipe_ipc::SystemClock),
+    );
     let a5 = hit(&mut worker, "alpha5");
     assert!(matches!(
         worker.show(show(&a5, MAX_CONTEXT + 1, 0)),
@@ -1433,13 +1558,12 @@ async fn search_and_show_answer_over_the_channel() {
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
     let server = thread::spawn(move || {
         let mut readers = readers(STREAMS, true);
-        Worker::new(&mut readers, &PlainSeal).serve(
-            &mut theirs,
-            None,
-            &KEYS,
-            INCARNATION,
-            MAX_FRAME,
+        Worker::new(
+            &mut readers,
+            &PlainSeal,
+            std::sync::Arc::new(taipe_ipc::SystemClock),
         )
+        .serve(&mut theirs, None, &KEYS, INCARNATION, MAX_FRAME)
     });
     let (client, driver) =
         Client::<Queries>::connect(UnixStream::from_std(ours).unwrap(), INCARNATION, MAX_FRAME)
@@ -1474,8 +1598,12 @@ async fn search_and_show_answer_over_the_channel() {
 fn an_interrupted_search_is_refused_as_interrupted() {
     let mut readers = readers(STREAMS, true);
     assert_eq!(
-        Worker::new(&mut readers, &PlainSeal)
-            .search(search(&["alpha5"]), &Interrupt::NEVER.or_when(|| true)),
+        Worker::new(
+            &mut readers,
+            &PlainSeal,
+            std::sync::Arc::new(taipe_ipc::SystemClock)
+        )
+        .search(search(&["alpha5"]), &Interrupt::NEVER.or_when(|| true)),
         Err(Failure::Deadline)
     );
 }
@@ -1488,13 +1616,12 @@ async fn a_search_past_its_deadline_is_unanswered_and_the_next_answered() {
         let cancels = cancels.clone();
         move || {
             let mut readers = readers(STREAMS, true);
-            Worker::new(&mut readers, &PlainSeal).serve(
-                &mut theirs,
-                Some(&cancels),
-                &KEYS,
-                INCARNATION,
-                MAX_FRAME,
+            Worker::new(
+                &mut readers,
+                &PlainSeal,
+                std::sync::Arc::new(taipe_ipc::SystemClock),
             )
+            .serve(&mut theirs, Some(&cancels), &KEYS, INCARNATION, MAX_FRAME)
         }
     });
     let (client, driver) = Client::<Queries>::connect_cancellable(
@@ -1536,7 +1663,11 @@ async fn a_search_past_its_deadline_is_unanswered_and_the_next_answered() {
 fn entries_without_docs_are_passed_over_and_not_counted() {
     let lines: &[&str] = &["alpha0", "meta", "alpha1", "meta", "meta", "alpha2", "meta"];
     let mut readers = readers(&[("a", lines)], true);
-    let mut worker = Worker::new(&mut readers, &PlainSeal);
+    let mut worker = Worker::new(
+        &mut readers,
+        &PlainSeal,
+        std::sync::Arc::new(taipe_ipc::SystemClock),
+    );
     let a1 = hit(&mut worker, "alpha1");
     let shown = worker.show(show(a1, 1, 1)).unwrap();
     assert_eq!(texts(&shown), ["alpha0", "alpha1", "alpha2"]);
@@ -1552,7 +1683,11 @@ fn context_stops_where_the_index_has_not_reached() {
     );
     let index = index_of(&log, Lsn(2));
     let mut readers = worker_over(log, Some(index));
-    let mut worker = Worker::new(&mut readers, &PlainSeal);
+    let mut worker = Worker::new(
+        &mut readers,
+        &PlainSeal,
+        std::sync::Arc::new(taipe_ipc::SystemClock),
+    );
     let a1 = hit(&mut worker, "alpha1");
     let shown = worker.show(show(a1, 3, 3)).unwrap();
     assert_eq!(texts(&shown), ["alpha0", "alpha1"]);
@@ -1568,7 +1703,11 @@ fn paging_through_a_long_entry_reads_it_whole() {
     fill(&mut log, &[("a", &lines)]);
     let named = reference(&log, 2);
     let mut readers = indexed(log);
-    let mut worker = Worker::new(&mut readers, &PlainSeal);
+    let mut worker = Worker::new(
+        &mut readers,
+        &PlainSeal,
+        std::sync::Arc::new(taipe_ipc::SystemClock),
+    );
 
     let mut read = String::new();
     let mut from = None;
@@ -1606,7 +1745,11 @@ fn context_entries_are_cut_to_their_share() {
     let mut log = MemoryLog::new(TOPIC);
     fill(&mut log, &[("a", &lines)]);
     let mut readers = indexed(log);
-    let mut worker = Worker::new(&mut readers, &PlainSeal);
+    let mut worker = Worker::new(
+        &mut readers,
+        &PlainSeal,
+        std::sync::Arc::new(taipe_ipc::SystemClock),
+    );
     let alpha = hit(&mut worker, "alpha");
     let shown = worker.show(show(alpha, 1, 1)).unwrap();
     let counted_for_entry_and_doc = 128 + 128;
@@ -1630,7 +1773,11 @@ fn context_entries_are_cut_to_their_share() {
 #[test]
 fn show_refuses_a_place_outside_the_entrys_text() {
     let mut readers = readers(&[("a", &["héllo"])], true);
-    let mut worker = Worker::new(&mut readers, &PlainSeal);
+    let mut worker = Worker::new(
+        &mut readers,
+        &PlainSeal,
+        std::sync::Arc::new(taipe_ipc::SystemClock),
+    );
     let named = hit(&mut worker, "héllo");
     for (doc, offset) in [(1, 0), (0, 2), (0, 6), (0, 7)] {
         let refused = worker.show(Showing {
@@ -1693,7 +1840,11 @@ fn an_answer_counts_its_texts_and_names_against_its_sizes_and_nothing_else() {
     indexer.recover(&log, &mut index).unwrap();
     while let Step::Indexed(_) = indexer.step(&log, &mut index, Watch::NONE).unwrap() {}
     let mut readers = worker_over(log, Some(index));
-    let mut worker = Worker::new(&mut readers, &PlainSeal);
+    let mut worker = Worker::new(
+        &mut readers,
+        &PlainSeal,
+        std::sync::Arc::new(taipe_ipc::SystemClock),
+    );
     let counted_for_entry_and_doc = 128 + 128;
     let mut budget = SHOW_BYTES - 64 - ENTRY_BYTES;
     let mut context = Vec::new();
@@ -1770,16 +1921,24 @@ fn the_largest_show_fits_one_message() {
     indexer.recover(&log, &mut index).unwrap();
     while let Step::Indexed(_) = indexer.step(&log, &mut index, Watch::NONE).unwrap() {}
     let mut readers = worker_over(log, Some(index));
-    let shown = Worker::new(&mut readers, &PlainSeal)
-        .show(show(named, MAX_CONTEXT, MAX_CONTEXT))
-        .unwrap();
+    let shown = Worker::new(
+        &mut readers,
+        &PlainSeal,
+        std::sync::Arc::new(taipe_ipc::SystemClock),
+    )
+    .show(show(named, MAX_CONTEXT, MAX_CONTEXT))
+    .unwrap();
     assert!(shown.entries.len() > 1);
 }
 
 #[test]
 fn a_cursor_of_another_order_is_refused() {
     let mut readers = readers(STREAMS, true);
-    let mut worker = Worker::new(&mut readers, &PlainSeal);
+    let mut worker = Worker::new(
+        &mut readers,
+        &PlainSeal,
+        std::sync::Arc::new(taipe_ipc::SystemClock),
+    );
     let newest = Query {
         order: taipe_core::search::Order::Newest,
         limit: 1,
@@ -1834,7 +1993,11 @@ fn denied_search(terms: &[&str]) -> Deny {
 #[test]
 fn a_search_its_acl_server_denied_is_answered_denied_under_its_connections_response_key() {
     let mut readers = readers(STREAMS, true);
-    let mut worker = Worker::new(&mut readers, &PlainSeal);
+    let mut worker = Worker::new(
+        &mut readers,
+        &PlainSeal,
+        std::sync::Arc::new(taipe_ipc::SystemClock),
+    );
     let deny = denied_search(&["alpha5"]);
     let hash = deny.denied.voucher.hash;
     let denied = worker
@@ -1850,7 +2013,11 @@ fn a_search_its_acl_server_denied_is_answered_denied_under_its_connections_respo
 #[test]
 fn a_denial_whose_request_or_voucher_was_altered_gets_no_answer() {
     let mut readers = readers(STREAMS, true);
-    let mut worker = Worker::new(&mut readers, &PlainSeal);
+    let mut worker = Worker::new(
+        &mut readers,
+        &PlainSeal,
+        std::sync::Arc::new(taipe_ipc::SystemClock),
+    );
     let mut altered_bytes = denied_search(&["alpha5"]);
     let mut bytes = altered_bytes.denied.bytes.to_vec();
     *bytes.last_mut().unwrap() ^= 1;
@@ -1950,7 +2117,11 @@ fn an_answer_past_what_a_message_holds_is_unavailable_and_reported_as_an_error()
     fill(&mut log, STREAMS);
     let index = GrepSearch::new(index_of(&log, Lsn::MAX));
     let mut swollen = Swollen { log, index };
-    let mut worker = Worker::new(&mut swollen, &PlainSeal);
+    let mut worker = Worker::new(
+        &mut swollen,
+        &PlainSeal,
+        std::sync::Arc::new(taipe_ipc::SystemClock),
+    );
     let log = Log::start();
     let searched = worker
         .serving(&KEYS)
@@ -2017,7 +2188,11 @@ fn alpha_readers() -> MemoryReaders {
 fn the_worker_seals_each_cursor_under_a_fresh_nonce_and_opens_its_own() {
     let mut readers = alpha_readers();
     let seal = worker_seal(9, false);
-    let mut worker = Worker::new(&mut readers, &seal);
+    let mut worker = Worker::new(
+        &mut readers,
+        &seal,
+        std::sync::Arc::new(taipe_ipc::SystemClock),
+    );
     let first = worker.search(alphas(None), &Interrupt::NEVER).unwrap();
     let again = worker.search(alphas(None), &Interrupt::NEVER).unwrap();
     let (first, again) = (first.next.unwrap(), again.next.unwrap());
@@ -2035,13 +2210,21 @@ fn the_worker_seals_each_cursor_under_a_fresh_nonce_and_opens_its_own() {
 fn an_edited_cursor_and_one_from_before_a_restart_are_stale() {
     let mut readers = alpha_readers();
     let before = worker_seal(8, false);
-    let old = Worker::new(&mut readers, &before)
-        .search(alphas(None), &Interrupt::NEVER)
-        .unwrap()
-        .next
-        .unwrap();
+    let old = Worker::new(
+        &mut readers,
+        &before,
+        std::sync::Arc::new(taipe_ipc::SystemClock),
+    )
+    .search(alphas(None), &Interrupt::NEVER)
+    .unwrap()
+    .next
+    .unwrap();
     let seal = worker_seal(9, false);
-    let mut worker = Worker::new(&mut readers, &seal);
+    let mut worker = Worker::new(
+        &mut readers,
+        &seal,
+        std::sync::Arc::new(taipe_ipc::SystemClock),
+    );
     let next = worker
         .search(alphas(None), &Interrupt::NEVER)
         .unwrap()
@@ -2061,7 +2244,11 @@ fn an_edited_cursor_and_one_from_before_a_restart_are_stale() {
 fn a_search_whose_cursor_cannot_be_sealed_is_unavailable() {
     let mut readers = alpha_readers();
     let seal = worker_seal(9, true);
-    let mut worker = Worker::new(&mut readers, &seal);
+    let mut worker = Worker::new(
+        &mut readers,
+        &seal,
+        std::sync::Arc::new(taipe_ipc::SystemClock),
+    );
     assert_eq!(
         worker.search(alphas(None), &Interrupt::NEVER),
         Err(Failure::Unavailable)
@@ -2080,7 +2267,11 @@ fn a_search_whose_cursor_cannot_be_sealed_is_unavailable() {
 fn a_search_with_a_cursor_and_a_time_range_is_invalid() {
     let mut readers = alpha_readers();
     let seal = worker_seal(9, false);
-    let mut worker = Worker::new(&mut readers, &seal);
+    let mut worker = Worker::new(
+        &mut readers,
+        &seal,
+        std::sync::Arc::new(taipe_ipc::SystemClock),
+    );
     let next = worker.search(alphas(None), &Interrupt::NEVER).unwrap().next;
     let mut both = alphas(next);
     both.query.filter.time = Some(Timestamp(0)..Timestamp(1));
@@ -2124,16 +2315,20 @@ fn an_ambiguous_session_on_a_later_page_flags_the_cursors_session_under_the_work
     };
     let before = log();
     let mut earlier = worker_over(log(), Some(index_of(&before, Lsn(3))));
-    let next = Worker::new(&mut earlier, &seal)
-        .search(
-            Searching {
-                query: base.query.clone(),
-                ..base
-            },
-            &Interrupt::NEVER,
-        )
-        .unwrap()
-        .next;
+    let next = Worker::new(
+        &mut earlier,
+        &seal,
+        std::sync::Arc::new(taipe_ipc::SystemClock),
+    )
+    .search(
+        Searching {
+            query: base.query.clone(),
+            ..base
+        },
+        &Interrupt::NEVER,
+    )
+    .unwrap()
+    .next;
     let mut readers = readers(&[("a", &lines)], true);
     let later = Searching {
         topic: TOPIC,
@@ -2144,7 +2339,12 @@ fn an_ambiguous_session_on_a_later_page_flags_the_cursors_session_under_the_work
     };
     let Err(Failure::Ambiguous {
         input, candidates, ..
-    }) = Worker::new(&mut readers, &seal).search(later, &Interrupt::NEVER)
+    }) = Worker::new(
+        &mut readers,
+        &seal,
+        std::sync::Arc::new(taipe_ipc::SystemClock),
+    )
+    .search(later, &Interrupt::NEVER)
     else {
         panic!("the pair's first digit is ambiguous");
     };

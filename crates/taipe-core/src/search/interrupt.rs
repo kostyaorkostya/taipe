@@ -1,62 +1,35 @@
 use std::fmt;
 use std::sync::Arc;
-use std::time::Instant;
 
 use super::SearchError;
 
-/// When a search is to stop before it finishes: once its deadline passes or
-/// once it is cancelled. Cloning it shares the cancellation.
+/// When a search is to stop before it finishes: once any of its conditions
+/// holds, such as a deadline passing by its caller's clock or the search
+/// being cancelled. Cloning it shares the conditions.
 #[derive(Clone)]
 pub struct Interrupt {
-    deadline: Option<Instant>,
-    cancelled: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    stops: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl Interrupt {
     /// Never stops a search.
-    pub const NEVER: Self = Self {
-        deadline: None,
-        cancelled: None,
-    };
+    pub const NEVER: Self = Self { stops: None };
 
-    /// Stops a search once `deadline` passes, if there is one.
+    /// Also stops a search once `stops` returns `true`. It is asked from the
+    /// searching thread, often: once per doc a search considers.
     #[must_use]
-    pub fn new(deadline: Option<Instant>) -> Self {
-        Self {
-            deadline,
-            cancelled: None,
-        }
-    }
-
-    /// Also stops a search once `deadline` passes.
-    #[must_use]
-    pub fn or_by(self, deadline: Instant) -> Self {
-        Self {
-            deadline: Some(self.deadline.map_or(deadline, |own| own.min(deadline))),
-            cancelled: self.cancelled,
-        }
-    }
-
-    /// Also stops a search once `cancelled` returns `true`. It is asked from
-    /// the searching thread, often: once per doc a search considers.
-    #[must_use]
-    pub fn or_when(self, cancelled: impl Fn() -> bool + Send + Sync + 'static) -> Self {
-        let cancelled: Arc<dyn Fn() -> bool + Send + Sync> = match self.cancelled {
-            None => Arc::new(cancelled),
-            Some(earlier) => Arc::new(move || earlier() || cancelled()),
+    pub fn or_when(self, stops: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        let stops: Arc<dyn Fn() -> bool + Send + Sync> = match self.stops {
+            None => Arc::new(stops),
+            Some(earlier) => Arc::new(move || earlier() || stops()),
         };
-        Self {
-            deadline: self.deadline,
-            cancelled: Some(cancelled),
-        }
+        Self { stops: Some(stops) }
     }
 
-    /// Returns whether the deadline has passed or the search is cancelled.
+    /// Returns whether one of its conditions holds.
     #[must_use]
     pub fn interrupted(&self) -> bool {
-        self.deadline
-            .is_some_and(|deadline| Instant::now() >= deadline)
-            || self.cancelled.as_ref().is_some_and(|cancelled| cancelled())
+        self.stops.as_ref().is_some_and(|stops| stops())
     }
 
     /// # Errors
@@ -74,8 +47,7 @@ impl Interrupt {
 impl fmt::Debug for Interrupt {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Interrupt")
-            .field("deadline", &self.deadline)
-            .field("cancellable", &self.cancelled.is_some())
+            .field("stoppable", &self.stops.is_some())
             .finish()
     }
 }
@@ -84,43 +56,32 @@ impl fmt::Debug for Interrupt {
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::{Duration, Instant};
 
     use super::Interrupt;
     use crate::search::SearchError;
 
     #[test]
-    fn never_and_a_future_deadline_do_not_interrupt() {
+    fn never_and_a_condition_that_does_not_hold_do_not_interrupt() {
         assert!(Interrupt::NEVER.check().is_ok());
-        let later = Instant::now() + Duration::from_secs(3600);
-        assert!(!Interrupt::new(Some(later)).interrupted());
-        assert!(!Interrupt::new(None).or_when(|| false).interrupted());
+        assert!(!Interrupt::NEVER.or_when(|| false).interrupted());
     }
 
     #[test]
-    fn a_passed_deadline_interrupts() {
-        assert!(matches!(
-            Interrupt::new(Some(Instant::now())).check(),
-            Err(SearchError::Interrupted)
-        ));
-    }
-
-    #[test]
-    fn the_earlier_of_two_deadlines_interrupts_and_a_cancellation_is_kept() {
-        let (now, later) = (Instant::now(), Instant::now() + Duration::from_secs(3600));
+    fn a_condition_that_holds_interrupts_whatever_the_others_say() {
         for interrupt in [
-            Interrupt::new(Some(now)).or_by(later),
-            Interrupt::new(Some(later)).or_by(now),
-            Interrupt::NEVER.or_by(now),
+            Interrupt::NEVER.or_when(|| true),
+            Interrupt::NEVER.or_when(|| true).or_when(|| false),
+            Interrupt::NEVER.or_when(|| false).or_when(|| true),
         ] {
-            assert!(interrupt.interrupted(), "{interrupt:?}");
+            assert!(
+                matches!(interrupt.check(), Err(SearchError::Interrupted)),
+                "{interrupt:?}"
+            );
         }
-        assert!(!Interrupt::new(Some(later)).or_by(later).interrupted());
-        assert!(Interrupt::NEVER.or_when(|| true).or_by(later).interrupted());
     }
 
     #[test]
-    fn every_cancellation_counts_and_clones_share_them() {
+    fn every_condition_counts_and_clones_share_them() {
         let flag = Arc::new(AtomicBool::new(false));
         let watched = Arc::clone(&flag);
         let interrupt = Interrupt::NEVER
