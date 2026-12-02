@@ -1,4 +1,6 @@
-use std::time::Instant;
+// std's Instant on wasm32-unknown-unknown cannot be made at all, so no
+// browser clock could implement Clock; elsewhere this is std's.
+use web_time::Instant;
 
 /// Tells the time.
 pub trait Clock {
