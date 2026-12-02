@@ -1099,4 +1099,125 @@ mod tests {
         assert_eq!(texts(&upload), ["a\n"]);
         assert_eq!(upload.finished, 2, "one replaced, then the stop's");
     }
+
+    struct Stepped(std::cell::Cell<Instant>);
+
+    impl Stepped {
+        fn new() -> Self {
+            Self(std::cell::Cell::new(Instant::now()))
+        }
+
+        fn advance(&self, by: Duration) {
+            self.0.set(self.0.get() + by);
+        }
+    }
+
+    impl Clock for Stepped {
+        fn now(&self) -> Instant {
+            self.0.get()
+        }
+
+        fn wall(&self) -> jiff::Timestamp {
+            jiff::Timestamp::UNIX_EPOCH
+        }
+    }
+
+    async fn answer_next(ingestion: &mut Ingestion<'_>) {
+        let answer = ingestion.upload.answer().await.unwrap();
+        ingestion.answered(answer);
+    }
+
+    #[compio::test]
+    async fn a_busy_server_is_sent_nothing_until_its_wait_has_passed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(dir.path().join("s.jsonl"), "a\n").unwrap();
+        let mut upload = MemoryUpload::new(limits());
+        upload.fault(Fault::Busy(Duration::from_millis(10)));
+        let clock = Stepped::new();
+        let mut ingestion = Ingestion::new(&mut upload, &clock);
+        ingestion.offer(lines(dir.path(), "s.jsonl"));
+        ingestion.pump().unwrap();
+        answer_next(&mut ingestion).await;
+        ingestion.pump().unwrap();
+        assert!(ingestion.in_flight.is_empty());
+        clock.advance(Duration::from_millis(9));
+        ingestion.pump().unwrap();
+        assert!(ingestion.in_flight.is_empty());
+        clock.advance(Duration::from_millis(1));
+        ingestion.pump().unwrap();
+        assert_eq!(ingestion.in_flight.len(), 1);
+    }
+
+    #[compio::test]
+    async fn no_more_requests_are_sent_than_the_window_holds() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (changes, _) = several(dir.path(), 3);
+        let mut upload = MemoryUpload::new(Limits::new(MIN_LINE_CEILING, 2).unwrap());
+        let clock = Stepped::new();
+        let mut ingestion = Ingestion::new(&mut upload, &clock);
+        ingestion.offer(changes);
+        ingestion.pump().unwrap();
+        assert_eq!(ingestion.in_flight.len(), 2);
+    }
+
+    #[compio::test]
+    async fn no_request_is_sent_at_the_last_start() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (changes, _) = several(dir.path(), 2);
+        let mut upload = MemoryUpload::new(Limits::new(MIN_LINE_CEILING, 1).unwrap());
+        let clock = Stepped::new();
+        upload.last_start_at(clock.now() + Duration::from_millis(10));
+        let mut ingestion = Ingestion::new(&mut upload, &clock);
+        ingestion.offer(changes);
+        ingestion.pump().unwrap();
+        answer_next(&mut ingestion).await;
+        clock.advance(Duration::from_millis(10));
+        ingestion.pump().unwrap();
+        assert!(ingestion.in_flight.is_empty());
+    }
+
+    #[compio::test]
+    async fn what_is_written_to_a_stream_unoffered_is_not_sent() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("s.jsonl");
+        fs::write(&path, "a\n").unwrap();
+        let mut upload = MemoryUpload::new(limits());
+        let clock = Stepped::new();
+        let mut ingestion = Ingestion::new(&mut upload, &clock);
+        ingestion.offer(lines(dir.path(), "s.jsonl"));
+        ingestion.pump().unwrap();
+        answer_next(&mut ingestion).await;
+        ingestion.pump().unwrap();
+        append(&path, "b\n");
+        answer_next(&mut ingestion).await;
+        ingestion.pump().unwrap();
+        assert!(ingestion.in_flight.is_empty());
+        drop(ingestion);
+        assert_eq!(texts(&upload), ["a\n"]);
+    }
+
+    #[compio::test]
+    async fn a_stream_held_at_a_nul_is_read_again_only_once_its_wait_has_passed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(dir.path().join("s.jsonl"), "b\0\n").unwrap();
+        let mut upload = MemoryUpload::new(limits());
+        let clock = Stepped::new();
+        let mut ingestion = Ingestion::new(&mut upload, &clock);
+        ingestion.nul_wait = Duration::from_millis(10);
+        ingestion.offer(lines(dir.path(), "s.jsonl"));
+        ingestion.pump().unwrap();
+        answer_next(&mut ingestion).await;
+        ingestion.pump().unwrap();
+        let path = Bytes::from("claude/s.jsonl");
+        let tries = |ingestion: &Ingestion<'_>| ingestion.streams[&path].nul.tries;
+        assert_eq!(tries(&ingestion), 1);
+        clock.advance(Duration::from_millis(9));
+        ingestion.wake();
+        ingestion.pump().unwrap();
+        assert_eq!(tries(&ingestion), 1);
+        clock.advance(Duration::from_millis(1));
+        ingestion.wake();
+        ingestion.pump().unwrap();
+        assert_eq!(tries(&ingestion), 2);
+    }
 }
