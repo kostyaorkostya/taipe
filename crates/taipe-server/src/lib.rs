@@ -149,6 +149,8 @@ pub struct IndexerConfig {
     pub data: PathBuf,
     pub checkpoints: Checkpoints,
     pub indexer: indexer::Config,
+    /// The ingest front's, which bounds the text of every doc.
+    pub line_ceiling: u64,
 }
 
 #[derive(Debug)]
@@ -158,6 +160,8 @@ pub struct VerifierConfig {
     pub verifier: verifier::Config,
     /// The indexer's, so the verifier fits the indexer's memory floor.
     pub batch: ReadLimit,
+    /// The ingest front's, which bounds the text of every doc.
+    pub line_ceiling: u64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -534,7 +538,7 @@ pub fn indexer(
     indexer::run(
         &config.indexer,
         &mut topics,
-        taipe_parsers::parsers(),
+        taipe_parsers::parsers(config.line_ceiling),
         watchdog,
         stop,
         clock,
@@ -555,7 +559,7 @@ pub fn verifier(
         &config.verifier,
         config.batch,
         &mut topics,
-        taipe_parsers::parsers(),
+        taipe_parsers::parsers(config.line_ceiling),
         progress,
         crashed,
         stop,

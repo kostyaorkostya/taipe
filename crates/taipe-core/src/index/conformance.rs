@@ -90,9 +90,13 @@ macro_rules! index_conformance {
     };
 }
 
+/// The line ceiling of [`HEADER`] and of [`words`].
+pub const LINE_CEILING: u64 = 1 << 20;
+
 pub const HEADER: Header = Header {
     topic: TopicId([7; 16]),
     parsers: 1,
+    line_ceiling: LINE_CEILING,
 };
 
 fn chain(lsn: u64) -> Digest {
@@ -638,6 +642,7 @@ pub fn reset_empties_the_index(index: &mut dyn IndexWrite) {
     let header = Header {
         topic: TopicId([8; 16]),
         parsers: 2,
+        line_ceiling: LINE_CEILING,
     };
     index.reset(header).unwrap();
     assert_eq!(index.header().unwrap(), Some(header));
@@ -1560,7 +1565,7 @@ pub const WORDS_TOPIC: TopicId = TopicId([1; 16]);
 
 #[must_use]
 pub fn words() -> Parsers {
-    Parsers::new(1).with(Harness::from("words"), Box::new(Words))
+    Parsers::new(1, LINE_CEILING).with(Harness::from("words"), Box::new(Words))
 }
 
 /// Returns the log of [`WORDS_TOPIC`] with each of `lines` as a generation
@@ -1596,6 +1601,7 @@ pub fn holding(log: &MemoryLog, docs: &[Parsed]) -> MemoryIndex {
         .reset(Header {
             topic: WORDS_TOPIC,
             parsers: 1,
+            line_ceiling: LINE_CEILING,
         })
         .unwrap();
     let entries = log.read(Lsn(1), ReadLimit::UNLIMITED).unwrap();

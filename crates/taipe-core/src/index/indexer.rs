@@ -1,5 +1,5 @@
 use super::watch::skipped;
-use super::{Batch, Bump, Checkpoint, Header, IndexWrite, Parsers, Watch};
+use super::{Batch, Bump, Checkpoint, IndexWrite, Parsers, Watch};
 use crate::log::{LogRead, Lsn, ReadLimit, StorageError};
 
 /// Folds a topic's log into an index, one batch of entries per [`step`],
@@ -61,10 +61,7 @@ impl Indexer {
         log: &dyn LogRead,
         index: &mut dyn IndexWrite,
     ) -> Result<Recovery, IndexError> {
-        let header = Header {
-            topic: log.topic(),
-            parsers: self.parsers.version(),
-        };
+        let header = self.parsers.header(log.topic());
         let reset = |index: &mut dyn IndexWrite| {
             index.reset(header)?;
             Ok(Recovery::Reset)
@@ -170,7 +167,7 @@ mod tests {
 
     fn indexer(version: u32, batch: usize) -> Indexer {
         Indexer::new(
-            Parsers::new(version).with(words(), Box::new(Words)),
+            Parsers::new(version, 1 << 20).with(words(), Box::new(Words)),
             ReadLimit::entries(batch),
         )
     }
@@ -254,7 +251,7 @@ mod tests {
         let log = log_of(&LINES);
         let line = LINES[0].len() as u64 + 1;
         let indexer = Indexer::new(
-            Parsers::new(1).with(words(), Box::new(Words)),
+            Parsers::new(1, 1 << 20).with(words(), Box::new(Words)),
             ReadLimit {
                 entries: usize::MAX,
                 bytes: 2 * line,
@@ -436,6 +433,20 @@ mod tests {
             indexer(2, 2).recover(&log, &mut index).unwrap(),
             Recovery::Reset
         );
+    }
+
+    #[test]
+    fn resets_for_another_line_ceiling() {
+        let log = log_of(&LINES);
+        let mut index = built(&indexer(1, 2), &log);
+        let lower = Indexer::new(
+            Parsers::new(1, 4352).with(words(), Box::new(Words)),
+            ReadLimit::entries(2),
+        );
+
+        assert_eq!(lower.recover(&log, &mut index).unwrap(), Recovery::Reset);
+        assert_eq!(index.header().unwrap().unwrap().line_ceiling, 4352);
+        assert_eq!(index.position().unwrap().lsn, Lsn(0));
     }
 
     #[test]

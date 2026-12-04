@@ -27,7 +27,7 @@ fn log_of(topic: TopicId, lines: &[&str]) -> MemoryLog {
 
 fn indexer(batch: usize) -> Indexer {
     Indexer::new(
-        Parsers::new(1).with(Harness::from("lines"), Box::new(Lines)),
+        Parsers::new(1, 1 << 20).with(Harness::from("lines"), Box::new(Lines)),
         ReadLimit::entries(batch),
     )
 }

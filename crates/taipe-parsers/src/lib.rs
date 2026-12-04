@@ -26,8 +26,8 @@ pub const VERSION: u32 = 2;
 
 pub const CLAUDE_CODE: &str = "claude-code";
 
-/// Every harness's parser.
+/// Every harness's parser, under `line_ceiling`.
 #[must_use]
-pub fn parsers() -> Parsers {
-    Parsers::new(VERSION).with(Harness::from(CLAUDE_CODE), Box::new(ClaudeCode))
+pub fn parsers(line_ceiling: u64) -> Parsers {
+    Parsers::new(VERSION, line_ceiling).with(Harness::from(CLAUDE_CODE), Box::new(ClaudeCode))
 }

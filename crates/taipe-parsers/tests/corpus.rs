@@ -56,7 +56,7 @@ fn every_line_parses_within_limits() {
         eprintln!("TAIPE_CORPUS not set; skipping");
         return;
     };
-    let parsers = taipe_parsers::parsers();
+    let parsers = taipe_parsers::parsers(1 << 20);
     let mut files = Vec::new();
     for dir in dirs.split(':') {
         jsonl_files(Path::new(dir), &mut files);

@@ -15,7 +15,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
-use taipe_core::index::{Batch, Bump, Header, IndexRead, IndexWrite, Parsers};
+use taipe_core::index::{Batch, Bump, IndexRead, IndexWrite, Parsers};
 use taipe_core::log::conformance::{push, stream};
 use taipe_core::log::{Digest, Entry, IdentityId, Kept, LogRead, Lsn, ReadLimit, StreamId};
 use taipe_sqlite::{SqliteIndex, SqliteLog, SqliteReader};
@@ -161,14 +161,9 @@ pub fn parse_all(parsers: &Parsers, entries: &[Entry]) -> usize {
     docs
 }
 
-/// Empties `index` for `log`'s topic.
-pub fn reset(log: &SqliteReader, index: &mut SqliteIndex) {
-    index
-        .reset(Header {
-            topic: log.topic(),
-            parsers: taipe_parsers::VERSION,
-        })
-        .unwrap();
+/// Empties `index` for `log`'s topic, as built by `parsers`.
+pub fn reset(parsers: &Parsers, log: &SqliteReader, index: &mut SqliteIndex) {
+    index.reset(parsers.header(log.topic())).unwrap();
 }
 
 /// Indexes all of `log` into `index` as the indexer does, batch by batch,

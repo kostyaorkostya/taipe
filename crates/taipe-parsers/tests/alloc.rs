@@ -82,7 +82,7 @@ fn allocations_per_doc() {
         None => dhat::Profiler::builder().testing().build(),
     };
     let entries = entries(&dirs);
-    let parsers = taipe_parsers::parsers();
+    let parsers = taipe_parsers::parsers(1 << 20);
 
     let before = dhat::HeapStats::get();
     let mut docs = 0u64;

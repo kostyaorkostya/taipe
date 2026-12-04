@@ -173,7 +173,7 @@ mod tests {
 
     fn index(data: &TempDir) {
         let indexer = Indexer::new(
-            Parsers::new(1).with(Harness::from("lines"), Box::new(Lines)),
+            Parsers::new(1, 1 << 20).with(Harness::from("lines"), Box::new(Lines)),
             ReadLimit::entries(16),
         );
         let log = SqliteReader::open(log_path(data.path(), TOPIC)).unwrap();
@@ -202,7 +202,7 @@ mod tests {
     #[test]
     fn a_read_only_index_checks_out_against_its_log() {
         let data = TempDir::new().unwrap();
-        let words = || Parsers::new(1).with(Harness::from("words"), Box::new(Words));
+        let words = || Parsers::new(1, 1 << 20).with(Harness::from("words"), Box::new(Words));
         let lines: Vec<String> = [
             "k1@s/a call x Bash run",
             "k2@s output x - ran",
@@ -285,7 +285,7 @@ mod tests {
         let writer = SqliteIndex::open(index_path(data.path(), TOPIC)).unwrap();
         let reader = SqliteIndexReader::open(index_path(data.path(), TOPIC)).unwrap();
         let verifier = Verifier::new(
-            Parsers::new(1).with(Harness::from("lines"), Box::new(Lines)),
+            Parsers::new(1, 1 << 20).with(Harness::from("lines"), Box::new(Lines)),
             ReadLimit::UNLIMITED,
         );
         assert_eq!(verifier.rows(&reader).unwrap(), []);
@@ -438,6 +438,7 @@ mod tests {
             .reset(Header {
                 topic: TopicId([2; 16]),
                 parsers: 1,
+                line_ceiling: 1 << 20,
             })
             .unwrap();
 

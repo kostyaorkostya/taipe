@@ -123,7 +123,10 @@ impl Pass<'_> {
                     info!(?topic, upto = upto.0, findings, "verified the index");
                 }
                 Some(Ok(None)) => {
-                    info!(?topic, "the index awaits its rebuild for other parsers");
+                    info!(
+                        ?topic,
+                        "the index awaits its rebuild for other parsers or another line ceiling"
+                    );
                 }
                 Some(Err(error)) => warn!(?topic, %error, "cannot verify the index"),
             }
@@ -159,8 +162,10 @@ impl Pass<'_> {
         index: &dyn IndexRead,
         beat: &dyn Heartbeat,
     ) -> Result<Option<(Lsn, usize)>, StorageError> {
-        let built_by = index.header()?.map(|header| header.parsers);
-        if built_by != Some(self.verifier.version()) {
+        if !index
+            .header()?
+            .is_some_and(|header| self.verifier.checks(&header))
+        {
             return Ok(None);
         }
         let position = index.position()?.lsn;
@@ -588,6 +593,7 @@ mod tests {
         off.reset(Header {
             topic: TOPIC,
             parsers: 1,
+            line_ceiling: 1 << 20,
         })
         .unwrap();
         let docs = [doc(1, 0, "k1", "one").of("s", None)];
@@ -612,6 +618,7 @@ mod tests {
         off.reset(Header {
             topic: TOPIC,
             parsers: 1,
+            line_ceiling: 1 << 20,
         })
         .unwrap();
         let docs = [
@@ -854,11 +861,13 @@ mod tests {
             .reset(Header {
                 topic: TOPIC,
                 parsers: 2,
+                line_ceiling: 1 << 20,
             })
             .unwrap();
         let reports = over(Fake::holding(&log, &rebuilt));
         assert!(
-            reports.contains("the index awaits its rebuild for other parsers"),
+            reports
+                .contains("the index awaits its rebuild for other parsers or another line ceiling"),
             "{reports}"
         );
 
@@ -897,6 +906,7 @@ mod tests {
         off.reset(Header {
             topic: TOPIC,
             parsers: 1,
+            line_ceiling: 1 << 20,
         })
         .unwrap();
         let docs = [
@@ -924,6 +934,7 @@ mod tests {
             .reset(Header {
                 topic: TOPIC,
                 parsers: 2,
+                line_ceiling: 1 << 20,
             })
             .unwrap();
         let progress = Progress::default();
@@ -936,12 +947,40 @@ mod tests {
     }
 
     #[test]
+    fn an_index_under_another_line_ceiling_awaits_its_rebuild() {
+        let log = log_of(&LINES);
+        let progress = Progress::default();
+        let beat = TopicBeat {
+            topic: TOPIC,
+            watchdog: &progress,
+        };
+        let own = built(&log, &Skips::NONE);
+        assert!(
+            pass(None)
+                .index(TOPIC, &log, &own, &beat)
+                .unwrap()
+                .is_some()
+        );
+        let mut other = built(&log, &Skips::NONE);
+        other
+            .reset(Header {
+                line_ceiling: 4352,
+                ..own.header().unwrap().unwrap()
+            })
+            .unwrap();
+        let parsed = progress.parsed().len();
+        assert_eq!(pass(None).index(TOPIC, &log, &other, &beat).unwrap(), None);
+        assert_eq!(progress.parsed().len(), parsed);
+    }
+
+    #[test]
     fn checkpoints_off_the_logs_chain_end_the_index_at_the_first() {
         let log = log_of(&["k1 other - - one", "k2 other - - two"]);
         let mut off = MemoryIndex::new();
         off.reset(Header {
             topic: TOPIC,
             parsers: 1,
+            line_ceiling: 1 << 20,
         })
         .unwrap();
         apply(

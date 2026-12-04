@@ -109,7 +109,7 @@ fn fill(log: &mut dyn LogWrite, streams: &[(&str, &[&str])]) {
 fn index_of(log: &dyn LogRead, upto: Lsn) -> MemoryIndex {
     let mut index = MemoryIndex::new();
     let indexer = Indexer::new(
-        Parsers::new(1).with(Harness::from("lines"), Box::new(Text)),
+        Parsers::new(1, 1 << 20).with(Harness::from("lines"), Box::new(Text)),
         ReadLimit::entries(1),
     );
     indexer.recover(log, &mut index).unwrap();
@@ -1225,6 +1225,7 @@ fn an_index_of_another_topic_refuses_search_and_show() {
         .reset(Header {
             topic: OTHER,
             parsers: 1,
+            line_ceiling: 1 << 20,
         })
         .unwrap();
     let alpha5 = reference(&log, 6);
@@ -1839,7 +1840,7 @@ fn an_answer_counts_its_texts_and_names_against_its_sizes_and_nothing_else() {
     let named = reference(&log, 1)[..8].to_owned();
     let mut index = MemoryIndex::new();
     let indexer = Indexer::new(
-        Parsers::new(1).with(Harness::from("called"), Box::new(Called)),
+        Parsers::new(1, 1 << 20).with(Harness::from("called"), Box::new(Called)),
         ReadLimit::entries(4),
     );
     indexer.recover(&log, &mut index).unwrap();
@@ -1920,7 +1921,7 @@ fn the_largest_show_fits_one_message() {
     let named = reference(&log, 11);
     let mut index = MemoryIndex::new();
     let indexer = Indexer::new(
-        Parsers::new(1).with(Harness::from("many"), Box::new(Many)),
+        Parsers::new(1, 1 << 20).with(Harness::from("many"), Box::new(Many)),
         ReadLimit::entries(4),
     );
     indexer.recover(&log, &mut index).unwrap();

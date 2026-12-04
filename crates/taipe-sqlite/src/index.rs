@@ -93,7 +93,8 @@ const SCHEMA: Schema = Schema::new(
         "
 CREATE TABLE header (
     topic BLOB NOT NULL CHECK (length(topic) = 16),
-    parsers INTEGER NOT NULL
+    parsers INTEGER NOT NULL,
+    line_ceiling INTEGER NOT NULL
 ) STRICT;
 
 CREATE TABLE checkpoints (
@@ -321,12 +322,17 @@ impl IndexDb {
     fn header(&self) -> Result<Option<Header>> {
         Ok(self
             .conn
-            .query_row("SELECT topic, parsers FROM header", [], |row| {
-                Ok(Header {
-                    topic: TopicId(row.get("topic")?),
-                    parsers: row.get("parsers")?,
-                })
-            })
+            .query_row(
+                "SELECT topic, parsers, line_ceiling FROM header",
+                [],
+                |row| {
+                    Ok(Header {
+                        topic: TopicId(row.get("topic")?),
+                        parsers: row.get("parsers")?,
+                        line_ceiling: row.get("line_ceiling")?,
+                    })
+                },
+            )
             .optional()?)
     }
 
@@ -974,8 +980,13 @@ impl<'c> IndexTx<'c> {
              DELETE FROM header;",
         )?;
         self.0.execute(
-            "INSERT INTO header (topic, parsers) VALUES (:topic, :parsers)",
-            named_params! { ":topic": header.topic.0, ":parsers": header.parsers },
+            "INSERT INTO header (topic, parsers, line_ceiling)
+             VALUES (:topic, :parsers, :line_ceiling)",
+            named_params! {
+                ":topic": header.topic.0,
+                ":parsers": header.parsers,
+                ":line_ceiling": header.line_ceiling,
+            },
         )?;
         self.0.execute(
             "INSERT INTO checkpoints (lsn, topic_chain) VALUES (0, :seed)",
@@ -1743,7 +1754,7 @@ mod tests {
         append(&mut log, "b", &["one", "three"]);
         let indexer = || {
             Indexer::new(
-                Parsers::new(1).with(Harness::from("lines"), Box::new(Lines)),
+                Parsers::new(1, 1 << 20).with(Harness::from("lines"), Box::new(Lines)),
                 ReadLimit::entries(3),
             )
         };

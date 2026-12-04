@@ -79,7 +79,7 @@ fn lines(log: &mut dyn log::LogWrite, path: &str, lines: &[&str]) {
 
 fn lines_indexer() -> Indexer {
     Indexer::new(
-        Parsers::new(1).with(Harness::from("lines"), Box::new(Lines)),
+        Parsers::new(1, 1 << 20).with(Harness::from("lines"), Box::new(Lines)),
         ReadLimit::entries(16),
     )
 }
@@ -1021,6 +1021,7 @@ fn the_indexer_indexes_claude_code_transcripts_until_stopped() {
             poll: Duration::from_millis(1),
             ..taipe_roles::indexer::Config::default()
         },
+        line_ceiling: 1 << 20,
     };
     let checks = Cell::new(0);
     indexer(
@@ -1408,6 +1409,14 @@ fn a_line_ceiling_below_the_floor_is_refused() {
         ))
     ));
     assert!(config(4352).is_ok());
+}
+
+#[test]
+fn the_indexer_and_the_verifier_parse_under_the_ingest_front_s_line_ceiling() {
+    let config =
+        || server_config(&format!("{LEAST}[ingest.front]\nline_ceiling = 8192\n")).unwrap();
+    assert_eq!(config().into_indexer().line_ceiling, 8192);
+    assert_eq!(config().into_verifier().line_ceiling, 8192);
 }
 
 #[test]

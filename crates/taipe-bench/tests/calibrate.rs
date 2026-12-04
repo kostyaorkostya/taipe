@@ -16,7 +16,7 @@ use taipe_bench::Corpus;
 use taipe_core::index::{Bump, trigrams};
 
 fn report(name: &str, corpus: &Corpus) {
-    let parsers = taipe_parsers::parsers();
+    let parsers = taipe_parsers::parsers(1 << 20);
     let entries = corpus.entries();
     let (mut docs, mut text, mut distinct) = (0usize, 0usize, 0usize);
     for entry in &entries {

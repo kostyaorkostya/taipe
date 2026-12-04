@@ -33,21 +33,24 @@ fn check(parsers: &Parsers, kept: Kept, limit: usize) {
 }
 
 fuzz_target!(|data: &[u8]| {
-    let parsers = taipe_parsers::parsers();
-    check(
-        &parsers,
-        Kept::Whole(Bytes::copy_from_slice(data)),
-        data.len(),
-    );
     let split = data.first().map_or(0, |&b| usize::from(b)).min(data.len());
     let (prefix, suffix) = data.split_at(split);
-    check(
-        &parsers,
-        Kept::Stub {
-            prefix: Bytes::copy_from_slice(prefix),
-            suffix: Bytes::copy_from_slice(suffix),
-            chaining_values: Bytes::new(),
-        },
-        data.len() + 1,
-    );
+    for line_ceiling in [1 << 20, 64] {
+        let parsers = taipe_parsers::parsers(line_ceiling);
+        let ceiling = usize::try_from(line_ceiling).unwrap();
+        check(
+            &parsers,
+            Kept::Whole(Bytes::copy_from_slice(data)),
+            data.len().min(ceiling),
+        );
+        check(
+            &parsers,
+            Kept::Stub {
+                prefix: Bytes::copy_from_slice(prefix),
+                suffix: Bytes::copy_from_slice(suffix),
+                chaining_values: Bytes::new(),
+            },
+            (data.len() + 1).min(ceiling),
+        );
+    }
 });

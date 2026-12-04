@@ -2,8 +2,8 @@
 
 use super::watch::skipped;
 use super::{
-    Bump, Checkpoint, Doc, DocId, DocRef, Heartbeat, IndexRead, Kind, Parsers, Rows, SessionHandle,
-    SubagentHandle,
+    Bump, Checkpoint, Doc, DocId, DocRef, Header, Heartbeat, IndexRead, Kind, Parsers, Rows,
+    SessionHandle, SubagentHandle,
 };
 use crate::log::{Entry, LogRead, Lsn, ReadLimit, Scrub, StorageError, TopicId};
 
@@ -75,9 +75,11 @@ impl Verifier {
         Self { parsers, batch }
     }
 
+    /// Returns whether `header` names the parsers and the line ceiling this
+    /// verifier checks with; an index built otherwise awaits its rebuild.
     #[must_use]
-    pub fn version(&self) -> u32 {
-        self.parsers.version()
+    pub fn checks(&self, header: &Header) -> bool {
+        *header == self.parsers.header(header.topic)
     }
 
     /// Beats `heartbeat` with each entry's LSN before parsing it, and with
@@ -600,6 +602,7 @@ mod tests {
             .reset(Header {
                 topic: TOPIC,
                 parsers: 1,
+                line_ceiling: 1 << 20,
             })
             .unwrap();
         apply(

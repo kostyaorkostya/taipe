@@ -47,7 +47,7 @@ fn main() {
 
 #[divan::bench]
 fn parse(bencher: Bencher) {
-    let parsers = taipe_parsers::parsers();
+    let parsers = taipe_parsers::parsers(1 << 20);
     let entries = CORPUS.entries();
     bencher
         .counter(BytesCount::new(CORPUS.bytes()))
@@ -69,14 +69,14 @@ fn load(bencher: Bencher) {
 
 #[divan::bench(sample_count = 10)]
 fn index(bencher: Bencher) {
-    let parsers = taipe_parsers::parsers();
+    let parsers = taipe_parsers::parsers(1 << 20);
     let log = SqliteReader::open(&LOG.1).unwrap();
     bencher
         .counter(BytesCount::new(CORPUS.bytes()))
         .with_inputs(|| {
             let dir = TempDir::new().unwrap();
             let mut index = SqliteIndex::open(dir.path().join("index.sqlite")).unwrap();
-            taipe_bench::reset(&log, &mut index);
+            taipe_bench::reset(&parsers, &log, &mut index);
             (dir, index)
         })
         .bench_local_values(|(dir, mut index)| {

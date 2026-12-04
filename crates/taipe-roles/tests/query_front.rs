@@ -341,7 +341,7 @@ fn readers(searched: Searched) -> SlowReaders {
     push(&mut log, &stream(1, "a"), "lines", &lines);
     let mut index = MemoryIndex::new();
     let indexer = Indexer::new(
-        Parsers::new(1).with(Harness::from("lines"), Box::new(Lines)),
+        Parsers::new(1, 1 << 20).with(Harness::from("lines"), Box::new(Lines)),
         ReadLimit::entries(16),
     );
     indexer.recover(&log, &mut index).unwrap();

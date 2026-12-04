@@ -233,7 +233,7 @@ pub struct Hit {
     pub reference: Printed,
     /// Length in bytes of the doc's text.
     pub len: u64,
-    /// Whether the text comes from a stub and lacks the line's middle.
+    /// Whether the text is of the line's two ends and lacks its middle.
     pub truncated: bool,
     pub ts: Option<Timestamp>,
     pub session: Option<Printed>,

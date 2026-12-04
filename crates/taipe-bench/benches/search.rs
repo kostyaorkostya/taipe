@@ -63,8 +63,9 @@ static INDEXED: LazyLock<Indexed> = LazyLock::new(|| {
     corpus.load(&mut SqliteLog::create(&log, TopicId([1; 16])).unwrap());
     let reader = SqliteReader::open(&log).unwrap();
     let mut writer = SqliteIndex::open(&index).unwrap();
-    taipe_bench::reset(&reader, &mut writer);
-    let docs = taipe_bench::index_all(&taipe_parsers::parsers(), &reader, &mut writer);
+    let parsers = taipe_parsers::parsers(1 << 20);
+    taipe_bench::reset(&parsers, &reader, &mut writer);
+    let docs = taipe_bench::index_all(&parsers, &reader, &mut writer);
     let (terms, session) = survey(&writer);
     eprintln!(
         "corpus: {} lines, {:.1} MB, {docs} docs; index {:.1} MB",

@@ -24,7 +24,7 @@ pub use trigram::{NulInTerm, match_expression, trigrams};
 pub use verify::{Checked, Finding, Opened, ScrubbedLog, Verifiable, Verifier};
 pub use watch::{Heartbeat, Skips, Watch};
 
-use crate::log::{Digest, Entry, Harness, Lsn, StorageError, StreamId, TopicId};
+use crate::log::{Digest, Entry, Harness, Kept, Lsn, StorageError, StreamId, TopicId};
 use crate::search::{Candidate, MAX_CANDIDATES};
 
 /// Longest session, agent, tool or call id a parser gives, in bytes; longer
@@ -350,11 +350,13 @@ pub trait IndexWrite: IndexRead {
     fn rewind(&mut self, to: Lsn) -> Result<(), StorageError>;
 }
 
-/// What an index was built from: the topic, and the version of the parsers.
+/// What an index was built from: the topic, the version of the parsers and
+/// the line ceiling.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Header {
     pub topic: TopicId,
     pub parsers: u32,
+    pub line_ceiling: u64,
 }
 
 /// The topic chain at an LSN the index has applied.
@@ -520,8 +522,8 @@ pub enum DocKey {
     Record(String),
     /// For records without an id: the line, within its stream.
     Line { stream: StreamId, digest: Digest },
-    /// For a stub, whose id may be in the bytes it dropped: the whole line's
-    /// digest, across streams.
+    /// For a doc of a line's two ends, whose id may be in the bytes it
+    /// dropped: the whole line's digest, across streams.
     Stub(Digest),
 }
 
@@ -800,16 +802,19 @@ pub trait Parser: Send + Sync {
 /// The parser for each harness. Entries of other harnesses yield no docs.
 pub struct Parsers {
     version: u32,
+    line_ceiling: u64,
     harnesses: HashMap<Harness, Box<dyn Parser>>,
 }
 
 impl Parsers {
-    /// `version` goes into the index's [`Header`]; changing it rebuilds every
-    /// index. Bump it whenever any parser's output changes.
+    /// `version` and `line_ceiling` go into the index's [`Header`]; changing
+    /// either rebuilds every index. Bump `version` whenever any parser's
+    /// output changes. No doc's text is longer than `line_ceiling`.
     #[must_use]
-    pub fn new(version: u32) -> Self {
+    pub fn new(version: u32, line_ceiling: u64) -> Self {
         Self {
             version,
+            line_ceiling,
             harnesses: HashMap::new(),
         }
     }
@@ -820,16 +825,26 @@ impl Parsers {
         self
     }
 
+    /// Returns the header of the index of `topic` these parsers build.
     #[must_use]
-    pub fn version(&self) -> u32 {
-        self.version
+    pub fn header(&self, topic: TopicId) -> Header {
+        Header {
+            topic,
+            parsers: self.version,
+            line_ceiling: self.line_ceiling,
+        }
     }
 
     /// Appends the docs of `entry` to `out`, as its harness's parser makes
     /// them with their ids cut to [`MAX_ID_BYTES`]; none for a harness
-    /// without one.
+    /// without one. An entry whose doc could be longer than the line ceiling
+    /// is not parsed: its one doc is of its two ends, within the ceiling.
     pub fn parse<'b>(&self, entry: &'b Entry, arena: &'b Bump, out: &mut Vec<DocRef<'b>>) {
         if let Some(parser) = self.harnesses.get(&entry.harness) {
+            if let Some(doc) = self.ends(entry, arena) {
+                out.push(doc);
+                return;
+            }
             let start = out.len();
             parser.parse(entry, arena, out);
             for doc in &mut out[start..] {
@@ -847,16 +862,196 @@ impl Parsers {
             }
         }
     }
+
+    /// Returns the doc of `entry`'s two ends if what it keeps, with a stub's
+    /// line break, is longer than the line ceiling: as much of its start and
+    /// end as fits the ceiling with the line break between them.
+    fn ends<'b>(&self, entry: &'b Entry, arena: &'b Bump) -> Option<DocRef<'b>> {
+        let ceiling = usize::try_from(self.line_ceiling).unwrap_or(usize::MAX);
+        let room = ceiling.saturating_sub(1);
+        let head = room / 2;
+        match &entry.kept {
+            Kept::Whole(line) if line.len() > ceiling => {
+                let last = &line[line.len() - (room - head)..];
+                Some(DocRef::ends(entry, &line[..head], last, arena))
+            }
+            Kept::Stub { prefix, suffix, .. } if prefix.len() + suffix.len() >= ceiling => {
+                let first = &prefix[..head.min(prefix.len())];
+                let last = &suffix[suffix.len() - (room - first.len()).min(suffix.len())..];
+                Some(DocRef::ends(entry, first, last, arena))
+            }
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use bytes::Bytes;
     use proptest::prelude::*;
 
-    use super::{Bump, DocRef};
+    use super::{Bump, DocId, DocKey, DocRef, KeyRef, Kind, Parser, Parsers};
+    use crate::log::{Digest, Entry, IdentityId, Kept, Lsn, StreamId, TopicId};
 
     fn text_of(bytes: &[u8]) -> String {
         DocRef::text_of(bytes, &Bump::new()).to_owned()
+    }
+
+    const CEILING: u64 = 4352;
+    const C: usize = 4352;
+
+    /// Indexes a whole line as its text and a stub as its two ends.
+    struct Raw;
+
+    impl Parser for Raw {
+        fn parse<'b>(&self, entry: &'b Entry, arena: &'b Bump, out: &mut Vec<DocRef<'b>>) {
+            out.push(match &entry.kept {
+                Kept::Whole(line) => DocRef {
+                    id: DocId {
+                        lsn: entry.lsn,
+                        n: 0,
+                    },
+                    key: KeyRef::Record("record"),
+                    ts: None,
+                    harness: &entry.harness,
+                    session: None,
+                    agent: None,
+                    kind: Kind::Prompt,
+                    tool: None,
+                    call: None,
+                    text: DocRef::text_of(line, arena),
+                    truncated: false,
+                },
+                Kept::Stub { prefix, suffix, .. } => DocRef::ends(entry, prefix, suffix, arena),
+            });
+        }
+    }
+
+    fn parsers() -> Parsers {
+        Parsers::new(1, CEILING).with("raw".into(), Box::new(Raw))
+    }
+
+    fn entry(harness: &str, kept: Kept) -> Entry {
+        Entry {
+            lsn: Lsn(3),
+            stream: StreamId::new(IdentityId([1; 16]), "s.jsonl"),
+            harness: harness.into(),
+            generation: 0,
+            seq: 0,
+            offset: 0,
+            len: kept.len(),
+            digest: Digest::of(b"the whole line"),
+            kept,
+            redacted: false,
+            stored_digest: Digest::EMPTY_CHAIN,
+            topic_chain: Digest::EMPTY_CHAIN,
+        }
+    }
+
+    fn parse(entry: &Entry) -> Vec<super::Doc> {
+        let arena = Bump::new();
+        let mut out = Vec::new();
+        parsers().parse(entry, &arena, &mut out);
+        out.iter().map(|doc| doc.to_doc(TopicId([2; 16]))).collect()
+    }
+
+    fn whole(line: Vec<u8>) -> Entry {
+        entry("raw", Kept::Whole(Bytes::from(line)))
+    }
+
+    fn stub(prefix: usize, suffix: usize) -> Entry {
+        entry(
+            "raw",
+            Kept::Stub {
+                prefix: Bytes::from(vec![b'p'; prefix]),
+                suffix: Bytes::from(vec![b's'; suffix]),
+                chaining_values: Bytes::new(),
+            },
+        )
+    }
+
+    fn line(len: usize) -> Vec<u8> {
+        b"abcdefghijklmnopqrstuvwxyz".iter().copied().cycle().take(len).collect()
+    }
+
+    #[test]
+    fn a_whole_line_of_the_line_ceiling_is_parsed() {
+        let docs = parse(&whole(line(C)));
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].kind, Kind::Prompt);
+        assert_eq!(docs[0].text.len(), C);
+    }
+
+    #[test]
+    fn a_whole_line_over_the_line_ceiling_is_one_doc_of_its_two_ends() {
+        for len in [C + 1, 16 << 20] {
+            let line = line(len);
+            let entry = whole(line.clone());
+            let docs = parse(&entry);
+            assert_eq!(docs.len(), 1);
+            let doc = &docs[0];
+            assert_eq!(doc.id, DocId { lsn: Lsn(3), n: 0 });
+            assert_eq!(doc.kind, Kind::Other);
+            assert_eq!(doc.key, DocKey::Stub(entry.digest));
+            assert!(doc.truncated);
+            assert_eq!(doc.text.len(), C);
+            let (first, last) = doc.text.split_once('\n').unwrap();
+            assert_eq!(first.as_bytes(), &line[..first.len()]);
+            assert_eq!(last.as_bytes(), &line[len - last.len()..]);
+            assert_eq!(first.len(), (C - 1) / 2);
+        }
+    }
+
+    #[test]
+    fn a_stub_whose_text_would_pass_the_line_ceiling_is_cut_to_two_ends_within_it() {
+        let parsed = parse(&stub(C - 9, 8));
+        assert_eq!(parsed[0].text.len(), C);
+        assert_eq!(parsed[0].text.matches('p').count(), C - 9);
+
+        for (prefix, suffix) in [(1024, C - 1024), (C, 8), (8, 16 << 20)] {
+            let entry = stub(prefix, suffix);
+            let docs = parse(&entry);
+            assert_eq!(docs.len(), 1);
+            let doc = &docs[0];
+            assert_eq!((doc.kind, doc.truncated), (Kind::Other, true));
+            assert_eq!(doc.key, DocKey::Stub(entry.digest));
+            let (first, last) = doc.text.split_once('\n').unwrap();
+            assert!(first.bytes().all(|b| b == b'p') && last.bytes().all(|b| b == b's'));
+            assert_eq!(first.len(), prefix.min((C - 1) / 2));
+            assert_eq!(last.len(), suffix.min(C - 1 - first.len()));
+            assert!(doc.text.len() <= C);
+        }
+    }
+
+    #[test]
+    fn a_character_cut_at_an_end_becomes_a_question_mark() {
+        let mut line = "é".repeat(C).into_bytes();
+        line.push(b'z');
+        let docs = parse(&whole(line));
+        let (first, last) = docs[0].text.split_once('\n').unwrap();
+        assert!(
+            first.ends_with('?') || last.starts_with('?'),
+            "{first} {last}"
+        );
+        assert!(docs[0].text.len() <= C);
+    }
+
+    #[test]
+    fn an_entry_of_a_harness_without_a_parser_yields_no_doc_whatever_its_length() {
+        let arena = Bump::new();
+        let mut out = Vec::new();
+        let entry = entry("none", Kept::Whole(Bytes::from(line(C + 1))));
+        parsers().parse(&entry, &arena, &mut out);
+        assert_eq!(out.len(), 0);
+    }
+
+    #[test]
+    fn the_header_names_the_parsers_version_and_the_line_ceiling() {
+        let header = parsers().header(TopicId([2; 16]));
+        assert_eq!(
+            (header.topic, header.parsers, header.line_ceiling),
+            (TopicId([2; 16]), 1, CEILING)
+        );
     }
 
     #[test]

@@ -450,6 +450,7 @@ fn header(parsers: u32) -> Header {
     Header {
         topic: TopicId([5; 16]),
         parsers,
+        line_ceiling: 1 << 20,
     }
 }
 

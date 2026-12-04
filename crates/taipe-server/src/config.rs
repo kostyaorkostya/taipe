@@ -509,6 +509,7 @@ impl ServerConfig {
                 entries: self.indexer.batch_entries,
                 bytes: self.indexer.batch_bytes,
             },
+            line_ceiling: self.ingest.front.line_ceiling.get(),
         }
     }
 
@@ -517,6 +518,7 @@ impl ServerConfig {
             data: self.data,
             checkpoints: self.checkpoints,
             indexer: self.indexer,
+            line_ceiling: self.ingest.front.line_ceiling.get(),
         }
     }
 }
