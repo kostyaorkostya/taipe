@@ -34,5 +34,9 @@ blake3.workspace = true
 proptest.workspace = true
 taipe-core = { workspace = true, features = ["conformance"] }
 
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+getrandom = { workspace = true, features = ["wasm_js"] }
+wasm-bindgen-test = "0.3"
+
 [lints]
 workspace = true
