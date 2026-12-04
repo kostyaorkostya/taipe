@@ -223,9 +223,12 @@ indexer, which ends in a skip. Its limits:
   deeper value as one string of compact JSON.
 - An entry yields at most 256 docs; the strings of the blocks past that
   join the last doc.
-- NUL bytes are left out of a doc's text, and text is cut only at
-  character boundaries. A line with raw NULs does not parse as JSON, so
-  it becomes one `Other` doc of its raw text without them.
+- NUL bytes are left out of a doc's text, and each run of bytes that is
+  not valid UTF-8, such as a character a stub's cut splits, becomes one `?`. A
+  doc's text is therefore never longer than the bytes it is parsed from,
+  but for the line break between a stub's two ends. A line with raw NULs
+  does not parse as JSON, so it becomes one `Other` doc of its raw text
+  without them.
 - Duplicate keys and the other points where JSON parsers disagree make a
   record unparseable here even if the agent read it, which only changes
   its kind to `Other`.
