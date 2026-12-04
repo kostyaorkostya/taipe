@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rusqlite::{Row, named_params};
 use taipe_core::index::{
-    Bump, Checkpoint, Doc, DocId, Kind, Printed, SessionHandle, Timestamp, match_expression,
+    Bump, Checkpoint, Doc, DocId, Printed, SessionHandle, Timestamp, match_expression,
 };
 use taipe_core::log::{Lsn, StorageError};
 use taipe_core::search::backend::{Chosen, DocView, Plan, Scratch};
@@ -17,7 +17,8 @@ use crate::index::{IndexDb, KindCode, chain_key, doc_columns, handles, text_colu
 use crate::sql::{RowExt, bound};
 use crate::wal::StorageFailure;
 
-/// The columns [`IndexDb::view`] reads, from `docs` joined by [`handles`].
+/// The columns [`IndexDb::view`] and [`IndexDb::text`] read, from `docs`
+/// joined by [`handles`].
 macro_rules! view_columns {
     () => {
         concat!(
@@ -155,7 +156,9 @@ impl IndexDb {
             .map_err(storage)?;
         while let Some(row) = rows.next().map_err(storage)? {
             if ranked
-                .push(&self.view(row).map_err(storage)?.view())?
+                .push(&Self::view(row).map_err(storage)?, || {
+                    self.text(row).map_err(storage)
+                })?
                 .is_break()
             {
                 break;
@@ -197,9 +200,8 @@ impl IndexDb {
         Ok((doc, reference))
     }
 
-    /// Reads the [`view_columns`] of a row.
-    fn view<'r>(&self, row: &'r Row<'_>) -> rusqlite::Result<Viewed<'r>> {
-        Ok(Viewed {
+    fn view<'r>(row: &'r Row<'_>) -> rusqlite::Result<DocView<'r>> {
+        Ok(DocView {
             id: DocId {
                 lsn: Lsn(row.get("lsn")?),
                 n: row.get("n")?,
@@ -210,7 +212,6 @@ impl IndexDb {
                 .map(SessionHandle),
             kind: row.get::<_, KindCode>("kind")?.0,
             tool: row.get_ref("tool")?.as_str_or_null()?,
-            text: self.text(row)?,
         })
     }
 }
@@ -286,14 +287,19 @@ impl<'a> Walk<'a> {
         let mut rows = stmt.query(&params[..]).map_err(storage)?;
         while let Some(row) = rows.next().map_err(storage)? {
             let flow = match select {
-                Select::Views => timeline
-                    .push(&self.db.view(row).map_err(storage)?.view(), |session| {
-                        self.shown_earlier(session)
-                    })?,
+                Select::Views => timeline.push(
+                    &IndexDb::view(row).map_err(storage)?,
+                    || self.db.text(row).map_err(storage),
+                    |session| self.shown_earlier(session),
+                )?,
                 Select::CandidateIds => {
                     let id: i64 = row.get(0).map_err(storage)?;
-                    self.by_id(id, |view| {
-                        timeline.push(view, |session| self.shown_earlier(session))
+                    self.by_id(id, |view, row| {
+                        timeline.push(
+                            view,
+                            || self.db.text(row).map_err(storage),
+                            |session| self.shown_earlier(session),
+                        )
                     })?
                 }
             };
@@ -331,9 +337,11 @@ impl<'a> Walk<'a> {
         while let Some(row) = rows.next().map_err(storage)? {
             self.plan.interrupt().check()?;
             if self.is_candidate(row)?
-                && self
-                    .plan
-                    .admits(&self.db.view(row).map_err(storage)?.view(), &mut scratch)
+                && self.plan.admits(
+                    &IndexDb::view(row).map_err(storage)?,
+                    || self.db.text(row).map_err(storage),
+                    &mut scratch,
+                )?
             {
                 return Ok(true);
             }
@@ -363,7 +371,7 @@ impl<'a> Walk<'a> {
     fn by_id<T>(
         &self,
         id: i64,
-        visit: impl FnOnce(&DocView<'_>) -> Result<T, SearchError>,
+        visit: impl FnOnce(&DocView<'_>, &Row<'_>) -> Result<T, SearchError>,
     ) -> Result<T, SearchError> {
         let mut stmt = self.db.conn.prepare_cached(BY_ID).map_err(storage)?;
         let mut rows = stmt
@@ -376,7 +384,7 @@ impl<'a> Walk<'a> {
             .next()
             .map_err(storage)?
             .ok_or_else(|| storage(rusqlite::Error::QueryReturnedNoRows))?;
-        visit(&self.db.view(row).map_err(storage)?.view())
+        visit(&IndexDb::view(row).map_err(storage)?, row)
     }
 
     fn params<'p>(
@@ -455,29 +463,6 @@ fn walk_sql(direction: Direction, inclusive: bool, select: Select, session: bool
     )
 }
 
-/// A [`DocView`] read from a row: its text decoded, its tool borrowed.
-struct Viewed<'r> {
-    id: DocId,
-    ts: Option<Timestamp>,
-    session: Option<SessionHandle>,
-    kind: Kind,
-    tool: Option<&'r str>,
-    text: String,
-}
-
-impl Viewed<'_> {
-    fn view(&self) -> DocView<'_> {
-        DocView {
-            id: self.id,
-            ts: self.ts,
-            session: self.session,
-            kind: self.kind,
-            tool: self.tool,
-            text: &self.text,
-        }
-    }
-}
-
 fn storage(error: impl Into<Error>) -> SearchError {
     SearchError::Storage(StorageError::from(error.into()))
 }
@@ -492,11 +477,12 @@ mod tests {
 
     use rusqlite::{ErrorCode, StatementStatus, named_params};
     use taipe_core::index::conformance::{HEADER, Parsed, apply, doc};
-    use taipe_core::index::{IndexWrite, Timestamp};
+    use taipe_core::index::{IndexWrite, Kind, Timestamp};
     use taipe_core::log::Lsn;
-    use taipe_core::search::PlainSeal;
     use taipe_core::search::conformance::interrupt_after;
-    use taipe_core::search::{Order, Query, Search, SearchError};
+    use taipe_core::search::{
+        Collapse, Filter, Order, Page, PlainSeal, Query, Search, SearchError,
+    };
 
     use super::{BY_ID, Direction, HIT, RELEVANCE, SESSION_ID, Select, storage, walk_sql};
     use crate::SqliteIndex;
@@ -711,6 +697,144 @@ mod tests {
             .unwrap();
         assert_eq!(count, 100_000);
         assert_eq!(asked.load(Ordering::Relaxed), stopped_at);
+    }
+
+    fn mixed() -> SqliteIndex {
+        let mut index = SqliteIndex::open_in_memory(1 << 20).unwrap();
+        index.reset(HEADER).unwrap();
+        let docs: Vec<Parsed> = (1..=12)
+            .map(|lsn| Parsed {
+                ts: Some(Timestamp(i64::try_from(lsn).unwrap() * 1000)),
+                session: Some(format!("s{}", lsn % 3)),
+                kind: if lsn % 2 == 0 {
+                    Kind::Prompt
+                } else {
+                    Kind::Response
+                },
+                ..doc(lsn, 0, &format!("r{lsn}"), &format!("abc doc {lsn}"))
+            })
+            .collect();
+        apply(&mut index, 12, docs);
+        index
+    }
+
+    fn undecodable(index: &SqliteIndex, undecodable: &str) {
+        let changed = index
+            .db
+            .conn
+            .execute(
+                &format!("UPDATE docs SET codec = 7 WHERE {undecodable}"),
+                [],
+            )
+            .unwrap();
+        assert!(changed > 0);
+    }
+
+    fn prompts(query: Query) -> Query {
+        Query {
+            filter: Filter {
+                kinds: vec![Kind::Prompt],
+                ..Filter::default()
+            },
+            ..query
+        }
+    }
+
+    fn search(index: &SqliteIndex, query: &Query) -> Result<Page, SearchError> {
+        index.search(query, &PlainSeal, &interrupt_after(usize::MAX).0)
+    }
+
+    fn terms(order: Order) -> Query {
+        Query {
+            terms: vec!["abc".to_owned()],
+            order,
+            ..Query::default()
+        }
+    }
+
+    #[test]
+    fn a_filtered_search_decodes_no_doc_its_filters_reject() {
+        let collapsed = |query: Query| Query {
+            collapse: Some(Collapse::Session),
+            limit: 1,
+            ..query
+        };
+        let excluding = Query {
+            exclude: vec!["nowhere".to_owned()],
+            order: Order::Newest,
+            ..Query::default()
+        };
+        let queries = [
+            terms(Order::Relevance),
+            terms(Order::Newest),
+            terms(Order::Oldest),
+            excluding.clone(),
+            collapsed(terms(Order::Newest)),
+            collapsed(excluding),
+        ];
+        let whole = mixed();
+        let damaged = mixed();
+        undecodable(&damaged, "lsn % 2 = 1");
+        for query in queries.map(prompts) {
+            let first = search(&whole, &query).unwrap();
+            assert_eq!(search(&damaged, &query).unwrap(), first, "{query:?}");
+            let next = Query {
+                after: first.next.clone(),
+                ..query.clone()
+            };
+            if next.after.is_some() {
+                assert_eq!(
+                    search(&damaged, &next).unwrap(),
+                    search(&whole, &next).unwrap(),
+                    "{next:?}"
+                );
+            }
+            let unfiltered = Query {
+                filter: Filter::default(),
+                ..query
+            };
+            assert!(
+                search(&damaged, &unfiltered).is_err(),
+                "{unfiltered:?} decodes a response"
+            );
+        }
+    }
+
+    #[test]
+    fn a_walk_without_terms_decodes_only_its_hits() {
+        let page = |query: Query| Query {
+            order: Order::Newest,
+            limit: 2,
+            ..query
+        };
+        let collapsed = |query: Query| Query {
+            collapse: Some(Collapse::Session),
+            ..query
+        };
+        for (query, first_hits, second_hits) in [
+            (page(Query::default()), "12, 11", "10, 9"),
+            (page(prompts(Query::default())), "12, 10", "8, 6"),
+            (collapsed(page(Query::default())), "12, 11", "10"),
+        ] {
+            let whole = mixed();
+            let first = search(&whole, &query).unwrap();
+            let next = Query {
+                after: first.next.clone(),
+                ..query.clone()
+            };
+            let second = search(&whole, &next).unwrap();
+            let damaged = mixed();
+            undecodable(&damaged, &format!("lsn NOT IN ({first_hits})"));
+            assert_eq!(search(&damaged, &query).unwrap(), first, "{query:?}");
+            let damaged = mixed();
+            undecodable(&damaged, &format!("lsn NOT IN ({second_hits})"));
+            assert_eq!(search(&damaged, &next).unwrap(), second, "{next:?}");
+            undecodable(&damaged, &format!("lsn IN ({second_hits})"));
+            assert!(
+                search(&damaged, &next).is_err(),
+                "{next:?} decodes its hits"
+            );
+        }
     }
 
     /// The plan alone checks the interrupt four times for this page: once

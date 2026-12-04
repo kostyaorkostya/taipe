@@ -52,7 +52,10 @@ impl<I: IndexRead> Search for GrepSearch<I> {
         let chosen = if plan.order() == Order::Relevance {
             let mut ranked = plan.ranked(&bump);
             for doc in docs.iter().rev() {
-                if ranked.push(&DocView::from(doc))?.is_break() {
+                if ranked
+                    .push(&DocView::from(doc), || Ok(doc.text.as_str()))?
+                    .is_break()
+                {
                     break;
                 }
             }
@@ -66,7 +69,7 @@ impl<I: IndexRead> Search for GrepSearch<I> {
             let mut timeline = plan.timeline();
             for doc in ordered {
                 if timeline
-                    .push(&DocView::from(doc), |_| Ok(false))?
+                    .push(&DocView::from(doc), || Ok(doc.text.as_str()), |_| Ok(false))?
                     .is_break()
                 {
                     break;

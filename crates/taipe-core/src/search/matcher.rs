@@ -24,6 +24,10 @@ impl Matcher {
         }
     }
 
+    pub(super) fn reads_text(&self) -> bool {
+        !self.terms.is_empty() || !self.exclude.is_empty()
+    }
+
     /// Returns the length of `text` in characters if it holds every term and
     /// no excluded one, leaving each term's count of non-overlapping
     /// occurrences in `tf`. Folds `text` into `folded`.
@@ -35,7 +39,7 @@ impl Matcher {
     ) -> Option<usize> {
         tf.clear();
         let chars = text.chars().count();
-        if self.terms.is_empty() && self.exclude.is_empty() {
+        if !self.reads_text() {
             return Some(chars);
         }
         folded.clear();

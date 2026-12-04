@@ -40,7 +40,8 @@ pub struct Plan<'q> {
     time: Option<Range<Timestamp>>,
 }
 
-/// What a search decides a doc by, borrowed from wherever it is stored.
+/// What a search decides a doc by before its text, borrowed from wherever
+/// it is stored.
 #[derive(Clone, Copy, Debug)]
 pub struct DocView<'a> {
     pub id: DocId,
@@ -48,7 +49,6 @@ pub struct DocView<'a> {
     pub session: Option<SessionHandle>,
     pub kind: Kind,
     pub tool: Option<&'a str>,
-    pub text: &'a str,
 }
 
 impl<'a> From<&'a Doc> for DocView<'a> {
@@ -59,7 +59,6 @@ impl<'a> From<&'a Doc> for DocView<'a> {
             session: doc.session,
             kind: doc.kind,
             tool: doc.tool.as_deref(),
-            text: &doc.text,
         }
     }
 }
@@ -233,9 +232,29 @@ impl<'q> Plan<'q> {
     }
 
     /// Returns whether `doc` passes every part of the query and the
-    /// cursor's time range, but the cursor's place.
-    pub fn admits(&self, doc: &DocView<'_>, scratch: &mut Scratch) -> bool {
-        self.check(doc, scratch).is_some()
+    /// cursor's time range, but the cursor's place. Reads its text with
+    /// `text` only if it passes the rest and the query has terms or
+    /// excluded terms.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of `text`.
+    pub fn admits<T: AsRef<str>>(
+        &self,
+        doc: &DocView<'_>,
+        text: impl FnOnce() -> Result<T, SearchError>,
+        scratch: &mut Scratch,
+    ) -> Result<bool, SearchError> {
+        if !self.filters(doc) {
+            return Ok(false);
+        }
+        if !self.matcher.reads_text() {
+            return Ok(true);
+        }
+        Ok(self
+            .matcher
+            .matches(text()?.as_ref(), &mut scratch.folded, &mut scratch.tf)
+            .is_some())
     }
 
     /// Returns the builder of a [`Order::Relevance`] page.
@@ -309,16 +328,6 @@ impl<'q> Plan<'q> {
             })
             .transpose()?;
         Ok(Page { hits, next })
-    }
-
-    /// Returns the length in characters of `doc`'s text if it passes, with
-    /// each term's frequency in `scratch.tf`.
-    fn check(&self, doc: &DocView<'_>, scratch: &mut Scratch) -> Option<usize> {
-        if !self.filters(doc) {
-            return None;
-        }
-        self.matcher
-            .matches(doc.text, &mut scratch.folded, &mut scratch.tf)
     }
 
     fn filters(&self, doc: &DocView<'_>) -> bool {
@@ -506,13 +515,26 @@ pub struct Ranked<'a> {
 
 impl Ranked<'_> {
     /// Offers the next doc, and breaks once [`RELEVANCE_CAP`] docs matched.
+    /// Reads its text with `text` only if it passes the query's filters.
     ///
     /// # Errors
     ///
-    /// Returns [`SearchError::Interrupted`].
-    pub fn push(&mut self, doc: &DocView<'_>) -> Result<ControlFlow<()>, SearchError> {
+    /// Returns the error of `text`, or [`SearchError::Interrupted`].
+    pub fn push<T: AsRef<str>>(
+        &mut self,
+        doc: &DocView<'_>,
+        text: impl FnOnce() -> Result<T, SearchError>,
+    ) -> Result<ControlFlow<()>, SearchError> {
         self.plan.interrupt.check()?;
-        if let Some(chars) = self.plan.check(doc, &mut self.scratch) {
+        if !self.plan.filters(doc) {
+            return Ok(ControlFlow::Continue(()));
+        }
+        let scratch = &mut self.scratch;
+        if let Some(chars) =
+            self.plan
+                .matcher
+                .matches(text()?.as_ref(), &mut scratch.folded, &mut scratch.tf)
+        {
             self.candidates.push(Match {
                 key: TimeKey::new(doc.ts, doc.id),
                 session: doc.session,
@@ -567,7 +589,7 @@ pub struct Timeline<'a> {
 
 impl Timeline<'_> {
     /// Offers the next doc, and breaks once the page is full and another
-    /// hit is known to follow.
+    /// hit is known to follow. Reads its text as [`Plan::admits`] does.
     ///
     /// Docs at or before the cursor may be fed, and then only tell which
     /// sessions had their hit on an earlier page. A backend that starts at
@@ -577,14 +599,16 @@ impl Timeline<'_> {
     ///
     /// # Errors
     ///
-    /// Returns the error of `shown_earlier`, or [`SearchError::Interrupted`].
-    pub fn push(
+    /// Returns the error of `text` or `shown_earlier`, or
+    /// [`SearchError::Interrupted`].
+    pub fn push<T: AsRef<str>>(
         &mut self,
         doc: &DocView<'_>,
+        text: impl FnOnce() -> Result<T, SearchError>,
         shown_earlier: impl FnOnce(SessionHandle) -> Result<bool, SearchError>,
     ) -> Result<ControlFlow<()>, SearchError> {
         self.plan.interrupt.check()?;
-        if self.plan.check(doc, &mut self.scratch).is_none() {
+        if !self.plan.admits(doc, text, &mut self.scratch)? {
             return Ok(ControlFlow::Continue(()));
         }
         let key = TimeKey::new(doc.ts, doc.id);
@@ -628,5 +652,167 @@ impl Timeline<'_> {
             hits: self.hits.into_iter().map(|key| key.doc).collect(),
             next,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use bumpalo::Bump;
+
+    use super::{DocView, Plan, Scratch};
+    use crate::index::conformance::{HEADER, Parsed, apply, doc};
+    use crate::index::{Doc, IndexRead, IndexWrite, Kind, MemoryIndex};
+    use crate::log::Lsn;
+    use crate::search::{Filter, Interrupt, Order, PlainSeal, Query, SearchError};
+
+    fn index() -> MemoryIndex {
+        let mut index = MemoryIndex::new();
+        index.reset(HEADER).unwrap();
+        let docs: Vec<Parsed> = (1..=6)
+            .map(|lsn| Parsed {
+                kind: if lsn % 2 == 0 {
+                    Kind::Prompt
+                } else {
+                    Kind::Response
+                },
+                ..doc(lsn, 0, &format!("r{lsn}"), &format!("needle {lsn}"))
+            })
+            .collect();
+        apply(&mut index, 6, docs);
+        index
+    }
+
+    fn prompts(query: Query) -> Query {
+        Query {
+            filter: Filter {
+                kinds: vec![Kind::Prompt],
+                ..Filter::default()
+            },
+            ..query
+        }
+    }
+
+    fn read_texts(query: &Query) -> Vec<u64> {
+        let index = index();
+        let docs = index.scan(None, Lsn(6), 6).unwrap();
+        let plan = Plan::new(&index, query, &PlainSeal, &Interrupt::NEVER).unwrap();
+        let read = RefCell::new(Vec::new());
+        let text = |doc: &Doc| {
+            let read = &read;
+            let doc = doc.clone();
+            move || {
+                read.borrow_mut().push(doc.id.lsn.0);
+                Ok::<_, SearchError>(doc.text)
+            }
+        };
+        let bump = Bump::new();
+        if plan.order() == Order::Relevance {
+            let mut ranked = plan.ranked(&bump);
+            for doc in docs.iter().rev() {
+                if ranked
+                    .push(&DocView::from(doc), text(doc))
+                    .unwrap()
+                    .is_break()
+                {
+                    break;
+                }
+            }
+            ranked.finish().unwrap();
+        } else {
+            let mut timeline = plan.timeline();
+            for doc in docs.iter().rev() {
+                let flow = timeline
+                    .push(&DocView::from(doc), text(doc), |_| Ok(false))
+                    .unwrap();
+                if flow.is_break() {
+                    break;
+                }
+            }
+            let _ = timeline.finish();
+        }
+        read.into_inner()
+    }
+
+    #[test]
+    fn a_ranked_search_reads_the_text_of_only_the_docs_its_filters_pass() {
+        let query = prompts(Query {
+            terms: vec!["needle".to_owned()],
+            ..Query::default()
+        });
+        assert_eq!(read_texts(&query), [6, 4, 2]);
+    }
+
+    #[test]
+    fn a_timeline_with_terms_reads_the_text_of_only_the_docs_its_filters_pass() {
+        for order in [Order::Newest, Order::Oldest] {
+            let query = prompts(Query {
+                terms: vec!["needle".to_owned()],
+                order,
+                ..Query::default()
+            });
+            assert_eq!(read_texts(&query), [6, 4, 2], "{order:?}");
+        }
+    }
+
+    #[test]
+    fn a_timeline_without_terms_reads_no_text() {
+        for limit in [1, 20] {
+            for query in [
+                Query {
+                    limit,
+                    ..Query::default()
+                },
+                prompts(Query {
+                    limit,
+                    ..Query::default()
+                }),
+            ] {
+                assert_eq!(read_texts(&query), [0_u64; 0], "{query:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn excluded_terms_read_the_text_of_only_the_docs_the_filters_pass() {
+        let query = prompts(Query {
+            exclude: vec!["absent".to_owned()],
+            ..Query::default()
+        });
+        assert_eq!(read_texts(&query), [6, 4, 2]);
+    }
+
+    #[test]
+    fn admits_reads_a_doc_s_text_only_once_it_passes_the_filters_and_a_term_needs_it() {
+        let index = index();
+        let docs = index.scan(None, Lsn(6), 6).unwrap();
+        let (response, prompt) = (&docs[0], &docs[1]);
+        let unread = || -> Result<&str, SearchError> { panic!("the text was read") };
+        let with_terms = prompts(Query {
+            terms: vec!["needle".to_owned()],
+            ..Query::default()
+        });
+        let without_terms = prompts(Query::default());
+        let mut scratch = Scratch::default();
+        for query in [&with_terms, &without_terms] {
+            let plan = Plan::new(&index, query, &PlainSeal, &Interrupt::NEVER).unwrap();
+            let admitted = plan.admits(&DocView::from(response), unread, &mut scratch);
+            assert!(!admitted.unwrap());
+        }
+        let plan = Plan::new(&index, &without_terms, &PlainSeal, &Interrupt::NEVER).unwrap();
+        let admitted = plan.admits(&DocView::from(prompt), unread, &mut scratch);
+        assert!(admitted.unwrap());
+        let plan = Plan::new(&index, &with_terms, &PlainSeal, &Interrupt::NEVER).unwrap();
+        let text = || Ok(prompt.text.as_str());
+        assert!(
+            plan.admits(&DocView::from(prompt), text, &mut scratch)
+                .unwrap()
+        );
+        let failed = || -> Result<&str, SearchError> { Err(SearchError::Interrupted) };
+        assert!(matches!(
+            plan.admits(&DocView::from(prompt), failed, &mut scratch),
+            Err(SearchError::Interrupted)
+        ));
     }
 }
