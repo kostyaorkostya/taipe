@@ -42,12 +42,14 @@ macro_rules! time_key {
 pub(crate) use time_key;
 
 /// The columns [`IndexDb::text`] reads a doc's text from. `bytes` is
-/// selected only within `:bound`, which every statement using them binds to
-/// the reader's line ceiling, so that SQLite never loads a longer blob.
+/// selected only as a blob within `:bound`, which every statement using
+/// them binds to the reader's line ceiling, so that SQLite never loads a
+/// longer value or converts one.
 macro_rules! text_columns {
     () => {
         "docs.codec, docs.len, octet_length(docs.bytes) AS stored,
-         CASE WHEN octet_length(docs.bytes) <= :bound THEN docs.bytes END AS bytes"
+         CASE WHEN typeof(docs.bytes) = 'blob' AND octet_length(docs.bytes) <= :bound
+         THEN docs.bytes END AS bytes"
     };
 }
 pub(crate) use text_columns;
@@ -2099,6 +2101,8 @@ mod tests {
                 .unwrap();
         }
 
+        /// A column after `bytes` would load an over-bound blob's overflow
+        /// pages whenever it is read.
         #[test]
         fn bytes_is_the_last_column_of_docs() {
             let columns = index_columns(&SqliteIndex::open_in_memory(B).unwrap());
