@@ -866,21 +866,31 @@ impl Parsers {
     }
 
     /// Returns the doc of `entry`'s two ends if what it keeps, with a stub's
-    /// line break, is longer than the line ceiling: as much of its start and
-    /// end as fits the ceiling with the line break between them.
+    /// line break, is longer than the line ceiling.
     fn ends<'b>(&self, entry: &'b Entry, arena: &'b Bump) -> Option<DocRef<'b>> {
+        let (first, last) = self.two_ends(&entry.kept)?;
+        Some(DocRef::ends(entry, first, last, arena))
+    }
+
+    /// Returns the two ends of `kept` if it is longer than the line ceiling,
+    /// with a stub's line break. They take the line ceiling less one byte:
+    /// half from each end of a whole line; from a stub, its prefix up to
+    /// half and its suffix up to the rest, either taking what the other
+    /// leaves.
+    fn two_ends<'k>(&self, kept: &'k Kept) -> Option<(&'k [u8], &'k [u8])> {
         let ceiling = usize::try_from(self.line_ceiling).unwrap_or(usize::MAX);
         let room = ceiling.saturating_sub(1);
-        let head = room / 2;
-        match &entry.kept {
+        let half = room / 2;
+        match kept {
             Kept::Whole(line) if line.len() > ceiling => {
-                let last = &line[line.len() - (room - head)..];
-                Some(DocRef::ends(entry, &line[..head], last, arena))
+                Some((&line[..half], &line[line.len() - (room - half)..]))
             }
             Kept::Stub { prefix, suffix, .. } if prefix.len() + suffix.len() >= ceiling => {
-                let first = &prefix[..head.min(prefix.len())];
-                let last = &suffix[suffix.len() - (room - first.len()).min(suffix.len())..];
-                Some(DocRef::ends(entry, first, last, arena))
+                let first = prefix
+                    .len()
+                    .min(half.max(room.saturating_sub(suffix.len())));
+                let last = suffix.len().min(room - first);
+                Some((&prefix[..first], &suffix[suffix.len() - last..]))
             }
             _ => None,
         }
@@ -1015,7 +1025,13 @@ mod tests {
         assert_eq!(parsed[0].text.len(), C);
         assert_eq!(parsed[0].text.matches('p').count(), C - 9);
 
-        for (prefix, suffix) in [(1024, C - 1024), (C, 8), (8, 16 << 20)] {
+        for (prefix, suffix, first_len) in [
+            (1024, C - 1024, 1024),
+            (C, 8, C - 9),
+            (8, 16 << 20, 8),
+            (4096, 300, 4051),
+            (16 << 20, 16 << 20, (C - 1) / 2),
+        ] {
             let entry = stub(prefix, suffix);
             let docs = parse(&entry);
             assert_eq!(docs.len(), 1);
@@ -1024,9 +1040,47 @@ mod tests {
             assert_eq!(doc.key, DocKey::Stub(entry.digest));
             let (first, last) = doc.text.split_once('\n').unwrap();
             assert!(first.bytes().all(|b| b == b'p') && last.bytes().all(|b| b == b's'));
-            assert_eq!(first.len(), prefix.min((C - 1) / 2));
-            assert_eq!(last.len(), suffix.min(C - 1 - first.len()));
-            assert!(doc.text.len() <= C);
+            assert_eq!(first.len(), first_len, "{prefix} {suffix}");
+            assert_eq!(doc.text.len(), C, "{prefix} {suffix}");
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn two_ends_take_the_line_ceiling_less_their_line_break(
+            ceiling in 2..64_u64,
+            prefix in proptest::collection::vec(any::<u8>(), 1..96),
+            suffix in proptest::collection::vec(any::<u8>(), 1..96),
+            ascii in any::<bool>(),
+        ) {
+            let to_ascii = |bytes: Vec<u8>| -> Vec<u8> {
+                if ascii { bytes.iter().map(|b| b'a' + b % 26).collect() } else { bytes }
+            };
+            let (prefix, suffix) = (to_ascii(prefix), to_ascii(suffix));
+            let parsers = Parsers::new(1, ceiling).with("raw".into(), Box::new(Raw));
+            let c = usize::try_from(ceiling).unwrap();
+            let line = Kept::Whole(Bytes::from([prefix.clone(), suffix.clone()].concat()));
+            let stub = Kept::Stub {
+                prefix: Bytes::from(prefix),
+                suffix: Bytes::from(suffix),
+                chaining_values: Bytes::new(),
+            };
+            prop_assert_eq!(parsers.two_ends(&line).is_some(), line.len() > c as u64);
+            prop_assert_eq!(parsers.two_ends(&stub).is_some(), stub.len() >= c as u64);
+            for kept in [line, stub] {
+                let Some((first, last)) = parsers.two_ends(&kept) else {
+                    continue;
+                };
+                prop_assert_eq!(first.len() + 1 + last.len(), c);
+                let entry = entry("raw", kept.clone());
+                let arena = Bump::new();
+                let mut docs = Vec::new();
+                parsers.parse(&entry, &arena, &mut docs);
+                prop_assert!(docs[0].text.len() <= c);
+                if ascii {
+                    prop_assert_eq!(docs[0].text.len(), c);
+                }
+            }
         }
     }
 
@@ -1037,7 +1091,7 @@ mod tests {
         let docs = parse(&whole(line));
         let (first, last) = docs[0].text.split_once('\n').unwrap();
         assert!(
-            first.ends_with('?') || last.starts_with('?'),
+            first.ends_with('?') && last.starts_with('?'),
             "{first} {last}"
         );
         assert!(docs[0].text.len() <= C);
