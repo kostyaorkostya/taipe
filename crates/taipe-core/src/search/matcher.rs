@@ -39,9 +39,6 @@ impl Matcher {
     ) -> Option<usize> {
         tf.clear();
         let chars = text.chars().count();
-        if !self.reads_text() {
-            return Some(chars);
-        }
         folded.clear();
         folded.extend(text.chars().map(fold));
         if self

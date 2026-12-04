@@ -40,8 +40,8 @@ pub struct Plan<'q> {
     time: Option<Range<Timestamp>>,
 }
 
-/// What a search decides a doc by before its text, borrowed from wherever
-/// it is stored.
+/// The metadata a search filters a doc by, without its text, borrowed from
+/// wherever it is stored.
 #[derive(Clone, Copy, Debug)]
 pub struct DocView<'a> {
     pub id: DocId,
@@ -233,8 +233,8 @@ impl<'q> Plan<'q> {
 
     /// Returns whether `doc` passes every part of the query and the
     /// cursor's time range, but the cursor's place. Reads its text with
-    /// `text` only if it passes the rest and the query has terms or
-    /// excluded terms.
+    /// `text` only once it passes the filters, and only if the query has
+    /// terms or excluded terms.
     ///
     /// # Errors
     ///
@@ -245,16 +245,10 @@ impl<'q> Plan<'q> {
         text: impl FnOnce() -> Result<T, SearchError>,
         scratch: &mut Scratch,
     ) -> Result<bool, SearchError> {
-        if !self.filters(doc) {
-            return Ok(false);
-        }
         if !self.matcher.reads_text() {
-            return Ok(true);
+            return Ok(self.filters(doc));
         }
-        Ok(self
-            .matcher
-            .matches(text()?.as_ref(), &mut scratch.folded, &mut scratch.tf)
-            .is_some())
+        Ok(self.check(doc, text, scratch)?.is_some())
     }
 
     /// Returns the builder of a [`Order::Relevance`] page.
@@ -328,6 +322,20 @@ impl<'q> Plan<'q> {
             })
             .transpose()?;
         Ok(Page { hits, next })
+    }
+
+    fn check<T: AsRef<str>>(
+        &self,
+        doc: &DocView<'_>,
+        text: impl FnOnce() -> Result<T, SearchError>,
+        scratch: &mut Scratch,
+    ) -> Result<Option<usize>, SearchError> {
+        if !self.filters(doc) {
+            return Ok(None);
+        }
+        Ok(self
+            .matcher
+            .matches(text()?.as_ref(), &mut scratch.folded, &mut scratch.tf))
     }
 
     fn filters(&self, doc: &DocView<'_>) -> bool {
@@ -526,15 +534,7 @@ impl Ranked<'_> {
         text: impl FnOnce() -> Result<T, SearchError>,
     ) -> Result<ControlFlow<()>, SearchError> {
         self.plan.interrupt.check()?;
-        if !self.plan.filters(doc) {
-            return Ok(ControlFlow::Continue(()));
-        }
-        let scratch = &mut self.scratch;
-        if let Some(chars) =
-            self.plan
-                .matcher
-                .matches(text()?.as_ref(), &mut scratch.folded, &mut scratch.tf)
-        {
+        if let Some(chars) = self.plan.check(doc, text, &mut self.scratch)? {
             self.candidates.push(Match {
                 key: TimeKey::new(doc.ts, doc.id),
                 session: doc.session,
@@ -722,7 +722,12 @@ mod tests {
             ranked.finish().unwrap();
         } else {
             let mut timeline = plan.timeline();
-            for doc in docs.iter().rev() {
+            let fed: Vec<&Doc> = if plan.order() == Order::Oldest {
+                docs.iter().collect()
+            } else {
+                docs.iter().rev().collect()
+            };
+            for doc in fed {
                 let flow = timeline
                     .push(&DocView::from(doc), text(doc), |_| Ok(false))
                     .unwrap();
@@ -746,13 +751,13 @@ mod tests {
 
     #[test]
     fn a_timeline_with_terms_reads_the_text_of_only_the_docs_its_filters_pass() {
-        for order in [Order::Newest, Order::Oldest] {
+        for (order, read) in [(Order::Newest, [6, 4, 2]), (Order::Oldest, [2, 4, 6])] {
             let query = prompts(Query {
                 terms: vec!["needle".to_owned()],
                 order,
                 ..Query::default()
             });
-            assert_eq!(read_texts(&query), [6, 4, 2], "{order:?}");
+            assert_eq!(read_texts(&query), read, "{order:?}");
         }
     }
 

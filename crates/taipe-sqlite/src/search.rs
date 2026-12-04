@@ -17,8 +17,6 @@ use crate::index::{IndexDb, KindCode, chain_key, doc_columns, handles, text_colu
 use crate::sql::{RowExt, bound};
 use crate::wal::StorageFailure;
 
-/// The columns [`IndexDb::view`] and [`IndexDb::text`] read, from `docs`
-/// joined by [`handles`].
 macro_rules! view_columns {
     () => {
         concat!(
@@ -770,7 +768,12 @@ mod tests {
             terms(Order::Oldest),
             excluding.clone(),
             collapsed(terms(Order::Newest)),
-            collapsed(excluding),
+            collapsed(terms(Order::Oldest)),
+            collapsed(excluding.clone()),
+            collapsed(Query {
+                order: Order::Oldest,
+                ..excluding
+            }),
         ];
         let whole = mixed();
         let damaged = mixed();
