@@ -53,8 +53,6 @@ macro_rules! text_columns {
 }
 pub(crate) use text_columns;
 
-/// The columns [`IndexDb::doc`] reads a row of `docs` from, joined by
-/// [`handles`].
 macro_rules! doc_columns {
     () => {
         concat!(
@@ -346,7 +344,6 @@ impl Search for SqliteIndexReader {
 pub(crate) struct IndexDb {
     pub(crate) conn: Connection,
     pub(crate) interrupt: Arc<Mutex<Interrupt>>,
-    /// The reader's line ceiling, past which no doc's text is read.
     pub(crate) line_ceiling: u64,
     pub(crate) decoder: RefCell<Decoder>,
 }
@@ -625,7 +622,6 @@ impl IndexDb {
         String::from_utf8(decoded).map_err(|error| TextError::Utf8(error).at(row, "bytes"))
     }
 
-    /// Reads a row of `docs` from the [`doc_columns`] of `row`.
     pub(crate) fn doc(&self, row: &Row<'_>) -> rusqlite::Result<Doc> {
         let key_column = row.as_ref().column_index("key")?;
         let key = StoredKey {
@@ -656,7 +652,6 @@ impl IndexDb {
     }
 }
 
-/// Why a doc's stored text does not read back.
 #[derive(Debug, thiserror::Error)]
 enum TextError {
     #[error("a stored length of {0} bytes is past the line ceiling")]
@@ -672,7 +667,6 @@ enum TextError {
 }
 
 impl TextError {
-    /// Returns the error as the failure of `row`'s `column`.
     fn at(self, row: &Row<'_>, column: &str) -> rusqlite::Error {
         match row.as_ref().column_index(column) {
             Ok(index) => {
@@ -1236,8 +1230,6 @@ impl<'c> IndexTx<'c> {
             )?)
     }
 
-    /// Stores `doc` with its text compressed, or raw if that is no
-    /// smaller, and gives the full-text table its plain text.
     fn insert(&self, topic: TopicId, doc: &DocRef<'_>, encoder: &mut Encoder) -> Result<()> {
         if self.0.stored_copy(doc.key, doc.id.n)?.is_some() {
             return Ok(());
@@ -1914,13 +1906,10 @@ mod tests {
         const B: u64 = 4352;
         const B_BYTES: usize = 4352;
 
-        /// Text that compresses, `len` bytes long.
         fn compressible(len: usize) -> String {
             "the same words again ".repeat(400)[..len].to_owned()
         }
 
-        /// Returns an index under the line ceiling `B` holding `texts` as
-        /// docs 1, 2 and so on, each of its own entry.
         fn holding(texts: &[&str]) -> SqliteIndex {
             let mut index = SqliteIndex::open_in_memory(B).unwrap();
             index.reset(HEADER).unwrap();

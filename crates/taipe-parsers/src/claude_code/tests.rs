@@ -296,8 +296,6 @@ fn one_of(kept: Kept) -> Doc {
     docs.remove(0)
 }
 
-/// A Claude Code record holding `strings` in its wrapper, its message's
-/// text, thinking and tool blocks, and a tool's input.
 fn record_of(strings: &[String; 4], role: &str) -> String {
     let [title, text, thinking, input] = strings;
     serde_json::json!({

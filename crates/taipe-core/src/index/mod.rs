@@ -748,7 +748,6 @@ pub struct Parsers {
     version: u32,
     line_ceiling: u64,
     ceiling: usize,
-    /// The line ceiling less the line break between two ends.
     room: usize,
     harnesses: HashMap<Harness, Box<dyn Parser>>,
 }
@@ -783,7 +782,6 @@ impl Parsers {
         self
     }
 
-    /// Returns the header of the index of `topic` these parsers build.
     #[must_use]
     pub fn header(&self, topic: TopicId) -> Header {
         Header {
@@ -821,8 +819,6 @@ impl Parsers {
         }
     }
 
-    /// Returns the doc of `entry`'s two ends if what it keeps, with a stub's
-    /// line break, is longer than the line ceiling.
     fn ends<'b>(&self, entry: &'b Entry, arena: &'b Bump) -> Option<DocRef<'b>> {
         let (first, last) = self.two_ends(&entry.kept)?;
         Some(DocRef::ends(entry, first, last, arena))
@@ -844,7 +840,6 @@ mod tests {
     const CEILING: u64 = 4352;
     const C: usize = 4352;
 
-    /// Indexes a whole line as its text and a stub as its two ends.
     struct Raw;
 
     impl Parser for Raw {

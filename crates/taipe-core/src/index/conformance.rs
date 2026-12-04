@@ -91,7 +91,6 @@ macro_rules! index_conformance {
     };
 }
 
-/// The line ceiling of [`HEADER`] and of [`words`].
 pub const LINE_CEILING: u64 = 1 << 20;
 
 pub const HEADER: Header = Header {
