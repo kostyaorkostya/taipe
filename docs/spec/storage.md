@@ -187,13 +187,13 @@ exactly one writing process
 - It keeps one checkpoint per entry applied.
 - Each doc's text is compressed on its own with zstd, or stored raw when
   that is no smaller (`codec`), with its length in bytes beside it, which
-  is the length the index reports for the doc. A frame carries its
-  content size and a checksum, so that damage fails the read instead of
-  changing the text.
+  is the length the index reports for the doc. Its zstd frame carries
+  its content size and a checksum, so that damage fails the read instead
+  of changing the text.
 - A reader decodes a doc's text within its own line ceiling, not the one
-  the index's header holds. A stored length or stored bytes over that ceiling, or
-  bytes that do not decode to exactly the stored length of UTF-8, fail
-  the read, and stored bytes over it are not loaded.
+  the index's header holds. A stored length or stored bytes over that
+  ceiling, or bytes that do not decode to exactly the stored length of
+  UTF-8, fail the read, and stored bytes over it are not read.
 - A doc names its session and subagent by their rows' integer ids, and a
   row holds its handle, unique in its table. A rewind checks each session
   and subagent its deleted docs named for a doc left naming it, by a
