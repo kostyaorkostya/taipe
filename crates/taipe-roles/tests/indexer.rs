@@ -223,7 +223,7 @@ fn an_entry_the_watchdog_skips_is_not_parsed() {
     watchdog.skips.insert(A, skips);
 
     settle(&mut scheduler(16), &mut topics, &watchdog);
-    assert_eq!(texts(&topics, A), ["a1", "[SKIPPED]", "a3"]);
+    assert_eq!(texts(&topics, A), ["a1", "[SKPPD]", "a3"]);
     assert!(!watchdog.beats.into_inner().contains(&Some((A, Lsn(2)))));
 }
 

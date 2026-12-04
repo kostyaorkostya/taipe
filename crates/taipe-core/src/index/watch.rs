@@ -63,7 +63,7 @@ pub(crate) fn skipped(entry: &Entry) -> DocRef<'_> {
         kind: Kind::Other,
         tool: None,
         call: None,
-        text: "[SKIPPED]",
+        text: "[SKPPD]",
         truncated: false,
     }
 }

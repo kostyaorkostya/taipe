@@ -596,7 +596,7 @@ mod tests {
         let skipped = &docs(&index)[2];
         assert_eq!(skipped.id, DocId { lsn: Lsn(3), n: 0 });
         assert_eq!(skipped.kind, Kind::Other);
-        assert_eq!(skipped.text, "[SKIPPED]");
+        assert_eq!(skipped.text, "[SKPPD]");
         assert!(!beats.0.into_inner().contains(&Some(Lsn(3))));
     }
 }
