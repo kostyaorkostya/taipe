@@ -11,7 +11,8 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use taipe_core::clock::{Clock as _, SystemClock};
 
 use hex::FromHex;
 use rustix::io::fcntl_dupfd_cloexec;
@@ -117,7 +118,7 @@ async fn chaos_kills_the_processes_it_names_and_the_server_recovers() {
     let server = Server::start(dir.path(), CHAOS);
 
     let mut injected = 0;
-    let deadline = Instant::now() + WITHIN;
+    let deadline = SystemClock.now() + WITHIN;
     let roles = loop {
         injected += 1;
         let injections = server.reported("injecting a fault", injected);
@@ -128,7 +129,7 @@ async fn chaos_kills_the_processes_it_names_and_the_server_recovers() {
         if roles.contains(&"ingest-worker") && roles.contains(&"indexer") {
             break injections;
         }
-        assert!(Instant::now() < deadline, "{roles:?}");
+        assert!(SystemClock.now() < deadline, "{roles:?}");
     };
     for injection in &roles {
         assert_eq!(injection["fields"]["fault"], "kill");
@@ -168,9 +169,9 @@ async fn chaos_kills_the_processes_it_names_and_the_server_recovers() {
 }
 
 fn stopped(pid: i32, stopped: bool) {
-    let deadline = Instant::now() + WITHIN;
+    let deadline = SystemClock.now() + WITHIN;
     while (state(pid) == 'T') != stopped {
-        assert!(Instant::now() < deadline, "{pid} is in {}", state(pid));
+        assert!(SystemClock.now() < deadline, "{pid} is in {}", state(pid));
         thread::sleep(Duration::from_millis(5));
     }
 }
@@ -328,7 +329,7 @@ async fn the_verifier_checks_what_the_indexer_indexed_and_finds_nothing() {
     collector.append(log::Head::empty(0), line).await;
     collector.finish().await;
 
-    let deadline = Instant::now() + WITHIN;
+    let deadline = SystemClock.now() + WITHIN;
     loop {
         let verified: Vec<serde_json::Value> = server
             .lines
@@ -343,7 +344,7 @@ async fn the_verifier_checks_what_the_indexer_indexed_and_finds_nothing() {
             assert_eq!(last["role"], "verifier");
             break;
         }
-        assert!(Instant::now() < deadline, "{verified:?}");
+        assert!(SystemClock.now() < deadline, "{verified:?}");
         thread::sleep(Duration::from_millis(20));
     }
     let lines = Arc::clone(&server.lines);
@@ -544,7 +545,7 @@ fn a_key_holder_whose_key_is_no_longer_32_bytes_stops_before_it_serves() {
             .set_len(len)
             .unwrap();
         signal(holder, Signal::KILL);
-        let deadline = Instant::now() + WITHIN;
+        let deadline = SystemClock.now() + WITHIN;
         loop {
             let failed = server.lines.lock().unwrap().iter().any(|line| {
                 line["role"] == "ingest-key-holder"
@@ -555,7 +556,7 @@ fn a_key_holder_whose_key_is_no_longer_32_bytes_stops_before_it_serves() {
                 break;
             }
             assert!(
-                Instant::now() < deadline,
+                SystemClock.now() < deadline,
                 "the key holder never refused {name}"
             );
             thread::sleep(Duration::from_millis(10));
@@ -653,7 +654,7 @@ fn each_process_holds_only_what_it_was_handed() {
     let key = dir.path().join("server.key").display().to_string();
     let ingest = listener_inode(server.address("ingest"));
     let query = listener_inode(server.address("query"));
-    let deadline = Instant::now() + WITHIN;
+    let deadline = SystemClock.now() + WITHIN;
     for role in [
         "ingest-worker",
         "ingest-acl",
@@ -693,7 +694,7 @@ fn each_process_holds_only_what_it_was_handed() {
                 break;
             }
             assert!(
-                Instant::now() < deadline,
+                SystemClock.now() < deadline,
                 "{role} holds {held:?}, the key {key}, listeners {ingest} {query}"
             );
             thread::sleep(Duration::from_millis(10));
@@ -743,10 +744,10 @@ fn an_indexer_that_stops_beating_is_killed_and_started_again() {
         "\n[starter]\nparse_timeout = \"1s\"\nheartbeat_timeout = \"1s\"\n",
     );
     let indexer = server.pid_of("indexer");
-    let frozen = Instant::now();
+    let frozen = SystemClock.now();
     signal(indexer, Signal::STOP);
     server.reported("the indexer stopped beating, killing it", 1);
-    assert!(frozen.elapsed() >= Duration::from_millis(900));
+    assert!((SystemClock.now() - frozen) >= Duration::from_millis(900));
     let restarting = server.reported("restarting", 1);
     assert_eq!(restarting[0]["fields"]["group"], "indexer");
     server.reported("spawned", 12);
@@ -778,12 +779,12 @@ fn a_second_stop_signal_kills_what_is_left_at_once() {
         server.starter.try_wait().unwrap().is_none(),
         "a front that cannot drain holds the stop"
     );
-    let asked = Instant::now();
+    let asked = SystemClock.now();
     signal(starter, Signal::TERM);
     server.reported("asked again to stop, killing the processes", 1);
     let lines = Arc::clone(&server.lines);
     assert!(server.wait().success());
-    assert!(asked.elapsed() < Duration::from_secs(5));
+    assert!((SystemClock.now() - asked) < Duration::from_secs(5));
     let killed = lines
         .lock()
         .unwrap()
@@ -803,14 +804,14 @@ fn the_starter_kills_what_has_not_stopped_by_the_deadline() {
          \n[query.front.accepting]\ndrain_timeout = \"1s\"\n",
     );
     signal(server.pid_of("ingest-front"), Signal::STOP);
-    let stopped = Instant::now();
+    let stopped = SystemClock.now();
     signal(i32::try_from(server.starter.id()).unwrap(), Signal::TERM);
     let kills = server.reported(
         "killing the processes still running past the stop timeout",
         1,
     );
     assert_eq!(kills.len(), 1);
-    assert!(stopped.elapsed() >= Duration::from_secs(10));
+    assert!((SystemClock.now() - stopped) >= Duration::from_secs(10));
     assert!(server.wait().success());
 }
 
@@ -885,12 +886,12 @@ async fn a_verifier_the_out_of_memory_killer_takes_blames_no_entry() {
 /// Sends `request` on the admin socket at `socket` and returns its answer,
 /// connecting again while the admin server is not serving yet.
 fn admin(socket: &Path, request: AdminRequest) -> Result<AdminAnswer, AdminFailure> {
-    let deadline = Instant::now() + WITHIN;
+    let deadline = SystemClock.now() + WITHIN;
     let mut stream = loop {
         match std::os::unix::net::UnixStream::connect(socket) {
             Ok(stream) => break stream,
             Err(error) => {
-                assert!(Instant::now() < deadline, "no admin socket: {error}");
+                assert!(SystemClock.now() < deadline, "no admin socket: {error}");
                 thread::sleep(Duration::from_millis(10));
             }
         }
@@ -1007,9 +1008,9 @@ async fn an_identity_issued_with_the_admin_cli_appends_until_revoked() {
     std::fs::create_dir(dir.path().join("data")).unwrap();
     let server = Server::start(dir.path(), "");
     let socket = dir.path().join("admin.sock");
-    let deadline = Instant::now() + WITHIN;
+    let deadline = SystemClock.now() + WITHIN;
     while !socket.exists() {
-        assert!(Instant::now() < deadline, "no admin socket");
+        assert!(SystemClock.now() < deadline, "no admin socket");
         thread::sleep(Duration::from_millis(10));
     }
     let json = |out: String| -> serde_json::Value { serde_json::from_str(&out).unwrap() };
@@ -1090,14 +1091,14 @@ async fn a_collector_pinning_a_previous_key_is_served_and_reported_once() {
             .contains(&format!("TAIPE_SERVER_KEY={}", hex::encode(primary)))
     );
     for pinned in [previous, primary, previous] {
-        let deadline = Instant::now() + WITHIN;
+        let deadline = SystemClock.now() + WITHIN;
         let collector = loop {
             if let Some(collector) =
                 Collector::try_connect_pinning(&server, &WRITER_KEY, &pinned).await
             {
                 break collector;
             }
-            assert!(Instant::now() < deadline, "no answer pinning {pinned:?}");
+            assert!(SystemClock.now() < deadline, "no answer pinning {pinned:?}");
             compio::time::sleep(Duration::from_millis(50)).await;
         };
         collector.finish().await;
@@ -1421,9 +1422,9 @@ async fn the_query_cli_searches_and_shows_what_a_collector_appended() {
     std::fs::write(temp.join("kept"), b"x").unwrap();
     let server = Server::start(dir.path(), "[temp]\nspill = 0\n");
     let socket = dir.path().join("admin.sock");
-    let deadline = Instant::now() + WITHIN;
+    let deadline = SystemClock.now() + WITHIN;
     while !socket.exists() {
-        assert!(Instant::now() < deadline, "no admin socket");
+        assert!(SystemClock.now() < deadline, "no admin socket");
         thread::sleep(Duration::from_millis(10));
     }
     let json = |out: String| -> serde_json::Value { serde_json::from_str(&out).unwrap() };
@@ -1473,14 +1474,14 @@ async fn the_query_cli_searches_and_shows_what_a_collector_appended() {
         random: std::sync::Arc::new(taipe_wire::OsRandom),
         clock: std::rc::Rc::new(taipe_core::clock::SystemClock),
     });
-    let deadline = Instant::now() + WITHIN;
+    let deadline = SystemClock.now() + WITHIN;
     loop {
         let (ok, out, err) = query_cli(&mut dial, &["search", "other port"]);
         if ok && out.contains("other port") {
             break;
         }
         assert!(
-            Instant::now() < deadline,
+            SystemClock.now() < deadline,
             "the last line was never indexed: {out}{err}; the server reported {:#?}",
             server.lines.lock().unwrap()
         );
@@ -1585,9 +1586,9 @@ fn restore_mode_runs_without_listeners_and_until_it_finishes_no_other_mode_runs(
         (&"none".into(), &"none".into(), &true.into())
     );
     let marker = restoring_marker(&dir.path().join("data"));
-    let deadline = Instant::now() + WITHIN;
+    let deadline = SystemClock.now() + WITHIN;
     while !marker.exists() {
-        assert!(Instant::now() < deadline, "no marker of a restore");
+        assert!(SystemClock.now() < deadline, "no marker of a restore");
         thread::sleep(Duration::from_millis(10));
     }
     for role in ["ingest-worker", "admin", "backup", "indexer"] {
@@ -1704,7 +1705,7 @@ fn a_front_is_handed_the_public_keys_and_only_a_key_holder_the_private_ones() {
 /// Returns the names of the descriptors the starter handed the latest
 /// process spawned as `role`, from its `TAIPE_FDS`.
 fn handed(server: &Server, role: &str) -> BTreeSet<String> {
-    let deadline = Instant::now() + WITHIN;
+    let deadline = SystemClock.now() + WITHIN;
     let fds = loop {
         let fds = server
             .environment(role)
@@ -1713,7 +1714,7 @@ fn handed(server: &Server, role: &str) -> BTreeSet<String> {
         if let Some(fds) = fds {
             break fds;
         }
-        assert!(Instant::now() < deadline, "{role} shows no environment");
+        assert!(SystemClock.now() < deadline, "{role} shows no environment");
         thread::sleep(Duration::from_millis(10));
     };
     fds.split(',')
@@ -1974,12 +1975,12 @@ fn a_stop_while_the_ingest_group_waits_to_restart_ends_at_once() {
     server.reported("spawned", 12);
     signal(server.pid_of("ingest-front"), Signal::KILL);
     server.reported("restarting", 1);
-    let began = Instant::now();
+    let began = SystemClock.now();
     stop_and_wait(server);
     assert!(
-        began.elapsed() < Duration::from_secs(5),
+        (SystemClock.now() - began) < Duration::from_secs(5),
         "{:?}",
-        began.elapsed()
+        (SystemClock.now() - began)
     );
 }
 
@@ -2000,9 +2001,9 @@ async fn a_cursor_pages_its_own_search_alone_and_not_past_a_restart() {
     let dir = TempDir::new().unwrap();
     let server = Server::start(dir.path(), "");
     let socket = dir.path().join("admin.sock");
-    let deadline = Instant::now() + WITHIN;
+    let deadline = SystemClock.now() + WITHIN;
     while !socket.exists() {
-        assert!(Instant::now() < deadline, "no admin socket");
+        assert!(SystemClock.now() < deadline, "no admin socket");
         thread::sleep(Duration::from_millis(10));
     }
     cli(&socket, &["topic", "create", "work"]);
@@ -2046,12 +2047,15 @@ async fn a_cursor_pages_its_own_search_alone_and_not_past_a_restart() {
         random: std::sync::Arc::new(taipe_wire::OsRandom),
         clock: std::rc::Rc::new(taipe_core::clock::SystemClock),
     });
-    let deadline = Instant::now() + WITHIN;
+    let deadline = SystemClock.now() + WITHIN;
     while !query_cli(&mut dial, &["search", "three"])
         .1
         .contains("three")
     {
-        assert!(Instant::now() < deadline, "the last line was never indexed");
+        assert!(
+            SystemClock.now() < deadline,
+            "the last line was never indexed"
+        );
         thread::sleep(Duration::from_millis(100));
     }
     let run = |dial: &mut Polling, words: &[String]| {
@@ -2140,14 +2144,14 @@ async fn a_cursor_pages_its_own_search_alone_and_not_past_a_restart() {
 
     signal(server.pid_of("query-worker"), Signal::KILL);
     server.reported("restarting", 1);
-    let deadline = Instant::now() + WITHIN;
+    let deadline = SystemClock.now() + WITHIN;
     loop {
         let (ok, _, err) = run(&mut dial, &words);
         if err.contains(stale) {
             assert!(!ok);
             break;
         }
-        assert!(Instant::now() < deadline, "{ok} {err}");
+        assert!(SystemClock.now() < deadline, "{ok} {err}");
         thread::sleep(Duration::from_millis(100));
     }
 }

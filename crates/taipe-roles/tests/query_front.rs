@@ -3,7 +3,8 @@ use std::os::unix::net;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use taipe_core::clock::{Clock as _, SystemClock};
 
 use compio::BufResult;
 use compio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -792,7 +793,7 @@ async fn a_search_past_its_budget_fails_and_the_next_is_answered() {
     let acl = acl_server_asking(&registry(), &config, vouchers, Box::new(|_| Asked::Answer)).await;
     let front = front_on(config, 1, acl).await;
     let mut cli = connect(&front, READER).await;
-    let started = Instant::now();
+    let started = SystemClock.now();
     cli.search("slow").await;
     assert!(matches!(
         cli.event().await,
@@ -801,7 +802,7 @@ async fn a_search_past_its_budget_fails_and_the_next_is_answered() {
             ..
         })
     ));
-    assert!(started.elapsed() < Duration::from_millis(2500));
+    assert!((SystemClock.now() - started) < Duration::from_millis(2500));
     assert!(cli.page("alpha").await.is_ok());
 }
 
@@ -1046,12 +1047,12 @@ async fn one_identitys_slow_searches_do_not_hold_back_anothers() {
     }
     compio::time::sleep(Duration::from_millis(50)).await;
     let mut fast = connect(&front, OTHER).await;
-    let started = Instant::now();
+    let started = SystemClock.now();
     assert!(fast.page("alpha").await.is_ok());
     assert!(
-        started.elapsed() < Duration::from_millis(600),
+        (SystemClock.now() - started) < Duration::from_millis(600),
         "waited {:?}",
-        started.elapsed()
+        (SystemClock.now() - started)
     );
 }
 
@@ -1099,12 +1100,12 @@ async fn a_frame_that_fails_ends_the_connection_without_awaiting_its_answers() {
     cli.search("slow").await;
     compio::time::sleep(Duration::from_millis(50)).await;
     cli.send_a_frame_that_fails().await;
-    let started = Instant::now();
+    let started = SystemClock.now();
     read_until_closed(&mut cli.stream).await;
     assert!(
-        started.elapsed() < Duration::from_secs(1),
+        (SystemClock.now() - started) < Duration::from_secs(1),
         "waited {:?}",
-        started.elapsed()
+        (SystemClock.now() - started)
     );
 }
 
@@ -1129,12 +1130,12 @@ async fn a_search_running_at_the_end_of_its_connections_lifetime_is_cancelled_as
     assert_eq!(cli.event().await, Some(Event::End(Reason::Expired)));
     assert_eq!(cli.event().await, None);
     let mut next = connect(&front, SEARCHER).await;
-    let started = Instant::now();
+    let started = SystemClock.now();
     assert!(next.page("alpha").await.is_ok());
     assert!(
-        started.elapsed() < Duration::from_secs(2),
+        (SystemClock.now() - started) < Duration::from_secs(2),
         "the lane was free only after {:?}",
-        started.elapsed()
+        (SystemClock.now() - started)
     );
 }
 
@@ -1148,16 +1149,16 @@ async fn a_search_whose_cli_left_is_cancelled_and_frees_its_lane() {
     next.search("alpha").await;
     front.settle().await;
     left.send_a_frame_that_fails().await;
-    let started = Instant::now();
+    let started = SystemClock.now();
     read_until_closed(&mut left.stream).await;
     assert!(matches!(
         next.event().await,
         Some(Event::Search { answer: Ok(_), .. })
     ));
     assert!(
-        started.elapsed() < Duration::from_secs(2),
+        (SystemClock.now() - started) < Duration::from_secs(2),
         "waited {:?}",
-        started.elapsed()
+        (SystemClock.now() - started)
     );
 }
 
@@ -1410,7 +1411,7 @@ async fn recording_worker(asks: &Asks, searched: &Searched) -> (Client<Queries>,
                     request,
                     reply,
                     &(std::sync::Arc::new(taipe_core::clock::SystemClock)
-                        as std::sync::Arc<dyn taipe_ipc::SharedClock + Send + Sync>),
+                        as std::sync::Arc<dyn taipe_core::clock::Clock + Send + Sync>),
                 )
             },
         );

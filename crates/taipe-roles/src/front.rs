@@ -13,7 +13,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroUsize;
 use std::pin::pin;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use taipe_core::clock::{Clock, Instant};
 
 use compio::BufResult;
 use compio::io::util::Splittable;
@@ -25,7 +26,7 @@ use futures_util::future::{Either, select};
 use local_event::Event;
 use serde::Deserialize;
 use taipe_core::log::IdentityId;
-use taipe_ipc::{Client, Monotonic, SharedClock, Unanswered};
+use taipe_ipc::{Client, Unanswered};
 use taipe_wire::Random;
 use taipe_wire::auth::{ConnectionId, FenceVoucher, Ticket, Voucher};
 use taipe_wire::message::MAX_MESSAGE;
@@ -251,7 +252,7 @@ pub(crate) struct Gate {
     tasks: Cell<usize>,
     task_ended: Event,
     random: Rc<dyn Random>,
-    clock: Rc<dyn SharedClock>,
+    clock: Rc<dyn Clock>,
 }
 
 impl Gate {
@@ -274,7 +275,7 @@ impl Gate {
         max_recent: usize,
         connection_ttl: Duration,
         random: Rc<dyn Random>,
-        clock: Rc<dyn SharedClock>,
+        clock: Rc<dyn Clock>,
     ) -> Self {
         let recent = Recent::new(max_recent, connection_ttl);
         Self {
@@ -313,7 +314,7 @@ impl Gate {
     }
 
     /// Returns the clock the front tells the time by.
-    pub fn clock(&self) -> &Rc<dyn SharedClock> {
+    pub fn clock(&self) -> &Rc<dyn Clock> {
         &self.clock
     }
 
@@ -451,8 +452,8 @@ pub(crate) trait Front: 'static {
         let gate = self.gate();
         let served = async {
             let (mut reader, writer) = stream.split();
-            let handshake = compio::time::timeout_at(
-                deadline,
+            let handshake = compio::time::timeout(
+                deadline.saturating_duration_since(gate.clock.now()),
                 gate.handshake(&mut reader, deadline, slot.source),
             );
             let established = match select(pin!(handshake), gate.stopping.clone().wait()).await {
@@ -604,9 +605,7 @@ impl Gate {
         ticket: Ticket,
     ) -> impl Future<Output = Result<Result<Admission, Refused>, taipe_ipc::Error>> + use<> {
         let connection = ticket.connection;
-        let lifetime_end = Monotonic(ticket.lifetime_end())
-            .to_instant(&*self.clock)
-            .expect("an Instant holds any u64 of nanoseconds of CLOCK_MONOTONIC");
+        let lifetime_end = Instant::from_nanos(ticket.lifetime_end());
         let fence = self.fences.listed(connection);
         let number = self.fences.number();
         self.fences.admitting.borrow_mut().insert(number);
@@ -825,7 +824,7 @@ struct KeyHolderCalls {
     in_flight: Cell<bool>,
     /// Notified when a call leaves the queue or its answer arrives.
     changed: Event,
-    clock: Rc<dyn SharedClock>,
+    clock: Rc<dyn Clock>,
 }
 
 impl KeyHolderCalls {
@@ -836,7 +835,7 @@ impl KeyHolderCalls {
         client: Client<KeyHolder>,
         recent: Recent,
         max_idle: usize,
-        clock: Rc<dyn SharedClock>,
+        clock: Rc<dyn Clock>,
     ) -> Rc<Self> {
         Rc::new(Self {
             client,
@@ -866,7 +865,7 @@ impl KeyHolderCalls {
         let started = self.hellos.borrow_mut().pop();
         drop(waiting);
         self.in_flight.set(true);
-        let call = self.client.call_by(handshake, deadline);
+        let call = self.client.call_by(handshake, deadline, &*self.clock);
         let (answer, answered) = oneshot::channel();
         let calls = Rc::clone(self);
         compio::runtime::spawn(async move {
@@ -1302,10 +1301,10 @@ impl<S: Session> Connection<S> {
         self.wake();
     }
 
-    /// Closes the connection with `reason` once `at` passes, as
+    /// Closes the connection with `reason` once `at` passes by `clock`, as
     /// [`Self::close`] does.
-    pub async fn close_at(&self, at: Instant, reason: S::Reason) {
-        compio::time::sleep_until(at).await;
+    pub async fn close_at(&self, at: Instant, reason: S::Reason, clock: &dyn Clock) {
+        compio::time::sleep(at.saturating_duration_since(clock.now())).await;
         self.close(reason);
     }
 
@@ -1432,7 +1431,7 @@ mod tests {
 
     use proptest::prelude::*;
     use proptest::test_runner::TestCaseError;
-    use taipe_ipc::{IncarnationId, Monotonic};
+    use taipe_ipc::IncarnationId;
     use taipe_wire::auth::{ConnectionKeyRoot, ConnectionKeys, TicketKey, VoucherKey};
     use taipe_wire::ingest::{self, Budget, IngestServer, Reason};
     use taipe_wire::noise::{self, ClientHandshake, ServerKey};
@@ -1440,8 +1439,10 @@ mod tests {
     use zeroize::Zeroizing;
 
     use super::*;
+
     use crate::acl::Request;
     use crate::key_holder;
+    use taipe_core::clock::SystemClock;
 
     const INCARNATION: IncarnationId = IncarnationId([3; 32]);
     const MAX_FRAME: usize = 1 << 16;
@@ -1538,7 +1539,7 @@ mod tests {
 
     /// Returns the end of a lifetime no test reaches.
     fn far_lifetime_end() -> Instant {
-        Instant::now() + TTL
+        SystemClock.now() + TTL
     }
 
     fn recorded(admission: Result<Result<Admission, Refused>, taipe_ipc::Error>) -> Recorded {
@@ -1754,7 +1755,8 @@ mod tests {
         .unwrap();
         let Reached { hello, candidates } = HelloReader::new(&[server]).push(&hello).unwrap();
         let handshake = Handshake { hello, candidates };
-        let Handshaken { answer, .. } = key_holder.handshake(&handshake, Monotonic::now()).unwrap();
+        let Handshaken { answer, .. } =
+            key_holder.handshake(&handshake, SystemClock.now()).unwrap();
         let (transport, reply) = answer.into_parts(std::rc::Rc::new(taipe_wire::OsRandom));
         (client, transport, reply)
     }
@@ -1984,7 +1986,7 @@ mod tests {
 
     fn push(queue: &mut HelloQueue, from: Source, count: usize) {
         for _ in 0..count {
-            queue.push(from, 1, Instant::now());
+            queue.push(from, 1, SystemClock.now());
         }
     }
 
@@ -2049,7 +2051,7 @@ mod tests {
         let (costly, cheap) = (source("192.0.2.1"), source("192.0.2.2"));
         let mut queue = queue();
         for _ in 0..3 {
-            queue.push(costly, 2, Instant::now());
+            queue.push(costly, 2, SystemClock.now());
         }
         push(&mut queue, cheap, 6);
         assert_eq!(
@@ -2086,7 +2088,7 @@ mod tests {
             since = match since {
                 _ if from == paced => Some(0),
                 Some(3) => {
-                    queue.push(paced, 1, Instant::now());
+                    queue.push(paced, 1, SystemClock.now());
                     None
                 }
                 since => since.map(|since| since + 1),
@@ -2101,10 +2103,10 @@ mod tests {
         let (chained, backlogged) = (source("192.0.2.1"), source("198.51.100.1"));
         let mut queue = queue();
         push(&mut queue, backlogged, 200);
-        queue.push(chained, 1, Instant::now());
+        queue.push(chained, 1, SystemClock.now());
         let tally = tally(&mut queue, 200, |queue, from| {
             if from == chained {
-                queue.push(chained, 1, Instant::now());
+                queue.push(chained, 1, SystemClock.now());
             }
         });
         assert_eq!((tally[&chained], tally[&backlogged]), (100, 100));
@@ -2116,10 +2118,10 @@ mod tests {
         let (costly, cheap) = (source("192.0.2.1"), source("198.51.100.1"));
         let charges = HashMap::from([(costly, 2), (cheap, 1)]);
         let mut queue = queue();
-        queue.push(costly, 2, Instant::now());
-        queue.push(cheap, 1, Instant::now());
+        queue.push(costly, 2, SystemClock.now());
+        queue.push(cheap, 1, SystemClock.now());
         let tally = tally(&mut queue, 300, |queue, from| {
-            queue.push(from, charges[&from], Instant::now());
+            queue.push(from, charges[&from], SystemClock.now());
         });
         assert_eq!((tally[&costly], tally[&cheap]), (100, 200));
     }
@@ -2136,7 +2138,7 @@ mod tests {
         /// Queues the fill's next hello.
         fn next(&mut self, queue: &mut HelloQueue) {
             let from = source(&format!("2001:db8:f:{:x}::1", self.hellos / 2));
-            queue.push(from, 1, Instant::now());
+            queue.push(from, 1, SystemClock.now());
             self.hellos += 1;
         }
 
@@ -2178,7 +2180,7 @@ mod tests {
                 since = match since {
                     _ if from == paced => Some(0),
                     Some(3) => {
-                        queue.push(paced, 1, Instant::now());
+                        queue.push(paced, 1, SystemClock.now());
                         None
                     }
                     since => since.map(|since| since + 1),
@@ -2199,12 +2201,12 @@ mod tests {
             let mut queue = queue();
             let mut fill = Fill::start(&mut queue, parked);
             push(&mut queue, backlogged, 400);
-            queue.push(chained, 1, Instant::now());
+            queue.push(chained, 1, SystemClock.now());
             let tally = tally(&mut queue, 900, |queue, from| {
                 if Fill::is(from) {
                     fill.next(queue);
                 } else if from == chained {
-                    queue.push(chained, 1, Instant::now());
+                    queue.push(chained, 1, SystemClock.now());
                 }
             });
             let (chained, backlogged) = (tally[&chained], tally[&backlogged]);
@@ -2218,7 +2220,7 @@ mod tests {
     #[test]
     fn hellos_from_a_recent_source_go_first_until_an_hour_after_its_admission() {
         let (recent, other) = (source("192.0.2.1"), source("198.51.100.1"));
-        let admitted = Instant::now();
+        let admitted = SystemClock.now();
         let mut queue = queue();
         queue.recent.admitted(recent, admitted);
         let first = queue.push(other, 1, admitted);
@@ -2233,7 +2235,7 @@ mod tests {
     {
         let (recent, other) = (source("192.0.2.1"), source("198.51.100.1"));
         let ttl = Duration::from_hours(3);
-        let admitted = Instant::now();
+        let admitted = SystemClock.now();
         let mut queue = HelloQueue::new(Recent::new(1, ttl), MAX_IDLE);
         queue.recent.admitted(recent, admitted);
         let first = queue.push(other, 1, admitted);
@@ -2250,7 +2252,7 @@ mod tests {
     #[test]
     fn past_its_bound_the_source_admitted_longest_ago_is_no_longer_recent() {
         let [a, b, c] = ["192.0.2.1", "192.0.2.2", "192.0.2.3"].map(source);
-        let start = Instant::now();
+        let start = SystemClock.now();
         let at = |seconds| start + Duration::from_secs(seconds);
         let mut recent = Recent::new(2, TTL);
         recent.admitted(a, at(0));
@@ -2313,7 +2315,7 @@ mod tests {
             .collect();
         sources.extend((0..100).map(|n| source(&format!("10.{n}.0.1"))));
         sources.extend((0..100).map(|n| source(&format!("2001:db8:{:x}::1", n + 2))));
-        let now = Instant::now();
+        let now = SystemClock.now();
         let mut queue = HelloQueue::new(Recent::new(sources.len(), TTL), MAX_IDLE);
         for &from in sources.iter().step_by(3) {
             queue.recent.admitted(from, now);
@@ -2370,7 +2372,7 @@ mod tests {
         push(&mut queue, busy, 21);
         served(&mut queue, 21);
         for n in 0..7 {
-            queue.push(host(n), 2 * u64::from(n) + 1, Instant::now());
+            queue.push(host(n), 2 * u64::from(n) + 1, SystemClock.now());
         }
         served(&mut queue, 7);
         assert_eq!(idle(&queue), (MAX_IDLE, 0, 1));
@@ -2393,11 +2395,11 @@ mod tests {
         push(&mut queue, busy, 21);
         served(&mut queue, 21);
         for n in 0..7 {
-            queue.push(v4(n), 2 * u64::from(n) + 1, Instant::now());
+            queue.push(v4(n), 2 * u64::from(n) + 1, SystemClock.now());
         }
         served(&mut queue, 7);
         assert_eq!(idle(&queue), (MAX_IDLE, 0, MAX_IDLE));
-        queue.push(v4(7), 15, Instant::now());
+        queue.push(v4(7), 15, SystemClock.now());
         served(&mut queue, 1);
         assert_eq!(idle(&queue), (MAX_IDLE - 1, 0, MAX_IDLE));
         let kept = |from: Source| queue.other_hellos.child(from.prefix()).is_some();
@@ -2413,7 +2415,7 @@ mod tests {
     fn past_its_bound_an_idle_source_of_the_other_group_is_forgotten_before_a_recent_one() {
         let recent = |n| source(&format!("2001:db8:{n:x}::1"));
         let other = source("198.51.100.1");
-        let now = Instant::now();
+        let now = SystemClock.now();
         let mut queue = HelloQueue::new(Recent::new(MAX_IDLE, TTL), MAX_IDLE);
         for n in 0..8 {
             queue.recent.admitted(recent(n), now);
@@ -2436,7 +2438,7 @@ mod tests {
         for keep_one in [false, true] {
             let mut queue = queue();
             let turns: Vec<_> = (0..300)
-                .map(|n| queue.push(from(n), 1, Instant::now()))
+                .map(|n| queue.push(from(n), 1, SystemClock.now()))
                 .collect();
             served(&mut queue, 2);
             for &turn in &turns[2 + usize::from(keep_one)..] {
@@ -2559,7 +2561,7 @@ mod tests {
     fn a_hello_taken_out_of_the_queue_is_never_passed_on() {
         let (a, b) = (source("192.0.2.1"), source("198.51.100.1"));
         let mut queue = queue();
-        let now = Instant::now();
+        let now = SystemClock.now();
         let gone = queue.push(a, 1, now);
         let kept = queue.push(a, 1, now);
         let other = queue.push(b, 1, now);
@@ -2627,7 +2629,7 @@ mod tests {
         ) {
             let sources = SOURCES.map(source);
             let mut queue = HelloQueue::new(Recent::new(4, TTL), 3);
-            let mut now = Instant::now();
+            let mut now = SystemClock.now();
             let mut waiting = BTreeMap::new();
             let mut taken_out = BTreeSet::new();
             let mut passed_on = BTreeSet::new();
@@ -2747,14 +2749,17 @@ mod tests {
             candidates,
         };
         compio::runtime::spawn(async move {
-            compio::time::timeout_at(deadline, calls.call(handshake, deadline, SOURCE))
-                .await
-                .unwrap_or(Err(taipe_ipc::Error::Unanswered(Unanswered::Expired)))
+            compio::time::timeout(
+                deadline.saturating_duration_since(SystemClock.now()),
+                calls.call(handshake, deadline, SOURCE),
+            )
+            .await
+            .unwrap_or(Err(taipe_ipc::Error::Unanswered(Unanswered::Expired)))
         })
     }
 
     fn later() -> Instant {
-        Instant::now() + Duration::from_secs(10)
+        SystemClock.now() + Duration::from_secs(10)
     }
 
     /// Waits until `count` hellos wait in `calls`' queue.
@@ -2814,7 +2819,7 @@ mod tests {
             &calls,
             1,
             vec![0],
-            Instant::now() + Duration::from_millis(50),
+            SystemClock.now() + Duration::from_millis(50),
         );
         assert!(matches!(
             expiring.await.unwrap(),
@@ -2916,7 +2921,7 @@ mod tests {
                 .hellos
                 .borrow()
                 .recent
-                .contains(SOURCE, Instant::now())
+                .contains(SOURCE, SystemClock.now())
         );
         let (admission, _, _) = *established;
         let recorded = recorded(Ok(Ok(admission)));
@@ -2935,7 +2940,7 @@ mod tests {
                 .hellos
                 .borrow()
                 .recent
-                .contains(SOURCE, Instant::now())
+                .contains(SOURCE, SystemClock.now())
         );
     }
 }

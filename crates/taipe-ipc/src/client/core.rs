@@ -5,7 +5,7 @@ use std::marker::PhantomData;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll};
-use std::time::Instant;
+use taipe_core::clock::Instant;
 
 use futures_channel::oneshot;
 
@@ -349,9 +349,11 @@ mod tests {
     use serde::{Deserialize, Serialize};
 
     use super::*;
+
     use crate::Envelope;
     use crate::frame::write_frame;
     use crate::stop::Stop;
+    use taipe_core::clock::{Clock as _, SystemClock};
 
     const MAX: usize = 4096;
     const INCARNATION: IncarnationId = IncarnationId([7; 32]);
@@ -398,7 +400,7 @@ mod tests {
 
     fn outcome<R>(pending: Pending<R>) -> Result<R, Error> {
         pending
-            .answer(Instant::now())
+            .answer(SystemClock.now())
             .unwrap_or_else(|_| panic!("no outcome"))
     }
 
@@ -485,7 +487,7 @@ mod tests {
     fn a_call_by_expires_at_its_deadline_unmarked_and_the_next_is_answered() {
         let cancels = Cancels::local();
         let mut calls = calls(Some(cancels.clone()));
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = SystemClock.now() + Duration::from_secs(60);
         let late = calls.call(Say(vec![1]), Some(deadline), true).unwrap();
         let next = say(&mut calls, &[2]);
         assert_eq!(late.expires_at(), Some(deadline));
@@ -510,7 +512,7 @@ mod tests {
     #[test]
     fn an_answer_wins_over_a_deadline_that_passed_with_it() {
         let mut calls = calls(None);
-        let deadline = Instant::now();
+        let deadline = SystemClock.now();
         let pending = calls.call(Say(vec![1]), Some(deadline), true).unwrap();
         let mut bytes = hello(Echo::NAME);
         bytes.extend(answered(0, &[9]));
@@ -523,7 +525,7 @@ mod tests {
     #[test]
     fn a_call_or_a_submitted_call_never_expires_by_itself() {
         let mut calls = calls(None);
-        let deadline = Instant::now();
+        let deadline = SystemClock.now();
         let submitted = calls.call(Say(vec![1]), Some(deadline), false).unwrap();
         let called = say(&mut calls, &[2]);
         let later = deadline + Duration::from_secs(3600);
@@ -723,7 +725,7 @@ mod tests {
         calls.push(&bytes);
         assert!(calls.greet().unwrap());
         assert!(calls.greet().unwrap());
-        let Err(pending) = pending.answer(Instant::now()) else {
+        let Err(pending) = pending.answer(SystemClock.now()) else {
             panic!("answered by the greeting");
         };
         calls.receive().unwrap();

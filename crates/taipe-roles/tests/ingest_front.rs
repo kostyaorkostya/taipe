@@ -5,7 +5,8 @@ use std::os::unix::net;
 use std::rc::Rc;
 use std::task::Poll;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use taipe_core::clock::Clock as _;
 
 use bytes::Bytes;
 use compio::BufResult;
@@ -23,7 +24,7 @@ use taipe_core::log::{
 use taipe_core::registry::{
     Access, Capabilities, Change, MemoryRegistry, Operation, OperationId, PublicKey, RegistryWrite,
 };
-use taipe_ipc::{Client, IncarnationId, Monotonic};
+use taipe_ipc::{Client, IncarnationId};
 use taipe_roles::acl::{self, Acl};
 use taipe_roles::ingest::front::{Accepting, Config, Front, Source};
 use taipe_roles::ingest::{self, Ingest, Worker};
@@ -793,12 +794,12 @@ impl log::Logs for ReportingLogs {
 
 /// Waits for the next training `reports` reports.
 async fn reported(reports: &std::sync::mpsc::Receiver<Training>) -> Training {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = SystemClock.now() + Duration::from_secs(10);
     loop {
         if let Ok(training) = reports.try_recv() {
             return training;
         }
-        assert!(Instant::now() < deadline, "no training reported");
+        assert!(SystemClock.now() < deadline, "no training reported");
         compio::time::sleep(Duration::from_millis(10)).await;
     }
 }
@@ -892,11 +893,11 @@ async fn a_collector_still_connected_at_the_end_of_its_lifetime_is_ended_as_expi
     let (stream, served) = worker();
     let (front, _running) = front_lasting(CONFIG, BRIEF_TTL, stream, served).await;
     let arrivals = listen(&front);
-    let connected = Instant::now();
+    let connected = SystemClock.now();
     let mut collector = connect(&arrivals, WRITER).await;
     assert_eq!(collector.event().await, Some(Event::End(Reason::Expired)));
     assert_eq!(collector.event().await, None);
-    let lasted = connected.elapsed();
+    let lasted = SystemClock.now() - connected;
     assert!(
         (BRIEF_TTL / 2..BRIEF_TTL * 10).contains(&lasted),
         "{lasted:?}"
@@ -1033,11 +1034,11 @@ async fn a_revoked_identity_gets_no_reply() {
 async fn garbage_gets_no_reply_until_the_deadline() {
     let (front, _, _running) = front_with(BRIEF_HANDSHAKES).await;
     let mut stream = listen(&front).arrive(1);
-    let opened = Instant::now();
+    let opened = SystemClock.now();
     let BufResult(written, _) = stream.write_all(vec![0x5a; 4096]).await;
     written.unwrap();
     assert_eq!(read_to_end(&mut stream).await, b"");
-    assert!(opened.elapsed() >= Duration::from_millis(250));
+    assert!((SystemClock.now() - opened) >= Duration::from_millis(250));
 }
 
 #[compio::test]
@@ -1367,10 +1368,10 @@ async fn an_idle_connection_is_closed_at_the_handshake_timeout() {
     };
     let (front, _, _running) = front_with(config).await;
     let arrivals = listen(&front);
-    let opened = Instant::now();
+    let opened = SystemClock.now();
     let mut stream = arrivals.arrive(1);
     assert_eq!(read_to_end(&mut stream).await, b"");
-    let held = opened.elapsed();
+    let held = SystemClock.now() - opened;
     assert!(
         (Duration::from_millis(250)..Duration::from_secs(2)).contains(&held),
         "held for {held:?}"
@@ -1426,10 +1427,10 @@ async fn stopping_closes_handshakes_in_progress_at_once() {
     let (arrivals, stop, running) = listen_until(&front);
     let mut idle = arrivals.arrive(1);
     settle().await;
-    let stopped = Instant::now();
+    let stopped = SystemClock.now();
     stop.send(()).unwrap();
     within_limit(running).await.unwrap();
-    assert!(stopped.elapsed() < Duration::from_secs(5));
+    assert!((SystemClock.now() - stopped) < Duration::from_secs(5));
     assert_eq!(read_to_end(&mut idle).await, b"");
 }
 
@@ -1499,10 +1500,10 @@ async fn connections_still_open_past_the_drain_timeout_are_dropped() {
     collector.client.head(b"/never").unwrap();
     collector.flush().await;
     settle().await;
-    let stopped = Instant::now();
+    let stopped = SystemClock.now();
     stop.send(()).unwrap();
     within_limit(running).await.unwrap();
-    let took = stopped.elapsed();
+    let took = SystemClock.now() - stopped;
     assert!(
         (Duration::from_millis(250)..Duration::from_secs(5)).contains(&took),
         "took {took:?}"
@@ -1584,7 +1585,7 @@ impl Held {
                     seen_tx.send(handshake.candidates.clone()).unwrap();
                     go_rx.recv().unwrap();
                     reply.answer(handshake, |handshake| {
-                        server.handshake(&handshake, Monotonic::now())
+                        server.handshake(&handshake, SystemClock.now())
                     })
                 },
             );
@@ -1951,7 +1952,7 @@ async fn a_connection_reset_during_its_handshake_gives_up_its_handshake() {
     compio::time::sleep(Duration::from_millis(100)).await;
     rustix::net::sockopt::set_socket_linger(&reset, Some(Duration::ZERO)).unwrap();
     drop(reset);
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = SystemClock.now() + Duration::from_secs(5);
     loop {
         let mut stream = compio::net::TcpStream::connect(address).await.unwrap();
         let (_, hello) = ClientHandshake::<wire::Limits>::start(
@@ -1968,7 +1969,7 @@ async fn a_connection_reset_during_its_handshake_gives_up_its_handshake() {
             return;
         }
         assert!(
-            Instant::now() < deadline,
+            SystemClock.now() < deadline,
             "the reset connection still holds its source's one handshake"
         );
         compio::time::sleep(Duration::from_millis(20)).await;
@@ -2203,13 +2204,13 @@ async fn past_as_many_fenced_connections_draining_as_it_serves_a_fenced_one_is_c
     cut.client.head(b"/b").unwrap();
     cut.flush().await;
     compio::time::sleep(Duration::from_millis(100)).await;
-    let fencing = Instant::now();
+    let fencing = SystemClock.now();
     let mut last = connect(&arrivals, WRITER).await;
     assert_eq!(cut.event().await, None);
     assert!(
-        fencing.elapsed() < Duration::from_secs(2),
+        (SystemClock.now() - fencing) < Duration::from_secs(2),
         "closed after {:?}",
-        fencing.elapsed()
+        (SystemClock.now() - fencing)
     );
 
     release.send(()).unwrap();
@@ -2389,7 +2390,7 @@ async fn expiring_acl() -> Client<Acl> {
             &taipe_core::clock::SystemClock,
             |request, reply| match request {
                 acl::Request::Authorize(authorize) => reply.answer(authorize, |authorize| {
-                    let voucher = server.authorize_at(&authorize, Monotonic::now())?;
+                    let voucher = server.authorize_at(&authorize, SystemClock.now())?;
                     Ok(keys::voucher_key().issue(auth::Authorized {
                         expiry: 0,
                         ..voucher.authorized

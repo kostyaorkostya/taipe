@@ -1,7 +1,8 @@
 //! A backup restored through the roles alone, over the in-memory stores,
 //! and backed up again.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use taipe_core::clock::{Clock as _, SystemClock};
 use taipe_roles::Mode;
 
 use taipe_backup::{Convert, Event, Kind, Reader, Writer};
@@ -200,7 +201,7 @@ fn restore(file: &[u8]) -> (MemoryRegistry, MemoryLogs) {
     let none = MemoryLogs::default();
     let mut readers = LogsOf(&none);
     let mut backup = Backup::new(&mut readers, &mut backup_reader);
-    let now = Instant::now();
+    let now = SystemClock.now();
 
     let mut reader = Reader::new();
     reader.push(file);

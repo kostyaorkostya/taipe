@@ -534,7 +534,6 @@ impl ServerConfig {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
-    use std::time::Instant;
 
     use bytes::Bytes;
     use taipe_core::log::stub::Stub;
@@ -550,6 +549,8 @@ mod tests {
     use zeroize::Zeroizing;
 
     use super::*;
+
+    use taipe_core::clock::{Clock as _, SystemClock};
 
     /// Returns the bytes the front's call to the ingest worker takes in a
     /// frame for an append of `lines` with the longest path and harness name,
@@ -580,7 +581,7 @@ mod tests {
             ),
         );
         server.push(&bytes);
-        let request = server.next_request(Instant::now()).unwrap().unwrap();
+        let request = server.next_request(SystemClock.now()).unwrap().unwrap();
         let sent = request.sent();
         let voucher = VoucherKey::new(Zeroizing::new([3; VoucherKey::LEN])).issue(Authorized {
             connection,

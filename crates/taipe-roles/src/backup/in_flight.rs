@@ -1,5 +1,5 @@
 use std::collections::{HashSet, VecDeque};
-use std::time::Instant;
+use taipe_core::clock::Instant;
 
 use taipe_core::log::{TopicId, Trained};
 

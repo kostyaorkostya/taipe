@@ -3,7 +3,9 @@ use std::os::unix::net;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use taipe_core::clock::Clock as _;
+use taipe_core::clock::Instant;
 
 use compio::net::UnixStream;
 use serde::{Deserialize, Serialize};
@@ -324,9 +326,9 @@ async fn a_busy_handler_ticks_again_at_once_and_still_answers_what_waits() {
                 ticks: 0,
                 before_request: None,
             };
-            let started = Instant::now();
+            let started = SystemClock.now();
             let served = serve_ticking(&mut theirs, &mut busy);
-            served.map(|()| (busy, started.elapsed()))
+            served.map(|()| (busy, (SystemClock.now() - started)))
         });
         let (client, driver) =
             Client::<Echo>::connect(UnixStream::from_std(ours).unwrap(), INCARNATION, MAX)
@@ -560,9 +562,9 @@ async fn a_call_made_while_a_write_is_blocked_is_sent_before_the_hang_up() {
             move |bytes: Vec<u8>| {
                 if bytes.is_empty() {
                     running.store(true, Ordering::Relaxed);
-                    let started = Instant::now();
+                    let started = SystemClock.now();
                     while !release.load(Ordering::Relaxed) {
-                        assert!(started.elapsed() < BOUND, "never released");
+                        assert!((SystemClock.now() - started) < BOUND, "never released");
                         thread::sleep(Duration::from_millis(1));
                     }
                 }
@@ -768,15 +770,18 @@ fn start_cancellable() -> (UnixStream, Cancels, Server, Seen, Arc<AtomicBool>) {
                     };
                     if bytes.first() == Some(&0) {
                         waiting.store(true, Ordering::Relaxed);
-                        let started = Instant::now();
-                        while reply.stop().reason(Instant::now()).is_none() {
-                            assert!(started.elapsed() < Duration::from_secs(10), "never stopped");
+                        let started = SystemClock.now();
+                        while reply.stop().reason(SystemClock.now()).is_none() {
+                            assert!(
+                                (SystemClock.now() - started) < Duration::from_secs(10),
+                                "never stopped"
+                            );
                             thread::sleep(Duration::from_millis(1));
                         }
                     }
                     seen.lock()
                         .unwrap()
-                        .push((bytes.clone(), reply.stop().reason(Instant::now())));
+                        .push((bytes.clone(), reply.stop().reason(SystemClock.now())));
                     reply.answer(Say(bytes), |Say(bytes)| bytes)
                 },
             )
@@ -792,10 +797,10 @@ fn start_cancellable() -> (UnixStream, Cancels, Server, Seen, Arc<AtomicBool>) {
 }
 
 async fn eventually(flag: &AtomicBool) {
-    let started = Instant::now();
+    let started = SystemClock.now();
     while !flag.load(Ordering::Relaxed) {
         assert!(
-            started.elapsed() < Duration::from_secs(10),
+            (SystemClock.now() - started) < Duration::from_secs(10),
             "never happened"
         );
         compio::time::sleep(Duration::from_millis(1)).await;
@@ -812,11 +817,12 @@ async fn a_call_whose_deadline_passed_does_not_run() {
                 .unwrap();
         let driver = compio::runtime::spawn(driver);
 
-        let passed = Instant::now()
+        let passed = SystemClock
+            .now()
             .checked_sub(Duration::from_millis(1))
             .unwrap();
         assert!(matches!(
-            client.call_by(Say(vec![1]), passed).await,
+            client.call_by(Say(vec![1]), passed, &SystemClock).await,
             Err(Error::Unanswered(Unanswered::Expired))
         ));
         assert_eq!(client.call(Say(vec![2])).await.unwrap(), vec![2]);
@@ -839,8 +845,8 @@ async fn a_call_that_outlives_its_deadline_stops_and_the_next_is_answered() {
                 .unwrap();
         let driver = compio::runtime::spawn(driver);
 
-        let deadline = Instant::now() + Duration::from_millis(50);
-        let slow = client.call_by(Say(vec![0]), deadline);
+        let deadline = SystemClock.now() + Duration::from_millis(50);
+        let slow = client.call_by(Say(vec![0]), deadline, &SystemClock);
         let next = client.call(Say(vec![3]));
         assert!(matches!(
             slow.await,
@@ -954,7 +960,7 @@ async fn a_submitted_call_resolves_only_once_the_server_lets_go_of_it() {
                 .unwrap();
         let driver = compio::runtime::spawn(driver);
 
-        let deadline = Instant::now() + Duration::from_millis(50);
+        let deadline = SystemClock.now() + Duration::from_millis(50);
         let slow = client.submit(Say(vec![0]), Some(deadline));
         assert!(matches!(
             slow.await,

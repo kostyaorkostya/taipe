@@ -1,5 +1,7 @@
 use std::collections::VecDeque;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use taipe_core::clock::Instant;
+use taipe_core::clock::{Clock as _, SystemClock};
 
 use bytes::Bytes;
 
@@ -72,7 +74,7 @@ impl MemoryUpload {
             faults: VecDeque::new(),
             connection: Connection::Up,
             next_limits: None,
-            created: Instant::now(),
+            created: SystemClock.now(),
             requests_before_last_start: None,
             last_start: None,
             requests: 0,
@@ -130,7 +132,7 @@ impl MemoryUpload {
         if self.ended() {
             return Err(UploadError::Ended("dropped".into()));
         }
-        if Instant::now() >= self.last_start() {
+        if SystemClock.now() >= self.last_start() {
             self.past_last_start += 1;
         }
         self.requests += 1;

@@ -5,7 +5,8 @@ use std::io;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::pin::{Pin, pin};
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use taipe_core::clock::{Clock, Instant};
 
 use compio::io::{AsyncRead, AsyncWrite};
 use compio::runtime::{CancelToken, JoinHandle};
@@ -15,7 +16,7 @@ use futures_util::future::{Either, select, try_join};
 use local_event::Event;
 use serde::Deserialize;
 use taipe_core::log::{IdentityId, TopicId};
-use taipe_ipc::{Client, Method, SharedClock, Unanswered};
+use taipe_ipc::{Client, Method, Unanswered};
 use taipe_wire::auth::{Authenticated, ConnectionId, DenialVoucher, Forwarded, Sent, Voucher};
 use taipe_wire::noise::{KEY_LEN, Transport};
 use taipe_wire::query::{self as wire, QueryServer, Reason, Request, Unauthenticated};
@@ -252,7 +253,7 @@ struct Work {
     workers: Vec<Client<Queries>>,
     retry_after: RetryAfter,
     random: Rc<dyn Random>,
-    clock: Rc<dyn SharedClock>,
+    clock: Rc<dyn Clock>,
     scheduler: RefCell<Scheduler<Job>>,
     /// Notified when a request is queued or done.
     changed: Event,
@@ -355,7 +356,7 @@ impl Front {
         acl: Client<Acl>,
         workers: Vec<Client<Queries>>,
         random: Rc<dyn Random>,
-        clock: Rc<dyn SharedClock>,
+        clock: Rc<dyn Clock>,
     ) -> Result<Self, ConfigError> {
         if workers.is_empty() {
             return Err(ConfigError::NoWorker);
@@ -465,7 +466,9 @@ impl Front {
             let serving = pin!(try_join(read, handle));
             let watching = async {
                 let expiring = async {
-                    connection.close_at(lifetime_end, Reason::Expired).await;
+                    connection
+                        .close_at(lifetime_end, Reason::Expired, &**self.gate.clock())
+                        .await;
                     expired.clone().cancel();
                 };
                 select(pin!(self.watch_idle(connection, active)), pin!(expiring)).await;
@@ -613,7 +616,8 @@ impl Front {
                 connection.server.borrow().is_finished()
             });
             let idle_at = active.get() + self.config.idle_timeout;
-            if compio::time::timeout_at(idle_at, finished).await.is_ok() {
+            let wait = idle_at.saturating_duration_since(self.gate.clock().now());
+            if compio::time::timeout(wait, finished).await.is_ok() {
                 return;
             }
             let idle = connection.server.borrow().in_flight() == 0;
@@ -715,7 +719,8 @@ impl Work {
                 }),
                 Next::Wait { until: None } => changed.await,
                 Next::Wait { until: Some(until) } => {
-                    let _ = compio::time::timeout_at(until, changed).await;
+                    let wait = until.saturating_duration_since(self.clock.now());
+                    let _ = compio::time::timeout(wait, changed).await;
                 }
             }
         }
@@ -853,6 +858,7 @@ impl Session for QueryServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use taipe_core::clock::SystemClock;
 
     #[test]
     fn the_scheduler_assumes_no_request_costs_more_than_the_longest_budget() {
@@ -878,7 +884,7 @@ mod tests {
 
     #[test]
     fn a_refusal_from_the_end_of_its_connections_lifetime_ends_it_as_expired() {
-        let before = Instant::now();
+        let before = SystemClock.now();
         let lifetime_end = before + Duration::from_nanos(1);
         assert_eq!(
             closed_after_a_refusal(lifetime_end, lifetime_end),

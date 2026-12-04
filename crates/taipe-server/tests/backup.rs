@@ -3,7 +3,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use taipe_core::clock::{Clock as _, SystemClock};
 
 use strum::VariantArray;
 use taipe_backup::{Convert, Kind};
@@ -121,9 +122,9 @@ async fn a_backup_of_a_serving_server_holds_the_registry_and_each_log_up_to_its_
 }
 
 fn wait_output(child: &mut Child) -> Output {
-    let deadline = Instant::now() + WITHIN;
+    let deadline = SystemClock.now() + WITHIN;
     while child.try_wait().unwrap().is_none() {
-        assert!(Instant::now() < deadline, "the admin CLI did not end");
+        assert!(SystemClock.now() < deadline, "the admin CLI did not end");
         std::thread::sleep(Duration::from_millis(20));
     }
     let mut stdout = Vec::new();
@@ -257,9 +258,9 @@ fn asking(dir: &Path, file: &Path) -> (Child, fs::File) {
         .unwrap();
     let mut stderr = archiving.stderr.take().unwrap();
     let mut said = Vec::new();
-    let deadline = Instant::now() + WITHIN;
+    let deadline = SystemClock.now() + WITHIN;
     while !String::from_utf8_lossy(&said).contains("[y/N]") {
-        assert!(Instant::now() < deadline, "the CLI never asked");
+        assert!(SystemClock.now() < deadline, "the CLI never asked");
         let mut chunk = [0; 256];
         let read = std::io::Read::read(&mut stderr, &mut chunk).unwrap();
         assert_ne!(read, 0, "the CLI ended: {}", String::from_utf8_lossy(&said));
@@ -478,7 +479,7 @@ async fn a_topic_unarchived_without_its_log_is_neither_written_archived_nor_back
 
     let file = dir.path().join("topic.archive");
     for _ in 0..2 {
-        let started = Instant::now();
+        let started = SystemClock.now();
         let archived = ran(admin(dir.path())
             .args(["topic", "archive", "topic"])
             .arg(&file)
@@ -486,7 +487,7 @@ async fn a_topic_unarchived_without_its_log_is_neither_written_archived_nor_back
         assert_eq!(archived.status.code(), Some(1));
         let said = String::from_utf8_lossy(&archived.stderr);
         assert!(said.contains("unarchived without its log"), "{said}");
-        assert!(started.elapsed() < WITHIN);
+        assert!((SystemClock.now() - started) < WITHIN);
         assert!(!file.exists());
         let registry = || SqliteRegistry::open(&data).unwrap().registry().unwrap();
         wait_for(|| registry().operation().is_none(), "the operation's end");
@@ -709,14 +710,17 @@ async fn an_unarchiving_begun_before_the_archived_log_was_removed_replaces_it() 
 /// Searches the topic for `text` until a hit shows it, and returns the
 /// first hit's reference.
 fn found(dial: &mut Polling, text: &str) -> String {
-    let deadline = Instant::now() + WITHIN;
+    let deadline = SystemClock.now() + WITHIN;
     loop {
         let (ok, out, err) = query_cli(dial, &["search", text]);
         if ok && out.contains(text) {
             let first = out.lines().next().unwrap();
             return first.strip_prefix("1. ").unwrap_or(first).to_owned();
         }
-        assert!(Instant::now() < deadline, "{text} never found: {out}{err}");
+        assert!(
+            SystemClock.now() < deadline,
+            "{text} never found: {out}{err}"
+        );
         std::thread::sleep(Duration::from_millis(100));
     }
 }

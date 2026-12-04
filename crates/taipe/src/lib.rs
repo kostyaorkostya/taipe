@@ -13,7 +13,8 @@ use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use taipe_core::clock::Instant;
 
 use taipe_client::{ConnectError, Connection, Credential, Stream};
 use taipe_core::clock::Clock;

@@ -9,7 +9,9 @@ use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use taipe_core::clock::Instant;
+use taipe_core::clock::{Clock as _, SystemClock};
 
 use compio::BufResult;
 use compio::io::{AsyncRead, AsyncWriteExt};
@@ -44,7 +46,7 @@ pub struct Server {
 impl Server {
     /// Returns the server's public key, as the ingest front reports it.
     pub fn public(&self) -> [u8; 32] {
-        let deadline = Instant::now() + WITHIN;
+        let deadline = SystemClock.now() + WITHIN;
         let hex = loop {
             let reported = self.lines.lock().unwrap().iter().find_map(|line| {
                 let serving =
@@ -54,7 +56,10 @@ impl Server {
             if let Some(hex) = reported {
                 break hex;
             }
-            assert!(Instant::now() < deadline, "the ingest front never served");
+            assert!(
+                SystemClock.now() < deadline,
+                "the ingest front never served"
+            );
             thread::sleep(Duration::from_millis(10));
         };
         <[u8; 32]>::from_hex(hex).unwrap()
@@ -190,7 +195,7 @@ impl Server {
     /// Returns the reports whose message is `message`, once there are at
     /// least `count`.
     pub fn reported(&self, message: &str, count: usize) -> Vec<serde_json::Value> {
-        let deadline = Instant::now() + WITHIN;
+        let deadline = SystemClock.now() + WITHIN;
         loop {
             let found: Vec<serde_json::Value> = self
                 .lines
@@ -204,7 +209,7 @@ impl Server {
                 return found;
             }
             assert!(
-                Instant::now() < deadline,
+                SystemClock.now() < deadline,
                 "no {count} reports of {message:?}"
             );
             thread::sleep(Duration::from_millis(10));
@@ -231,7 +236,7 @@ impl Server {
 
     /// Returns the pid of the latest process spawned as `role`.
     pub fn pid_of(&self, role: &str) -> i32 {
-        let deadline = Instant::now() + WITHIN;
+        let deadline = SystemClock.now() + WITHIN;
         loop {
             let latest = self.lines.lock().unwrap().iter().rev().find_map(|line| {
                 let spawned =
@@ -241,18 +246,18 @@ impl Server {
             if let Some(pid) = latest {
                 return i32::try_from(pid).unwrap();
             }
-            assert!(Instant::now() < deadline, "no {role} was spawned");
+            assert!(SystemClock.now() < deadline, "no {role} was spawned");
             thread::sleep(Duration::from_millis(10));
         }
     }
 
     pub fn wait(mut self) -> ExitStatus {
-        let deadline = Instant::now() + WITHIN;
+        let deadline = SystemClock.now() + WITHIN;
         loop {
             if let Some(status) = self.starter.try_wait().unwrap() {
                 return status;
             }
-            assert!(Instant::now() < deadline, "the starter did not stop");
+            assert!(SystemClock.now() < deadline, "the starter did not stop");
             thread::sleep(Duration::from_millis(10));
         }
     }
@@ -317,13 +322,13 @@ impl Collector {
     /// Connects to `server` as the identity of `key`, retrying while it is
     /// not serving yet.
     pub async fn connect_as(server: &Server, key: &[u8; 32]) -> Self {
-        let deadline = Instant::now() + WITHIN;
+        let deadline = SystemClock.now() + WITHIN;
         loop {
             if let Some(collector) = Self::try_connect(server, key).await {
                 return collector;
             }
             assert!(
-                Instant::now() < deadline,
+                SystemClock.now() < deadline,
                 "the server never answered; it reported {:#?}",
                 server.lines.lock().unwrap()
             );
@@ -507,9 +512,9 @@ pub fn succeeded(output: &Output) {
 }
 
 pub fn wait_for(mut done: impl FnMut() -> bool, what: &str) {
-    let deadline = Instant::now() + WITHIN;
+    let deadline = SystemClock.now() + WITHIN;
     while !done() {
-        assert!(Instant::now() < deadline, "no {what}");
+        assert!(SystemClock.now() < deadline, "no {what}");
         std::thread::sleep(Duration::from_millis(20));
     }
 }

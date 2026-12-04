@@ -5,7 +5,8 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use taipe_core::clock::Instant;
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::net::sockopt::socket_peercred;
@@ -298,6 +299,8 @@ mod tests {
 
     use super::*;
 
+    use taipe_core::clock::SystemClock;
+
     const SHORT: Duration = Duration::from_millis(300);
     /// Longer than any test waits, so that only what the test does ends it.
     const LONG: Duration = Duration::from_secs(60);
@@ -426,7 +429,7 @@ mod tests {
             ended,
             ..
         } = served(SHORT);
-        let began = Instant::now();
+        let began = SystemClock.now();
         let request = request();
         assert!(request.len() > 8, "trickled for longer than `SHORT` thrice");
         let mut writer = client.try_clone().unwrap();
@@ -439,7 +442,11 @@ mod tests {
             }
         });
         assert!(ended.recv_timeout(WITHIN).unwrap().is_ok());
-        assert!(began.elapsed() < SHORT * 3, "{:?}", began.elapsed());
+        assert!(
+            (SystemClock.now() - began) < SHORT * 3,
+            "{:?}",
+            (SystemClock.now() - began)
+        );
         assert_eq!(end_of(client), Reason::Idle);
     }
 

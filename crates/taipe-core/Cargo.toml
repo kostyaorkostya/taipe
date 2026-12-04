@@ -20,7 +20,9 @@ jiff.workspace = true
 serde = { workspace = true, optional = true }
 strum.workspace = true
 thiserror.workspace = true
-web-time.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
 postcard.workspace = true

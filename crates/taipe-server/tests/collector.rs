@@ -3,7 +3,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use taipe_core::clock::{Clock as _, SystemClock};
 
 use rustix::process::{Pid, Signal, kill_process};
 use taipe_client::Credential;
@@ -134,7 +135,7 @@ fn collector_bin() -> PathBuf {
 }
 
 fn stored_within(dir: &Path, count: usize) -> Vec<(String, u32, String)> {
-    let deadline = Instant::now() + WITHIN;
+    let deadline = SystemClock.now() + WITHIN;
     loop {
         let stored = if log_path(&dir.join("data"), TOPIC).exists() {
             stored(dir)
@@ -144,7 +145,7 @@ fn stored_within(dir: &Path, count: usize) -> Vec<(String, u32, String)> {
         if stored.len() >= count {
             return stored;
         }
-        assert!(Instant::now() < deadline, "stored only {stored:?}");
+        assert!(SystemClock.now() < deadline, "stored only {stored:?}");
         thread::sleep(Duration::from_millis(50));
     }
 }

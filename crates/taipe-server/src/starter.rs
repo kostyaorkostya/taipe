@@ -12,7 +12,8 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use taipe_core::clock::Instant;
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
@@ -1651,6 +1652,8 @@ mod tests {
 
     use super::*;
 
+    use taipe_core::clock::SystemClock;
+
     #[test]
     fn a_process_holds_its_resident_pages() {
         let held = Member::resident(std::process::id()).unwrap();
@@ -1663,7 +1666,7 @@ mod tests {
 
     #[test]
     fn a_group_failing_fast_waits_longer_each_time_and_a_stable_one_starts_over() {
-        let mut group = Group::new(Kind::Indexer, None, Instant::now());
+        let mut group = Group::new(Kind::Indexer, None, SystemClock.now());
         let mut waits = Vec::new();
         for _ in 0..7 {
             let failed = group.started + Duration::from_secs(1);
@@ -1728,7 +1731,7 @@ mod tests {
                 &ServerConfig::for_test(""),
                 None,
                 &taipe_wire::OsRandom,
-                Instant::now()
+                SystemClock.now()
             )
             .unwrap()
             .is_none()
@@ -1738,7 +1741,7 @@ mod tests {
             &ServerConfig::for_test(leashed),
             None,
             &taipe_wire::OsRandom,
-            Instant::now(),
+            SystemClock.now(),
         )
         .unwrap()
         .unwrap();
@@ -1767,7 +1770,13 @@ mod tests {
         let leashed = "[chaos]\nmode = \"leashed\"\n[chaos.kill]\nindexer = 1\n";
         let config = ServerConfig::for_test(leashed);
         assert!(
-            Starter::chaos(&config, None, &FailingAfter(Cell::new(0)), Instant::now()).is_err()
+            Starter::chaos(
+                &config,
+                None,
+                &FailingAfter(Cell::new(0)),
+                SystemClock.now()
+            )
+            .is_err()
         );
     }
 
@@ -1865,7 +1874,7 @@ mod tests {
             &ServerConfig::for_test(text),
             None,
             &taipe_wire::OsRandom,
-            Instant::now(),
+            SystemClock.now(),
         )
         .unwrap()
         .unwrap();

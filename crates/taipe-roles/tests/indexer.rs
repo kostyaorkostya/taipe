@@ -1,7 +1,9 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use taipe_core::clock::Instant;
+use taipe_core::clock::{Clock as _, SystemClock};
 
 use taipe_core::index::conformance::Lines;
 use taipe_core::index::{
@@ -39,7 +41,7 @@ struct Clock(Rc<Cell<Instant>>);
 
 impl Clock {
     fn new() -> Self {
-        Self(Rc::new(Cell::new(Instant::now())))
+        Self(Rc::new(Cell::new(SystemClock.now())))
     }
 
     fn scheduler(&self, batch: usize) -> Scheduler {

@@ -3,10 +3,11 @@ use std::collections::{HashMap, VecDeque};
 use std::os::unix::net;
 use std::sync::LazyLock;
 use std::thread;
+use taipe_core::clock::Clock as _;
 
 use bytes::Bytes;
 use compio::net::UnixStream;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use taipe_core::log::conformance::{MIB, OneTopic, records};
 use taipe_core::log::stub::{Cuts, Stub};
 use taipe_core::log::{
@@ -18,7 +19,7 @@ use taipe_core::log::{
 use taipe_core::clock::SystemClock;
 use taipe_core::index::Timestamp;
 use taipe_core::registry::{Change, MemoryRegistry, Operation, OperationId, RegistryWrite};
-use taipe_ipc::{Client, IncarnationId, Monotonic};
+use taipe_ipc::{Client, IncarnationId};
 use taipe_redact::Rule;
 use taipe_roles::Unchecked;
 use taipe_roles::ingest::Channels;
@@ -255,7 +256,7 @@ fn sent(send: impl FnOnce(&mut IngestClient)) -> Sent {
         ),
     );
     server.push(&bytes);
-    let (request, reply) = match server.next_request(Instant::now()).unwrap().unwrap() {
+    let (request, reply) = match server.next_request(SystemClock.now()).unwrap().unwrap() {
         Request::Head { sent, reply, .. } | Request::Append { sent, reply, .. } => (sent, reply),
     };
     PIPES.with_borrow_mut(|pipes| {
@@ -1175,7 +1176,7 @@ fn sync_at_waits_out_the_interval_from_the_last_sync() {
     let mut writer = registry(&[]);
     let mut registry = writer.reader();
     let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
-    let start = Instant::now();
+    let start = SystemClock.now();
 
     assert!(worker.sync_at(start).is_some());
     writer.apply(create_topic(TOPIC), Timestamp(1)).unwrap();
@@ -1211,7 +1212,7 @@ fn a_worker_ticks_only_when_its_sync_is_due_while_an_unarchiving_is_in_progress(
     let mut logs = MemoryLogs::default();
     let mut registry = writer.reader();
     let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
-    let now = Instant::now();
+    let now = SystemClock.now();
     let later = |millis| now + Duration::from_millis(millis);
 
     assert_eq!(worker.next_tick(now), Duration::ZERO);
@@ -1538,7 +1539,7 @@ fn an_unarchived_topic_without_a_log_is_unavailable_reported_and_given_none() {
     let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
     let s = stream("a.jsonl");
     let log = Log::start();
-    worker.tick(Instant::now());
+    worker.tick(SystemClock.now());
     let logged = log.take();
     assert!(
         logged.contains("the unarchived topic has no log"),
@@ -1925,7 +1926,7 @@ fn a_forwarded_request_that_fails_a_check_runs_nothing_and_is_reported_by_whose_
     forged.forwarded.voucher.authorized.topic = OTHER;
     let mut bad_mac = genuine();
     bad_mac.forwarded.mac[0] ^= 1;
-    let expired = expiring(Monotonic::now().0);
+    let expired = expiring(SystemClock.now().as_nanos());
     for (request, answer, level) in [
         (forged, Unchecked::Rejected, "ERROR"),
         (bad_mac, Unchecked::Rejected, "DEBUG"),
@@ -1950,7 +1951,7 @@ fn a_forwarded_request_that_fails_a_check_runs_nothing_and_is_reported_by_whose_
     committed(
         worker
             .checked()
-            .append(expiring(Monotonic::now().0 + 60_000_000_000)),
+            .append(expiring(SystemClock.now().as_nanos() + 60_000_000_000)),
     );
     drop(worker);
     assert_eq!(entries(&logs, TOPIC).len(), 1);

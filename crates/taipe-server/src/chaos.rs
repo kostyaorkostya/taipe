@@ -2,7 +2,8 @@
 //! exercise their recovery where the server runs.
 
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use taipe_core::clock::Instant;
 
 use serde::Deserialize;
 use strum::{IntoStaticStr, VariantArray};
@@ -333,13 +334,14 @@ impl Chaos {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use taipe_core::clock::{Clock as _, SystemClock};
 
     fn config(text: &str) -> ChaosConfig {
         toml::from_str(text).unwrap()
     }
 
     fn running(text: &str, seed: u64) -> (Chaos, Instant) {
-        let now = Instant::now();
+        let now = SystemClock.now();
         (Chaos::new(&config(text), seed, now, |_| true).unwrap(), now)
     }
 
@@ -348,7 +350,7 @@ mod tests {
         let off = ChaosConfig::default();
         assert_eq!(off.mode, ChaosMode::Off);
         assert!(off.validate().is_ok());
-        assert!(Chaos::new(&off, 1, Instant::now(), |_| true).is_none());
+        assert!(Chaos::new(&off, 1, SystemClock.now(), |_| true).is_none());
     }
 
     #[test]
@@ -551,7 +553,7 @@ mod tests {
     #[test]
     fn a_fault_the_host_cannot_make_is_never_chosen() {
         let text = "mode = \"on\"\n[kill]\nadmin = 1\n[slow]\nadmin = 5";
-        let now = Instant::now();
+        let now = SystemClock.now();
         let mut chaos = Chaos::new(&config(text), 2, now, |fault| fault != Fault::Slow).unwrap();
         for _ in 0..100 {
             let at = chaos.deadline().unwrap();

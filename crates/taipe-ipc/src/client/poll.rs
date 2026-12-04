@@ -2,7 +2,7 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
-use std::time::Instant;
+use taipe_core::clock::Instant;
 
 use rustix::event::PollFlags;
 use zeroize::Zeroize;
@@ -272,7 +272,9 @@ mod tests {
     use serde::{Deserialize, Serialize};
 
     use super::*;
+
     use crate::Hello;
+    use taipe_core::clock::{Clock as _, SystemClock};
 
     const INCARNATION: IncarnationId = IncarnationId([7; 32]);
     const MAX: usize = 1 << 20;
@@ -319,15 +321,15 @@ mod tests {
         let mut client = PollClient::<Secret>::new(stream, None, INCARNATION, MAX).unwrap();
         let mut pending = client.call(Say(vec![7; 100])).unwrap();
         client.hang_up();
-        let started = Instant::now();
+        let started = SystemClock.now();
         let answer = loop {
             assert!(
-                started.elapsed() < Duration::from_secs(10),
+                (SystemClock.now() - started) < Duration::from_secs(10),
                 "never answered"
             );
             client.flush().unwrap();
             client.receive().unwrap();
-            match pending.answer(Instant::now()) {
+            match pending.answer(SystemClock.now()) {
                 Ok(answer) => break answer,
                 Err(still) => pending = still,
             }
@@ -419,9 +421,12 @@ mod tests {
 
         let mut chunk = vec![0; 64 << 10];
         let mut compacted = false;
-        let started = Instant::now();
+        let started = SystemClock.now();
         while !client.unsent.is_empty() {
-            assert!(started.elapsed() < Duration::from_secs(10), "never written");
+            assert!(
+                (SystemClock.now() - started) < Duration::from_secs(10),
+                "never written"
+            );
             while theirs.read(&mut chunk).is_ok_and(|read| read > 0) {}
             let held = client.unsent.len();
             client.flush().unwrap();

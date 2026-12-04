@@ -3,7 +3,8 @@
 //! has used.
 
 use std::collections::{BTreeSet, HashMap};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use taipe_core::clock::Instant;
 
 use taipe_core::log::{IdentityId, TopicId};
 
@@ -207,6 +208,7 @@ impl<T> Scheduler<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use taipe_core::clock::{Clock as _, SystemClock};
 
     const A: TopicId = TopicId([1; 16]);
     const B: TopicId = TopicId([2; 16]);
@@ -262,7 +264,7 @@ mod tests {
 
     #[test]
     fn a_lone_topic_gets_every_lane() {
-        let now = Instant::now();
+        let now = SystemClock.now();
         let mut scheduler = Scheduler::new(config(3));
         for i in 0..5 {
             scheduler.push(A, X, far(now), i).unwrap();
@@ -278,7 +280,7 @@ mod tests {
 
     #[test]
     fn a_cheap_topic_is_not_starved_by_an_expensive_one() {
-        let now = Instant::now();
+        let now = SystemClock.now();
         let mut scheduler = Scheduler::new(config(1));
         for i in 0..20 {
             scheduler.push(A, X, far(now), (A, i)).unwrap();
@@ -304,7 +306,7 @@ mod tests {
 
     #[test]
     fn equal_costs_alternate() {
-        let now = Instant::now();
+        let now = SystemClock.now();
         let mut scheduler = Scheduler::new(config(1));
         for i in 0..4 {
             scheduler.push(A, X, far(now), (A, i)).unwrap();
@@ -317,7 +319,7 @@ mod tests {
 
     #[test]
     fn a_topic_back_from_idle_runs_next_but_banks_no_more_than_the_lag() {
-        let now = Instant::now();
+        let now = SystemClock.now();
         let mut scheduler = Scheduler::new(config(1));
         for i in 0..60 {
             scheduler.push(A, X, far(now), (A, i)).unwrap();
@@ -341,7 +343,7 @@ mod tests {
 
     #[test]
     fn identities_share_their_topic_fairly() {
-        let now = Instant::now();
+        let now = SystemClock.now();
         let mut scheduler = Scheduler::new(config(1));
         for i in 0..10 {
             scheduler.push(A, X, far(now), (A, i)).unwrap();
@@ -354,7 +356,7 @@ mod tests {
 
     #[test]
     fn queues_are_capped_by_identity_and_by_topic() {
-        let now = Instant::now();
+        let now = SystemClock.now();
         let mut scheduler = Scheduler::new(Config {
             max_queued_per_identity: 2,
             max_queued_per_topic: 3,
@@ -370,7 +372,7 @@ mod tests {
 
     #[test]
     fn a_request_whose_time_runs_out_in_the_queue_is_late() {
-        let now = Instant::now();
+        let now = SystemClock.now();
         let mut scheduler = Scheduler::new(config(1));
         scheduler.push(A, X, far(now), 0).unwrap();
         let Next::Run { .. } = scheduler.next(now) else {
@@ -394,7 +396,7 @@ mod tests {
 
     #[test]
     fn a_skipped_request_is_charged_nothing_and_teaches_nothing() {
-        let now = Instant::now();
+        let now = SystemClock.now();
         let mut scheduler = Scheduler::new(config(1));
         scheduler.push(A, X, far(now), 0).unwrap();
         let Next::Run { turn, .. } = scheduler.next(now) else {
@@ -415,7 +417,7 @@ mod tests {
 
     #[test]
     fn a_request_already_removed_is_not_removed_again() {
-        let now = Instant::now();
+        let now = SystemClock.now();
         let mut scheduler = Scheduler::new(config(1));
         let turn = scheduler.push(A, X, far(now), 0).unwrap();
         scheduler.push(A, X, far(now), 1).unwrap();
@@ -427,7 +429,7 @@ mod tests {
 
     #[test]
     fn a_lane_is_freed_only_when_its_request_is_done() {
-        let now = Instant::now();
+        let now = SystemClock.now();
         let mut scheduler = Scheduler::new(config(1));
         scheduler.push(A, X, far(now), 0).unwrap();
         scheduler.push(A, X, far(now), 1).unwrap();

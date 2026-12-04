@@ -4,7 +4,8 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, mpsc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use taipe_core::clock::Clock as _;
 
 use bytes::Bytes;
 use compio::net::UnixStream;
@@ -1482,9 +1483,9 @@ fn a_restoring_worker_syncs_at_its_ticks() {
             server.serve(&mut worker.serving_restore(&mut marker, &taipe_core::clock::SystemClock)),
         );
     });
-    let deadline = Instant::now() + WAIT;
+    let deadline = SystemClock.now() + WAIT;
     while reads.load(Ordering::Relaxed) < 5 {
-        assert!(Instant::now() < deadline, "the worker ticks in time");
+        assert!(SystemClock.now() < deadline, "the worker ticks in time");
         thread::sleep(Duration::from_millis(5));
     }
     drop(ours);

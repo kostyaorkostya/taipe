@@ -5,7 +5,8 @@ use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use taipe_core::clock::Instant;
 
 use compio::runtime::fd::PollFd;
 use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
@@ -232,7 +233,8 @@ impl Discover for Roots {
                     return Ok(changed);
                 }
                 let wake = self.next_wake();
-                let _ = compio::time::timeout_at(wake, self.inotify.read_ready()).await;
+                let wait = wake.saturating_duration_since(self.clock.now());
+                let _ = compio::time::timeout(wait, self.inotify.read_ready()).await;
             }
         })
     }

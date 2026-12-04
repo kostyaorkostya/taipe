@@ -7,7 +7,8 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use taipe_core::clock::Instant;
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use taipe_core::clock::Clock;
@@ -602,8 +603,8 @@ mod tests {
         let (done, ended) = mpsc::channel();
         thread::spawn(move || {
             let mut worker = PollClient::<Protocol>::new(ours, None, INCARNATION, 1 << 10).unwrap();
-            let hung = Serving::hang_up(&mut worker, Instant::now() + deadline, &SystemClock);
-            done.send((hung.map_err(|error| error.to_string()), Instant::now()))
+            let hung = Serving::hang_up(&mut worker, SystemClock.now() + deadline, &SystemClock);
+            done.send((hung.map_err(|error| error.to_string()), SystemClock.now()))
                 .unwrap();
         });
         ended.recv_timeout(WITHIN).unwrap()
@@ -612,7 +613,7 @@ mod tests {
     #[test]
     fn a_hang_up_ends_at_its_deadline_when_the_ingest_worker_never_greets() {
         let (keep, kept) = mpsc::channel();
-        let began = Instant::now();
+        let began = SystemClock.now();
         let (hung, at) = hung_up(move |theirs| keep.send(theirs).unwrap(), SHORT);
         assert_eq!(hung, Ok(()));
         assert!(at >= began + SHORT, "{:?}", at - began);
@@ -621,7 +622,7 @@ mod tests {
 
     #[test]
     fn a_hang_up_ends_at_once_when_the_ingest_worker_is_gone() {
-        let began = Instant::now();
+        let began = SystemClock.now();
         let (hung, at) = hung_up(drop, LONG);
         assert!(at < began + LONG, "{hung:?} after {:?}", at - began);
     }
@@ -946,10 +947,10 @@ mod tests {
         let registry = restoring();
         let mut served = served(&registry, SHORT, silent_worker);
         let (records, section) = section();
-        let asked = Instant::now();
+        let asked = SystemClock.now();
         served.send(BackupRequest::StoreSection { section }, &records);
         assert_eq!(served.answer(), Err(Failure::Unavailable));
-        assert!(asked.elapsed() >= SHORT);
+        assert!((SystemClock.now() - asked) >= SHORT);
         served.send(BackupRequest::ReadEnd { topic: TOPIC }, &[]);
         assert_eq!(served.answer(), Err(Failure::NoSuchOperation));
     }
@@ -1093,10 +1094,14 @@ mod tests {
             turn_bytes: Serving::TURN_BYTES,
         };
         let role = Backup::new(&mut readers, &mut reader);
-        let began = Instant::now();
+        let began = SystemClock.now();
         let served = Serving::new(role, worker, limits, &SystemClock).run(&listener, stop.as_fd());
         assert!(served.is_ok());
-        assert!(began.elapsed() < WITHIN, "{:?}", began.elapsed());
+        assert!(
+            (SystemClock.now() - began) < WITHIN,
+            "{:?}",
+            (SystemClock.now() - began)
+        );
         drop(listener);
         let mut client = client;
         client.set_read_timeout(Some(WITHIN)).unwrap();
@@ -1117,13 +1122,13 @@ mod tests {
         served.send(read(200), &[]);
         let mut first = [0; 1];
         served.client.read_exact(&mut first).unwrap();
-        let stopped = Instant::now();
+        let stopped = SystemClock.now();
         served.stopper.write_all(&[0]).unwrap();
         channel_ended.recv_timeout(WITHIN).unwrap();
         assert!(
-            stopped.elapsed() < Serving::HANG_UP,
+            (SystemClock.now() - stopped) < Serving::HANG_UP,
             "{:?}",
-            stopped.elapsed()
+            (SystemClock.now() - stopped)
         );
         assert!(
             served
@@ -1133,9 +1138,9 @@ mod tests {
                 .is_ok()
         );
         assert!(
-            stopped.elapsed() < Serving::HANG_UP + Duration::from_secs(1),
+            (SystemClock.now() - stopped) < Serving::HANG_UP + Duration::from_secs(1),
             "{:?}",
-            stopped.elapsed()
+            (SystemClock.now() - stopped)
         );
     }
 
@@ -1248,7 +1253,7 @@ mod tests {
 
         fn now(&self) -> Instant {
             self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Instant::now()
+            SystemClock.now()
         }
     }
 
@@ -1321,7 +1326,7 @@ mod tests {
             };
             let role = Backup::new(&mut readers, &mut reader);
             let mut serving = Serving::new(role, worker, limits, &SystemClock);
-            serving.lose_channel(gone, Instant::now());
+            serving.lose_channel(gone, SystemClock.now());
             serving.stopped = true;
             assert_eq!(serving.end(stop.as_fd()).is_err(), failed);
         }
@@ -1333,9 +1338,9 @@ mod tests {
         let mut served = served_with(&registry, readers, SHORT, silent_worker);
         served.send(read(100), &[]);
         let mut chunk = vec![0; 64 << 10];
-        let began = Instant::now();
+        let began = SystemClock.now();
         loop {
-            assert!(began.elapsed() < 4 * WITHIN, "served in time");
+            assert!((SystemClock.now() - began) < 4 * WITHIN, "served in time");
             thread::sleep(SHORT * 5 / 6);
             let read = served.client.read(&mut chunk).unwrap();
             assert_ne!(read, 0, "the backup server ended the connection");
@@ -1376,7 +1381,8 @@ mod tests {
         }
 
         fn now(&self) -> Instant {
-            Instant::now() + Duration::from_nanos(self.0.load(std::sync::atomic::Ordering::Relaxed))
+            SystemClock.now()
+                + Duration::from_nanos(self.0.load(std::sync::atomic::Ordering::Relaxed))
         }
     }
 
@@ -1556,7 +1562,7 @@ mod tests {
         };
         let role = Backup::new(&mut readers, &mut reader);
         let mut serving = Serving::new(role, worker, limits, &SystemClock);
-        let now = Instant::now();
+        let now = SystemClock.now();
         let (mut client, mut sent) = connected(&mut serving, &listener, &path, read(200), now);
         assert!(
             serving.step(now).unwrap(),

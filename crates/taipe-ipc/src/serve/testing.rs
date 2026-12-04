@@ -1,5 +1,7 @@
 use std::cell::{Cell, RefCell};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use taipe_core::clock::Instant;
+use taipe_core::clock::SystemClock;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -62,7 +64,7 @@ pub(crate) struct ManualClock(Cell<Instant>);
 
 impl ManualClock {
     pub(crate) fn new() -> Self {
-        Self(Cell::new(Instant::now()))
+        Self(Cell::new(SystemClock.now()))
     }
 
     pub(crate) fn advance(&self, by: Duration) {

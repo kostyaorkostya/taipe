@@ -4,7 +4,8 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use taipe_core::clock::{Clock as _, SystemClock};
 
 use rustix::process::{Pid, Signal, kill_process};
 use taipe_collector::Exit;
@@ -43,12 +44,12 @@ fn start(config: &Path) -> Child {
 }
 
 fn exited(mut child: Child, within: Duration) -> ExitStatus {
-    let deadline = Instant::now() + within;
+    let deadline = SystemClock.now() + within;
     loop {
         if let Some(status) = child.try_wait().unwrap() {
             return status;
         }
-        if Instant::now() > deadline {
+        if SystemClock.now() > deadline {
             let _ = child.kill();
             panic!("the collector did not exit within {within:?}");
         }

@@ -1,5 +1,6 @@
 use std::io::{Read, Write};
 use std::sync::Arc;
+use taipe_core::clock::{Clock, Instant};
 
 use taipe_core::index::{Checkpoint, EntryResolution, RefPrefix};
 use taipe_core::log::{ReadLimit, StorageError, TopicId};
@@ -7,7 +8,7 @@ use taipe_core::search::{
     self, Ambiguous, CursorSeal, Input, Interrupt, MAX_READ_AROUND, MAX_READ_PAST, Page, Readers,
     Shown,
 };
-use taipe_ipc::{Cancels, IncarnationId, Monotonic, SharedClock, serve};
+use taipe_ipc::{Cancels, IncarnationId, serve};
 use taipe_wire::auth::{Authenticated, Authorized, Method, WorkerKeys};
 use taipe_wire::query::{self as wire, Answer, ShowArgs};
 use tracing::{debug, error};
@@ -24,14 +25,14 @@ use crate::Unchecked;
 pub struct Worker<'a> {
     readers: &'a mut dyn Readers,
     seal: &'a dyn CursorSeal,
-    clock: Arc<dyn SharedClock + Send + Sync>,
+    clock: Arc<dyn Clock + Send + Sync>,
 }
 
 impl<'a> Worker<'a> {
     pub fn new(
         readers: &'a mut dyn Readers,
         seal: &'a dyn CursorSeal,
-        clock: Arc<dyn SharedClock + Send + Sync>,
+        clock: Arc<dyn Clock + Send + Sync>,
     ) -> Self {
         Self {
             readers,
@@ -123,17 +124,15 @@ impl Service for Serving<'_, '_> {
         Search { forwarded }: Search,
         interrupt: &Interrupt,
     ) -> Result<Answered, Unchecked> {
-        let search = wire::open_search(self.keys, &forwarded, self.worker.clock.monotonic().0)
+        let search = wire::open_search(self.keys, &forwarded, self.worker.clock.now().as_nanos())
             .map_err(|error| Unchecked::of(&error, Method::Search))?;
         let authorized = forwarded.voucher.authorized;
         let topic = authorized.topic;
         let page = match search {
             Ok(search) => {
-                let expiry = Monotonic(authorized.expiry);
+                let expiry = Instant::from_nanos(authorized.expiry);
                 let clock = Arc::clone(&self.worker.clock);
-                let interrupt = interrupt
-                    .clone()
-                    .or_when(move || clock.monotonic() >= expiry);
+                let interrupt = interrupt.clone().or_when(move || clock.now() >= expiry);
                 self.worker.search_topic(topic, &search.query, &interrupt)
             }
             Err(detail) => {
@@ -155,7 +154,7 @@ impl Service for Serving<'_, '_> {
     }
 
     fn show(&mut self, Show { forwarded }: Show) -> Result<Answered, Unchecked> {
-        let show = wire::open_show(self.keys, &forwarded, self.worker.clock.monotonic().0)
+        let show = wire::open_show(self.keys, &forwarded, self.worker.clock.now().as_nanos())
             .map_err(|error| Unchecked::of(&error, Method::Show))?;
         let authorized = forwarded.voucher.authorized;
         let topic = authorized.topic;

@@ -6,7 +6,9 @@ use std::net::{SocketAddr, TcpListener};
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use taipe_core::clock::Instant;
+use taipe_core::clock::{Clock as _, SystemClock};
 
 use taipe_client::testing::{self, Request, Server};
 use taipe_client::{ConnectError, Connection, Credential, Error};
@@ -91,7 +93,7 @@ fn connected(serve: impl FnOnce(UnixStream) + Send + 'static) -> Connection<Unix
     shake(
         pair(serve),
         PublicKey::of(&SERVER).0,
-        Instant::now() + ANSWERED,
+        SystemClock.now() + ANSWERED,
     )
     .unwrap()
 }
@@ -108,7 +110,7 @@ fn search(term: &str) -> SearchArgs {
 #[test]
 fn searches_in_turn_and_ends() {
     let mut connection = connected(answering);
-    let deadline = Instant::now() + ANSWERED;
+    let deadline = SystemClock.now() + ANSWERED;
 
     connection.client().search(&search("page")).unwrap();
     let Some(Event::Search {
@@ -145,9 +147,9 @@ fn searches_in_turn_and_ends() {
 
 #[test]
 fn the_last_start_is_the_margin_before_the_end_of_the_lifetime_its_reply_carried() {
-    let before = Instant::now();
+    let before = SystemClock.now();
     let connection = connected(answering);
-    let after = Instant::now();
+    let after = SystemClock.now();
     let lasting = Duration::from_nanos(testing::LIFETIME)
         .checked_sub(Lifetime::MARGIN)
         .unwrap();
@@ -173,7 +175,7 @@ fn a_connection_sends_no_more_requests_at_once_than_its_reply_allows() {
 
 #[test]
 fn connects_over_tcp() {
-    let deadline = Instant::now() + ANSWERED;
+    let deadline = SystemClock.now() + ANSWERED;
     let mut connection = Connection::connect(
         &[listen(answering)],
         &credential(PublicKey::of(&SERVER).0),
@@ -194,7 +196,7 @@ fn no_address_is_a_failure_to_connect() {
     let error = Connection::connect(
         &[],
         &credential(PublicKey::of(&SERVER).0),
-        Instant::now() + ANSWERED,
+        SystemClock.now() + ANSWERED,
         std::sync::Arc::new(taipe_wire::OsRandom),
         std::rc::Rc::new(taipe_core::clock::SystemClock),
     )
@@ -206,13 +208,13 @@ fn no_address_is_a_failure_to_connect() {
 
 #[test]
 fn a_server_that_does_not_know_the_pinned_key_stays_silent_until_the_deadline() {
-    let deadline = Instant::now() + UNANSWERED;
+    let deadline = SystemClock.now() + UNANSWERED;
     let error = shake(pair(answering), PublicKey::of(&[9; 32]).0, deadline)
         .err()
         .unwrap();
     assert!(matches!(error, ConnectError::Unanswered), "{error}");
     assert!(error.is_silence());
-    assert!(Instant::now() >= deadline);
+    assert!(SystemClock.now() >= deadline);
 }
 
 #[test]
@@ -226,7 +228,7 @@ fn a_reply_announcing_no_room_for_a_request_fails_the_handshake() {
     let error = shake(
         pair(empty),
         PublicKey::of(&SERVER).0,
-        Instant::now() + ANSWERED,
+        SystemClock.now() + ANSWERED,
     )
     .err()
     .unwrap();
@@ -245,7 +247,7 @@ fn a_server_that_closes_before_answering_is_silence() {
     let error = shake(
         pair(closing),
         PublicKey::of(&SERVER).0,
-        Instant::now() + ANSWERED,
+        SystemClock.now() + ANSWERED,
     )
     .err()
     .unwrap();
@@ -261,12 +263,12 @@ fn an_answer_that_does_not_come_expires_at_the_deadline() {
         }
     });
     connection.client().search(&search("page")).unwrap();
-    let deadline = Instant::now() + UNANSWERED;
+    let deadline = SystemClock.now() + UNANSWERED;
     assert!(matches!(
         connection.next_event(deadline),
         Err(Error::Expired)
     ));
-    assert!(Instant::now() >= deadline);
+    assert!(SystemClock.now() >= deadline);
 }
 
 #[test]
@@ -277,7 +279,7 @@ fn a_stream_without_an_end_is_truncated() {
         }
     });
     assert!(matches!(
-        connection.next_event(Instant::now() + ANSWERED),
+        connection.next_event(SystemClock.now() + ANSWERED),
         Err(Error::Query(query::Error::Truncated))
     ));
 }
@@ -313,7 +315,7 @@ fn refused<S: taipe_client::Stream>(
     closed.recv().unwrap();
     connection.client().search(&search("page")).unwrap();
     assert_eq!(
-        connection.next_event(Instant::now() + ANSWERED).unwrap(),
+        connection.next_event(SystemClock.now() + ANSWERED).unwrap(),
         Some(Event::End(Reason::Busy {
             retry_after_ms: 5000
         }))
@@ -325,7 +327,12 @@ fn an_end_sent_before_the_request_explains_the_close() {
     let (go, going) = mpsc::channel();
     let (closing, closed) = mpsc::channel();
     let stream = pair(refusing(going, closing));
-    let connection = shake(stream, PublicKey::of(&SERVER).0, Instant::now() + ANSWERED).unwrap();
+    let connection = shake(
+        stream,
+        PublicKey::of(&SERVER).0,
+        SystemClock.now() + ANSWERED,
+    )
+    .unwrap();
     refused(connection, &go, &closed);
 }
 
@@ -340,7 +347,7 @@ fn an_end_sent_before_the_request_explains_the_close_over_tcp() {
     let connection = Connection::connect(
         &[address],
         &credential(PublicKey::of(&SERVER).0),
-        Instant::now() + ANSWERED,
+        SystemClock.now() + ANSWERED,
         std::sync::Arc::new(taipe_wire::OsRandom),
         std::rc::Rc::new(taipe_core::clock::SystemClock),
     )
@@ -372,7 +379,7 @@ fn a_response_without_its_mac_fails_the_connection() {
     });
     connection.client().search(&search("page")).unwrap();
     let error = connection
-        .next_event(Instant::now() + ANSWERED)
+        .next_event(SystemClock.now() + ANSWERED)
         .unwrap_err();
     assert!(
         matches!(

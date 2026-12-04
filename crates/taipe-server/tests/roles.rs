@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use taipe_core::clock::Clock as _;
+use taipe_core::clock::Instant;
 
 use compio::BufResult;
 use compio::io::{AsyncRead, AsyncWriteExt};
@@ -26,9 +28,7 @@ use taipe_core::registry::{
 };
 use taipe_core::search::{Interrupt, PlainSeal, Query, Search as _};
 use taipe_ipc::frame::{FrameReader, write_frame, write_message};
-use taipe_ipc::{
-    CANCEL_SLOTS, Cancels, Client, IncarnationId, Monotonic, PollClient, Protocol, Stream,
-};
+use taipe_ipc::{CANCEL_SLOTS, Cancels, Client, IncarnationId, PollClient, Protocol, Stream};
 use taipe_redact::Rule;
 use taipe_roles::acl::{self, Acl, Unauthorized};
 use taipe_roles::backup::Batching;
@@ -68,7 +68,7 @@ const INCARNATION: IncarnationId = IncarnationId([3; 32]);
 const MAX_FRAME: usize = 1 << 20;
 
 /// The system's clocks, as a query worker shares them between its lanes.
-fn shared_clock() -> std::sync::Arc<dyn taipe_ipc::SharedClock + Send + Sync> {
+fn shared_clock() -> std::sync::Arc<dyn taipe_core::clock::Clock + Send + Sync> {
     std::sync::Arc::new(taipe_core::clock::SystemClock)
 }
 
@@ -125,8 +125,8 @@ fn register(data: &Path, topic: TopicId) -> SqliteRegistry {
 }
 
 async fn eventually(mut done: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
+    let deadline = SystemClock.now() + Duration::from_secs(10);
+    while SystemClock.now() < deadline {
         if done() {
             return true;
         }
@@ -215,7 +215,7 @@ fn ingest_request(
         ),
     );
     server.push(&bytes);
-    let request = server.next_request(Instant::now()).unwrap().unwrap();
+    let request = server.next_request(SystemClock.now()).unwrap().unwrap();
     let forwarded = vouched(request.sent(), identity, topic);
     let (wire::Request::Head { reply, .. } | wire::Request::Append { reply, .. }) = request;
     let asked = IngestAsked {
@@ -326,8 +326,8 @@ async fn ingest_stores_appends_in_sqlite_and_checkpoints_them() {
         }
     ));
     let path = log_path(data.path(), TOPIC);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while wal_len(&path) > 0 && Instant::now() < deadline {
+    let deadline = SystemClock.now() + Duration::from_secs(10);
+    while wal_len(&path) > 0 && SystemClock.now() < deadline {
         compio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(wal_len(&path), 0);
@@ -389,9 +389,12 @@ fn the_backup_server_greets_the_ingest_worker_and_holds_its_end_until_it_stops()
         0,
         "the backup server hangs up"
     );
-    let deadline = Instant::now() + WAIT;
+    let deadline = SystemClock.now() + WAIT;
     while !served.is_finished() {
-        assert!(Instant::now() < deadline, "the backup server did not stop");
+        assert!(
+            SystemClock.now() < deadline,
+            "the backup server did not stop"
+        );
         thread::sleep(Duration::from_millis(10));
     }
     served.join().unwrap().unwrap();
@@ -403,21 +406,18 @@ fn the_backup_server_greets_the_ingest_worker_and_holds_its_end_until_it_stops()
 }
 
 /// A clock that steps 1 µs at each reading and, at each, notes which of
-/// `peers` the answers that arrived since the last reading went to. A
-/// server reads its clock after it writes each answer, so the notes are in
-/// the order it answered.
+/// `peers` the answers that arrived since the last reading went to, with
+/// the time the server charged for each. A server reads its clock after it
+/// writes each answer, so the notes are in the order it answered; of the
+/// readings since the previous answer's, the first starts the next call's
+/// charge and the rest fall within it.
 struct AnsweredOrder {
     at: Cell<Instant>,
     peers: [net::UnixStream; 2],
     frames: RefCell<[FrameReader; 2]>,
     greeted: Cell<[bool; 2]>,
-    order: Arc<Mutex<Vec<usize>>>,
-}
-
-impl taipe_ipc::SharedClock for AnsweredOrder {
-    fn monotonic(&self) -> taipe_ipc::Monotonic {
-        taipe_ipc::SharedClock::monotonic(&taipe_core::clock::SystemClock)
-    }
+    readings: Cell<u64>,
+    order: Arc<Mutex<Vec<(usize, Duration)>>>,
 }
 
 impl taipe_core::clock::Clock for AnsweredOrder {
@@ -438,13 +438,16 @@ impl taipe_core::clock::Clock for AnsweredOrder {
             }
             while frames[peer].next_frame().unwrap().is_some() {
                 if greeted[peer] {
-                    self.order.lock().unwrap().push(peer);
+                    let charged = self.readings.replace(0).saturating_sub(2);
+                    let charged = Duration::from_micros(charged);
+                    self.order.lock().unwrap().push((peer, charged));
                 } else {
                     greeted[peer] = true;
                 }
             }
         }
         self.greeted.set(greeted);
+        self.readings.set(self.readings.get() + 1);
         let at = self.at.get() + Duration::from_micros(1);
         self.at.set(at);
         at
@@ -499,10 +502,11 @@ fn ingest_gives_the_backup_server_its_share_of_the_worker_while_both_wait() {
     let noted = Arc::clone(&order);
     let server = thread::spawn(move || {
         let clock = AnsweredOrder {
-            at: Cell::new(Instant::now()),
+            at: Cell::new(SystemClock.now()),
             peers,
             frames: RefCell::new([FrameReader::new(MAX_FRAME), FrameReader::new(MAX_FRAME)]),
             greeted: Cell::new([false; 2]),
+            readings: Cell::new(0),
             order: noted,
         };
         let channels = Channels {
@@ -519,19 +523,33 @@ fn ingest_gives_the_backup_server_its_share_of_the_worker_while_both_wait() {
         )
     });
 
-    let deadline = Instant::now() + WAIT;
+    let deadline = SystemClock.now() + WAIT;
     while order.lock().unwrap().len() < 32 {
-        assert!(Instant::now() < deadline, "{:?}", order.lock().unwrap());
+        assert!(SystemClock.now() < deadline, "{:?}", order.lock().unwrap());
         thread::sleep(Duration::from_millis(10));
     }
-    let backup_runs = order.lock().unwrap()[..32]
+    let order = order.lock().unwrap().clone();
+    let after_hellos = &order[1..32];
+    let ran = |of: usize| -> Duration {
+        after_hellos
+            .iter()
+            .filter(|&&(peer, _)| peer == of)
+            .map(|&(_, charged)| charged)
+            .sum()
+    };
+    let longest = after_hellos
         .iter()
-        .filter(|&&peer| peer == 1)
-        .count();
-    assert_eq!(backup_runs, 8, "{:?}", order.lock().unwrap());
+        .map(|&(_, charged)| charged)
+        .max()
+        .unwrap();
+    let (front, backup) = (ran(0), ran(1));
+    assert!(
+        front.abs_diff(backup * 3) <= longest * 3,
+        "the front ran {front:?} to the backup server's {backup:?}: {order:?}"
+    );
     front_ours.shutdown(std::net::Shutdown::Write).unwrap();
     while !server.is_finished() {
-        assert!(Instant::now() < deadline, "the worker did not end");
+        assert!(SystemClock.now() < deadline, "the worker did not end");
         thread::sleep(Duration::from_millis(10));
     }
     server.join().unwrap().unwrap();
@@ -623,7 +641,7 @@ impl taipe_core::clock::Clock for CountedClock {
 
     fn now(&self) -> Instant {
         self.0.fetch_add(1, Ordering::Relaxed);
-        Instant::now()
+        SystemClock.now()
     }
 }
 
@@ -636,18 +654,18 @@ fn the_restoring_ingest_worker_waits_for_its_next_tick() {
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
     let reads = Arc::new(AtomicUsize::new(0));
     let clock = CountedClock(Arc::clone(&reads));
-    let began = Instant::now();
+    let began = SystemClock.now();
     let server = thread::spawn(move || {
         ingest_restoring(config, &mut theirs, INCARNATION, MAX_FRAME, &clock)
     });
     thread::sleep(Duration::from_millis(300));
     let read = reads.load(Ordering::Relaxed);
-    let idle = began.elapsed();
+    let idle = SystemClock.now() - began;
     let ticks_at_most = usize::try_from(idle.as_nanos() / every.as_nanos()).unwrap() + 2;
     drop(ours);
-    let deadline = Instant::now() + WAIT;
+    let deadline = SystemClock.now() + WAIT;
     while !server.is_finished() {
-        assert!(Instant::now() < deadline, "the worker did not end");
+        assert!(SystemClock.now() < deadline, "the worker did not end");
         thread::sleep(Duration::from_millis(10));
     }
     drop(server.join().unwrap());
@@ -1532,7 +1550,7 @@ async fn an_acl_server_answers_from_the_control_database_as_it_changes() {
             ConnectionId([1; 16]),
             LIFETIME,
             auth::Listener::Ingest,
-            Monotonic::now().0,
+            SystemClock.now().as_nanos(),
             &hello,
         ),
     };
@@ -1564,7 +1582,7 @@ async fn an_acl_server_answers_from_the_control_database_as_it_changes() {
             connection,
             LIFETIME,
             auth::Listener::Ingest,
-            Monotonic::now().0,
+            SystemClock.now().as_nanos(),
             &hello,
         ),
     };

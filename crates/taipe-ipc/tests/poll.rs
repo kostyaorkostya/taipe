@@ -6,7 +6,9 @@ use std::os::unix::net::{SocketAddr, UnixDatagram, UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use taipe_core::clock::Instant;
+use taipe_core::clock::{Clock as _, SystemClock};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde::{Deserialize, Serialize};
@@ -89,9 +91,9 @@ fn wait(
 ) -> bool {
     let mut fds = vec![PollFd::new(client, flags)];
     fds.extend(other.map(|other| PollFd::new(other, PollFlags::IN)));
-    let patience = Instant::now() + PATIENCE;
+    let patience = SystemClock.now() + PATIENCE;
     let until = until.map_or(patience, |until| until.min(patience));
-    let timeout = Timespec::try_from(until.saturating_duration_since(Instant::now())).unwrap();
+    let timeout = Timespec::try_from(until.saturating_duration_since(SystemClock.now())).unwrap();
     poll(&mut fds, Some(&timeout)).unwrap();
     fds.get(1).is_some_and(|fd| !fd.revents().is_empty())
 }
@@ -99,11 +101,11 @@ fn wait(
 /// Runs the caller's loop until every call in `calls` has its outcome, and
 /// returns them in order.
 fn outcomes<R>(client: &mut PollClient<Echo>, calls: Vec<Pending<R>>) -> Vec<Result<R, Error>> {
-    let started = Instant::now();
+    let started = SystemClock.now();
     let mut held: Vec<Option<Pending<R>>> = calls.into_iter().map(Some).collect();
     let mut got: Vec<Option<Result<R, Error>>> = held.iter().map(|_| None).collect();
     loop {
-        let now = Instant::now();
+        let now = SystemClock.now();
         for (slot, outcome) in held.iter_mut().zip(&mut got) {
             if let Some(pending) = slot.take() {
                 match pending.answer(now) {
@@ -115,7 +117,10 @@ fn outcomes<R>(client: &mut PollClient<Echo>, calls: Vec<Pending<R>>) -> Vec<Res
         if held.iter().all(Option::is_none) {
             break;
         }
-        assert!(started.elapsed() < PATIENCE, "calls never resolved");
+        assert!(
+            (SystemClock.now() - started) < PATIENCE,
+            "calls never resolved"
+        );
         let flags = client.flush().unwrap().expect("ended with calls held");
         let until = held.iter().flatten().filter_map(Pending::expires_at).min();
         wait(client, flags, None, until);
@@ -126,9 +131,12 @@ fn outcomes<R>(client: &mut PollClient<Echo>, calls: Vec<Pending<R>>) -> Vec<Res
 
 /// Runs the caller's loop with no call held until the client ends.
 fn until_ended(client: &mut PollClient<Echo>) {
-    let started = Instant::now();
+    let started = SystemClock.now();
     while let Some(flags) = client.flush().unwrap() {
-        assert!(started.elapsed() < PATIENCE, "client never ended");
+        assert!(
+            (SystemClock.now() - started) < PATIENCE,
+            "client never ended"
+        );
         wait(client, flags, None, None);
         client.receive().unwrap();
     }
@@ -151,9 +159,9 @@ fn calls_stay_in_flight_while_another_descriptor_is_served() {
     let (stream, server) = start(None, {
         let release = Arc::clone(&release);
         move |bytes, _| {
-            let started = Instant::now();
+            let started = SystemClock.now();
             while !release.load(Ordering::Relaxed) {
-                assert!(started.elapsed() < PATIENCE, "never released");
+                assert!((SystemClock.now() - started) < PATIENCE, "never released");
                 thread::sleep(Duration::from_millis(1));
             }
             bytes
@@ -167,9 +175,9 @@ fn calls_stay_in_flight_while_another_descriptor_is_served() {
     assert_eq!(client.in_flight(), 3);
 
     other.write_all(&[1]).unwrap();
-    let started = Instant::now();
+    let started = SystemClock.now();
     loop {
-        assert!(started.elapsed() < PATIENCE);
+        assert!((SystemClock.now() - started) < PATIENCE);
         let flags = client.flush().unwrap().unwrap();
         let other_ready = wait(&client, flags, Some(&other_peer), None);
         client.receive().unwrap();
@@ -180,7 +188,7 @@ fn calls_stay_in_flight_while_another_descriptor_is_served() {
     assert_eq!(client.in_flight(), 3);
     let calls: Vec<_> = calls
         .into_iter()
-        .map(|call| call.answer(Instant::now()).expect_err("answered"))
+        .map(|call| call.answer(SystemClock.now()).expect_err("answered"))
         .collect();
 
     release.store(true, Ordering::Relaxed);
@@ -208,9 +216,9 @@ fn a_server_that_reads_nothing_never_blocks_the_caller() {
         .map(|_| client.call(Say(vec![0; 64 << 10])).unwrap())
         .collect();
 
-    let started = Instant::now();
+    let started = SystemClock.now();
     let flags = client.flush().unwrap().unwrap();
-    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!((SystemClock.now() - started) < Duration::from_secs(1));
     assert_eq!(flags, PollFlags::IN | PollFlags::OUT);
     other.write_all(&[1]).unwrap();
     assert!(wait(&client, flags, Some(&other_peer), None));
@@ -314,15 +322,15 @@ fn a_peer_that_stops_reading_closes_the_calls_once_it_ends() {
 
     close.send(()).unwrap();
     server.join();
-    let started = Instant::now();
+    let started = SystemClock.now();
     let ended = loop {
-        assert!(started.elapsed() < PATIENCE);
+        assert!((SystemClock.now() - started) < PATIENCE);
         if let Err(error) = client.receive() {
             break error;
         }
     };
     assert!(matches!(ended, Error::Closed), "{ended:?}");
-    let now = Instant::now();
+    let now = SystemClock.now();
     assert!(matches!(first.answer(now), Ok(Err(Error::Closed))));
     assert!(matches!(second.answer(now), Ok(Err(Error::Closed))));
     assert_eq!(client.flush().unwrap(), None);
@@ -337,27 +345,27 @@ fn a_call_by_expires_while_the_server_runs_it_and_the_next_is_answered() {
         let seen = Arc::clone(&seen);
         move |bytes, stop| {
             if bytes.first() == Some(&0) {
-                let started = Instant::now();
-                while stop.reason(Instant::now()).is_none() {
-                    assert!(started.elapsed() < PATIENCE, "never stopped");
+                let started = SystemClock.now();
+                while stop.reason(SystemClock.now()).is_none() {
+                    assert!((SystemClock.now() - started) < PATIENCE, "never stopped");
                     thread::sleep(Duration::from_millis(1));
                 }
             }
             seen.lock()
                 .unwrap()
-                .push((bytes.clone(), stop.reason(Instant::now())));
+                .push((bytes.clone(), stop.reason(SystemClock.now())));
             bytes
         }
     });
     let mut client = client(stream, Some(cancels));
-    let deadline = Instant::now() + Duration::from_millis(50);
+    let deadline = SystemClock.now() + Duration::from_millis(50);
     let slow = client.call_by(Say(vec![0]), deadline).unwrap();
     let next = client.call(Say(vec![3])).unwrap();
 
     let [slow] = <[_; 1]>::try_from(outcomes(&mut client, vec![slow]))
         .ok()
         .unwrap();
-    assert!(Instant::now() >= deadline);
+    assert!(SystemClock.now() >= deadline);
     assert!(matches!(slow, Err(Error::Unanswered(Unanswered::Expired))));
     assert_eq!(outcomes(&mut client, vec![next])[0].as_ref().unwrap(), &[3]);
 
@@ -378,7 +386,7 @@ fn dropping_the_client_fails_every_call() {
     assert!(client.flush().unwrap().is_some());
     drop(client);
     assert!(matches!(
-        call.answer(Instant::now()),
+        call.answer(SystemClock.now()),
         Ok(Err(Error::Closed))
     ));
     let _ = server.join();
@@ -405,7 +413,7 @@ fn a_submitted_call_whose_deadline_passed_gives_the_servers_answer() {
         }
     });
     let mut client = client(stream, None);
-    let passed = Instant::now();
+    let passed = SystemClock.now();
     let submitted = client.submit(Say(vec![1]), Some(passed)).unwrap();
     assert_eq!(submitted.expires_at(), None);
     let submitted = submitted
@@ -445,7 +453,7 @@ fn a_peer_that_closes_with_a_call_unread_fails_the_calls() {
     let ended = client.receive().unwrap_err();
     assert!(matches!(ended, Error::Closed), "{ended:?}");
     assert!(matches!(
-        call.answer(Instant::now()),
+        call.answer(SystemClock.now()),
         Ok(Err(Error::Closed))
     ));
 }
@@ -463,7 +471,7 @@ fn a_read_error_other_than_the_peer_going_away_fails_the_client_with_it() {
         "{failed:?}"
     );
     assert!(matches!(
-        call.answer(Instant::now()),
+        call.answer(SystemClock.now()),
         Ok(Err(Error::Closed))
     ));
     assert_eq!(client.flush().unwrap(), None);
@@ -482,7 +490,7 @@ fn a_write_error_other_than_the_peer_going_away_fails_the_client_with_it() {
         "{failed:?}"
     );
     assert!(matches!(
-        call.answer(Instant::now()),
+        call.answer(SystemClock.now()),
         Ok(Err(Error::Closed))
     ));
     assert_eq!(client.flush().unwrap(), None);

@@ -2,6 +2,8 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::time::Duration;
+use taipe_core::clock::Instant;
+use taipe_core::clock::{Clock as _, SystemClock};
 
 use jiff::{SignedDuration, Timestamp};
 use proptest::prelude::*;
@@ -12,7 +14,7 @@ use taipe_core::registry::{
     Access, Capabilities, Change, MemoryRegistry, Operation, OperationId, PublicKey, RegistryRead,
     RegistryWrite,
 };
-use taipe_ipc::{Client, IncarnationId, Monotonic};
+use taipe_ipc::{Client, IncarnationId};
 use taipe_roles::acl::{
     Acl, Admit, Admitted, Authorize, Caps, Closed, Config, Refused, Request, Server, Service,
     Tickets, Unauthorized, Vouchers,
@@ -277,7 +279,7 @@ fn seen(admitted: Result<Admitted, Refused>) -> Result<Answer, Refused> {
 
 /// Admits `admit` at `now`, a second after the tickets are minted.
 fn admit(server: &mut Server<'_>, admit: &Admit, now: Timestamp) -> Result<Answer, Refused> {
-    seen(server.admit_at(admit, now, Monotonic(MINTED + 1_000_000_000)))
+    seen(server.admit_at(admit, now, Instant::from_nanos(MINTED + 1_000_000_000)))
 }
 
 /// Admits `admit` as [`admit`] does, and returns the identity it is accepted
@@ -384,12 +386,16 @@ fn a_ticket_minted_longer_ago_than_a_handshake_may_take_is_refused() {
     let late = seen(server.admit_at(
         &ticket(&other_hello(WRITER_KEY, now, 1)),
         now,
-        Monotonic(last + 1),
+        Instant::from_nanos(last + 1),
     ));
     let logged = log.take();
     assert_eq!(late, Err(Refused));
     assert!(logged.contains("minted longer ago"), "{logged}");
-    let on_time = seen(server.admit_at(&ticket(&hello(WRITER_KEY, now)), now, Monotonic(last)));
+    let on_time = seen(server.admit_at(
+        &ticket(&hello(WRITER_KEY, now)),
+        now,
+        Instant::from_nanos(last),
+    ));
     assert_eq!(on_time, Ok(fencing(WRITER, &[])));
 }
 
@@ -410,7 +416,8 @@ fn a_ticket_is_checked_in_order_opened_minted_recorded_listener_freshness_regist
     let mut reader = registry.reader();
     let mut server = server(&mut reader, ingest());
     let now = after_start(1000);
-    let late = Monotonic(MINTED + u64::try_from(HANDSHAKE_TIMEOUT.as_nanos()).unwrap() + 1);
+    let late =
+        Instant::from_nanos(MINTED + u64::try_from(HANDSHAKE_TIMEOUT.as_nanos()).unwrap() + 1);
     let stale = hello(PublicKey([9; 32]), after_start(0));
     let other_key_late = minted(&stale, Listener::Query, &other_ticket_key());
     let log = Log::start();
@@ -684,7 +691,7 @@ enum Unvouched {
 }
 
 fn authorize(server: &mut Server<'_>, request: &Authorize) -> Result<Vouched, Unvouched> {
-    match server.authorize_at(request, Monotonic(AUTHORIZED)) {
+    match server.authorize_at(request, Instant::from_nanos(AUTHORIZED)) {
         Ok(voucher) => Ok(vouched(voucher)),
         Err(Unauthorized::Denied(denial)) => {
             let expected =
@@ -785,13 +792,15 @@ fn a_head_or_append_voucher_expires_the_drain_timeout_after_its_lifetime_ends() 
         connection_of(&hello),
         lifetime,
     );
-    let admitted = server.admit_at(&admit, after_start(10), Monotonic(MINTED));
+    let admitted = server.admit_at(&admit, after_start(10), Instant::from_nanos(MINTED));
     assert!(matches!(admitted, Ok(Admitted::Accepted { .. })));
     let connection = admit.ticket.connection;
     let expiry = MINTED + lifetime + u64::try_from(DRAIN.as_nanos()).unwrap();
     for (method, id, at) in [(Method::Head, 1, MINTED), (Method::Append, 2, MINTED + 5)] {
         let request = request(connection, method, id);
-        let given = server.authorize_at(&request, Monotonic(at)).unwrap();
+        let given = server
+            .authorize_at(&request, Instant::from_nanos(at))
+            .unwrap();
         assert_eq!(vouched(given), voucher(&request, WRITER, expiry));
     }
 }
@@ -813,7 +822,7 @@ fn connected_for(
         connection_of(&hello),
         lifetime,
     );
-    let admitted = server.admit_at(&admit, after_start(60), Monotonic(MINTED));
+    let admitted = server.admit_at(&admit, after_start(60), Instant::from_nanos(MINTED));
     assert!(
         matches!(admitted, Ok(Admitted::Accepted { .. })),
         "{admitted:?}"
@@ -831,12 +840,12 @@ fn a_request_once_its_connections_lifetime_has_ended_is_refused() {
     let before = request(connection, Method::Append, 1);
     assert!(
         server
-            .authorize_at(&before, Monotonic(lifetime_end - 1))
+            .authorize_at(&before, Instant::from_nanos(lifetime_end - 1))
             .is_ok()
     );
     let past = request(connection, Method::Append, 2);
     let log = Log::start();
-    let refused = server.authorize_at(&past, Monotonic(lifetime_end));
+    let refused = server.authorize_at(&past, Instant::from_nanos(lifetime_end));
     let logged = log.take();
     assert!(matches!(refused, Err(Unauthorized::Refused)), "{refused:?}");
     assert!(logged.contains("not recorded"), "{logged}");
@@ -857,7 +866,11 @@ fn an_admit_once_a_connections_lifetime_has_ended_no_longer_counts_or_fences_it(
         connection_of(&newer),
     );
     assert_eq!(
-        seen(server.admit_at(&admit, after_start(60), Monotonic(lifetime_end - 1))),
+        seen(server.admit_at(
+            &admit,
+            after_start(60),
+            Instant::from_nanos(lifetime_end - 1)
+        )),
         Ok(Answer::Accepted {
             identity: WRITER,
             fenced: vec![ended]
@@ -867,7 +880,7 @@ fn an_admit_once_a_connections_lifetime_has_ended_no_longer_counts_or_fences_it(
     let mut server = capped(&mut reader, ingest(), caps(1, 1));
     connected_for(&mut server, WRITER_KEY, Listener::Ingest, 1_000_000_000, 10);
     assert_eq!(
-        seen(server.admit_at(&admit, after_start(60), Monotonic(lifetime_end))),
+        seen(server.admit_at(&admit, after_start(60), Instant::from_nanos(lifetime_end))),
         Ok(Answer::Accepted {
             identity: WRITER,
             fenced: Vec::new()
@@ -886,11 +899,19 @@ fn an_admit_once_a_connections_lifetime_has_ended_no_longer_counts_or_fences_it(
         )
     };
     assert_eq!(
-        seen(server.admit_at(&other(1), after_start(60), Monotonic(lifetime_end - 1))),
+        seen(server.admit_at(
+            &other(1),
+            after_start(60),
+            Instant::from_nanos(lifetime_end - 1)
+        )),
         Ok(Answer::Busy)
     );
     assert_eq!(
-        seen(server.admit_at(&other(2), after_start(60), Monotonic(lifetime_end))),
+        seen(server.admit_at(
+            &other(2),
+            after_start(60),
+            Instant::from_nanos(lifetime_end)
+        )),
         Ok(Answer::Accepted {
             identity: OTHER_WRITER,
             fenced: Vec::new()
@@ -915,11 +936,12 @@ fn a_ticket_whose_connection_has_ended_is_refused_after_the_mint_check_and_befor
         lifetime,
     );
     let log = Log::start();
-    let refused = seen(server.admit_at(&ended, now, Monotonic(lifetime_end)));
+    let refused = seen(server.admit_at(&ended, now, Instant::from_nanos(lifetime_end)));
     let logged = log.take();
     assert_eq!(refused, Err(Refused));
     assert!(logged.contains("past the end of its lifetime"), "{logged}");
-    let late = Monotonic(MINTED + u64::try_from(HANDSHAKE_TIMEOUT.as_nanos()).unwrap() + 1);
+    let late =
+        Instant::from_nanos(MINTED + u64::try_from(HANDSHAKE_TIMEOUT.as_nanos()).unwrap() + 1);
     let log = Log::start();
     let _ = server.admit_at(&ended, now, late);
     let logged = log.take();
@@ -933,7 +955,7 @@ fn a_ticket_whose_connection_has_ended_is_refused_after_the_mint_check_and_befor
         lifetime,
     );
     assert_eq!(
-        seen(server.admit_at(&on_time, now, Monotonic(lifetime_end - 1))),
+        seen(server.admit_at(&on_time, now, Instant::from_nanos(lifetime_end - 1))),
         Ok(Answer::Accepted {
             identity: WRITER,
             fenced: vec![live]
@@ -1174,11 +1196,11 @@ fn a_request_through_the_service_gets_a_voucher_expiring_from_the_clock_of_the_m
     let mut reader = registry.reader();
     let mut server = query_server(&mut reader);
     let connection = connected(&mut server, READER_KEY, Listener::Query);
-    let before = Monotonic::now().0;
+    let before = SystemClock.now().as_nanos();
     let voucher = server
         .authorize(request(connection, Method::Show, 1))
         .unwrap();
-    let after = Monotonic::now().0;
+    let after = SystemClock.now().as_nanos();
     let lifetime = u64::try_from(SHOW_VOUCHER.as_nanos()).unwrap();
     assert!((before + lifetime..=after + lifetime).contains(&voucher.authorized.expiry));
 }
@@ -1204,7 +1226,7 @@ fn an_admit_through_the_service_uses_the_clocks_of_the_moment() {
             ConnectionId([1; 16]),
             LIFETIME,
             Listener::Ingest,
-            Monotonic::now().0,
+            SystemClock.now().as_nanos(),
             &hello(WRITER_KEY, now),
         ),
     };
@@ -1631,7 +1653,7 @@ fn a_denied_request_gets_a_denial_voucher_its_worker_opens_with_the_request_its_
     );
     front.push(&bytes);
     let request = front
-        .next_request(std::time::Instant::now())
+        .next_request(taipe_core::clock::SystemClock.now())
         .unwrap()
         .unwrap();
     let sent = request.sent().clone();
@@ -1641,7 +1663,8 @@ fn a_denied_request_gets_a_denial_voucher_its_worker_opens_with_the_request_its_
         id: sent.id,
         hash: sent.hash,
     };
-    let Err(Unauthorized::Denied(denial)) = server.authorize_at(&authorize, Monotonic(AUTHORIZED))
+    let Err(Unauthorized::Denied(denial)) =
+        server.authorize_at(&authorize, Instant::from_nanos(AUTHORIZED))
     else {
         panic!("the request is not denied");
     };
@@ -1665,7 +1688,7 @@ fn a_hello_that_fences_gives_a_fence_voucher_per_fenced_connection_with_its_time
     let newer_hello = hello(WRITER_KEY, after_start(20));
     let newer = ticket(&newer_hello);
     let Ok(Admitted::Accepted { identity, fences }) =
-        server.admit_at(&newer, now, Monotonic(MINTED + 1_000_000_000))
+        server.admit_at(&newer, now, Instant::from_nanos(MINTED + 1_000_000_000))
     else {
         panic!("the newer hello is not accepted");
     };

@@ -15,12 +15,13 @@ use std::time::Duration;
 use compio::net::UnixStream;
 use compio::runtime::Runtime;
 use divan::Bencher;
+use taipe_core::clock::{Clock as _, SystemClock};
 use taipe_core::index;
 use taipe_core::log::{IdentityId, TopicId};
 use taipe_core::registry::{
     Access, Capabilities, Change, MemoryRegistry, PublicKey, RegistryWrite,
 };
-use taipe_ipc::{Client, IncarnationId, Monotonic};
+use taipe_ipc::{Client, IncarnationId};
 use taipe_roles::acl::{self, Acl, Admit, Admitted, Authorize};
 use taipe_roles::key_holder::{self, Handshake, KeyHolder};
 use taipe_wire::auth::{
@@ -90,7 +91,7 @@ fn key_holder_handshake(bencher: Bencher, keys: u8) {
     let (server, request) = hello(keys);
     bencher.bench_local(|| {
         server
-            .handshake(&request, Monotonic::now())
+            .handshake(&request, SystemClock.now())
             .expect("the hello decrypts")
     });
 }
@@ -215,7 +216,7 @@ fn ticket(n: u64, started: jiff::Timestamp) -> Admit {
             ConnectionId(connection),
             1_800_000_000_000,
             Listener::Ingest,
-            Monotonic::now().0,
+            SystemClock.now().as_nanos(),
             &hello,
         ),
     }

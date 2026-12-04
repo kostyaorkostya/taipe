@@ -2,11 +2,12 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::num::NonZeroUsize;
 use std::time::Duration;
+use taipe_core::clock::{Clock, Instant};
 
 use serde::Deserialize;
 use taipe_core::log::IdentityId;
 use taipe_core::registry::{Access, Denied, Registry, RegistryRead};
-use taipe_ipc::{IncarnationId, Monotonic, SharedClock, serve};
+use taipe_ipc::{IncarnationId, serve};
 use taipe_wire::auth::{
     Authorized, ConnectionId, Listener, Method, Ticket, TicketKey, Unopened, Voucher, VoucherKey,
 };
@@ -92,11 +93,11 @@ impl Vouchers {
     /// on a connection whose lifetime ends at `lifetime_end` expires, in
     /// nanoseconds of `CLOCK_MONOTONIC`, or the last nanosecond a `u64`
     /// holds if that is later.
-    fn expiry(&self, method: Method, lifetime_end: u64, now: Monotonic) -> u64 {
+    fn expiry(&self, method: Method, lifetime_end: u64, now: Instant) -> u64 {
         let (from, holds) = match method {
             Method::Head | Method::Append => (lifetime_end, self.drain),
-            Method::Search => (now.0, self.search),
-            Method::Show => (now.0, self.show),
+            Method::Search => (now.as_nanos(), self.search),
+            Method::Show => (now.as_nanos(), self.show),
         };
         from.saturating_add(u64::try_from(holds.as_nanos()).unwrap_or(u64::MAX))
     }
@@ -124,7 +125,7 @@ pub struct Server<'a> {
     tickets: Tickets,
     vouchers: Vouchers,
     started: jiff::Timestamp,
-    clock: &'a dyn SharedClock,
+    clock: &'a dyn Clock,
     accepted: HashMap<IdentityId, Accepted>,
     /// Identities reported as reaching the server through a previous key.
     on_previous: HashSet<IdentityId>,
@@ -314,9 +315,9 @@ impl Table {
     }
 
     /// Deletes the connections whose lifetimes end at or before `now`.
-    fn sweep(&mut self, now: Monotonic) {
+    fn sweep(&mut self, now: Instant) {
         while let Some(&(lifetime_end, connection)) = self.lifetime_ends.first()
-            && lifetime_end <= now.0
+            && lifetime_end <= now.as_nanos()
         {
             self.lifetime_ends.pop_first();
             self.forget(connection);
@@ -336,7 +337,7 @@ impl<'a> Server<'a> {
         vouchers: Vouchers,
         caps: Caps,
         started: jiff::Timestamp,
-        clock: &'a dyn SharedClock,
+        clock: &'a dyn Clock,
     ) -> Self {
         Self {
             registry,
@@ -386,7 +387,7 @@ impl<'a> Server<'a> {
         &mut self,
         Admit { ticket }: &Admit,
         now: jiff::Timestamp,
-        clock: Monotonic,
+        clock: Instant,
     ) -> Result<Admitted, Refused> {
         self.table.sweep(clock);
         match self.check_ticket(ticket, now, clock) {
@@ -407,7 +408,7 @@ impl<'a> Server<'a> {
     pub fn authorize_at(
         &mut self,
         request: &Authorize,
-        now: Monotonic,
+        now: Instant,
     ) -> Result<Voucher, Unauthorized> {
         self.table.sweep(now);
         self.voucher(request, now).map_err(|unvouched| {
@@ -435,7 +436,7 @@ impl<'a> Server<'a> {
 
     /// Checks the connection and the id of `request`, recording the id, and
     /// then the method and the registry, and returns its voucher.
-    fn voucher(&mut self, request: &Authorize, now: Monotonic) -> Result<Voucher, Unvouched> {
+    fn voucher(&mut self, request: &Authorize, now: Instant) -> Result<Voucher, Unvouched> {
         let Authorize {
             connection,
             method,
@@ -476,15 +477,15 @@ impl<'a> Server<'a> {
         &mut self,
         ticket: &Ticket,
         now: jiff::Timestamp,
-        clock: Monotonic,
+        clock: Instant,
     ) -> Result<(IdentityId, Hello), Refusal> {
         self.refresh().map_err(Refusal::Storage)?;
         let hello = ticket.open(&self.tickets.key)?;
-        let age = Duration::from_nanos(clock.0.saturating_sub(ticket.minted));
+        let age = Duration::from_nanos(clock.as_nanos().saturating_sub(ticket.minted));
         if age > self.tickets.handshake_timeout {
             return Err(Refusal::Late);
         }
-        if ticket.lifetime_end() <= clock.0 {
+        if ticket.lifetime_end() <= clock.as_nanos() {
             return Err(Refusal::LifetimeEnded);
         }
         if self.table.contains(ticket.connection) {
@@ -579,7 +580,7 @@ impl<'a> Server<'a> {
 
 impl Service for Server<'_> {
     fn admit(&mut self, request: Admit) -> Result<Admitted, Refused> {
-        self.admit_at(&request, self.clock.wall(), self.clock.monotonic())
+        self.admit_at(&request, self.clock.wall(), self.clock.now())
     }
 
     fn closed(&mut self, Closed { connection }: Closed) {
@@ -587,7 +588,7 @@ impl Service for Server<'_> {
     }
 
     fn authorize(&mut self, request: Authorize) -> Result<Voucher, Unauthorized> {
-        self.authorize_at(&request, self.clock.monotonic())
+        self.authorize_at(&request, self.clock.now())
     }
 }
 
@@ -628,7 +629,7 @@ mod tests {
                 (Method::Show, now, show),
             ] {
                 let expected = (u128::from(from) + u128::from(holds)).min(u128::from(u64::MAX));
-                let expiry = vouchers.expiry(method, lifetime_end, Monotonic(now));
+                let expiry = vouchers.expiry(method, lifetime_end, Instant::from_nanos(now));
                 prop_assert_eq!(u128::from(expiry), expected, "{:?}", method);
             }
         }
@@ -639,7 +640,7 @@ mod tests {
         let vouchers = vouchers(Duration::MAX, Duration::MAX, Duration::MAX);
         for method in [Method::Head, Method::Append, Method::Search, Method::Show] {
             assert_eq!(
-                vouchers.expiry(method, 0, Monotonic(0)),
+                vouchers.expiry(method, 0, Instant::from_nanos(0)),
                 u64::MAX,
                 "{method:?}"
             );

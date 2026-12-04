@@ -6,7 +6,8 @@ use std::io;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::pin::{Pin, pin};
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use taipe_core::clock::{Clock, Instant};
 
 use compio::io::{AsyncRead, AsyncWrite};
 use compio::runtime::JoinHandle;
@@ -16,7 +17,7 @@ use futures_util::{FutureExt, StreamExt};
 use local_event::Event;
 use serde::Deserialize;
 use taipe_core::log::{IdentityId, TopicId, Trainable};
-use taipe_ipc::{Client, Method, SharedClock};
+use taipe_ipc::{Client, Method};
 use taipe_wire::Random;
 use taipe_wire::auth::{
     Authenticated, ConnectionId, DenialVoucher, FenceVoucher, Forwarded, Sent, Voucher,
@@ -204,6 +205,7 @@ struct Work {
     scheduler: RefCell<Scheduler<Job>>,
     training: RefCell<Training>,
     changed: Event,
+    clock: Rc<dyn Clock>,
 }
 
 enum Job {
@@ -234,7 +236,7 @@ impl Front {
         acl: Client<crate::acl::Acl>,
         worker: Client<Ingest>,
         random: Rc<dyn Random>,
-        clock: Rc<dyn SharedClock>,
+        clock: Rc<dyn Clock>,
     ) -> Result<Self, ConfigError> {
         config.validate()?;
         let work = Rc::new(Work {
@@ -242,6 +244,7 @@ impl Front {
             scheduler: RefCell::new(Scheduler::new(Work::WINDOW)),
             training: RefCell::default(),
             changed: Event::new(),
+            clock: Rc::clone(&clock),
         });
         let dispatching = compio::runtime::spawn(Rc::clone(&work).dispatch());
         Ok(Self {
@@ -317,7 +320,7 @@ impl Front {
                 self.call_worker(identity, authorized, answering),
                 connection.answer(answers),
             );
-            let expiring = connection.close_at(lifetime_end, Reason::Expired);
+            let expiring = connection.close_at(lifetime_end, Reason::Expired, &**self.gate.clock());
             match select(pin!(serving), pin!(expiring)).await {
                 Either::Left(((read, (), ()), _)) => read,
                 Either::Right(((), serving)) => serving.await.0,
@@ -501,7 +504,7 @@ impl Work {
     ) -> Option<Authenticated> {
         let fence = Fence { voucher };
         let answered = match deadline {
-            Some(deadline) => self.worker.call_by(fence, deadline).await,
+            Some(deadline) => self.worker.call_by(fence, deadline, &*self.clock).await,
             None => self.worker.call(fence).await,
         };
         answered.unwrap_or_else(|error| {
@@ -894,6 +897,8 @@ mod tests {
 
     use super::*;
 
+    use taipe_core::clock::SystemClock;
+
     const LIMITS: ingest::Limits = ingest::Limits {
         line_ceiling: 1 << 20,
         max_in_flight: 4,
@@ -916,7 +921,7 @@ mod tests {
             ),
         );
         server.push(&sent);
-        let Ok(Some(Request::Head { reply, .. })) = server.next_request(Instant::now()) else {
+        let Ok(Some(Request::Head { reply, .. })) = server.next_request(SystemClock.now()) else {
             panic!("the head is read");
         };
         let refused = Ok(Err(Unauthorized::Refused));
@@ -939,7 +944,7 @@ mod tests {
 
     #[test]
     fn a_request_refused_from_the_end_of_its_connections_lifetime_ends_it_as_expired() {
-        let before = Instant::now();
+        let before = SystemClock.now();
         let lifetime_end = before + Duration::from_nanos(1);
         assert_eq!(
             after_a_refused_head(lifetime_end, lifetime_end),

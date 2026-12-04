@@ -31,7 +31,7 @@ use serde::Deserialize;
 use taipe_core::clock::Clock;
 use taipe_core::log::{Lsn, ReadLimit, StorageError, TopicId};
 use taipe_core::search::CursorSeal;
-use taipe_ipc::{Cancels, Client, IncarnationId, Server, Share, SharedClock};
+use taipe_ipc::{Cancels, Client, IncarnationId, Server, Share};
 use taipe_redact::RuleError;
 use taipe_roles::acl::Acl;
 use taipe_roles::indexer::Watchdog;
@@ -190,7 +190,7 @@ pub fn ingest(
     keys: &WorkerKeys,
     incarnation: IncarnationId,
     max_frame: usize,
-    clock: &dyn SharedClock,
+    clock: &dyn Clock,
 ) -> Result<(), RunError> {
     let _span = info_span!("ingest").entered();
     let mut registry = SqliteRegistryReader::new(&config.data);
@@ -291,7 +291,7 @@ pub fn query(
     seal: &dyn CursorSeal,
     incarnation: IncarnationId,
     max_frame: usize,
-    clock: &Arc<dyn SharedClock + Send + Sync>,
+    clock: &Arc<dyn Clock + Send + Sync>,
 ) -> Result<(), taipe_ipc::Error> {
     thread::scope(|scope| {
         let threads: Vec<_> = channels
@@ -345,7 +345,7 @@ pub fn acl(
     stream: &mut (impl Read + Write),
     incarnation: IncarnationId,
     max_frame: usize,
-    clock: &dyn SharedClock,
+    clock: &dyn Clock,
 ) -> Result<(), taipe_ipc::Error> {
     let _span = info_span!("acl").entered();
     let mut registry = SqliteRegistryReader::new(&config.data);
@@ -425,7 +425,7 @@ pub async fn ingest_front(
     max_frame: usize,
     stop: impl Future<Output = ()>,
     random: Rc<dyn Random>,
-    clock: Rc<dyn SharedClock>,
+    clock: Rc<dyn Clock>,
 ) -> Result<(), FrontError> {
     let (worker, worker_driver) =
         Client::<Ingest>::connect(channels.worker, incarnation, max_frame).await?;
@@ -476,7 +476,7 @@ pub async fn query_front(
     max_frame: usize,
     stop: impl Future<Output = ()>,
     random: Rc<dyn Random>,
-    clock: Rc<dyn SharedClock>,
+    clock: Rc<dyn Clock>,
 ) -> Result<(), FrontError> {
     let mut workers = Vec::new();
     let mut drivers = Vec::new();

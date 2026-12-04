@@ -5,11 +5,12 @@ use std::io;
 use std::pin::pin;
 use std::rc::Rc;
 use std::slice;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use taipe_core::clock::Instant;
 
 use bytes::Bytes;
 
-use compio::time::{timeout, timeout_at};
+use compio::time::timeout;
 use futures_util::future::{Either, Fuse, FusedFuture, FutureExt, select};
 use local_event::Event;
 use taipe_core::clock::Clock;
@@ -205,7 +206,8 @@ impl<'a> Ingestion<'a> {
             }
             let last_start = self.upload.last_start();
             let wake = self.next_wake().map_or(last_start, |at| at.min(last_start));
-            let woken = async move { timeout_at(wake, listener).await.is_err() };
+            let wait = wake.saturating_duration_since(self.clock.now());
+            let woken = async move { timeout(wait, listener).await.is_err() };
             if let Either::Left((true, _)) = select(pin!(woken), &mut stop).await {
                 self.wake();
             }
@@ -231,7 +233,9 @@ impl<'a> Ingestion<'a> {
             }
             if self.in_flight.is_empty() {
                 match self.next_wake() {
-                    Some(at) => compio::time::sleep_until(at).await,
+                    Some(at) => {
+                        compio::time::sleep(at.saturating_duration_since(self.clock.now())).await;
+                    }
                     None => return Ok(()),
                 }
                 self.wake();
@@ -607,9 +611,11 @@ mod tests {
     use taipe_wire::ingest::MIN_LINE_CEILING;
 
     use super::*;
+
     use crate::Harness;
     use crate::memory::{Fault, MemoryUpload};
     use crate::testing::{append, claude_root};
+    use taipe_core::clock::SystemClock;
 
     fn limits() -> Limits {
         Limits::new(1 << 20, 4).unwrap()
@@ -1090,7 +1096,7 @@ mod tests {
         let mut changes = crate::Changes::default();
         changes.push(lines(dir.path(), "s.jsonl"));
         let mut upload = MemoryUpload::new(limits());
-        upload.last_start_at(Instant::now() + Duration::from_millis(100));
+        upload.last_start_at(SystemClock.now() + Duration::from_millis(100));
         let mut ingestion = Ingestion::new(&mut upload, &taipe_core::clock::SystemClock);
         ingestion
             .run(Box::new(changes), stop_after(Duration::from_millis(300)))
@@ -1104,7 +1110,7 @@ mod tests {
 
     impl Stepped {
         fn new() -> Self {
-            Self(std::cell::Cell::new(Instant::now()))
+            Self(std::cell::Cell::new(SystemClock.now()))
         }
 
         fn advance(&self, by: Duration) {

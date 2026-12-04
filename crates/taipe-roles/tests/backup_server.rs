@@ -1,6 +1,8 @@
 use std::collections::VecDeque;
 use std::os::unix::net::UnixStream;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use taipe_core::clock::Instant;
+use taipe_core::clock::{Clock as _, SystemClock};
 
 use taipe_backup::Convert;
 use taipe_core::index::Timestamp;
@@ -208,8 +210,8 @@ fn stores(channel: &Fake) -> Vec<&Store> {
 #[test]
 fn a_calls_length_is_its_frames_with_room_for_the_longest_id() {
     let (records, section) = section(TOPIC, 3, 100);
-    let mut run = Run::new(Batching::default(), records, section, Instant::now());
-    run.step(Instant::now());
+    let mut run = Run::new(Batching::default(), records, section, SystemClock.now());
+    run.step(SystemClock.now());
     let store = stores(&run.channel)[0].clone();
     let (ours, _theirs) = UnixStream::pair().unwrap();
     let mut client =
@@ -230,7 +232,7 @@ fn a_batch_ends_before_the_entry_that_would_take_its_call_past_batch_bytes() {
         batch_bytes: 2 * KIB,
         in_flight_bytes: 1 << 30,
     };
-    let now = Instant::now();
+    let now = SystemClock.now();
     let mut run = Run::new(batching, records, section, now);
     run.step(now);
     let calls = stores(&run.channel);
@@ -256,7 +258,7 @@ fn an_entry_that_alone_passes_batch_bytes_is_a_call_of_its_own() {
         batch_bytes: 2 * KIB,
         in_flight_bytes: 1 << 30,
     };
-    let now = Instant::now();
+    let now = SystemClock.now();
     let mut run = Run::new(batching, records, section, now);
     run.step(now);
     let counts: Vec<usize> = stores(&run.channel)
@@ -273,7 +275,7 @@ fn calls_in_flight_never_pass_in_flight_bytes_and_two_wait_while_the_worker_is_s
         batch_bytes: 4 * KIB,
         in_flight_bytes: 16 * KIB,
     };
-    let mut now = Instant::now();
+    let mut now = SystemClock.now();
     let mut run = Run::new(batching, records, section, now);
     let mut most = 0;
     loop {
@@ -297,7 +299,7 @@ fn at_the_least_in_flight_bytes_two_calls_wait_while_each_fits_batch_bytes() {
         batch_bytes: 4 * KIB,
         in_flight_bytes: 8 * KIB,
     };
-    let now = Instant::now();
+    let now = SystemClock.now();
     let mut run = Run::new(batching, records, section, now);
     run.step(now);
     assert_eq!(run.in_flight.unanswered(), 2);
@@ -319,7 +321,7 @@ fn per_call() -> usize {
         in_flight_bytes: 1 << 30,
         ..NARROW
     };
-    let now = Instant::now();
+    let now = SystemClock.now();
     let mut run = Run::new(wide, records, section, now);
     run.step(now);
     stores(&run.channel)[0].entries.len()
@@ -334,7 +336,7 @@ fn filled(now: Instant) -> Run {
 
 #[test]
 fn a_worker_that_answers_nothing_fails_a_store_waiting_for_room_30_s_after_the_wait_began() {
-    let start = Instant::now();
+    let start = SystemClock.now();
     let mut run = filled(start);
     run.step(start);
     let held = start;
@@ -355,7 +357,7 @@ fn a_worker_that_answers_nothing_fails_a_store_waiting_for_room_30_s_after_the_w
 #[test]
 fn a_worker_that_answers_nothing_fails_a_store_30_s_after_its_section_end() {
     let (records, section) = section(TOPIC, 3, 100);
-    let start = Instant::now();
+    let start = SystemClock.now();
     let mut run = Run::new(Batching::default(), records, section, start);
     let ended = start + Duration::from_secs(7);
     run.step(ended);
@@ -370,7 +372,7 @@ fn a_worker_that_answers_nothing_fails_a_store_30_s_after_its_section_end() {
 #[test]
 fn a_store_ending_from_records_sent_during_a_hold_is_bounded_from_the_holds_start() {
     for drained in [false, true] {
-        let start = Instant::now();
+        let start = SystemClock.now();
         let mut run = filled(start);
         run.step(start);
         assert!(!run.storing.wants_record(&run.in_flight));
@@ -393,7 +395,7 @@ fn a_store_ending_from_records_sent_during_a_hold_is_bounded_from_the_holds_star
 
 #[test]
 fn a_hold_after_the_section_end_does_not_move_the_bound() {
-    let start = Instant::now();
+    let start = SystemClock.now();
     let mut run = filled(start);
     run.step(start);
     assert!(run.storing.deadline().is_some(), "held");
@@ -412,7 +414,7 @@ fn a_hold_after_the_section_end_does_not_move_the_bound() {
 #[test]
 fn a_store_is_stored_only_once_the_training_it_made_due_ends() {
     let (records, section) = section(TOPIC, 3, 100);
-    let now = Instant::now();
+    let now = SystemClock.now();
     let mut run = Run::new(Batching::default(), records, section, now);
     run.step(now);
     run.channel.answer(stored(300 * KIB, Some(Ended::InPlace)));
@@ -441,7 +443,7 @@ fn a_store_is_stored_only_once_the_training_it_made_due_ends() {
 #[test]
 fn a_store_waiting_only_on_a_training_never_answered_fails_30_s_after_its_section_end() {
     let (records, section) = section(TOPIC, 3, 100);
-    let now = Instant::now();
+    let now = SystemClock.now();
     let mut run = Run::new(Batching::default(), records, section, now);
     run.step(now);
     run.channel.answer(stored(300 * KIB, Some(Ended::InPlace)));
@@ -453,7 +455,7 @@ fn a_store_waiting_only_on_a_training_never_answered_fails_30_s_after_its_sectio
 #[test]
 fn a_store_below_the_training_threshold_asks_for_none() {
     let (records, section) = section(TOPIC, 3, 100);
-    let now = Instant::now();
+    let now = SystemClock.now();
     let mut run = Run::new(Batching::default(), records, section, now);
     run.step(now);
     run.channel.answer(stored(255 * KIB, Some(Ended::Restored)));
@@ -482,7 +484,7 @@ fn a_store_answers_with_its_first_failure() {
         ),
     ];
     for (first, failure) in cases {
-        let now = Instant::now();
+        let now = SystemClock.now();
         let mut run = filled(now);
         run.step(now);
         let sent = run.channel.calls.len();
@@ -499,7 +501,7 @@ fn a_store_answers_with_its_first_failure() {
 #[test]
 fn a_last_call_answered_without_an_end_fails_the_store() {
     let (records, section) = section(TOPIC, 3, 100);
-    let now = Instant::now();
+    let now = SystemClock.now();
     let mut run = Run::new(Batching::default(), records, section, now);
     run.step(now);
     run.channel.answer(stored(0, None));
@@ -514,7 +516,7 @@ fn a_store_refused_before_its_records_takes_them_and_answers_its_refusal() {
     let id = in_flight.request_id();
     let refused = Err(Failure::NoSuchOperation);
     let mut storing = Storing::new(id, OPERATION, section, refused, 1 << 20, TIMEOUT);
-    let now = Instant::now();
+    let now = SystemClock.now();
     for record in records {
         assert_eq!(storing.outcome(&mut in_flight, now), None);
         assert!(storing.wants_record(&in_flight));
@@ -531,7 +533,7 @@ fn a_store_refused_before_its_records_takes_them_and_answers_its_refusal() {
 #[test]
 fn records_no_log_would_store_fail_the_store_as_invalid() {
     let (records, section) = section(TOPIC, 3, 100);
-    let now = Instant::now();
+    let now = SystemClock.now();
     let mut swapped = records.clone();
     swapped.swap(0, 1);
     let mut wrong_end = records.clone();
@@ -572,7 +574,7 @@ fn other_then_topic(
 
 #[test]
 fn a_training_ready_after_a_held_batch_waits_behind_it() {
-    let now = Instant::now();
+    let now = SystemClock.now();
     let (mut in_flight, mut channel, mut storing, mut records) = other_then_topic(now, 4, 5000);
     while !in_flight.holds(storing.id()) {
         storing.record(records.next().unwrap(), &mut in_flight, now);
@@ -596,7 +598,7 @@ fn a_training_ready_after_a_held_batch_waits_behind_it() {
 
 #[test]
 fn a_training_ready_before_a_batch_goes_first() {
-    let now = Instant::now();
+    let now = SystemClock.now();
     let (mut in_flight, mut channel, mut storing, mut records) =
         other_then_topic(now, 4 * per_call() + 1, 300);
     let sent = channel.calls.len();
@@ -615,7 +617,7 @@ fn a_training_ready_before_a_batch_goes_first() {
 
 #[test]
 fn a_topic_that_failed_training_trains_again_at_the_first_threshold_once_a_section_opens() {
-    let now = Instant::now();
+    let now = SystemClock.now();
     let mut in_flight = InFlight::new(Batching::default());
     let mut channel = Fake::default();
     let (records, section) = section(TOPIC, 3, 100);
@@ -653,7 +655,7 @@ fn unread_answers_never_pass_the_most_calls_with_small_sections_trainings_and_or
     };
     let mut in_flight = InFlight::new(batching);
     let mut channel = Fake::default();
-    let mut now = Instant::now();
+    let mut now = SystemClock.now();
     for round in 0..40 {
         let topic = TopicId([u8::try_from(round % 7).unwrap() + 1; 16]);
         let (records, section) = section(topic, 2, 100);
@@ -696,7 +698,7 @@ fn unread_answers_never_pass_the_most_calls_with_small_sections_trainings_and_or
 
 #[test]
 fn a_finish_is_answered_from_the_workers_answer_or_fails_30_s_after_it_was_asked() {
-    let now = Instant::now();
+    let now = SystemClock.now();
     let answers = [
         (Answer::Finish(Ok(Ok(()))), Ok(BackupAnswer::Finished)),
         (
@@ -743,7 +745,7 @@ fn a_finish_is_answered_from_the_workers_answer_or_fails_30_s_after_it_was_asked
 #[test]
 fn a_training_readied_after_the_hang_up_ends_unsent_and_fails_its_store() {
     let (records, section) = section(TOPIC, 3, 100);
-    let now = Instant::now();
+    let now = SystemClock.now();
     let mut run = Run::new(Batching::default(), records, section, now);
     run.step(now);
     run.in_flight.hang_up();
@@ -918,7 +920,7 @@ fn ended(events: &[Event]) -> Option<Reason> {
 
 #[test]
 fn a_store_over_a_connection_is_answered_once_the_worker_stored_it() {
-    let now = Instant::now();
+    let now = SystemClock.now();
     let mut served = Served::new(Batching::default(), 3, 100, now);
     let records = served.records.len();
     served.send_store(records);
@@ -932,7 +934,7 @@ fn a_store_over_a_connection_is_answered_once_the_worker_stored_it() {
 
 #[test]
 fn a_stop_while_a_store_ends_relays_an_answer_that_comes_within_the_hang_up() {
-    let now = Instant::now();
+    let now = SystemClock.now();
     let mut served = Served::new(Batching::default(), 3, 100, now);
     let records = served.records.len();
     served.send_store(records);
@@ -950,7 +952,7 @@ fn a_stop_while_a_store_ends_relays_an_answer_that_comes_within_the_hang_up() {
 
 #[test]
 fn a_stop_while_a_store_ends_answers_it_unavailable_at_the_hang_ups_end() {
-    let now = Instant::now();
+    let now = SystemClock.now();
     let mut served = Served::new(Batching::default(), 3, 100, now);
     let records = served.records.len();
     served.send_store(records);
@@ -967,7 +969,7 @@ fn a_stop_while_a_store_ends_answers_it_unavailable_at_the_hang_ups_end() {
 #[test]
 fn a_stop_while_a_store_takes_or_waits_for_room_answers_it_unavailable_at_once() {
     for waiting in [false, true] {
-        let now = Instant::now();
+        let now = SystemClock.now();
         let mut served = Served::new(NARROW, 4 * per_call() + 1, 300, now);
         let records = if waiting { served.records.len() } else { 2 };
         served.send_store(records);
@@ -980,7 +982,7 @@ fn a_stop_while_a_store_takes_or_waits_for_room_answers_it_unavailable_at_once()
 
 #[test]
 fn a_connection_idle_between_requests_or_within_a_store_ends_30_s_after_it_was_last_heard() {
-    let now = Instant::now();
+    let now = SystemClock.now();
     let mut idle = Served::new(Batching::default(), 3, 100, now);
     assert!(matches!(
         idle.step(just_before(now + TIMEOUT)),
@@ -1005,7 +1007,7 @@ fn a_connection_idle_between_requests_or_within_a_store_ends_30_s_after_it_was_l
 
 #[test]
 fn a_wait_for_room_does_not_count_as_the_admin_cli_idling() {
-    let now = Instant::now();
+    let now = SystemClock.now();
     let mut served = Served::new(NARROW, 4 * per_call() + 1, 300, now);
     served.send_store(3 * per_call() + 1);
     assert!(matches!(served.step(now), Next::Wait { cli: false, .. }));
@@ -1023,7 +1025,7 @@ fn a_wait_for_room_does_not_count_as_the_admin_cli_idling() {
 
 #[test]
 fn an_answer_to_an_ended_requests_call_reaches_no_later_request() {
-    let now = Instant::now();
+    let now = SystemClock.now();
     let mut served = Served::new(NARROW, 4 * per_call() + 1, 300, now);
     let records = served.records.len();
     served.send_store(records);
@@ -1058,7 +1060,7 @@ fn an_answer_to_an_ended_requests_call_reaches_no_later_request() {
 
 #[test]
 fn a_finish_asked_before_a_stop_is_relayed_once_the_worker_answers() {
-    let now = Instant::now();
+    let now = SystemClock.now();
     let mut served = Served::new(Batching::default(), 3, 100, now);
     served.registry.end_operation().unwrap();
     served
@@ -1081,7 +1083,7 @@ fn a_finish_asked_before_a_stop_is_relayed_once_the_worker_answers() {
 
 #[test]
 fn a_connection_cut_short_in_a_store_ends_and_drops_its_waiting_calls() {
-    let now = Instant::now();
+    let now = SystemClock.now();
     let mut served = Served::new(NARROW, 4 * per_call() + 1, 300, now);
     served.send_store(per_call() * 3 + 1);
     served.step(now);
@@ -1170,7 +1172,7 @@ fn a_worker_restarted_during_a_restore_refuses_to_finish_it() {
     registry.end_replay().unwrap();
     let mut logs = MemoryLogs::default();
     let mut marker = Marker(true);
-    let now = Instant::now();
+    let now = SystemClock.now();
     {
         let mut reader = registry.reader();
         let mut worker = Worker::new(&mut logs, &mut reader, worker_config())
@@ -1252,7 +1254,7 @@ impl Served {
 
 #[test]
 fn a_hold_that_fails_at_its_bound_drains_the_section_and_answers_unavailable() {
-    let now = Instant::now();
+    let now = SystemClock.now();
     let mut served = Served::new(NARROW, 4 * per_call() + 1, 300, now);
     served.send_store(3 * per_call() + 1);
     assert!(matches!(served.step(now), Next::Wait { cli: false, .. }));
@@ -1280,7 +1282,7 @@ fn a_hold_that_fails_at_its_bound_drains_the_section_and_answers_unavailable() {
 
 #[test]
 fn each_wait_for_room_in_a_row_gets_its_own_bound() {
-    let now = Instant::now();
+    let now = SystemClock.now();
     let mut served = Served::new(NARROW, 6, 3000, now);
     let records = served.records.len();
     served.send_store(records);
@@ -1298,7 +1300,7 @@ fn each_wait_for_room_in_a_row_gets_its_own_bound() {
 
 #[test]
 fn a_stop_after_the_section_end_with_the_last_call_waiting_for_room_answers_at_once() {
-    let now = Instant::now();
+    let now = SystemClock.now();
     let mut served = Served::new(NARROW, 4 * per_call() + 1, 300, now);
     let records = served.records.len();
     served.send_store(records);
@@ -1313,7 +1315,7 @@ fn a_stop_after_the_section_end_with_the_last_call_waiting_for_room_answers_at_o
 
 #[test]
 fn a_stop_while_a_store_waits_on_a_training_not_yet_sent_answers_at_once() {
-    let now = Instant::now();
+    let now = SystemClock.now();
     let mut served = Served::new(Batching::default(), 3, 100, now);
     let _other = served.other_store(1, 100, now);
     let records = served.records.len();
@@ -1340,7 +1342,7 @@ fn a_stop_while_a_store_waits_on_a_training_not_yet_sent_answers_at_once() {
 
 #[test]
 fn a_stop_after_a_store_failed_past_its_section_end_answers_its_failure() {
-    let now = Instant::now();
+    let now = SystemClock.now();
     let mut served = Served::new(Batching::default(), 3, 100, now);
     let records = served.records.len();
     served.send_store(records);
@@ -1360,7 +1362,7 @@ fn a_stop_after_a_store_failed_past_its_section_end_answers_its_failure() {
 
 #[test]
 fn a_stop_while_a_finish_waits_for_room_answers_it_at_once() {
-    let now = Instant::now();
+    let now = SystemClock.now();
     let mut served = Served::new(NARROW, 3, 100, now);
     served.restoring();
     let _other = served.other_store(3 * per_call() + 1, 300, now);
@@ -1381,7 +1383,7 @@ fn a_stop_while_a_finish_waits_for_room_answers_it_at_once() {
 
 #[test]
 fn a_stop_while_a_finish_is_unanswered_answers_it_unavailable_at_the_hang_ups_end() {
-    let now = Instant::now();
+    let now = SystemClock.now();
     let mut served = Served::new(Batching::default(), 3, 100, now);
     served.restoring();
     served.send_finish();
@@ -1431,7 +1433,7 @@ fn trains_sent(channel: &Fake) -> Vec<TopicId> {
 
 #[test]
 fn a_training_the_channel_refuses_ends_unsent_and_the_next_topics_is_sent() {
-    let now = Instant::now();
+    let now = SystemClock.now();
     let (mut in_flight, mut channel) = both_due(now);
     channel.refusing = 1;
     in_flight.send(&mut channel).unwrap();
@@ -1441,7 +1443,7 @@ fn a_training_the_channel_refuses_ends_unsent_and_the_next_topics_is_sent() {
 
 #[test]
 fn a_training_answered_with_a_channel_error_ends_and_the_next_topics_is_sent() {
-    let now = Instant::now();
+    let now = SystemClock.now();
     let (mut in_flight, mut channel) = both_due(now);
     in_flight.send(&mut channel).unwrap();
     assert_eq!(trains_sent(&channel), [TOPIC]);
@@ -1454,7 +1456,7 @@ fn a_training_answered_with_a_channel_error_ends_and_the_next_topics_is_sent() {
 
 #[test]
 fn a_hang_up_ends_every_training_not_handed_over() {
-    let now = Instant::now();
+    let now = SystemClock.now();
     let (mut in_flight, mut channel) = both_due(now);
     in_flight.hang_up();
     in_flight.send(&mut channel).unwrap();
@@ -1466,7 +1468,7 @@ fn a_hang_up_ends_every_training_not_handed_over() {
 
 #[test]
 fn a_store_call_the_channel_refuses_fails_the_send() {
-    let now = Instant::now();
+    let now = SystemClock.now();
     let (records, section) = section(TOPIC, 3, 100);
     let mut run = Run::new(Batching::default(), records, section, now);
     run.channel.refusing = 1;
@@ -1495,7 +1497,7 @@ fn changed(record: &Record, change: impl FnOnce(&mut taipe_proto::backup::v1::En
 #[test]
 fn a_store_fails_as_invalid_at_its_first_record_no_log_would_store() {
     let (records, section) = section(TOPIC, 3, 100);
-    let now = Instant::now();
+    let now = SystemClock.now();
     let malformed = changed(&records[0], |entry| entry.identity = vec![1; 3].into());
     let out_of_line = changed(&records[0], |entry| entry.generation = 7);
     let mut bad_end = records.clone();
@@ -1521,7 +1523,7 @@ fn a_store_fails_as_invalid_at_its_first_record_no_log_would_store() {
 #[test]
 fn the_bound_reports_that_the_ingest_worker_did_not_answer_in_time() {
     let (records, section) = section(TOPIC, 3, 100);
-    let now = Instant::now();
+    let now = SystemClock.now();
     let mut run = Run::new(Batching::default(), records, section, now);
     run.step(now);
     let log = Log::start();
@@ -1535,7 +1537,7 @@ fn the_bound_reports_that_the_ingest_worker_did_not_answer_in_time() {
 
 #[test]
 fn an_admin_cli_found_with_nothing_more_to_send_bounds_the_store_from_its_section_end() {
-    let now = Instant::now();
+    let now = SystemClock.now();
     let mut served = Served::new(NARROW, 4 * per_call() + 1, 300, now);
     served.send_store(3 * per_call() + 1);
     served.step(now);
@@ -1555,7 +1557,7 @@ fn an_admin_cli_found_with_nothing_more_to_send_bounds_the_store_from_its_sectio
 
 #[test]
 fn a_record_that_does_not_decode_within_a_store_ends_the_connection() {
-    let now = Instant::now();
+    let now = SystemClock.now();
     let mut served = Served::new(Batching::default(), 3, 100, now);
     served.send_store(1);
     served.connection.push(&[0xff; 16]);
@@ -1568,7 +1570,7 @@ fn a_record_that_does_not_decode_within_a_store_ends_the_connection() {
 
 #[test]
 fn a_request_that_does_not_decode_ends_the_connection() {
-    let now = Instant::now();
+    let now = SystemClock.now();
     let mut served = Served::new(Batching::default(), 3, 100, now);
     served.connection.push(&[0xff; 16]);
     assert!(matches!(served.step(now), Next::Ended));
@@ -1580,7 +1582,7 @@ fn a_request_that_does_not_decode_ends_the_connection() {
 
 #[test]
 fn an_admin_cli_that_ends_within_a_store_has_it_answered_unavailable() {
-    let now = Instant::now();
+    let now = SystemClock.now();
     let mut served = Served::new(Batching::default(), 3, 100, now);
     served.send_store(1);
     served.client.finish();
@@ -1593,7 +1595,7 @@ fn an_admin_cli_that_ends_within_a_store_has_it_answered_unavailable() {
 
 #[test]
 fn a_finish_of_no_restore_in_progress_is_refused_at_once() {
-    let now = Instant::now();
+    let now = SystemClock.now();
     let mut served = Served::new(Batching::default(), 3, 100, now);
     served.send_finish();
     served.step(now);
@@ -1660,7 +1662,7 @@ fn records_of(events: &[Event]) -> usize {
 
 #[test]
 fn an_admin_cli_whose_writes_make_no_progress_is_ended_at_30_s_and_not_before() {
-    let now = Instant::now();
+    let now = SystemClock.now();
     let mut served = Served::backing_up(10, 100, now);
     served.send_read(10);
     assert!(matches!(served.step(now), Next::Wait { cli: false, .. }));
@@ -1680,7 +1682,7 @@ fn an_admin_cli_whose_writes_make_no_progress_is_ended_at_30_s_and_not_before() 
 
 #[test]
 fn a_write_of_no_bytes_is_no_progress() {
-    let now = Instant::now();
+    let now = SystemClock.now();
     let mut served = Served::backing_up(10, 100, now);
     served.send_read(10);
     served.step(now);
@@ -1695,7 +1697,7 @@ fn a_write_of_no_bytes_is_no_progress() {
 
 #[test]
 fn an_admin_cli_whose_writes_progress_within_every_30_s_is_served_however_slowly() {
-    let now = Instant::now();
+    let now = SystemClock.now();
     let mut served = Served::backing_up(300, 1000, now);
     served.send_read(300);
     let mut at = now;
@@ -1718,7 +1720,7 @@ fn an_admin_cli_whose_writes_progress_within_every_30_s_is_served_however_slowly
 
 #[test]
 fn a_reads_answer_is_encoded_only_after_its_last_record_is_written() {
-    let now = Instant::now();
+    let now = SystemClock.now();
     let mut served = Served::backing_up(300, 1000, now);
     served.send_read(300);
     served.step(now);
@@ -1747,7 +1749,7 @@ fn a_reads_answer_is_encoded_only_after_its_last_record_is_written() {
 
 #[test]
 fn the_idle_clock_restarts_when_the_last_byte_of_an_answer_is_written() {
-    let now = Instant::now();
+    let now = SystemClock.now();
     let mut served = Served::new(Batching::default(), 3, 100, now);
     served.send_finish();
     served.step(now);
@@ -1772,7 +1774,7 @@ fn the_idle_clock_restarts_when_the_last_byte_of_an_answer_is_written() {
 #[test]
 fn a_stop_cuts_a_read_still_written_at_a_record_and_answers_it_unavailable() {
     for mid_record in [false, true] {
-        let now = Instant::now();
+        let now = SystemClock.now();
         let mut served = Served::backing_up(300, 1000, now);
         served.send_read(300);
         served.step(now);
@@ -1801,7 +1803,7 @@ fn a_stop_cuts_a_read_still_written_at_a_record_and_answers_it_unavailable() {
 
 #[test]
 fn a_read_that_finishes_before_the_cut_completes_after_a_stop() {
-    let now = Instant::now();
+    let now = SystemClock.now();
     let mut served = Served::backing_up(300, 1000, now);
     served.send_read(300);
     served.step(now);
@@ -1818,7 +1820,7 @@ fn a_read_that_finishes_before_the_cut_completes_after_a_stop() {
 
 #[test]
 fn pipelined_refusals_are_answered_one_a_step() {
-    let now = Instant::now();
+    let now = SystemClock.now();
     let mut served = Served::new(Batching::default(), 3, 100, now);
     let mut bytes = Vec::new();
     for id in 0..2 {
@@ -1853,7 +1855,7 @@ fn pipelined_refusals_are_answered_one_a_step() {
 
 #[test]
 fn a_store_whose_call_the_channel_refuses_stays_in_progress_to_be_given_up() {
-    let now = Instant::now();
+    let now = SystemClock.now();
     let mut served = Served::new(Batching::default(), 3, 100, now);
     let records = served.records.len();
     served.send_store(records);
@@ -1875,7 +1877,7 @@ fn a_store_whose_call_the_channel_refuses_stays_in_progress_to_be_given_up() {
 
 #[test]
 fn a_store_failed_past_its_end_is_not_stopped_at_once_for_a_training_not_yet_sent() {
-    let now = Instant::now();
+    let now = SystemClock.now();
     let mut in_flight = InFlight::new(NARROW);
     let mut channel = Fake::default();
     let (records, other) = section(OTHER, 1, 100);
@@ -1957,7 +1959,7 @@ fn a_batch_is_cut_exactly_where_its_encoded_call_would_pass_batch_bytes() {
             ends: false,
         }))
     };
-    let now = Instant::now();
+    let now = SystemClock.now();
     for count in [3, 127, 128, 129, 150] {
         for batch_bytes in [exactly(count) - 1, exactly(count), exactly(count) + 1] {
             let batching = Batching {
@@ -1982,7 +1984,7 @@ fn a_batch_is_cut_exactly_where_its_encoded_call_would_pass_batch_bytes() {
 
 #[test]
 fn the_bytes_in_flight_are_those_of_the_calls_handed_over_and_not_answered() {
-    let now = Instant::now();
+    let now = SystemClock.now();
     let mut run = filled(now);
     run.step(now);
     let sent: Vec<u64> = run
@@ -2024,7 +2026,7 @@ fn answer_a_store(
 #[test]
 fn a_log_moved_into_place_forgets_its_failed_training_and_a_restored_one_does_not() {
     for (ended, trains) in [(Ended::InPlace, true), (Ended::Restored, false)] {
-        let now = Instant::now();
+        let now = SystemClock.now();
         let mut in_flight = InFlight::new(Batching::default());
         let mut channel = Fake::default();
         answer_a_store(&mut in_flight, &mut channel, 300 * KIB, None, now);
@@ -2045,7 +2047,7 @@ fn a_log_moved_into_place_forgets_its_failed_training_and_a_restored_one_does_no
 
 #[test]
 fn a_finish_given_up_before_its_call_is_handed_over_sends_no_call() {
-    let now = Instant::now();
+    let now = SystemClock.now();
     let mut run = filled(now);
     run.step(now);
     assert!(run.in_flight.holds(run.storing.id()));
@@ -2097,7 +2099,7 @@ fn the_longest_call_covers_one_opening_a_section_at_the_last_lsn() {
 
 #[test]
 fn no_answer_is_encoded_until_the_last_byte_of_the_records_is_written() {
-    let now = Instant::now();
+    let now = SystemClock.now();
     let mut served = Served::backing_up(300, 1000, now);
     served.send_read(300);
     served.step(now);
@@ -2133,7 +2135,7 @@ fn no_answer_is_encoded_until_the_last_byte_of_the_records_is_written() {
 
 #[test]
 fn a_finish_whose_call_the_channel_refuses_stays_in_progress_to_be_given_up() {
-    let now = Instant::now();
+    let now = SystemClock.now();
     let mut served = Served::new(Batching::default(), 3, 100, now);
     served.restoring();
     served.send_finish();
@@ -2155,7 +2157,7 @@ fn a_finish_whose_call_the_channel_refuses_stays_in_progress_to_be_given_up() {
 
 #[test]
 fn a_read_the_role_refuses_is_answered_and_the_next_request_is_taken() {
-    let now = Instant::now();
+    let now = SystemClock.now();
     let mut served = Served::new(Batching::default(), 3, 100, now);
     served.send_read(3);
     served.step(now);
@@ -2171,7 +2173,7 @@ fn a_read_the_role_refuses_is_answered_and_the_next_request_is_taken() {
 
 #[test]
 fn a_store_whose_first_entry_no_log_would_store_hands_over_no_call() {
-    let now = Instant::now();
+    let now = SystemClock.now();
     let (mut records, section) = section(TOPIC, 4 * per_call() + 1, 300);
     records[0] = changed(&records[0], |entry| entry.generation = 7);
     let mut run = Run::new(NARROW, records, section, now);

@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::time::Instant;
+use taipe_core::clock::Instant;
 
 use taipe_roles::backup::{Answer, Channel};
 use taipe_roles::ingest::backup::{BackupError, Request, Service, Stored};

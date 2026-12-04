@@ -2,20 +2,18 @@
 //! socketpairs, in postcard-encoded frames.
 
 mod client;
-mod deadline;
 pub mod frame;
 mod hello;
 mod serve;
 mod stop;
 
 use std::io;
-use std::time::Instant;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use taipe_core::clock::Instant;
 
 pub use client::{Client, Pending, PollClient, Submitted};
-pub use deadline::{Monotonic, SharedClock};
 pub use hello::{Hello, IncarnationId};
 pub use serve::{
     ChannelId, Channels, Ended, Failed, Handler, Interest, Ran, Reply, Sent, Server, Share, Stream,
@@ -109,10 +107,15 @@ enum Codec {
 }
 
 /// A request as a client sends it.
+///
+/// Its deadline is an absolute time rather than the time left, so that it
+/// counts the time the request waits unread behind the requests a worker
+/// answers first. Both ends tell it by `CLOCK_MONOTONIC`, which the
+/// server's processes share unless they are in different time namespaces
+/// (`time_namespaces(7)`).
 #[derive(Serialize, Deserialize)]
 struct Call<T> {
     id: u64,
-    #[serde(with = "deadline")]
     deadline: Option<Instant>,
     body: T,
 }
@@ -141,6 +144,16 @@ enum Answer<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_call_whose_deadline_is_malformed_does_not_decode() {
+        let call = frame::read_message::<Call<u8>>(&[0, 2, 0]);
+        assert!(matches!(call, Err(Error::Decode(_))));
+        let call = frame::read_message::<Call<u8>>(&[0, 1, 0x80]);
+        assert!(matches!(call, Err(Error::Decode(_))));
+        let call = frame::read_message::<Call<u8>>(&[0, 1, 5, 9]).unwrap();
+        assert_eq!(call.deadline, Some(Instant::from_nanos(5)));
+    }
 
     #[test]
     fn an_answer_takes_its_response_and_at_most_its_framing() {

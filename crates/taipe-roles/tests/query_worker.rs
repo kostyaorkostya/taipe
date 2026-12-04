@@ -4,10 +4,11 @@ use std::ops::Range;
 use std::os::unix::net;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use taipe_core::clock::{Clock as _, SystemClock};
 
 use bytes::Bytes;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use compio::net::UnixStream;
 use taipe_core::index::conformance::letters;
@@ -27,7 +28,7 @@ use taipe_core::search::{
     MAX_READ_PAST, MemoryReaders, Page, PlainSeal, Query, Readers, SHOW_BYTES, SearchIndex, Shown,
     TextPosition,
 };
-use taipe_ipc::{Cancels, Client, Error, IncarnationId, Monotonic, Unanswered};
+use taipe_ipc::{Cancels, Client, Error, IncarnationId, Unanswered};
 use taipe_proto::query::v1::{self, QueryClientMessage, query_client_message, query_request};
 use taipe_roles::Unchecked;
 use taipe_roles::query::{
@@ -581,7 +582,7 @@ fn a_search_its_worker_cannot_run_as_asked_is_invalid_with_its_reason() {
 /// Returns a search for `terms` whose voucher expires `after` from now.
 fn expiring(terms: &[&str], after: Duration) -> Search {
     let mut search = Search::from(search(terms));
-    let expiry = Monotonic::now().0 + u64::try_from(after.as_nanos()).unwrap();
+    let expiry = SystemClock.now().as_nanos() + u64::try_from(after.as_nanos()).unwrap();
     search.forwarded.voucher = voucher_key().issue(taipe_wire::auth::Authorized {
         expiry,
         ..search.forwarded.voucher.authorized
@@ -664,8 +665,8 @@ impl taipe_core::search::Search for Stalling {
         seal: &dyn CursorSeal,
         interrupt: &Interrupt,
     ) -> Result<Page, taipe_core::search::SearchError> {
-        let started = Instant::now();
-        while started.elapsed() < self.stall {
+        let started = SystemClock.now();
+        while (SystemClock.now() - started) < self.stall {
             interrupt.check()?;
             thread::sleep(Duration::from_millis(1));
         }
@@ -693,7 +694,7 @@ fn a_search_stops_once_its_voucher_expires() {
         index,
         stall: Duration::from_secs(5),
     };
-    let started = Instant::now();
+    let started = SystemClock.now();
     assert_eq!(
         searched(
             Worker::new(
@@ -707,7 +708,7 @@ fn a_search_stops_once_its_voucher_expires() {
         ),
         Err(Failure::Deadline)
     );
-    assert!(started.elapsed() < Duration::from_millis(2500));
+    assert!((SystemClock.now() - started) < Duration::from_millis(2500));
 }
 
 /// Asserts that `logged` reports a failed check at `level` alone.
@@ -747,7 +748,7 @@ fn a_forwarded_request_that_fails_a_check_is_rejected_or_expired_and_reported_by
     let entry = hit(&mut worker, "alpha5");
     let mut expired = Show::from(show(entry, 0, 0));
     expired.forwarded.voucher = voucher_key().issue(taipe_wire::auth::Authorized {
-        expiry: Monotonic::now().0,
+        expiry: SystemClock.now().as_nanos(),
         ..expired.forwarded.voucher.authorized
     });
     let log = Log::start();
@@ -1634,21 +1635,25 @@ async fn a_search_past_its_deadline_is_unanswered_and_the_next_answered() {
     .unwrap();
     let driver = compio::runtime::spawn(driver);
 
-    let passed = Instant::now()
+    let passed = SystemClock
+        .now()
         .checked_sub(Duration::from_millis(1))
         .unwrap();
     assert!(matches!(
         client
-            .call_by(Search::from(search(&["beta2"])), passed)
+            .call_by(Search::from(search(&["beta2"])), passed, &SystemClock)
             .await,
         Err(Error::Unanswered(Unanswered::Expired))
     ));
-    let later = Instant::now() + Duration::from_secs(60);
+    let later = SystemClock.now() + Duration::from_secs(60);
     let search = Search::from(search(&["beta2"]));
     let hash = search.forwarded.voucher.authorized.hash;
     let Event::Search {
         answer: Ok(page), ..
-    } = heard(client.call_by(search, later).await.unwrap(), hash)
+    } = heard(
+        client.call_by(search, later, &SystemClock).await.unwrap(),
+        hash,
+    )
     else {
         panic!("no page");
     };

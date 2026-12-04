@@ -1,7 +1,7 @@
 use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use taipe_core::clock::Instant;
 
 use serde::{Deserialize, Serialize};
 
@@ -127,6 +127,8 @@ mod tests {
 
     use super::*;
 
+    use taipe_core::clock::{Clock as _, SystemClock};
+
     const SLOTS: u64 = CANCEL_SLOTS as u64;
 
     #[test]
@@ -169,7 +171,7 @@ mod tests {
     #[test]
     fn a_passed_deadline_expires_and_a_cancel_wins_over_it() {
         let cancels = Cancels::local();
-        let now = Instant::now();
+        let now = SystemClock.now();
         let stop = Stop::new(1, Some(now), Some(cancels.clone()));
         let before = now.checked_sub(Duration::from_nanos(1)).unwrap();
         assert_eq!(stop.reason(before), None);

@@ -2,6 +2,7 @@ use bytes::Bytes;
 use chacha20poly1305::aead::AeadInOut;
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305};
 use proptest::prelude::*;
+use taipe_core::clock::{Clock as _, SystemClock};
 use taipe_core::log::{Head, IdentityId, TopicId};
 use taipe_core::registry::PublicKey;
 use taipe_core::search::Query;
@@ -834,7 +835,7 @@ fn sent_head_and_append() -> (Sent, Sent) {
     );
     let mut server = IngestServer::new(ingest_limits, budget);
     server.push(&bytes);
-    let now = std::time::Instant::now();
+    let now = SystemClock.now();
     let head = server.next_request(now).unwrap().unwrap().sent().clone();
     let append = server.next_request(now).unwrap().unwrap().sent().clone();
     (head, append)

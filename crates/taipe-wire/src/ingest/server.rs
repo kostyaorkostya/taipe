@@ -1,7 +1,8 @@
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use taipe_core::clock::Instant;
 
 use bytes::{Bytes, BytesMut};
 use taipe_core::log::Digest;

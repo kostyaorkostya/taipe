@@ -1,6 +1,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use taipe_core::clock::Instant;
 
 use compio::BufResult;
 use compio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -371,7 +372,6 @@ impl From<ingest::Error> for UploadError {
 mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
-    use std::time::Instant;
 
     use compio::net::TcpListener;
     use taipe_core::clock::SystemClock;
@@ -564,12 +564,12 @@ mod tests {
         dialer.backoff = backoff;
         dialer.busy = Some(busy);
         let accepted = RefCell::new(Vec::new());
-        let started = Instant::now();
+        let started = SystemClock.now();
         let closing = async {
             loop {
                 let (stream, _) = listener.accept().await.unwrap();
                 drop(stream);
-                accepted.borrow_mut().push(started.elapsed());
+                accepted.borrow_mut().push(SystemClock.now() - started);
             }
         };
         let dialing = futures_util::future::join(dialer.dial(), closing);
@@ -620,7 +620,7 @@ mod tests {
         let (listener, address) = listener().await;
         let mut named = [0, u32::MAX].into_iter();
         let serving = compio::runtime::spawn(serve(listener, LIMITS, move |server, out| {
-            while let Some(request) = server.next_request(Instant::now()).unwrap() {
+            while let Some(request) = server.next_request(SystemClock.now()).unwrap() {
                 let Request::Head { sent, .. } = request else {
                     panic!("the collector sent only heads");
                 };
@@ -708,9 +708,9 @@ mod tests {
     async fn the_last_start_is_the_margin_before_the_end_of_the_lifetime_its_reply_carried() {
         let (listener, address) = listener().await;
         let serving = compio::runtime::spawn(serve(listener, LIMITS, |_, _| {}));
-        let before = Instant::now();
+        let before = SystemClock.now();
         let server = connect(address).await;
-        let after = Instant::now();
+        let after = SystemClock.now();
         let lasting = Duration::from_nanos(LIFETIME)
             .checked_sub(noise::Lifetime::MARGIN)
             .unwrap();
@@ -740,9 +740,9 @@ mod tests {
         let mut server = connect(address).await;
         let first = server.last_start();
         server.dialer.backoff = Duration::ZERO;
-        let before = Instant::now();
+        let before = SystemClock.now();
         server.reconnect().await;
-        let after = Instant::now();
+        let after = SystemClock.now();
         let lasting = Duration::from_nanos(LIFETIME / 2)
             .checked_sub(noise::Lifetime::MARGIN)
             .unwrap();
@@ -810,7 +810,7 @@ mod tests {
     async fn answers_reach_the_collector_as_the_server_gave_them() {
         let (listener, address) = listener().await;
         let serving = compio::runtime::spawn(serve(listener, LIMITS, |server, _| {
-            while let Some(request) = server.next_request(Instant::now()).unwrap() {
+            while let Some(request) = server.next_request(SystemClock.now()).unwrap() {
                 match request {
                     Request::Head { reply, .. } => server.unavailable(reply),
                     Request::Append {
@@ -938,7 +938,7 @@ mod tests {
     ) -> Result<Answer, UploadError> {
         let (listener, address) = listener().await;
         let serving = compio::runtime::spawn(serve(listener, LIMITS, move |server, out| {
-            while let Some(request) = server.next_request(Instant::now()).unwrap() {
+            while let Some(request) = server.next_request(SystemClock.now()).unwrap() {
                 let Request::Head { sent, reply, .. } = request else {
                     panic!("the collector sent only a head");
                 };

@@ -1,6 +1,7 @@
 use std::io;
 use std::num::NonZeroUsize;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use taipe_core::clock::Instant;
 
 use taipe_core::log::{Append, Appended, Head};
 

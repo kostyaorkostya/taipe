@@ -5,7 +5,8 @@ use std::collections::HashMap;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use taipe_core::clock::Instant;
 
 use taipe_core::index::Skips;
 use taipe_core::log::{Lsn, TopicId};
@@ -269,6 +270,7 @@ impl Supervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use taipe_core::clock::{Clock as _, SystemClock};
 
     const A: TopicId = TopicId([1; 16]);
     const B: TopicId = TopicId([0xb2; 16]);
@@ -293,7 +295,7 @@ mod tests {
 
     #[test]
     fn an_entry_an_indexer_fails_on_twice_is_skipped_by_the_next() {
-        let mut supervisor = Supervisor::new(Instant::now()).unwrap();
+        let mut supervisor = Supervisor::new(SystemClock.now()).unwrap();
         let entry = (A, Lsn(5));
         for failure in 0..2 {
             let indexer = Watched::new(Page::map(supervisor.hand_over()).unwrap());
@@ -310,7 +312,7 @@ mod tests {
 
     fn fail_parsing(supervisor: &mut Supervisor, entry: Entry, injected: bool) -> Failed {
         let indexer = Watched::new(Page::map(supervisor.hand_over()).unwrap());
-        supervisor.started(Instant::now());
+        supervisor.started(SystemClock.now());
         indexer.beat(Some(entry));
         if injected {
             supervisor.injected();
@@ -320,7 +322,7 @@ mod tests {
 
     #[test]
     fn a_failure_the_starter_injected_is_no_entrys() {
-        let mut supervisor = Supervisor::new(Instant::now()).unwrap();
+        let mut supervisor = Supervisor::new(SystemClock.now()).unwrap();
         let entry = (A, Lsn(5));
         for _ in 0..3 {
             let failed = fail_parsing(&mut supervisor, entry, true);
@@ -337,7 +339,7 @@ mod tests {
 
     #[test]
     fn a_failure_the_starter_injected_leaves_the_failures_in_a_row() {
-        let mut supervisor = Supervisor::new(Instant::now()).unwrap();
+        let mut supervisor = Supervisor::new(SystemClock.now()).unwrap();
         let entry = (A, Lsn(5));
         assert_eq!(fail_parsing(&mut supervisor, entry, false).skipped, None);
         assert_eq!(fail_parsing(&mut supervisor, entry, true).skipped, None);
@@ -349,7 +351,7 @@ mod tests {
 
     #[test]
     fn an_injected_fault_marks_only_the_indexer_it_was_injected_into() {
-        let mut supervisor = Supervisor::new(Instant::now()).unwrap();
+        let mut supervisor = Supervisor::new(SystemClock.now()).unwrap();
         let entry = (B, Lsn(2));
         fail_parsing(&mut supervisor, entry, true);
         assert_eq!(fail_parsing(&mut supervisor, entry, false).skipped, None);
@@ -361,10 +363,10 @@ mod tests {
 
     #[test]
     fn an_indexer_is_hung_once_silent_for_the_timeout_of_what_it_does() {
-        let mut supervisor = Supervisor::new(Instant::now()).unwrap();
+        let mut supervisor = Supervisor::new(SystemClock.now()).unwrap();
         let indexer = Watched::new(Page::map(supervisor.hand_over()).unwrap());
         let (parsing, otherwise) = (Duration::from_secs(30), Duration::from_secs(600));
-        let start = Instant::now();
+        let start = SystemClock.now();
         supervisor.started(start);
         assert_eq!(
             supervisor.deadline(start + parsing, parsing, otherwise),

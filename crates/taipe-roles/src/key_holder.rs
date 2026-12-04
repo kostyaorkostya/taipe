@@ -6,9 +6,10 @@
 use std::io::{Read, Write};
 use std::sync::Arc;
 use std::time::Duration;
+use taipe_core::clock::{Clock, Instant};
 
 use serde::{Deserialize, Serialize};
-use taipe_ipc::{IncarnationId, Method, Monotonic, Protocol, SharedClock, serve};
+use taipe_ipc::{IncarnationId, Method, Protocol, serve};
 use taipe_wire::Random;
 use taipe_wire::auth::{ConnectionId, ConnectionKeyRoot, Ticket, TicketKey};
 use taipe_wire::noise::{Answer, Limits, ServerKeys};
@@ -101,7 +102,7 @@ impl<L: Limits> Server<L> {
         stream: &mut (impl Read + Write),
         incarnation: IncarnationId,
         max_frame: usize,
-        clock: &dyn SharedClock,
+        clock: &dyn Clock,
     ) -> Result<(), taipe_ipc::Error> {
         serve::<KeyHolder>(
             stream,
@@ -111,14 +112,14 @@ impl<L: Limits> Server<L> {
             clock,
             |request, reply| match request {
                 Request::Handshake(handshake) => reply.answer(handshake, |handshake| {
-                    self.handshake(&handshake, clock.monotonic())
+                    self.handshake(&handshake, clock.now())
                 }),
             },
         )
     }
 
     /// Answers `request` as [`Handshake`] asks, minting its ticket at `now`.
-    pub fn handshake(&self, request: &Handshake, now: Monotonic) -> Option<Handshaken> {
+    pub fn handshake(&self, request: &Handshake, now: Instant) -> Option<Handshaken> {
         let mut connection = [0; ConnectionId::LEN];
         let mut nonce = [0; Ticket::NONCE_LEN];
         let mut lifetime = [0; size_of::<u64>()];
@@ -156,7 +157,7 @@ impl<L: Limits> Server<L> {
             connection,
             lifetime,
             L::LISTENER,
-            now.0,
+            now.as_nanos(),
             &answered.hello,
         );
         Some(Handshaken {

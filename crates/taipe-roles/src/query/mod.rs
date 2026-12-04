@@ -8,11 +8,12 @@ mod show;
 mod worker;
 
 use std::sync::Arc;
+use taipe_core::clock::Clock;
 
 use serde::{Deserialize, Serialize};
 use taipe_core::log::Lsn;
 use taipe_core::search::{Ambiguous, Input, Interrupt};
-use taipe_ipc::{Method, Protocol, Reply, Sent, SharedClock, Stop};
+use taipe_ipc::{Method, Protocol, Reply, Sent, Stop};
 use taipe_wire::auth::{Authenticated, DenialVoucher, Forwarded};
 
 use crate::Unchecked;
@@ -120,7 +121,7 @@ pub fn dispatch<'a>(
     service: &mut impl Service,
     request: Request,
     reply: Reply<'a, Queries>,
-    clock: &Arc<dyn SharedClock + Send + Sync>,
+    clock: &Arc<dyn Clock + Send + Sync>,
 ) -> Result<Sent<'a>, taipe_ipc::Error> {
     match request {
         Request::Search(request) => {
@@ -132,7 +133,7 @@ pub fn dispatch<'a>(
     }
 }
 
-fn interrupt(stop: &Stop, clock: &Arc<dyn SharedClock + Send + Sync>) -> Interrupt {
+fn interrupt(stop: &Stop, clock: &Arc<dyn Clock + Send + Sync>) -> Interrupt {
     let interrupt = match stop.deadline() {
         Some(deadline) => {
             let clock = Arc::clone(clock);

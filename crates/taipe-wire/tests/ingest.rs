@@ -1,4 +1,5 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use taipe_core::clock::{Clock as _, SystemClock};
 
 use bytes::Bytes;
 use proptest::collection::vec;
@@ -169,7 +170,7 @@ fn pump(client: &mut IngestClient, server: &mut IngestServer) -> (Vec<Request>, 
         let mut bytes = Vec::new();
         client.drain_output(&mut bytes);
         server.push(&bytes);
-        while let Some(request) = server.next_request(Instant::now()).unwrap() {
+        while let Some(request) = server.next_request(SystemClock.now()).unwrap() {
             requests.push(request);
         }
         let mut back = Vec::new();
@@ -203,7 +204,7 @@ fn server_after_bytes(bytes: &[u8]) -> (IngestServer, Result<Vec<Request>, Error
     server.push(bytes);
     let mut requests = Vec::new();
     loop {
-        match server.next_request(Instant::now()) {
+        match server.next_request(SystemClock.now()) {
             Ok(Some(request)) => requests.push(request),
             Ok(None) => return (server, Ok(requests)),
             Err(error) => return (server, Err(error)),
@@ -416,7 +417,7 @@ fn the_server_reads_no_request_past_the_cap_until_it_answers_one() {
     server.push(&bytes);
     server.push(&extra);
     let mut replies = Vec::new();
-    while let Some(Request::Head { reply, .. }) = server.next_request(Instant::now()).unwrap() {
+    while let Some(Request::Head { reply, .. }) = server.next_request(SystemClock.now()).unwrap() {
         replies.push(reply);
     }
     assert_eq!(replies.len(), LIMITS.max_in_flight as usize);
@@ -425,10 +426,10 @@ fn the_server_reads_no_request_past_the_cap_until_it_answers_one() {
     server.unavailable(replies.remove(0));
     assert!(server.wants_input());
     assert!(matches!(
-        server.next_request(Instant::now()).unwrap(),
+        server.next_request(SystemClock.now()).unwrap(),
         Some(Request::Head { .. })
     ));
-    assert!(server.next_request(Instant::now()).unwrap().is_none());
+    assert!(server.next_request(SystemClock.now()).unwrap().is_none());
 }
 
 #[test]
@@ -805,7 +806,7 @@ fn a_stream_without_an_end_is_truncated() {
 #[test]
 fn the_server_sends_nothing_before_the_first_request() {
     let mut server = IngestServer::new(LIMITS, unlimited());
-    assert!(server.next_request(Instant::now()).unwrap().is_none());
+    assert!(server.next_request(SystemClock.now()).unwrap().is_none());
     let mut out = Vec::new();
     server.drain_output(&mut out);
     assert_eq!(out, []);
@@ -1390,7 +1391,7 @@ proptest! {
         let mut received = Vec::new();
         for pair in cuts.windows(2) {
             server.push(&bytes[pair[0]..pair[1]]);
-            while let Some(request) = server.next_request(Instant::now()).unwrap() {
+            while let Some(request) = server.next_request(SystemClock.now()).unwrap() {
                 let (path, append) = append_of(&request);
                 let Request::Append { path: read, .. } = request else {
                     panic!("not an append");
@@ -1475,7 +1476,7 @@ fn a_request_past_the_budget_is_refused_until_its_wait_has_passed() {
     let budget = budget(cost);
     let mut other = sharing(&budget);
     let mut server = sharing(&budget);
-    let start = Instant::now();
+    let start = SystemClock.now();
     other.push(&one_line_append(0, b"ab\n"));
     let Some(Request::Append { reply, .. }) = other.next_request(start).unwrap() else {
         panic!("the other connection's append is taken");
@@ -1529,7 +1530,7 @@ fn full_appends(ids: std::ops::Range<u64>) -> Vec<u8> {
 
 fn read_all(server: &mut IngestServer) -> Vec<Reply> {
     let mut replies = Vec::new();
-    while let Some(request) = server.next_request(Instant::now()).unwrap() {
+    while let Some(request) = server.next_request(SystemClock.now()).unwrap() {
         let Request::Append { reply, .. } = request else {
             panic!("not an append");
         };
@@ -1578,15 +1579,15 @@ fn a_connection_holding_some_is_read_only_while_two_of_the_largest_requests_fit(
     let mut bytes = signed(&[head_request(0), mac()]);
     bytes.extend(one_line_append(1, b"x\n"));
     server.push(&bytes);
-    let Some(Request::Head { reply, .. }) = server.next_request(Instant::now()).unwrap() else {
+    let Some(Request::Head { reply, .. }) = server.next_request(SystemClock.now()).unwrap() else {
         panic!("a connection holding none is read");
     };
     assert_eq!(budget.used(), used);
-    assert!(server.next_request(Instant::now()).unwrap().is_none());
+    assert!(server.next_request(SystemClock.now()).unwrap().is_none());
     assert!(!server.wants_input());
     server.unavailable(reply);
     assert!(matches!(
-        server.next_request(Instant::now()).unwrap(),
+        server.next_request(SystemClock.now()).unwrap(),
         Some(Request::Append { .. })
     ));
 }
@@ -1619,7 +1620,7 @@ fn a_live_line_finds_room_however_many_connections_backfill() {
         let read: Vec<Reply> = backfills
             .iter_mut()
             .filter_map(
-                |server| match server.next_request(Instant::now()).unwrap() {
+                |server| match server.next_request(SystemClock.now()).unwrap() {
                     Some(Request::Append { reply, .. }) => Some(reply),
                     _ => None,
                 },
@@ -1645,7 +1646,7 @@ fn a_refusal_and_an_end_reach_the_collector_with_their_wait() {
     let budget = budget(LINE_COST + "/a".len() as u64);
     let mut other = sharing(&budget);
     other.push(&signed(&[head_request(0), mac()]));
-    let held = other.next_request(Instant::now()).unwrap();
+    let held = other.next_request(SystemClock.now()).unwrap();
     assert!(held.is_some());
     let mut client = IngestClient::new(LIMITS, connection_keys());
     let mut server = sharing(&budget);

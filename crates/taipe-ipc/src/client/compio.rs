@@ -4,13 +4,14 @@ use std::marker::PhantomData;
 use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::Duration;
 
 use compio::BufResult;
 use compio::io::util::Splittable;
 use compio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use futures_util::future::{Either, select};
 use local_event::Event;
+use taipe_core::clock::{Clock, Instant};
 use zeroize::Zeroize;
 
 use super::READ_CHUNK;
@@ -136,7 +137,7 @@ impl<P: Protocol> Client<P> {
     }
 
     /// Calls as [`call`](Self::call) does, giving the server until
-    /// `deadline` to answer, and resolves to
+    /// `deadline` by `clock` to answer, and resolves to
     /// [`Error::Unanswered`]`(`[`Expired`](crate::Unanswered::Expired)`)` once
     /// it passes. The server holds the call to the same deadline: it skips
     /// the call if the deadline passed before it was read, and can stop it
@@ -145,8 +146,10 @@ impl<P: Protocol> Client<P> {
         &self,
         request: M,
         deadline: Instant,
+        clock: &dyn Clock,
     ) -> impl Future<Output = Result<M::Response, Error>> + 'static + use<P, M> {
-        self.send(request, Some(deadline))
+        let wait = deadline.saturating_duration_since(clock.now());
+        self.send(request, Some((deadline, wait)))
     }
 
     /// Calls as [`call_by`](Self::call_by) does, but resolves only once the
@@ -168,20 +171,18 @@ impl<P: Protocol> Client<P> {
     fn send<M: Method<P>>(
         &self,
         request: M,
-        deadline: Option<Instant>,
+        deadline: Option<(Instant, Duration)>,
     ) -> impl Future<Output = Result<M::Response, Error>> + 'static + use<P, M> {
-        let queued = self.queue(request, deadline, true);
+        let queued = self.queue(request, deadline.map(|(at, _)| at), true);
         async move {
             let mut pending = queued?;
             let answering = poll_fn(|cx| pending.poll_answer(cx));
             match deadline {
                 None => answering.await,
-                Some(deadline) => {
-                    match select(answering, pin!(compio::time::sleep_until(deadline))).await {
-                        Either::Left((answer, _)) => answer,
-                        Either::Right(((), _)) => Err(pending.expire()),
-                    }
-                }
+                Some((_, wait)) => match select(answering, pin!(compio::time::sleep(wait))).await {
+                    Either::Left((answer, _)) => answer,
+                    Either::Right(((), _)) => Err(pending.expire()),
+                },
             }
         }
     }

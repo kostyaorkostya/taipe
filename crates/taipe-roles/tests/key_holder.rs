@@ -1,12 +1,14 @@
 use std::io::Write;
 use std::os::unix::net;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use taipe_core::clock::Instant;
+use taipe_core::clock::{Clock as _, SystemClock};
 
 use compio::net::UnixStream;
 use taipe_core::registry::PublicKey;
 use taipe_ipc::frame::write_frame;
-use taipe_ipc::{Client, Error, IncarnationId, Monotonic, Protocol};
+use taipe_ipc::{Client, Error, IncarnationId, Protocol};
 use taipe_roles::key_holder::{Handshake, Handshaken, KeyHolder, Server};
 use taipe_wire::auth::{ConnectionId, Listener, Method};
 use taipe_wire::noise::{ClientHandshake, HelloReader, Lifetime, ServerKey, ServerKeys};
@@ -105,7 +107,7 @@ fn a_key_holder_answers_a_hello_with_a_ticket_naming_its_client_and_key() {
     for byte in [42, 43] {
         let (client, request) = hello::<ingest::Limits>(&server_key(byte));
         let handshaken = key_holder()
-            .handshake(&request, Monotonic(1234))
+            .handshake(&request, Instant::from_nanos(1234))
             .expect("the hello decrypts");
         let ticket = &handshaken.ticket;
         assert_eq!(ticket.listener, Listener::Ingest);
@@ -130,7 +132,9 @@ fn a_query_key_holder_mints_tickets_for_the_query_listener() {
     );
     let (client, mut request) = hello::<query::Limits>(&server_key(42));
     request.candidates = vec![0];
-    let handshaken = key_holder.handshake(&request, Monotonic(0)).unwrap();
+    let handshaken = key_holder
+        .handshake(&request, Instant::from_nanos(0))
+        .unwrap();
     assert_eq!(handshaken.ticket.listener, Listener::Query);
     assert_eq!(complete(client, handshaken).0, limits);
 }
@@ -138,12 +142,14 @@ fn a_query_key_holder_mints_tickets_for_the_query_listener() {
 #[test]
 fn a_ticket_carries_a_lifetime_within_the_ttl_that_its_reply_carries_to_the_millisecond() {
     let (client, request) = hello::<ingest::Limits>(&server_key(42));
-    let handshaken = key_holder().handshake(&request, Monotonic(0)).unwrap();
+    let handshaken = key_holder()
+        .handshake(&request, Instant::from_nanos(0))
+        .unwrap();
     let lifetime = handshaken.ticket.lifetime;
     let ttl = u64::try_from(TTL.as_nanos()).unwrap();
     assert!(ttl / 2 <= lifetime && lifetime <= ttl, "{lifetime}");
     let (_, announced) = complete(client, handshaken);
-    let replied = Instant::now();
+    let replied = SystemClock.now();
     let lasting = Duration::from_millis(lifetime / 1_000_000)
         .checked_sub(Lifetime::MARGIN)
         .unwrap();
@@ -154,8 +160,14 @@ fn a_ticket_carries_a_lifetime_within_the_ttl_that_its_reply_carries_to_the_mill
 fn a_key_holder_draws_a_connection_id_a_lifetime_and_a_nonce_for_each_ticket() {
     let (_, request) = hello::<ingest::Limits>(&server_key(42));
     let key_holder = key_holder();
-    let first = key_holder.handshake(&request, Monotonic(0)).unwrap().ticket;
-    let second = key_holder.handshake(&request, Monotonic(0)).unwrap().ticket;
+    let first = key_holder
+        .handshake(&request, Instant::from_nanos(0))
+        .unwrap()
+        .ticket;
+    let second = key_holder
+        .handshake(&request, Instant::from_nanos(0))
+        .unwrap()
+        .ticket;
     assert_ne!(first.connection, second.connection);
     assert_ne!(first.nonce, second.nonce);
     assert_ne!(first.lifetime, second.lifetime);
@@ -166,11 +178,23 @@ fn a_key_holder_draws_a_connection_id_a_lifetime_and_a_nonce_for_each_ticket() {
 fn a_key_holder_answers_nothing_for_a_hello_no_candidate_decrypts() {
     let (_, mut request) = hello::<ingest::Limits>(&server_key(43));
     request.candidates = vec![0];
-    assert!(key_holder().handshake(&request, Monotonic(0)).is_none());
+    assert!(
+        key_holder()
+            .handshake(&request, Instant::from_nanos(0))
+            .is_none()
+    );
     request.candidates = vec![2, 1];
-    assert!(key_holder().handshake(&request, Monotonic(0)).is_none());
+    assert!(
+        key_holder()
+            .handshake(&request, Instant::from_nanos(0))
+            .is_none()
+    );
     let (_, request) = hello::<ingest::Limits>(&server_key(44));
-    assert!(key_holder().handshake(&request, Monotonic(0)).is_none());
+    assert!(
+        key_holder()
+            .handshake(&request, Instant::from_nanos(0))
+            .is_none()
+    );
 }
 
 /// Starts a key holder serving `stream` on a thread of its own.
@@ -196,7 +220,7 @@ async fn a_key_holder_answers_its_front_over_its_channel_until_the_front_closes(
     let driver = compio::runtime::spawn(driver);
     let (client, request) = hello::<ingest::Limits>(&server_key(43));
     let handshaken = front.call(request.clone()).await.unwrap().unwrap();
-    assert!(handshaken.ticket.minted <= Monotonic::now().0);
+    assert!(handshaken.ticket.minted <= SystemClock.now().as_nanos());
     assert_eq!(complete(client, handshaken).0, LIMITS);
     let (_, mut unanswerable) = hello::<ingest::Limits>(&server_key(44));
     unanswerable.candidates.push(0);

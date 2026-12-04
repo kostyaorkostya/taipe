@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use taipe_core::clock::Instant;
 
 use taipe_proto::backup::v1::Record;
 use taipe_wire::admin::{self, Reason};

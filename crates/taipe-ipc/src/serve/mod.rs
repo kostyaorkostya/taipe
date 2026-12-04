@@ -1,6 +1,7 @@
 use std::io::{ErrorKind, Read, Write};
 use std::marker::PhantomData;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use taipe_core::clock::Instant;
 
 use taipe_core::clock::Clock;
 

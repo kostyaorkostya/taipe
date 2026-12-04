@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use taipe_core::clock::Instant;
 
 use serde::Deserialize;
 use taipe_core::clock::Clock;
@@ -10,7 +11,7 @@ use taipe_core::log::{
 use taipe_core::registry::{
     Operation, OperationId, Registry, RegistryRead, RestoreRecord, Topic, TopicState,
 };
-use taipe_ipc::{Handler, IncarnationId, Reply, Sent, Server, Share, SharedClock, Stream, Tick};
+use taipe_ipc::{Handler, IncarnationId, Reply, Sent, Server, Share, Stream, Tick};
 use taipe_redact::{RedactionRules, Rule, RuleError};
 use taipe_wire::auth::{Authenticated, Authorized, Method, WorkerKeys};
 use taipe_wire::ingest::{self as wire, Answer};
@@ -268,7 +269,7 @@ impl<'a> Worker<'a> {
         line_ceiling: u64,
         incarnation: IncarnationId,
         max_frame: usize,
-        clock: &dyn SharedClock,
+        clock: &dyn Clock,
     ) -> Result<Peer, ServeError> {
         let mut server = Server::new(clock);
         let on = |peer| move |error| ServeError::new(Some(peer), error);
@@ -310,7 +311,7 @@ impl<'a> Worker<'a> {
         &'w mut self,
         keys: &'w WorkerKeys,
         line_ceiling: u64,
-        clock: &'w dyn SharedClock,
+        clock: &'w dyn Clock,
     ) -> Serving<'w, 'a> {
         Serving {
             worker: self,
@@ -637,7 +638,7 @@ pub struct Serving<'w, 'a> {
     worker: &'w mut Worker<'a>,
     keys: &'w WorkerKeys,
     line_ceiling: u64,
-    clock: &'w dyn SharedClock,
+    clock: &'w dyn Clock,
 }
 
 impl Handler<Ingest> for Serving<'_, '_> {
@@ -749,7 +750,7 @@ impl Serving<'_, '_> {
 
 impl Service for Serving<'_, '_> {
     fn head(&mut self, Head { forwarded }: Head) -> Result<Answered, Unchecked> {
-        let path = wire::open_head(self.keys, &forwarded, self.clock.monotonic().0)
+        let path = wire::open_head(self.keys, &forwarded, self.clock.now().as_nanos())
             .map_err(|error| Unchecked::of(&error, Method::Head))?;
         let authorized = forwarded.voucher.authorized;
         let stream = StreamId::new(authorized.identity, path);
@@ -761,7 +762,7 @@ impl Service for Serving<'_, '_> {
         let (path, append) = wire::open_append(
             self.keys,
             &forwarded,
-            self.clock.monotonic().0,
+            self.clock.now().as_nanos(),
             self.line_ceiling,
         )
         .map_err(|error| Unchecked::of(&error, Method::Append))?;
