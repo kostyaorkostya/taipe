@@ -281,7 +281,7 @@ The index's side of that contract:
   beat names the topic with the LSN.
 - In place of an entry in its skip set, the indexer applies one `Other`
   doc, numbered 0 and keyed by the entry's line, whose text is
-  `[SKIPPED]`, which does not say why. The entry's checkpoint is recorded
+  `[SKPPD]`, which does not say why. The entry's checkpoint is recorded
   as for any other.
 - The doc is stored with its batch, so a skip needs no state of its own
   and outlives restarts of the indexer and of the starter.
