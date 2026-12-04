@@ -305,11 +305,14 @@ the trees it reads, the system calls of its part, no new process and no
 new socket ([spec/processes.md](spec/processes.md),
 [ADR 0024](decisions/0024-every-process-narrows-itself.md)). The indexer is
 the process that parses hostile input; it writes indexes, which can be
-rebuilt, and reads logs, which it cannot change. The verifier parses the
-same input again and writes nothing. A worker holds its group's voucher
-key and connection-key root, and the query worker its cursor key, which
-give it no request it does not already run, no answer it does not
-already make and no cursor it does not already seal.
+rebuilt, and reads logs, which it cannot change. Against a crafted index,
+a process that reads it defends only its memory: it decodes a doc's text
+within its own line ceiling, and a doc that does not decode within it
+fails the read. The verifier parses the same input again and writes
+nothing. A worker holds its group's voucher key and connection-key root,
+and the query worker its cursor key, which give it no request it does
+not already run, no answer it does not already make and no cursor it
+does not already seal.
 
 ### Hostile content in session logs
 
