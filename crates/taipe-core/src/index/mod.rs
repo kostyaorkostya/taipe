@@ -971,7 +971,12 @@ mod tests {
     }
 
     fn line(len: usize) -> Vec<u8> {
-        b"abcdefghijklmnopqrstuvwxyz".iter().copied().cycle().take(len).collect()
+        b"abcdefghijklmnopqrstuvwxyz"
+            .iter()
+            .copied()
+            .cycle()
+            .take(len)
+            .collect()
     }
 
     #[test]
