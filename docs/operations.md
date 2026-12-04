@@ -424,9 +424,8 @@ Events an operator acts on:
   scrub clean`, or `cannot scrub the log`), each way an index disagrees
   with its log, an entry a verifier failed parsing, and an index that
   awaits its build, or its rebuild for other parsers or another line
-  ceiling. Each
-  index checked is reported as `verified the index`, with how far it was
-  checked and how many findings were reported;
+  ceiling. Each index checked is reported as `verified the index`, with
+  how far it was checked and how many findings were reported;
 - chaos stopping for the rest of the run because an entry was skipped;
 - a log whose topic the registry has never held, reported as an orphan and
   kept;

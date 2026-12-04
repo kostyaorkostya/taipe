@@ -1,5 +1,6 @@
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance;
+mod ends;
 mod handle;
 mod indexer;
 mod indexes;
@@ -12,7 +13,6 @@ use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 
 pub use bumpalo::Bump;
-use bumpalo::collections::String as BumpString;
 pub use handle::{
     HandlePrefix, PrefixError, Printed, RefError, RefPrefix, SessionHandle, SubagentHandle,
 };
@@ -24,7 +24,7 @@ pub use trigram::{NulInTerm, match_expression, trigrams};
 pub use verify::{Checked, Finding, Opened, ScrubbedLog, Verifiable, Verifier};
 pub use watch::{Heartbeat, Skips, Watch};
 
-use crate::log::{Digest, Entry, Harness, Kept, Lsn, StorageError, StreamId, TopicId};
+use crate::log::{Digest, Entry, Harness, Lsn, StorageError, StreamId, TopicId};
 use crate::search::{Candidate, MAX_CANDIDATES};
 
 /// Longest session, agent, tool or call id a parser gives, in bytes; longer
@@ -648,81 +648,6 @@ pub struct DocRef<'b> {
     pub truncated: bool,
 }
 
-impl<'b> DocRef<'b> {
-    /// Returns `bytes` as a doc's text: without NULs, and with each maximal
-    /// run of bytes that is not valid UTF-8 as one `?`, so never longer than
-    /// `bytes`.
-    #[must_use]
-    #[deny(
-        clippy::indexing_slicing,
-        clippy::unwrap_used,
-        clippy::expect_used,
-        clippy::panic,
-        clippy::string_slice,
-        clippy::arithmetic_side_effects
-    )]
-    pub fn text_of(bytes: &'b [u8], arena: &'b Bump) -> &'b str {
-        if let Ok(text) = str::from_utf8(bytes)
-            && !text.contains('\0')
-        {
-            return text;
-        }
-        let mut text = BumpString::with_capacity_in(bytes.len(), arena);
-        let mut in_run = false;
-        for chunk in bytes.utf8_chunks() {
-            if !chunk.valid().is_empty() {
-                in_run = false;
-            }
-            for part in chunk.valid().split('\0') {
-                text.push_str(part);
-            }
-            if !chunk.invalid().is_empty() {
-                if !in_run {
-                    text.push('?');
-                }
-                in_run = true;
-            }
-        }
-        text.into_bump_str()
-    }
-
-    /// Returns the one doc of a line's two ends, `first` and `last`: an
-    /// `Other` doc of their texts with a line break between them, keyed by
-    /// the whole line's digest across the topic and marked truncated.
-    #[must_use]
-    #[deny(
-        clippy::indexing_slicing,
-        clippy::unwrap_used,
-        clippy::expect_used,
-        clippy::panic,
-        clippy::string_slice,
-        clippy::arithmetic_side_effects
-    )]
-    pub fn ends(entry: &'b Entry, first: &'b [u8], last: &'b [u8], arena: &'b Bump) -> Self {
-        let capacity = first.len().saturating_add(last.len()).saturating_add(1);
-        let mut text = BumpString::with_capacity_in(capacity, arena);
-        text.push_str(Self::text_of(first, arena));
-        text.push('\n');
-        text.push_str(Self::text_of(last, arena));
-        Self {
-            id: DocId {
-                lsn: entry.lsn,
-                n: 0,
-            },
-            key: KeyRef::Stub(entry.digest),
-            ts: None,
-            harness: &entry.harness,
-            session: None,
-            agent: None,
-            kind: Kind::Other,
-            tool: None,
-            call: None,
-            text: text.into_bump_str(),
-            truncated: true,
-        }
-    }
-}
-
 impl DocRef<'_> {
     /// Returns the doc as the index of `topic` holds it, its ids replaced by
     /// their handles; a doc without a session has no subagent.
@@ -822,6 +747,7 @@ pub trait Parser: Send + Sync {
 pub struct Parsers {
     version: u32,
     line_ceiling: u64,
+    ceiling: usize,
     /// The line ceiling less the line break between two ends.
     room: usize,
     harnesses: HashMap<Harness, Box<dyn Parser>>,
@@ -838,14 +764,15 @@ impl Parsers {
     /// configuration holds it to at least 4,352 bytes and at most 16 MiB.
     #[must_use]
     pub fn new(version: u32, line_ceiling: u64) -> Self {
-        let room = line_ceiling
-            .checked_sub(1)
-            .and_then(|room| usize::try_from(room).ok())
+        let ceiling = usize::try_from(line_ceiling)
+            .ok()
+            .filter(|&ceiling| ceiling > 0)
             .expect("a line ceiling of at least one byte that fits in memory");
         Self {
             version,
             line_ceiling,
-            room,
+            ceiling,
+            room: ceiling - 1,
             harnesses: HashMap::new(),
         }
     }
@@ -899,47 +826,6 @@ impl Parsers {
     fn ends<'b>(&self, entry: &'b Entry, arena: &'b Bump) -> Option<DocRef<'b>> {
         let (first, last) = self.two_ends(&entry.kept)?;
         Some(DocRef::ends(entry, first, last, arena))
-    }
-
-    /// Returns the two ends of `kept` if it is longer than the line ceiling,
-    /// with a stub's line break. They take the line ceiling less one byte:
-    /// half from each end of a whole line; from a stub, its prefix up to
-    /// half and its suffix up to the rest, either taking what the other
-    /// leaves.
-    #[deny(
-        clippy::indexing_slicing,
-        clippy::unwrap_used,
-        clippy::expect_used,
-        clippy::panic,
-        clippy::string_slice,
-        clippy::arithmetic_side_effects
-    )]
-    fn two_ends<'k>(&self, kept: &'k Kept) -> Option<(&'k [u8], &'k [u8])> {
-        let room = self.room;
-        let half = room / 2;
-        let (first, last, first_len, last_len) = match kept {
-            Kept::Whole(line) if line.len().saturating_sub(room) > 1 => {
-                (line, line, half, room.checked_sub(half)?)
-            }
-            Kept::Stub { prefix, suffix, .. }
-                if prefix.len().saturating_add(suffix.len()) > room =>
-            {
-                let first = prefix
-                    .len()
-                    .min(half.max(room.saturating_sub(suffix.len())));
-                (
-                    prefix,
-                    suffix,
-                    first,
-                    suffix.len().min(room.checked_sub(first)?),
-                )
-            }
-            _ => return None,
-        };
-        Some((
-            first.get(..first_len)?,
-            last.get(last.len().checked_sub(last_len)?..)?,
-        ))
     }
 }
 

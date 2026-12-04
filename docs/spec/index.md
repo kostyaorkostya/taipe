@@ -245,9 +245,10 @@ indexer, which ends in a skip. Its limits:
   record unparseable here even if the agent read it, which only changes
   its kind to `Other`.
 - A parser does not panic, index out of bounds or overflow.
-  `crates/taipe-parsers/src/lib.rs` denies the constructs that could, and
-  `fuzz/fuzz_targets/parse_claude_code.rs` feeds the parser arbitrary
-  bytes and the cases of JSONTestSuite
+  `crates/taipe-parsers/src/lib.rs` denies the constructs that could, as
+  `crates/taipe-core/src/index/ends.rs` does where doc text is cut from an
+  entry, and `fuzz/fuzz_targets/parse_claude_code.rs` feeds the parser
+  arbitrary bytes and the cases of JSONTestSuite
   (https://github.com/nst/JSONTestSuite).
 
 ### Claude Code
