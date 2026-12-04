@@ -280,7 +280,6 @@ impl Wire for ShownEntry {
         v1::ShownEntry {
             reference: self.reference.0,
             named: self.named,
-            stub: self.stub,
             redacted: self.redacted,
             docs: self.docs.into_iter().map(Wire::into_wire).collect(),
             more: self.more.map(Wire::into_wire),
@@ -291,7 +290,6 @@ impl Wire for ShownEntry {
         Ok(Self {
             reference: Printed(entry.reference),
             named: entry.named,
-            stub: entry.stub,
             redacted: entry.redacted,
             docs: entry
                 .docs
@@ -316,6 +314,7 @@ impl Wire for ShownDoc {
             text: self.text,
             start: self.start,
             len: self.len,
+            truncated: self.truncated,
         }
     }
 
@@ -329,6 +328,7 @@ impl Wire for ShownDoc {
             text: doc.text,
             start: doc.start,
             len: doc.len,
+            truncated: doc.truncated,
         })
     }
 }

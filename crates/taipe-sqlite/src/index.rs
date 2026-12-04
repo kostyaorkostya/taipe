@@ -410,7 +410,7 @@ impl IndexDb {
     fn doc_metas(&self, lsn: Lsn) -> Result<Vec<DocMeta>> {
         let mut stmt = self.conn.prepare_cached(concat!(
             "SELECT docs.lsn, docs.n, ts, sessions.handle AS session,
-                    subagents.handle AS subagent, kind, tool, call, docs.len
+                    subagents.handle AS subagent, kind, tool, call, truncated, docs.len
              FROM docs",
             handles!(),
             "WHERE docs.lsn = :lsn
@@ -1318,6 +1318,7 @@ fn doc_meta(row: &Row<'_>) -> rusqlite::Result<DocMeta> {
         tool: row.get("tool")?,
         call: row.get("call")?,
         len: row.get("len")?,
+        truncated: row.get("truncated")?,
     })
 }
 

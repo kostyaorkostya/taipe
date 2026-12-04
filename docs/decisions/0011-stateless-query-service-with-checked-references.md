@@ -99,3 +99,11 @@ wait, how long the CLI waits before sending again; the input it refuses,
 which picks the value a candidate replaces; and its candidates, each as
 the CLI prints it, with its text's length for the same test and whether
 its handle makes the cursor page on, and whether there are more.
+
+## Update, 2026-12-04
+
+A hit and each doc `show` returns carry whether the doc's text is of its
+line's two ends and lacks its middle (`truncated`), which the CLI prints
+as `cut`: a stub's doc, or that of an entry whose kept bytes do not fit
+the line ceiling ([spec/index.md](../spec/index.md#parsers)). A shown
+entry no longer carries whether it is a stub, which no command uses.

@@ -790,11 +790,11 @@ fn show_prints_the_named_entry_among_its_neighbours() {
         text: text.to_owned(),
         start: 0,
         len: text.len() as u64,
+        truncated: false,
     };
     let shown_entry = |lsn: u64, text: &str| ShownEntry {
         reference: Printed(reference(lsn)),
         named: lsn == 4,
-        stub: false,
         redacted: false,
         docs: vec![doc(text)],
         more: None,

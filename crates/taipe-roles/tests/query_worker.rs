@@ -15,7 +15,7 @@ use taipe_core::index::conformance::letters;
 use taipe_core::index::{
     Bump, Checkpoint, Doc, DocId, DocRef, EntryResolution, HandlePrefix, Header, IndexRead,
     IndexWrite, Indexer, KeyRef, Kind, MemoryIndex, Parser, Parsers, RefPrefix, SessionHandle,
-    SessionRow, Step, SubagentHandle, SubagentRow, Timestamp, Unnamed, Watch,
+    SessionRow, Skips, Step, SubagentHandle, SubagentRow, Timestamp, Unnamed, Watch,
 };
 use taipe_core::log::conformance::{push, restart, stream};
 use taipe_core::log::stub::Stub;
@@ -1184,7 +1184,7 @@ fn show_context_stays_within_its_generation() {
 }
 
 #[test]
-fn show_marks_a_stub_and_gives_only_what_it_keeps() {
+fn show_marks_a_stub_s_doc_truncated_and_gives_only_what_it_keeps() {
     let mut log = MemoryLog::new(TOPIC);
     let line = format!("{{\"long\":\"{}\"}}\n", ".".repeat(3000));
     let at = 2048;
@@ -1211,9 +1211,51 @@ fn show_marks_a_stub_and_gives_only_what_it_keeps() {
     )
     .show(show(entry, 0, 0))
     .unwrap();
-    assert!(shown.entries[0].stub);
+    assert!(shown.entries[0].docs[0].truncated);
     let kept = format!("{}{}", &line[..1024], &line[at..line.len() - 1]);
     assert_eq!(texts(&shown), [kept]);
+}
+
+#[test]
+fn show_marks_a_doc_truncated_by_the_doc_not_by_its_entry() {
+    let mut log = MemoryLog::new(TOPIC);
+    push(
+        &mut log,
+        &stream(1, "a"),
+        "lines",
+        &[format!("{}\n", "w".repeat(100))],
+    );
+    let line = format!("{{\"long\":\"{}\"}}\n", ".".repeat(3000));
+    let stub = Stub::of(line.as_bytes(), 1024, (line.len() - 2048) as u64).unwrap();
+    let head = log.head(&stream(1, "a")).unwrap().unwrap();
+    let append = log::Append::continuing(head, Harness::from("lines"), vec![Line::Stub(stub)]);
+    log.append(&stream(1, "a"), append, &Unredacted).unwrap();
+    let (whole, skipped) = (reference(&log, 1), reference(&log, 2));
+    let mut skips = Skips::default();
+    skips.insert(Lsn(2));
+    let indexer = Indexer::new(
+        Parsers::new(1, 64).with(Harness::from("lines"), Box::new(Text)),
+        ReadLimit::entries(1),
+    );
+    let mut index = MemoryIndex::new();
+    indexer.recover(&log, &mut index).unwrap();
+    let watch = Watch {
+        heartbeat: &(),
+        skips: &skips,
+    };
+    while let Step::Indexed(_) = indexer.step(&log, &mut index, watch).unwrap() {}
+
+    let mut readers = worker_over(log, Some(index));
+    let mut worker = Worker::new(
+        &mut readers,
+        &PlainSeal,
+        std::sync::Arc::new(taipe_core::clock::SystemClock),
+    );
+    let shown = worker.show(show(whole, 0, 0)).unwrap();
+    assert!(shown.entries[0].docs[0].truncated);
+    let shown = worker.show(show(skipped, 0, 0)).unwrap();
+    assert_eq!(texts(&shown), ["[SKPPD]"]);
+    assert!(!shown.entries[0].docs[0].truncated);
 }
 
 #[test]

@@ -597,6 +597,7 @@ pub struct DocMeta {
     pub tool: Option<String>,
     pub call: Option<String>,
     pub len: usize,
+    pub truncated: bool,
 }
 
 impl Doc {
@@ -622,6 +623,7 @@ impl Doc {
             tool: self.tool.clone(),
             call: self.call.clone(),
             len: self.text.len(),
+            truncated: self.truncated,
         })
     }
 }

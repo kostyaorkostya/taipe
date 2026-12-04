@@ -193,6 +193,7 @@ impl<'a> From<&'a ShownDoc> for Header<'a> {
             tool: doc.tool.as_deref(),
             session: doc.session.as_ref(),
             subagent: doc.subagent.as_ref(),
+            cut: doc.truncated,
             ..Self::new(doc.kind, doc.ts)
         }
     }
@@ -428,7 +429,6 @@ impl Entries<'_> {
         writeln!(out, "{marker} {}", escape(&entry.reference.0, false))?;
         for doc in &entry.docs {
             let header = Header {
-                cut: entry.stub,
                 redacted: entry.redacted,
                 ..Header::from(doc)
             };
@@ -461,7 +461,7 @@ impl Entries<'_> {
                     .with("time", doc.ts.map(rfc3339))
                     .with("text", Some(doc.text.as_str()))
                     .flag("excerpt", part.is_excerpt())
-                    .flag("cut", entry.stub)
+                    .flag("cut", doc.truncated)
                     .flag("named", entry.named)
                     .flag("redacted", entry.redacted)
                     .with("continues", continues)
@@ -696,6 +696,7 @@ mod tests {
             text: text.to_owned(),
             start,
             len,
+            truncated: false,
         }
     }
 
@@ -703,7 +704,6 @@ mod tests {
         ShownEntry {
             reference: Printed(reference(lsn)),
             named: false,
-            stub: false,
             redacted: false,
             docs,
             more,
@@ -728,7 +728,6 @@ mod tests {
         let shown = Shown {
             entries: vec![
                 ShownEntry {
-                    stub: true,
                     redacted: true,
                     ..shown_entry(
                         3,
@@ -736,11 +735,13 @@ mod tests {
                             ShownDoc {
                                 ts: Some(Timestamp(1_762_689_600_000)),
                                 session: Some(Printed("0d54d8fc".to_owned())),
+                                truncated: true,
                                 ..doc("before", 0, 6)
                             },
                             ShownDoc {
                                 kind: Kind::ToolCall,
                                 tool: Some("Bash".to_owned()),
+                                truncated: true,
                                 ..doc("ls", 0, 2)
                             },
                         ],
@@ -1000,7 +1001,6 @@ mod tests {
         let shown = Shown {
             entries: vec![
                 ShownEntry {
-                    stub: true,
                     redacted: true,
                     ..shown_entry(
                         3,
@@ -1009,11 +1009,13 @@ mod tests {
                                 ts: Some(Timestamp(1_762_689_600_000)),
                                 session: Some(Printed("0d54d8fc".to_owned())),
                                 subagent: Some(Printed("e9adc223".to_owned())),
+                                truncated: true,
                                 ..doc("before", 0, 6)
                             },
                             ShownDoc {
                                 kind: Kind::ToolCall,
                                 tool: Some("Bash".to_owned()),
+                                truncated: true,
                                 ..doc("ls", 0, 2)
                             },
                         ],

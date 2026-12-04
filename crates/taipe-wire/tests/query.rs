@@ -192,7 +192,6 @@ fn shown(docs: Vec<ShownDoc>) -> Shown {
         entries: vec![ShownEntry {
             reference: Printed("zyxwvutsr".to_owned()),
             named: true,
-            stub: true,
             redacted: true,
             docs,
             more: Some(TextPosition { doc: 1, offset: 6 }),
@@ -212,6 +211,7 @@ fn shown_doc(text: &str) -> ShownDoc {
         text: text.to_owned(),
         start: 3,
         len: 99,
+        truncated: true,
     }
 }
 

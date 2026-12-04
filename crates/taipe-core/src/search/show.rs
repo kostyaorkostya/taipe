@@ -38,7 +38,6 @@ pub struct ShownEntry {
     pub reference: Printed,
     /// Whether it is the entry the request named.
     pub named: bool,
-    pub stub: bool,
     pub redacted: bool,
     /// The docs the index holds for the entry that fit, in order, from the
     /// one its text starts in.
@@ -61,6 +60,9 @@ pub struct ShownDoc {
     pub start: u64,
     /// Length in bytes of the doc's whole text.
     pub len: u64,
+    /// Whether the doc's whole text is of its line's two ends and lacks
+    /// the line's middle.
+    pub truncated: bool,
 }
 
 /// A place in an entry's text: a doc, and a byte offset at a character

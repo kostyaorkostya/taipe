@@ -307,6 +307,7 @@ impl Around {
                 text,
                 start: start as u64,
                 len: len as u64,
+                truncated: doc.truncated,
             });
             if end < len {
                 more = Some(TextPosition::new(i, end));
@@ -320,7 +321,6 @@ impl Around {
             ShownEntry {
                 reference: held.reference.clone(),
                 named: force,
-                stub: entry.stub,
                 redacted: entry.redacted,
                 docs: shown,
                 more,

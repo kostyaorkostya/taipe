@@ -207,8 +207,6 @@ message ShowResponse {
 }
 
 message ShownEntry {
-  // Its docs are of the line's two ends and lack its middle.
-  bool stub = 4;
   // Secrets were replaced in what was kept.
   bool redacted = 5;
   // The entry's docs that fit, in order, from the one its text starts in.
@@ -238,6 +236,9 @@ message Doc {
   uint64 start = 10;
   // Length in bytes of the doc's whole text.
   uint64 len = 11;
+  // The doc's whole text is of its line's two ends and lacks the line's
+  // middle.
+  bool truncated = 12;
 }
 
 // Answers one request that the server cannot answer as asked. The
