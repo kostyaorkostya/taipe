@@ -948,9 +948,14 @@ mod tests {
 
     #[test]
     fn a_stub_whose_text_would_pass_the_line_ceiling_is_cut_to_two_ends_within_it() {
-        let parsed = parse(&stub(C - 9, 8));
-        assert_eq!(parsed[0].text.len(), C);
-        assert_eq!(parsed[0].text.matches('p').count(), C - 9);
+        let within = stub(C - 9, 8);
+        assert!(parsers().two_ends(&within.kept).is_none());
+        let parsed = parse(&within);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(
+            parsed[0].text,
+            format!("{}\n{}", "p".repeat(C - 9), "s".repeat(8))
+        );
 
         for (prefix, suffix, first_len) in [
             (1024, C - 1024, 1024),
