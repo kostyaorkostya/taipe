@@ -207,7 +207,7 @@ message ShowResponse {
 }
 
 message ShownEntry {
-  // Only the line's ends were kept; its docs lack the middle.
+  // Its docs are of the line's two ends and lack its middle.
   bool stub = 4;
   // Secrets were replaced in what was kept.
   bool redacted = 5;

@@ -389,9 +389,9 @@ What it promises beyond the help text:
   - The header: the doc's kind, and a space and its tool if it has one;
     then, each after ` · `, its session's printed handle, its time in UTC
     to the minute (`2026-11-29 09:00Z`), and `agent`, a space and its
-    subagent's printed handle; then ` (cut)` for a doc of a stub, and under
-    `show` ` (redacted)` for a doc of a redacted entry. Under `session` the
-    header has no session.
+    subagent's printed handle; then ` (cut)` for a doc of a line's two
+    ends, which lacks its middle, and under `show` ` (redacted)` for a doc
+    of a redacted entry. Under `session` the header has no session.
   - The text: a hit's snippet with each match between `[[` and `]]`, or
     under `show` the part of the doc's text the answer holds. A text that
     starts after its doc's start begins with `…`, and one that ends before
@@ -428,7 +428,7 @@ What it promises beyond the help text:
   - `text`, the hit's snippet or the part of the doc's text the answer
     holds, and `excerpt`, true when that text starts after its doc's start
     or ends before its doc's end.
-  - `cut`, true for a doc of a stub.
+  - `cut`, true for a doc of a line's two ends, which lacks its middle.
   - Under `show` alone: `named`, true on the docs of the entry the
     reference named; `redacted`, true on the docs of a redacted entry;
     and on the last doc of an entry whose text the answer's size cut,
