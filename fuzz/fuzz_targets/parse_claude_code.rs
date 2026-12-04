@@ -5,7 +5,7 @@ use libfuzzer_sys::fuzz_target;
 use taipe_core::index::{Bump, Parsers};
 use taipe_core::log::{Digest, Entry, IdentityId, Kept, Lsn, StreamId};
 
-fn check(parsers: &Parsers, kept: Kept, input: usize) {
+fn check(parsers: &Parsers, kept: Kept, limit: usize) {
     let entry = Entry {
         lsn: Lsn(1),
         stream: StreamId::new(IdentityId([1; 16]), "s.jsonl"),
@@ -25,13 +25,11 @@ fn check(parsers: &Parsers, kept: Kept, input: usize) {
     parsers.parse(&entry, &arena, &mut docs);
     assert!(docs.len() <= 256);
     assert!(docs.windows(2).all(|pair| pair[0].id < pair[1].id));
-    let mut text = 0;
     for doc in &docs {
         assert_eq!(doc.id.lsn, entry.lsn);
         assert!(!doc.text.contains('\0'));
-        text += doc.text.len();
+        assert!(doc.text.len() <= limit, "{} bytes of text", doc.text.len());
     }
-    assert!(text <= 3 * input + 2, "{text} bytes of text from {input}");
 }
 
 fuzz_target!(|data: &[u8]| {
@@ -50,6 +48,6 @@ fuzz_target!(|data: &[u8]| {
             suffix: Bytes::copy_from_slice(suffix),
             chaining_values: Bytes::new(),
         },
-        data.len(),
+        data.len() + 1,
     );
 });

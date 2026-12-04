@@ -1,6 +1,11 @@
-#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
 
 use bytes::Bytes;
+use proptest::prelude::*;
 use taipe_core::index::{Bump, Doc, DocKey, Kind, Parser, SessionHandle, Timestamp};
 use taipe_core::log::{Digest, Entry, Harness, IdentityId, Kept, Lsn, StreamId, TopicId};
 
@@ -255,6 +260,61 @@ fn stubs_are_indexed_as_both_ends_keyed_by_digest() {
     assert_eq!(docs[0].key, DocKey::Stub(entry.digest));
     assert!(docs[0].truncated);
     assert!(docs[0].text.contains("start") && docs[0].text.contains("u-9"));
+}
+
+#[test]
+fn a_run_of_invalid_bytes_in_a_raw_line_is_one_question_mark() {
+    let mut line = vec![0xff; 1 << 14];
+    line.extend_from_slice(b"{payload");
+    let doc = one_of(Kept::Whole(Bytes::from(line.clone())));
+    assert_eq!(doc.text, "?{payload");
+    assert!(doc.text.len() <= line.len());
+}
+
+#[test]
+fn a_stub_with_an_invalid_prefix_keeps_its_suffix_whole() {
+    let doc = one_of(Kept::Stub {
+        prefix: Bytes::from(vec![0xc3; 1024]),
+        suffix: Bytes::from_static(b"\xa9tail\"}"),
+        chaining_values: Bytes::new(),
+    });
+    assert_eq!(doc.text, "?\n?tail\"}");
+    assert!(doc.truncated);
+}
+
+#[test]
+fn a_valid_replacement_character_is_kept_as_itself() {
+    let doc = one_of(Kept::Whole(Bytes::from_static(
+        "{\u{fffd}\u{fffd}".as_bytes(),
+    )));
+    assert_eq!(doc.text, "{\u{fffd}\u{fffd}");
+}
+
+fn one_of(kept: Kept) -> Doc {
+    let mut docs = parse_entry(&entry(kept));
+    assert_eq!(docs.len(), 1, "{docs:?}");
+    docs.remove(0)
+}
+
+proptest! {
+    #[test]
+    fn a_doc_s_text_is_never_longer_than_what_it_is_parsed_from(
+        line: Vec<u8>,
+        prefix: Vec<u8>,
+        suffix: Vec<u8>,
+    ) {
+        let whole = parse_entry(&entry(Kept::Whole(Bytes::from(line.clone()))));
+        prop_assert!(whole.iter().all(|doc| doc.text.len() <= line.len()));
+        let stub = parse_entry(&entry(Kept::Stub {
+            prefix: Bytes::from(prefix.clone()),
+            suffix: Bytes::from(suffix.clone()),
+            chaining_values: Bytes::new(),
+        }));
+        prop_assert!(
+            stub.iter()
+                .all(|doc| doc.text.len() <= prefix.len() + suffix.len() + 1)
+        );
+    }
 }
 
 #[test]

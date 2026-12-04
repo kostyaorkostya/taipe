@@ -12,6 +12,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 
 pub use bumpalo::Bump;
+use bumpalo::collections::String as BumpString;
 pub use handle::{
     HandlePrefix, PrefixError, Printed, RefError, RefPrefix, SessionHandle, SubagentHandle,
 };
@@ -643,6 +644,64 @@ pub struct DocRef<'b> {
     pub truncated: bool,
 }
 
+impl<'b> DocRef<'b> {
+    /// Returns `bytes` as a doc's text: without NULs, and with each maximal
+    /// run of bytes that is not valid UTF-8 as one `?`, so never longer than
+    /// `bytes`.
+    #[must_use]
+    pub fn text_of(bytes: &'b [u8], arena: &'b Bump) -> &'b str {
+        if let Ok(text) = str::from_utf8(bytes)
+            && !text.contains('\0')
+        {
+            return text;
+        }
+        let mut text = BumpString::with_capacity_in(bytes.len(), arena);
+        let mut in_run = false;
+        for chunk in bytes.utf8_chunks() {
+            if !chunk.valid().is_empty() {
+                in_run = false;
+            }
+            for part in chunk.valid().split('\0') {
+                text.push_str(part);
+            }
+            if !chunk.invalid().is_empty() {
+                if !in_run {
+                    text.push('?');
+                }
+                in_run = true;
+            }
+        }
+        text.into_bump_str()
+    }
+
+    /// Returns the one doc of a line's two ends, `first` and `last`: an
+    /// `Other` doc of their texts with a line break between them, keyed by
+    /// the whole line's digest across the topic and marked truncated.
+    #[must_use]
+    pub fn ends(entry: &'b Entry, first: &'b [u8], last: &'b [u8], arena: &'b Bump) -> Self {
+        let mut text = BumpString::with_capacity_in(first.len() + 1 + last.len(), arena);
+        text.push_str(Self::text_of(first, arena));
+        text.push('\n');
+        text.push_str(Self::text_of(last, arena));
+        Self {
+            id: DocId {
+                lsn: entry.lsn,
+                n: 0,
+            },
+            key: KeyRef::Stub(entry.digest),
+            ts: None,
+            harness: &entry.harness,
+            session: None,
+            agent: None,
+            kind: Kind::Other,
+            tool: None,
+            call: None,
+            text: text.into_bump_str(),
+            truncated: true,
+        }
+    }
+}
+
 impl DocRef<'_> {
     /// Returns the doc as the index of `topic` holds it, its ids replaced by
     /// their handles; a doc without a session has no subagent.
@@ -786,6 +845,46 @@ impl Parsers {
                     *id = &id[..id.floor_char_boundary(MAX_ID_BYTES)];
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::{Bump, DocRef};
+
+    fn text_of(bytes: &[u8]) -> String {
+        DocRef::text_of(bytes, &Bump::new()).to_owned()
+    }
+
+    #[test]
+    fn each_run_of_invalid_bytes_becomes_one_question_mark() {
+        assert_eq!(text_of(b"\xff\xff\x41\xff"), "?A?");
+        assert_eq!(text_of(b"a\xe2\x82"), "a?");
+        assert_eq!(text_of(b"\xf0\x9f\xff\xc3"), "?");
+        assert_eq!(text_of(b"\xff\0\xff"), "??");
+    }
+
+    #[test]
+    fn valid_text_is_kept_but_for_nul_bytes() {
+        assert_eq!(text_of("a\u{fffd}é€😀".as_bytes()), "a\u{fffd}é€😀");
+        assert_eq!(text_of(b"a\0b\0"), "ab");
+        assert_eq!(text_of(b""), "");
+    }
+
+    proptest! {
+        #[test]
+        fn text_is_never_longer_than_its_bytes(bytes: Vec<u8>) {
+            let text = text_of(&bytes);
+            prop_assert!(text.len() <= bytes.len());
+            prop_assert!(!text.contains('\0'));
+        }
+
+        #[test]
+        fn valid_text_without_nul_is_its_own_text(text in "[^\0]*") {
+            prop_assert_eq!(text_of(text.as_bytes()), text);
         }
     }
 }

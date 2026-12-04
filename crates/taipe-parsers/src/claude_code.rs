@@ -124,7 +124,9 @@ impl Parser for ClaudeCode {
                     out.push(raw(entry, line, arena));
                 }
             }
-            Kept::Stub { prefix, suffix, .. } => out.push(stub(entry, prefix, suffix, arena)),
+            Kept::Stub { prefix, suffix, .. } => {
+                out.push(DocRef::ends(entry, prefix, suffix, arena));
+            }
         }
     }
 }
@@ -403,22 +405,8 @@ fn raw<'b>(entry: &'b Entry, line: &'b [u8], arena: &'b Bump) -> DocRef<'b> {
         kind: Kind::Other,
         tool: None,
         call: None,
-        text: clean(String::from_utf8_lossy(line), arena),
+        text: DocRef::text_of(line, arena),
         truncated: false,
-    }
-}
-
-/// A line too long to store, indexed as the text of its two ends.
-fn stub<'b>(entry: &'b Entry, prefix: &[u8], suffix: &[u8], arena: &'b Bump) -> DocRef<'b> {
-    let mut buffer = BumpString::new_in(arena);
-    let mut text = Text::new(&mut buffer);
-    text.push(&String::from_utf8_lossy(prefix));
-    text.push(&String::from_utf8_lossy(suffix));
-    DocRef {
-        key: KeyRef::Stub(entry.digest),
-        truncated: true,
-        text: buffer.into_bump_str(),
-        ..raw(entry, &[], arena)
     }
 }
 

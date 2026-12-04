@@ -2571,6 +2571,7 @@ dependencies = [
  "bytes",
  "dhat",
  "jiff",
+ "proptest",
  "serde",
  "serde_json",
  "taipe-core",
