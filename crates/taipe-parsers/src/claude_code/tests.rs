@@ -296,7 +296,40 @@ fn one_of(kept: Kept) -> Doc {
     docs.remove(0)
 }
 
+/// A Claude Code record holding `strings` in its wrapper, its message's
+/// text, thinking and tool blocks, and a tool's input.
+fn record_of(strings: &[String; 4], role: &str) -> String {
+    let [title, text, thinking, input] = strings;
+    serde_json::json!({
+        "type": role,
+        "uuid": title,
+        "sessionId": title,
+        "message": {
+            "role": role,
+            "content": [
+                {"type": "text", "text": text},
+                {"type": "thinking", "thinking": thinking, "signature": title},
+                {"type": "tool_use", "id": title, "name": title, "input": {"command": input, "args": [text, {"deep": thinking}]}},
+                {"type": "tool_result", "tool_use_id": title, "content": [{"type": "text", "text": input}]},
+                {"type": "other", "a": text, "b": [input, thinking]},
+            ],
+        },
+    })
+    .to_string()
+}
+
 proptest! {
+    #[test]
+    fn a_record_s_docs_are_never_longer_than_its_line(
+        strings in proptest::array::uniform4(".{0,40}"),
+        assistant: bool,
+    ) {
+        let line = record_of(&strings, if assistant { "assistant" } else { "user" });
+        let docs = parse(&line);
+        prop_assert!(docs.len() > 1);
+        prop_assert!(docs.iter().all(|doc| doc.text.len() <= line.len()));
+    }
+
     #[test]
     fn a_doc_s_text_is_never_longer_than_what_it_is_parsed_from(
         line: Vec<u8>,

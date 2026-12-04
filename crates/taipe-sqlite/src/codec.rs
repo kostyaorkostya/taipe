@@ -248,6 +248,22 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_declaring_more_than_the_capacity_fails_to_decode() {
+        let line = LINE.repeat(3);
+        let written = Encoder::new().unwrap().encode(&line).unwrap();
+        assert_eq!(written.codec, Codec::Zstd(None));
+        let len = line.len() as u64;
+        let mut decoder = Decoder::new().unwrap();
+        assert!(
+            decoder
+                .decode(written.codec, &written.bytes, len - 1, no_dictionary)
+                .is_err()
+        );
+        let read = decoder.decode(written.codec, &written.bytes, len, no_dictionary);
+        assert_eq!(read.unwrap(), line);
+    }
+
+    #[test]
     fn a_failed_load_leaves_no_dictionary_loaded() {
         let mut encoder = Encoder::new().unwrap();
         let line = LINE.repeat(3);

@@ -7,10 +7,10 @@
 #![allow(clippy::missing_panics_doc, reason = "test cases assert")]
 
 use super::{
-    Batch, Bump, Checkpoint, Doc, DocId, DocKey, DocRef, EntryDocs, EntryResolution, Header,
-    IndexRead, IndexWrite, Indexer, KeyRef, Kind, MemoryIndex, Parser, Parsers, Printed, Recovery,
-    RefPrefix, SessionHandle, SessionRow, Skips, Step, SubagentHandle, SubagentRow, Timestamp,
-    Unnamed, Watch,
+    Batch, Bump, Checkpoint, Doc, DocId, DocKey, DocMeta, DocRef, EntryDocs, EntryResolution,
+    Header, IndexRead, IndexWrite, Indexer, KeyRef, Kind, MemoryIndex, Parser, Parsers, Printed,
+    Recovery, RefPrefix, SessionHandle, SessionRow, Skips, Step, SubagentHandle, SubagentRow,
+    Timestamp, Unnamed, Watch,
 };
 use crate::log::conformance::{push, stream};
 use crate::log::{
@@ -31,6 +31,7 @@ macro_rules! index_conformance {
             rewind_inside_a_batch_keeps_its_earlier_entries,
             scan_respects_after_upto_and_limit,
             docs_of_gives_the_docs_of_each_entry_held_as_named,
+            docs_of_reports_each_doc_s_length_and_whether_it_is_truncated,
             texts_of_gives_the_texts_of_an_entry_held_as_named,
             docs_keep_every_field,
             first_copy_of_a_record_wins,
@@ -415,6 +416,34 @@ pub fn docs_of_gives_the_docs_of_each_entry_held_as_named(index: &mut dyn IndexW
             None
         ]
     );
+}
+
+pub fn docs_of_reports_each_doc_s_length_and_whether_it_is_truncated(index: &mut dyn IndexWrite) {
+    reset(index);
+    let docs = [
+        Parsed {
+            truncated: true,
+            ..doc(1, 0, "a", "the start\nthe end")
+        },
+        doc(1, 1, "a", "whole"),
+    ];
+    apply(index, 1, &docs);
+    let mut reference = MemoryIndex::new();
+    reset(&mut reference);
+    apply(&mut reference, 1, &docs);
+    let metas: Vec<DocMeta> = docs
+        .iter()
+        .map(|parsed| parsed.doc(HEADER.topic).meta(&reference).unwrap())
+        .collect();
+    assert_eq!(
+        metas
+            .iter()
+            .map(|meta| (meta.len, meta.truncated))
+            .collect::<Vec<_>>(),
+        [(17, true), (5, false)]
+    );
+    let held = index.docs_of(&[checkpoint(1)]).unwrap();
+    assert_eq!(held[0].as_ref().map(|entry| &entry.docs), Some(&metas));
 }
 
 pub fn texts_of_gives_the_texts_of_an_entry_held_as_named(index: &mut dyn IndexWrite) {

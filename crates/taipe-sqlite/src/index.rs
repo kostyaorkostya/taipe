@@ -1996,13 +1996,27 @@ mod tests {
 
         #[test]
         fn text_of_the_line_ceiling_reads_and_one_byte_more_fails() {
-            for text in [compressible(B_BYTES), "x".repeat(B_BYTES)] {
-                let longer = format!("{text}y");
-                let index = holding(&[&text, &longer]);
-                assert_eq!(read(&index, 1).unwrap(), text);
-                assert!(read(&index, 2).is_err());
-                assert!(meta_len(&index, 2).is_err());
-            }
+            let text = compressible(B_BYTES);
+            let longer = format!("{text}y");
+            let index = holding(&[&text, &longer]);
+            assert_eq!(stored(&index, 2).0, Codec::ZSTD);
+            assert_eq!(read(&index, 1).unwrap(), text);
+            assert!(read(&index, 2).is_err());
+            assert!(meta_len(&index, 2).is_err());
+
+            let text = "x".repeat(B_BYTES);
+            store(&index, 1, Codec::RAW, B, text.as_bytes());
+            store(&index, 2, Codec::RAW, B + 1, format!("{text}y").as_bytes());
+            assert_eq!(read(&index, 1).unwrap(), text);
+            assert!(read(&index, 2).is_err());
+            assert!(meta_len(&index, 2).is_err());
+        }
+
+        #[test]
+        fn a_codec_other_than_raw_or_zstd_fails() {
+            let index = holding(&["four"]);
+            store(&index, 1, 2, 4, b"four");
+            assert!(read(&index, 1).is_err());
         }
 
         #[test]
