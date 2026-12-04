@@ -121,8 +121,9 @@ the position.
 - A parser sees one entry and nothing else; which entries are parsed,
   and how one over the line ceiling is indexed, is decided before it. An
   index's state is therefore a function of the log up to its position,
-  the parsers' version, the line ceiling and the entries skipped, whose placeholder docs it holds, and building it again
-  from LSN 0 with the same skips gives the same docs.
+  the parsers' version, the line ceiling and the entries skipped, whose
+  placeholder docs it holds, and building it again from LSN 0 with the
+  same skips gives the same docs.
 - The index up to an LSN is the same however its entries were batched: a
   parser sees one entry, and copies and tools resolve only against earlier
   docs.

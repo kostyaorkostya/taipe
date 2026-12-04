@@ -309,11 +309,11 @@ rebuilt, and reads logs, which it cannot change. Against a crafted index,
 a process that reads it bounds only what it decodes of a doc's text, by
 its own line ceiling
 ([spec/storage.md](spec/storage.md#index-database)); nothing else it
-reads from an index is bounded. The verifier parses the same input again and writes
-nothing. A worker holds its group's voucher key and connection-key root,
-and the query worker its cursor key, which give it no request it does
-not already run, no answer it does not already make and no cursor it
-does not already seal.
+reads from an index is bounded. The verifier parses the same input again
+and writes nothing. A worker holds its group's voucher key and
+connection-key root, and the query worker its cursor key, which give it
+no request it does not already run, no answer it does not already make
+and no cursor it does not already seal.
 
 ### Hostile content in session logs
 
