@@ -321,7 +321,9 @@ watchdog handles, or the verifier, which passes over the entry it crashed
 on ([spec/index.md](spec/index.md),
 [ADR 0025](decisions/0025-parser-crashes-are-handled-by-the-watchdog.md)).
 A line that does not parse is still searchable, so malformed records
-cannot hide their content. Search carries this text into new sessions, so
+cannot hide their content. An entry stored under a higher line ceiling
+whose kept bytes do not fit the current one is searchable by its two ends
+only, as a stub is. Search carries this text into new sessions, so
 every hit says what produced it.
 
 ### Tampered archive file

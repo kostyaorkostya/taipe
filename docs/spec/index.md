@@ -46,9 +46,11 @@ A doc is one part of a conversation, parsed from one entry. `Doc` in
   no subagent, even when its record names one.
 - `ts` is when the event happened, in Unix milliseconds, when the record
   says.
-- `text` is what a search matches. It is not capped beyond the line
-  ceiling. `truncated` marks text from a stub, which lacks the middle of
-  its line.
+- `text` is what a search matches. It is at most the line ceiling, and
+  not capped below it. `truncated` marks text of a line's two ends, which
+  lacks its middle: a stub's, or that of an entry the indexer does not
+  parse because what it keeps does not fit the line ceiling
+  ([Parsers](#parsers)).
 - A session, subagent, tool or call id longer than 128 bytes
   (`MAX_ID_BYTES`) is cut at a character boundary, for every harness
   alike, so that a doc's ids, and the tool an answer carries, stay small
@@ -94,11 +96,11 @@ rewritten file sends every line again as a new generation. Copies of a
 record are indexed once: the first doc with a given doc key and `n` is
 kept, and later ones are skipped. The doc key (`DocKey`) is
 
-- the agent's id for the record, when it has one;
+- for a doc of a line's two ends, whose id may be in the middle it lacks,
+  the whole line's digest, across the topic;
+- for any other doc, the agent's id for the record, when it has one;
 - for a record without one, its line within its stream: the stream and the
-  line's digest;
-- for a stub, whose id may be in the middle it lacks, the whole line's
-  digest, across the topic.
+  line's digest.
 
 ### Docs do not change
 
@@ -116,8 +118,9 @@ the parser for its harness, and applies a batch: the docs, and a checkpoint
 at every entry the batch covers, all at once. The last checkpoint becomes
 the position.
 
-- A parser sees one entry and nothing else. An index's state is therefore
-  a function of the log up to its position, the parsers' version and the
+- A parser sees one entry and nothing else, and the indexer only the
+  line ceiling besides. An index's state is therefore a function of the
+  log up to its position, the parsers' version, the line ceiling and the
   entries skipped, whose placeholder docs it holds, and building it again
   from LSN 0 with the same skips gives the same docs.
 - The index up to an LSN is the same however its entries were batched: a
@@ -142,19 +145,20 @@ the position.
 
 ### Header and recovery
 
-An index's header holds its topic's id and the parsers' version
-(`VERSION` in `crates/taipe-parsers/src/lib.rs`); its checkpoint at LSN 0
-is the seed derived from that id. An index without a header has position
-LSN 0.
+An index's header holds its topic's id, the parsers' version (`VERSION`
+in `crates/taipe-parsers/src/lib.rs`) and the line ceiling it was built
+under; its checkpoint at LSN 0 is the seed derived from that id. An index
+without a header has position LSN 0.
 
 The index is a database of its own, so a power loss can leave it ahead of
 the log. Before its first step on a topic, and again once another log
 took the place of the one it read, as an unarchive's does
 ([backup.md](backup.md)), the indexer recovers the index against the log:
 
-1. A missing header, another topic's id (another topic's log) or another
-   parsers' version empties the index and starts it over at LSN 0, under a
-   header with the log's topic and the parsers' version.
+1. A missing header, another topic's id (another topic's log), another
+   parsers' version or another line ceiling empties the index and starts
+   it over at LSN 0, under a header with the log's topic, the parsers'
+   version and the line ceiling.
 2. If the log holds the index's position, with that topic chain at that
    LSN, indexing resumes there.
 3. Otherwise the indexer binary-searches the checkpoints for the last one
@@ -164,8 +168,8 @@ took the place of the one it read, as an unarchive's does
    search is sound. The rewind can land inside what was one batch.
 
 A change to what any parser produces bumps the parsers' version, which
-rebuilds every index. Parsers never change the log, so an index can always
-be rebuilt from it.
+rebuilds every index, and so does a change of the line ceiling. Parsers
+never change the log, so an index can always be rebuilt from it.
 
 ## Parsers
 
@@ -184,6 +188,12 @@ it can
 - An entry whose line does not parse is indexed as one `Other` doc of
   its raw text, and so is a stub, whose text is both its ends. A malformed
   record cannot hide its content from search.
+- The indexer does not parse an entry whose kept bytes, with the line
+  break between a stub's ends, are longer than the line ceiling, which
+  only an entry stored under a higher line ceiling can be. Such an entry
+  of a harness that has a parser is one `Other` doc of its first and last
+  bytes, at most the line ceiling in all, marked `truncated` and keyed as
+  a stub; its middle is not searchable.
 - A record that parses but whose message or a block has an unexpected
   shape keeps its id, session and time; the odd part becomes an `Other`
   doc of its strings.
@@ -224,11 +234,11 @@ indexer, which ends in a skip. Its limits:
 - An entry yields at most 256 docs; the strings of the blocks past that
   join the last doc.
 - NUL bytes are left out of a doc's text, and each run of bytes that is
-  not valid UTF-8, such as a character a stub's cut splits, becomes one `?`. A
-  doc's text is therefore never longer than the bytes it is parsed from,
-  but for the line break between a stub's two ends. A line with raw NULs
-  does not parse as JSON, so it becomes one `Other` doc of its raw text
-  without them.
+  not valid UTF-8, such as a character split where two ends are cut from
+  a line, becomes one `?`. A doc's text is therefore never longer than
+  the bytes it is parsed from, but for the line break between two ends. A
+  line with raw NULs does not parse as JSON, so it becomes one `Other` doc
+  of its raw text without them.
 - Duplicate keys and the other points where JSON parsers disagree make a
   record unparseable here even if the agent read it, which only changes
   its kind to `Other`.

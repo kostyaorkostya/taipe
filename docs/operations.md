@@ -48,7 +48,7 @@ and how to turn each on.
 | `ingest.worker.rules` | Redaction rules. Required, since none are built in; `[]` redacts nothing. Format in [spec/log.md](spec/log.md). | required |
 | `ingest.worker.sync` | Time between checks of the registry for topics created or deleted. | `1s` |
 | `ingest.worker.backup_share` | The backup server's part of the ingest worker's time while both it and the ingest front have requests waiting; the front gets the rest ([spec/processes.md](spec/processes.md)). Above 0 and below 1. | 0.5 |
-| `ingest.front.line_ceiling` | The line ceiling, in bytes. A collector sends a line whole up to the ceiling less 256 bytes; longer ones arrive as stubs. At least 4,352 bytes, 4 KiB plus 256. At most 16 MiB less 8 KiB, so that an entry fits a record of a backup. | 1 MiB |
+| `ingest.front.line_ceiling` | The line ceiling, in bytes. A collector sends a line whole up to the ceiling less 256 bytes; longer ones arrive as stubs. At least 4,352 bytes, 4 KiB plus 256. At most 16 MiB less 8 KiB, so that an entry fits a record of a backup. It also bounds the text of an index's doc and what a reader of an index decodes. A change empties every index and builds it again; after a lowering, until a topic's index is rebuilt, a search or a show on it that reads a doc longer than the new ceiling fails. | 1 MiB |
 | `ingest.front.max_in_flight` | Requests of one connection read and not yet answered. | 32 |
 | `ingest.front.memory_budget` | Bytes held for requests in flight on all connections; past it a request is refused as busy. At least two connections' windows of the largest requests, `2 × max_in_flight` of them: the line ceiling plus 4,160 bytes for the longest path and harness name. | 256 MiB |
 | `ingest.front.max_connections` | Connections served at once, not counting those a newer hello fences. As many fenced connections may still be finishing what their ACL server answered before the fencing; one fenced past them is cut short ([spec/wire.md](spec/wire.md)). Also how many sources admitted recently the front serves first ([spec/processes.md](spec/processes.md)). | 4096 |
@@ -423,9 +423,9 @@ Events an operator acts on:
 - from the verifier: a log that does not scrub clean (`the log does not
   scrub clean`, or `cannot scrub the log`), each way an index disagrees
   with its log, an entry a verifier failed parsing, and an index that
-  awaits its rebuild for other parsers. Each index checked is reported as
-  `verified the index`, with how far it was checked and how many findings
-  were reported;
+  awaits its rebuild for other parsers or another line ceiling. Each
+  index checked is reported as `verified the index`, with how far it was
+  checked and how many findings were reported;
 - chaos stopping for the rest of the run because an entry was skipped;
 - a log whose topic the registry has never held, reported as an orphan and
   kept;

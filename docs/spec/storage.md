@@ -182,8 +182,8 @@ exactly one writing process
 ## Index database
 
 - An index can be dropped and rebuilt from its log at any time. Its
-  header holds the topic's id and the parsers' version; a difference in
-  either empties it ([index.md](index.md)).
+  header holds the topic's id, the parsers' version and the line ceiling;
+  a difference in any of them empties it ([index.md](index.md)).
 - It keeps one checkpoint per entry applied.
 - A doc names its session and subagent by their rows' integer ids, and a
   row holds its handle, unique in its table. A rewind checks each session
