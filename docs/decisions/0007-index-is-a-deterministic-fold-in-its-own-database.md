@@ -40,8 +40,9 @@ as one holding another topic's seed was.
 An index is a function of the log up to its position, the parsers'
 version and the line ceiling. A reader of an index bounds what it decodes
 of a doc's text by its own line ceiling, so the indexer keeps every doc
-within it: an entry whose kept bytes do not fit, which only one stored
-under a higher line ceiling can be, is indexed as its two ends
+within it: an entry whose kept bytes do not fit, which only one appended
+under a higher line ceiling can be, here or on a server a restore or an
+unarchive brought it from, is indexed as its two ends
 ([spec/index.md](../spec/index.md#parsers)). The header holds the line
 ceiling, and an index built under another is emptied and built again, as
 one built by other parsers is, so a change of the line ceiling rebuilds

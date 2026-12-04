@@ -768,9 +768,9 @@ reading them and writing nothing
 - A pass scrubs every topic's log. Before the scrub it checks the topic's
   index up to the index's position, one batch at a time, the batch bounded
   as the indexer's is, if the index has a header naming the parsers'
-  version and the line ceiling the verifier runs; one built by other
-  parsers or under another line ceiling waits for the indexer to rebuild
-  it.
+  version the verifier runs and the line ceiling it runs under; one built
+  by other parsers or under another line ceiling waits for the indexer to
+  rebuild it.
 - A checkpoint other than the topic chain the log links there ends the
   check of that index.
 - For each entry of a batch it relinks the topic chain and compares it

@@ -118,10 +118,10 @@ the parser for its harness, and applies a batch: the docs, and a checkpoint
 at every entry the batch covers, all at once. The last checkpoint becomes
 the position.
 
-- A parser sees one entry and nothing else, and the indexer only the
-  line ceiling besides. An index's state is therefore a function of the
-  log up to its position, the parsers' version, the line ceiling and the
-  entries skipped, whose placeholder docs it holds, and building it again
+- A parser sees one entry and nothing else; which entries are parsed,
+  and how one over the line ceiling is indexed, is decided before it. An
+  index's state is therefore a function of the log up to its position,
+  the parsers' version, the line ceiling and the entries skipped, whose placeholder docs it holds, and building it again
   from LSN 0 with the same skips gives the same docs.
 - The index up to an LSN is the same however its entries were batched: a
   parser sees one entry, and copies and tools resolve only against earlier
@@ -186,14 +186,15 @@ it can
   Any other block's text is all its strings but its `type`. The kind comes
   from the role and the block type alone.
 - An entry whose line does not parse is indexed as one `Other` doc of
-  its raw text, and so is a stub, whose text is both its ends. A malformed
-  record cannot hide its content from search.
+  its raw text, and so is a stub, whose text is both its ends. Within the
+  line ceiling, a malformed record cannot hide its content from search.
 - The indexer does not parse an entry whose kept bytes, with the line
   break between a stub's ends, are longer than the line ceiling, which
-  only an entry stored under a higher line ceiling can be. Such an entry
+  only an entry appended under a higher line ceiling can be, including
+  one a restore or an unarchive brought from such a server. Such an entry
   of a harness that has a parser is one `Other` doc of its first and last
-  bytes, at most the line ceiling in all, marked `truncated` and keyed as
-  a stub; its middle is not searchable.
+  bytes with a line break between them, at most the line ceiling in all,
+  marked `truncated` and keyed as a stub; its middle is not searchable.
 - A record that parses but whose message or a block has an unexpected
   shape keeps its id, session and time; the odd part becomes an `Other`
   doc of its strings.

@@ -71,7 +71,7 @@ Redaction stays the append's alone.
 The placeholder is `[RDCTD]`, 7 bytes, shorter than the 8 bytes every
 match is at least, so redaction never lengthens a whole line. An entry an
 append stores within the line ceiling therefore stays within it, and the
-index, which reads no doc longer than the line ceiling, keeps all of its
-text ([spec/index.md](../spec/index.md#parsers)). Under `[REDACTED]`, 10
+indexer, whose docs a reader decodes only up to the line ceiling, keeps
+all of its text ([spec/index.md](../spec/index.md#parsers)). Under `[REDACTED]`, 10
 bytes, a line of short secrets near the ceiling grew past it. The
 placeholder still names no rule.

@@ -116,7 +116,6 @@ _Avoid_: seed for the mask seed
 The bound on what one append may carry, which the server announces to
 the collector. An append counts 256 bytes for each line beside the line's
 own, so a line is stored whole only up to the line ceiling less 256 bytes.
-It also bounds the text of a doc.
 _Avoid_: ceiling alone in a new context, length ceiling, limit, cap, max
 line
 
