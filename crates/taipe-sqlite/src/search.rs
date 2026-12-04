@@ -840,6 +840,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_collapsed_page_fails_on_an_earlier_doc_of_its_session_that_does_not_decode() {
+        let excluding = Query {
+            exclude: vec!["nowhere".to_owned()],
+            order: Order::Newest,
+            ..Query::default()
+        };
+        for query in [excluding, terms(Order::Newest)] {
+            let query = Query {
+                collapse: Some(Collapse::Session),
+                limit: 2,
+                ..query
+            };
+            let whole = mixed();
+            let first = search(&whole, &query).unwrap();
+            let next = Query {
+                after: first.next.clone(),
+                ..query.clone()
+            };
+            let damaged = mixed();
+            undecodable(&damaged, "lsn = 12");
+            assert!(
+                matches!(search(&damaged, &next), Err(SearchError::Storage(_))),
+                "{next:?}"
+            );
+        }
+    }
+
     /// The plan alone checks the interrupt four times for this page: once
     /// as it starts, for each of the two docs it is fed, and for the hit.
     #[test]
