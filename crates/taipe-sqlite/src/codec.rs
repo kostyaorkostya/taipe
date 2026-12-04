@@ -71,6 +71,16 @@ impl Encoder {
         })
     }
 
+    /// Returns an encoder whose frames also carry a checksum of their
+    /// content, which decoding verifies.
+    pub fn checksummed() -> io::Result<Self> {
+        let mut encoder = Self::new()?;
+        encoder
+            .compressor
+            .set_parameter(CParameter::ChecksumFlag(true))?;
+        Ok(encoder)
+    }
+
     pub fn set_dictionary(&mut self, id: DictionaryId, dictionary: &[u8]) -> io::Result<()> {
         self.dictionary = None;
         self.compressor.set_dictionary(Self::LEVEL, dictionary)?;

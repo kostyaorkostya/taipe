@@ -638,7 +638,7 @@ proptest! {
     #[test]
     fn sqlite_index_matches_memory_index(ops in prop::collection::vec(index_op(), 0..30)) {
         let mut memory = MemoryIndex::new();
-        let mut sqlite = SqliteIndex::open_in_memory().unwrap();
+        let mut sqlite = SqliteIndex::open_in_memory(1 << 20).unwrap();
         let mut applied = Vec::new();
         run_index(&mut memory, &IndexOp::Reset(1), &mut Vec::new());
         run_index(&mut sqlite, &IndexOp::Reset(1), &mut applied);
@@ -649,7 +649,7 @@ proptest! {
             prop_assert_eq!(&state.4, &Unnamed::default(), "{:?}", op);
             prop_assert_eq!(index_state(&memory), state, "{:?}", op);
         }
-        let mut rebuilt = SqliteIndex::open_in_memory().unwrap();
+        let mut rebuilt = SqliteIndex::open_in_memory(1 << 20).unwrap();
         rebuilt.reset(sqlite.header().unwrap().unwrap()).unwrap();
         let position = sqlite.position().unwrap().lsn.0;
         if position > 0 {

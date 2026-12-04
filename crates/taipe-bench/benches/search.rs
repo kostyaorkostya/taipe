@@ -62,7 +62,7 @@ static INDEXED: LazyLock<Indexed> = LazyLock::new(|| {
     let index = dir.path().join("topic.index.sqlite");
     corpus.load(&mut SqliteLog::create(&log, TopicId([1; 16])).unwrap());
     let reader = SqliteReader::open(&log).unwrap();
-    let mut writer = SqliteIndex::open(&index).unwrap();
+    let mut writer = SqliteIndex::open(&index, 1 << 20).unwrap();
     let parsers = taipe_parsers::parsers(1 << 20);
     taipe_bench::reset(&parsers, &reader, &mut writer);
     let docs = taipe_bench::index_all(&parsers, &reader, &mut writer);
@@ -140,7 +140,7 @@ fn main() {
 }
 
 fn reader() -> SqliteIndexReader {
-    SqliteIndexReader::open(&INDEXED.index).unwrap()
+    SqliteIndexReader::open(&INDEXED.index, 1 << 20).unwrap()
 }
 
 fn terms(name: &str) -> Vec<String> {

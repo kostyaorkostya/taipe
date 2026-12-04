@@ -1,26 +1,29 @@
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::ffi::c_int;
 use std::mem::DropGuard;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use rusqlite::types::FromSqlError;
 use rusqlite::{Row, named_params};
 use taipe_core::index::{
-    Bump, Checkpoint, Doc, DocId, Printed, SessionHandle, Timestamp, match_expression,
+    Bump, Checkpoint, Doc, DocId, Kind, Printed, SessionHandle, Timestamp, match_expression,
 };
 use taipe_core::log::{Lsn, StorageError};
 use taipe_core::search::backend::{Chosen, DocView, Plan, Scratch};
 use taipe_core::search::{CursorSeal, Interrupt, Order, Page, Query, Search, SearchError, TimeKey};
 
+use crate::codec::Decoder;
 use crate::error::Error;
-use crate::index::{IndexDb, KindCode, chain_key, doc, doc_columns, handles, time_key};
+use crate::index::{IndexDb, KindCode, chain_key, doc_columns, handles, text_columns, time_key};
 use crate::sql::{RowExt, bound};
 use crate::wal::StorageFailure;
 
 /// The columns [`view`] reads, from `docs` joined by [`handles`].
 macro_rules! view_columns {
     () => {
-        "docs.lsn, docs.n, ts, sessions.handle AS session, kind, tool, docs.text"
+        concat!(
+            "docs.lsn, docs.n, ts, sessions.handle AS session, kind, tool, ",
+            text_columns!()
+        )
     };
 }
 
@@ -98,11 +101,19 @@ impl Search for IndexDb {
 impl IndexDb {
     /// Reads the index over `conn`, whose statements ask the [`Interrupt`] of
     /// the search running them, if any.
-    pub(crate) fn new(mut conn: rusqlite::Connection) -> crate::error::Result<Self> {
+    pub(crate) fn new(
+        mut conn: rusqlite::Connection,
+        line_ceiling: u64,
+    ) -> crate::error::Result<Self> {
         let interrupt = Arc::new(Mutex::new(Interrupt::NEVER));
         let watched = Arc::clone(&interrupt);
         conn.progress_handler(PROGRESS_OPS, Some(move || lock(&watched).interrupted()))?;
-        Ok(Self { conn, interrupt })
+        Ok(Self {
+            conn,
+            interrupt,
+            line_ceiling,
+            decoder: RefCell::new(Decoder::new()?),
+        })
     }
 
     /// Runs `search` with SQLite's statements stopping too once `interrupt`
@@ -136,10 +147,17 @@ impl IndexDb {
         let mut ranked = plan.ranked(bump);
         let mut stmt = self.conn.prepare_cached(RELEVANCE).map_err(storage)?;
         let mut rows = stmt
-            .query(named_params! { ":terms": terms, ":at": bound(plan.at().0) })
+            .query(named_params! {
+                ":terms": terms,
+                ":at": bound(plan.at().0),
+                ":bound": bound(self.line_ceiling),
+            })
             .map_err(storage)?;
         while let Some(row) = rows.next().map_err(storage)? {
-            if ranked.push(&view(row).map_err(storage)?)?.is_break() {
+            if ranked
+                .push(&view(self, row).map_err(storage)?.view())?
+                .is_break()
+            {
                 break;
             }
         }
@@ -152,10 +170,14 @@ impl IndexDb {
             .prepare_cached(HIT)
             .and_then(|mut stmt| {
                 stmt.query_row(
-                    named_params! { ":lsn": bound(id.lsn.0), ":n": id.n },
+                    named_params! {
+                        ":lsn": bound(id.lsn.0),
+                        ":n": id.n,
+                        ":bound": bound(self.line_ceiling),
+                    },
                     |row| {
                         Ok((
-                            doc(row)?,
+                            self.doc(row)?,
                             row.digest("topic_chain")?,
                             row.get::<_, bool>("crowded")?,
                         ))
@@ -247,9 +269,10 @@ impl<'a> Walk<'a> {
         let mut rows = stmt.query(&params[..]).map_err(storage)?;
         while let Some(row) = rows.next().map_err(storage)? {
             let flow = match select {
-                Select::Views => timeline.push(&view(row).map_err(storage)?, |session| {
-                    self.shown_earlier(session)
-                })?,
+                Select::Views => timeline
+                    .push(&view(self.db, row).map_err(storage)?.view(), |session| {
+                        self.shown_earlier(session)
+                    })?,
                 Select::CandidateIds => {
                     let id: i64 = row.get(0).map_err(storage)?;
                     self.by_id(id, |view| {
@@ -291,7 +314,9 @@ impl<'a> Walk<'a> {
         while let Some(row) = rows.next().map_err(storage)? {
             self.plan.interrupt().check()?;
             if self.is_candidate(row)?
-                && self.plan.admits(&view(row).map_err(storage)?, &mut scratch)
+                && self
+                    .plan
+                    .admits(&view(self.db, row).map_err(storage)?.view(), &mut scratch)
             {
                 return Ok(true);
             }
@@ -324,12 +349,17 @@ impl<'a> Walk<'a> {
         visit: impl FnOnce(&DocView<'_>) -> Result<T, SearchError>,
     ) -> Result<T, SearchError> {
         let mut stmt = self.db.conn.prepare_cached(BY_ID).map_err(storage)?;
-        let mut rows = stmt.query(named_params! { ":id": id }).map_err(storage)?;
+        let mut rows = stmt
+            .query(named_params! {
+                ":id": id,
+                ":bound": bound(self.db.line_ceiling),
+            })
+            .map_err(storage)?;
         let row = rows
             .next()
             .map_err(storage)?
             .ok_or_else(|| storage(rusqlite::Error::QueryReturnedNoRows))?;
-        visit(&view(row).map_err(storage)?)
+        visit(&view(self.db, row).map_err(storage)?.view())
     }
 
     fn params<'p>(
@@ -344,8 +374,10 @@ impl<'a> Walk<'a> {
             (":lsn", Box::new(bound(from.doc.lsn.0))),
             (":n", Box::new(from.doc.n)),
         ];
-        if let (Select::CandidateIds, Some(terms)) = (select, self.terms) {
-            params.push((":terms", Box::new(terms)));
+        match (select, self.terms) {
+            (Select::CandidateIds, Some(terms)) => params.push((":terms", Box::new(terms))),
+            (Select::CandidateIds, None) => {}
+            (Select::Views, _) => params.push((":bound", Box::new(bound(self.db.line_ceiling)))),
         }
         if let Some(session) = session {
             params.push((":session", Box::new(session)));
@@ -406,12 +438,32 @@ fn walk_sql(direction: Direction, inclusive: bool, select: Select, session: bool
     )
 }
 
-/// Reads the [`view_columns`] of a row, borrowing its text.
-fn view<'r>(row: &'r Row<'_>) -> rusqlite::Result<DocView<'r>> {
-    let text = |column: &str| -> rusqlite::Result<Option<&'r str>> {
-        Ok(row.get_ref(column)?.as_str_or_null()?)
-    };
-    Ok(DocView {
+/// A [`DocView`] read from a row: its text decoded, its tool borrowed.
+struct Viewed<'r> {
+    id: DocId,
+    ts: Option<Timestamp>,
+    session: Option<SessionHandle>,
+    kind: Kind,
+    tool: Option<&'r str>,
+    text: String,
+}
+
+impl Viewed<'_> {
+    fn view(&self) -> DocView<'_> {
+        DocView {
+            id: self.id,
+            ts: self.ts,
+            session: self.session,
+            kind: self.kind,
+            tool: self.tool,
+            text: &self.text,
+        }
+    }
+}
+
+/// Reads the [`view_columns`] of a row of `db`.
+fn view<'r>(db: &IndexDb, row: &'r Row<'_>) -> rusqlite::Result<Viewed<'r>> {
+    Ok(Viewed {
         id: DocId {
             lsn: Lsn(row.get("lsn")?),
             n: row.get("n")?,
@@ -421,8 +473,8 @@ fn view<'r>(row: &'r Row<'_>) -> rusqlite::Result<DocView<'r>> {
             .get::<_, Option<[u8; 16]>>("session")?
             .map(SessionHandle),
         kind: row.get::<_, KindCode>("kind")?.0,
-        tool: text("tool")?,
-        text: text("text")?.ok_or(FromSqlError::InvalidType)?,
+        tool: row.get_ref("tool")?.as_str_or_null()?,
+        text: db.text(row)?,
     })
 }
 
@@ -478,7 +530,7 @@ mod tests {
 
     #[test]
     fn statements_reading_a_doc_or_a_session_seek_their_keys() {
-        let index = SqliteIndex::open_in_memory().unwrap();
+        let index = SqliteIndex::open_in_memory(1 << 20).unwrap();
         for (sql, seeks) in [
             (
                 BY_ID,
@@ -509,7 +561,7 @@ mod tests {
 
     #[test]
     fn search_statements_seek_their_indexes() {
-        let index = SqliteIndex::open_in_memory().unwrap();
+        let index = SqliteIndex::open_in_memory(1 << 20).unwrap();
         let relevance = plan(&index, RELEVANCE);
         assert!(relevance.starts_with("SCAN docs_fts"), "{relevance}");
         assert!(!relevance.contains("TEMP B-TREE"), "{relevance}");
@@ -538,7 +590,7 @@ mod tests {
     }
 
     fn timeline(docs: u64) -> SqliteIndex {
-        let mut index = SqliteIndex::open_in_memory().unwrap();
+        let mut index = SqliteIndex::open_in_memory(1 << 20).unwrap();
         index.reset(HEADER).unwrap();
         let docs: Vec<Parsed> = (1..=docs)
             .map(|lsn| Parsed {
@@ -633,7 +685,7 @@ mod tests {
 
     #[test]
     fn a_statement_the_interrupt_stops_fails_as_interrupted() {
-        let index = SqliteIndex::open_in_memory().unwrap();
+        let index = SqliteIndex::open_in_memory(1 << 20).unwrap();
         let (interrupt, asked) = interrupt_after(2);
         let mut code = None;
         let stopped = index.db.interruptible(&interrupt, || {

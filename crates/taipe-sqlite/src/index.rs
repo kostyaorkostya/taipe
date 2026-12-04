@@ -4,6 +4,9 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use std::cell::RefCell;
+use std::io;
+
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, Type, ValueRef};
 use rusqlite::{
     Connection, OptionalExtension, Row, Transaction, TransactionBehavior, named_params,
@@ -18,6 +21,7 @@ use taipe_core::log::{Digest, IdentityId, Lsn, StorageError, StreamId, TopicId};
 use taipe_core::search::{CursorSeal, Interrupt, Page, Query, Search, SearchError};
 
 use crate::checkpoint::{self, CheckpointMode, WalCheckpoint};
+use crate::codec::{Codec, Decoder, Encoder};
 use crate::error::Result;
 use crate::schema::Schema;
 use crate::sql::{RowExt, bound};
@@ -37,11 +41,26 @@ macro_rules! time_key {
 }
 pub(crate) use time_key;
 
-/// The columns [`doc`] reads a row of `docs` from, joined by [`handles`].
+/// The columns [`IndexDb::text`] reads a doc's text from. `bytes` is
+/// selected only within `:bound`, which every statement using them binds to
+/// the reader's line ceiling, so that SQLite never loads a longer blob.
+macro_rules! text_columns {
+    () => {
+        "docs.codec, docs.len, octet_length(docs.bytes) AS stored,
+         CASE WHEN octet_length(docs.bytes) <= :bound THEN docs.bytes END AS bytes"
+    };
+}
+pub(crate) use text_columns;
+
+/// The columns [`IndexDb::doc`] reads a row of `docs` from, joined by
+/// [`handles`].
 macro_rules! doc_columns {
     () => {
-        "docs.lsn, docs.n, key_kind, key, ts, sessions.handle AS session,
-         subagents.handle AS subagent, kind, tool, call, docs.text, truncated"
+        concat!(
+            "docs.lsn, docs.n, key_kind, key, ts, sessions.handle AS session,
+             subagents.handle AS subagent, kind, tool, call, truncated, ",
+            text_columns!()
+        )
     };
 }
 pub(crate) use doc_columns;
@@ -134,8 +153,10 @@ CREATE TABLE docs (
     kind INTEGER NOT NULL,
     tool TEXT,
     call TEXT,
-    text TEXT NOT NULL,
     truncated INTEGER NOT NULL,
+    codec INTEGER NOT NULL,
+    len INTEGER NOT NULL,
+    bytes BLOB NOT NULL,
     UNIQUE (lsn, n),
     UNIQUE (key_kind, key, n)
 ) STRICT;
@@ -167,24 +188,29 @@ CREATE VIRTUAL TABLE docs_fts USING fts5 (
 /// apart from the topic's log database.
 pub struct SqliteIndex {
     pub(crate) db: IndexDb,
+    encoder: Encoder,
 }
 
 impl SqliteIndex {
-    /// Opens the index database at `path`, creating it if needed.
+    /// Opens the index database at `path`, creating it if needed, to read
+    /// no doc's text longer than `line_ceiling`.
     ///
     /// # Errors
     ///
     /// Returns [`StorageError`] if the database cannot be opened, is not in
     /// WAL mode afterwards, or has another schema version.
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
-        Ok(Self {
-            db: IndexDb::new(SCHEMA.open(path.as_ref())?)?,
-        })
+    pub fn open(path: impl AsRef<Path>, line_ceiling: u64) -> Result<Self, StorageError> {
+        Self::with(SCHEMA.open(path.as_ref())?, line_ceiling)
     }
 
-    pub fn open_in_memory() -> Result<Self, StorageError> {
+    pub fn open_in_memory(line_ceiling: u64) -> Result<Self, StorageError> {
+        Self::with(SCHEMA.create_in_memory(|_| Ok(()))?, line_ceiling)
+    }
+
+    fn with(conn: Connection, line_ceiling: u64) -> Result<Self, StorageError> {
         Ok(Self {
-            db: IndexDb::new(SCHEMA.create_in_memory(|_| Ok(()))?)?,
+            db: IndexDb::new(conn, line_ceiling)?,
+            encoder: Encoder::checksummed().map_err(crate::error::Error::from)?,
         })
     }
 
@@ -204,15 +230,18 @@ pub struct SqliteIndexReader {
 }
 
 impl SqliteIndexReader {
+    /// Opens the index at `path` to read no doc's text longer than
+    /// `line_ceiling`.
+    ///
     /// # Errors
     ///
     /// Returns [`StorageError`] if the database does not exist, cannot be
     /// opened, or has a schema other than the current one.
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+    pub fn open(path: impl AsRef<Path>, line_ceiling: u64) -> Result<Self, StorageError> {
         let path = path.as_ref();
         retry_recovery(|| {
             Ok(Self {
-                db: IndexDb::new(SCHEMA.open_read_only(path)?)?,
+                db: IndexDb::new(SCHEMA.open_read_only(path)?, line_ceiling)?,
             })
         })
     }
@@ -316,6 +345,9 @@ impl Search for SqliteIndexReader {
 pub(crate) struct IndexDb {
     pub(crate) conn: Connection,
     pub(crate) interrupt: Arc<Mutex<Interrupt>>,
+    /// The reader's line ceiling, past which no doc's text is read.
+    pub(crate) line_ceiling: u64,
+    pub(crate) decoder: RefCell<Decoder>,
 }
 
 impl IndexDb {
@@ -353,8 +385,9 @@ impl IndexDb {
                 ":n": n,
                 ":upto": bound(upto.0),
                 ":limit": bound(limit),
+                ":bound": bound(self.line_ceiling),
             },
-            doc,
+            |row| self.doc(row),
         )?;
         Ok(docs.collect::<rusqlite::Result<_>>()?)
     }
@@ -377,18 +410,22 @@ impl IndexDb {
     fn doc_metas(&self, lsn: Lsn) -> Result<Vec<DocMeta>> {
         let mut stmt = self.conn.prepare_cached(concat!(
             "SELECT docs.lsn, docs.n, ts, sessions.handle AS session,
-                    subagents.handle AS subagent, kind, tool, call,
-                    octet_length(docs.text) AS len
+                    subagents.handle AS subagent, kind, tool, call, docs.len
              FROM docs",
             handles!(),
             "WHERE docs.lsn = :lsn
              ORDER BY docs.n"
         ))?;
         let rows = stmt.query_map(named_params! { ":lsn": bound(lsn.0) }, |row| {
+            let len: u64 = row.get("len")?;
+            if len > self.line_ceiling {
+                return Err(TextError::Length(len).at(row, "len"));
+            }
+            let meta = doc_meta(row)?;
             Ok((
                 row.get::<_, Option<[u8; 16]>>("session")?,
                 row.get::<_, Option<[u8; 16]>>("subagent")?,
-                doc_meta(row)?,
+                meta,
             ))
         })?;
         rows.map(|row| {
@@ -476,10 +513,13 @@ impl IndexDb {
     }
 
     fn newest_doc(&self, session: SessionHandle) -> Result<Doc> {
-        Ok(self
-            .conn
-            .prepare_cached(NEWEST_OF)?
-            .query_row(named_params! { ":session": session.0 }, doc)?)
+        Ok(self.conn.prepare_cached(NEWEST_OF)?.query_row(
+            named_params! {
+                ":session": session.0,
+                ":bound": bound(self.line_ceiling),
+            },
+            |row| self.doc(row),
+        )?)
     }
 
     fn session_row(&self, handle: SessionHandle) -> Result<Option<SessionRow>> {
@@ -529,20 +569,116 @@ impl IndexDb {
     }
 
     fn texts(&self, lsn: Lsn, docs: Range<u32>) -> Result<Vec<String>> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT text FROM docs
+        let mut stmt = self.conn.prepare_cached(concat!(
+            "SELECT ",
+            text_columns!(),
+            " FROM docs
              WHERE lsn = :lsn AND n >= :start AND n < :end
-             ORDER BY n",
-        )?;
+             ORDER BY n"
+        ))?;
         let texts = stmt.query_map(
             named_params! {
                 ":lsn": bound(lsn.0),
                 ":start": docs.start,
                 ":end": docs.end,
+                ":bound": bound(self.line_ceiling),
             },
-            |row| row.get("text"),
+            |row| self.text(row),
         )?;
         Ok(texts.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Reads a doc's text from the [`text_columns`] of `row`. Fails the
+    /// row if its stored length or bytes are past the line ceiling, or if
+    /// the bytes are not exactly that length of UTF-8 once decoded.
+    pub(crate) fn text(&self, row: &Row<'_>) -> rusqlite::Result<String> {
+        let len: u64 = row.get("len")?;
+        let stored: u64 = row.get("stored")?;
+        if len > self.line_ceiling {
+            return Err(TextError::Length(len).at(row, "len"));
+        }
+        if stored > self.line_ceiling {
+            return Err(TextError::Stored(stored).at(row, "bytes"));
+        }
+        let bytes = row.get_ref("bytes")?.as_blob()?;
+        let decoded = match row.get::<_, i64>("codec")? {
+            Codec::RAW => bytes.to_vec(),
+            Codec::ZSTD => self
+                .decoder
+                .borrow_mut()
+                .decode(Codec::Zstd(None), bytes, len, |_| {
+                    Err(io::ErrorKind::InvalidData.into())
+                })
+                .map_err(|error| TextError::Frame(error).at(row, "bytes"))?
+                .into(),
+            code => {
+                return Err(rusqlite::Error::IntegralValueOutOfRange(
+                    row.as_ref().column_index("codec")?,
+                    code,
+                ));
+            }
+        };
+        if decoded.len() as u64 != len {
+            return Err(TextError::Decoded(decoded.len()).at(row, "bytes"));
+        }
+        String::from_utf8(decoded).map_err(|error| TextError::Utf8(error).at(row, "bytes"))
+    }
+
+    /// Reads a row of `docs` from the [`doc_columns`] of `row`.
+    pub(crate) fn doc(&self, row: &Row<'_>) -> rusqlite::Result<Doc> {
+        let key_column = row.as_ref().column_index("key")?;
+        let key = StoredKey {
+            kind: row.get("key_kind")?,
+            bytes: Cow::Owned(row.get(key_column)?),
+        };
+        Ok(Doc {
+            id: DocId {
+                lsn: Lsn(row.get("lsn")?),
+                n: row.get("n")?,
+            },
+            key: key.try_into().map_err(|error: FromSqlError| {
+                rusqlite::Error::FromSqlConversionFailure(key_column, Type::Blob, error.into())
+            })?,
+            ts: row.get::<_, Option<i64>>("ts")?.map(Timestamp),
+            session: row
+                .get::<_, Option<[u8; 16]>>("session")?
+                .map(SessionHandle),
+            subagent: row
+                .get::<_, Option<[u8; 16]>>("subagent")?
+                .map(SubagentHandle),
+            kind: row.get::<_, KindCode>("kind")?.0,
+            tool: row.get("tool")?,
+            call: row.get("call")?,
+            text: self.text(row)?,
+            truncated: row.get("truncated")?,
+        })
+    }
+}
+
+/// Why a doc's stored text does not read back.
+#[derive(Debug, thiserror::Error)]
+enum TextError {
+    #[error("a stored length of {0} bytes is past the line ceiling")]
+    Length(u64),
+    #[error("{0} stored bytes are past the line ceiling")]
+    Stored(u64),
+    #[error("the text does not decode: {0}")]
+    Frame(io::Error),
+    #[error("the text decodes to {0} bytes, not its stored length")]
+    Decoded(usize),
+    #[error("the text is not UTF-8: {0}")]
+    Utf8(std::string::FromUtf8Error),
+}
+
+impl TextError {
+    /// Returns the error as the failure of `row`'s `column`.
+    fn at(self, row: &Row<'_>, column: &str) -> rusqlite::Error {
+        match row.as_ref().column_index(column) {
+            Ok(index) => {
+                rusqlite::Error::FromSqlConversionFailure(index, Type::Blob, Box::new(self))
+            }
+            Err(error) => error,
+        }
     }
 }
 
@@ -895,7 +1031,7 @@ impl IndexWrite for SqliteIndex {
 
     fn apply(&mut self, batch: Batch<'_>) -> Result<(), StorageError> {
         let tx = IndexTx::begin(&mut self.db.conn)?;
-        tx.apply(&batch)?;
+        tx.apply(&batch, &mut self.encoder)?;
         Ok(tx.commit()?)
     }
 
@@ -995,12 +1131,12 @@ impl<'c> IndexTx<'c> {
         Ok(())
     }
 
-    fn apply(&self, batch: &Batch<'_>) -> Result<()> {
+    fn apply(&self, batch: &Batch<'_>, encoder: &mut Encoder) -> Result<()> {
         let topic = self.topic()?.expect("apply before reset");
         let position = self.0.checkpoint_at_or_before(Lsn::MAX)?.lsn;
         batch.assert_follows(position);
         for doc in &batch.docs {
-            self.insert(topic, doc)?;
+            self.insert(topic, doc, encoder)?;
         }
         let mut insert = self.0.prepare_cached(
             "INSERT INTO checkpoints (lsn, topic_chain) VALUES (:lsn, :topic_chain)",
@@ -1099,7 +1235,9 @@ impl<'c> IndexTx<'c> {
             )?)
     }
 
-    fn insert(&self, topic: TopicId, doc: &DocRef<'_>) -> Result<()> {
+    /// Stores `doc` with its text compressed, or raw if that is no
+    /// smaller, and gives the full-text table its plain text.
+    fn insert(&self, topic: TopicId, doc: &DocRef<'_>, encoder: &mut Encoder) -> Result<()> {
         if self.0.stored_copy(doc.key, doc.id.n)?.is_some() {
             return Ok(());
         }
@@ -1121,6 +1259,7 @@ impl<'c> IndexTx<'c> {
             }
             _ => doc.tool,
         };
+        let text = encoder.encode(doc.text.as_bytes())?;
         let rows = doc.rows(topic);
         let session = rows
             .session
@@ -1134,9 +1273,9 @@ impl<'c> IndexTx<'c> {
             .0
             .prepare_cached(
                 "INSERT INTO docs (lsn, n, key_kind, key, ts, session, subagent, kind, tool,
-                                   call, text, truncated)
+                                   call, truncated, codec, len, bytes)
                  VALUES (:lsn, :n, :key_kind, :key, :ts, :session, :subagent, :kind, :tool,
-                         :call, :text, :truncated)
+                         :call, :truncated, :codec, :len, :bytes)
                  RETURNING id",
             )?
             .query_row(
@@ -1151,8 +1290,10 @@ impl<'c> IndexTx<'c> {
                     ":kind": KindCode(doc.kind),
                     ":tool": tool,
                     ":call": doc.call,
-                    ":text": doc.text,
                     ":truncated": doc.truncated,
+                    ":codec": text.codec,
+                    ":len": doc.text.len(),
+                    ":bytes": text.bytes,
                 },
                 |row| row.get("id"),
             )?;
@@ -1177,35 +1318,6 @@ fn doc_meta(row: &Row<'_>) -> rusqlite::Result<DocMeta> {
         tool: row.get("tool")?,
         call: row.get("call")?,
         len: row.get("len")?,
-    })
-}
-
-pub(crate) fn doc(row: &Row<'_>) -> rusqlite::Result<Doc> {
-    let key_column = row.as_ref().column_index("key")?;
-    let key = StoredKey {
-        kind: row.get("key_kind")?,
-        bytes: Cow::Owned(row.get(key_column)?),
-    };
-    Ok(Doc {
-        id: DocId {
-            lsn: Lsn(row.get("lsn")?),
-            n: row.get("n")?,
-        },
-        key: key.try_into().map_err(|error: FromSqlError| {
-            rusqlite::Error::FromSqlConversionFailure(key_column, Type::Blob, error.into())
-        })?,
-        ts: row.get::<_, Option<i64>>("ts")?.map(Timestamp),
-        session: row
-            .get::<_, Option<[u8; 16]>>("session")?
-            .map(SessionHandle),
-        subagent: row
-            .get::<_, Option<[u8; 16]>>("subagent")?
-            .map(SubagentHandle),
-        kind: row.get::<_, KindCode>("kind")?.0,
-        tool: row.get("tool")?,
-        call: row.get("call")?,
-        text: row.get("text")?,
-        truncated: row.get("truncated")?,
     })
 }
 
@@ -1328,7 +1440,7 @@ mod tests {
     }
 
     fn in_memory() -> SqliteIndex {
-        SqliteIndex::open_in_memory().unwrap()
+        SqliteIndex::open_in_memory(1 << 20).unwrap()
     }
 
     fn ids(index: &SqliteIndex, sql: &str, term: &str) -> BTreeSet<i64> {
@@ -1371,9 +1483,12 @@ mod tests {
         let docs: Vec<(i64, String)> = index
             .db
             .conn
-            .prepare("SELECT id, text FROM docs")
+            .prepare(concat!("SELECT id, ", text_columns!(), " FROM docs"))
             .unwrap()
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .query_map(
+                rusqlite::named_params! { ":bound": index.db.line_ceiling },
+                |row| Ok((row.get("id")?, index.db.text(row)?)),
+            )
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
@@ -1462,7 +1577,7 @@ mod tests {
                 "docs_calls",
             ),
             (
-                "SELECT text FROM docs WHERE (lsn, n) > (1, 0) AND lsn <= 9 ORDER BY lsn, n LIMIT 5",
+                "SELECT bytes FROM docs WHERE (lsn, n) > (1, 0) AND lsn <= 9 ORDER BY lsn, n LIMIT 5",
                 "sqlite_autoindex_docs_1",
             ),
             (
@@ -1629,14 +1744,14 @@ mod tests {
     fn reader_sees_what_the_writer_applied() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("topic.index.sqlite");
-        let mut index = SqliteIndex::open(&path).unwrap();
+        let mut index = SqliteIndex::open(&path, 1 << 20).unwrap();
         index.reset(HEADER).unwrap();
         apply(
             &mut index,
             2,
             vec![doc(1, 0, "a", "one"), doc(2, 0, "b", "two")],
         );
-        let reader = SqliteIndexReader::open(&path).unwrap();
+        let reader = SqliteIndexReader::open(&path, 1 << 20).unwrap();
         let same = |reader: &SqliteIndexReader, index: &SqliteIndex| {
             assert_eq!(reader.header().unwrap(), index.header().unwrap());
             assert_eq!(reader.position().unwrap(), index.position().unwrap());
@@ -1676,7 +1791,7 @@ mod tests {
     fn reader_refuses_a_missing_database() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("absent.index.sqlite");
-        assert!(SqliteIndexReader::open(&path).is_err());
+        assert!(SqliteIndexReader::open(&path, 1 << 20).is_err());
         assert!(!path.exists());
     }
 
@@ -1684,8 +1799,11 @@ mod tests {
     fn reader_connection_rejects_writes() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("topic.index.sqlite");
-        SqliteIndex::open(&path).unwrap().reset(HEADER).unwrap();
-        let reader = SqliteIndexReader::open(&path).unwrap();
+        SqliteIndex::open(&path, 1 << 20)
+            .unwrap()
+            .reset(HEADER)
+            .unwrap();
+        let reader = SqliteIndexReader::open(&path, 1 << 20).unwrap();
         assert!(reader.db.conn.execute("DELETE FROM header", []).is_err());
     }
 
@@ -1693,7 +1811,7 @@ mod tests {
     fn reopened_file_keeps_the_index() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("topic.index.sqlite");
-        let mut index = SqliteIndex::open(&path).unwrap();
+        let mut index = SqliteIndex::open(&path, 1 << 20).unwrap();
         index.reset(HEADER).unwrap();
         apply(
             &mut index,
@@ -1704,7 +1822,7 @@ mod tests {
         let docs = index.scan(None, Lsn::MAX, usize::MAX).unwrap();
         drop(index);
 
-        let index = SqliteIndex::open(&path).unwrap();
+        let index = SqliteIndex::open(&path, 1 << 20).unwrap();
         assert_eq!(index.header().unwrap(), Some(HEADER));
         assert_eq!(index.position().unwrap(), position);
         assert_eq!(index.scan(None, Lsn::MAX, usize::MAX).unwrap(), docs);
@@ -1760,7 +1878,7 @@ mod tests {
         };
         let run = |indexer: &Indexer| -> Vec<String> {
             let reader = SqliteReader::open(&log_path).unwrap();
-            let mut index = SqliteIndex::open(&index_path).unwrap();
+            let mut index = SqliteIndex::open(&index_path, 1 << 20).unwrap();
             indexer.recover(&reader, &mut index).unwrap();
             while let Step::Indexed(_) = indexer.step(&reader, &mut index, Watch::NONE).unwrap() {}
             index
@@ -1774,12 +1892,214 @@ mod tests {
         assert_eq!(run(&indexer()), ["one", "two", "one", "three"]);
         append(&mut log, "a", &["four"]);
         let reader = SqliteReader::open(&log_path).unwrap();
-        let mut index = SqliteIndex::open(&index_path).unwrap();
+        let mut index = SqliteIndex::open(&index_path, 1 << 20).unwrap();
         assert_eq!(
             indexer().recover(&reader, &mut index).unwrap(),
             Recovery::Resumed(Lsn(4))
         );
         drop(index);
         assert_eq!(run(&indexer()), ["one", "two", "one", "three", "four"]);
+    }
+
+    mod text {
+        use rusqlite::named_params;
+        use taipe_core::index::conformance::{HEADER, apply, doc};
+        use taipe_core::index::{IndexRead, IndexWrite};
+        use taipe_core::log::{Lsn, StorageError};
+
+        use super::super::{Codec, Encoder, SqliteIndex};
+
+        const B: u64 = 4352;
+        const B_BYTES: usize = 4352;
+
+        /// Text that compresses, `len` bytes long.
+        fn compressible(len: usize) -> String {
+            "the same words again ".repeat(400)[..len].to_owned()
+        }
+
+        /// Returns an index under the line ceiling `B` holding `texts` as
+        /// docs 1, 2 and so on, each of its own entry.
+        fn holding(texts: &[&str]) -> SqliteIndex {
+            let mut index = SqliteIndex::open_in_memory(B).unwrap();
+            index.reset(HEADER).unwrap();
+            let docs: Vec<_> = (1..)
+                .zip(texts)
+                .map(|(lsn, text)| doc(lsn, 0, &format!("k{lsn}"), text))
+                .collect();
+            apply(&mut index, texts.len() as u64, docs);
+            index
+        }
+
+        fn read(index: &SqliteIndex, lsn: u64) -> Result<String, StorageError> {
+            let entry = index.checkpoint_at_or_before(Lsn(lsn)).unwrap();
+            let texts = index.texts_of(entry, 0..1)?.unwrap();
+            let scanned = index.scan(None, Lsn(lsn), usize::MAX)?;
+            assert_eq!(scanned.last().unwrap().text, texts[0]);
+            Ok(texts[0].clone())
+        }
+
+        fn meta_len(index: &SqliteIndex, lsn: u64) -> Result<usize, StorageError> {
+            let entry = index.checkpoint_at_or_before(Lsn(lsn)).unwrap();
+            Ok(index.docs_of(&[entry])?[0].as_ref().unwrap().docs[0].len)
+        }
+
+        fn stored(index: &SqliteIndex, lsn: u64) -> (i64, u64, Vec<u8>) {
+            index
+                .db
+                .conn
+                .query_row(
+                    "SELECT codec, len, bytes FROM docs WHERE lsn = ?1",
+                    [lsn],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap()
+        }
+
+        fn store(index: &SqliteIndex, lsn: u64, codec: i64, len: u64, bytes: &[u8]) {
+            index
+                .db
+                .conn
+                .execute(
+                    "UPDATE docs SET codec = ?2, len = ?3, bytes = ?4 WHERE lsn = ?1",
+                    rusqlite::params![lsn, codec, len, bytes],
+                )
+                .unwrap();
+        }
+
+        fn frame(text: &[u8]) -> Vec<u8> {
+            let encoded = Encoder::checksummed().unwrap().encode(text).unwrap();
+            assert_eq!(encoded.codec, Codec::Zstd(None));
+            encoded.bytes.into_owned()
+        }
+
+        #[test]
+        fn text_round_trips_compressed_and_raw() {
+            let long = compressible(3000);
+            let index = holding(&["short", &long, ""]);
+            assert_eq!(stored(&index, 1).0, Codec::RAW);
+            let (codec, len, bytes) = stored(&index, 2);
+            assert_eq!((codec, len), (Codec::ZSTD, 3000));
+            assert!(bytes.len() < 3000);
+            assert_eq!(read(&index, 1).unwrap(), "short");
+            assert_eq!(read(&index, 2).unwrap(), long);
+            assert_eq!(read(&index, 3).unwrap(), "");
+        }
+
+        #[test]
+        fn doc_metas_report_the_decoded_length() {
+            let long = compressible(3000);
+            let index = holding(&["short", &long]);
+            assert_eq!(meta_len(&index, 1).unwrap(), 5);
+            assert_eq!(meta_len(&index, 2).unwrap(), 3000);
+        }
+
+        #[test]
+        fn text_of_the_line_ceiling_reads_and_one_byte_more_fails() {
+            for text in [compressible(B_BYTES), "x".repeat(B_BYTES)] {
+                let longer = format!("{text}y");
+                let index = holding(&[&text, &longer]);
+                assert_eq!(read(&index, 1).unwrap(), text);
+                assert!(read(&index, 2).is_err());
+                assert!(meta_len(&index, 2).is_err());
+            }
+        }
+
+        #[test]
+        fn a_frame_declaring_more_than_its_stored_length_fails() {
+            let index = holding(&["placeholder"]);
+            let text = compressible(B_BYTES + 1);
+            store(&index, 1, Codec::ZSTD, B, &frame(text.as_bytes()));
+            assert!(read(&index, 1).is_err());
+        }
+
+        #[test]
+        fn a_frame_shorter_than_its_stored_length_fails() {
+            let index = holding(&["placeholder"]);
+            let text = compressible(3000);
+            store(&index, 1, Codec::ZSTD, 3001, &frame(text.as_bytes()));
+            assert!(read(&index, 1).is_err());
+        }
+
+        #[test]
+        fn raw_bytes_of_another_length_than_stored_fail() {
+            let index = holding(&["twelve bytes"]);
+            store(&index, 1, Codec::RAW, 11, b"twelve bytes");
+            assert!(read(&index, 1).is_err());
+            store(&index, 1, Codec::RAW, 13, b"twelve bytes");
+            assert!(read(&index, 1).is_err());
+        }
+
+        #[test]
+        fn bytes_past_the_line_ceiling_are_not_loaded_and_fail_the_read() {
+            let index = holding(&["placeholder"]);
+            store(&index, 1, Codec::RAW, B, &vec![b'x'; B_BYTES + 1]);
+            let loaded: Option<Vec<u8>> = index
+                .db
+                .conn
+                .query_row(
+                    concat!("SELECT ", text_columns!(), " FROM docs WHERE lsn = 1"),
+                    named_params! { ":bound": B },
+                    |row| row.get("bytes"),
+                )
+                .unwrap();
+            assert_eq!(loaded, None);
+            assert!(read(&index, 1).is_err());
+        }
+
+        #[test]
+        fn a_flipped_byte_in_a_frame_fails_on_its_checksum() {
+            let text = format!("{}UNIQUE", compressible(3000));
+            let index = holding(&[&text]);
+            let (codec, len, mut bytes) = stored(&index, 1);
+            assert_eq!(codec, Codec::ZSTD);
+            let at = bytes
+                .windows(6)
+                .position(|window| window == b"UNIQUE")
+                .expect("the literal is stored raw");
+            bytes[at] = b'V';
+            store(&index, 1, codec, len, &bytes);
+            assert!(read(&index, 1).is_err());
+        }
+
+        #[test]
+        fn bytes_that_are_not_utf8_fail() {
+            let index = holding(&["four"]);
+            store(&index, 1, Codec::RAW, 4, b"fo\xffr");
+            assert!(read(&index, 1).is_err());
+        }
+
+        #[test]
+        fn a_negative_stored_length_fails() {
+            let index = holding(&["four"]);
+            store_len(&index, -1);
+            assert!(read(&index, 1).is_err());
+            assert!(meta_len(&index, 1).is_err());
+        }
+
+        fn store_len(index: &SqliteIndex, len: i64) {
+            index
+                .db
+                .conn
+                .execute("UPDATE docs SET len = ?1", [len])
+                .unwrap();
+        }
+
+        #[test]
+        fn bytes_is_the_last_column_of_docs() {
+            let columns = index_columns(&SqliteIndex::open_in_memory(B).unwrap());
+            assert_eq!(columns.last().map(String::as_str), Some("bytes"));
+        }
+
+        fn index_columns(index: &SqliteIndex) -> Vec<String> {
+            index
+                .db
+                .conn
+                .prepare("SELECT name FROM pragma_table_info('docs') ORDER BY cid")
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        }
     }
 }

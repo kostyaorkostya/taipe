@@ -193,10 +193,16 @@ pub fn index_path(data: &Path, topic: TopicId) -> PathBuf {
 ///
 /// Returns [`StorageError`] if the topic already has an index, or it cannot
 /// be created.
-pub fn create_index(data: &Path, topic: TopicId) -> Result<SqliteIndex, StorageError> {
+pub fn create_index(
+    data: &Path,
+    topic: TopicId,
+    line_ceiling: u64,
+) -> Result<SqliteIndex, StorageError> {
     let path = index_path(data, topic);
-    create_in_place(&path, |staging| SqliteIndex::open(staging).map(drop))?;
-    SqliteIndex::open(&path)
+    create_in_place(&path, |staging| {
+        SqliteIndex::open(staging, line_ceiling).map(drop)
+    })?;
+    SqliteIndex::open(&path, line_ceiling)
 }
 
 /// Returns whether a regular file is at `path`, telling a missing file from

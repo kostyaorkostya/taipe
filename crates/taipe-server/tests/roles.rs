@@ -794,15 +794,13 @@ async fn query_searches_and_shows_from_sqlite() {
         &["alpha6", "alpha7", "alpha8"],
     );
     let log = SqliteReader::open(log_path(data.path(), TOPIC)).unwrap();
-    let mut index = create_index(data.path(), TOPIC).unwrap();
+    let mut index = create_index(data.path(), TOPIC, 1 << 20).unwrap();
     let indexer = lines_indexer();
     indexer.recover(&log, &mut index).unwrap();
     while let Step::Indexed(_) = indexer.step(&log, &mut index, Watch::NONE).unwrap() {}
     drop((log, index));
 
-    let config = QueryConfig {
-        data: data.path().to_owned(),
-    };
+    let config = query_config(data.path());
     let (ours, theirs) = query_channels(2);
     let server = thread::spawn(move || {
         taipe_server::query(
@@ -918,7 +916,7 @@ fn sqlite_indexes_are_built_and_follow_their_logs() {
     let mut logs = SqliteLogs::new(data.path());
     let log = logs.create(TOPIC).unwrap();
     lines(log, "a", &["first line"]);
-    let mut topics = SqliteIndexes::new(data.path());
+    let mut topics = SqliteIndexes::new(data.path(), 1 << 20);
     let mut scheduler = Scheduler::new(lines_indexer(), Box::new(taipe_core::clock::SystemClock));
 
     settle(&mut scheduler, &mut topics);
@@ -928,7 +926,7 @@ fn sqlite_indexes_are_built_and_follow_their_logs() {
     settle(&mut scheduler, &mut topics);
     drop(topics);
 
-    let index = SqliteIndexReader::open(index_path(data.path(), TOPIC)).unwrap();
+    let index = SqliteIndexReader::open(index_path(data.path(), TOPIC), 1 << 20).unwrap();
     assert_eq!(index.position().unwrap().lsn, Lsn(2));
 }
 
@@ -938,7 +936,7 @@ fn sqlite_indexes_go_once_their_logs_are_removed() {
     let mut logs = SqliteLogs::new(data.path());
     lines(logs.create(TOPIC).unwrap(), "a", &["first line"]);
     lines(logs.create(OTHER).unwrap(), "a", &["other line"]);
-    let mut topics = SqliteIndexes::new(data.path());
+    let mut topics = SqliteIndexes::new(data.path(), 1 << 20);
     let mut scheduler = Scheduler::new(lines_indexer(), Box::new(taipe_core::clock::SystemClock));
     settle(&mut scheduler, &mut topics);
     assert!(index_path(data.path(), TOPIC).is_file());
@@ -987,14 +985,14 @@ fn an_index_removal_cut_short_is_finished_by_the_next_discovery() {
     let data = TempDir::new().unwrap();
     let mut logs = SqliteLogs::new(data.path());
     lines(logs.create(TOPIC).unwrap(), "a", &["line"]);
-    let mut topics = SqliteIndexes::new(data.path());
+    let mut topics = SqliteIndexes::new(data.path(), 1 << 20);
     let mut scheduler = Scheduler::new(lines_indexer(), Box::new(taipe_core::clock::SystemClock));
     settle(&mut scheduler, &mut topics);
     drop(topics);
     log::Logs::remove(&mut logs, TOPIC).unwrap();
     let staged = interrupt_removal(&index_path(data.path(), TOPIC));
 
-    let mut topics = SqliteIndexes::new(data.path());
+    let mut topics = SqliteIndexes::new(data.path(), 1 << 20);
     let round = Scheduler::new(lines_indexer(), Box::new(taipe_core::clock::SystemClock))
         .discover(&mut topics);
     assert_eq!(round.removed, [TOPIC]);
@@ -1035,7 +1033,7 @@ fn the_indexer_indexes_claude_code_transcripts_until_stopped() {
     )
     .unwrap();
 
-    let index = SqliteIndexReader::open(index_path(data.path(), TOPIC)).unwrap();
+    let index = SqliteIndexReader::open(index_path(data.path(), TOPIC), 1 << 20).unwrap();
     let page = index
         .search(
             &Query {
@@ -1411,12 +1409,20 @@ fn a_line_ceiling_below_the_floor_is_refused() {
     assert!(config(4352).is_ok());
 }
 
+fn query_config(data: &Path) -> QueryConfig {
+    QueryConfig {
+        data: data.to_owned(),
+        line_ceiling: front::Config::default().line_ceiling.get(),
+    }
+}
+
 #[test]
-fn the_indexer_and_the_verifier_parse_under_the_ingest_front_s_line_ceiling() {
+fn every_reader_and_parser_of_an_index_takes_the_ingest_front_s_line_ceiling() {
     let config =
         || server_config(&format!("{LEAST}[ingest.front]\nline_ceiling = 8192\n")).unwrap();
     assert_eq!(config().into_indexer().line_ceiling, 8192);
     assert_eq!(config().into_verifier().line_ceiling, 8192);
+    assert_eq!(config().into_query_worker().line_ceiling, 8192);
 }
 
 #[test]
@@ -1977,16 +1983,14 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
         &["alpha6", "alpha7", "alpha8"],
     );
     let log = SqliteReader::open(log_path(data.path(), TOPIC)).unwrap();
-    let mut index = create_index(data.path(), TOPIC).unwrap();
+    let mut index = create_index(data.path(), TOPIC, 1 << 20).unwrap();
     let indexer = lines_indexer();
     indexer.recover(&log, &mut index).unwrap();
     while let Step::Indexed(_) = indexer.step(&log, &mut index, Watch::NONE).unwrap() {}
     drop((log, index));
 
     let (workers, worker_ends) = query_channels(2);
-    let config = QueryConfig {
-        data: data.path().to_owned(),
-    };
+    let config = query_config(data.path());
     let worker = thread::spawn(move || {
         taipe_server::query(
             &config,
@@ -2186,9 +2190,7 @@ async fn front_beside(
         ended
     } else {
         let (workers, worker_ends) = query_channels(1);
-        let config = QueryConfig {
-            data: data.path().to_owned(),
-        };
+        let config = query_config(data.path());
         let worker = thread::spawn(move || {
             taipe_server::query(
                 &config,

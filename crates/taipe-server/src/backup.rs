@@ -47,7 +47,7 @@ pub fn backup(
     clock: &dyn Clock,
 ) -> io::Result<()> {
     let _span = info_span!("backup").entered();
-    let mut readers = SqliteReaders::one_log_at_a_time(data);
+    let mut readers = SqliteReaders::one_log_at_a_time(data, line_ceiling);
     let mut registry = SqliteRegistryReader::new(data);
     let limits = Limits {
         max_record: max_record(line_ceiling),

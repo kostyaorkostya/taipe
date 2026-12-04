@@ -75,7 +75,7 @@ fn index(bencher: Bencher) {
         .counter(BytesCount::new(CORPUS.bytes()))
         .with_inputs(|| {
             let dir = TempDir::new().unwrap();
-            let mut index = SqliteIndex::open(dir.path().join("index.sqlite")).unwrap();
+            let mut index = SqliteIndex::open(dir.path().join("index.sqlite"), 1 << 20).unwrap();
             taipe_bench::reset(&parsers, &log, &mut index);
             (dir, index)
         })

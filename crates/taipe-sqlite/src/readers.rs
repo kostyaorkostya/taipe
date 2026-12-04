@@ -20,6 +20,7 @@ use crate::{SqliteIndexReader, SqliteReader, index_path, log_path};
 /// unarchiving is another file.
 pub struct SqliteReaders {
     data: PathBuf,
+    line_ceiling: u64,
     logs: HashMap<TopicId, Held<SqliteReader>>,
     indexes: HashMap<TopicId, Held<SqliteIndexReader>>,
     one_log: bool,
@@ -32,9 +33,12 @@ struct Held<T> {
 }
 
 impl SqliteReaders {
-    pub fn new(data: impl Into<PathBuf>) -> Self {
+    /// Opens each topic's index to read no doc's text longer than
+    /// `line_ceiling`.
+    pub fn new(data: impl Into<PathBuf>, line_ceiling: u64) -> Self {
         Self {
             data: data.into(),
+            line_ceiling,
             logs: HashMap::new(),
             indexes: HashMap::new(),
             one_log: false,
@@ -43,10 +47,10 @@ impl SqliteReaders {
 
     /// Returns readers of the logs alone that hold one log open at a time,
     /// the one last asked for.
-    pub fn one_log_at_a_time(data: impl Into<PathBuf>) -> Self {
+    pub fn one_log_at_a_time(data: impl Into<PathBuf>, line_ceiling: u64) -> Self {
         Self {
             one_log: true,
-            ..Self::new(data)
+            ..Self::new(data, line_ceiling)
         }
     }
 
@@ -104,7 +108,7 @@ impl Readers for SqliteReaders {
             Entry::Vacant(entry) => {
                 let file = Self::file_at(&path)?;
                 entry.insert(Held {
-                    database: SqliteIndexReader::open(&path)?,
+                    database: SqliteIndexReader::open(&path, self.line_ceiling)?,
                     file,
                 })
             }
@@ -177,9 +181,9 @@ mod tests {
             ReadLimit::entries(16),
         );
         let log = SqliteReader::open(log_path(data.path(), TOPIC)).unwrap();
-        let mut index = match SqliteIndex::open(index_path(data.path(), TOPIC)) {
+        let mut index = match SqliteIndex::open(index_path(data.path(), TOPIC), 1 << 20) {
             Ok(index) => index,
-            Err(_) => create_index(data.path(), TOPIC).unwrap(),
+            Err(_) => create_index(data.path(), TOPIC, 1 << 20).unwrap(),
         };
         indexer.recover(&log, &mut index).unwrap();
         while let Step::Indexed(_) = indexer.step(&log, &mut index, Watch::NONE).unwrap() {}
@@ -220,12 +224,12 @@ mod tests {
             &lines,
         );
         let log = SqliteReader::open(log_path(data.path(), TOPIC)).unwrap();
-        let mut index = create_index(data.path(), TOPIC).unwrap();
+        let mut index = create_index(data.path(), TOPIC, 1 << 20).unwrap();
         let indexer = Indexer::new(words(), ReadLimit::entries(2));
         indexer.recover(&log, &mut index).unwrap();
         while let Step::Indexed(_) = indexer.step(&log, &mut index, Watch::NONE).unwrap() {}
 
-        let reader = SqliteIndexReader::open(index_path(data.path(), TOPIC)).unwrap();
+        let reader = SqliteIndexReader::open(index_path(data.path(), TOPIC), 1 << 20).unwrap();
         let checked = Verifier::new(words(), ReadLimit::UNLIMITED)
             .check(&log, &reader, Lsn(0), Lsn(5), &())
             .unwrap();
@@ -282,8 +286,8 @@ mod tests {
         let data = TempDir::new().unwrap();
         log_with(&data, &["one"]);
         index(&data);
-        let writer = SqliteIndex::open(index_path(data.path(), TOPIC)).unwrap();
-        let reader = SqliteIndexReader::open(index_path(data.path(), TOPIC)).unwrap();
+        let writer = SqliteIndex::open(index_path(data.path(), TOPIC), 1 << 20).unwrap();
+        let reader = SqliteIndexReader::open(index_path(data.path(), TOPIC), 1 << 20).unwrap();
         let verifier = Verifier::new(
             Parsers::new(1, 1 << 20).with(Harness::from("lines"), Box::new(Lines)),
             ReadLimit::UNLIMITED,
@@ -315,7 +319,7 @@ mod tests {
     #[test]
     fn a_topic_is_verifiable_once_it_has_a_log_and_an_index_with_a_header() {
         let data = TempDir::new().unwrap();
-        let mut readers = SqliteReaders::new(data.path());
+        let mut readers = SqliteReaders::new(data.path(), 1 << 20);
         assert_eq!(Verifiable::topics(&mut readers).unwrap(), []);
         assert!(readers.open(TOPIC).unwrap().is_none());
         log_with(&data, &["one"]);
@@ -339,13 +343,17 @@ mod tests {
         let garbled = index_path(data.path(), TOPIC);
         drop(readers);
         fs::write(&garbled, b"not a database").unwrap();
-        assert!(SqliteReaders::new(data.path()).open(TOPIC).is_err());
+        assert!(
+            SqliteReaders::new(data.path(), 1 << 20)
+                .open(TOPIC)
+                .is_err()
+        );
     }
 
     #[test]
     fn a_topic_without_a_log_has_none_and_gets_no_files() {
         let data = TempDir::new().unwrap();
-        let mut readers = SqliteReaders::new(data.path());
+        let mut readers = SqliteReaders::new(data.path(), 1 << 20);
         assert!(readers.log(TOPIC).unwrap().is_none());
         assert!(readers.index(TOPIC).unwrap().is_none());
         assert_eq!(files(&data), 0);
@@ -357,7 +365,7 @@ mod tests {
         log_with(&data, &["one"]);
         index(&data);
         SqliteLogs::new(data.path()).create(OTHER).unwrap();
-        let mut readers = SqliteReaders::new(data.path());
+        let mut readers = SqliteReaders::new(data.path(), 1 << 20);
         assert_eq!(reads(&mut readers), 1);
         assert!(readers.index(TOPIC).unwrap().is_some());
 
@@ -374,7 +382,7 @@ mod tests {
     fn a_log_reads_before_its_index_exists_and_searches_once_indexed() {
         let data = TempDir::new().unwrap();
         log_with(&data, &["one", "two"]);
-        let mut readers = SqliteReaders::new(data.path());
+        let mut readers = SqliteReaders::new(data.path(), 1 << 20);
 
         assert_eq!(reads(&mut readers), 2);
         assert!(readers.index(TOPIC).unwrap().is_none());
@@ -401,17 +409,17 @@ mod tests {
     fn an_index_without_a_header_is_not_searched_yet() {
         let data = TempDir::new().unwrap();
         log_with(&data, &["one"]);
-        drop(create_index(data.path(), TOPIC).unwrap());
+        drop(create_index(data.path(), TOPIC, 1 << 20).unwrap());
 
         assert!(
-            SqliteReaders::new(data.path())
+            SqliteReaders::new(data.path(), 1 << 20)
                 .index(TOPIC)
                 .unwrap()
                 .is_none()
         );
         index(&data);
         assert!(
-            SqliteReaders::new(data.path())
+            SqliteReaders::new(data.path(), 1 << 20)
                 .index(TOPIC)
                 .unwrap()
                 .is_some()
@@ -425,7 +433,10 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         drop(SqliteLog::create(&path, TopicId([2; 16])).unwrap());
 
-        let refused = SqliteReaders::new(data.path()).log(TOPIC).err().unwrap();
+        let refused = SqliteReaders::new(data.path(), 1 << 20)
+            .log(TOPIC)
+            .err()
+            .unwrap();
         assert!(refused.to_string().contains("another topic"), "{refused}");
     }
 
@@ -433,7 +444,7 @@ mod tests {
     fn an_index_of_another_topic_is_refused_and_the_log_still_reads() {
         let data = TempDir::new().unwrap();
         log_with(&data, &["one"]);
-        create_index(data.path(), TOPIC)
+        create_index(data.path(), TOPIC, 1 << 20)
             .unwrap()
             .reset(Header {
                 topic: TopicId([2; 16]),
@@ -442,7 +453,7 @@ mod tests {
             })
             .unwrap();
 
-        let mut readers = SqliteReaders::new(data.path());
+        let mut readers = SqliteReaders::new(data.path(), 1 << 20);
         let refused = readers.index(TOPIC).err().unwrap();
         assert!(refused.to_string().contains("another topic"), "{refused}");
         assert_eq!(reads(&mut readers), 1);
@@ -456,7 +467,7 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, b"").unwrap();
 
-        let mut readers = SqliteReaders::new(data.path());
+        let mut readers = SqliteReaders::new(data.path(), 1 << 20);
         assert!(readers.index(TOPIC).is_err());
         assert_eq!(reads(&mut readers), 1);
     }
@@ -465,7 +476,7 @@ mod tests {
     fn a_log_replaced_by_another_file_is_read_anew() {
         let data = TempDir::new().unwrap();
         log_with(&data, &["one"]);
-        let mut readers = SqliteReaders::new(data.path());
+        let mut readers = SqliteReaders::new(data.path(), 1 << 20);
         assert_eq!(reads(&mut readers), 1);
 
         let mut logs = SqliteLogs::new(data.path());
@@ -485,7 +496,7 @@ mod tests {
         let data = TempDir::new().unwrap();
         log_with(&data, &["one"]);
         SqliteLogs::new(data.path()).create(OTHER).unwrap();
-        let mut readers = SqliteReaders::one_log_at_a_time(data.path());
+        let mut readers = SqliteReaders::one_log_at_a_time(data.path(), 1 << 20);
         assert_eq!(reads(&mut readers), 1);
         assert!(readers.log(OTHER).unwrap().is_some());
         assert_eq!(readers.logs.keys().copied().collect::<Vec<_>>(), [OTHER]);

@@ -292,7 +292,7 @@ mod tests {
         let log = dir.path().join("topic.sqlite");
         let index = dir.path().join("topic.index.sqlite");
         drop(SqliteLog::create(&log, TopicId([1; 16])).unwrap());
-        drop(SqliteIndex::open(&index).unwrap());
+        drop(SqliteIndex::open(&index, 1 << 20).unwrap());
 
         let refused = |error: String, kind: &str| {
             assert!(
@@ -300,9 +300,15 @@ mod tests {
                 "{error}"
             );
         };
-        refused(SqliteIndex::open(&log).err().unwrap().to_string(), "index");
         refused(
-            SqliteIndexReader::open(&log).err().unwrap().to_string(),
+            SqliteIndex::open(&log, 1 << 20).err().unwrap().to_string(),
+            "index",
+        );
+        refused(
+            SqliteIndexReader::open(&log, 1 << 20)
+                .err()
+                .unwrap()
+                .to_string(),
             "index",
         );
         refused(SqliteLog::open(&index).err().unwrap().to_string(), "log");
@@ -310,8 +316,8 @@ mod tests {
 
         assert!(SqliteLog::open(&log).is_ok());
         assert!(SqliteReader::open(&log).is_ok());
-        assert!(SqliteIndex::open(&index).is_ok());
-        assert!(SqliteIndexReader::open(&index).is_ok());
+        assert!(SqliteIndex::open(&index, 1 << 20).is_ok());
+        assert!(SqliteIndexReader::open(&index, 1 << 20).is_ok());
     }
 
     #[test]
@@ -324,7 +330,7 @@ mod tests {
             .unwrap();
 
         assert!(SqliteLog::open(&path).is_err());
-        assert!(SqliteIndex::open(&path).is_err());
+        assert!(SqliteIndex::open(&path, 1 << 20).is_err());
         let tables: i64 = Connection::open(&path)
             .unwrap()
             .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))

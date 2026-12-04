@@ -16,6 +16,7 @@ use crate::{Checkpointer, SqliteIndex, SqliteReader, create_index, index_path, l
 /// into its place. Creates the index if the topic has none.
 pub struct SqliteIndexes {
     data: PathBuf,
+    line_ceiling: u64,
     topics: BTreeMap<TopicId, Opened>,
     replaced: BTreeSet<TopicId>,
 }
@@ -29,9 +30,12 @@ struct Opened {
 }
 
 impl SqliteIndexes {
-    pub fn new(data: impl Into<PathBuf>) -> Self {
+    /// Opens each topic's index to read no doc's text longer than
+    /// `line_ceiling`.
+    pub fn new(data: impl Into<PathBuf>, line_ceiling: u64) -> Self {
         Self {
             data: data.into(),
+            line_ceiling,
             topics: BTreeMap::new(),
             replaced: BTreeSet::new(),
         }
@@ -88,9 +92,9 @@ impl Indexes for SqliteIndexes {
                 let log = SqliteReader::open_for(&path, topic)?;
                 let index_path = index_path(&self.data, topic);
                 let index = if layout::is_file(&index_path)? {
-                    SqliteIndex::open(&index_path)?
+                    SqliteIndex::open(&index_path, self.line_ceiling)?
                 } else {
-                    create_index(&self.data, topic)?
+                    create_index(&self.data, topic, self.line_ceiling)?
                 };
                 entry.insert(Opened {
                     log,
@@ -150,7 +154,10 @@ mod tests {
     #[test]
     fn topics_are_the_logs_there_are() {
         let data = TempDir::new().unwrap();
-        assert_eq!(SqliteIndexes::new(data.path()).topics().unwrap(), []);
+        assert_eq!(
+            SqliteIndexes::new(data.path(), 1 << 20).topics().unwrap(),
+            []
+        );
 
         let mut logs = SqliteLogs::new(data.path());
         logs.create(OTHER).unwrap();
@@ -161,7 +168,7 @@ mod tests {
         fs::create_dir(root.join("04040404040404040404040404040404")).unwrap();
 
         assert_eq!(
-            SqliteIndexes::new(data.path()).topics().unwrap(),
+            SqliteIndexes::new(data.path(), 1 << 20).topics().unwrap(),
             [TOPIC, OTHER]
         );
     }
@@ -172,11 +179,11 @@ mod tests {
         SqliteLogs::new(data.path()).create(TOPIC).unwrap();
         assert!(!index_path(data.path(), TOPIC).exists());
 
-        let mut topics = SqliteIndexes::new(data.path());
+        let mut topics = SqliteIndexes::new(data.path(), 1 << 20);
         assert_eq!(topics.open(TOPIC).unwrap().index.header().unwrap(), None);
         assert!(index_path(data.path(), TOPIC).is_file());
         drop(topics);
-        assert!(SqliteIndexes::new(data.path()).open(TOPIC).is_ok());
+        assert!(SqliteIndexes::new(data.path(), 1 << 20).open(TOPIC).is_ok());
     }
 
     #[test]
@@ -184,7 +191,7 @@ mod tests {
         let data = TempDir::new().unwrap();
         let mut logs = SqliteLogs::new(data.path());
         let log = logs.create(TOPIC).unwrap();
-        let mut topics = SqliteIndexes::new(data.path());
+        let mut topics = SqliteIndexes::new(data.path(), 1 << 20);
 
         assert!(topics.grown(TOPIC).unwrap());
         topics.open(TOPIC).unwrap();
@@ -205,7 +212,7 @@ mod tests {
             "lines",
             &["one\n"],
         );
-        let mut topics = SqliteIndexes::new(data.path());
+        let mut topics = SqliteIndexes::new(data.path(), 1 << 20);
         let opened = topics.open(TOPIC).unwrap();
         assert_eq!(
             (opened.log.end().unwrap().lsn, opened.replaced),
@@ -235,7 +242,7 @@ mod tests {
         let mut logs = SqliteLogs::new(data.path());
         logs.create(TOPIC).unwrap();
         logs.create(OTHER).unwrap();
-        let mut topics = SqliteIndexes::new(data.path());
+        let mut topics = SqliteIndexes::new(data.path(), 1 << 20);
         topics.open(TOPIC).unwrap();
         topics.open(OTHER).unwrap();
         assert_eq!(topics.indexed().unwrap(), [TOPIC, OTHER]);
@@ -253,7 +260,7 @@ mod tests {
         SqliteLogs::new(data.path()).create(OTHER).unwrap();
         fs::create_dir_all(log_path(data.path(), TOPIC)).unwrap();
 
-        let mut topics = SqliteIndexes::new(data.path());
+        let mut topics = SqliteIndexes::new(data.path(), 1 << 20);
         assert_eq!(topics.topics().unwrap(), [TOPIC, OTHER]);
         assert!(topics.open(TOPIC).is_err());
         assert!(topics.open(OTHER).is_ok());
@@ -263,10 +270,12 @@ mod tests {
     fn without_a_logs_tree_no_index_is_listed_for_removal() {
         let data = TempDir::new().unwrap();
         SqliteLogs::new(data.path()).create(TOPIC).unwrap();
-        SqliteIndexes::new(data.path()).open(TOPIC).unwrap();
+        SqliteIndexes::new(data.path(), 1 << 20)
+            .open(TOPIC)
+            .unwrap();
         fs::remove_dir_all(data.path().join("logs")).unwrap();
 
-        let mut topics = SqliteIndexes::new(data.path());
+        let mut topics = SqliteIndexes::new(data.path(), 1 << 20);
         assert_eq!(topics.topics().unwrap(), []);
         assert_eq!(topics.indexed().unwrap(), []);
         assert!(index_path(data.path(), TOPIC).is_file());
@@ -282,7 +291,7 @@ mod tests {
             .join(".01010101010101010101010101010101");
         fs::create_dir_all(&staged).unwrap();
         fs::write(staged.join("index.db"), b"half removed").unwrap();
-        let mut topics = SqliteIndexes::new(data.path());
+        let mut topics = SqliteIndexes::new(data.path(), 1 << 20);
         assert_eq!(topics.indexed().unwrap(), [TOPIC]);
 
         topics.remove(TOPIC).unwrap();
@@ -297,7 +306,10 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         drop(SqliteLog::create(&path, OTHER).unwrap());
 
-        let refused = SqliteIndexes::new(data.path()).open(TOPIC).err().unwrap();
+        let refused = SqliteIndexes::new(data.path(), 1 << 20)
+            .open(TOPIC)
+            .err()
+            .unwrap();
         assert!(refused.to_string().contains("another topic"), "{refused}");
     }
 }

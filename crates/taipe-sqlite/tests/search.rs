@@ -229,7 +229,7 @@ proptest! {
         queries in prop::collection::vec(query(), 1..6),
     ) {
         let mut grep = GrepSearch::new(MemoryIndex::new());
-        let mut sqlite = SqliteIndex::open_in_memory().unwrap();
+        let mut sqlite = SqliteIndex::open_in_memory(1 << 20).unwrap();
         grep.reset(HEADER).unwrap();
         sqlite.reset(HEADER).unwrap();
         for op in &ops {

@@ -465,7 +465,10 @@ impl ServerConfig {
     }
 
     pub fn into_query_worker(self) -> QueryConfig {
-        QueryConfig { data: self.data }
+        QueryConfig {
+            data: self.data,
+            line_ceiling: self.ingest.front.line_ceiling.get(),
+        }
     }
 
     pub fn into_query_acl(self) -> AclConfig {

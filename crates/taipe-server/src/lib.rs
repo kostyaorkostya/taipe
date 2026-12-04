@@ -105,6 +105,8 @@ pub struct IngestConfig {
 pub struct QueryConfig {
     /// Holds each topic's log under `logs/` and index under `indexes/`.
     pub data: PathBuf,
+    /// The ingest front's, past which no doc's text is read.
+    pub line_ceiling: u64,
 }
 
 #[derive(Debug)]
@@ -305,7 +307,7 @@ pub fn query(
                 let clock = Arc::clone(clock);
                 scope.spawn(move || {
                     let _span = info_span!("query", lane).entered();
-                    let mut readers = SqliteReaders::new(&config.data);
+                    let mut readers = SqliteReaders::new(&config.data, config.line_ceiling);
                     query::Worker::new(&mut readers, seal, clock).serve(
                         &mut stream,
                         Some(&cancels),
@@ -529,7 +531,7 @@ pub fn indexer(
     clock: Box<dyn Clock>,
 ) -> io::Result<()> {
     let _span = info_span!("indexer").entered();
-    let mut topics = SqliteIndexes::new(&config.data);
+    let mut topics = SqliteIndexes::new(&config.data, config.line_ceiling);
     let _checkpointer = topics.checkpointer(
         config.checkpoints.every,
         config.checkpoints.wal_limit,
@@ -554,7 +556,7 @@ pub fn verifier(
     clock: &dyn Clock,
 ) {
     let _span = info_span!("verifier").entered();
-    let mut topics = SqliteReaders::new(&config.data);
+    let mut topics = SqliteReaders::new(&config.data, config.line_ceiling);
     verifier::run(
         &config.verifier,
         config.batch,
