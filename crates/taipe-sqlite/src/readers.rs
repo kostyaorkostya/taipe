@@ -33,8 +33,8 @@ struct Held<T> {
 }
 
 impl SqliteReaders {
-    /// Opens each topic's index to read no doc's text longer than
-    /// `line_ceiling`.
+    /// Reads no doc's text longer than `line_ceiling` from the indexes it
+    /// opens.
     pub fn new(data: impl Into<PathBuf>, line_ceiling: u64) -> Self {
         Self {
             data: data.into(),
@@ -45,8 +45,9 @@ impl SqliteReaders {
         }
     }
 
-    /// Returns readers of the logs alone that hold one log open at a time,
-    /// the one last asked for.
+    /// Returns readers that hold one log open at a time, the one last asked
+    /// for, and read no doc's text longer than `line_ceiling` from the
+    /// indexes they open.
     pub fn one_log_at_a_time(data: impl Into<PathBuf>, line_ceiling: u64) -> Self {
         Self {
             one_log: true,

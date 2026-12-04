@@ -125,7 +125,7 @@ impl Pass<'_> {
                 Some(Ok(None)) => {
                     info!(
                         ?topic,
-                        "the index awaits its rebuild for other parsers or another line ceiling"
+                        "the index awaits its build, or its rebuild for other parsers or another line ceiling"
                     );
                 }
                 Some(Err(error)) => warn!(?topic, %error, "cannot verify the index"),
@@ -867,7 +867,7 @@ mod tests {
         let reports = over(Fake::holding(&log, &rebuilt));
         assert!(
             reports
-                .contains("the index awaits its rebuild for other parsers or another line ceiling"),
+                .contains("the index awaits its build, or its rebuild for other parsers or another line ceiling"),
             "{reports}"
         );
 

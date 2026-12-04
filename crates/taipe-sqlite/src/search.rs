@@ -17,7 +17,7 @@ use crate::index::{IndexDb, KindCode, chain_key, doc_columns, handles, text_colu
 use crate::sql::{RowExt, bound};
 use crate::wal::StorageFailure;
 
-/// The columns [`view`] reads, from `docs` joined by [`handles`].
+/// The columns [`IndexDb::view`] reads, from `docs` joined by [`handles`].
 macro_rules! view_columns {
     () => {
         concat!(
@@ -155,7 +155,7 @@ impl IndexDb {
             .map_err(storage)?;
         while let Some(row) = rows.next().map_err(storage)? {
             if ranked
-                .push(&view(self, row).map_err(storage)?.view())?
+                .push(&self.view(row).map_err(storage)?.view())?
                 .is_break()
             {
                 break;
@@ -195,6 +195,23 @@ impl IndexDb {
             Printed::reference(&topic_chain, [])
         };
         Ok((doc, reference))
+    }
+
+    /// Reads the [`view_columns`] of a row.
+    fn view<'r>(&self, row: &'r Row<'_>) -> rusqlite::Result<Viewed<'r>> {
+        Ok(Viewed {
+            id: DocId {
+                lsn: Lsn(row.get("lsn")?),
+                n: row.get("n")?,
+            },
+            ts: row.get::<_, Option<i64>>("ts")?.map(Timestamp),
+            session: row
+                .get::<_, Option<[u8; 16]>>("session")?
+                .map(SessionHandle),
+            kind: row.get::<_, KindCode>("kind")?.0,
+            tool: row.get_ref("tool")?.as_str_or_null()?,
+            text: self.text(row)?,
+        })
     }
 }
 
@@ -270,7 +287,7 @@ impl<'a> Walk<'a> {
         while let Some(row) = rows.next().map_err(storage)? {
             let flow = match select {
                 Select::Views => timeline
-                    .push(&view(self.db, row).map_err(storage)?.view(), |session| {
+                    .push(&self.db.view(row).map_err(storage)?.view(), |session| {
                         self.shown_earlier(session)
                     })?,
                 Select::CandidateIds => {
@@ -316,7 +333,7 @@ impl<'a> Walk<'a> {
             if self.is_candidate(row)?
                 && self
                     .plan
-                    .admits(&view(self.db, row).map_err(storage)?.view(), &mut scratch)
+                    .admits(&self.db.view(row).map_err(storage)?.view(), &mut scratch)
             {
                 return Ok(true);
             }
@@ -359,7 +376,7 @@ impl<'a> Walk<'a> {
             .next()
             .map_err(storage)?
             .ok_or_else(|| storage(rusqlite::Error::QueryReturnedNoRows))?;
-        visit(&view(self.db, row).map_err(storage)?.view())
+        visit(&self.db.view(row).map_err(storage)?.view())
     }
 
     fn params<'p>(
@@ -459,23 +476,6 @@ impl Viewed<'_> {
             text: &self.text,
         }
     }
-}
-
-/// Reads the [`view_columns`] of a row of `db`.
-fn view<'r>(db: &IndexDb, row: &'r Row<'_>) -> rusqlite::Result<Viewed<'r>> {
-    Ok(Viewed {
-        id: DocId {
-            lsn: Lsn(row.get("lsn")?),
-            n: row.get("n")?,
-        },
-        ts: row.get::<_, Option<i64>>("ts")?.map(Timestamp),
-        session: row
-            .get::<_, Option<[u8; 16]>>("session")?
-            .map(SessionHandle),
-        kind: row.get::<_, KindCode>("kind")?.0,
-        tool: row.get_ref("tool")?.as_str_or_null()?,
-        text: db.text(row)?,
-    })
 }
 
 fn storage(error: impl Into<Error>) -> SearchError {

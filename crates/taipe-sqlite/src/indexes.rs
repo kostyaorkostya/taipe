@@ -30,8 +30,8 @@ struct Opened {
 }
 
 impl SqliteIndexes {
-    /// Opens each topic's index to read no doc's text longer than
-    /// `line_ceiling`.
+    /// Reads no doc's text longer than `line_ceiling` from the indexes it
+    /// opens.
     pub fn new(data: impl Into<PathBuf>, line_ceiling: u64) -> Self {
         Self {
             data: data.into(),

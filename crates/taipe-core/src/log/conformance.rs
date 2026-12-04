@@ -847,7 +847,7 @@ pub struct RedactSecret;
 
 /// Redacts every occurrence of [`SECRET`] with the placeholder twice, which
 /// is longer than the secret, so that a redacted stub keeps more than its
-/// line, as only one a restore or an unarchive stores can.
+/// line, which otherwise only a stub a restore or an unarchive stores can.
 #[derive(Clone, Copy, Default, Debug)]
 pub struct RedactSecretTwice;
 
