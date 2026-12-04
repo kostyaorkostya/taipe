@@ -65,7 +65,7 @@ mod tests {
     fn replaces_each_span() {
         assert_eq!(
             redact("aaSECRETbbSECRETcc", &[(10, 16), (2, 8)]),
-            "aa[REDACTED]bb[REDACTED]cc"
+            "aa[RDCTD]bb[RDCTD]cc"
         );
     }
 
@@ -73,13 +73,13 @@ mod tests {
     fn merges_overlapping_and_touching_spans() {
         assert_eq!(
             redact("aaSECRETcc", &[(2, 5), (4, 6), (6, 8)]),
-            "aa[REDACTED]cc"
+            "aa[RDCTD]cc"
         );
-        assert_eq!(redact("SECRET", &[(0, 6), (1, 2)]), "[REDACTED]");
+        assert_eq!(redact("SECRET", &[(0, 6), (1, 2)]), "[RDCTD]");
     }
 
     #[test]
     fn keeps_utf8_whole() {
-        assert_eq!(redact("aéSECRETéb", &[(2, 10)]), "a[REDACTED]b");
+        assert_eq!(redact("aéSECRETéb", &[(2, 10)]), "a[RDCTD]b");
     }
 }

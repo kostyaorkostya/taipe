@@ -845,7 +845,13 @@ pub const SECRET: &str = "s3cr3t";
 #[derive(Clone, Copy, Default, Debug)]
 pub struct RedactSecret;
 
-fn replace_secret(bytes: &Bytes) -> Option<Bytes> {
+/// Redacts every occurrence of [`SECRET`] with the placeholder twice, which
+/// is longer than the secret, so that a redacted stub keeps more than its
+/// line, as only one a restore or an unarchive stores can.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct RedactSecretTwice;
+
+fn replace_secret(bytes: &Bytes, placeholder: &[u8]) -> Option<Bytes> {
     let secret = SECRET.as_bytes();
     if !bytes.windows(secret.len()).any(|window| window == secret) {
         return None;
@@ -854,7 +860,7 @@ fn replace_secret(bytes: &Bytes) -> Option<Bytes> {
     let mut rest = bytes.as_ref();
     while let Some(&byte) = rest.first() {
         if let Some(after) = rest.strip_prefix(secret) {
-            redacted.extend_from_slice(PLACEHOLDER);
+            redacted.extend_from_slice(placeholder);
             rest = after;
         } else {
             redacted.push(byte);
@@ -864,28 +870,41 @@ fn replace_secret(bytes: &Bytes) -> Option<Bytes> {
     Some(Bytes::from(redacted))
 }
 
-impl Redact for RedactSecret {
-    fn redact(&self, kept: &Kept) -> Option<Kept> {
-        match kept {
-            Kept::Whole(bytes) => replace_secret(bytes).map(Kept::Whole),
-            Kept::Stub {
-                prefix,
-                suffix,
-                chaining_values,
-            } => {
-                let (new_prefix, new_suffix) = (replace_secret(prefix), replace_secret(suffix));
-                (new_prefix.is_some() || new_suffix.is_some()).then(|| Kept::Stub {
-                    prefix: new_prefix.unwrap_or_else(|| prefix.clone()),
-                    suffix: new_suffix.unwrap_or_else(|| suffix.clone()),
-                    chaining_values: chaining_values.clone(),
-                })
-            }
+fn redact_secret(kept: &Kept, placeholder: &[u8]) -> Option<Kept> {
+    match kept {
+        Kept::Whole(bytes) => replace_secret(bytes, placeholder).map(Kept::Whole),
+        Kept::Stub {
+            prefix,
+            suffix,
+            chaining_values,
+        } => {
+            let (new_prefix, new_suffix) = (
+                replace_secret(prefix, placeholder),
+                replace_secret(suffix, placeholder),
+            );
+            (new_prefix.is_some() || new_suffix.is_some()).then(|| Kept::Stub {
+                prefix: new_prefix.unwrap_or_else(|| prefix.clone()),
+                suffix: new_suffix.unwrap_or_else(|| suffix.clone()),
+                chaining_values: chaining_values.clone(),
+            })
         }
     }
 }
 
+impl Redact for RedactSecret {
+    fn redact(&self, kept: &Kept) -> Option<Kept> {
+        redact_secret(kept, PLACEHOLDER)
+    }
+}
+
+impl Redact for RedactSecretTwice {
+    fn redact(&self, kept: &Kept) -> Option<Kept> {
+        redact_secret(kept, &PLACEHOLDER.repeat(2))
+    }
+}
+
 const SECRET_LINE: &str = "token s3cr3t and s3cr3t\n";
-const REDACTED_LINE: &str = "token [REDACTED] and [REDACTED]\n";
+const REDACTED_LINE: &str = "token [RDCTD] and [RDCTD]\n";
 
 pub fn redaction_keeps_what_the_collector_sent(log: &mut dyn Log) {
     let s = stream(1, "a");
@@ -1387,11 +1406,14 @@ pub fn a_redacted_stub_that_keeps_more_than_its_line_is_restored(log: &mut dyn L
     let s = stream(1, "a");
     let line = SECRET.repeat(512);
     let stub = Stub::of(line.as_bytes(), 1024, 1024).expect("a line of three chunks");
-    commit(
-        &mut source,
-        &s,
-        append_lines(Head::empty(0), vec![Line::Stub(stub)]),
-    );
+    let appended = source
+        .append(
+            &s,
+            append_lines(Head::empty(0), vec![Line::Stub(stub)]),
+            &RedactSecretTwice,
+        )
+        .expect("append");
+    assert!(matches!(appended, Appended::Committed(_)));
     let section = section_of(&source);
     assert!(section[0].redacted && section[0].kept.len() > section[0].len);
     let end = end_of(log);

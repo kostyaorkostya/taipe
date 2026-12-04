@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use serde::Deserialize;
 use taipe_core::log::{Kept, PLACEHOLDER, Redact};
-use taipe_redact::{RedactionRules, Rule, RuleError};
+use taipe_redact::{MIN_MATCH_LEN, MIN_PREFIX_LEN, RedactionRules, Rule, RuleError};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -110,7 +110,7 @@ fn redacts_each_builtin_rules_sample_inside_a_json_string() {
         let line = format!(r#"{{"text":"token {secret} here"}}"#);
         assert_eq!(
             redacted(&rules, &line).as_deref(),
-            Some(r#"{"text":"token [REDACTED] here"}"#),
+            Some(r#"{"text":"token [RDCTD] here"}"#),
             "{id}"
         );
     }
@@ -122,7 +122,7 @@ fn each_builtin_rule_alone_redacts_its_sample() {
         let rules = RedactionRules::new([rule]).unwrap();
         assert_eq!(
             redacted(&rules, &secret).as_deref(),
-            Some("[REDACTED]"),
+            Some("[RDCTD]"),
             "{id}"
         );
     }
@@ -150,7 +150,7 @@ fn redacts_every_secret_in_a_line() {
     );
     assert_eq!(
         redacted(&rules, &line).as_deref(),
-        Some(r#"{"a":"[REDACTED]","b":"[REDACTED]"}"#)
+        Some(r#"{"a":"[RDCTD]","b":"[RDCTD]"}"#)
     );
 }
 
@@ -163,7 +163,7 @@ fn a_match_runs_to_the_furthest_end_any_rule_reaches() {
     .unwrap();
     assert_eq!(
         redacted(&rules, "x tok_abcdefgh12345678 y").as_deref(),
-        Some("x [REDACTED] y")
+        Some("x [RDCTD] y")
     );
 }
 
@@ -174,7 +174,7 @@ fn a_private_key_keeps_its_closing_quote() {
     let line = format!(r#"{{"key":"{key}","next":"KEY-----"}}"#);
     assert_eq!(
         redacted(&rules, &line).as_deref(),
-        Some(r#"{"key":"[REDACTED]","next":"KEY-----"}"#)
+        Some(r#"{"key":"[RDCTD]","next":"KEY-----"}"#)
     );
 }
 
@@ -183,7 +183,7 @@ fn an_escape_before_a_secret_survives() {
     let rules = rules();
     assert_eq!(
         redacted(&rules, r#"{"text":"a\nAKIAIOSFODNN7EXAMPLE"}"#).as_deref(),
-        Some(r#"{"text":"a\n[REDACTED]"}"#)
+        Some(r#"{"text":"a\n[RDCTD]"}"#)
     );
 }
 
@@ -194,7 +194,7 @@ fn redacts_a_secret_the_prefix_cut_truncates() {
     assert_eq!(
         stub(&rules, &prefix, r#"","n":1}"#),
         Some((
-            r#"{"text":"token [REDACTED]"#.to_owned(),
+            r#"{"text":"token [RDCTD]"#.to_owned(),
             r#"","n":1}"#.to_owned()
         ))
     );
@@ -216,7 +216,7 @@ fn keeps_a_finished_secret_before_the_prefix_cut_apart_from_it() {
             r#"","n":1}"#
         ),
         Some((
-            r#"{"text":"[REDACTED] and more"#.to_owned(),
+            r#"{"text":"[RDCTD] and more"#.to_owned(),
             r#"","n":1}"#.to_owned()
         ))
     );
@@ -227,10 +227,7 @@ fn redacts_a_token_run_opening_the_suffix() {
     let rules = rules();
     assert_eq!(
         stub(&rules, r#"{"text":""#, r#"aB3aB3aB3aB3","n":1}"#),
-        Some((
-            r#"{"text":""#.to_owned(),
-            r#"[REDACTED]","n":1}"#.to_owned()
-        ))
+        Some((r#"{"text":""#.to_owned(), r#"[RDCTD]","n":1}"#.to_owned()))
     );
     assert_eq!(stub(&rules, r#"{"text":""#, r#"short","n":1}"#), None);
 }
@@ -245,8 +242,8 @@ fn redacts_whole_secrets_inside_either_half_of_a_stub() {
             r#" "b":"AKIAIOSFODNN7EXAMPLE"}"#
         ),
         Some((
-            r#"{"a":"[REDACTED]","#.to_owned(),
-            r#" "b":"[REDACTED]"}"#.to_owned()
+            r#"{"a":"[RDCTD]","#.to_owned(),
+            r#" "b":"[RDCTD]"}"#.to_owned()
         ))
     );
 }
@@ -331,7 +328,7 @@ fn too_many_candidates_at_the_prefix_cut_give_up_towards_redaction() {
     let mut prefix = "-----BEGIN PRIVATE KEY-----x".repeat(600);
     prefix.push_str(r#"","n":1"#);
     let (prefix, _) = stub(&rules, &prefix, "}").unwrap();
-    assert!(prefix.ends_with("[REDACTED]"), "{prefix}");
+    assert!(prefix.ends_with("[RDCTD]"), "{prefix}");
 }
 
 #[test]
@@ -365,7 +362,7 @@ fn redacts_the_whole_run_of_a_longer_token() {
     let token = format!("ghp_{}", "aB3".repeat(20));
     assert_eq!(
         redacted(&rules, &format!(r#"{{"t":"{token}"}}"#)).as_deref(),
-        Some(r#"{"t":"[REDACTED]"}"#)
+        Some(r#"{"t":"[RDCTD]"}"#)
     );
 }
 
@@ -374,7 +371,7 @@ fn redacts_a_token_followed_by_a_word_byte() {
     let rules = rules();
     assert_eq!(
         redacted(&rules, r#"{"t":"AKIAIOSFODNN7EXAMPLE_backup"}"#).as_deref(),
-        Some(r#"{"t":"[REDACTED]_backup"}"#)
+        Some(r#"{"t":"[RDCTD]_backup"}"#)
     );
 }
 
@@ -385,7 +382,7 @@ fn redacts_a_private_key_with_no_end() {
     let line = format!(r#"{{"t":"-----BEGIN RSA PRIVATE KEY-----\n{body}\n{body}","n":1}}"#);
     assert_eq!(
         redacted(&rules, &line).as_deref(),
-        Some(r#"{"t":"[REDACTED]","n":1}"#)
+        Some(r#"{"t":"[RDCTD]","n":1}"#)
     );
 }
 
@@ -394,6 +391,42 @@ fn redacts_the_password_in_a_url() {
     let rules = rules();
     assert_eq!(
         redacted(&rules, r#"{"t":"postgres://admin:hunter2@db:5432/app"}"#).as_deref(),
-        Some(r#"{"t":"postgres[REDACTED]db:5432/app"}"#)
+        Some(r#"{"t":"postgres[RDCTD]db:5432/app"}"#)
+    );
+}
+
+#[test]
+fn the_placeholder_is_shorter_than_any_match() {
+    assert!(PLACEHOLDER.len() < MIN_MATCH_LEN);
+}
+
+#[test]
+fn redaction_never_lengthens_a_whole_line_or_a_stub_s_suffix() {
+    let rules = RedactionRules::new([Rule::new("short", "k3y[a-z]{5}")]).unwrap();
+    let line = "k3yabcde ".repeat(100);
+    let redacted = redacted(&rules, &line).unwrap();
+    assert_eq!(redacted, "[RDCTD] ".repeat(100));
+    for (_, secret) in samples() {
+        let line = format!("{secret}{secret} {secret}");
+        assert!(redacted_len(&line) <= line.len(), "{line}");
+    }
+    let suffix = r#"aB3aB3aB","n":1}"#;
+    let (_, redacted) = stub(&rules, "{", suffix).unwrap();
+    assert!(redacted.len() < suffix.len(), "{redacted}");
+}
+
+fn redacted_len(line: &str) -> usize {
+    redacted(&rules(), line).map_or(line.len(), |line| line.len())
+}
+
+#[test]
+fn a_prefix_redacted_at_its_cut_grows_by_at_most_the_placeholder_over_a_literal() {
+    let rules = RedactionRules::new([Rule::new("short", "k3y[a-z]{5}")]).unwrap();
+    let prefix = r#"{"t":"k3y"#;
+    let (redacted, _) = stub(&rules, prefix, "}").unwrap();
+    assert_eq!(redacted, r#"{"t":"[RDCTD]"#);
+    assert_eq!(
+        redacted.len() - prefix.len(),
+        PLACEHOLDER.len() - MIN_PREFIX_LEN
     );
 }

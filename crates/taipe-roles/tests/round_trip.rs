@@ -7,7 +7,7 @@ use taipe_roles::Mode;
 
 use taipe_backup::{Convert, Event, Kind, Reader, Writer};
 use taipe_core::index::Timestamp;
-use taipe_core::log::conformance::{RedactSecret, SECRET, push, stream};
+use taipe_core::log::conformance::{RedactSecretTwice, SECRET, push, stream};
 use taipe_core::log::section::Section;
 use taipe_core::log::stub::Stub;
 use taipe_core::log::{
@@ -323,7 +323,7 @@ fn a_backup_restored_through_the_roles_and_backed_up_again_is_the_same_bytes() {
         Harness::from("h"),
         vec![Line::Stub(proven), Line::Stub(secrets)],
     );
-    notes.append(&s, stubs, &RedactSecret).unwrap();
+    notes.append(&s, stubs, &RedactSecretTwice).unwrap();
     let stored = logs
         .get(ids[1])
         .unwrap()

@@ -2,7 +2,7 @@ use super::Kept;
 
 /// What replaces each secret. JSON never escapes any of its bytes, so a line
 /// that parsed before redaction usually still parses after it.
-pub const PLACEHOLDER: &[u8] = b"[REDACTED]";
+pub const PLACEHOLDER: &[u8] = b"[RDCTD]";
 
 /// Removes secrets from what the log keeps of a line, before it is stored.
 /// Redaction is final: the original bytes are not kept anywhere.
