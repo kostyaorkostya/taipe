@@ -254,7 +254,10 @@ has the reasoning.
 ## Redaction
 
 - The server redacts each line before storing it: every match of a rule is
-  replaced by `[REDACTED]`. The placeholder does not name the rule.
+  replaced by `[RDCTD]`. The placeholder does not name the rule.
+- The placeholder is shorter than any match, so redaction never lengthens
+  a whole line or a stub's suffix. Only a stub's prefix, redacted up to
+  its cut, can grow, by at most 4 bytes.
 - A redacted entry keeps the `digest` and `len` of the line as sent, so
   offsets, the generation chain, resume and duplicate detection are
   unaffected. `redacted` marks it, and `stored_digest` covers what was

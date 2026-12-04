@@ -84,3 +84,12 @@ operator chose that no answer of the query service carries them
 ([spec/search.md](../spec/search.md#show));
 [threat-model.md](../threat-model.md#accepted-costs) has what keeping
 them costs.
+
+## Update, 2026-12-04
+
+With the placeholder `[RDCTD]`
+([ADR 0006](0006-redaction-at-ingest-is-final.md)), a stub an append
+stores keeps fewer bytes than its line: its middle is at least 1,024
+bytes, and redaction lengthens its prefix by at most 4. Only a stub that
+a restore or an unarchive stores can keep more, and a restore still does
+not check this.
