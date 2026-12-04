@@ -2002,6 +2002,7 @@ mod tests {
             let index = holding(&[&text, &longer]);
             assert_eq!(stored(&index, 2).0, Codec::ZSTD);
             assert_eq!(read(&index, 1).unwrap(), text);
+            assert_eq!(meta_len(&index, 1).unwrap(), B_BYTES);
             assert!(read(&index, 2).is_err());
             assert!(meta_len(&index, 2).is_err());
 
@@ -2009,6 +2010,7 @@ mod tests {
             store(&index, 1, Codec::RAW, B, text.as_bytes());
             store(&index, 2, Codec::RAW, B + 1, format!("{text}y").as_bytes());
             assert_eq!(read(&index, 1).unwrap(), text);
+            assert_eq!(meta_len(&index, 1).unwrap(), B_BYTES);
             assert!(read(&index, 2).is_err());
             assert!(meta_len(&index, 2).is_err());
         }
