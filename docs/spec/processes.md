@@ -783,7 +783,8 @@ as a fold is in [index.md](index.md).
   or training's ends them.
 - An entry or a training that fails the indexer twice in a row is
   skipped: the starter restarts the indexer with its skip among the skips,
-  which the indexer reads once as it starts.
+  which the indexer reads once as it starts. Two failures are the same
+  training's when they name the same topic and trainable bytes.
 - An entry's skip names the entry's topic and LSN and is kept for as long
   as the starter runs. A starter that dies before the batch holding the
   entry's placeholder doc is applied costs one more failure to find the
