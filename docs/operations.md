@@ -432,8 +432,8 @@ Events an operator acts on:
   index`);
 - from the indexer, `recording a training's skip failed`, with the topic
   and the error, when it cannot write a training's skip into the topic's
-  index; the training is still held back, and the topic's next recovery,
-  in this indexer or the next, tries again;
+  index ([spec/processes.md](spec/processes.md#the-watchdog) says what
+  happens next);
 - from the verifier: a log that does not scrub clean (`the log does not
   scrub clean`, or `cannot scrub the log`), each way an index disagrees
   with its log, an entry a verifier failed parsing, and an index that
