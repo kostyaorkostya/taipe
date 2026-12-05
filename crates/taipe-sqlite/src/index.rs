@@ -2294,6 +2294,7 @@ mod tests {
         use std::ops::RangeInclusive;
         use std::path::Path;
         use std::sync::{Arc, Mutex};
+        use std::time::Duration;
 
         use rusqlite::{Connection, StatementStatus, named_params};
         use taipe_core::index::conformance::{HEADER, Parsed, apply, doc, harness, held};
@@ -2659,6 +2660,29 @@ mod tests {
             let trained = index.train(SAMPLE);
             assert!(matches!(trained, Err(TrainError::Storage(_))));
             index.db.conn.commit_hook(None::<fn() -> bool>).unwrap();
+            assert_eq!(ids(&index), []);
+            apply_all(&mut index, &wide(11, 10));
+            assert_eq!(used(&index), [None; 20]);
+        }
+
+        #[test]
+        fn a_training_that_cannot_store_its_dictionary_fails_and_leaves_none_in_use() {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("index.db");
+            let mut index = fresh(&path);
+            apply_all(&mut index, &wide(1, 10));
+            index.db.conn.busy_timeout(Duration::ZERO).unwrap();
+            let other = Connection::open(&path).unwrap();
+            other.execute_batch("BEGIN IMMEDIATE").unwrap();
+            assert!(matches!(index.train(SAMPLE), Err(TrainError::Storage(_))));
+            other.execute_batch("ROLLBACK").unwrap();
+            other
+                .execute_batch(
+                    "CREATE TRIGGER refused BEFORE INSERT ON dictionaries
+                     BEGIN SELECT RAISE(ABORT, 'refused'); END",
+                )
+                .unwrap();
+            assert!(matches!(index.train(SAMPLE), Err(TrainError::Storage(_))));
             assert_eq!(ids(&index), []);
             apply_all(&mut index, &wide(11, 10));
             assert_eq!(used(&index), [None; 20]);
