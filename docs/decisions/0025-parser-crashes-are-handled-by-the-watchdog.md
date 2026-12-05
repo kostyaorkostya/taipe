@@ -58,7 +58,10 @@ twice in a row is skipped.
   topic's index trains again only once it is due past them, so indexing
   goes on and the index keeps compressing its docs as it did. Unlike an
   entry's skip, which a rebuild needs again, a training's skip ends once
-  the topic's index trains.
+  the indexer that holds it trains the topic's index or drops its record
+  of the failed training.
+- The indexer, not the starter, ends a training's skip, by clearing it on
+  the heartbeat page: the starter cannot see a training or a reset.
 - A training cannot beat while it runs, and one takes about a tenth of a
   second on a 2 MiB sample, so a beat that names a training shares the
   entry's short timeout, `starter.parse_timeout` renamed
