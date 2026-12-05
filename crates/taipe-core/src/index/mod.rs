@@ -24,7 +24,10 @@ pub use trigram::{NulInTerm, match_expression, trigrams};
 pub use verify::{Checked, Finding, Opened, ScrubbedLog, Verifiable, Verifier};
 pub use watch::{Heartbeat, Skips, Watch};
 
-use crate::log::{Digest, Entry, Harness, Lsn, StorageError, StreamId, TopicId};
+use crate::log::{
+    Digest, Entry, Harness, Kept, Lsn, StorageError, StreamId, TopicId, TrainError, Trainable,
+    Trained,
+};
 use crate::search::{Candidate, MAX_CANDIDATES};
 
 /// Longest session, agent, tool or call id a parser gives, in bytes; longer
@@ -348,6 +351,27 @@ pub trait IndexWrite: IndexRead {
     ///
     /// Panics if `to` is not a checkpoint.
     fn rewind(&mut self, to: Lsn) -> Result<(), StorageError>;
+
+    /// Returns the index's trainable bytes, what [`Doc::trainable`] each
+    /// doc it holds adds, and those of its newest dictionary.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if the store fails.
+    fn trainable(&self) -> Result<Trainable, StorageError>;
+
+    /// Trains how the index stores the docs applied from now on, on what
+    /// [`Sampling`](crate::log::Sampling) takes of its newest docs within
+    /// `sample` bytes. Returns `None` without training unless the index has
+    /// trainable bytes past its newest dictionary's.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TrainError::TooSmall`] if the sample is too small,
+    /// [`TrainError::Failed`] if nothing could be trained from it, and
+    /// [`TrainError::Storage`] if the store fails, a doc of the sample whose
+    /// text does not read back included.
+    fn train(&mut self, sample: u64) -> Result<Option<Trained>, TrainError>;
 }
 
 /// What an index was built from: the topic, the version of the parsers and
@@ -601,6 +625,18 @@ pub struct DocMeta {
 }
 
 impl Doc {
+    /// Returns what a doc whose text is `len` bytes adds to its index's
+    /// trainable bytes: as for an entry, up to
+    /// [`Kept::TRAINABLE_PREFIX`], and none if it is `truncated`.
+    #[must_use]
+    pub fn trainable(len: u64, truncated: bool) -> u64 {
+        if truncated {
+            0
+        } else {
+            len.min(Kept::TRAINABLE_PREFIX)
+        }
+    }
+
     /// Returns the doc as [`IndexRead::docs_of`] gives it, its handles
     /// printed among those of `index`.
     ///

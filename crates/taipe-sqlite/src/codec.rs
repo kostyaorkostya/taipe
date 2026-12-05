@@ -1,4 +1,6 @@
 use std::borrow::Cow;
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::io;
 
 use bytes::Bytes;
@@ -33,7 +35,7 @@ impl ToSql for Codec {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct DictionaryId(pub u64);
 
 impl ToSql for DictionaryId {
@@ -86,6 +88,11 @@ impl Encoder {
         self.compressor.set_dictionary(Self::LEVEL, dictionary)?;
         self.dictionary = Some(id);
         Ok(())
+    }
+
+    pub fn clear_dictionary(&mut self) -> io::Result<()> {
+        self.dictionary = None;
+        self.compressor.set_dictionary(Self::LEVEL, &[])
     }
 
     /// Returns the stored form of `line`: compressed, unless that is no
@@ -155,6 +162,47 @@ impl Decoder {
             self.loaded = Some(id);
         }
         Ok(())
+    }
+}
+
+/// Decodes zstd frames compressed with any of several dictionaries, keeping
+/// each dictionary it loads until [`Self::clear`].
+pub struct Decoders {
+    plain: Decompressor<'static>,
+    loaded: HashMap<DictionaryId, Decompressor<'static>>,
+}
+
+impl Decoders {
+    pub fn new() -> io::Result<Self> {
+        Ok(Self {
+            plain: Decompressor::new()?,
+            loaded: HashMap::new(),
+        })
+    }
+
+    /// Decodes `frame`, compressed with `dictionary`, into at most `len`
+    /// bytes, calling `load` for a dictionary not loaded yet.
+    pub fn decode(
+        &mut self,
+        dictionary: Option<DictionaryId>,
+        frame: &[u8],
+        len: u64,
+        load: impl FnOnce(DictionaryId) -> io::Result<Vec<u8>>,
+    ) -> io::Result<Vec<u8>> {
+        let len = usize::try_from(len)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let decompressor = match dictionary {
+            None => &mut self.plain,
+            Some(id) => match self.loaded.entry(id) {
+                Entry::Occupied(loaded) => loaded.into_mut(),
+                Entry::Vacant(slot) => slot.insert(Decompressor::with_dictionary(&load(id)?)?),
+            },
+        };
+        decompressor.decompress(frame, len)
+    }
+
+    pub fn clear(&mut self) {
+        self.loaded.clear();
     }
 }
 
@@ -261,6 +309,53 @@ mod tests {
         );
         let read = decoder.decode(written.codec, &written.bytes, len, no_dictionary);
         assert_eq!(read.unwrap(), line);
+    }
+
+    #[test]
+    fn decoders_load_each_dictionary_once_until_cleared() {
+        let dictionaries = [LINE.repeat(4), [b"[1]".as_slice(), LINE].concat().repeat(4)];
+        let line = LINE.repeat(3);
+        let mut encoder = Encoder::new().unwrap();
+        let mut stored = vec![encoder.encode(&line).unwrap()];
+        for (id, dictionary) in (1..).zip(&dictionaries) {
+            encoder
+                .set_dictionary(DictionaryId(id), dictionary)
+                .unwrap();
+            stored.push(encoder.encode(&line).unwrap());
+        }
+        encoder.clear_dictionary().unwrap();
+        let plain = encoder.encode(&line).unwrap();
+        assert_eq!(plain.codec, Codec::Zstd(None));
+
+        let loads = Cell::new(0);
+        let load = |id: DictionaryId| {
+            loads.set(loads.get() + 1);
+            Ok(dictionaries[usize::try_from(id.0 - 1).unwrap()].clone())
+        };
+        let mut decoders = Decoders::new().unwrap();
+        let len = line.len() as u64;
+        for _ in 0..2 {
+            for written in stored.iter().rev().chain(&stored).chain([&plain]) {
+                let read = decoders
+                    .decode(written.codec.dictionary(), &written.bytes, len, load)
+                    .unwrap();
+                assert_eq!(read, line);
+            }
+        }
+        assert_eq!(loads.get(), 2);
+        decoders.clear();
+        decoders
+            .decode(stored[1].codec.dictionary(), &stored[1].bytes, len, load)
+            .unwrap();
+        assert_eq!(loads.get(), 3);
+        let failed = decoders.decode(stored[2].codec.dictionary(), &stored[2].bytes, len, |_| {
+            Err(io::Error::other("gone"))
+        });
+        assert!(failed.is_err());
+        decoders
+            .decode(stored[2].codec.dictionary(), &stored[2].bytes, len, load)
+            .unwrap();
+        assert_eq!(loads.get(), 4, "a failed load keeps nothing");
     }
 
     #[test]

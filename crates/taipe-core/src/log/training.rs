@@ -3,7 +3,8 @@ use std::error::Error;
 use super::StorageError;
 
 /// A log's or an index's trainable bytes: what each entry
-/// ([`Kept::trainable`](super::Kept::trainable)) or doc it holds adds.
+/// ([`Kept::trainable`](super::Kept::trainable)) or doc
+/// ([`Doc::trainable`](crate::index::Doc::trainable)) it holds adds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Trainable {

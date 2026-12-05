@@ -11,7 +11,7 @@ use taipe_core::log::{Lsn, StorageError};
 use taipe_core::search::backend::{Chosen, DocView, Plan, Scratch};
 use taipe_core::search::{CursorSeal, Interrupt, Order, Page, Query, Search, SearchError, TimeKey};
 
-use crate::codec::Decoder;
+use crate::codec::Decoders;
 use crate::error::Error;
 use crate::index::{IndexDb, KindCode, chain_key, doc_columns, handles, text_columns, time_key};
 use crate::sql::{RowExt, bound};
@@ -80,17 +80,19 @@ impl Search for IndexDb {
         // One read transaction, so that the page sees one state of the index
         // even if the indexer rewinds it meanwhile.
         let tx = self.conn.unchecked_transaction().map_err(storage)?;
-        let page = self.interruptible(interrupt, || {
-            let plan = Plan::new(self, query, seal, interrupt)?;
-            let mut terms = String::new();
-            match_expression(query.terms.iter().map(String::as_str), &mut terms)?;
-            let terms = (!terms.is_empty()).then_some(terms.as_str());
-            let bump = Bump::new();
-            let chosen = match (plan.order(), terms) {
-                (Order::Relevance, Some(terms)) => self.relevance(&plan, &bump, terms),
-                _ => Walk::new(self, &plan, terms).page(),
-            }?;
-            plan.page(chosen, |id| self.hit(id))
+        let page = self.decoding(|| {
+            self.interruptible(interrupt, || {
+                let plan = Plan::new(self, query, seal, interrupt)?;
+                let mut terms = String::new();
+                match_expression(query.terms.iter().map(String::as_str), &mut terms)?;
+                let terms = (!terms.is_empty()).then_some(terms.as_str());
+                let bump = Bump::new();
+                let chosen = match (plan.order(), terms) {
+                    (Order::Relevance, Some(terms)) => self.relevance(&plan, &bump, terms),
+                    _ => Walk::new(self, &plan, terms).page(),
+                }?;
+                plan.page(chosen, |id| self.hit(id))
+            })
         })?;
         tx.finish().map_err(storage)?;
         Ok(page)
@@ -111,7 +113,7 @@ impl IndexDb {
             conn,
             interrupt,
             line_ceiling,
-            decoder: RefCell::new(Decoder::new()?),
+            decoders: RefCell::new(Decoders::new()?),
         })
     }
 

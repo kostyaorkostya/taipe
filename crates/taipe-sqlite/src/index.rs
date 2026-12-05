@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::io;
+use std::mem::DropGuard;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -16,12 +17,16 @@ use taipe_core::index::{
     SessionRow, SubagentHandle, SubagentRow, Timestamp, Unnamed,
 };
 use taipe_core::log::Harness;
-use taipe_core::log::{Digest, IdentityId, Lsn, StorageError, StreamId, TopicId};
+use taipe_core::log::{
+    Digest, IdentityId, Lsn, StorageError, StreamId, TopicId, TrainError, Trainable, Trained,
+};
 use taipe_core::search::{CursorSeal, Interrupt, Page, Query, Search, SearchError};
+use tracing::warn;
 
 use crate::checkpoint::{self, CheckpointMode, WalCheckpoint};
-use crate::codec::{Codec, Decoder, Encoder};
+use crate::codec::{Codec, Decoders, DictionaryId, Encoder};
 use crate::error::Result;
+use crate::sample::Sample;
 use crate::schema::Schema;
 use crate::sql::{RowExt, bound};
 use crate::wal::retry_recovery;
@@ -46,7 +51,7 @@ pub(crate) use time_key;
 /// longer value or converts one.
 macro_rules! text_columns {
     () => {
-        "docs.codec, docs.len, octet_length(docs.bytes) AS stored,
+        "docs.codec, docs.dictionary, docs.len, octet_length(docs.bytes) AS stored,
          CASE WHEN typeof(docs.bytes) = 'blob' AND octet_length(docs.bytes) <= :bound
          THEN docs.bytes END AS bytes"
     };
@@ -112,7 +117,15 @@ const SCHEMA: Schema = Schema::new(
 CREATE TABLE header (
     topic BLOB NOT NULL CHECK (length(topic) = 16),
     parsers INTEGER NOT NULL,
-    line_ceiling INTEGER NOT NULL
+    line_ceiling INTEGER NOT NULL,
+    trainable INTEGER NOT NULL DEFAULT 0
+) STRICT;
+
+CREATE TABLE dictionaries (
+    id INTEGER PRIMARY KEY,
+    trained INTEGER NOT NULL UNIQUE,
+    digest BLOB NOT NULL CHECK (length(digest) = 32),
+    bytes BLOB NOT NULL
 ) STRICT;
 
 CREATE TABLE checkpoints (
@@ -154,6 +167,7 @@ CREATE TABLE docs (
     call TEXT,
     truncated INTEGER NOT NULL,
     codec INTEGER NOT NULL,
+    dictionary INTEGER,
     len INTEGER NOT NULL,
     bytes BLOB NOT NULL,
     UNIQUE (lsn, n),
@@ -207,10 +221,25 @@ impl SqliteIndex {
     }
 
     fn with(conn: Connection, line_ceiling: u64) -> Result<Self, StorageError> {
-        Ok(Self {
+        let mut index = Self {
             db: IndexDb::new(conn, line_ceiling)?,
             encoder: Encoder::checksummed().map_err(crate::error::Error::from)?,
-        })
+        };
+        index.compress_with_the_newest()?;
+        Ok(index)
+    }
+
+    fn compress_with_the_newest(&mut self) -> Result<()> {
+        self.encoder.clear_dictionary()?;
+        let loaded = self.db.newest_dictionary().and_then(|newest| match newest {
+            Some((id, dictionary)) => self.encoder.set_dictionary(id, &dictionary),
+            None => Ok(()),
+        });
+        if let Err(error) = loaded {
+            let topic = self.db.header().ok().flatten().map(|header| header.topic);
+            warn!(?topic, %error, "cannot load the index's dictionary");
+        }
+        Ok(())
     }
 
     /// Copies committed pages from the WAL back into the database, returning
@@ -345,7 +374,7 @@ pub(crate) struct IndexDb {
     pub(crate) conn: Connection,
     pub(crate) interrupt: Arc<Mutex<Interrupt>>,
     pub(crate) line_ceiling: u64,
-    pub(crate) decoder: RefCell<Decoder>,
+    pub(crate) decoders: RefCell<Decoders>,
 }
 
 impl IndexDb {
@@ -599,27 +628,103 @@ impl IndexDb {
             return Err(TextError::Stored(stored).at(row, "bytes"));
         }
         let bytes = row.get_ref("bytes")?.as_blob()?;
-        let decoded = match row.get::<_, i64>("codec")? {
-            Codec::RAW => bytes.to_vec(),
-            Codec::ZSTD => self
-                .decoder
+        let decoded = match row.codec()? {
+            Codec::Raw => bytes.to_vec(),
+            Codec::Zstd(dictionary) => self
+                .decoders
                 .borrow_mut()
-                .decode(Codec::Zstd(None), bytes, len, |_| {
-                    Err(io::ErrorKind::InvalidData.into())
-                })
-                .map_err(|error| TextError::Frame(error).at(row, "bytes"))?
-                .into(),
-            code => {
-                return Err(rusqlite::Error::IntegralValueOutOfRange(
-                    row.as_ref().column_index("codec")?,
-                    code,
-                ));
-            }
+                .decode(dictionary, bytes, len, |id| self.dictionary(id))
+                .map_err(|error| TextError::Frame(error).at(row, "bytes"))?,
         };
         if decoded.len() as u64 != len {
             return Err(TextError::Decoded(decoded.len()).at(row, "bytes"));
         }
         String::from_utf8(decoded).map_err(|error| TextError::Utf8(error).at(row, "bytes"))
+    }
+
+    /// Runs `read`, which decodes docs' text, keeping the dictionaries it
+    /// loads only until it returns: a rewind can drop a dictionary and a
+    /// later training store another under its id.
+    pub(crate) fn decoding<T>(&self, read: impl FnOnce() -> T) -> T {
+        let _loaded = DropGuard::new(&self.decoders, |decoders| decoders.borrow_mut().clear());
+        read()
+    }
+
+    fn dictionary(&self, id: DictionaryId) -> io::Result<Vec<u8>> {
+        let invalid = |problem: &str| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("dictionary {} {problem}", id.0),
+            )
+        };
+        let (digest, bytes) = self
+            .conn
+            .prepare_cached(DICTIONARY)
+            .and_then(|mut stmt| {
+                stmt.query_row(
+                    named_params! {
+                        ":id": id,
+                        ":bound": bound(Sample::LARGEST_DICTIONARY),
+                    },
+                    |row| {
+                        Ok((
+                            row.digest("digest")?,
+                            row.get::<_, Option<Vec<u8>>>("bytes")?,
+                        ))
+                    },
+                )
+                .optional()
+            })
+            .map_err(io::Error::other)?
+            .ok_or_else(|| invalid("is missing"))?;
+        let bytes = bytes.ok_or_else(|| invalid("is past the largest a training makes"))?;
+        if Digest::of(&bytes) != digest {
+            return Err(invalid("does not match its digest"));
+        }
+        Ok(bytes)
+    }
+
+    fn newest_dictionary(&self) -> io::Result<Option<(DictionaryId, Vec<u8>)>> {
+        let newest = self
+            .conn
+            .prepare_cached("SELECT id FROM dictionaries ORDER BY trained DESC LIMIT 1")
+            .and_then(|mut stmt| stmt.query_row([], |row| row.get(0)).optional())
+            .map_err(io::Error::other)?;
+        newest.map(|id| Ok((id, self.dictionary(id)?))).transpose()
+    }
+
+    fn trainable(&self) -> Result<Trainable> {
+        Ok(self.conn.query_row(
+            "SELECT (SELECT coalesce(max(trainable), 0) FROM header) AS bytes,
+                    (SELECT coalesce(max(trained), 0) FROM dictionaries) AS trained",
+            [],
+            |row| {
+                Ok(Trainable {
+                    bytes: row.get("bytes")?,
+                    trained: row.get("trained")?,
+                })
+            },
+        )?)
+    }
+
+    fn fill(&self, sample: &mut Sample) -> Result<()> {
+        self.decoding(|| {
+            let mut stmt = self.conn.prepare_cached(concat!(
+                "SELECT truncated, ",
+                text_columns!(),
+                " FROM docs ORDER BY lsn DESC, n DESC"
+            ))?;
+            let mut rows = stmt.query(named_params! { ":bound": bound(self.line_ceiling) })?;
+            while !sample.is_full()
+                && let Some(row) = rows.next()?
+            {
+                let trainable = Doc::trainable(row.get("len")?, row.get("truncated")?);
+                if trainable > 0 {
+                    sample.push(self.text(row)?.as_bytes(), trainable);
+                }
+            }
+            Ok(())
+        })
     }
 
     pub(crate) fn doc(&self, row: &Row<'_>) -> rusqlite::Result<Doc> {
@@ -696,7 +801,7 @@ impl IndexRead for IndexDb {
         upto: Lsn,
         limit: usize,
     ) -> Result<Vec<Doc>, StorageError> {
-        Ok(self.docs(after, upto, limit)?)
+        Ok(self.decoding(|| self.docs(after, upto, limit))?)
     }
 
     fn docs_of(&self, entries: &[Checkpoint]) -> Result<Vec<Option<EntryDocs>>, StorageError> {
@@ -721,12 +826,14 @@ impl IndexRead for IndexDb {
         entry: Checkpoint,
         docs: Range<u32>,
     ) -> Result<Option<Vec<String>>, StorageError> {
-        Ok(self.in_one_read(|| {
-            if self.holds(entry)? {
-                self.texts(entry.lsn, docs).map(Some)
-            } else {
-                Ok(None)
-            }
+        Ok(self.decoding(|| {
+            self.in_one_read(|| {
+                if self.holds(entry)? {
+                    self.texts(entry.lsn, docs).map(Some)
+                } else {
+                    Ok(None)
+                }
+            })
         })?)
     }
 
@@ -767,7 +874,7 @@ impl IndexRead for IndexDb {
     }
 
     fn newest_of(&self, session: SessionHandle) -> Result<Doc, StorageError> {
-        Ok(self.newest_doc(session)?)
+        Ok(self.decoding(|| self.newest_doc(session))?)
     }
 
     fn entries_starting(
@@ -824,6 +931,13 @@ const NEWEST_OF: &str = concat!(
 );
 
 const SESSION_ROW: &str = "SELECT harness, harness_id FROM sessions WHERE handle = :handle";
+
+/// A dictionary's digest, and its bytes if they are a blob within `:bound`,
+/// so that SQLite never loads a longer value.
+const DICTIONARY: &str = "SELECT digest,
+            CASE WHEN typeof(bytes) = 'blob' AND octet_length(bytes) <= :bound
+            THEN bytes END AS bytes
+     FROM dictionaries WHERE id = :id";
 
 const SUBAGENT_ROW: &str = "SELECT sessions.handle AS session, subagents.harness_id
      FROM subagents JOIN sessions ON sessions.id = subagents.session
@@ -1021,7 +1135,8 @@ impl IndexWrite for SqliteIndex {
     fn reset(&mut self, header: Header) -> Result<(), StorageError> {
         let tx = IndexTx::begin(&mut self.db.conn)?;
         tx.reset(header)?;
-        Ok(tx.commit()?)
+        tx.commit()?;
+        Ok(self.compress_with_the_newest()?)
     }
 
     fn apply(&mut self, batch: Batch<'_>) -> Result<(), StorageError> {
@@ -1033,7 +1148,38 @@ impl IndexWrite for SqliteIndex {
     fn rewind(&mut self, to: Lsn) -> Result<(), StorageError> {
         let tx = IndexTx::begin(&mut self.db.conn)?;
         tx.rewind(to)?;
-        Ok(tx.commit()?)
+        tx.commit()?;
+        Ok(self.compress_with_the_newest()?)
+    }
+
+    fn trainable(&self) -> Result<Trainable, StorageError> {
+        Ok(self.db.trainable()?)
+    }
+
+    fn train(&mut self, sample: u64) -> Result<Option<Trained>, TrainError> {
+        let trainable = self.db.trainable()?;
+        if trainable.since_trained() == 0 {
+            return Ok(None);
+        }
+        let mut taken = Sample::new(sample, trainable);
+        self.db.fill(&mut taken)?;
+        let (dictionary, trained) = taken.train()?;
+        let id = self.db.conn.query_row(
+            "INSERT INTO dictionaries (trained, digest, bytes)
+             VALUES (:trained, :digest, :bytes)
+             RETURNING id",
+            named_params! {
+                ":trained": trainable.bytes,
+                ":digest": Digest::of(&dictionary).as_bytes(),
+                ":bytes": dictionary,
+            },
+            |row| row.get(0),
+        );
+        let id = id.map_err(crate::error::Error::from)?;
+        if let Err(error) = self.encoder.set_dictionary(id, &dictionary) {
+            warn!(%error, "the new dictionary could not be loaded; docs are stored without one");
+        }
+        Ok(Some(trained))
     }
 }
 
@@ -1108,6 +1254,7 @@ impl<'c> IndexTx<'c> {
              DELETE FROM subagents;
              DELETE FROM sessions;
              DELETE FROM checkpoints;
+             DELETE FROM dictionaries;
              DELETE FROM header;",
         )?;
         self.0.execute(
@@ -1130,9 +1277,15 @@ impl<'c> IndexTx<'c> {
         let topic = self.topic()?.expect("apply before reset");
         let position = self.0.checkpoint_at_or_before(Lsn::MAX)?.lsn;
         batch.assert_follows(position);
+        let mut trainable = 0;
         for doc in &batch.docs {
-            self.insert(topic, doc, encoder)?;
+            if self.insert(topic, doc, encoder)? {
+                trainable += Doc::trainable(doc.text.len() as u64, doc.truncated);
+            }
         }
+        self.0
+            .prepare_cached("UPDATE header SET trainable = trainable + :trainable")?
+            .execute(named_params! { ":trainable": trainable })?;
         let mut insert = self.0.prepare_cached(
             "INSERT INTO checkpoints (lsn, topic_chain) VALUES (:lsn, :topic_chain)",
         )?;
@@ -1158,16 +1311,26 @@ impl<'c> IndexTx<'c> {
         )?;
         let mut sessions = BTreeSet::new();
         let mut subagents = BTreeSet::new();
+        let mut trainable = 0;
         {
-            let mut deleted = self
-                .0
-                .prepare("DELETE FROM docs WHERE lsn > :to RETURNING session, subagent")?;
+            let mut deleted = self.0.prepare(
+                "DELETE FROM docs WHERE lsn > :to RETURNING session, subagent, len, truncated",
+            )?;
             let mut rows = deleted.query(to)?;
             while let Some(row) = rows.next()? {
                 sessions.extend(row.get::<_, Option<i64>>("session")?);
                 subagents.extend(row.get::<_, Option<i64>>("subagent")?);
+                trainable += Doc::trainable(row.get("len")?, row.get("truncated")?);
             }
         }
+        self.0.execute(
+            "UPDATE header SET trainable = trainable - :trainable",
+            named_params! { ":trainable": trainable },
+        )?;
+        self.0.execute(
+            "DELETE FROM dictionaries WHERE trained > (SELECT trainable FROM header)",
+            [],
+        )?;
         let mut drop_subagent = self.0.prepare_cached(DROP_SUBAGENT)?;
         for id in subagents {
             drop_subagent.execute(named_params! { ":id": id })?;
@@ -1230,9 +1393,9 @@ impl<'c> IndexTx<'c> {
             )?)
     }
 
-    fn insert(&self, topic: TopicId, doc: &DocRef<'_>, encoder: &mut Encoder) -> Result<()> {
+    fn insert(&self, topic: TopicId, doc: &DocRef<'_>, encoder: &mut Encoder) -> Result<bool> {
         if self.0.stored_copy(doc.key, doc.id.n)?.is_some() {
-            return Ok(());
+            return Ok(false);
         }
         let key = StoredKey::from(&doc.key);
         let looked_up: Option<String>;
@@ -1266,9 +1429,9 @@ impl<'c> IndexTx<'c> {
             .0
             .prepare_cached(
                 "INSERT INTO docs (lsn, n, key_kind, key, ts, session, subagent, kind, tool,
-                                   call, truncated, codec, len, bytes)
+                                   call, truncated, codec, dictionary, len, bytes)
                  VALUES (:lsn, :n, :key_kind, :key, :ts, :session, :subagent, :kind, :tool,
-                         :call, :truncated, :codec, :len, :bytes)
+                         :call, :truncated, :codec, :dictionary, :len, :bytes)
                  RETURNING id",
             )?
             .query_row(
@@ -1285,6 +1448,7 @@ impl<'c> IndexTx<'c> {
                     ":call": doc.call,
                     ":truncated": doc.truncated,
                     ":codec": text.codec,
+                    ":dictionary": text.codec.dictionary(),
                     ":len": doc.text.len(),
                     ":bytes": text.bytes,
                 },
@@ -1293,7 +1457,7 @@ impl<'c> IndexTx<'c> {
         self.0
             .prepare_cached("INSERT INTO docs_fts (rowid, text) VALUES (:id, :text)")?
             .execute(named_params! { ":id": id, ":text": doc.text })?;
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -2109,6 +2273,353 @@ mod tests {
                 .unwrap()
                 .collect::<rusqlite::Result<_>>()
                 .unwrap()
+        }
+    }
+
+    mod dictionaries {
+        use std::ops::RangeInclusive;
+        use std::path::Path;
+
+        use rusqlite::{Connection, StatementStatus, named_params};
+        use taipe_core::index::conformance::{HEADER, Parsed, apply, doc, held};
+        use taipe_core::index::{DocId, IndexRead, IndexWrite};
+        use taipe_core::log::{Digest, Lsn, StorageError, TrainError};
+        use taipe_core::search::conformance::interrupt_after;
+        use taipe_core::search::{Order, PlainSeal, Query, Search};
+        use tempfile::TempDir;
+
+        use super::super::{DICTIONARY, SqliteIndex, SqliteIndexReader};
+        use crate::codec::DictionaryId;
+        use crate::sample::Sample;
+
+        const CEILING: u64 = 1 << 20;
+        const SAMPLE: u64 = 2 << 20;
+
+        fn wide(first: u64, count: u64) -> Vec<Parsed> {
+            (first..first + count)
+                .map(|lsn| {
+                    let text = format!(
+                        "{lsn}: {} {}",
+                        "lorem ipsum dolor sit amet ".repeat(400),
+                        lsn * 7919
+                    );
+                    doc(lsn, 0, &format!("w{lsn}"), &text)
+                })
+                .collect()
+        }
+
+        fn apply_all(index: &mut SqliteIndex, docs: &[Parsed]) {
+            apply(index, docs.last().unwrap().id.lsn.0, docs);
+        }
+
+        fn train(index: &mut SqliteIndex) {
+            index.train(SAMPLE).unwrap().expect("trained");
+        }
+
+        fn in_memory() -> SqliteIndex {
+            let mut index = SqliteIndex::open_in_memory(CEILING).unwrap();
+            index.reset(HEADER).unwrap();
+            index
+        }
+
+        fn fresh(path: &Path) -> SqliteIndex {
+            let mut index = SqliteIndex::open(path, CEILING).unwrap();
+            index.reset(HEADER).unwrap();
+            index
+        }
+
+        fn trained(mut index: SqliteIndex, twice: bool) -> SqliteIndex {
+            apply_all(&mut index, &wide(1, 10));
+            train(&mut index);
+            apply_all(&mut index, &wide(11, 10));
+            if twice {
+                train(&mut index);
+                apply_all(&mut index, &wide(21, 10));
+            }
+            index
+        }
+
+        fn column(index: &SqliteIndex, sql: &str) -> Vec<Option<u64>> {
+            index
+                .db
+                .conn
+                .prepare(sql)
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        }
+
+        fn used(index: &SqliteIndex) -> Vec<Option<u64>> {
+            column(index, "SELECT dictionary FROM docs ORDER BY lsn, n")
+        }
+
+        fn ids(index: &SqliteIndex) -> Vec<Option<u64>> {
+            column(index, "SELECT id FROM dictionaries ORDER BY id")
+        }
+
+        fn stored_bytes(index: &SqliteIndex, lsns: RangeInclusive<u64>) -> u64 {
+            index
+                .db
+                .conn
+                .query_row(
+                    "SELECT sum(length(bytes)) FROM docs WHERE lsn BETWEEN ?1 AND ?2",
+                    [lsns.start(), lsns.end()],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        }
+
+        fn read(index: &dyn IndexRead, lsn: u64) -> Result<String, StorageError> {
+            let entry = index.checkpoint_at_or_before(Lsn(lsn)).unwrap();
+            Ok(index.texts_of(entry, 0..1)?.unwrap().remove(0))
+        }
+
+        fn reads(index: &dyn IndexRead, lsns: RangeInclusive<u64>) -> Vec<bool> {
+            lsns.map(|lsn| read(index, lsn).is_ok()).collect()
+        }
+
+        fn runs<T: Clone>(runs: &[(T, usize)]) -> Vec<T> {
+            runs.iter()
+                .flat_map(|(value, count)| vec![value.clone(); *count])
+                .collect()
+        }
+
+        #[test]
+        fn docs_applied_after_a_training_use_it_and_every_doc_reads_back() {
+            let index = trained(in_memory(), false);
+            assert_eq!(used(&index), runs(&[(None, 10), (Some(1), 10)]));
+            let docs = [wide(1, 10), wide(11, 10)].concat();
+            assert_eq!(index.scan(None, Lsn::MAX, usize::MAX).unwrap(), held(&docs));
+
+            let mut untrained = in_memory();
+            apply_all(&mut untrained, &docs);
+            assert!(stored_bytes(&index, 11..=20) < stored_bytes(&untrained, 11..=20));
+        }
+
+        #[test]
+        fn a_rewind_past_a_training_drops_its_dictionary_and_later_docs_use_the_earlier_one() {
+            let mut index = trained(in_memory(), true);
+            assert_eq!(ids(&index), [Some(1), Some(2)]);
+            index.rewind(Lsn(15)).unwrap();
+            assert_eq!(ids(&index), [Some(1)]);
+            apply_all(&mut index, &wide(16, 10));
+            assert_eq!(used(&index), runs(&[(None, 10), (Some(1), 15)]));
+            assert_eq!(reads(&index, 1..=25), [true; 25]);
+        }
+
+        #[test]
+        fn a_reset_drops_every_dictionary() {
+            let mut index = trained(in_memory(), false);
+            index.reset(HEADER).unwrap();
+            assert_eq!(ids(&index), []);
+            apply_all(&mut index, &wide(1, 10));
+            assert_eq!(used(&index), [None; 10]);
+        }
+
+        #[test]
+        fn a_reopened_index_compresses_with_its_newest_dictionary() {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("index.db");
+            drop(trained(fresh(&path), true));
+            let mut index = SqliteIndex::open(&path, CEILING).unwrap();
+            apply_all(&mut index, &wide(31, 5));
+            assert_eq!(used(&index)[30..], [Some(2); 5]);
+        }
+
+        fn damage(path: &Path, sql: &str) {
+            let over = vec![b'x'; Sample::LARGEST_DICTIONARY + 1];
+            let conn = Connection::open(path).unwrap();
+            let changed = if sql.contains(":over") {
+                conn.execute(
+                    sql,
+                    named_params! { ":over": over, ":digest": Digest::of(&over).as_bytes() },
+                )
+            } else {
+                conn.execute(sql, [])
+            };
+            assert_eq!(changed.unwrap(), 1, "{sql}");
+        }
+
+        const DAMAGES: [&str; 3] = [
+            "UPDATE dictionaries SET bytes = zeroblob(length(bytes)) WHERE id = 1",
+            "UPDATE dictionaries SET digest = zeroblob(32) WHERE id = 1",
+            "UPDATE dictionaries SET bytes = :over, digest = :digest WHERE id = 1",
+        ];
+
+        #[test]
+        fn a_writer_whose_dictionary_fails_to_load_at_open_compresses_with_none() {
+            for sql in DAMAGES {
+                let dir = TempDir::new().unwrap();
+                let path = dir.path().join("index.db");
+                drop(trained(fresh(&path), false));
+                damage(&path, sql);
+                let mut index = SqliteIndex::open(&path, CEILING).unwrap();
+                apply_all(&mut index, &wide(21, 10));
+                assert_eq!(
+                    used(&index),
+                    runs(&[(None, 10), (Some(1), 10), (None, 10)]),
+                    "{sql}"
+                );
+                let expected = runs(&[(true, 10), (false, 10), (true, 10)]);
+                assert_eq!(reads(&index, 1..=30), expected, "{sql}");
+                let reader = SqliteIndexReader::open(&path, CEILING).unwrap();
+                assert_eq!(reads(&reader, 1..=30), expected, "{sql}");
+                let after = DocId { lsn: Lsn(20), n: 0 };
+                let applied = index.scan(Some(after), Lsn::MAX, 10).unwrap();
+                assert_eq!(applied, held(&wide(21, 10)), "{sql}");
+            }
+        }
+
+        #[test]
+        fn a_writer_whose_dictionary_fails_to_load_after_a_rewind_compresses_with_none() {
+            for sql in DAMAGES {
+                let dir = TempDir::new().unwrap();
+                let path = dir.path().join("index.db");
+                let mut index = trained(fresh(&path), true);
+                damage(&path, sql);
+                index.rewind(Lsn(15)).unwrap();
+                apply_all(&mut index, &wide(16, 10));
+                assert_eq!(
+                    used(&index),
+                    runs(&[(None, 10), (Some(1), 5), (None, 10)]),
+                    "{sql}"
+                );
+                let expected = runs(&[(true, 10), (false, 5), (true, 10)]);
+                assert_eq!(reads(&index, 1..=25), expected, "{sql}");
+            }
+        }
+
+        #[test]
+        fn a_doc_naming_a_dictionary_not_in_the_index_fails_its_read() {
+            let index = trained(in_memory(), false);
+            index
+                .db
+                .conn
+                .execute("DELETE FROM dictionaries", [])
+                .unwrap();
+            let error = read(&index, 11).unwrap_err();
+            assert!(error.to_string().contains("missing"), "{error}");
+            assert_eq!(reads(&index, 1..=20), runs(&[(true, 10), (false, 10)]));
+        }
+
+        #[test]
+        fn a_dictionary_past_the_largest_a_training_makes_is_not_loaded() {
+            let index = in_memory();
+            let largest = Sample::LARGEST_DICTIONARY;
+            for (trained, len) in [(1, largest), (2, largest + 1)] {
+                let bytes = vec![b'x'; len];
+                index
+                    .db
+                    .conn
+                    .execute(
+                        "INSERT INTO dictionaries (trained, digest, bytes) VALUES (?1, ?2, ?3)",
+                        rusqlite::params![trained, Digest::of(&bytes).as_bytes(), bytes],
+                    )
+                    .unwrap();
+            }
+            let loaded = |id: u64| -> Option<Vec<u8>> {
+                index
+                    .db
+                    .conn
+                    .query_row(
+                        DICTIONARY,
+                        named_params! { ":id": id, ":bound": largest },
+                        |row| row.get("bytes"),
+                    )
+                    .unwrap()
+            };
+            assert_eq!(loaded(1).map(|bytes| bytes.len()), Some(largest));
+            assert_eq!(loaded(2), None);
+            assert_eq!(index.db.dictionary(DictionaryId(1)).unwrap().len(), largest);
+            let error = index.db.dictionary(DictionaryId(2)).unwrap_err();
+            assert!(error.to_string().contains("largest"), "{error}");
+        }
+
+        #[test]
+        fn a_training_whose_sample_meets_a_doc_that_does_not_decode_fails() {
+            let mut index = in_memory();
+            apply_all(&mut index, &wide(1, 10));
+            index
+                .db
+                .conn
+                .execute(
+                    "UPDATE docs SET bytes = zeroblob(length(bytes)) WHERE lsn = 5",
+                    [],
+                )
+                .unwrap();
+            assert!(matches!(index.train(SAMPLE), Err(TrainError::Storage(_))));
+            assert_eq!(ids(&index), []);
+            assert_eq!(index.trainable().unwrap().trained, 0);
+        }
+
+        fn dictionary_loads(index: &SqliteIndex) -> i32 {
+            index
+                .db
+                .conn
+                .prepare_cached(DICTIONARY)
+                .unwrap()
+                .get_status(StatementStatus::Run)
+        }
+
+        #[test]
+        fn a_search_that_mixes_dictionaries_loads_each_once_and_keeps_none() {
+            let index = trained(in_memory(), true);
+            let query = Query {
+                terms: vec!["lorem".to_owned()],
+                order: Order::Oldest,
+                limit: 40,
+                ..Query::default()
+            };
+            let search = || {
+                index
+                    .search(&query, &PlainSeal, &interrupt_after(usize::MAX).0)
+                    .unwrap()
+            };
+            let before = dictionary_loads(&index);
+            assert_eq!(search().hits.len(), 30);
+            assert_eq!(dictionary_loads(&index) - before, 2);
+            search();
+            assert_eq!(dictionary_loads(&index) - before, 4);
+        }
+
+        #[test]
+        fn a_reader_keeps_no_dictionary_from_one_call_to_the_next() {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("index.db");
+            let mut index = trained(fresh(&path), true);
+            let reader = SqliteIndexReader::open(&path, CEILING).unwrap();
+            assert_eq!(read(&reader, 21).unwrap(), read(&index, 21).unwrap());
+
+            index.rewind(Lsn(10)).unwrap();
+            let other: Vec<Parsed> = (11..=21)
+                .map(|lsn| {
+                    let text = format!("{lsn} {}", "other words entirely ".repeat(500));
+                    doc(lsn, 0, &format!("o{lsn}"), &text)
+                })
+                .collect();
+            apply_all(&mut index, &other[..10]);
+            train(&mut index);
+            apply_all(&mut index, &other[10..]);
+            assert_eq!(ids(&index), [Some(1), Some(2)]);
+            assert_eq!(used(&index)[20], Some(2));
+            assert_eq!(read(&reader, 21).unwrap(), other[10].text);
+        }
+
+        #[test]
+        fn bytes_is_the_last_column_of_dictionaries() {
+            let index = in_memory();
+            let last: String = index
+                .db
+                .conn
+                .query_row(
+                    "SELECT name FROM pragma_table_info('dictionaries') ORDER BY cid DESC LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(last, "bytes");
         }
     }
 }

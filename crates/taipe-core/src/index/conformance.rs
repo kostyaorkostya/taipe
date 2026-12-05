@@ -15,7 +15,7 @@ use super::{
 use crate::log::conformance::{push, stream};
 use crate::log::{
     Digest, Entry, Harness, IdentityId, Kept, LogRead, Lsn, MemoryLog, ReadLimit, StorageError,
-    StreamId, TopicId,
+    StreamId, TopicId, TrainError, Trainable,
 };
 use crate::search::{Candidate, MAX_CANDIDATES};
 
@@ -62,6 +62,15 @@ macro_rules! index_conformance {
             a_prefix_of_six_entries_has_more_and_of_five_has_not,
             a_rolled_back_entry_s_prefix_names_only_an_entry_stored_since,
             resolving_reads_one_matching_entry_more_than_it_offers,
+            a_new_index_has_nothing_trainable,
+            each_doc_stored_adds_its_text_up_to_the_cap,
+            training_on_too_small_a_sample_is_refused,
+            training_records_the_trainable_bytes_it_was_trained_at,
+            a_sample_takes_the_newest_docs_that_add_to_the_total,
+            a_training_with_nothing_applied_since_trains_nothing,
+            docs_applied_before_and_after_trainings_read_back,
+            a_rewind_subtracts_its_docs_and_drops_the_trainings_past_them,
+            a_reset_drops_every_training,
         );
         $crate::index_conformance!(@panics $new;
             apply_before_reset_panics => "apply before reset",
@@ -678,6 +687,224 @@ pub fn reset_empties_the_index(index: &mut dyn IndexWrite) {
     assert_eq!(all(index), []);
     apply(index, 1, vec![doc(1, 0, "a", "again")]);
     assert_eq!(texts(index), ["again"]);
+}
+
+const MIB: u64 = 1 << 20;
+
+/// Returns `count` docs of varied, compressible text, one an entry from LSN
+/// `first` on.
+#[must_use]
+pub fn prose(first: u64, count: u64) -> Vec<Parsed> {
+    (first..first + count)
+        .map(|lsn| {
+            let text = format!(
+                "step {lsn}: ran `cargo test` in /home/a/{} and {}",
+                lsn % 13,
+                "lorem ipsum dolor ".repeat(usize::try_from(lsn % 17).unwrap() + 12),
+            );
+            doc(lsn, 0, &format!("p{lsn}"), &text)
+        })
+        .collect()
+}
+
+fn added(docs: &[Parsed]) -> u64 {
+    docs.iter()
+        .map(|doc| Doc::trainable(doc.text.len() as u64, doc.truncated))
+        .sum()
+}
+
+/// Applies `docs`, each an entry of its own, and returns what they add to
+/// the trainable bytes.
+fn apply_prose(index: &mut dyn IndexWrite, docs: &[Parsed]) -> u64 {
+    let upto = docs.last().expect("docs").id.lsn.0;
+    apply(index, upto, docs);
+    added(docs)
+}
+
+fn trainable(index: &dyn IndexWrite) -> Trainable {
+    index.trainable().expect("trainable")
+}
+
+pub fn a_new_index_has_nothing_trainable(index: &mut dyn IndexWrite) {
+    assert_eq!(trainable(index), Trainable::default());
+    reset(index);
+    assert_eq!(trainable(index), Trainable::default());
+}
+
+pub fn each_doc_stored_adds_its_text_up_to_the_cap(index: &mut dyn IndexWrite) {
+    reset(index);
+    let wide = "x".repeat(40 << 10);
+    apply(
+        index,
+        4,
+        vec![
+            doc(1, 0, "a", "one"),
+            doc(2, 0, "b", &wide),
+            Parsed {
+                truncated: true,
+                ..doc(3, 0, "c", &wide)
+            },
+            doc(4, 0, "a", "a copy, not stored"),
+            doc(4, 1, "d", "é"),
+        ],
+    );
+    assert_eq!(
+        trainable(index),
+        Trainable {
+            bytes: 3 + Kept::TRAINABLE_PREFIX + 2,
+            trained: 0
+        }
+    );
+}
+
+pub fn training_on_too_small_a_sample_is_refused(index: &mut dyn IndexWrite) {
+    reset(index);
+    apply_prose(index, &prose(1, 10));
+    assert!(matches!(
+        index.train(2 * MIB),
+        Err(TrainError::TooSmall { entries: 10, .. })
+    ));
+    let wide = "x".repeat(20 << 10);
+    let docs: Vec<Parsed> = (11..17)
+        .map(|lsn| doc(lsn, 0, &format!("w{lsn}"), &wide))
+        .collect();
+    apply_prose(index, &docs);
+    assert!(matches!(
+        index.train(Kept::TRAINABLE_PREFIX * 6),
+        Err(TrainError::TooSmall { entries: 6, .. })
+    ));
+    assert_eq!(trainable(index).trained, 0);
+}
+
+pub fn training_records_the_trainable_bytes_it_was_trained_at(index: &mut dyn IndexWrite) {
+    reset(index);
+    let bytes = apply_prose(index, &prose(1, 400));
+    let trained = index.train(2 * MIB).expect("train").expect("trained");
+    assert_eq!(trained.trained, bytes);
+    assert_eq!(trained.entries, 400);
+    assert_eq!(trained.sample, bytes);
+    assert_eq!(
+        trainable(index),
+        Trainable {
+            bytes,
+            trained: bytes
+        }
+    );
+}
+
+pub fn a_sample_takes_the_newest_docs_that_add_to_the_total(index: &mut dyn IndexWrite) {
+    reset(index);
+    let docs: Vec<Parsed> = prose(1, 400)
+        .into_iter()
+        .map(|doc| Parsed {
+            truncated: doc.id.lsn.0 % 3 == 0,
+            ..doc
+        })
+        .collect();
+    apply_prose(index, &docs);
+    let budget = 80 << 10;
+    let trained = index.train(budget).expect("train").expect("trained");
+    let mut left = budget;
+    let newest = docs
+        .iter()
+        .rev()
+        .filter(|doc| !doc.truncated)
+        .take_while(|doc| {
+            let taken = left > 0;
+            left = left.saturating_sub(doc.text.len() as u64);
+            taken
+        })
+        .count();
+    assert_eq!(trained.sample, budget);
+    assert_eq!(trained.entries, newest as u64);
+}
+
+pub fn a_training_with_nothing_applied_since_trains_nothing(index: &mut dyn IndexWrite) {
+    reset(index);
+    apply_prose(index, &prose(1, 400));
+    index.train(2 * MIB).unwrap().expect("trained");
+    assert_eq!(index.train(2 * MIB).unwrap(), None);
+    apply(
+        index,
+        401,
+        vec![Parsed {
+            truncated: true,
+            ..doc(401, 0, "t", "adds nothing")
+        }],
+    );
+    assert_eq!(index.train(2 * MIB).unwrap(), None);
+}
+
+pub fn docs_applied_before_and_after_trainings_read_back(index: &mut dyn IndexWrite) {
+    reset(index);
+    let mut docs = prose(1, 400);
+    apply_prose(index, &docs);
+    index.train(2 * MIB).unwrap().expect("trained");
+    let later = prose(401, 400);
+    apply_prose(index, &later);
+    index.train(2 * MIB).unwrap().expect("trained");
+    let last = prose(801, 10);
+    apply_prose(index, &last);
+    docs.extend(later);
+    docs.extend(last);
+    assert_eq!(all(index), held(&docs));
+}
+
+pub fn a_rewind_subtracts_its_docs_and_drops_the_trainings_past_them(index: &mut dyn IndexWrite) {
+    reset(index);
+    let first = prose(1, 400);
+    let at_first = apply_prose(index, &first);
+    index.train(2 * MIB).unwrap().expect("trained");
+    let second = prose(401, 400);
+    let at_second = at_first + apply_prose(index, &second);
+    index.train(2 * MIB).unwrap().expect("trained");
+    apply_prose(index, &prose(801, 10));
+
+    index.rewind(Lsn(800)).unwrap();
+    assert_eq!(
+        trainable(index),
+        Trainable {
+            bytes: at_second,
+            trained: at_second
+        }
+    );
+    index.rewind(Lsn(600)).unwrap();
+    let left = at_first + added(&second[..200]);
+    assert_eq!(
+        trainable(index),
+        Trainable {
+            bytes: left,
+            trained: at_first
+        }
+    );
+    let again = index.train(2 * MIB).unwrap().expect("trained");
+    assert_eq!(again.trained, left);
+    index.rewind(Lsn(400)).unwrap();
+    assert_eq!(
+        trainable(index),
+        Trainable {
+            bytes: at_first,
+            trained: at_first
+        }
+    );
+    assert_eq!(index.train(2 * MIB).unwrap(), None);
+    let after = prose(401, 10);
+    apply_prose(index, &after);
+    let mut docs = first;
+    docs.extend(after);
+    assert_eq!(all(index), held(&docs));
+}
+
+pub fn a_reset_drops_every_training(index: &mut dyn IndexWrite) {
+    reset(index);
+    apply_prose(index, &prose(1, 400));
+    index.train(2 * MIB).unwrap().expect("trained");
+    reset(index);
+    assert_eq!(trainable(index), Trainable::default());
+    let docs = prose(1, 10);
+    let bytes = apply_prose(index, &docs);
+    assert_eq!(trainable(index).bytes, bytes);
+    assert_eq!(all(index), held(&docs));
 }
 
 fn sessions(index: &dyn IndexWrite) -> Vec<Option<SessionHandle>> {

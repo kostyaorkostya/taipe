@@ -5,7 +5,7 @@ use super::{
     Batch, Checkpoint, Doc, DocId, DocKey, Header, IndexRead, IndexWrite, Kind, SessionHandle,
     SessionRow, SubagentHandle, SubagentRow, Unnamed,
 };
-use crate::log::{Digest, Lsn, StorageError};
+use crate::log::{Digest, Lsn, Sampling, StorageError, TrainError, Trainable, Trained};
 
 /// Reference implementation of [`IndexWrite`] and [`IndexRead`].
 #[derive(Debug, Default)]
@@ -16,6 +16,8 @@ pub struct MemoryIndex {
     keys: HashSet<(DocKey, u32)>,
     sessions: BTreeMap<SessionHandle, SessionRow>,
     subagents: BTreeMap<SubagentHandle, SubagentRow>,
+    trainable: u64,
+    trained_at: Vec<u64>,
 }
 
 impl MemoryIndex {
@@ -29,6 +31,10 @@ impl MemoryIndex {
             .values()
             .find(|doc| doc.kind == Kind::ToolCall && doc.call.as_deref() == Some(call))
             .and_then(|doc| doc.tool.clone())
+    }
+
+    fn trainable_of(doc: &Doc) -> u64 {
+        Doc::trainable(doc.text.len() as u64, doc.truncated)
     }
 }
 
@@ -124,6 +130,7 @@ impl IndexWrite for MemoryIndex {
             if doc.kind == Kind::ToolOutput && doc.tool.is_none() {
                 doc.tool = doc.call.as_deref().and_then(|call| self.tool_of(call));
             }
+            self.trainable += Self::trainable_of(&doc);
             self.docs.insert(doc.id, doc);
         }
         self.checkpoints.extend(
@@ -140,10 +147,12 @@ impl IndexWrite for MemoryIndex {
             "rewind to a non-checkpoint"
         );
         self.checkpoints.split_off(&to.next());
-        self.docs.split_off(&DocId {
+        let dropped = self.docs.split_off(&DocId {
             lsn: to.next(),
             n: 0,
         });
+        self.trainable -= dropped.values().map(Self::trainable_of).sum::<u64>();
+        self.trained_at.retain(|&trained| trained <= self.trainable);
         self.keys = self
             .docs
             .values()
@@ -154,6 +163,31 @@ impl IndexWrite for MemoryIndex {
         self.subagents
             .retain(|handle, _| subagents.contains(handle));
         Ok(())
+    }
+
+    fn trainable(&self) -> Result<Trainable, StorageError> {
+        Ok(Trainable {
+            bytes: self.trainable,
+            trained: self.trained_at.last().copied().unwrap_or(0),
+        })
+    }
+
+    /// Makes no dictionary, but samples and keeps the numbers as a store does.
+    fn train(&mut self, sample: u64) -> Result<Option<Trained>, TrainError> {
+        let trainable = IndexWrite::trainable(self)?;
+        if trainable.since_trained() == 0 {
+            return Ok(None);
+        }
+        let mut sampling = Sampling::new(sample);
+        for doc in self.docs.values().rev() {
+            if sampling.is_full() {
+                break;
+            }
+            sampling.take(Self::trainable_of(doc));
+        }
+        let trained = sampling.check()?.trained(trainable, 0);
+        self.trained_at.push(trainable.bytes);
+        Ok(Some(trained))
     }
 }
 

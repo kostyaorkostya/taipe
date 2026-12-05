@@ -6,7 +6,7 @@ use crate::index::{
     Batch, Checkpoint, Doc, DocId, Header, IndexRead, IndexWrite, SessionHandle, SessionRow,
     SubagentHandle, SubagentRow, Unnamed,
 };
-use crate::log::{Lsn, StorageError};
+use crate::log::{Lsn, StorageError, TrainError, Trainable, Trained};
 
 const SCAN: usize = 1024;
 
@@ -134,6 +134,14 @@ impl<I: IndexWrite> IndexWrite for GrepSearch<I> {
 
     fn rewind(&mut self, to: Lsn) -> Result<(), StorageError> {
         self.index.rewind(to)
+    }
+
+    fn trainable(&self) -> Result<Trainable, StorageError> {
+        self.index.trainable()
+    }
+
+    fn train(&mut self, sample: u64) -> Result<Option<Trained>, TrainError> {
+        self.index.train(sample)
     }
 }
 

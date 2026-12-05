@@ -563,6 +563,17 @@ mod tests {
         fn rewind(&mut self, to: Lsn) -> Result<(), StorageError> {
             self.index.rewind(to)
         }
+
+        fn trainable(&self) -> Result<crate::log::Trainable, StorageError> {
+            self.index.trainable()
+        }
+
+        fn train(
+            &mut self,
+            sample: u64,
+        ) -> Result<Option<crate::log::Trained>, crate::log::TrainError> {
+            self.index.train(sample)
+        }
     }
 
     #[test]
