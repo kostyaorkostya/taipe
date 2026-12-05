@@ -741,7 +741,8 @@ it, then applies at most one batch or runs one training of the index.
   too small, a trainer failure or a storage error. A failed training
   records, for its topic and in memory only, the trainable bytes it failed
   at. An indexer that starts holds none, and it drops a topic's record
-  once another log takes the place of the one it read. A failed training
+  whenever a recovery resets or rewinds the topic's index, and once
+  another log takes the place of the one it read. A failed training
   does not stop the topic's indexing.
 
 ## The watchdog
