@@ -768,7 +768,9 @@ as a fold is in [index.md](index.md).
   training skip, so it is on the page the next indexer reads.
 - Besides the beats [index.md](index.md) states, the indexer beats with a
   training before it trains a topic's index: the topic and the trainable
-  bytes it trains at. It beats with nothing named once a training ends,
+  bytes it trains at. Before it stores the new dictionary, a training
+  compresses its sample with it and discards the output, so a crash or a
+  hang in zstd while it does is the training's. It beats with nothing named once a training ends,
   before it recovers a topic's index, and while it waits for the logs to
   grow. It never knows who listens.
 - An indexer has failed when it exits abnormally or when its count of

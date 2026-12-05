@@ -73,6 +73,13 @@ row ([spec/processes.md](../spec/processes.md), "The watchdog").
   of its sample and its commit, so on slow storage a training can be
   skipped: the index then compresses without a new dictionary until its
   next threshold, and indexing goes on.
+- zstd parses a dictionary only when it first compresses with it. A
+  training therefore compresses its sample with the new dictionary, under
+  its beat and before storing it, and discards the output. A dictionary
+  that crashes or hangs zstd while the training compresses its sample is
+  the training's failure and is never stored. Work zstd does with it once
+  it is stored, compressing later docs, runs in the batches that follow
+  with nothing named, and a crash there is a compression fault.
 - A skip the starter makes again, or a training's skip that replaces the
   topic's earlier one, becomes the newest, so it is on the next page.
   Before, a skip made again kept its old place and could stay off the
