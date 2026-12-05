@@ -126,8 +126,8 @@ the position.
   ceiling and the entries skipped, whose placeholder docs it holds, and
   building it again from LSN 0 with the same skips gives the same docs.
   Its dictionaries, and the totals they were trained at, depend on when
-  it trained, and its skipped training on which trainings crashed the
-  indexer ([Dictionaries](#dictionaries)).
+  it trained, and its skipped training depends on which training failed
+  the indexer twice in a row ([Dictionaries](#dictionaries)).
 - The index's docs, checkpoints, rows and trainable bytes up to an LSN
   are the same however its entries were batched: a parser sees one
   entry, and copies and tools resolve only against earlier docs.
