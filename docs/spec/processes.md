@@ -795,7 +795,7 @@ as a fold is in [index.md](index.md).
   indexer clears a topic's training skip on the page once the topic's
   index trains and whenever it drops the topic's record of a failed
   training. Before it hands the page to the next indexer, the starter
-  drops the training skips the last one cleared.
+  drops the training skips the indexer before it cleared.
 - Every process aborts on a panic. A parser's panic, a stack overflow and
   an out-of-memory kill are all the indexer's exit, and the watchdog is
   the one path that handles them.
