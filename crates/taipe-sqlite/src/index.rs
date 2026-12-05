@@ -1172,18 +1172,9 @@ impl IndexWrite for SqliteIndex {
         let mut taken = Sample::new(sample, trainable);
         self.db.fill(&mut taken)?;
         let (dictionary, trained) = taken.train()?;
-        let id = self.db.conn.query_row(
-            "INSERT INTO dictionaries (trained, digest, bytes)
-             VALUES (:trained, :digest, :bytes)
-             RETURNING id",
-            named_params! {
-                ":trained": trainable.bytes,
-                ":digest": Digest::of(&dictionary).as_bytes(),
-                ":bytes": dictionary,
-            },
-            |row| row.get(0),
-        );
-        let id = id.map_err(crate::error::Error::from)?;
+        let tx = IndexTx::begin(&mut self.db.conn)?;
+        let id = tx.insert_dictionary(trainable.bytes, &dictionary)?;
+        tx.commit()?;
         if let Err(error) = self.encoder.set_dictionary(id, &dictionary) {
             self.db.report_failed_load(&error);
         }
@@ -1399,6 +1390,20 @@ impl<'c> IndexTx<'c> {
                 },
                 |row| row.get(0),
             )?)
+    }
+
+    fn insert_dictionary(&self, trained: u64, dictionary: &[u8]) -> Result<DictionaryId> {
+        Ok(self.0.query_row(
+            "INSERT INTO dictionaries (trained, digest, bytes)
+             VALUES (:trained, :digest, :bytes)
+             RETURNING id",
+            named_params! {
+                ":trained": trained,
+                ":digest": Digest::of(dictionary).as_bytes(),
+                ":bytes": dictionary,
+            },
+            |row| row.get(0),
+        )?)
     }
 
     fn insert(&self, topic: TopicId, doc: &DocRef<'_>, encoder: &mut Encoder) -> Result<bool> {
@@ -2625,6 +2630,19 @@ mod tests {
                 assert_eq!(ids(&index), [], "{damage}");
                 assert_eq!(index.trainable().unwrap().trained, 0, "{damage}");
             }
+        }
+
+        #[test]
+        fn a_training_whose_dictionary_fails_to_commit_fails_and_leaves_none_in_use() {
+            let mut index = in_memory();
+            apply_all(&mut index, &wide(1, 10));
+            index.db.conn.commit_hook(Some(|| true)).unwrap();
+            let trained = index.train(SAMPLE);
+            assert!(matches!(trained, Err(TrainError::Storage(_))));
+            index.db.conn.commit_hook(None::<fn() -> bool>).unwrap();
+            assert_eq!(ids(&index), []);
+            apply_all(&mut index, &wide(11, 10));
+            assert_eq!(used(&index), [None; 20]);
         }
 
         #[test]
