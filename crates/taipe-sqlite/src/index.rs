@@ -236,7 +236,7 @@ impl SqliteIndex {
             None => Ok(()),
         });
         if let Err(error) = loaded {
-            self.db.no_dictionary(&error)?;
+            self.db.report_failed_load(&error);
         }
         Ok(())
     }
@@ -683,12 +683,13 @@ impl IndexDb {
         Ok(bytes)
     }
 
-    fn no_dictionary(&self, error: &io::Error) -> Result<()> {
+    fn report_failed_load(&self, error: &io::Error) {
         let topic = self
-            .header()?
+            .header()
+            .ok()
+            .flatten()
             .map(|header| tracing::field::debug(header.topic));
         warn!(topic, %error, "cannot load the index's dictionary");
-        Ok(())
     }
 
     fn newest_dictionary(&self) -> io::Result<Option<(DictionaryId, Vec<u8>)>> {
@@ -1184,7 +1185,7 @@ impl IndexWrite for SqliteIndex {
         );
         let id = id.map_err(crate::error::Error::from)?;
         if let Err(error) = self.encoder.set_dictionary(id, &dictionary) {
-            self.db.no_dictionary(&error)?;
+            self.db.report_failed_load(&error);
         }
         Ok(Some(trained))
     }
@@ -2521,6 +2522,27 @@ mod tests {
                 assert_eq!(applied, held(&wide(21, 10)), "{sql}");
                 assert!(index.scan(None, Lsn::MAX, 30).is_err(), "{sql}");
             }
+        }
+
+        #[test]
+        fn a_failed_load_is_reported_without_a_topic_when_the_header_cannot_be_read() {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("index.db");
+            drop(trained(fresh(&path), false));
+            damage(&path, DAMAGES[0]);
+            Connection::open(&path)
+                .unwrap()
+                .execute_batch("DROP TABLE header")
+                .unwrap();
+            let (opened, reports) = reported(|| SqliteIndex::open(&path, CEILING));
+            assert!(opened.is_ok(), "{:?}", opened.err());
+            assert_eq!(reports.lines().count(), 1, "{reports}");
+            assert!(reports.contains("WARN"), "{reports}");
+            assert!(
+                reports.contains("cannot load the index's dictionary"),
+                "{reports}"
+            );
+            assert!(!reports.contains("topic="), "{reports}");
         }
 
         #[test]
