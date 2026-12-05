@@ -794,13 +794,14 @@ as a fold is in [index.md](index.md).
   entry's placeholder doc is applied costs one more failure to find the
   entry again.
 - A training's skip names the topic and the trainable bytes the training
-  ran at, and replaces the topic's earlier one. On the topic's first turn,
-  before it recovers the topic's index, the indexer records those bytes in
-  the index as its skipped training ([index.md](index.md#dictionaries)),
-  then clears the skip on the page. If recording fails, it reports it,
-  holds the bytes as the topic's failed training, and leaves the skip on
-  the page for the next indexer. The topic's index trains again only once
-  it is due past them. Before it hands the page to the next indexer, the
+  ran at, and replaces the topic's earlier one. Before it first recovers
+  the topic's index, and before each later recovery of it while the skip
+  is uncleared, the indexer records those bytes in the index as its
+  skipped training ([index.md](index.md#dictionaries)), then clears the
+  skip on the page. If recording fails, it reports it, holds the bytes as
+  the topic's failed training and leaves the skip on the page; the
+  topic's next recovery, in this indexer or the next, tries again. The
+  topic's index trains again only once it is due past them. Before it hands the page to the next indexer, the
   starter drops the training skips the indexer before it cleared.
 - Every process aborts on a panic. A parser's panic, a stack overflow and
   an out-of-memory kill are all the indexer's exit, and the watchdog is
