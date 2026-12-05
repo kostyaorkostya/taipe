@@ -194,19 +194,18 @@ its entries ([log.md](log.md#dictionaries)):
   index stores adds its text's bytes, up to the cap an entry has
   (`Kept::TRAINABLE_PREFIX` in `crates/taipe-core/src/log/mod.rs`), and
   nothing if it is `truncated`; a skipped entry's placeholder doc adds as
-  any other doc. A doc skipped
-  as a copy is not stored and adds nothing. A training samples the start
-  of each of the newest docs that add to the total, as much as each adds
-  (`Sampling` in `crates/taipe-core/src/log/training.rs`).
+  any other doc. A doc skipped as a copy is not stored and adds nothing.
+  A training samples the start of each of the newest docs that add to the
+  total, as much as each adds (`Sampling` in
+  `crates/taipe-core/src/log/training.rs`).
 - `train` trains only if the total is above the one the newest dictionary
   was trained at, or above 0 if the index holds none. Otherwise it
   returns nothing and does nothing.
 - `train` refuses a sample below the minimum in
   `crates/taipe-core/src/log/training.rs`.
 - A rewind subtracts what the docs it drops added, and drops every
-  dictionary trained at a total above the one left, so no doc it keeps
-  needs a dictionary it drops. A reset drops every dictionary and the
-  total.
+  dictionary trained at a total above the one left. A reset drops every
+  dictionary and the total.
 - The in-memory reference trains nothing, keeps the same numbers and takes
   the same samples.
 
