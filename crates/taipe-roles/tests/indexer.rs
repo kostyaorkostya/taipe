@@ -817,3 +817,22 @@ fn a_training_runs_under_a_beat_that_names_no_entry_after_another_topic_diverged
     assert_eq!(topics.trainer.trained(A), [(88 * KIB, true)]);
     assert_eq!(*topics.trainer.beats_at_training.borrow(), [None]);
 }
+
+#[test]
+fn a_reset_drops_the_failed_training() {
+    let mut topics = Trainings::new(Trainer::default());
+    topics.trainer.refusing.set(true);
+    topics.insert(A, long_lines(A, 0, 11));
+    let mut scheduler = scheduler(1);
+    assert!(settle(&mut scheduler, &mut topics, &Unwatched).is_empty());
+
+    topics.trainer.refusing.set(false);
+    let other = Parsers::new(1, 1 << 20).header(C);
+    topics.indexes.get_mut(&A).unwrap().reset(other).unwrap();
+    assert!(settle(&mut scheduler, &mut topics, &Unwatched).is_empty());
+    assert_eq!(topics.docs(A), 11);
+    assert_eq!(
+        topics.trainer.trained(A),
+        [(88 * KIB, false), (88 * KIB, true)]
+    );
+}
