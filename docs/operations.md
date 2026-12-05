@@ -420,9 +420,10 @@ Events an operator acts on:
 - a process killed because the server stalled on memory;
 - an entry the indexer failed parsing or a training it failed running,
   and one skipped after it failed twice;
-- from the indexer, `cannot load the index's dictionary`, with the topic
-  and the error, when the dictionary a topic's index compresses with
-  fails to load as the indexer opens the index, rewinds it or trains it.
+- from the indexer, `cannot load the index's dictionary`, with the error
+  and, when the index's header reads, the topic, when the dictionary a
+  topic's index compresses with fails to load as the indexer opens the
+  index, rewinds it or trains it.
   The index's new docs are then stored without a dictionary, and a
   search or a show that reads a doc compressed with the damaged one
   fails, as does the verifier's check of that index (`cannot verify the
