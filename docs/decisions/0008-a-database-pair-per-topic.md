@@ -27,3 +27,16 @@ holds the log's writer lock
 
 [spec/storage.md](../spec/storage.md) gives the paths and what each
 database holds.
+
+## Update, 2026-12-05
+
+A topic's index compresses each doc's text on its own with zstd too, with
+dictionaries trained on its own docs and kept in the index
+([spec/index.md](../spec/index.md#dictionaries)). The index does not use
+its log's dictionaries: they are trained on raw JSON lines, while a doc's
+text is the unescaped strings inside them. On Claude Code transcripts a
+112 KiB dictionary trained as the log trains took doc text to 2.7–2.9
+times smaller, one trained on the docs to 3.1–3.5 times, and none to 2.5
+times. An unarchived log is a new file without the dictionaries of the
+one archived, while recovery keeps the index, so docs compressed with the
+log's dictionaries would be left without them.
