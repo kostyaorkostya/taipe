@@ -726,8 +726,8 @@ The indexer folds each topic's log into the topic's index and trains the
 index's dictionaries ([index.md](index.md)). It shares its time between
 the topics with work through `Fair` in `crates/taipe-roles/src/fair.rs`,
 charging each topic the wall time its turns take; a topic banks no time
-while it has no work. Each turn either applies one batch or runs one
-training of that topic's index.
+while it has no work. Each turn recovers the topic's index if it needs
+it, then applies at most one batch or runs one training of the index.
 
 - After each batch it applies to a topic's index, the indexer checks
   whether the index is due to train. Whether it is due is
