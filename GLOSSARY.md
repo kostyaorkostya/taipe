@@ -137,8 +137,12 @@ line is stored. The entry is marked redacted.
 _Avoid_: masking, scrubbing
 
 **Dictionary**:
-A compression dictionary trained on a topic's stored entries and kept in
-its log as part of the topic.
+A compression dictionary trained on a topic's stored entries or on its
+docs, and kept in its log or its index as part of the topic.
+
+**Training**:
+Making a new dictionary for a topic's log or index from a sample of the
+newest of what it holds.
 
 **Scrub**:
 A full check of a log: every entry decoded and both chains recomputed.
