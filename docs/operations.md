@@ -325,6 +325,8 @@ per process, named as the process is: `ingest-front`, `ingest-worker`,
   for the indexer and the verifier; 8 MiB a lane for the query worker; and
   the backup server's below. The ingest worker, the ACL servers, the key
   holders and the admin server count nothing but idle and the margin.
+- The indexer's estimate leaves out a training of an index's dictionary:
+  the sample it reads and the memory the trainer works in.
 - The verifier's, the ACL servers' and the admin server's estimates leave
   out what grows with the data: for the verifier, its batch's stored
   documents and parsed text beside its entries, and a topic's streams
