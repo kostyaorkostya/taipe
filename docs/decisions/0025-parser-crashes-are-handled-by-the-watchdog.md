@@ -62,10 +62,13 @@ twice in a row is skipped.
   of the failed training.
 - The indexer, not the starter, ends a training's skip, by clearing it on
   the heartbeat page: the starter cannot see a training or a reset.
-- A training cannot beat while it runs, and one takes about a tenth of a
-  second on a 2 MiB sample, so a beat that names a training shares the
-  entry's short timeout, `starter.parse_timeout` renamed
-  `starter.suspect_timeout`.
+- A training cannot beat while it runs, and its trainer takes about a
+  tenth of a second on a 2 MiB sample, so a beat that names a training
+  shares the entry's short timeout, `starter.parse_timeout` renamed
+  `starter.suspect_timeout`. The timeout also covers the training's read
+  of its sample and its commit, so on slow storage a training can be
+  skipped: the index then compresses without a new dictionary until its
+  next threshold, and indexing goes on.
 - Past the page's capacity, training skips are left out before entry
   skips: a rebuild needs an entry's skip again, while a training's skip
   ends.
