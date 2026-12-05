@@ -723,11 +723,12 @@ The starter runs the server in restore mode when told to
 ## The indexer
 
 The indexer folds each topic's log into the topic's index and trains the
-index's dictionaries ([index.md](index.md)). It shares its time between
-the topics with work through `Fair` in `crates/taipe-roles/src/fair.rs`,
-charging each topic the wall time its turns take; a topic banks no time
-while it has no work. Each turn recovers the topic's index if it needs
-it, then applies at most one batch or runs one training of the index.
+index's dictionaries ([index.md](index.md#dictionaries)). It shares its
+time between the topics with work through `Fair` in
+`crates/taipe-roles/src/fair.rs`, charging each topic the wall time its
+turns take; a topic banks no time while it has no work. Each turn
+recovers the topic's index if it needs it, then applies at most one batch
+or runs one training of the index.
 
 - After each batch it applies to a topic's index, and after each recovery
   of it, the indexer checks whether the index is due to train. Whether it
@@ -741,13 +742,13 @@ it, then applies at most one batch or runs one training of the index.
   next check. A check that cannot read the index's trainable bytes is
   reported as a failed training, records nothing and leaves the topic not
   due; indexing goes on.
-- A training fails when the index's `train` returns an error: a sample
-  too small, a trainer failure or a storage error. A failed training
-  records, for its topic and in memory only, the trainable bytes it failed
-  at. An indexer that starts holds none, and it drops a topic's record
-  whenever a recovery resets or rewinds the topic's index, and once
-  another log takes the place of the one it read. A failed training
-  does not stop the topic's indexing.
+- A training fails when the index's `train` returns a `TrainError`
+  (`crates/taipe-core/src/log/training.rs`). A failed training records,
+  for its topic and in memory only, the trainable bytes it failed at. An
+  indexer that starts holds none, and it drops a topic's record whenever
+  a recovery resets or rewinds the topic's index, and once another log
+  takes the place of the one it read. A failed training does not stop the
+  topic's indexing.
 
 ## The watchdog
 
