@@ -652,6 +652,28 @@ mod tests {
     }
 
     #[test]
+    fn a_page_holds_the_beats_suspect_and_the_skips_apart() {
+        let (indexer, starter) = shared();
+        let skips = [(A, Suspect::Entry(Lsn(3))), training(B, 7)];
+        indexer.beat(Some(training(A, 900)));
+        starter.set_skips(&skips);
+        assert_eq!(starter.suspect(), Some(training(A, 900)));
+        indexer.beat(Some((B, Suspect::Entry(Lsn(800)))));
+        assert_eq!(starter.suspect(), Some((B, Suspect::Entry(Lsn(800)))));
+        assert_eq!(starter.held(), skips.map(Held::Skip));
+    }
+
+    #[test]
+    fn the_supervisor_reads_what_the_indexers_last_beat_named() {
+        let supervisor = Supervisor::new(SystemClock.now()).unwrap();
+        let indexer = Watched::new(Page::map(supervisor.hand_over()).unwrap());
+        indexer.beat(Some(training(A, 9)));
+        assert_eq!(supervisor.suspect(), Some(training(A, 9)));
+        indexer.beat(None);
+        assert_eq!(supervisor.suspect(), None);
+    }
+
+    #[test]
     fn a_hang_in_training_is_timed_as_a_suspect_and_blamed_on_it() {
         let mut supervisor = Supervisor::new(SystemClock.now()).unwrap();
         let indexer = Watched::new(Page::map(supervisor.hand_over()).unwrap());
@@ -733,6 +755,19 @@ mod tests {
         let next = Watched::new(Page::map(supervisor.hand_over()).unwrap());
         assert_eq!(next.training_skip(A), Some(30));
         assert_eq!(next.training_skip(B), Some(9));
+    }
+
+    #[test]
+    fn a_training_skip_cleared_past_the_first_slot_clears_only_its_own() {
+        let mut supervisor = Supervisor::new(SystemClock.now()).unwrap();
+        make(&mut supervisor.failures, training(B, 4));
+        make(&mut supervisor.failures, training(A, 9));
+        let indexer = Watched::new(Page::map(supervisor.hand_over()).unwrap());
+        indexer.clear_training_skip(A);
+        assert_eq!(indexer.training_skip(A), None);
+        assert_eq!(indexer.training_skip(B), Some(4));
+        supervisor.exited();
+        assert_eq!(supervisor.failures.skips(), [training(B, 4)]);
     }
 
     #[test]
