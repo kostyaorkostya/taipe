@@ -740,8 +740,9 @@ it, then applies at most one batch or runs one training of the index.
 - A training fails when the index's `train` returns an error: a sample
   too small, a trainer failure or a storage error. A failed training
   records, for its topic and in memory only, the trainable bytes it failed
-  at; an indexer that starts holds none. A failed training does not stop
-  the topic's indexing.
+  at. An indexer that starts holds none, and it drops a topic's record
+  once another log takes the place of the one it read. A failed training
+  does not stop the topic's indexing.
 
 ## The watchdog
 
