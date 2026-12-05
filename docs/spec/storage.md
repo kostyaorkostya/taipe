@@ -208,11 +208,11 @@ exactly one writing process
   checking an index is the verifier's work.
 - A doc whose dictionary fails to load, or is not in the index, fails its
   read; other docs read back.
-- Where the writer loads the dictionary it compresses with, at open and
-  after a rewind, a load that fails leaves it compressing with none, as
-  in an index that has no dictionary, and reports a warning
-  ([operations.md](../operations.md)). Neither the open nor the rewind
-  fails for it.
+- Where the writer loads the dictionary it compresses with, at open,
+  after a rewind and after a training, a load that fails leaves it
+  compressing with none, as in an index that has no dictionary, and
+  reports a warning ([operations.md](../operations.md)). The failed load
+  does not fail the open, the rewind or the training.
 - A reader keeps no loaded dictionary from one call to the next, since a
   rewind can drop a dictionary and a later training store another under
   its id.

@@ -422,10 +422,11 @@ Events an operator acts on:
   twice;
 - from the indexer, `cannot load the index's dictionary`, with the topic
   and the error, when the dictionary a topic's index compresses with
-  fails to load as the indexer opens the index or rewinds it. The index's
-  new docs are then stored without a dictionary, and a search or a show
-  that reads a doc compressed with the damaged one fails, as does the
-  verifier's check of that index (`cannot verify the index`);
+  fails to load as the indexer opens the index, rewinds it or trains it.
+  The index's new docs are then stored without a dictionary, and a
+  search or a show that reads a doc compressed with the damaged one
+  fails, as does the verifier's check of that index (`cannot verify the
+  index`);
 - from the verifier: a log that does not scrub clean (`the log does not
   scrub clean`, or `cannot scrub the log`), each way an index disagrees
   with its log, an entry a verifier failed parsing, and an index that

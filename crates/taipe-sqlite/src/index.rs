@@ -236,8 +236,7 @@ impl SqliteIndex {
             None => Ok(()),
         });
         if let Err(error) = loaded {
-            let topic = self.db.header().ok().flatten().map(|header| header.topic);
-            warn!(?topic, %error, "cannot load the index's dictionary");
+            self.db.no_dictionary(&error)?;
         }
         Ok(())
     }
@@ -682,6 +681,14 @@ impl IndexDb {
             return Err(invalid("does not match its digest"));
         }
         Ok(bytes)
+    }
+
+    fn no_dictionary(&self, error: &io::Error) -> Result<()> {
+        let topic = self
+            .header()?
+            .map(|header| tracing::field::debug(header.topic));
+        warn!(topic, %error, "cannot load the index's dictionary");
+        Ok(())
     }
 
     fn newest_dictionary(&self) -> io::Result<Option<(DictionaryId, Vec<u8>)>> {
@@ -1177,7 +1184,7 @@ impl IndexWrite for SqliteIndex {
         );
         let id = id.map_err(crate::error::Error::from)?;
         if let Err(error) = self.encoder.set_dictionary(id, &dictionary) {
-            warn!(%error, "the new dictionary could not be loaded; docs are stored without one");
+            self.db.no_dictionary(&error)?;
         }
         Ok(Some(trained))
     }
@@ -2277,8 +2284,10 @@ mod tests {
     }
 
     mod dictionaries {
+        use std::io;
         use std::ops::RangeInclusive;
         use std::path::Path;
+        use std::sync::{Arc, Mutex};
 
         use rusqlite::{Connection, StatementStatus, named_params};
         use taipe_core::index::conformance::{HEADER, Parsed, apply, doc, held};
@@ -2402,7 +2411,8 @@ mod tests {
         fn a_rewind_past_a_training_drops_its_dictionary_and_later_docs_use_the_earlier_one() {
             let mut index = trained(in_memory(), true);
             assert_eq!(ids(&index), [Some(1), Some(2)]);
-            index.rewind(Lsn(15)).unwrap();
+            let ((), reports) = reported(|| index.rewind(Lsn(15)).unwrap());
+            assert_eq!(reports, "");
             assert_eq!(ids(&index), [Some(1)]);
             apply_all(&mut index, &wide(16, 10));
             assert_eq!(used(&index), runs(&[(None, 10), (Some(1), 15)]));
@@ -2423,9 +2433,46 @@ mod tests {
             let dir = TempDir::new().unwrap();
             let path = dir.path().join("index.db");
             drop(trained(fresh(&path), true));
-            let mut index = SqliteIndex::open(&path, CEILING).unwrap();
+            let (mut index, reports) = reported(|| SqliteIndex::open(&path, CEILING).unwrap());
+            assert_eq!(reports, "");
             apply_all(&mut index, &wide(31, 5));
             assert_eq!(used(&index)[30..], [Some(2); 5]);
+        }
+
+        #[derive(Clone, Default)]
+        struct Reports(Arc<Mutex<Vec<u8>>>);
+
+        impl io::Write for Reports {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        fn reported<T>(run: impl FnOnce() -> T) -> (T, String) {
+            let reports = Reports::default();
+            let writer = reports.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .finish();
+            let result = tracing::subscriber::with_default(subscriber, run);
+            let reports = String::from_utf8(reports.0.lock().unwrap().clone()).unwrap();
+            (result, reports)
+        }
+
+        fn assert_warned(reports: &str, sql: &str) {
+            assert_eq!(reports.lines().count(), 1, "{sql}: {reports}");
+            assert!(reports.contains("WARN"), "{sql}: {reports}");
+            assert!(
+                reports.contains("cannot load the index's dictionary"),
+                "{sql}: {reports}"
+            );
+            let topic = format!("topic={:?}", HEADER.topic);
+            assert!(reports.contains(&topic), "{sql}: {reports}");
         }
 
         fn damage(path: &Path, sql: &str) {
@@ -2439,8 +2486,10 @@ mod tests {
             } else {
                 conn.execute(sql, [])
             };
-            assert_eq!(changed.unwrap(), 1, "{sql}");
+            assert_eq!(changed.unwrap(), usize::from(sql != DROPPED), "{sql}");
         }
+
+        const DROPPED: &str = "DROP TABLE dictionaries";
 
         const DAMAGES: [&str; 3] = [
             "UPDATE dictionaries SET bytes = zeroblob(length(bytes)) WHERE id = 1",
@@ -2450,12 +2499,13 @@ mod tests {
 
         #[test]
         fn a_writer_whose_dictionary_fails_to_load_at_open_compresses_with_none() {
-            for sql in DAMAGES {
+            for sql in DAMAGES.into_iter().chain([DROPPED]) {
                 let dir = TempDir::new().unwrap();
                 let path = dir.path().join("index.db");
                 drop(trained(fresh(&path), false));
                 damage(&path, sql);
-                let mut index = SqliteIndex::open(&path, CEILING).unwrap();
+                let (mut index, reports) = reported(|| SqliteIndex::open(&path, CEILING).unwrap());
+                assert_warned(&reports, sql);
                 apply_all(&mut index, &wide(21, 10));
                 assert_eq!(
                     used(&index),
@@ -2479,7 +2529,8 @@ mod tests {
                 let path = dir.path().join("index.db");
                 let mut index = trained(fresh(&path), true);
                 damage(&path, sql);
-                index.rewind(Lsn(15)).unwrap();
+                let ((), reports) = reported(|| index.rewind(Lsn(15)).unwrap());
+                assert_warned(&reports, sql);
                 apply_all(&mut index, &wide(16, 10));
                 assert_eq!(
                     used(&index),
