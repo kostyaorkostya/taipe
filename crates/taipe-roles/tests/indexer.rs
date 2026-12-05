@@ -749,22 +749,27 @@ fn a_failed_training_backs_off_and_indexing_goes_on() {
     );
 }
 
-#[test]
-fn an_unreadable_trainable_total_is_a_failed_training_that_records_nothing() {
+/// Shows that a check of an index of 12 long lines, made while `unreadable`
+/// is set, is reported as a failed training, records nothing and leaves the
+/// topic not due, while indexing goes on.
+fn an_unreadable_check_is_a_failed_training_that_records_nothing(
+    unreadable: fn(&Trainer) -> &Cell<bool>,
+) {
     let mut topics = Trainings::new(Trainer::default());
-    topics.trainer.unreadable.set(true);
+    unreadable(&topics.trainer).set(true);
     topics.insert(A, long_lines(A, 0, 12));
     let mut scheduler = scheduler(1);
     let log = reported::Log::start();
     assert!(settle(&mut scheduler, &mut topics, &Unwatched).is_empty());
     assert_eq!(topics.trainer.trained(A), []);
     assert_eq!(topics.docs(A), 12);
-    assert!(
-        log.take().contains("training a dictionary failed"),
-        "reported"
+    assert_eq!(
+        log.take().matches("training a dictionary failed").count(),
+        13,
+        "one report a check: after the recovery and after each batch"
     );
 
-    topics.trainer.unreadable.set(false);
+    unreadable(&topics.trainer).set(false);
     push(
         topics.logs.get_mut(&A).unwrap(),
         &stream(1, "a"),
@@ -776,29 +781,15 @@ fn an_unreadable_trainable_total_is_a_failed_training_that_records_nothing() {
 }
 
 #[test]
-fn an_unreadable_skipped_training_is_a_failed_training_that_records_nothing() {
-    let mut topics = Trainings::new(Trainer::default());
-    topics.trainer.unreadable_skip.set(true);
-    topics.insert(A, long_lines(A, 0, 12));
-    let mut scheduler = scheduler(1);
-    let log = reported::Log::start();
-    assert!(settle(&mut scheduler, &mut topics, &Unwatched).is_empty());
-    assert_eq!(topics.trainer.trained(A), []);
-    assert_eq!(topics.docs(A), 12);
-    assert!(
-        log.take().contains("training a dictionary failed"),
-        "reported"
-    );
+fn an_unreadable_trainable_total_is_a_failed_training_that_records_nothing() {
+    an_unreadable_check_is_a_failed_training_that_records_nothing(|trainer| &trainer.unreadable);
+}
 
-    topics.trainer.unreadable_skip.set(false);
-    push(
-        topics.logs.get_mut(&A).unwrap(),
-        &stream(1, "a"),
-        "lines",
-        &[format!("{:0>8192}\n", 12)],
-    );
-    assert!(settle(&mut scheduler, &mut topics, &Unwatched).is_empty());
-    assert_eq!(topics.trainer.trained(A), [(104 * KIB, true)]);
+#[test]
+fn an_unreadable_skipped_training_is_a_failed_training_that_records_nothing() {
+    an_unreadable_check_is_a_failed_training_that_records_nothing(|trainer| {
+        &trainer.unreadable_skip
+    });
 }
 
 #[test]
