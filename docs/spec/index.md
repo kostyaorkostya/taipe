@@ -333,8 +333,8 @@ The index's side of that contract:
   doc, numbered 0 and keyed by the entry's line, whose text is
   `[SKPPD]`, which does not say why. The entry's checkpoint is recorded
   as for any other.
-- The doc is stored with its batch, so a skip needs no state of its own
-  and outlives restarts of the indexer and of the starter.
+- The doc is stored with its batch, so an entry's skip needs no state of
+  its own and outlives restarts of the indexer and of the starter.
 
 When the watchdog decides to skip an entry, and how the skip set reaches
 the indexer, is in [processes.md](processes.md).
