@@ -286,7 +286,7 @@ pub struct Supervisor {
 pub struct Failed {
     /// What its last beat named, if anything.
     pub suspect: Option<(TopicId, Suspect)>,
-    /// The skip made, having failed it twice.
+    /// The skip made at this failure and kept, having failed it twice.
     pub skipped: Option<(TopicId, Suspect)>,
 }
 

@@ -931,38 +931,39 @@ impl Starter {
             self.stop_those_waiting();
             return Ok(());
         }
-        if self.groups[g].kind == Kind::Indexer && status.success() {
-            self.watchdog.exited();
-        }
-        if self.groups[g].kind == Kind::Indexer && !status.success() {
-            let failed = self.watchdog.failed();
-            match failed.suspect {
-                _ if injected => {}
-                Some((topic, Suspect::Entry(lsn))) => {
-                    warn!(?topic, lsn = lsn.0, "the indexer failed parsing an entry");
+        if self.groups[g].kind == Kind::Indexer {
+            if status.success() {
+                self.watchdog.exited();
+            } else {
+                let failed = self.watchdog.failed();
+                match failed.suspect {
+                    _ if injected => {}
+                    Some((topic, Suspect::Entry(lsn))) => {
+                        warn!(?topic, lsn = lsn.0, "the indexer failed parsing an entry");
+                    }
+                    Some((topic, Suspect::Training { trained })) => {
+                        warn!(?topic, trained, "the indexer failed training a dictionary");
+                    }
+                    None => {}
                 }
-                Some((topic, Suspect::Training { trained })) => {
-                    warn!(?topic, trained, "the indexer failed training a dictionary");
-                }
-                None => {}
-            }
-            if let Some((topic, skipped)) = failed.skipped {
-                match skipped {
-                    Suspect::Entry(lsn) => warn!(
-                        ?topic,
-                        lsn = lsn.0,
-                        "skipping the entry, which failed the indexer twice"
-                    ),
-                    Suspect::Training { trained } => warn!(
-                        ?topic,
-                        trained, "skipping the training, which failed the indexer twice"
-                    ),
-                }
-                if let Some(chaos) = &mut self.chaos {
-                    chaos.halt();
-                    error!(
-                        "chaos stops for the rest of this run, as an entry or a training was skipped"
-                    );
+                if let Some((topic, skipped)) = failed.skipped {
+                    match skipped {
+                        Suspect::Entry(lsn) => warn!(
+                            ?topic,
+                            lsn = lsn.0,
+                            "skipping the entry, which failed the indexer twice"
+                        ),
+                        Suspect::Training { trained } => warn!(
+                            ?topic,
+                            trained, "skipping the training, which failed the indexer twice"
+                        ),
+                    }
+                    if let Some(chaos) = &mut self.chaos {
+                        chaos.halt();
+                        error!(
+                            "chaos stops for the rest of this run, as an entry or a training was skipped"
+                        );
+                    }
                 }
             }
         }
