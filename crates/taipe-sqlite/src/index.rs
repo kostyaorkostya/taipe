@@ -2519,6 +2519,7 @@ mod tests {
                 let after = DocId { lsn: Lsn(20), n: 0 };
                 let applied = index.scan(Some(after), Lsn::MAX, 10).unwrap();
                 assert_eq!(applied, held(&wide(21, 10)), "{sql}");
+                assert!(index.scan(None, Lsn::MAX, 30).is_err(), "{sql}");
             }
         }
 
@@ -2590,19 +2591,30 @@ mod tests {
 
         #[test]
         fn a_training_whose_sample_meets_a_doc_that_does_not_decode_fails() {
-            let mut index = in_memory();
-            apply_all(&mut index, &wide(1, 10));
+            for damage in [
+                "UPDATE docs SET bytes = zeroblob(length(bytes)) WHERE lsn = 5",
+                "UPDATE docs SET len = -1 WHERE lsn = 5",
+            ] {
+                let mut index = in_memory();
+                apply_all(&mut index, &wide(1, 10));
+                index.db.conn.execute(damage, []).unwrap();
+                let trained = index.train(SAMPLE);
+                assert!(matches!(trained, Err(TrainError::Storage(_))), "{damage}");
+                assert_eq!(ids(&index), [], "{damage}");
+                assert_eq!(index.trainable().unwrap().trained, 0, "{damage}");
+            }
+        }
+
+        #[test]
+        fn a_negative_trainable_total_fails_to_read() {
+            let mut index = trained(in_memory(), false);
             index
                 .db
                 .conn
-                .execute(
-                    "UPDATE docs SET bytes = zeroblob(length(bytes)) WHERE lsn = 5",
-                    [],
-                )
+                .execute("UPDATE header SET trainable = -1", [])
                 .unwrap();
+            assert!(index.trainable().is_err());
             assert!(matches!(index.train(SAMPLE), Err(TrainError::Storage(_))));
-            assert_eq!(ids(&index), []);
-            assert_eq!(index.trainable().unwrap().trained, 0);
         }
 
         fn dictionary_loads(index: &SqliteIndex) -> i32 {
