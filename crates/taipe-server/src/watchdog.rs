@@ -23,8 +23,8 @@ const SKIP_COUNT: usize = PARSED + ENTRY;
 const SKIPS: usize = SKIP_COUNT + 1;
 /// Slots of one entry: its topic, then its LSN.
 const ENTRY: usize = 3;
-/// Entries to skip the page holds; past them the oldest is forgotten, which
-/// costs one more failure if the indexer has not stored its skip yet.
+/// Entries to skip the page holds; past them the oldest is left out, and a
+/// skip made again becomes the newest.
 pub const MAX_SKIPS: usize = 64;
 const LEN: usize = SKIPS + MAX_SKIPS * ENTRY;
 
@@ -169,9 +169,8 @@ impl Failures {
             return None;
         }
         self.last = None;
-        if !self.skips.contains(&entry) {
-            self.skips.push(entry);
-        }
+        self.skips.retain(|&skip| skip != entry);
+        self.skips.push(entry);
         Some(entry)
     }
 
@@ -440,6 +439,26 @@ mod tests {
         let kept = &page.skips()[&A];
         assert!(!kept.contains(Lsn(0)) && !kept.contains(Lsn(1)));
         assert!(kept.contains(Lsn(2)) && kept.contains(Lsn(MAX_SKIPS as u64 + 1)));
+    }
+
+    #[test]
+    fn a_skip_made_again_is_the_newest_and_on_the_next_page() {
+        let mut supervisor = Supervisor::new(SystemClock.now()).unwrap();
+        let again = (B, Lsn(1));
+        for entry in std::iter::once(again).chain((0..MAX_SKIPS as u64).map(|n| (A, Lsn(n)))) {
+            supervisor.failures.failed(Some(entry));
+            supervisor.failures.failed(Some(entry));
+        }
+        let page = Page::map(supervisor.hand_over()).unwrap();
+        assert!(!page.skips().contains_key(&B), "the oldest is left out");
+
+        assert_eq!(supervisor.failures.failed(Some(again)), None);
+        assert_eq!(supervisor.failures.failed(Some(again)), Some(again));
+        assert_eq!(supervisor.failures.skips().last(), Some(&again));
+        assert_eq!(supervisor.failures.skips().len(), MAX_SKIPS + 1);
+        let page = Page::map(supervisor.hand_over()).unwrap();
+        assert!(page.skips()[&B].contains(Lsn(1)));
+        assert!(!page.skips()[&A].contains(Lsn(0)));
     }
 
     #[test]
