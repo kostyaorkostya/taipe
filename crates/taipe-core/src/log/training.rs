@@ -1,21 +1,48 @@
 use std::error::Error;
 
-use super::{Kept, StorageError};
+use super::StorageError;
 
-/// A log's trainable bytes: [`Kept::trainable`] of every entry it holds.
+/// A log's or an index's trainable bytes: what each entry
+/// ([`Kept::trainable`](super::Kept::trainable)) or doc it holds adds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Trainable {
     pub bytes: u64,
-    /// The trainable bytes when the log last trained, or 0 if it never has.
+    /// The trainable bytes at the newest training, or 0 if there is none.
     pub trained: u64,
 }
 
-impl Trainable {
-    const FIRST: u64 = 256 << 10;
-    const GAP: u64 = 32 << 20;
-    const GROWTH: u64 = 3;
+/// When a log or an index is due to train: first at `first` trainable
+/// bytes, then once they grew by `growth` times what they were at the last
+/// training, at least `first` and at most `gap` later.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Thresholds {
+    pub first: u64,
+    pub growth: u64,
+    pub gap: u64,
+}
 
+impl Thresholds {
+    pub const LOG: Self = Self {
+        first: 256 << 10,
+        growth: 3,
+        gap: 32 << 20,
+    };
+
+    /// A doc's text is about a third of the line it is parsed from.
+    pub const INDEX: Self = Self {
+        first: Self::LOG.first / 3,
+        growth: Self::LOG.growth,
+        gap: Self::LOG.gap / 3,
+    };
+
+    /// A mature topic gains little from retraining.
+    fn after(self, at: u64) -> u64 {
+        at.saturating_mul(self.growth).clamp(self.first, self.gap)
+    }
+}
+
+impl Trainable {
     #[must_use]
     pub fn since_trained(self) -> u64 {
         self.bytes.saturating_sub(self.trained)
@@ -27,15 +54,16 @@ impl Trainable {
     /// most 32 MiB later.
     #[must_use]
     pub fn is_due(self, failed_at: Option<u64>) -> bool {
-        self.since_trained() >= Self::threshold(self.trained)
-            && failed_at
-                .is_none_or(|failed| self.bytes.saturating_sub(failed) >= Self::threshold(failed))
+        self.is_due_by(Thresholds::LOG, failed_at)
     }
 
-    /// A mature topic gains little from retraining.
-    fn threshold(at: u64) -> u64 {
-        at.saturating_mul(Self::GROWTH)
-            .clamp(Self::FIRST, Self::GAP)
+    /// Whether a log or an index is due to train by `thresholds`, given the
+    /// trainable bytes its last training failed at, if it failed.
+    #[must_use]
+    pub fn is_due_by(self, thresholds: Thresholds, failed_at: Option<u64>) -> bool {
+        self.since_trained() >= thresholds.after(self.trained)
+            && failed_at
+                .is_none_or(|failed| self.bytes.saturating_sub(failed) >= thresholds.after(failed))
     }
 
     /// Whether a training asked on the log last trained at `trained` goes
@@ -49,15 +77,15 @@ impl Trainable {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Trained {
-    /// The log's [`Trainable::trained`] from now on.
+    /// The log's or index's [`Trainable::trained`] from now on.
     pub trained: u64,
     pub entries: u64,
     pub sample: u64,
     pub size: u64,
 }
 
-/// What a training samples: the start of each of the newest whole entries,
-/// up to a budget.
+/// What a training samples: the start of each of the newest entries or
+/// docs, as much of each as it adds to the trainable bytes, up to a budget.
 #[derive(Clone, Copy, Debug)]
 pub struct Sampling {
     budget: u64,
@@ -86,10 +114,10 @@ impl Sampling {
         self.bytes >= self.budget
     }
 
-    /// Returns how many bytes from the start of `kept`, the next newest
-    /// entry, the sample takes.
-    pub fn take(&mut self, kept: &Kept) -> u64 {
-        let taken = kept.trainable().min(self.budget.saturating_sub(self.bytes));
+    /// Returns how many bytes from the start of the next newest entry or
+    /// doc, which adds `trainable` bytes, the sample takes.
+    pub fn take(&mut self, trainable: u64) -> u64 {
+        let taken = trainable.min(self.budget.saturating_sub(self.bytes));
         if taken > 0 {
             self.bytes += taken;
             self.entries += 1;
@@ -174,5 +202,31 @@ mod tests {
     #[test]
     fn a_log_holding_fewer_bytes_than_its_failed_training_is_not_due() {
         assert!(!trainable(MIB, 0).is_due(Some(2 * MIB)));
+    }
+
+    #[test]
+    fn an_index_is_due_at_a_third_of_a_log_s_thresholds() {
+        let index = Thresholds::INDEX;
+        assert_eq!(index.first, 87_381);
+        assert!(index.first >= Sampling::MINIMUM_BYTES);
+        assert!(!trainable(index.first - 1, 0).is_due_by(index, None));
+        assert!(trainable(index.first, 0).is_due_by(index, None));
+        for (trained, gap) in [(MIB, 3 * MIB), (16 * MIB, 32 * MIB / 3)] {
+            assert!(!trainable(trained + gap - 1, trained).is_due_by(index, None));
+            assert!(trainable(trained + gap, trained).is_due_by(index, None));
+        }
+        assert!(!trainable(3 * MIB, 0).is_due_by(index, Some(MIB)));
+        assert!(trainable(4 * MIB, 0).is_due_by(index, Some(MIB)));
+    }
+
+    #[test]
+    fn a_sample_takes_what_each_adds_until_its_budget() {
+        let mut sampling = Sampling::new(100);
+        assert_eq!(sampling.take(0), 0);
+        assert_eq!(sampling.take(60), 60);
+        assert_eq!(sampling.take(60), 40);
+        assert!(sampling.is_full());
+        assert_eq!(sampling.take(60), 0);
+        assert_eq!((sampling.bytes, sampling.entries), (100, 2));
     }
 }

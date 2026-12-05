@@ -22,7 +22,7 @@ pub use memory::{MemoryLog, MemoryLogs};
 pub use redact::{PLACEHOLDER, Redact, Unredacted};
 pub use scrub::{Problem, ProblemKind, Report, Scrub, TopicProblem};
 pub use topic::{Leaf, TopicId};
-pub use training::{Sampling, TrainError, Trainable, Trained};
+pub use training::{Sampling, Thresholds, TrainError, Trainable, Trained};
 
 /// What implementations of [`LogWrite`], [`LogRead`] and [`Scrub`] share, so
 /// that they decide appends, lay out entries and check stored ones alike.

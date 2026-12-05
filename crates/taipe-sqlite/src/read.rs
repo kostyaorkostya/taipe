@@ -127,8 +127,10 @@ impl LogDb {
         while !sample.is_full()
             && let Some(row) = rows.next()?
         {
-            if let Ok(entry) = self.entry(row, &mut decoder) {
-                sample.push(&entry.kept);
+            if let Ok(entry) = self.entry(row, &mut decoder)
+                && let Kept::Whole(bytes) = &entry.kept
+            {
+                sample.push(bytes, entry.kept.trainable());
             }
         }
         Ok(())

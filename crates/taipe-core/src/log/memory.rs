@@ -268,7 +268,7 @@ impl LogWrite for MemoryLog {
             if sampling.is_full() {
                 break;
             }
-            sampling.take(&entry.kept);
+            sampling.take(entry.kept.trainable());
         }
         let trained = sampling.check()?.trained(self.trainable, 0);
         self.trainable.trained = self.trainable.bytes;

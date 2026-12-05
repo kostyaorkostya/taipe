@@ -1,4 +1,4 @@
-use taipe_core::log::{Kept, Sampling, TrainError, Trainable, Trained};
+use taipe_core::log::{Sampling, TrainError, Trainable, Trained};
 
 pub struct Sample {
     bytes: Vec<u8>,
@@ -8,11 +8,11 @@ pub struct Sample {
 }
 
 impl Sample {
-    /// A dictionary's share of its log's trainable bytes, so that a small
-    /// topic does not store more dictionary than it saves.
+    /// A dictionary's share of its log's or index's trainable bytes, so that
+    /// a small topic does not store more dictionary than it saves.
     const DICTIONARY_SHARE: u64 = 32;
     const SMALLEST_DICTIONARY: usize = 16 << 10;
-    const LARGEST_DICTIONARY: usize = 112 << 10;
+    pub const LARGEST_DICTIONARY: usize = 112 << 10;
 
     pub fn new(budget: u64, trainable: Trainable) -> Self {
         let capacity = usize::try_from(budget.min(trainable.bytes)).unwrap_or(0);
@@ -28,13 +28,13 @@ impl Sample {
         self.sampling.is_full()
     }
 
-    pub fn push(&mut self, kept: &Kept) {
-        let taken = self.sampling.take(kept);
-        if let Kept::Whole(bytes) = kept
-            && taken > 0
-        {
-            let taken = usize::try_from(taken).expect("no more than the line's length");
-            self.bytes.extend_from_slice(&bytes[..taken]);
+    /// Takes the start of `item`, the next newest entry or doc, which adds
+    /// `trainable` bytes, no more than its length, to the trainable bytes.
+    pub fn push(&mut self, item: &[u8], trainable: u64) {
+        let taken = self.sampling.take(trainable);
+        if taken > 0 {
+            let taken = usize::try_from(taken).expect("no more than the item's length");
+            self.bytes.extend_from_slice(&item[..taken]);
             self.sizes.push(taken);
         }
     }
