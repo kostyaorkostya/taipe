@@ -82,7 +82,7 @@ row ([spec/processes.md](../spec/processes.md), "The watchdog").
   that crashes or hangs zstd while the training compresses its sample is
   the training's failure and is never stored. Work zstd does with it once
   it is stored, compressing later docs, runs in the batches that follow
-  with nothing named, and a crash there is a compression fault.
+  with nothing named, and a crash there is no training's.
 - A skip the starter makes again, or a training's skip that replaces the
   topic's earlier one, becomes the newest, so it is on the next page.
   Before, a skip made again kept its old place and could stay off the
