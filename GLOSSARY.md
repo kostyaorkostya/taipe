@@ -485,8 +485,8 @@ _Avoid_: build
 
 **Watchdog**:
 The starter's watch over the indexer: it reads the indexer's heartbeat and
-decides when to restart it and which entry to skip. Not a process of its
-own.
+decides when to restart it and which entry or training to skip. Not a
+process of its own.
 _Avoid_: watchdog for the starter as a whole
 
 **Heartbeat**:
