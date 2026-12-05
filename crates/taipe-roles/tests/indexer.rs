@@ -368,9 +368,7 @@ fn the_config_reads_times_with_their_units() {
     }
 }
 
-/// What the indexes of [`Trainings`] share: whether their trainings or their
-/// reads of trainable bytes fail, what a training costs on a clock, and the
-/// trainable bytes of each training by topic, with whether it succeeded.
+/// What the indexes of [`Trainings`] share.
 #[derive(Default)]
 struct Trainer {
     refusing: Cell<bool>,
@@ -544,8 +542,8 @@ impl Indexes for Trainings {
 
 const KIB: u64 = 1 << 10;
 
-/// Returns a log of `lines` distinct lines of 8 KiB, the `n`th from `from`:
-/// an index is first due to train at 11 of them, then at 44, then at 176.
+/// Returns a log of `lines` distinct 8 KiB lines, numbered from `from`: an
+/// index is first due to train at 11 of them, then at 44, then at 176.
 fn long_lines(topic: TopicId, from: usize, lines: usize) -> MemoryLog {
     let lines: Vec<String> = (from..from + lines)
         .map(|n| format!("{n:0>8192}"))
