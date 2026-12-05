@@ -731,15 +731,16 @@ it, then applies at most one batch or runs one training of the index.
 
 - After each batch it applies to a topic's index, and after each recovery
   of it, the indexer checks whether the index is due to train. Whether it
-  is due is
-  `Trainable::is_due_by` with `Thresholds::INDEX`, in
+  is due is `Trainable::is_due_by` with `Thresholds::INDEX`, in
   `crates/taipe-core/src/log/training.rs`, over the index's trainable
   bytes, the bytes it last trained at and the trainable bytes at the
   topic's last failed training. A topic whose index is due has work. A
   turn of it, once the index is recovered if it needs it, checks again and,
   if the index is still due, trains it instead of applying a batch. A
   training turn, whatever its outcome, leaves the topic not due until the
-  next check.
+  next check. A check that cannot read the index's trainable bytes is
+  reported as a failed training, records nothing and leaves the topic not
+  due; indexing goes on.
 - A training fails when the index's `train` returns an error: a sample
   too small, a trainer failure or a storage error. A failed training
   records, for its topic and in memory only, the trainable bytes it failed
