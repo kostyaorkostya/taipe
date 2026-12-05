@@ -894,8 +894,9 @@ learns that one was injected.
   server stops. An injection due when no process qualifies is dropped.
 - The starter reports an injection before it makes it, and marks an
   indexer it injects a fault into, so that the indexer's failure is no
-  entry's. The mark lasts until the next indexer starts. A kill under
-  memory pressure while a `squeeze` lasts marks the indexer it kills too.
+  entry's or training's. The mark lasts until the next indexer starts. A
+  kill under memory pressure while a `squeeze` lasts marks the indexer it
+  kills too.
 - `leashed` makes every draw and reports each injection without making
   it.
 - A skip while chaos runs stops every injection until the starter
