@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 
-use taipe_core::log::{TopicId, Trainable, Trained};
+use taipe_core::log::{Sampling, TopicId, Trainable, Trained};
 
 use super::{LogError, Train, TrainError};
 
@@ -13,8 +13,6 @@ pub struct Training {
 }
 
 impl Training {
-    const SAMPLE: u64 = 2 << 20;
-
     pub fn observe(&mut self, topic: TopicId, trainable: Trainable) -> Option<Train> {
         let due = trainable.is_due(self.failed.get(&topic).copied());
         if let Some(waiting) = self.trainable.get_mut(&topic) {
@@ -80,7 +78,7 @@ impl Training {
         Some(Train {
             topic,
             trained: self.trainable[&topic].trained,
-            sample: Self::SAMPLE,
+            sample: Sampling::BUDGET,
         })
     }
 }

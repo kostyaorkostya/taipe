@@ -11,7 +11,7 @@ use taipe_core::index::{
     Heartbeat, IndexError, IndexWrite, Indexer, Indexes, Indexing, Parsers, Recovery, Skips, Step,
     Watch,
 };
-use taipe_core::log::{Lsn, ReadLimit, TopicId};
+use taipe_core::log::{Lsn, ReadLimit, Sampling, TopicId};
 use tracing::{debug, info, warn};
 
 use crate::fair::{Fair, nanos};
@@ -290,7 +290,7 @@ impl State {
         watchdog: &dyn Watchdog,
     ) {
         watchdog.beat(None);
-        match index.train(Indexer::SAMPLE) {
+        match index.train(Sampling::BUDGET) {
             Ok(Some(dictionary)) => info!(
                 ?topic,
                 trained = dictionary.trained,

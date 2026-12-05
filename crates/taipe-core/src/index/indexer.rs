@@ -41,9 +41,6 @@ pub enum IndexError {
 }
 
 impl Indexer {
-    /// The most bytes of docs a training samples: a log's budget.
-    pub const SAMPLE: u64 = 2 << 20;
-
     /// Returns `index`'s trainable bytes if it is due to train by
     /// [`Thresholds::INDEX`], given the trainable bytes its last training
     /// failed at, if it failed.

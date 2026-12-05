@@ -17,7 +17,9 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 use taipe_core::index::{Batch, Bump, IndexRead, IndexWrite, Indexer, Parsers};
 use taipe_core::log::conformance::{push, stream};
-use taipe_core::log::{Digest, Entry, IdentityId, Kept, LogRead, Lsn, ReadLimit, StreamId};
+use taipe_core::log::{
+    Digest, Entry, IdentityId, Kept, LogRead, Lsn, ReadLimit, Sampling, StreamId,
+};
 use taipe_sqlite::{SqliteIndex, SqliteLog, SqliteReader};
 
 /// The batch size the indexer starts with.
@@ -192,7 +194,7 @@ pub fn index_all(parsers: &Parsers, log: &SqliteReader, index: &mut SqliteIndex)
             })
             .unwrap();
         if let Some(trainable) = Indexer::due(index, failed_at).unwrap()
-            && index.train(Indexer::SAMPLE).is_err()
+            && index.train(Sampling::BUDGET).is_err()
         {
             failed_at = Some(trainable.bytes);
         }

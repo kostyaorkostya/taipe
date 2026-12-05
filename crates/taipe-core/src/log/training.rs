@@ -101,6 +101,8 @@ impl Sampling {
     /// refused.
     pub const MINIMUM_BYTES: u64 = 64 << 10;
     pub const MINIMUM_ITEMS: u64 = 7;
+    /// The budget a log's or an index's training is scheduled with.
+    pub const BUDGET: u64 = 2 << 20;
 
     #[must_use]
     pub fn new(budget: u64) -> Self {
