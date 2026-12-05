@@ -111,9 +111,10 @@ impl Heartbeat for TopicBeat<'_> {
 }
 
 /// Folds every topic's log in `topics` into its index with `parsers`, and
-/// trains the index's dictionaries, until `stop` returns true. Looks for new and removed topics before every round,
-/// so a deleted topic's backlog is not indexed to its end, and waits
-/// `config.poll` whenever no topic has work.
+/// trains the index's dictionaries, until `stop` returns true. Looks for
+/// new and removed topics before every round, so a deleted topic's backlog
+/// is not indexed to its end, and waits `config.poll` whenever no topic
+/// has work.
 pub fn run(
     config: &Config,
     topics: &mut dyn Indexes,
