@@ -1000,3 +1000,17 @@ fn a_training_skip_that_cannot_be_recorded_still_holds_the_training() {
         "{logged}"
     );
 }
+
+#[test]
+fn a_training_skip_is_recorded_before_the_first_recovery_which_rewinds_or_resets_it() {
+    for (from, lines) in [(0, 5), (100, 5)] {
+        let mut topics = due_untrained();
+        topics.insert(A, long_lines(A, from, lines));
+        let watchdog = Recorder::default();
+        watchdog.trainings.borrow_mut().insert(A, 88 * KIB);
+        assert!(settle(&mut scheduler(1), &mut topics, &watchdog).is_empty());
+        assert_eq!(*topics.trainer.recorded.borrow(), [(A, 88 * KIB)]);
+        assert_eq!(skipped(&topics, A), None, "from {from}");
+        assert!(watchdog.trainings.borrow().is_empty());
+    }
+}
