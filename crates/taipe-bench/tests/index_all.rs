@@ -78,3 +78,18 @@ fn an_index_trains_after_each_batch_that_makes_it_due() {
         "batches of 1000 docs of 200 bytes train at 200,000 and 800,000"
     );
 }
+
+#[test]
+fn a_failed_training_backs_off() {
+    let dir = TempDir::new().unwrap();
+    let mut lines: Vec<String> = (0..6).map(|n| text(n, 700 << 10)).collect();
+    lines.extend((6..306).map(|n| text(n, 200)));
+    assert_eq!(
+        index_lines(dir.path(), &lines),
+        Trainable {
+            bytes: 6 * (16 << 10) + 300 * 200,
+            trained: 0
+        },
+        "six docs make a sample too small, and the next is due at 384 KiB"
+    );
+}
