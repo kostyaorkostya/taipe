@@ -1,6 +1,6 @@
 use super::watch::skipped;
 use super::{Batch, Bump, Checkpoint, IndexWrite, Parsers, Watch};
-use crate::log::{LogRead, Lsn, ReadLimit, StorageError};
+use crate::log::{LogRead, Lsn, ReadLimit, StorageError, Thresholds, Trainable};
 
 /// Folds a topic's log into an index, one batch of entries per [`step`],
 /// read within a [`ReadLimit`].
@@ -41,6 +41,26 @@ pub enum IndexError {
 }
 
 impl Indexer {
+    /// The most bytes of docs a training samples: a log's budget.
+    pub const SAMPLE: u64 = 2 << 20;
+
+    /// Returns `index`'s trainable bytes if it is due to train by
+    /// [`Thresholds::INDEX`], given the trainable bytes its last training
+    /// failed at, if it failed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if the index fails.
+    pub fn due(
+        index: &dyn IndexWrite,
+        failed_at: Option<u64>,
+    ) -> Result<Option<Trainable>, StorageError> {
+        let trainable = index.trainable()?;
+        Ok(trainable
+            .is_due_by(Thresholds::INDEX, failed_at)
+            .then_some(trainable))
+    }
+
     /// # Panics
     ///
     /// Panics if `batch` admits no entries.

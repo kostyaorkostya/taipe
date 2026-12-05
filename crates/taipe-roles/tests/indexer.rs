@@ -1,5 +1,7 @@
+mod reported;
+
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::time::Duration;
 use taipe_core::clock::Instant;
@@ -7,10 +9,14 @@ use taipe_core::clock::{Clock as _, SystemClock};
 
 use taipe_core::index::conformance::Lines;
 use taipe_core::index::{
-    IndexError, IndexRead, Indexer, Indexes, Indexing, MemoryIndexes, Parsers, Skips,
+    Batch, Checkpoint, Doc, DocId, Header, IndexError, IndexRead, IndexWrite, Indexer, Indexes,
+    Indexing, MemoryIndex, MemoryIndexes, Parsers, SessionHandle, SessionRow, Skips,
+    SubagentHandle, SubagentRow, Unnamed,
 };
 use taipe_core::log::conformance::{push, stream};
-use taipe_core::log::{Harness, Lsn, MemoryLog, ReadLimit, StorageError, TopicId};
+use taipe_core::log::{
+    Harness, Lsn, MemoryLog, ReadLimit, StorageError, TopicId, TrainError, Trainable, Trained,
+};
 use taipe_roles::indexer::{Config, Round, Scheduler, Unwatched, Watchdog};
 
 const A: TopicId = TopicId([1; 16]);
@@ -360,4 +366,366 @@ fn the_config_reads_times_with_their_units() {
     for refused in [r#"poll = "-1s""#, "poll = 250"] {
         assert!(toml::from_str::<Config>(refused).is_err(), "{refused}");
     }
+}
+
+/// What the indexes of [`Trainings`] share: whether their trainings or their
+/// reads of trainable bytes fail, what a training costs on a clock, and the
+/// trainable bytes of each training by topic, with whether it succeeded.
+#[derive(Default)]
+struct Trainer {
+    refusing: Cell<bool>,
+    unreadable: Cell<bool>,
+    cost: Option<(Clock, Duration)>,
+    trained: RefCell<Vec<(TopicId, u64, bool)>>,
+}
+
+impl Trainer {
+    fn costing(clock: &Clock, cost: Duration) -> Self {
+        Self {
+            cost: Some((clock.clone(), cost)),
+            ..Self::default()
+        }
+    }
+
+    fn trained(&self, topic: TopicId) -> Vec<(u64, bool)> {
+        self.trained
+            .borrow()
+            .iter()
+            .filter(|trained| trained.0 == topic)
+            .map(|&(_, bytes, ok)| (bytes, ok))
+            .collect()
+    }
+}
+
+/// A [`MemoryIndex`] whose trainings and reads of trainable bytes go through
+/// a [`Trainer`].
+struct TrainedIndex {
+    topic: TopicId,
+    index: MemoryIndex,
+    trainer: Rc<Trainer>,
+}
+
+impl IndexRead for TrainedIndex {
+    fn header(&self) -> Result<Option<Header>, StorageError> {
+        self.index.header()
+    }
+
+    fn position(&self) -> Result<Checkpoint, StorageError> {
+        self.index.position()
+    }
+
+    fn checkpoint_at_or_before(&self, lsn: Lsn) -> Result<Checkpoint, StorageError> {
+        self.index.checkpoint_at_or_before(lsn)
+    }
+
+    fn scan(
+        &self,
+        after: Option<DocId>,
+        upto: Lsn,
+        limit: usize,
+    ) -> Result<Vec<Doc>, StorageError> {
+        self.index.scan(after, upto, limit)
+    }
+
+    fn session(&self, handle: SessionHandle) -> Result<Option<SessionRow>, StorageError> {
+        self.index.session(handle)
+    }
+
+    fn subagent(&self, handle: SubagentHandle) -> Result<Option<SubagentRow>, StorageError> {
+        self.index.subagent(handle)
+    }
+
+    fn unnamed(&self) -> Result<Unnamed, StorageError> {
+        self.index.unnamed()
+    }
+}
+
+impl IndexWrite for TrainedIndex {
+    fn reset(&mut self, header: Header) -> Result<(), StorageError> {
+        self.index.reset(header)
+    }
+
+    fn apply(&mut self, batch: Batch<'_>) -> Result<(), StorageError> {
+        self.index.apply(batch)
+    }
+
+    fn rewind(&mut self, to: Lsn) -> Result<(), StorageError> {
+        self.index.rewind(to)
+    }
+
+    fn trainable(&self) -> Result<Trainable, StorageError> {
+        if self.trainer.unreadable.get() {
+            return Err(StorageError::new("the total is damaged"));
+        }
+        self.index.trainable()
+    }
+
+    fn train(&mut self, sample: u64) -> Result<Option<Trained>, TrainError> {
+        let bytes = self.index.trainable()?.bytes;
+        if let Some((clock, cost)) = &self.trainer.cost {
+            clock.0.set(clock.0.get() + *cost);
+        }
+        let trained = if self.trainer.refusing.get() {
+            Err(TrainError::Failed("too alike".into()))
+        } else {
+            self.index.train(sample)
+        };
+        self.trainer
+            .trained
+            .borrow_mut()
+            .push((self.topic, bytes, trained.is_ok()));
+        trained
+    }
+}
+
+/// Logs and their [`TrainedIndex`]es, as [`MemoryIndexes`] keeps them.
+struct Trainings {
+    logs: BTreeMap<TopicId, MemoryLog>,
+    indexes: BTreeMap<TopicId, TrainedIndex>,
+    replaced: BTreeSet<TopicId>,
+    trainer: Rc<Trainer>,
+}
+
+impl Trainings {
+    fn new(trainer: Trainer) -> Self {
+        Self {
+            logs: BTreeMap::new(),
+            indexes: BTreeMap::new(),
+            replaced: BTreeSet::new(),
+            trainer: Rc::new(trainer),
+        }
+    }
+
+    fn insert(&mut self, topic: TopicId, log: MemoryLog) {
+        if self.logs.insert(topic, log).is_some() {
+            self.replaced.insert(topic);
+        }
+    }
+
+    fn docs(&self, topic: TopicId) -> usize {
+        self.indexes[&topic]
+            .scan(None, Lsn::MAX, usize::MAX)
+            .unwrap()
+            .len()
+    }
+}
+
+impl Indexes for Trainings {
+    fn topics(&mut self) -> Result<Vec<TopicId>, StorageError> {
+        Ok(self.logs.keys().copied().collect())
+    }
+
+    fn open(&mut self, topic: TopicId) -> Result<Indexing<'_>, StorageError> {
+        let trainer = &self.trainer;
+        Ok(Indexing {
+            log: &self.logs[&topic],
+            index: self.indexes.entry(topic).or_insert_with(|| TrainedIndex {
+                topic,
+                index: MemoryIndex::new(),
+                trainer: Rc::clone(trainer),
+            }),
+            replaced: self.replaced.remove(&topic),
+        })
+    }
+
+    fn grown(&mut self, _: TopicId) -> Result<bool, StorageError> {
+        Ok(true)
+    }
+
+    fn indexed(&mut self) -> Result<Vec<TopicId>, StorageError> {
+        Ok(self.indexes.keys().copied().collect())
+    }
+
+    fn remove(&mut self, topic: TopicId) -> Result<(), StorageError> {
+        self.indexes.remove(&topic);
+        Ok(())
+    }
+}
+
+const KIB: u64 = 1 << 10;
+
+/// Returns a log of `lines` distinct lines of 8 KiB, the `n`th from `from`:
+/// an index is first due to train at 11 of them, then at 44, then at 176.
+fn long_lines(topic: TopicId, from: usize, lines: usize) -> MemoryLog {
+    let lines: Vec<String> = (from..from + lines)
+        .map(|n| format!("{n:0>8192}"))
+        .collect();
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    log_of(topic, &lines)
+}
+
+#[test]
+fn an_index_past_its_threshold_trains_once_then_not_again_until_the_next() {
+    let mut topics = Trainings::new(Trainer::default());
+    topics.insert(A, long_lines(A, 0, 50));
+    topics.insert(B, long_lines(B, 0, 10));
+    let log = reported::Log::start();
+    assert!(settle(&mut scheduler(1), &mut topics, &Unwatched).is_empty());
+    assert_eq!(
+        topics.trainer.trained(A),
+        [(88 * KIB, true), (352 * KIB, true)]
+    );
+    assert_eq!(topics.trainer.trained(B), [], "not due at 80 KiB");
+    assert_eq!(topics.docs(A), 50);
+    assert_eq!(
+        log.take().matches("trained a dictionary").count(),
+        2,
+        "one report a training"
+    );
+}
+
+#[test]
+fn a_training_is_charged_to_its_topic_like_a_batch() {
+    let clock = Clock::new();
+    let mut topics = Trainings::new(Trainer::costing(&clock, Duration::from_millis(40)));
+    topics.insert(A, long_lines(A, 0, 12));
+    let cheap: Vec<String> = (1..=80).map(|n| format!("b{n}")).collect();
+    let cheap: Vec<&str> = cheap.iter().map(String::as_str).collect();
+    topics.insert(B, log_of(B, &cheap));
+    let ms = Duration::from_millis(1);
+    let watchdog = Recorder::costing(&clock, &[(A, ms), (B, ms)]);
+
+    assert!(settle(&mut clock.scheduler(1), &mut topics, &watchdog).is_empty());
+    assert_eq!(topics.trainer.trained(A), [(88 * KIB, true)]);
+    let parsed: Vec<(TopicId, Lsn)> = watchdog.beats.into_inner().into_iter().flatten().collect();
+    let between = |from: Lsn, to: Lsn| {
+        let at = |lsn| {
+            parsed
+                .iter()
+                .position(|&parsed| parsed == (A, lsn))
+                .unwrap()
+        };
+        parsed[at(from)..at(to)]
+            .iter()
+            .filter(|(topic, _)| *topic == B)
+            .count()
+    };
+    assert!(between(Lsn(10), Lsn(11)) <= 2, "batches alike take turns");
+    let after_training = between(Lsn(11), Lsn(12));
+    assert!(
+        after_training >= 35,
+        "B had {after_training} batches while A trained once"
+    );
+}
+
+#[test]
+fn a_failed_training_backs_off_and_indexing_goes_on() {
+    let mut topics = Trainings::new(Trainer::default());
+    topics.trainer.refusing.set(true);
+    topics.insert(A, long_lines(A, 0, 50));
+    let log = reported::Log::start();
+    assert!(settle(&mut scheduler(1), &mut topics, &Unwatched).is_empty());
+    assert_eq!(
+        topics.trainer.trained(A),
+        [(88 * KIB, false), (352 * KIB, false)]
+    );
+    assert_eq!(topics.docs(A), 50);
+    let logged = log.take();
+    assert_eq!(
+        logged
+            .lines()
+            .filter(|line| line.contains("WARN") && line.contains("training a dictionary failed"))
+            .count(),
+        2,
+        "{logged}"
+    );
+}
+
+#[test]
+fn an_unreadable_trainable_total_is_a_failed_training_that_records_nothing() {
+    let mut topics = Trainings::new(Trainer::default());
+    topics.trainer.unreadable.set(true);
+    topics.insert(A, long_lines(A, 0, 12));
+    let mut scheduler = scheduler(1);
+    let log = reported::Log::start();
+    assert!(settle(&mut scheduler, &mut topics, &Unwatched).is_empty());
+    assert_eq!(topics.trainer.trained(A), []);
+    assert_eq!(topics.docs(A), 12);
+    assert!(
+        log.take().contains("training a dictionary failed"),
+        "reported"
+    );
+
+    topics.trainer.unreadable.set(false);
+    push(
+        topics.logs.get_mut(&A).unwrap(),
+        &stream(1, "a"),
+        "lines",
+        &[format!("{:0>8192}\n", 12)],
+    );
+    assert!(settle(&mut scheduler, &mut topics, &Unwatched).is_empty());
+    assert_eq!(topics.trainer.trained(A), [(104 * KIB, true)]);
+}
+
+#[test]
+fn a_restarted_indexer_trains_an_index_due_when_it_stopped() {
+    let mut topics = Trainings::new(Trainer::default());
+    topics.trainer.unreadable.set(true);
+    topics.insert(A, long_lines(A, 0, 11));
+    assert!(settle(&mut scheduler(1), &mut topics, &Unwatched).is_empty());
+    assert_eq!(topics.trainer.trained(A), []);
+
+    topics.trainer.unreadable.set(false);
+    assert!(settle(&mut scheduler(1), &mut topics, &Unwatched).is_empty());
+    assert_eq!(topics.trainer.trained(A), [(88 * KIB, true)]);
+}
+
+#[test]
+fn a_replaced_log_drops_the_failed_training() {
+    let mut topics = Trainings::new(Trainer::default());
+    topics.trainer.refusing.set(true);
+    topics.insert(A, long_lines(A, 0, 11));
+    let mut scheduler = scheduler(1);
+    assert!(settle(&mut scheduler, &mut topics, &Unwatched).is_empty());
+    assert_eq!(topics.trainer.trained(A), [(88 * KIB, false)]);
+
+    topics.trainer.refusing.set(false);
+    topics.insert(A, long_lines(A, 0, 11));
+    assert!(settle(&mut scheduler, &mut topics, &Unwatched).is_empty());
+    assert_eq!(
+        topics.trainer.trained(A),
+        [(88 * KIB, false), (88 * KIB, true)]
+    );
+}
+
+#[test]
+fn a_rewind_drops_the_failed_training() {
+    let mut topics = Trainings::new(Trainer::default());
+    topics.trainer.refusing.set(true);
+    topics.insert(A, long_lines(A, 0, 11));
+    let mut scheduler = scheduler(1);
+    assert!(settle(&mut scheduler, &mut topics, &Unwatched).is_empty());
+
+    topics.trainer.refusing.set(false);
+    let mut log = long_lines(A, 0, 10);
+    push(
+        &mut log,
+        &stream(1, "a"),
+        "lines",
+        &[format!("{:0>8192}\n", 100), format!("{:0>8192}\n", 101)],
+    );
+    *topics.logs.get_mut(&A).unwrap() = log;
+    assert!(settle(&mut scheduler, &mut topics, &Unwatched).is_empty());
+    assert_eq!(
+        topics.trainer.trained(A),
+        [(88 * KIB, false), (88 * KIB, true)]
+    );
+}
+
+#[test]
+fn a_due_index_rewound_below_its_threshold_before_its_turn_does_not_train() {
+    let mut topics = Trainings::new(Trainer::default());
+    topics.insert(A, long_lines(A, 0, 11));
+    let mut scheduler = scheduler(1);
+    scheduler.discover(&mut topics);
+    for _ in 0..11 {
+        scheduler.round(&mut topics, &Unwatched);
+    }
+    assert_eq!(topics.docs(A), 11);
+    assert_eq!(topics.trainer.trained(A), [], "due, its turn yet to come");
+
+    topics.insert(A, long_lines(A, 0, 5));
+    assert!(settle(&mut scheduler, &mut topics, &Unwatched).is_empty());
+    assert_eq!(topics.docs(A), 5);
+    assert_eq!(topics.trainer.trained(A), []);
 }

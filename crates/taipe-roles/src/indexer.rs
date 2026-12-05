@@ -8,7 +8,8 @@ use std::time::Duration;
 use serde::Deserialize;
 use taipe_core::clock::Clock;
 use taipe_core::index::{
-    Heartbeat, IndexError, Indexer, Indexes, Indexing, Parsers, Skips, Step, Watch,
+    Heartbeat, IndexError, IndexWrite, Indexer, Indexes, Indexing, Parsers, Recovery, Skips, Step,
+    Watch,
 };
 use taipe_core::log::{Lsn, ReadLimit, TopicId};
 use tracing::{debug, info, warn};
@@ -118,10 +119,10 @@ pub fn run(
     }
 }
 
-/// Shares the indexer's time fairly between the topics with work: each batch
-/// goes to the topic that has used the least of it, so that a backfill on
-/// one topic does not starve the others, and a topic of large batches gets
-/// fewer of them than one of small batches.
+/// Shares the indexer's time fairly between the topics with work, charging
+/// each topic the wall time of its turns, each a batch or a training, so
+/// that a backfill on one topic does not starve the others, and a topic of
+/// large batches or trainings gets fewer turns than one of small batches.
 pub struct Scheduler {
     indexer: Indexer,
     states: BTreeMap<TopicId, State>,
@@ -133,6 +134,8 @@ pub struct Scheduler {
 struct State {
     recovered: bool,
     caught_up: bool,
+    due: bool,
+    failed_at: Option<u64>,
 }
 
 /// What one pass over the topics did.
@@ -269,6 +272,40 @@ impl State {
     fn has_work(&self, topic: TopicId, topics: &mut dyn Indexes) -> Result<bool, IndexError> {
         Ok(!self.caught_up || !self.recovered || topics.grown(topic)?)
     }
+
+    fn due_at(&self, topic: TopicId, index: &dyn IndexWrite) -> Option<u64> {
+        Indexer::due(index, self.failed_at)
+            .inspect_err(|error| warn!(?topic, %error, "training a dictionary failed"))
+            .ok()
+            .flatten()
+            .map(|trainable| trainable.bytes)
+    }
+
+    /// Trains `index`, due at trainable `bytes`, recording them if it fails.
+    fn train(
+        &mut self,
+        topic: TopicId,
+        bytes: u64,
+        index: &mut dyn IndexWrite,
+        watchdog: &dyn Watchdog,
+    ) {
+        watchdog.beat(None);
+        match index.train(Indexer::SAMPLE) {
+            Ok(Some(dictionary)) => info!(
+                ?topic,
+                trained = dictionary.trained,
+                docs = dictionary.items,
+                sample = dictionary.sample,
+                size = dictionary.size,
+                "trained a dictionary"
+            ),
+            Ok(None) => {}
+            Err(error) => {
+                warn!(?topic, %error, "training a dictionary failed");
+                self.failed_at = Some(bytes);
+            }
+        }
+    }
 }
 
 fn turn(
@@ -283,10 +320,23 @@ fn turn(
         index,
         replaced,
     } = topics.open(topic)?;
+    if replaced {
+        state.failed_at = None;
+    }
     if !state.recovered || replaced {
         watchdog.beat(None);
-        indexer.recover(log, index)?;
+        if !matches!(indexer.recover(log, index)?, Recovery::Resumed(_)) {
+            state.failed_at = None;
+        }
         state.recovered = true;
+        state.due = true;
+    }
+    if state.due {
+        state.due = false;
+        if let Some(bytes) = state.due_at(topic, index) {
+            state.train(topic, bytes, index, watchdog);
+            return Ok(true);
+        }
     }
     let heartbeat = TopicBeat { topic, watchdog };
     let watch = Watch {
@@ -297,6 +347,7 @@ fn turn(
         Ok(Step::Indexed(lsn)) => {
             debug!(?topic, ?lsn, "indexed");
             state.caught_up = false;
+            state.due = state.due_at(topic, index).is_some();
             Ok(true)
         }
         Ok(Step::CaughtUp(lsn)) => {
