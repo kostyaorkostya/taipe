@@ -720,6 +720,26 @@ The starter runs the server in restore mode when told to
 - The ingest worker stores a backup's sections, which it refuses outside
   restore mode.
 
+## The indexer
+
+The indexer folds each topic's log into the topic's index and trains the
+index's dictionaries ([index.md](index.md)). It shares its time between
+the topics with work by the wall time each topic's turns took: each turn
+goes to the topic that has used the least, and either applies one batch
+or runs one training of that topic's index.
+
+- After each batch it applies to a topic's index, the indexer checks
+  whether the index is due to train. Whether it is due is
+  `Trainable::is_due_by` with `Thresholds::INDEX`, in
+  `crates/taipe-core/src/log/training.rs`, over the index's trainable
+  bytes, the bytes it last trained at and the trainable bytes at the
+  topic's last failed training. A topic whose index is due has work, and
+  its next turn trains the index.
+- A training fails when the index's `train` returns an error: a sample
+  too small, a trainer failure or a storage error. The indexer keeps the
+  record in memory; an indexer that starts holds none. A failed training
+  does not stop the topic's indexing.
+
 ## The watchdog
 
 The starter watches the indexer through a heartbeat
@@ -734,8 +754,8 @@ as a fold is in [index.md](index.md).
   being parsed if any, and the entries to skip, at most 64: past them the
   oldest is left out.
 - Besides the beats [index.md](index.md) states, the indexer beats with
-  no entry before it recovers a topic's index and while it waits for the
-  logs to grow. It never knows who listens.
+  no entry before it recovers or trains a topic's index and while it waits
+  for the logs to grow. It never knows who listens.
 - An indexer has failed when it exits abnormally or when its count of
   beats stops moving for longer than a timeout. The starter kills one that
   stopped beating. The timeout is `starter.parse_timeout` after a beat
