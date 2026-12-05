@@ -735,7 +735,8 @@ it, then applies at most one batch or runs one training of the index.
   `crates/taipe-core/src/log/training.rs`, over the index's trainable
   bytes, the bytes it last trained at and the trainable bytes at the
   topic's last failed training. A topic whose index is due has work, and
-  its next turn trains the index.
+  its next turn trains the index. A training turn, whatever its outcome,
+  leaves the topic not due until the check after its next batch.
 - A training fails when the index's `train` returns an error: a sample
   too small, a trainer failure or a storage error. The indexer keeps the
   record in memory; an indexer that starts holds none. A failed training
