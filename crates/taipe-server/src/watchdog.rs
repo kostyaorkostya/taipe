@@ -6,13 +6,14 @@ use std::collections::HashMap;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 use taipe_core::clock::Instant;
 
 use taipe_core::index::Skips;
 use taipe_core::log::{Lsn, TopicId};
 use taipe_roles::indexer::{Suspect, Watchdog};
 use taipe_sys::SharedTable;
+
+use crate::config::StarterSection;
 
 /// Slots of the page, each an `AtomicU64`: a count of beats shifted left by
 /// one, its low bit set while the last beat named a suspect, which suspect,
@@ -327,15 +328,20 @@ impl Supervisor {
     }
 
     /// Returns when the indexer counts as hung unless it beats again, noting
-    /// the beats it made by `now`: `suspect` after its last beat if that
-    /// named a suspect, else `otherwise`, as recovering an index or applying
-    /// a batch can take far longer than any one entry or training.
-    pub fn deadline(&mut self, now: Instant, suspect: Duration, otherwise: Duration) -> Instant {
+    /// the beats it made by `now`: `starter.suspect_timeout` after its last
+    /// beat if that named a suspect, else `starter.heartbeat_timeout`, as
+    /// recovering an index or applying a batch can take far longer than any
+    /// one entry or training.
+    pub fn deadline(&mut self, now: Instant, starter: &StarterSection) -> Instant {
         let (beats, named) = self.page.beats();
         if beats != self.seen.0 {
             self.seen = (beats, now);
         }
-        let timeout = if named { suspect } else { otherwise };
+        let timeout = if named {
+            starter.suspect_timeout
+        } else {
+            starter.heartbeat_timeout
+        };
         self.seen.1 + timeout
     }
 
@@ -370,6 +376,7 @@ impl Supervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use taipe_core::clock::{Clock as _, SystemClock};
     use taipe_core::index::conformance::Lines;
     use taipe_core::index::{IndexWrite as _, Indexer, MemoryIndexes, Parsers};
@@ -388,6 +395,14 @@ mod tests {
             }
         }
         skips
+    }
+
+    fn timeouts(suspect: Duration, heartbeat: Duration) -> StarterSection {
+        StarterSection {
+            suspect_timeout: suspect,
+            heartbeat_timeout: heartbeat,
+            ..StarterSection::default()
+        }
     }
 
     fn shared() -> (Page, Page) {
@@ -491,23 +506,23 @@ mod tests {
         let start = SystemClock.now();
         supervisor.started(start);
         assert_eq!(
-            supervisor.deadline(start + parsing, parsing, otherwise),
+            supervisor.deadline(start + parsing, &timeouts(parsing, otherwise)),
             start + otherwise
         );
         indexer.beat(Some((A, Suspect::Entry(Lsn(1)))));
         let later = start + parsing;
         assert_eq!(
-            supervisor.deadline(later, parsing, otherwise),
+            supervisor.deadline(later, &timeouts(parsing, otherwise)),
             later + parsing
         );
         assert_eq!(
-            supervisor.deadline(later + parsing, parsing, otherwise),
+            supervisor.deadline(later + parsing, &timeouts(parsing, otherwise)),
             later + parsing
         );
         indexer.beat(None);
         let applying = later + parsing / 2;
         assert_eq!(
-            supervisor.deadline(applying, parsing, otherwise),
+            supervisor.deadline(applying, &timeouts(parsing, otherwise)),
             applying + otherwise
         );
     }
@@ -528,7 +543,7 @@ mod tests {
             });
             for n in 0..2_000_000 {
                 let now = start + Duration::from_nanos(n);
-                let deadline = supervisor.deadline(now, parsing, otherwise);
+                let deadline = supervisor.deadline(now, &timeouts(parsing, otherwise));
                 let named = supervisor.seen.0 % 2 == 1;
                 let timeout = if named { parsing } else { otherwise };
                 if deadline != supervisor.seen.1 + timeout {
@@ -638,7 +653,7 @@ mod tests {
         supervisor.started(start);
         indexer.beat(Some(training(A, 9)));
         assert_eq!(
-            supervisor.deadline(start, suspect, otherwise),
+            supervisor.deadline(start, &timeouts(suspect, otherwise)),
             start + suspect
         );
         assert_eq!(supervisor.failed().suspect, Some(training(A, 9)));

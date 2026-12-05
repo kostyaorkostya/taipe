@@ -888,11 +888,7 @@ impl Starter {
         if !watched {
             return None;
         }
-        let starter = self.shared.config.starter;
-        Some(
-            self.watchdog
-                .deadline(now, starter.suspect_timeout, starter.heartbeat_timeout),
-        )
+        Some(self.watchdog.deadline(now, &self.shared.config.starter))
     }
 
     /// Records the exit of member `m` of group `g`, if it exited, and when
