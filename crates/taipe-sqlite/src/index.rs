@@ -2296,17 +2296,19 @@ mod tests {
         use std::sync::{Arc, Mutex};
         use std::time::Duration;
 
-        use rusqlite::{Connection, StatementStatus, named_params};
+        use rusqlite::{Connection, ErrorCode, StatementStatus, named_params};
         use taipe_core::index::conformance::{HEADER, Parsed, apply, doc, harness, held};
         use taipe_core::index::{DocId, IndexRead, IndexWrite, SessionHandle};
-        use taipe_core::log::{Digest, Lsn, StorageError, TrainError};
+        use taipe_core::log::{Digest, Lsn, StorageError, TrainError, Trained};
         use taipe_core::search::conformance::interrupt_after;
         use taipe_core::search::{Order, PlainSeal, Query, Search};
         use tempfile::TempDir;
 
         use super::super::{DICTIONARY, SqliteIndex, SqliteIndexReader};
         use crate::codec::DictionaryId;
+        use crate::error::Error;
         use crate::sample::Sample;
+        use crate::wal::StorageFailure;
 
         const CEILING: u64 = 1 << 20;
         const SAMPLE: u64 = 2 << 20;
@@ -2665,6 +2667,20 @@ mod tests {
             assert_eq!(used(&index), [None; 20]);
         }
 
+        fn sqlite_failure(
+            trained: Result<Option<Trained>, TrainError>,
+        ) -> (rusqlite::ffi::Error, Option<String>) {
+            let Err(TrainError::Storage(error)) = trained else {
+                panic!("{trained:?}");
+            };
+            match error.sqlite() {
+                Some(Error::Sqlite(rusqlite::Error::SqliteFailure(failure, message))) => {
+                    (*failure, message.clone())
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+
         #[test]
         fn a_training_that_cannot_store_its_dictionary_fails_and_leaves_none_in_use() {
             let dir = TempDir::new().unwrap();
@@ -2674,7 +2690,8 @@ mod tests {
             index.db.conn.busy_timeout(Duration::ZERO).unwrap();
             let other = Connection::open(&path).unwrap();
             other.execute_batch("BEGIN IMMEDIATE").unwrap();
-            assert!(matches!(index.train(SAMPLE), Err(TrainError::Storage(_))));
+            let (busy, _) = sqlite_failure(index.train(SAMPLE));
+            assert_eq!(busy.code, ErrorCode::DatabaseBusy);
             other.execute_batch("ROLLBACK").unwrap();
             other
                 .execute_batch(
@@ -2682,7 +2699,9 @@ mod tests {
                      BEGIN SELECT RAISE(ABORT, 'refused'); END",
                 )
                 .unwrap();
-            assert!(matches!(index.train(SAMPLE), Err(TrainError::Storage(_))));
+            let (refused, message) = sqlite_failure(index.train(SAMPLE));
+            assert_eq!(refused.code, ErrorCode::ConstraintViolation);
+            assert_eq!(message.as_deref(), Some("refused"));
             assert_eq!(ids(&index), []);
             apply_all(&mut index, &wide(11, 10));
             assert_eq!(used(&index), [None; 20]);
