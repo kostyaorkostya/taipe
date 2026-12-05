@@ -765,10 +765,10 @@ as a fold is in [index.md](index.md).
   or the training the last beat named if any, and the skips, at most 64.
   Past them, training skips are left out before entry skips, the oldest
   first.
-- Besides the beats [index.md](index.md) states, the indexer beats with
-  the training, its topic and the trainable bytes it trains at, before it
-  trains a topic's index, and with nothing named once the training ends,
-  before it recovers a topic's index and while it waits for the logs to
+- Besides the beats [index.md](index.md) states, the indexer beats with a
+  training before it trains a topic's index: the topic and the trainable
+  bytes it trains at. It beats with nothing named once a training ends,
+  before it recovers a topic's index, and while it waits for the logs to
   grow. It never knows who listens.
 - An indexer has failed when it exits abnormally or when its count of
   beats stops moving for longer than a timeout. The starter kills one that
