@@ -2,10 +2,11 @@
 
 What a topic's index holds and how it follows the topic's log: docs, the
 fold that makes them, the dictionaries it trains, the contract every
-parser keeps, and what stands in for an entry that is skipped. The contract is the traits `IndexRead`,
-`IndexWrite` and `Parser` in `crates/taipe-core/src/index/mod.rs` and
-`Indexer` in `crates/taipe-core/src/index/indexer.rs`; `MemoryIndex` is the
-reference implementation, and the suite in
+parser keeps, and what stands in for an entry that is skipped. The
+contract is the traits `IndexRead`, `IndexWrite` and `Parser` in
+`crates/taipe-core/src/index/mod.rs` and `Indexer` in
+`crates/taipe-core/src/index/indexer.rs`; `MemoryIndex` is the reference
+implementation, and the suite in
 `crates/taipe-core/src/index/conformance.rs` holds it and the SQLite index
 (`crates/taipe-sqlite/src/index.rs`) to the same behaviour
 ([ADR 0002](../decisions/0002-contracts-with-in-memory-references.md)).
@@ -120,13 +121,15 @@ the position.
 
 - A parser sees one entry and nothing else; which entries are parsed,
   and how one over the line ceiling is indexed, is decided before it. An
-  index's state is therefore a function of the log up to its position,
-  the parsers' version, the line ceiling and the entries skipped, whose
-  placeholder docs it holds, and building it again from LSN 0 with the
-  same skips gives the same docs.
-- The index up to an LSN is the same however its entries were batched: a
-  parser sees one entry, and copies and tools resolve only against earlier
-  docs.
+  index's docs, checkpoints, rows and trainable bytes are therefore a
+  function of the log up to its position, the parsers' version, the line
+  ceiling and the entries skipped, whose placeholder docs it holds, and
+  building it again from LSN 0 with the same skips gives the same docs.
+  Its dictionaries, and the totals they were trained at, depend on when
+  it trained ([Dictionaries](#dictionaries)).
+- The index's docs, checkpoints, rows and trainable bytes up to an LSN
+  are the same however its entries were batched: a parser sees one
+  entry, and copies and tools resolve only against earlier docs.
 - An entry whose harness has no parser yields no docs and still advances
   the position.
 - The indexer relinks the topic chain over the entries it reads, from the
@@ -186,22 +189,24 @@ its entries ([log.md](log.md#dictionaries)):
   re-encoded.
 - The index keeps a running total of trainable bytes, updated in each
   batch's transaction, and each dictionary records the total it was
-  trained at. `trainable` returns both. A doc the index stores adds its
-  text's bytes, up to the cap an entry has (`Kept::TRAINABLE_PREFIX` in
-  `crates/taipe-core/src/log/mod.rs`), and nothing if it is `truncated`;
-  a skipped entry's placeholder doc adds as any other doc. A doc skipped
+  trained at. `trainable` returns the total and the one the newest
+  dictionary was trained at, or 0 if the index holds none. A doc the
+  index stores adds its text's bytes, up to the cap an entry has
+  (`Kept::TRAINABLE_PREFIX` in `crates/taipe-core/src/log/mod.rs`), and
+  nothing if it is `truncated`; a skipped entry's placeholder doc adds as
+  any other doc. A doc skipped
   as a copy is not stored and adds nothing. A training samples the start
-  of each of the newest docs, up to the same cap (`Sampling` in
-  `crates/taipe-core/src/log/training.rs`).
-- `train` trains only if something trainable was applied since the last
-  training. Otherwise it returns nothing and does nothing.
+  of each of the newest docs that add to the total, as much as each adds
+  (`Sampling` in `crates/taipe-core/src/log/training.rs`).
+- `train` trains only if the total is above the one the newest dictionary
+  was trained at, or above 0 if the index holds none. Otherwise it
+  returns nothing and does nothing.
 - `train` refuses a sample below the minimum in
   `crates/taipe-core/src/log/training.rs`.
 - A rewind subtracts what the docs it drops added, and drops every
   dictionary trained at a total above the one left, so no doc it keeps
   needs a dictionary it drops. A reset drops every dictionary and the
-  total. Docs applied afterwards are compressed with the newest
-  dictionary left, if any.
+  total.
 - The in-memory reference trains nothing, keeps the same numbers and takes
   the same samples.
 
