@@ -734,10 +734,10 @@ or runs one training of the index.
   of it, the indexer checks whether the index is due to train. Whether it
   is due is `Trainable::is_due_by` with `Thresholds::INDEX`, in
   `crates/taipe-core/src/log/training.rs`, over the index's trainable
-  bytes, the bytes it last trained at, and the later of the trainable
-  bytes at the topic's last failed training and those of the index's
-  skipped training ([The watchdog](#the-watchdog)). A topic whose index
-  is due has work. A turn of it, once the index is recovered if it needs
+  bytes, those its newest dictionary was trained at, and the later of the
+  trainable bytes at the topic's last failed training and those of the
+  index's skipped training ([The watchdog](#the-watchdog)). A topic whose
+  index is due has work. A turn of it, once the index is recovered if it needs
   it, checks again and, if the index is still due, trains it instead of
   applying a batch. A training turn, whatever its outcome, leaves the
   topic not due until the next check. A check that cannot read the
