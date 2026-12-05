@@ -64,3 +64,30 @@ impl Sample {
         Ok((dictionary, trained))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sample_yields_the_bytes_taken_of_each_item_and_their_concatenation() {
+        let mut sample = Sample::new(
+            8,
+            Trainable {
+                bytes: 100,
+                trained: 0,
+            },
+        );
+        sample.push(b"abc", 3);
+        sample.push(b"defgh", 2);
+        sample.push(b"ijk", 0);
+        sample.push(b"lmnop", 5);
+        sample.push(b"qrs", 3);
+        assert_eq!(
+            sample.items().collect::<Vec<_>>(),
+            [&b"abc"[..], b"de", b"lmn"]
+        );
+        assert_eq!(sample.bytes(), b"abcdelmn");
+        assert!(sample.is_full());
+    }
+}
