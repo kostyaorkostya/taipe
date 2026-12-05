@@ -70,8 +70,8 @@ and how to turn each on.
 | `query.front.idle_timeout` | How long a connection may have nothing in flight. | `30s` |
 | `indexer.batch_entries`, `indexer.batch_bytes` | Bounds of one batch: entries, and bytes of stored entries. | 1000, 8 MiB |
 | `indexer.poll` | Wait when no topic has work. | `250ms` |
-| `starter.parse_timeout` | How long the indexer may parse one entry before it is killed and the entry blamed. | `30s` |
-| `starter.heartbeat_timeout` | How long the indexer may go without a heartbeat while it parses no entry. At least twice `indexer.poll` and at least the parse timeout. | `10m` |
+| `starter.suspect_timeout` | How long the indexer may work on what its heartbeat names, parsing one entry or running one training, before it is killed and that suspect blamed. | `30s` |
+| `starter.heartbeat_timeout` | How long the indexer may go without a heartbeat while its heartbeat names nothing. At least twice `indexer.poll` and at least `starter.suspect_timeout`. | `10m` |
 | `starter.cgroups` | `auto`, `require` or `off`. See Resource limits. | `auto` |
 | `verifier.enabled` | Whether the verifier checks every log and index while the server runs ([spec/processes.md](spec/processes.md)). | true |
 | `verifier.every` | Time from the start of one pass over every topic to the start of the next, above zero. | `1h` |
@@ -418,8 +418,8 @@ Events an operator acts on:
 - a process that exited with a failure, was killed by a signal, or was
   killed by the out-of-memory killer, and the restart of its group;
 - a process killed because the server stalled on memory;
-- an entry the indexer failed parsing, and one skipped after it failed
-  twice;
+- an entry the indexer failed parsing or a training it failed running,
+  and one skipped after it failed twice;
 - from the indexer, `cannot load the index's dictionary`, with the topic
   and the error, when the dictionary a topic's index compresses with
   fails to load as the indexer opens the index, rewinds it or trains it.
@@ -433,7 +433,8 @@ Events an operator acts on:
   awaits its build, or its rebuild for other parsers or another line
   ceiling. Each index checked is reported as `verified the index`, with
   how far it was checked and how many findings were reported;
-- chaos stopping for the rest of the run because an entry was skipped;
+- chaos stopping for the rest of the run because an entry or a training
+  was skipped;
 - a log whose topic the registry has never held, reported as an orphan and
   kept;
 - from the admin server, an operation it began, and one it ended because
