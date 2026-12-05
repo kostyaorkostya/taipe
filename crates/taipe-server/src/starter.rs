@@ -931,6 +931,9 @@ impl Starter {
             self.stop_those_waiting();
             return Ok(());
         }
+        if self.groups[g].kind == Kind::Indexer && status.success() {
+            self.watchdog.exited();
+        }
         if self.groups[g].kind == Kind::Indexer && !status.success() {
             let failed = self.watchdog.failed();
             match failed.suspect {

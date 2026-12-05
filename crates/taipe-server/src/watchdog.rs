@@ -350,15 +350,24 @@ impl Supervisor {
         self.page.suspect()
     }
 
-    /// Records that the indexer failed, then drops the training skips it
-    /// cleared, having recorded them in their topics' indexes.
+    /// Records that the indexer failed, then that it exited. A skip made at
+    /// this failure that the indexer had cleared is dropped with the cleared
+    /// one, and is not returned as made.
     pub fn failed(&mut self) -> Failed {
         let suspect = self.page.suspect();
-        let skipped = if self.injected {
+        let made = if self.injected {
             None
         } else {
             self.failures.failed(suspect)
         };
+        self.exited();
+        let skipped = made.filter(|skip| self.failures.skips().contains(skip));
+        Failed { suspect, skipped }
+    }
+
+    /// Records that the indexer exited: drops the training skips it cleared,
+    /// having recorded them in their topics' indexes.
+    pub fn exited(&mut self) {
         let cleared: Vec<(TopicId, u64)> = self
             .page
             .held()
@@ -369,7 +378,6 @@ impl Supervisor {
             })
             .collect();
         self.failures.drop_cleared(&cleared);
-        Failed { suspect, skipped }
     }
 }
 
@@ -708,7 +716,7 @@ mod tests {
     }
 
     #[test]
-    fn the_starter_drops_the_training_skips_the_indexer_cleared() {
+    fn the_starter_drops_the_training_skips_the_indexer_cleared_and_keeps_the_rest() {
         let mut supervisor = Supervisor::new(SystemClock.now()).unwrap();
         make(&mut supervisor.failures, training(A, 9));
         make(&mut supervisor.failures, training(B, 9));
@@ -716,12 +724,27 @@ mod tests {
         let indexer = Watched::new(Page::map(supervisor.hand_over()).unwrap());
         indexer.clear_training_skip(A);
         assert_eq!(indexer.training_skip(A), None);
-        make(&mut supervisor.failures, training(B, 12));
-        supervisor.failed();
+        supervisor.failures.failed(Some(training(A, 30)));
+        indexer.beat(Some(training(A, 30)));
+        assert_eq!(supervisor.failed().skipped, Some(training(A, 30)));
         assert_eq!(
             supervisor.failures.skips(),
-            [(A, Suspect::Entry(Lsn(9))), training(B, 12)]
+            [training(B, 9), (A, Suspect::Entry(Lsn(9))), training(A, 30)]
         );
+        let next = Watched::new(Page::map(supervisor.hand_over()).unwrap());
+        assert_eq!(next.training_skip(A), Some(30));
+        assert_eq!(next.training_skip(B), Some(9));
+    }
+
+    #[test]
+    fn an_indexer_that_exits_without_failing_leaves_its_cleared_skips_dropped() {
+        let mut supervisor = Supervisor::new(SystemClock.now()).unwrap();
+        make(&mut supervisor.failures, training(A, 9));
+        make(&mut supervisor.failures, training(B, 9));
+        let indexer = Watched::new(Page::map(supervisor.hand_over()).unwrap());
+        indexer.clear_training_skip(A);
+        supervisor.exited();
+        assert_eq!(supervisor.failures.skips(), [training(B, 9)]);
     }
 
     #[test]
@@ -732,7 +755,7 @@ mod tests {
         indexer.clear_training_skip(A);
         supervisor.failures.failed(Some(training(A, 9)));
         indexer.beat(Some(training(A, 9)));
-        assert_eq!(supervisor.failed().skipped, Some(training(A, 9)));
+        assert_eq!(supervisor.failed().skipped, None);
         assert_eq!(supervisor.failures.skips(), []);
     }
 
