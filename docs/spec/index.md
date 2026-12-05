@@ -1,8 +1,8 @@
 # Index
 
 What a topic's index holds and how it follows the topic's log: docs, the
-fold that makes them, the contract every parser keeps, and what stands in
-for an entry that is skipped. The contract is the traits `IndexRead`,
+fold that makes them, the dictionaries it trains, the contract every
+parser keeps, and what stands in for an entry that is skipped. The contract is the traits `IndexRead`,
 `IndexWrite` and `Parser` in `crates/taipe-core/src/index/mod.rs` and
 `Indexer` in `crates/taipe-core/src/index/indexer.rs`; `MemoryIndex` is the
 reference implementation, and the suite in
@@ -171,6 +171,39 @@ took the place of the one it read, as an unarchive's does
 A change to what any parser produces bumps the parsers' version, which
 rebuilds every index, and so does a change of the line ceiling. Parsers
 never change the log, so an index can always be rebuilt from it.
+
+## Dictionaries
+
+How an index stores a doc's text is its own business and invisible
+through this contract, except for training. An index trains its own
+dictionaries, on its docs and not its log's entries, as a log trains on
+its entries ([log.md](log.md#dictionaries)):
+
+- A dictionary is topic content: it lives in the topic's index, is
+  removed with it, and is never shown outside the topic.
+- A dictionary is trained only on docs' text read back from the index.
+- A dictionary applies to docs applied after it. Stored docs are never
+  re-encoded.
+- The index keeps a running total of trainable bytes, updated in each
+  batch's transaction, and each dictionary records the total it was
+  trained at. `trainable` returns both. A doc the index stores adds its
+  text's bytes, up to the cap an entry has (`Kept::TRAINABLE_PREFIX` in
+  `crates/taipe-core/src/log/mod.rs`), and nothing if it is `truncated`;
+  a skipped entry's placeholder doc adds as any other doc. A doc skipped
+  as a copy is not stored and adds nothing. A training samples the start
+  of each of the newest docs, up to the same cap (`Sampling` in
+  `crates/taipe-core/src/log/training.rs`).
+- `train` trains only if something trainable was applied since the last
+  training. Otherwise it returns nothing and does nothing.
+- `train` refuses a sample below the minimum in
+  `crates/taipe-core/src/log/training.rs`.
+- A rewind subtracts what the docs it drops added, and drops every
+  dictionary trained at a total above the one left, so no doc it keeps
+  needs a dictionary it drops. A reset drops every dictionary and the
+  total. Docs applied afterwards are compressed with the newest
+  dictionary left, if any.
+- The in-memory reference trains nothing, keeps the same numbers and takes
+  the same samples.
 
 ## Parsers
 

@@ -190,10 +190,29 @@ exactly one writing process
   is the length the index reports for the doc. Its zstd frame carries
   its content size and a checksum, so that damage fails the read instead
   of changing the text.
+- An index also holds dictionaries trained on its own docs
+  ([index.md](index.md#dictionaries)), and the writer compresses with the
+  newest. A doc records the dictionary its text was compressed with
+  (`dictionary`).
 - A reader decodes a doc's text within its own line ceiling, not the one
   the index's header holds. A stored length or stored bytes over that
   ceiling, or bytes that do not decode to exactly the stored length of
   UTF-8, fail the read, and stored bytes over it are not read.
+- A dictionary is loaded only when a doc being decoded needs it, or when
+  the writer takes the newest to compress with, and is checked against
+  its stored digest at every load. A dictionary larger than the largest a
+  training makes (`Sample` in `crates/taipe-sqlite/src/sample.rs`), or
+  whose digest does not match, fails the load, and its stored bytes over
+  that size are not read. Nothing checks a dictionary before then.
+- A doc whose dictionary fails to load, or is not in the index, fails its
+  read; other docs read back.
+- Where the writer loads the dictionary it compresses with, at open and
+  after a rewind, a load that fails leaves it compressing with none, as
+  in an index that has no dictionary, with a warning logged. Neither the
+  open nor the rewind fails for it.
+- A reader keeps no loaded dictionary from one call to the next, since a
+  rewind can drop a dictionary and a later training store another under
+  its id.
 - A doc names its session and subagent by their rows' integer ids, and a
   row holds its handle, unique in its table. A rewind checks each session
   and subagent its deleted docs named for a doc left naming it, by a
