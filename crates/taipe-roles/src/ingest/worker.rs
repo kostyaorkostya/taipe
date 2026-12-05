@@ -890,7 +890,7 @@ impl Worker<'_> {
             Ok(Some(dictionary)) => info!(
                 ?topic,
                 trained = dictionary.trained,
-                entries = dictionary.entries,
+                entries = dictionary.items,
                 sample = dictionary.sample,
                 size = dictionary.size,
                 took = ?clock.now().saturating_duration_since(started),

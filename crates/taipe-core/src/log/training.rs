@@ -80,7 +80,7 @@ impl Trainable {
 pub struct Trained {
     /// The log's or index's [`Trainable::trained`] from now on.
     pub trained: u64,
-    pub entries: u64,
+    pub items: u64,
     pub sample: u64,
     pub size: u64,
 }
@@ -91,7 +91,7 @@ pub struct Trained {
 pub struct Sampling {
     budget: u64,
     bytes: u64,
-    entries: u64,
+    items: u64,
 }
 
 impl Sampling {
@@ -99,14 +99,14 @@ impl Sampling {
     /// (`FASTCOVER_ctx_init`) and needs seven of them, so smaller samples are
     /// refused.
     pub const MINIMUM_BYTES: u64 = 64 << 10;
-    pub const MINIMUM_ENTRIES: u64 = 7;
+    pub const MINIMUM_ITEMS: u64 = 7;
 
     #[must_use]
     pub fn new(budget: u64) -> Self {
         Self {
             budget,
             bytes: 0,
-            entries: 0,
+            items: 0,
         }
     }
 
@@ -121,7 +121,7 @@ impl Sampling {
         let taken = trainable.min(self.budget.saturating_sub(self.bytes));
         if taken > 0 {
             self.bytes += taken;
-            self.entries += 1;
+            self.items += 1;
         }
         taken
     }
@@ -129,12 +129,12 @@ impl Sampling {
     /// # Errors
     ///
     /// Returns [`TrainError::TooSmall`] if the sample is under
-    /// [`Self::MINIMUM_BYTES`] or [`Self::MINIMUM_ENTRIES`].
+    /// [`Self::MINIMUM_BYTES`] or [`Self::MINIMUM_ITEMS`].
     pub fn check(self) -> Result<Self, TrainError> {
-        if self.bytes < Self::MINIMUM_BYTES || self.entries < Self::MINIMUM_ENTRIES {
+        if self.bytes < Self::MINIMUM_BYTES || self.items < Self::MINIMUM_ITEMS {
             return Err(TrainError::TooSmall {
                 bytes: self.bytes,
-                entries: self.entries,
+                items: self.items,
             });
         }
         Ok(self)
@@ -144,7 +144,7 @@ impl Sampling {
     pub fn trained(self, trainable: Trainable, size: u64) -> Trained {
         Trained {
             trained: trainable.bytes,
-            entries: self.entries,
+            items: self.items,
             sample: self.bytes,
             size,
         }
@@ -153,8 +153,8 @@ impl Sampling {
 
 #[derive(Debug, thiserror::Error)]
 pub enum TrainError {
-    #[error("a sample of {bytes} bytes in {entries} entries is too small")]
-    TooSmall { bytes: u64, entries: u64 },
+    #[error("a sample of {bytes} bytes in {items} entries or docs is too small")]
+    TooSmall { bytes: u64, items: u64 },
     #[error("training failed: {0}")]
     Failed(#[source] Box<dyn Error + Send + Sync>),
     #[error(transparent)]
@@ -228,6 +228,6 @@ mod tests {
         assert_eq!(sampling.take(60), 40);
         assert!(sampling.is_full());
         assert_eq!(sampling.take(60), 0);
-        assert_eq!((sampling.bytes, sampling.entries), (100, 2));
+        assert_eq!((sampling.bytes, sampling.items), (100, 2));
     }
 }

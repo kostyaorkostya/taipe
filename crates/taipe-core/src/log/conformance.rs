@@ -1732,13 +1732,13 @@ pub fn training_on_too_small_a_sample_is_refused(log: &mut dyn Log) {
     push_records(log, &records(0, 10));
     assert!(matches!(
         log.train(0, 2 * MIB),
-        Err(TrainError::TooSmall { entries: 10, .. })
+        Err(TrainError::TooSmall { items: 10, .. })
     ));
     let wide = "x".repeat(20 << 10);
     push(log, &stream(1, "b"), "h", &[&wide; 6]);
     assert!(matches!(
         log.train(0, Kept::TRAINABLE_PREFIX * 6),
-        Err(TrainError::TooSmall { entries: 6, .. })
+        Err(TrainError::TooSmall { items: 6, .. })
     ));
     assert_eq!(trainable(log).trained, 0);
 }
@@ -1747,7 +1747,7 @@ pub fn training_records_the_trainable_bytes_it_was_trained_at(log: &mut dyn Log)
     let bytes = push_records(log, &records(0, 400));
     let trained = log.train(0, 2 * MIB).expect("train").expect("trained");
     assert_eq!(trained.trained, bytes);
-    assert_eq!(trained.entries, 400);
+    assert_eq!(trained.items, 400);
     assert_eq!(trained.sample, bytes);
     assert_eq!(
         trainable(log),
@@ -1774,7 +1774,7 @@ pub fn a_sample_takes_the_newest_entries_up_to_its_size(log: &mut dyn Log) {
         })
         .count();
     assert_eq!(trained.sample, budget);
-    assert_eq!(trained.entries, newest as u64);
+    assert_eq!(trained.items, newest as u64);
 }
 
 pub fn a_training_on_stale_numbers_trains_nothing(log: &mut dyn Log) {

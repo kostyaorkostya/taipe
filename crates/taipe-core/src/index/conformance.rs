@@ -762,7 +762,7 @@ pub fn training_on_too_small_a_sample_is_refused(index: &mut dyn IndexWrite) {
     apply_prose(index, &prose(1, 10));
     assert!(matches!(
         index.train(2 * MIB),
-        Err(TrainError::TooSmall { entries: 10, .. })
+        Err(TrainError::TooSmall { items: 10, .. })
     ));
     let wide = "x".repeat(20 << 10);
     let docs: Vec<Parsed> = (11..17)
@@ -771,7 +771,7 @@ pub fn training_on_too_small_a_sample_is_refused(index: &mut dyn IndexWrite) {
     apply_prose(index, &docs);
     assert!(matches!(
         index.train(Kept::TRAINABLE_PREFIX * 6),
-        Err(TrainError::TooSmall { entries: 6, .. })
+        Err(TrainError::TooSmall { items: 6, .. })
     ));
     assert_eq!(trainable(index).trained, 0);
 }
@@ -781,7 +781,7 @@ pub fn training_records_the_trainable_bytes_it_was_trained_at(index: &mut dyn In
     let bytes = apply_prose(index, &prose(1, 400));
     let trained = index.train(2 * MIB).expect("train").expect("trained");
     assert_eq!(trained.trained, bytes);
-    assert_eq!(trained.entries, 400);
+    assert_eq!(trained.items, 400);
     assert_eq!(trained.sample, bytes);
     assert_eq!(
         trainable(index),
@@ -816,7 +816,7 @@ pub fn a_sample_takes_the_newest_docs_that_add_to_the_total(index: &mut dyn Inde
         })
         .count();
     assert_eq!(trained.sample, budget);
-    assert_eq!(trained.entries, newest as u64);
+    assert_eq!(trained.items, newest as u64);
 }
 
 pub fn a_training_with_nothing_applied_since_trains_nothing(index: &mut dyn IndexWrite) {
