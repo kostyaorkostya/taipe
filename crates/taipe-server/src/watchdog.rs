@@ -13,11 +13,12 @@ use taipe_core::log::{Lsn, TopicId};
 use taipe_roles::indexer::Watchdog;
 use taipe_sys::SharedTable;
 
-/// Slots of the page, each an `AtomicU64`: a count of beats, whether the
-/// indexer is parsing an entry and which, then the entries to skip.
+/// Slots of the page, each an `AtomicU64`: a count of beats shifted left by
+/// one, its low bit set while the indexer is parsing an entry, which entry,
+/// then the entries to skip. The starter reads the count and the bit in one
+/// load, so that it times the beat it counted.
 const BEATS: usize = 0;
-const PARSING: usize = 1;
-const PARSED: usize = 2;
+const PARSED: usize = 1;
 const SKIP_COUNT: usize = PARSED + ENTRY;
 const SKIPS: usize = SKIP_COUNT + 1;
 /// Slots of one entry: its topic, then its LSN.
@@ -57,24 +58,28 @@ impl Page {
         if let Some((topic, lsn)) = parsing {
             self.store_entry(PARSED, (topic, lsn));
         }
-        self.0[PARSING].store(u64::from(parsing.is_some()), Ordering::Relaxed);
-        self.0[BEATS].fetch_add(1, Ordering::Release);
+        let named = u64::from(parsing.is_some());
+        self.0[BEATS].update(Ordering::Release, Ordering::Relaxed, |word| {
+            (((word >> 1) + 1) << 1) | named
+        });
     }
 
-    /// Returns how many beats the indexer counted.
-    pub fn beats(&self) -> u64 {
-        self.0[BEATS].load(Ordering::Acquire)
+    /// Returns how many beats the indexer counted, and whether the last of
+    /// them named an entry.
+    pub fn beats(&self) -> (u64, bool) {
+        let word = self.0[BEATS].load(Ordering::Acquire);
+        (word >> 1, word & 1 == 1)
     }
 
     /// Returns the entry the indexer last said it was parsing, if its last
     /// beat named one.
     pub fn parsing(&self) -> Option<Entry> {
-        (self.0[PARSING].load(Ordering::Relaxed) == 1).then(|| self.load_entry(PARSED))
+        self.beats().1.then(|| self.load_entry(PARSED))
     }
 
     /// Forgets the last beat's entry, before an indexer starts.
     pub fn clear(&self) {
-        self.0[PARSING].store(0, Ordering::Relaxed);
+        self.0[BEATS].fetch_and(!1, Ordering::Relaxed);
     }
 
     /// Replaces the entries to skip with `skips`, the newest last; past
@@ -222,7 +227,7 @@ impl Supervisor {
 
     /// Counts the indexer started at `now` silent from then.
     pub fn started(&mut self, now: Instant) {
-        self.seen = (self.page.beats(), now);
+        self.seen = (self.page.beats().0, now);
         self.injected = false;
     }
 
@@ -238,15 +243,11 @@ impl Supervisor {
     /// named an entry, else `otherwise`, as recovering an index or applying
     /// a batch can take far longer than any one entry.
     pub fn deadline(&mut self, now: Instant, parsing: Duration, otherwise: Duration) -> Instant {
-        let beats = self.page.beats();
+        let (beats, parsing_entry) = self.page.beats();
         if beats != self.seen.0 {
             self.seen = (beats, now);
         }
-        let timeout = if self.page.parsing().is_some() {
-            parsing
-        } else {
-            otherwise
-        };
+        let timeout = if parsing_entry { parsing } else { otherwise };
         self.seen.1 + timeout
     }
 
@@ -283,11 +284,14 @@ mod tests {
     #[test]
     fn the_starter_sees_the_indexers_beats_and_last_entry() {
         let (indexer, starter) = shared();
-        assert_eq!((starter.beats(), starter.parsing()), (0, None));
+        assert_eq!((starter.beats().0, starter.parsing()), (0, None));
         indexer.beat(Some((B, Lsn(7))));
-        assert_eq!((starter.beats(), starter.parsing()), (1, Some((B, Lsn(7)))));
+        assert_eq!(
+            (starter.beats().0, starter.parsing()),
+            (1, Some((B, Lsn(7))))
+        );
         indexer.beat(None);
-        assert_eq!((starter.beats(), starter.parsing()), (2, None));
+        assert_eq!((starter.beats().0, starter.parsing()), (2, None));
         indexer.beat(Some((A, Lsn(u64::MAX))));
         starter.clear();
         assert_eq!(starter.parsing(), None);
@@ -388,6 +392,34 @@ mod tests {
             supervisor.deadline(applying, parsing, otherwise),
             applying + otherwise
         );
+    }
+
+    #[test]
+    fn a_deadline_takes_the_timeout_of_the_beat_it_counted() {
+        let mut supervisor = Supervisor::new(SystemClock.now()).unwrap();
+        let indexer = Page::map(supervisor.hand_over()).unwrap();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let (parsing, otherwise) = (Duration::from_secs(1), Duration::from_secs(3600));
+        let start = SystemClock.now();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    indexer.beat(Some((A, Lsn(1))));
+                    indexer.beat(None);
+                }
+            });
+            for n in 0..2_000_000 {
+                let now = start + Duration::from_nanos(n);
+                let deadline = supervisor.deadline(now, parsing, otherwise);
+                let named = supervisor.seen.0 % 2 == 1;
+                let timeout = if named { parsing } else { otherwise };
+                if deadline != supervisor.seen.1 + timeout {
+                    stop.store(true, Ordering::Relaxed);
+                    panic!("beat {} given the other timeout", supervisor.seen.0);
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
     }
 
     #[test]
