@@ -104,11 +104,11 @@ impl Watchdog for Recorder {
         self.skips.get(&topic).unwrap_or(&NONE)
     }
 
-    fn skipped_training(&self, topic: TopicId) -> Option<u64> {
+    fn training_skip(&self, topic: TopicId) -> Option<u64> {
         self.trainings.borrow().get(&topic).copied()
     }
 
-    fn clear_training(&self, topic: TopicId) {
+    fn clear_training_skip(&self, topic: TopicId) {
         self.trainings.borrow_mut().remove(&topic);
     }
 }
@@ -649,11 +649,11 @@ impl Watchdog for LastBeat {
         &NONE
     }
 
-    fn skipped_training(&self, _: TopicId) -> Option<u64> {
+    fn training_skip(&self, _: TopicId) -> Option<u64> {
         None
     }
 
-    fn clear_training(&self, _: TopicId) {}
+    fn clear_training_skip(&self, _: TopicId) {}
 }
 
 const KIB: u64 = 1 << 10;

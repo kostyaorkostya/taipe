@@ -438,11 +438,11 @@ mod tests {
             unreachable!("the verifier skips what the index holds as skipped")
         }
 
-        fn skipped_training(&self, _: TopicId) -> Option<u64> {
+        fn training_skip(&self, _: TopicId) -> Option<u64> {
             unreachable!("the verifier trains nothing")
         }
 
-        fn clear_training(&self, _: TopicId) {
+        fn clear_training_skip(&self, _: TopicId) {
             unreachable!("the verifier trains nothing")
         }
     }

@@ -243,7 +243,7 @@ impl SqliteIndex {
     ) -> Result<(), TrainError> {
         let tx = IndexTx::begin(&mut self.db.conn)?;
         let id = tx.insert_dictionary(trained, dictionary)?;
-        tx.skip_training(None)?;
+        tx.clear_skipped_training()?;
         let stored = Self::compress_sample(&mut self.encoder, id, dictionary, sample)
             .map_err(|error| TrainError::Failed(error.into()))
             .and_then(|()| Ok(tx.commit()?));
@@ -1228,7 +1228,7 @@ impl IndexWrite for SqliteIndex {
 
     fn skip_training(&mut self, trained: u64) -> Result<(), StorageError> {
         let tx = IndexTx::begin(&mut self.db.conn)?;
-        tx.skip_training(Some(trained))?;
+        tx.skip_training(trained)?;
         Ok(tx.commit()?)
     }
 }
@@ -1443,11 +1443,17 @@ impl<'c> IndexTx<'c> {
             )?)
     }
 
-    fn skip_training(&self, trained: Option<u64>) -> Result<()> {
+    fn skip_training(&self, trained: u64) -> Result<()> {
         self.0.execute(
             "UPDATE header SET skipped_training = :trained",
             named_params! { ":trained": trained },
         )?;
+        Ok(())
+    }
+
+    fn clear_skipped_training(&self) -> Result<()> {
+        self.0
+            .execute("UPDATE header SET skipped_training = NULL", [])?;
         Ok(())
     }
 

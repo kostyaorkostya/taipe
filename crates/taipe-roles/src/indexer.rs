@@ -75,9 +75,9 @@ pub trait Watchdog {
     fn skips(&self, topic: TopicId) -> &Skips;
     /// Returns the trainable bytes of the training of `topic` not to run,
     /// unless it was cleared.
-    fn skipped_training(&self, topic: TopicId) -> Option<u64>;
+    fn training_skip(&self, topic: TopicId) -> Option<u64>;
     /// Clears the training skip of `topic`, once its index records it.
-    fn clear_training(&self, topic: TopicId);
+    fn clear_training_skip(&self, topic: TopicId);
 }
 
 /// A watchdog that listens to nothing and skips nothing.
@@ -91,11 +91,11 @@ impl Watchdog for Unwatched {
         &NONE
     }
 
-    fn skipped_training(&self, _: TopicId) -> Option<u64> {
+    fn training_skip(&self, _: TopicId) -> Option<u64> {
         None
     }
 
-    fn clear_training(&self, _: TopicId) {}
+    fn clear_training_skip(&self, _: TopicId) {}
 }
 
 pub(crate) struct TopicBeat<'a> {
@@ -330,17 +330,17 @@ impl State {
         }
     }
 
-    fn record_skipped_training(
+    fn record_training_skip(
         &mut self,
         topic: TopicId,
         index: &mut dyn IndexWrite,
         watchdog: &dyn Watchdog,
     ) {
-        let Some(trained) = watchdog.skipped_training(topic) else {
+        let Some(trained) = watchdog.training_skip(topic) else {
             return;
         };
         match index.skip_training(trained) {
-            Ok(()) => watchdog.clear_training(topic),
+            Ok(()) => watchdog.clear_training_skip(topic),
             Err(error) => {
                 warn!(?topic, %error, "recording a training's skip failed");
                 self.failed_at = self.failed_at.max(Some(trained));
@@ -366,7 +366,7 @@ fn turn(
     }
     if !state.recovered || replaced {
         watchdog.beat(None);
-        state.record_skipped_training(topic, index, watchdog);
+        state.record_training_skip(topic, index, watchdog);
         if !matches!(indexer.recover(log, index)?, Recovery::Resumed(_)) {
             state.failed_at = None;
         }

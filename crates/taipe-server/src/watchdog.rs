@@ -25,6 +25,8 @@ const SKIPS: usize = SKIP_COUNT + 1;
 /// Slots of one suspect: its topic, its kind, then its LSN or trainable
 /// bytes.
 const SLOT: usize = 4;
+const KIND: usize = 2;
+const VALUE: usize = 3;
 const ENTRY: u64 = 0;
 const TRAINING: u64 = 1;
 const CLEARED: u64 = 2;
@@ -89,10 +91,8 @@ impl Page {
         if !self.beats().1 {
             return None;
         }
-        match self.load(NAMED) {
-            Held::Skip(named) => Some(named),
-            Held::Cleared(..) => None,
-        }
+        let (topic, kind, value) = self.load(NAMED);
+        Some((topic, Self::suspect_of(kind, value)))
     }
 
     /// Forgets the last beat's suspect, before an indexer starts.
@@ -116,38 +116,54 @@ impl Page {
         let count = usize::try_from(self.0[SKIP_COUNT].load(Ordering::Acquire))
             .unwrap_or(MAX_SKIPS)
             .min(MAX_SKIPS);
-        (0..count).map(|n| self.load(SKIPS + n * SLOT)).collect()
+        (0..count)
+            .map(|n| match self.load(SKIPS + n * SLOT) {
+                (topic, CLEARED, trained) => Held::Cleared(topic, trained),
+                (topic, kind, value) => Held::Skip((topic, Self::suspect_of(kind, value))),
+            })
+            .collect()
     }
 
-    fn clear_training(&self, n: usize) {
-        self.0[SKIPS + n * SLOT + 2].store(CLEARED, Ordering::Relaxed);
+    fn is_cleared(&self, n: usize) -> bool {
+        self.0[SKIPS + n * SLOT + KIND].load(Ordering::Relaxed) == CLEARED
+    }
+
+    fn clear_training_skip(&self, n: usize) {
+        self.0[SKIPS + n * SLOT + KIND].store(CLEARED, Ordering::Relaxed);
+    }
+
+    fn suspect_of(kind: u64, value: u64) -> Suspect {
+        match kind {
+            TRAINING => Suspect::Training { trained: value },
+            _ => Suspect::Entry(Lsn(value)),
+        }
     }
 
     fn store(&self, at: usize, (topic, suspect): (TopicId, Suspect)) {
         let (halves, _) = topic.0.as_chunks::<8>();
-        for (slot, half) in self.0[at..at + 2].iter().zip(halves) {
+        for (slot, half) in self.0[at..at + KIND].iter().zip(halves) {
             slot.store(u64::from_le_bytes(*half), Ordering::Relaxed);
         }
         let (kind, value) = match suspect {
             Suspect::Entry(lsn) => (ENTRY, lsn.0),
             Suspect::Training { trained } => (TRAINING, trained),
         };
-        self.0[at + 2].store(kind, Ordering::Relaxed);
-        self.0[at + 3].store(value, Ordering::Relaxed);
+        self.0[at + KIND].store(kind, Ordering::Relaxed);
+        self.0[at + VALUE].store(value, Ordering::Relaxed);
     }
 
-    fn load(&self, at: usize) -> Held {
+    /// Returns the topic, kind and value of the slot at `at`.
+    fn load(&self, at: usize) -> (TopicId, u64, u64) {
         let mut topic = TopicId([0; 16]);
         let (halves, _) = topic.0.as_chunks_mut::<8>();
-        for (half, slot) in halves.iter_mut().zip(&self.0[at..at + 2]) {
+        for (half, slot) in halves.iter_mut().zip(&self.0[at..at + KIND]) {
             *half = slot.load(Ordering::Relaxed).to_le_bytes();
         }
-        let value = self.0[at + 3].load(Ordering::Relaxed);
-        match self.0[at + 2].load(Ordering::Relaxed) {
-            TRAINING => Held::Skip((topic, Suspect::Training { trained: value })),
-            CLEARED => Held::Cleared(topic, value),
-            _ => Held::Skip((topic, Suspect::Entry(Lsn(value)))),
-        }
+        (
+            topic,
+            self.0[at + KIND].load(Ordering::Relaxed),
+            self.0[at + VALUE].load(Ordering::Relaxed),
+        )
     }
 }
 
@@ -157,7 +173,8 @@ impl Page {
 pub struct Watched {
     page: Page,
     entries: HashMap<TopicId, Skips>,
-    trainings: HashMap<TopicId, usize>,
+    /// Each topic's training skip: its slot, and the trainable bytes.
+    trainings: HashMap<TopicId, (usize, u64)>,
 }
 
 impl Watched {
@@ -169,8 +186,8 @@ impl Watched {
                 Held::Skip((topic, Suspect::Entry(lsn))) => {
                     entries.entry(topic).or_default().insert(lsn);
                 }
-                Held::Skip((topic, Suspect::Training { .. })) => {
-                    trainings.insert(topic, n);
+                Held::Skip((topic, Suspect::Training { trained })) => {
+                    trainings.insert(topic, (n, trained));
                 }
                 Held::Cleared(..) => {}
             }
@@ -193,17 +210,14 @@ impl Watchdog for Watched {
         self.entries.get(&topic).unwrap_or(&NONE)
     }
 
-    fn skipped_training(&self, topic: TopicId) -> Option<u64> {
-        let &n = self.trainings.get(&topic)?;
-        match self.page.load(SKIPS + n * SLOT) {
-            Held::Skip((_, Suspect::Training { trained })) => Some(trained),
-            Held::Skip(_) | Held::Cleared(..) => None,
-        }
+    fn training_skip(&self, topic: TopicId) -> Option<u64> {
+        let &(n, trained) = self.trainings.get(&topic)?;
+        (!self.page.is_cleared(n)).then_some(trained)
     }
 
-    fn clear_training(&self, topic: TopicId) {
-        if let Some(&n) = self.trainings.get(&topic) {
-            self.page.clear_training(n);
+    fn clear_training_skip(&self, topic: TopicId) {
+        if let Some(&(n, _)) = self.trainings.get(&topic) {
+            self.page.clear_training_skip(n);
         }
     }
 }
@@ -610,8 +624,8 @@ mod tests {
         starter.set_skips(&[(A, Suspect::Entry(Lsn(3))), training(B, 7)]);
         let watched = Watched::new(indexer);
         assert!(watched.skips(A).contains(Lsn(3)));
-        assert_eq!(watched.skipped_training(B), Some(7));
-        assert_eq!(watched.skipped_training(A), None);
+        assert_eq!(watched.training_skip(B), Some(7));
+        assert_eq!(watched.training_skip(A), None);
         assert!(!watched.skips(B).contains(Lsn(7)));
     }
 
@@ -635,14 +649,14 @@ mod tests {
         let mut supervisor = Supervisor::new(SystemClock.now()).unwrap();
         for failure in 0..2 {
             let indexer = Watched::new(Page::map(supervisor.hand_over()).unwrap());
-            assert_eq!(indexer.skipped_training(A), None, "failure {failure}");
+            assert_eq!(indexer.training_skip(A), None, "failure {failure}");
             indexer.beat(Some(training(A, 9)));
             let failed = supervisor.failed();
             assert_eq!(failed.suspect, Some(training(A, 9)));
             assert_eq!(failed.skipped, (failure == 1).then_some(training(A, 9)));
         }
         let indexer = Watched::new(Page::map(supervisor.hand_over()).unwrap());
-        assert_eq!(indexer.skipped_training(A), Some(9));
+        assert_eq!(indexer.training_skip(A), Some(9));
     }
 
     fn make(failures: &mut Failures, skip: (TopicId, Suspect)) {
@@ -658,7 +672,7 @@ mod tests {
         }
         make(&mut supervisor.failures, training(A, 9));
         let indexer = Watched::new(Page::map(supervisor.hand_over()).unwrap());
-        assert_eq!(indexer.skipped_training(A), Some(9));
+        assert_eq!(indexer.training_skip(A), Some(9));
     }
 
     #[test]
@@ -675,7 +689,7 @@ mod tests {
         assert_eq!(failures.skips().last(), Some(&training(A, 30)));
         let (indexer, starter) = shared();
         starter.set_skips(failures.skips());
-        assert_eq!(Watched::new(indexer).skipped_training(A), Some(30));
+        assert_eq!(Watched::new(indexer).training_skip(A), Some(30));
     }
 
     #[test]
@@ -685,8 +699,8 @@ mod tests {
         make(&mut supervisor.failures, training(B, 9));
         make(&mut supervisor.failures, (A, Suspect::Entry(Lsn(9))));
         let indexer = Watched::new(Page::map(supervisor.hand_over()).unwrap());
-        indexer.clear_training(A);
-        assert_eq!(indexer.skipped_training(A), None);
+        indexer.clear_training_skip(A);
+        assert_eq!(indexer.training_skip(A), None);
         make(&mut supervisor.failures, training(B, 12));
         supervisor.failed();
         assert_eq!(
@@ -700,7 +714,7 @@ mod tests {
         let mut supervisor = Supervisor::new(SystemClock.now()).unwrap();
         make(&mut supervisor.failures, training(A, 9));
         let indexer = Watched::new(Page::map(supervisor.hand_over()).unwrap());
-        indexer.clear_training(A);
+        indexer.clear_training_skip(A);
         supervisor.failures.failed(Some(training(A, 9)));
         indexer.beat(Some(training(A, 9)));
         assert_eq!(supervisor.failed().skipped, Some(training(A, 9)));
@@ -722,16 +736,17 @@ mod tests {
             self.0.skips(topic)
         }
 
-        fn skipped_training(&self, topic: TopicId) -> Option<u64> {
-            self.0.skipped_training(topic)
+        fn training_skip(&self, topic: TopicId) -> Option<u64> {
+            self.0.training_skip(topic)
         }
 
-        fn clear_training(&self, topic: TopicId) {
-            self.0.clear_training(topic);
+        fn clear_training_skip(&self, topic: TopicId) {
+            self.0.clear_training_skip(topic);
         }
     }
 
-    /// Runs a new indexer over `topics` until it has no work, or crashes.
+    /// Returns whether a new indexer over `topics` runs out of work without
+    /// crashing.
     fn life(supervisor: &mut Supervisor, topics: &mut MemoryIndexes) -> bool {
         let watched = Watched::new(Page::map(supervisor.hand_over()).unwrap());
         supervisor.started(SystemClock.now());
