@@ -204,8 +204,9 @@ exactly one writing process
   checked against its stored digest at every such load. A dictionary
   larger than the largest a training makes (`Sample` in
   `crates/taipe-sqlite/src/sample.rs`), or whose digest does not match,
-  fails the load, and its stored bytes over that size are not read. Nothing checks a dictionary before then:
-  checking an index is the verifier's work.
+  fails the load, and its stored bytes over that size are not read.
+  Nothing checks a dictionary before then: checking an index is the
+  verifier's work.
 - A doc whose dictionary fails to load, or is not in the index, fails its
   read; other docs read back.
 - Where the writer loads the newest dictionary to compress with, at open,
