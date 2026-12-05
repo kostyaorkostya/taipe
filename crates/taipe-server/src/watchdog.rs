@@ -31,8 +31,7 @@ const VALUE: usize = 3;
 const ENTRY: u64 = 0;
 const TRAINING: u64 = 1;
 const CLEARED: u64 = 2;
-/// Skips the page holds; past them the oldest is left out, and a skip made
-/// again becomes the newest.
+/// Skips the page holds; past them the oldest is left out.
 pub const MAX_SKIPS: usize = 64;
 const LEN: usize = SKIPS + MAX_SKIPS * SLOT;
 
