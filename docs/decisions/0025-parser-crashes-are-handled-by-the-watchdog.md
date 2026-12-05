@@ -43,3 +43,30 @@ content in a crash report ([spec/processes.md](../spec/processes.md)). A
 parser's crash no longer leaves a core dump where it failed; a panic's
 message still goes to standard error, and the watchdog still finds the
 entry.
+
+## Update, 2026-12-05
+
+The indexer now trains each topic's index's dictionaries
+([spec/processes.md](../spec/processes.md)), and a training that crashes
+or hangs the indexer would run again after every restart, as an entry
+would be parsed again. The watchdog handles a training as it handles an
+entry: the heartbeat names the training before it runs, a failure while
+it names one is that training's, and a training that fails the indexer
+twice in a row is skipped.
+
+- A training's skip holds the trainable bytes the training ran at, and the
+  topic's index trains again only once it is due past them, so indexing
+  goes on and the index keeps compressing its docs as it did. Unlike an
+  entry's skip, which a rebuild needs again, a training's skip ends once
+  the topic's index trains.
+- A training cannot beat while it runs, and one takes about a tenth of a
+  second on a 2 MiB sample, so a beat that names a training shares the
+  entry's short timeout, `starter.parse_timeout` renamed
+  `starter.suspect_timeout`.
+- Past the page's capacity, training skips are left out before entry
+  skips: a rebuild needs an entry's skip again, while a training's skip
+  ends.
+- A training that crashes the indexer costs two restarts before it is
+  skipped, and indexing stops for every topic meanwhile, as for an entry.
+  A starter that dies forgets its training skips, and each costs two more
+  failures to find again.

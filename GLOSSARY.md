@@ -216,8 +216,10 @@ log agree.
 _Avoid_: rollback (that is what a power loss does to the log)
 
 **Skip**:
-An entry the indexer does not parse because parsing it crashed the
-indexer. A placeholder doc stands in its place.
+An entry the indexer does not parse, or a training of a topic's index it
+does not run, because doing it crashed the indexer. A placeholder doc
+stands in for a skipped entry. A skipped training waits until the index
+has grown past its next threshold.
 
 **Term**:
 A string that a doc's text must contain, ignoring case.
@@ -489,7 +491,7 @@ _Avoid_: watchdog for the starter as a whole
 
 **Heartbeat**:
 The indexer's signal that it is alive, naming the entry it is about to
-parse or none.
+parse, the training it is about to run, or nothing.
 
 **Service**:
 `ingest` or `query`: a front, a worker, an ACL server and a key holder

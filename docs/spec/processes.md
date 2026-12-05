@@ -745,7 +745,8 @@ or runs one training of the index.
 - A training fails when the index's `train` returns a `TrainError`
   (`crates/taipe-core/src/log/training.rs`). A failed training records,
   for its topic and in memory only, the trainable bytes it failed at. An
-  indexer that starts holds none, and it drops a topic's record whenever
+  indexer that starts holds only those its training skips give it
+  ([The watchdog](#the-watchdog)), and it drops a topic's record whenever
   a recovery resets or rewinds the topic's index, and once another log
   takes the place of the one it read. A failed training does not stop the
   topic's indexing.
@@ -754,33 +755,47 @@ or runs one training of the index.
 
 The starter watches the indexer through a heartbeat
 ([ADR 0025](../decisions/0025-parser-crashes-are-handled-by-the-watchdog.md);
-`Watchdog` in `crates/taipe-roles/src/indexer.rs`,
+`Watchdog` and `Suspect` in `crates/taipe-roles/src/indexer.rs`,
 `crates/taipe-server/src/watchdog.rs`). The indexer's side of the contract
 as a fold is in [index.md](index.md).
 
 - The heartbeat is a page of atomic slots in a memfd the starter made,
   sealed against resizing and handed to the indexer. The starter keeps the
   page, so it outlives the indexer. It holds a count of beats, the entry
-  being parsed if any, and the entries to skip, at most 64: past them the
-  oldest is left out.
+  or the training the last beat named if any, and the skips, at most 64.
+  Past them, training skips are left out before entry skips, the oldest
+  first.
 - Besides the beats [index.md](index.md) states, the indexer beats with
-  no entry before it recovers or trains a topic's index and while it waits
-  for the logs to grow. It never knows who listens.
+  the training, its topic and the trainable bytes it trains at, before it
+  trains a topic's index, and with nothing named once the training ends,
+  before it recovers a topic's index and while it waits for the logs to
+  grow. It never knows who listens.
 - An indexer has failed when it exits abnormally or when its count of
   beats stops moving for longer than a timeout. The starter kills one that
-  stopped beating. The timeout is `starter.parse_timeout` after a beat
-  that named an entry and `starter.heartbeat_timeout` after one that named
-  none.
-- If the last beat named an entry, the failure is that entry's, unless the
-  starter injected a fault into that indexer (see Chaos). Otherwise the
-  starter only restarts the indexer.
-- A failure that is no entry's because a fault was injected leaves the
-  failures in a row as they were; any other that is no entry's ends them.
-- An entry that fails twice in a row is skipped: the starter restarts the
-  indexer with the entry's topic and LSN among the entries to skip, which
-  the indexer reads once as it starts. A starter that dies before the
-  batch holding the entry's placeholder doc is applied costs one more
-  failure to find the entry again.
+  stopped beating. The timeout is `starter.suspect_timeout` after a beat
+  that named an entry or a training and `starter.heartbeat_timeout` after
+  one that named nothing.
+- If the last beat named an entry or a training, the failure is that
+  one's, unless the starter injected a fault into that indexer (see
+  Chaos). Otherwise the starter only restarts the indexer.
+- A failure that is no entry's or training's because a fault was injected
+  leaves the failures in a row as they were; any other that is no entry's
+  or training's ends them.
+- An entry or a training that fails the indexer twice in a row is
+  skipped: the starter restarts the indexer with its skip among the skips,
+  which the indexer reads once as it starts.
+- An entry's skip names the entry's topic and LSN and is kept for as long
+  as the starter runs. A starter that dies before the batch holding the
+  entry's placeholder doc is applied costs one more failure to find the
+  entry again.
+- A training's skip names the topic and the trainable bytes the training
+  ran at, and replaces the topic's earlier one. The indexer takes those
+  bytes as the topic's failed training ([The indexer](#the-indexer)), so
+  the topic's index trains again only once it is due past them. The
+  indexer clears a topic's training skip on the page once the topic's
+  index trains and whenever it drops the topic's record of a failed
+  training. Before it hands the page to the next indexer, the starter
+  drops the training skips the last one cleared.
 - Every process aborts on a panic. A parser's panic, a stack overflow and
   an out-of-memory kill are all the indexer's exit, and the watchdog is
   the one path that handles them.
