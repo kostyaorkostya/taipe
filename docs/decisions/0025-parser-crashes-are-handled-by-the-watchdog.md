@@ -54,15 +54,18 @@ row ([spec/processes.md](../spec/processes.md), "The watchdog").
 
 - A training's skip holds the trainable bytes the training ran at, and the
   topic's index trains again only once it is due past them, so indexing
-  goes on and the index keeps compressing its docs as it did. The indexer
-  keeps a training's skip in the topic's index, as it keeps an entry's as
-  a placeholder doc, so the skip outlives the indexer and the starter,
-  unless a power loss rolls back its commit, and does not depend on room
-  on the page. It ends when the topic trains. A reset or a rewind clears
-  the index's record of it. A skip still on the page, uncleared because
-  its recording failed or because the page left it out, is recorded at
-  the topic's next first turn even into an index that started over, which
-  delays that index's training.
+  goes on and the index keeps compressing its docs as it did.
+- Unlike an entry, a training has no doc to stand in for it, and the
+  page's 64 slots cannot hold every training skip still needed. So a
+  training's skip is state of its own, the option rejected above for
+  entries: it is kept in the topic's index, so that it outlives the
+  indexer and the starter, unless a power loss rolls back its commit, and
+  needs no room on the page ([spec/index.md](../spec/index.md),
+  [spec/processes.md](../spec/processes.md)). A skip still in the
+  starter's list, unrecorded because its recording failed or because the
+  page left it out, is recorded the next time an indexer whose page holds
+  it recovers the topic's index, even into an index that started over,
+  which delays that index's training.
 - The page carries a training's skip only until the next indexer records
   it in the index. The indexer then clears it on the page, because the
   starter cannot see the index.
