@@ -46,13 +46,11 @@ entry.
 
 ## Update, 2026-12-05
 
-The indexer now trains each topic's index's dictionaries
-([spec/processes.md](../spec/processes.md)), and a training that crashes
-or hangs the indexer would run again after every restart, as an entry
-would be parsed again. The watchdog handles a training as it handles an
-entry: the heartbeat names the training before it runs, a failure while
-it names one is that training's, and a training that fails the indexer
-twice in a row is skipped.
+The indexer now trains each topic's index's dictionaries, and a training
+that crashes or hangs the indexer would run again after every restart, as
+an entry would be parsed again. The watchdog therefore handles a training
+as it handles an entry, and skips one that fails the indexer twice in a
+row ([spec/processes.md](../spec/processes.md), "The watchdog").
 
 - A training's skip holds the trainable bytes the training ran at, and the
   topic's index trains again only once it is due past them, so indexing
