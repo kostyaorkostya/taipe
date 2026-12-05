@@ -766,7 +766,8 @@ as a fold is in [index.md](index.md).
   or the training the last beat named if any, and the skips, at most 64:
   past them the oldest is left out. A skip the starter makes is the
   newest, also when it held it already or it replaces a topic's earlier
-  training skip, so it is on the page the next indexer reads.
+  training skip, so it is on the page the next indexer reads, unless the
+  starter drops it as one the indexer before cleared (below).
 - Besides the beats [index.md](index.md) states, the indexer beats with a
   training before it trains a topic's index: the topic and the trainable
   bytes it trains at. A training's beat covers its compression of its
@@ -801,8 +802,10 @@ as a fold is in [index.md](index.md).
   skip on the page. If recording fails, it reports it, holds the bytes as
   the topic's failed training and leaves the skip on the page; the
   topic's next recovery, in this indexer or the next, tries again. The
-  topic's index trains again only once it is due past them. Before it hands the page to the next indexer, the
-  starter drops the training skips the indexer before it cleared.
+  topic's index trains again only once it is due past them. Before it
+  hands the page to the next indexer, the starter drops the training skips
+  the indexer before it cleared, matched by topic and trainable bytes, so
+  also a skip it made at that indexer's failure equal to one it cleared.
 - Every process aborts on a panic. A parser's panic, a stack overflow and
   an out-of-memory kill are all the indexer's exit, and the watchdog is
   the one path that handles them.

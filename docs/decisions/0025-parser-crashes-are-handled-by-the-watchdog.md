@@ -83,7 +83,8 @@ row ([spec/processes.md](../spec/processes.md), "The watchdog").
 - A skip the starter makes again, or a training's skip that replaces the
   topic's earlier one, becomes the newest, so it is on the next page.
   Before, a skip made again kept its old place and could stay off the
-  page for good.
+  page for good. A training's skip made at the failure of an indexer that
+  cleared the same one is dropped with it, and costs two more failures.
 - A training that crashes the indexer costs two restarts before it is
   skipped, and indexing stops for every topic meanwhile, as for an entry.
   A starter that dies forgets only the training skips no indexer has
