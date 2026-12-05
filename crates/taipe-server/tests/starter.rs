@@ -741,7 +741,7 @@ fn an_indexer_that_stops_beating_is_killed_and_started_again() {
     std::fs::create_dir(dir.path().join("data")).unwrap();
     let server = Server::start(
         dir.path(),
-        "\n[starter]\nparse_timeout = \"1s\"\nheartbeat_timeout = \"1s\"\n",
+        "\n[starter]\nsuspect_timeout = \"1s\"\nheartbeat_timeout = \"1s\"\n",
     );
     let indexer = server.pid_of("indexer");
     let frozen = SystemClock.now();

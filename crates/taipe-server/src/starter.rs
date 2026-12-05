@@ -891,7 +891,7 @@ impl Starter {
         let starter = self.shared.config.starter;
         Some(
             self.watchdog
-                .deadline(now, starter.parse_timeout, starter.heartbeat_timeout),
+                .deadline(now, starter.suspect_timeout, starter.heartbeat_timeout),
         )
     }
 

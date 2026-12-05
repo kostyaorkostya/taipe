@@ -95,17 +95,18 @@ impl Default for TempSection {
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StarterSection {
-    /// How long the indexer may parse one entry before the starter takes it
-    /// as hung, kills it and blames the entry, such as `30s`.
+    /// How long the indexer may work on what its heartbeat names, parsing
+    /// one entry or running one training, before it is killed and that
+    /// suspect blamed, such as `30s`.
     #[serde(
-        default = "StarterSection::default_parse_timeout",
+        default = "StarterSection::default_suspect_timeout",
         with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required"
     )]
-    pub parse_timeout: Duration,
-    /// How long the indexer may go without a heartbeat while it parses no
-    /// entry, as it waits for the logs to grow, recovers an index or applies
-    /// a batch, before the starter takes it as hung and kills it, such as
-    /// `10m`.
+    pub suspect_timeout: Duration,
+    /// How long the indexer may go without a heartbeat while its heartbeat
+    /// names nothing, as it waits for the logs to grow, recovers an index or
+    /// applies a batch, before the starter takes it as hung and kills it,
+    /// such as `10m`.
     #[serde(
         default = "StarterSection::default_heartbeat_timeout",
         with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required"
@@ -130,7 +131,7 @@ pub enum CgroupMode {
 }
 
 impl StarterSection {
-    fn default_parse_timeout() -> Duration {
+    fn default_suspect_timeout() -> Duration {
         Duration::from_secs(30)
     }
 
@@ -142,7 +143,7 @@ impl StarterSection {
 impl Default for StarterSection {
     fn default() -> Self {
         Self {
-            parse_timeout: Self::default_parse_timeout(),
+            suspect_timeout: Self::default_suspect_timeout(),
             heartbeat_timeout: Self::default_heartbeat_timeout(),
             cgroups: CgroupMode::default(),
         }
@@ -260,8 +261,10 @@ pub enum ConfigError {
          once a poll"
     )]
     HeartbeatShorterThanPoll,
-    #[error("starter.parse_timeout must be longer than zero and at most starter.heartbeat_timeout")]
-    ParseTimeout,
+    #[error(
+        "starter.suspect_timeout must be longer than zero and at most starter.heartbeat_timeout"
+    )]
+    SuspectTimeout,
     #[error(transparent)]
     Resources(#[from] ResourcesError),
     #[error(transparent)]
@@ -348,8 +351,9 @@ impl ServerConfig {
         {
             return Err(ConfigError::HeartbeatShorterThanPoll);
         }
-        if starter.parse_timeout.is_zero() || starter.parse_timeout > starter.heartbeat_timeout {
-            return Err(ConfigError::ParseTimeout);
+        if starter.suspect_timeout.is_zero() || starter.suspect_timeout > starter.heartbeat_timeout
+        {
+            return Err(ConfigError::SuspectTimeout);
         }
         RedactionRules::new(self.ingest.worker.rules.iter().cloned())?;
         self.validate_resources()?;

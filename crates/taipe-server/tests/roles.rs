@@ -1231,7 +1231,7 @@ fn an_ingest_cap_per_identity_whose_fences_cannot_fit_a_channel_frame_is_refused
 fn a_heartbeat_timeout_must_leave_an_idle_indexer_time_to_beat() {
     let config = |poll: &str, timeout: &str| {
         server_config(&format!(
-            "{LEAST}[indexer]\npoll = \"{poll}\"\n[starter]\nparse_timeout = \"100ms\"\n\
+            "{LEAST}[indexer]\npoll = \"{poll}\"\n[starter]\nsuspect_timeout = \"100ms\"\n\
              heartbeat_timeout = \"{timeout}\"\n"
         ))
         .unwrap()
@@ -1245,10 +1245,10 @@ fn a_heartbeat_timeout_must_leave_an_idle_indexer_time_to_beat() {
 }
 
 #[test]
-fn a_parse_timeout_is_at_most_the_heartbeat_timeout() {
-    let config = |parse: &str, heartbeat: &str| {
+fn a_suspect_timeout_is_at_most_the_heartbeat_timeout() {
+    let config = |suspect: &str, heartbeat: &str| {
         server_config(&format!(
-            "{LEAST}[starter]\nparse_timeout = \"{parse}\"\nheartbeat_timeout = \"{heartbeat}\"\n"
+            "{LEAST}[starter]\nsuspect_timeout = \"{suspect}\"\nheartbeat_timeout = \"{heartbeat}\"\n"
         ))
         .unwrap()
         .validate()
@@ -1257,11 +1257,11 @@ fn a_parse_timeout_is_at_most_the_heartbeat_timeout() {
     assert!(config("10m", "10m").is_ok());
     assert!(matches!(
         config("11m", "10m"),
-        Err(ConfigError::ParseTimeout)
+        Err(ConfigError::SuspectTimeout)
     ));
     assert!(matches!(
         config("0s", "10m"),
-        Err(ConfigError::ParseTimeout)
+        Err(ConfigError::SuspectTimeout)
     ));
 }
 
