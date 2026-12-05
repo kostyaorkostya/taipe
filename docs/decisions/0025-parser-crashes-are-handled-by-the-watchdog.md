@@ -53,8 +53,9 @@ as it handles an entry, and skips one that fails the indexer twice in a
 row ([spec/processes.md](../spec/processes.md), "The watchdog").
 
 - A training's skip holds the trainable bytes the training ran at, and the
-  topic's index trains again only once it is due past them, so indexing
-  goes on and the index keeps compressing its docs as it did.
+  topic's index trains again only once it is due past them, or once a
+  rewind or a reset of the index clears them, so indexing goes on and the
+  index keeps compressing its docs as it did.
 - Unlike an entry, a training has no doc to stand in for it, and the
   page's 64 slots cannot hold every training skip still needed. So a
   training's skip is state of its own, the option rejected above for

@@ -798,12 +798,14 @@ as a fold is in [index.md](index.md).
   ran at, and replaces the topic's earlier one. Before it first recovers
   the topic's index, and before each later recovery of it while the skip
   is uncleared, the indexer records those bytes in the index as its
-  skipped training ([index.md](index.md#dictionaries)), then clears the
-  skip on the page. If recording fails, it reports it, holds the bytes as
-  the topic's failed training and leaves the skip on the page; the
-  topic's next recovery, in this indexer or the next, tries again. The
-  topic's index trains again only once it is due past them. Before it
-  hands the page to the next indexer, the starter drops the training skips
+  skipped training ([index.md](index.md#dictionaries)), which an index
+  without a header does not keep, then clears the skip on the page. If
+  recording fails, it reports it, holds the bytes as the topic's failed
+  training and leaves the skip on the page; the topic's next recovery, in
+  this indexer or the next, tries again. The topic's index trains again
+  only once it is due past them, unless a rewind or a reset of the index
+  clears them first ([index.md](index.md#dictionaries)). Before it hands
+  the page to the next indexer, the starter drops the training skips
   the indexer before it cleared, matched by topic and trainable bytes, so
   also a skip it made at that indexer's failure equal to one it cleared.
 - Every process aborts on a panic. A parser's panic, a stack overflow and

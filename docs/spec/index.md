@@ -342,7 +342,8 @@ The index's side of that contract:
   its own and outlives restarts of the indexer and of the starter.
 - A training's skip is kept in the index ([Dictionaries](#dictionaries)),
   so once the indexer has recorded it, it outlives restarts of the indexer
-  and of the starter, unless a power loss rolls back its commit
+  and of the starter until a training, a rewind or a reset clears it,
+  unless a power loss rolls back its commit
   ([ADR 0003](../decisions/0003-rolled-back-commits-and-the-topic-chain.md)).
 
 When the watchdog decides to skip an entry, and how the skip set reaches
