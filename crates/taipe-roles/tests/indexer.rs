@@ -2,6 +2,7 @@ mod reported;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
 use taipe_core::clock::Instant;
@@ -15,7 +16,8 @@ use taipe_core::index::{
 };
 use taipe_core::log::conformance::{push, stream};
 use taipe_core::log::{
-    Harness, Lsn, MemoryLog, ReadLimit, StorageError, TopicId, TrainError, Trainable, Trained,
+    Digest, End, Entry, EntryMeta, Harness, LogRead, Lsn, MemoryLog, ReadLimit, Stopped,
+    StorageError, StreamId, TopicId, TrainError, Trainable, Trained,
 };
 use taipe_roles::indexer::{Config, Round, Scheduler, Unwatched, Watchdog};
 
@@ -375,6 +377,8 @@ struct Trainer {
     unreadable: Cell<bool>,
     cost: Option<(Clock, Duration)>,
     trained: RefCell<Vec<(TopicId, u64, bool)>>,
+    last_beat: Rc<Cell<Option<(TopicId, Lsn)>>>,
+    beats_at_training: RefCell<Vec<Option<(TopicId, Lsn)>>>,
 }
 
 impl Trainer {
@@ -460,6 +464,10 @@ impl IndexWrite for TrainedIndex {
 
     fn train(&mut self, sample: u64) -> Result<Option<Trained>, TrainError> {
         let bytes = self.index.trainable()?.bytes;
+        self.trainer
+            .beats_at_training
+            .borrow_mut()
+            .push(self.trainer.last_beat.get());
         if let Some((clock, cost)) = &self.trainer.cost {
             clock.0.set(clock.0.get() + *cost);
         }
@@ -479,6 +487,7 @@ impl IndexWrite for TrainedIndex {
 /// Logs and their [`TrainedIndex`]es, as [`MemoryIndexes`] keeps them.
 struct Trainings {
     logs: BTreeMap<TopicId, MemoryLog>,
+    damaged: BTreeMap<TopicId, Damaged>,
     indexes: BTreeMap<TopicId, TrainedIndex>,
     replaced: BTreeSet<TopicId>,
     trainer: Rc<Trainer>,
@@ -488,6 +497,7 @@ impl Trainings {
     fn new(trainer: Trainer) -> Self {
         Self {
             logs: BTreeMap::new(),
+            damaged: BTreeMap::new(),
             indexes: BTreeMap::new(),
             replaced: BTreeSet::new(),
             trainer: Rc::new(trainer),
@@ -510,13 +520,22 @@ impl Trainings {
 
 impl Indexes for Trainings {
     fn topics(&mut self) -> Result<Vec<TopicId>, StorageError> {
-        Ok(self.logs.keys().copied().collect())
+        Ok(self
+            .logs
+            .keys()
+            .chain(self.damaged.keys())
+            .copied()
+            .collect())
     }
 
     fn open(&mut self, topic: TopicId) -> Result<Indexing<'_>, StorageError> {
         let trainer = &self.trainer;
+        let log: &dyn LogRead = match self.damaged.get(&topic) {
+            Some(damaged) => damaged,
+            None => &self.logs[&topic],
+        };
         Ok(Indexing {
-            log: &self.logs[&topic],
+            log,
             index: self.indexes.entry(topic).or_insert_with(|| TrainedIndex {
                 topic,
                 index: MemoryIndex::new(),
@@ -537,6 +556,59 @@ impl Indexes for Trainings {
     fn remove(&mut self, topic: TopicId) -> Result<(), StorageError> {
         self.indexes.remove(&topic);
         Ok(())
+    }
+}
+
+/// A log whose stored topic chain is damaged at the second entry of every
+/// read.
+struct Damaged(MemoryLog);
+
+impl LogRead for Damaged {
+    fn topic(&self) -> TopicId {
+        self.0.topic()
+    }
+
+    fn read(&self, from: Lsn, limit: ReadLimit) -> Result<Vec<Entry>, StorageError> {
+        let mut entries = self.0.read(from, limit)?;
+        if let Some(entry) = entries.get_mut(1) {
+            entry.topic_chain = Digest::EMPTY_CHAIN;
+        }
+        Ok(entries)
+    }
+
+    fn read_stream(
+        &self,
+        stream: &StreamId,
+        generation: u32,
+        seqs: Range<u64>,
+    ) -> Result<Vec<EntryMeta>, StorageError> {
+        self.0.read_stream(stream, generation, seqs)
+    }
+
+    fn end(&self) -> Result<End, StorageError> {
+        self.0.end()
+    }
+
+    fn stopped(&self) -> Result<Option<Stopped>, StorageError> {
+        self.0.stopped()
+    }
+
+    fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError> {
+        self.0.topic_chain(lsn)
+    }
+}
+
+/// A watchdog that keeps the last beat where a [`Trainer`] reads it.
+struct LastBeat(Rc<Cell<Option<(TopicId, Lsn)>>>);
+
+impl Watchdog for LastBeat {
+    fn beat(&self, parsing: Option<(TopicId, Lsn)>) {
+        self.0.set(parsing);
+    }
+
+    fn skips(&self, _: TopicId) -> &Skips {
+        static NONE: Skips = Skips::NONE;
+        &NONE
     }
 }
 
@@ -726,4 +798,22 @@ fn a_due_index_rewound_below_its_threshold_before_its_turn_does_not_train() {
     assert!(settle(&mut scheduler, &mut topics, &Unwatched).is_empty());
     assert_eq!(topics.docs(A), 5);
     assert_eq!(topics.trainer.trained(A), []);
+}
+
+#[test]
+fn a_training_runs_under_a_beat_that_names_no_entry_after_another_topic_diverged() {
+    let mut topics = Trainings::new(Trainer::default());
+    topics.insert(A, long_lines(A, 0, 11));
+    topics
+        .damaged
+        .insert(B, Damaged(log_of(B, &["b1", "b2", "b3"])));
+    let watchdog = LastBeat(Rc::clone(&topics.trainer.last_beat));
+    let clock = Clock::new();
+    let mut scheduler = clock.scheduler(2);
+    scheduler.discover(&mut topics);
+    for _ in 0..20 {
+        scheduler.round(&mut topics, &watchdog);
+    }
+    assert_eq!(topics.trainer.trained(A), [(88 * KIB, true)]);
+    assert_eq!(*topics.trainer.beats_at_training.borrow(), [None]);
 }
