@@ -762,9 +762,10 @@ as a fold is in [index.md](index.md).
 - The heartbeat is a page of atomic slots in a memfd the starter made,
   sealed against resizing and handed to the indexer. The starter keeps the
   page, so it outlives the indexer. It holds a count of beats, the entry
-  or the training the last beat named if any, and the skips, at most 64.
-  Past them, training skips are left out before entry skips, the oldest
-  first.
+  or the training the last beat named if any, and the skips, at most 64:
+  past them the oldest is left out. A skip the starter makes is the
+  newest, also when it held it already or it replaces a topic's earlier
+  training skip, so it is on the page the next indexer reads.
 - Besides the beats [index.md](index.md) states, the indexer beats with a
   training before it trains a topic's index: the topic and the trainable
   bytes it trains at. It beats with nothing named once a training ends,

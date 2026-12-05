@@ -73,9 +73,10 @@ row ([spec/processes.md](../spec/processes.md), "The watchdog").
   of its sample and its commit, so on slow storage a training can be
   skipped: the index then compresses without a new dictionary until its
   next threshold, and indexing goes on.
-- Past the page's capacity, training skips are left out before entry
-  skips: a rebuild needs an entry's skip again, while a training's skip
-  ends.
+- A skip the starter makes again, or a training's skip that replaces the
+  topic's earlier one, becomes the newest, so it is on the next page.
+  Before, a skip made again kept its old place and could stay off the
+  page for good.
 - A training that crashes the indexer costs two restarts before it is
   skipped, and indexing stops for every topic meanwhile, as for an entry.
   A starter that dies forgets only the training skips no indexer has
