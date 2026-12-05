@@ -19,7 +19,7 @@ pub trait RowExt {
     /// Reads a head from the `generation`, `end`, `seq` and `chain` columns.
     fn head(&self) -> rusqlite::Result<Head>;
 
-    /// Reads an entry's codec from the `codec` and `dictionary` columns.
+    /// Reads a codec from the `codec` and `dictionary` columns.
     fn codec(&self) -> rusqlite::Result<Codec>;
 }
 

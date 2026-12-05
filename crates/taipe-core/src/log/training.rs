@@ -9,7 +9,8 @@ use super::StorageError;
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Trainable {
     pub bytes: u64,
-    /// The trainable bytes at the newest training, or 0 if there is none.
+    /// The trainable bytes the newest dictionary was trained at, or 0 if
+    /// there is none.
     pub trained: u64,
 }
 

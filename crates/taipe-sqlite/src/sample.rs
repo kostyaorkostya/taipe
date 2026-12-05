@@ -28,8 +28,8 @@ impl Sample {
         self.sampling.is_full()
     }
 
-    /// Takes the start of `item`, the next newest entry or doc, which adds
-    /// `trainable` bytes, no more than its length, to the trainable bytes.
+    /// Takes the first `trainable` bytes of `item`, the next newest entry or
+    /// doc, within the budget; `trainable` is at most `item.len()`.
     pub fn push(&mut self, item: &[u8], trainable: u64) {
         let taken = self.sampling.take(trainable);
         if taken > 0 {

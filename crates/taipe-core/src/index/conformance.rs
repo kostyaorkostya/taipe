@@ -12,7 +12,7 @@ use super::{
     Recovery, RefPrefix, SessionHandle, SessionRow, Skips, Step, SubagentHandle, SubagentRow,
     Timestamp, Unnamed, Watch,
 };
-use crate::log::conformance::{push, stream};
+use crate::log::conformance::{MIB, push, stream};
 use crate::log::{
     Digest, Entry, Harness, IdentityId, Kept, LogRead, Lsn, MemoryLog, ReadLimit, StorageError,
     StreamId, TopicId, TrainError, Trainable,
@@ -689,12 +689,7 @@ pub fn reset_empties_the_index(index: &mut dyn IndexWrite) {
     assert_eq!(texts(index), ["again"]);
 }
 
-const MIB: u64 = 1 << 20;
-
-/// Returns `count` docs of varied, compressible text, one an entry from LSN
-/// `first` on.
-#[must_use]
-pub fn prose(first: u64, count: u64) -> Vec<Parsed> {
+fn prose(first: u64, count: u64) -> Vec<Parsed> {
     (first..first + count)
         .map(|lsn| {
             let text = format!(

@@ -157,7 +157,7 @@ mod tests {
     use crate::index::conformance::Words;
     use crate::index::{Doc, DocId, IndexRead, Kind, MAX_ID_BYTES, MemoryIndex, Skips};
     use crate::log::conformance::{push, stream};
-    use crate::log::{Harness, MemoryLog, TopicId};
+    use crate::log::{Harness, MemoryLog, TopicId, TrainError, Trainable, Trained};
 
     const TOPIC: TopicId = TopicId([1; 16]);
 
@@ -564,14 +564,11 @@ mod tests {
             self.index.rewind(to)
         }
 
-        fn trainable(&self) -> Result<crate::log::Trainable, StorageError> {
+        fn trainable(&self) -> Result<Trainable, StorageError> {
             self.index.trainable()
         }
 
-        fn train(
-            &mut self,
-            sample: u64,
-        ) -> Result<Option<crate::log::Trained>, crate::log::TrainError> {
+        fn train(&mut self, sample: u64) -> Result<Option<Trained>, TrainError> {
             self.index.train(sample)
         }
     }
