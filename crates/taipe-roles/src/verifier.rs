@@ -303,6 +303,7 @@ mod tests {
     use tracing_subscriber::fmt::MakeWriter;
 
     use super::*;
+    use crate::indexer::Suspect;
 
     enum Opens {
         Fails,
@@ -426,15 +427,23 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct Progress(RefCell<Vec<Option<(TopicId, Lsn)>>>);
+    struct Progress(RefCell<Vec<Option<(TopicId, Suspect)>>>);
 
     impl Watchdog for Progress {
-        fn beat(&self, parsing: Option<(TopicId, Lsn)>) {
-            self.0.borrow_mut().push(parsing);
+        fn beat(&self, suspect: Option<(TopicId, Suspect)>) {
+            self.0.borrow_mut().push(suspect);
         }
 
         fn skips(&self, _: TopicId) -> &Skips {
             unreachable!("the verifier skips what the index holds as skipped")
+        }
+
+        fn skipped_training(&self, _: TopicId) -> Option<u64> {
+            unreachable!("the verifier trains nothing")
+        }
+
+        fn clear_training(&self, _: TopicId) {
+            unreachable!("the verifier trains nothing")
         }
     }
 
@@ -444,7 +453,10 @@ mod tests {
                 .borrow()
                 .iter()
                 .flatten()
-                .map(|&(_, lsn)| lsn)
+                .map(|&(_, suspect)| match suspect {
+                    Suspect::Entry(lsn) => lsn,
+                    Suspect::Training { .. } => unreachable!("the verifier trains nothing"),
+                })
                 .collect()
         }
     }

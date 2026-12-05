@@ -19,7 +19,7 @@ use taipe_core::log::{
     Digest, End, Entry, EntryMeta, Harness, LogRead, Lsn, MemoryLog, ReadLimit, Stopped,
     StorageError, StreamId, TopicId, TrainError, Trainable, Trained,
 };
-use taipe_roles::indexer::{Config, Round, Scheduler, Unwatched, Watchdog};
+use taipe_roles::indexer::{Config, Round, Scheduler, Suspect, Unwatched, Watchdog};
 
 const A: TopicId = TopicId([1; 16]);
 const B: TopicId = TopicId([2; 16]);
@@ -67,10 +67,13 @@ impl taipe_core::clock::Clock for Clock {
     }
 }
 
+/// A watchdog that records each beat naming an entry or nothing, and holds
+/// the training skips a page would.
 #[derive(Default)]
 struct Recorder {
     beats: RefCell<Vec<Option<(TopicId, Lsn)>>>,
     skips: BTreeMap<TopicId, Skips>,
+    trainings: RefCell<BTreeMap<TopicId, u64>>,
     clock: Option<(Clock, BTreeMap<TopicId, Duration>)>,
 }
 
@@ -84,7 +87,12 @@ impl Recorder {
 }
 
 impl Watchdog for Recorder {
-    fn beat(&self, parsing: Option<(TopicId, Lsn)>) {
+    fn beat(&self, suspect: Option<(TopicId, Suspect)>) {
+        let parsing = match suspect {
+            Some((topic, Suspect::Entry(lsn))) => Some((topic, lsn)),
+            Some((_, Suspect::Training { .. })) => return,
+            None => None,
+        };
         self.beats.borrow_mut().push(parsing);
         if let (Some((clock, costs)), Some((topic, _))) = (&self.clock, parsing) {
             clock.0.set(clock.0.get() + costs[&topic]);
@@ -94,6 +102,14 @@ impl Watchdog for Recorder {
     fn skips(&self, topic: TopicId) -> &Skips {
         static NONE: Skips = Skips::NONE;
         self.skips.get(&topic).unwrap_or(&NONE)
+    }
+
+    fn skipped_training(&self, topic: TopicId) -> Option<u64> {
+        self.trainings.borrow().get(&topic).copied()
+    }
+
+    fn clear_training(&self, topic: TopicId) {
+        self.trainings.borrow_mut().remove(&topic);
     }
 }
 
@@ -377,8 +393,11 @@ struct Trainer {
     unreadable: Cell<bool>,
     cost: Option<(Clock, Duration)>,
     trained: RefCell<Vec<(TopicId, u64, bool)>>,
-    last_beat: Rc<Cell<Option<(TopicId, Lsn)>>>,
-    beats_at_training: RefCell<Vec<Option<(TopicId, Lsn)>>>,
+    unrecordable: Cell<bool>,
+    recorded: RefCell<Vec<(TopicId, u64)>>,
+    last_beat: Rc<Cell<Option<(TopicId, Suspect)>>>,
+    beats_at_training: RefCell<Vec<Option<(TopicId, Suspect)>>>,
+    beats_at_position: RefCell<Vec<Option<(TopicId, Suspect)>>>,
 }
 
 impl Trainer {
@@ -413,6 +432,10 @@ impl IndexRead for TrainedIndex {
     }
 
     fn position(&self) -> Result<Checkpoint, StorageError> {
+        self.trainer
+            .beats_at_position
+            .borrow_mut()
+            .push(self.trainer.last_beat.get());
         self.index.position()
     }
 
@@ -488,6 +511,13 @@ impl IndexWrite for TrainedIndex {
     }
 
     fn skip_training(&mut self, trained: u64) -> Result<(), StorageError> {
+        if self.trainer.unrecordable.get() {
+            return Err(StorageError::new("the header is locked"));
+        }
+        self.trainer
+            .recorded
+            .borrow_mut()
+            .push((self.topic, trained));
         self.index.skip_training(trained)
     }
 }
@@ -607,17 +637,23 @@ impl LogRead for Damaged {
 }
 
 /// A watchdog that keeps the last beat where a [`Trainer`] reads it.
-struct LastBeat(Rc<Cell<Option<(TopicId, Lsn)>>>);
+struct LastBeat(Rc<Cell<Option<(TopicId, Suspect)>>>);
 
 impl Watchdog for LastBeat {
-    fn beat(&self, parsing: Option<(TopicId, Lsn)>) {
-        self.0.set(parsing);
+    fn beat(&self, suspect: Option<(TopicId, Suspect)>) {
+        self.0.set(suspect);
     }
 
     fn skips(&self, _: TopicId) -> &Skips {
         static NONE: Skips = Skips::NONE;
         &NONE
     }
+
+    fn skipped_training(&self, _: TopicId) -> Option<u64> {
+        None
+    }
+
+    fn clear_training(&self, _: TopicId) {}
 }
 
 const KIB: u64 = 1 << 10;
@@ -809,7 +845,7 @@ fn a_due_index_rewound_below_its_threshold_before_its_turn_does_not_train() {
 }
 
 #[test]
-fn a_training_runs_under_a_beat_that_names_no_entry_after_another_topic_diverged() {
+fn a_training_runs_under_its_own_beat_after_another_topic_diverged() {
     let mut topics = Trainings::new(Trainer::default());
     topics.insert(A, long_lines(A, 0, 11));
     topics
@@ -823,7 +859,10 @@ fn a_training_runs_under_a_beat_that_names_no_entry_after_another_topic_diverged
         scheduler.round(&mut topics, &watchdog);
     }
     assert_eq!(topics.trainer.trained(A), [(88 * KIB, true)]);
-    assert_eq!(*topics.trainer.beats_at_training.borrow(), [None]);
+    assert_eq!(
+        *topics.trainer.beats_at_training.borrow(),
+        [Some((A, Suspect::Training { trained: 88 * KIB }))]
+    );
 }
 
 #[test]
@@ -842,5 +881,122 @@ fn a_reset_drops_the_failed_training() {
     assert_eq!(
         topics.trainer.trained(A),
         [(88 * KIB, false), (88 * KIB, true)]
+    );
+}
+
+#[test]
+fn the_beat_naming_a_training_ends_with_it() {
+    let mut topics = Trainings::new(Trainer::default());
+    topics.insert(A, long_lines(A, 0, 12));
+    let watchdog = LastBeat(Rc::clone(&topics.trainer.last_beat));
+    assert!(settle(&mut scheduler(1), &mut topics, &watchdog).is_empty());
+    assert_eq!(topics.trainer.trained(A), [(88 * KIB, true)]);
+    let training = Some((A, Suspect::Training { trained: 88 * KIB }));
+    assert!(
+        !topics
+            .trainer
+            .beats_at_position
+            .borrow()
+            .contains(&training)
+    );
+}
+
+fn skipped(topics: &Trainings, topic: TopicId) -> Option<u64> {
+    topics.indexes[&topic].skipped_training().unwrap()
+}
+
+/// Returns topics whose topic A has an index of 11 long lines, due to train
+/// at 88 KiB and not trained, as an indexer leaves it whose training crashed.
+fn due_untrained() -> Trainings {
+    let mut topics = Trainings::new(Trainer::default());
+    topics.trainer.unreadable.set(true);
+    topics.insert(A, long_lines(A, 0, 11));
+    assert!(settle(&mut scheduler(1), &mut topics, &Unwatched).is_empty());
+    topics.trainer.unreadable.set(false);
+    topics
+}
+
+#[test]
+fn a_training_skip_is_recorded_and_holds_the_training_until_its_next_threshold() {
+    let mut topics = due_untrained();
+    let watchdog = Recorder::default();
+    watchdog.trainings.borrow_mut().insert(A, 88 * KIB);
+    let mut scheduler = scheduler(1);
+    assert!(settle(&mut scheduler, &mut topics, &watchdog).is_empty());
+    assert_eq!(topics.trainer.trained(A), []);
+    assert_eq!(skipped(&topics, A), Some(88 * KIB));
+    assert!(watchdog.trainings.borrow().is_empty(), "cleared");
+
+    topics.insert(A, long_lines(A, 0, 43));
+    assert!(settle(&mut scheduler, &mut topics, &watchdog).is_empty());
+    assert_eq!(topics.trainer.trained(A), []);
+    topics.insert(A, long_lines(A, 0, 44));
+    assert!(settle(&mut scheduler, &mut topics, &watchdog).is_empty());
+    assert_eq!(topics.trainer.trained(A), [(352 * KIB, true)]);
+    assert_eq!(skipped(&topics, A), None, "cleared by the training");
+}
+
+#[test]
+fn a_training_skip_is_recorded_once_and_kept_by_a_replaced_log_that_resumes() {
+    let mut topics = due_untrained();
+    let watchdog = Recorder::default();
+    watchdog.trainings.borrow_mut().insert(A, 88 * KIB);
+    let mut scheduler = scheduler(1);
+    assert!(settle(&mut scheduler, &mut topics, &watchdog).is_empty());
+    topics.insert(A, long_lines(A, 0, 11));
+    assert!(settle(&mut scheduler, &mut topics, &watchdog).is_empty());
+    assert_eq!(*topics.trainer.recorded.borrow(), [(A, 88 * KIB)]);
+    assert_eq!(skipped(&topics, A), Some(88 * KIB));
+    assert_eq!(topics.trainer.trained(A), []);
+}
+
+#[test]
+fn a_recovery_that_rewinds_or_resets_drops_the_training_skip() {
+    let mut topics = due_untrained();
+    let watchdog = Recorder::default();
+    watchdog.trainings.borrow_mut().insert(A, 88 * KIB);
+    let mut scheduler = scheduler(1);
+    assert!(settle(&mut scheduler, &mut topics, &watchdog).is_empty());
+    topics.insert(A, long_lines(A, 0, 5));
+    assert!(settle(&mut scheduler, &mut topics, &watchdog).is_empty());
+    assert_eq!(topics.docs(A), 5);
+    assert_eq!(skipped(&topics, A), None, "rewound");
+
+    topics
+        .indexes
+        .get_mut(&A)
+        .unwrap()
+        .skip_training(1)
+        .unwrap();
+    topics.insert(A, long_lines(A, 100, 5));
+    assert!(settle(&mut scheduler, &mut topics, &watchdog).is_empty());
+    assert_eq!(skipped(&topics, A), None, "reset");
+}
+
+#[test]
+fn a_training_skip_that_cannot_be_recorded_still_holds_the_training() {
+    let mut topics = due_untrained();
+    topics.trainer.unrecordable.set(true);
+    let watchdog = Recorder::default();
+    watchdog.trainings.borrow_mut().insert(A, 88 * KIB);
+    let log = reported::Log::start();
+    let mut scheduler = scheduler(1);
+    assert!(settle(&mut scheduler, &mut topics, &watchdog).is_empty());
+    topics.insert(A, long_lines(A, 0, 43));
+    assert!(settle(&mut scheduler, &mut topics, &watchdog).is_empty());
+    assert_eq!(topics.docs(A), 43);
+    assert_eq!(topics.trainer.trained(A), []);
+    assert_eq!(skipped(&topics, A), None);
+    assert_eq!(
+        watchdog.trainings.borrow().get(&A),
+        Some(&(88 * KIB)),
+        "left for the next indexer"
+    );
+    let logged = log.take();
+    assert!(
+        logged.lines().any(
+            |line| line.contains("WARN") && line.contains("recording a training's skip failed")
+        ),
+        "{logged}"
     );
 }

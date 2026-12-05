@@ -57,24 +57,45 @@ fn default_poll() -> Duration {
     Duration::from_millis(250)
 }
 
+/// What a beat names in a topic: what the indexer is about to do, which a
+/// failure before its next beat is blamed on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Suspect {
+    /// Parsing the entry at this LSN.
+    Entry(Lsn),
+    /// Training the topic's index at these trainable bytes.
+    Training { trained: u64 },
+}
+
 /// What the indexer tells its watchdog, and what the watchdog decided.
 pub trait Watchdog {
-    /// Records the entry about to be parsed, or `None` when none is.
-    fn beat(&self, parsing: Option<(TopicId, Lsn)>);
+    /// Records what the indexer is about to do, or `None` when nothing.
+    fn beat(&self, suspect: Option<(TopicId, Suspect)>);
     /// Returns the entries of `topic` not to parse.
     fn skips(&self, topic: TopicId) -> &Skips;
+    /// Returns the trainable bytes of the training of `topic` not to run,
+    /// unless it was cleared.
+    fn skipped_training(&self, topic: TopicId) -> Option<u64>;
+    /// Clears the training skip of `topic`, once its index records it.
+    fn clear_training(&self, topic: TopicId);
 }
 
 /// A watchdog that listens to nothing and skips nothing.
 pub struct Unwatched;
 
 impl Watchdog for Unwatched {
-    fn beat(&self, _: Option<(TopicId, Lsn)>) {}
+    fn beat(&self, _: Option<(TopicId, Suspect)>) {}
 
     fn skips(&self, _: TopicId) -> &Skips {
         static NONE: Skips = Skips::NONE;
         &NONE
     }
+
+    fn skipped_training(&self, _: TopicId) -> Option<u64> {
+        None
+    }
+
+    fn clear_training(&self, _: TopicId) {}
 }
 
 pub(crate) struct TopicBeat<'a> {
@@ -84,7 +105,8 @@ pub(crate) struct TopicBeat<'a> {
 
 impl Heartbeat for TopicBeat<'_> {
     fn beat(&self, parsing: Option<Lsn>) {
-        self.watchdog.beat(parsing.map(|lsn| (self.topic, lsn)));
+        self.watchdog
+            .beat(parsing.map(|lsn| (self.topic, Suspect::Entry(lsn))));
     }
 }
 
@@ -288,8 +310,10 @@ impl State {
         index: &mut dyn IndexWrite,
         watchdog: &dyn Watchdog,
     ) {
+        watchdog.beat(Some((topic, Suspect::Training { trained: due_at })));
+        let trained = index.train(Sampling::BUDGET);
         watchdog.beat(None);
-        match index.train(Sampling::BUDGET) {
+        match trained {
             Ok(Some(dictionary)) => info!(
                 ?topic,
                 trained = dictionary.trained,
@@ -302,6 +326,24 @@ impl State {
             Err(error) => {
                 warn!(?topic, %error, "training a dictionary failed");
                 self.failed_at = Some(due_at);
+            }
+        }
+    }
+
+    fn record_skipped_training(
+        &mut self,
+        topic: TopicId,
+        index: &mut dyn IndexWrite,
+        watchdog: &dyn Watchdog,
+    ) {
+        let Some(trained) = watchdog.skipped_training(topic) else {
+            return;
+        };
+        match index.skip_training(trained) {
+            Ok(()) => watchdog.clear_training(topic),
+            Err(error) => {
+                warn!(?topic, %error, "recording a training's skip failed");
+                self.failed_at = self.failed_at.max(Some(trained));
             }
         }
     }
@@ -324,6 +366,7 @@ fn turn(
     }
     if !state.recovered || replaced {
         watchdog.beat(None);
+        state.record_skipped_training(topic, index, watchdog);
         if !matches!(indexer.recover(log, index)?, Recovery::Resumed(_)) {
             state.failed_at = None;
         }

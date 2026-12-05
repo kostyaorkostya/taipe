@@ -31,6 +31,7 @@ use taipe_core::log::StorageError;
 use taipe_ipc::{CANCEL_SLOTS, IncarnationId};
 use taipe_log::report_failure;
 use taipe_roles::Mode;
+use taipe_roles::indexer::Suspect;
 use taipe_sqlite::{Trees, is_restoring, mark_restoring};
 use taipe_sys::{InheritError, Inherited, JoinCgroup, SharedTable, SignalFd};
 use taipe_wire::Random;
@@ -710,10 +711,16 @@ impl Starter {
             .heartbeat_deadline(self.clock.now())
             .is_some_and(|deadline| self.clock.now() >= deadline)
         {
-            let parsing = self.watchdog.parsing();
+            let suspect = self.watchdog.suspect();
+            let (lsn, trained) = match suspect {
+                Some((_, Suspect::Entry(lsn))) => (Some(lsn.0), None),
+                Some((_, Suspect::Training { trained })) => (None, Some(trained)),
+                None => (None, None),
+            };
             warn!(
-                topic = ?parsing.map(|(topic, _)| topic),
-                lsn = parsing.map(|(_, lsn)| lsn.0),
+                topic = ?suspect.map(|(topic, _)| topic),
+                lsn,
+                trained,
                 "the indexer stopped beating, killing it"
             );
             self.group_of(Process::Indexer).kill_rest();
@@ -930,20 +937,33 @@ impl Starter {
         }
         if self.groups[g].kind == Kind::Indexer && !status.success() {
             let failed = self.watchdog.failed();
-            if let Some((topic, lsn)) = failed.parsing
-                && !injected
-            {
-                warn!(?topic, lsn = lsn.0, "the indexer failed parsing an entry");
+            match failed.suspect {
+                _ if injected => {}
+                Some((topic, Suspect::Entry(lsn))) => {
+                    warn!(?topic, lsn = lsn.0, "the indexer failed parsing an entry");
+                }
+                Some((topic, Suspect::Training { trained })) => {
+                    warn!(?topic, trained, "the indexer failed training a dictionary");
+                }
+                None => {}
             }
-            if let Some((topic, lsn)) = failed.skipped {
-                warn!(
-                    ?topic,
-                    lsn = lsn.0,
-                    "skipping the entry, which failed the indexer twice"
-                );
+            if let Some((topic, skipped)) = failed.skipped {
+                match skipped {
+                    Suspect::Entry(lsn) => warn!(
+                        ?topic,
+                        lsn = lsn.0,
+                        "skipping the entry, which failed the indexer twice"
+                    ),
+                    Suspect::Training { trained } => warn!(
+                        ?topic,
+                        trained, "skipping the training, which failed the indexer twice"
+                    ),
+                }
                 if let Some(chaos) = &mut self.chaos {
                     chaos.halt();
-                    error!("chaos stops for the rest of this run, as an entry was skipped");
+                    error!(
+                        "chaos stops for the rest of this run, as an entry or a training was skipped"
+                    );
                 }
             }
         }

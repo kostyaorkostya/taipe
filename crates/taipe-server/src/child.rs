@@ -23,6 +23,7 @@ use taipe_core::log::StorageError;
 use taipe_ipc::{CANCEL_SLOTS, Cancels, IncarnationId, PollClient, Stream};
 use taipe_log::report_failure;
 use taipe_roles::Mode;
+use taipe_roles::indexer::Suspect;
 use taipe_roles::ingest::{self, backup::Backup};
 use taipe_roles::key_holder;
 use taipe_roles::query::WorkerSeal;
@@ -229,7 +230,10 @@ impl Child {
             }
             Process::Verifier => {
                 let page = Page::map(self.fds.take_file(fds::HEARTBEAT)?)?;
-                let crashed = page.parsing();
+                let crashed = page.suspect().and_then(|(topic, suspect)| match suspect {
+                    Suspect::Entry(lsn) => Some((topic, lsn)),
+                    Suspect::Training { .. } => None,
+                });
                 page.clear();
                 let stopped = self.watch_stop(|| {})?;
                 crate::verifier(

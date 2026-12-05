@@ -1,5 +1,6 @@
 //! The indexer's watchdog: a page of memory the starter keeps and the indexer
-//! beats, and the starter's account of the entries that crashed it.
+//! beats, and the starter's account of the entries and trainings that crashed
+//! it.
 
 use std::collections::HashMap;
 use std::io;
@@ -10,26 +11,36 @@ use taipe_core::clock::Instant;
 
 use taipe_core::index::Skips;
 use taipe_core::log::{Lsn, TopicId};
-use taipe_roles::indexer::Watchdog;
+use taipe_roles::indexer::{Suspect, Watchdog};
 use taipe_sys::SharedTable;
 
 /// Slots of the page, each an `AtomicU64`: a count of beats shifted left by
-/// one, its low bit set while the indexer is parsing an entry, which entry,
-/// then the entries to skip. The starter reads the count and the bit in one
-/// load, so that it times the beat it counted.
+/// one, its low bit set while the last beat named a suspect, which suspect,
+/// then the skips. The starter reads the count and the bit in one load, so
+/// that it times the beat it counted.
 const BEATS: usize = 0;
-const PARSED: usize = 1;
-const SKIP_COUNT: usize = PARSED + ENTRY;
+const NAMED: usize = 1;
+const SKIP_COUNT: usize = NAMED + SLOT;
 const SKIPS: usize = SKIP_COUNT + 1;
-/// Slots of one entry: its topic, then its LSN.
-const ENTRY: usize = 3;
-/// Entries to skip the page holds; past them the oldest is left out, and a
-/// skip made again becomes the newest.
+/// Slots of one suspect: its topic, its kind, then its LSN or trainable
+/// bytes.
+const SLOT: usize = 4;
+const ENTRY: u64 = 0;
+const TRAINING: u64 = 1;
+const CLEARED: u64 = 2;
+/// Skips the page holds; past them the oldest is left out, and a skip made
+/// again becomes the newest.
 pub const MAX_SKIPS: usize = 64;
-const LEN: usize = SKIPS + MAX_SKIPS * ENTRY;
+const LEN: usize = SKIPS + MAX_SKIPS * SLOT;
 
-/// An entry of a topic's log.
-pub type Entry = (TopicId, Lsn);
+/// One skip slot of the page.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Held {
+    Skip((TopicId, Suspect)),
+    /// A training skip the indexer cleared, having recorded it in the
+    /// topic's index.
+    Cleared(TopicId, u64),
+}
 
 /// The heartbeat page, as the starter or the indexer maps it.
 pub struct Page(SharedTable);
@@ -53,135 +64,199 @@ impl Page {
         SharedTable::map(fd, LEN).map(Self)
     }
 
-    /// Records the entry about to be parsed, or none, and counts a beat.
-    pub fn beat(&self, parsing: Option<Entry>) {
-        if let Some((topic, lsn)) = parsing {
-            self.store_entry(PARSED, (topic, lsn));
+    /// Records what the indexer is about to do, or nothing, and counts a
+    /// beat.
+    pub fn beat(&self, suspect: Option<(TopicId, Suspect)>) {
+        if let Some(named) = suspect {
+            self.store(NAMED, named);
         }
-        let named = u64::from(parsing.is_some());
+        let named = u64::from(suspect.is_some());
         self.0[BEATS].update(Ordering::Release, Ordering::Relaxed, |word| {
             (((word >> 1) + 1) << 1) | named
         });
     }
 
     /// Returns how many beats the indexer counted, and whether the last of
-    /// them named an entry.
+    /// them named a suspect.
     pub fn beats(&self) -> (u64, bool) {
         let word = self.0[BEATS].load(Ordering::Acquire);
         (word >> 1, word & 1 == 1)
     }
 
-    /// Returns the entry the indexer last said it was parsing, if its last
-    /// beat named one.
-    pub fn parsing(&self) -> Option<Entry> {
-        self.beats().1.then(|| self.load_entry(PARSED))
+    /// Returns what the indexer last said it was about to do, if its last
+    /// beat named something.
+    pub fn suspect(&self) -> Option<(TopicId, Suspect)> {
+        if !self.beats().1 {
+            return None;
+        }
+        match self.load(NAMED) {
+            Held::Skip(named) => Some(named),
+            Held::Cleared(..) => None,
+        }
     }
 
-    /// Forgets the last beat's entry, before an indexer starts.
+    /// Forgets the last beat's suspect, before an indexer starts.
     pub fn clear(&self) {
         self.0[BEATS].fetch_and(!1, Ordering::Relaxed);
     }
 
-    /// Replaces the entries to skip with `skips`, the newest last; past
-    /// [`MAX_SKIPS`] the oldest are left out.
-    pub fn set_skips(&self, skips: &[Entry]) {
+    /// Replaces the skips with `skips`, the newest last; past [`MAX_SKIPS`]
+    /// the oldest are left out.
+    pub fn set_skips(&self, skips: &[(TopicId, Suspect)]) {
         let kept = &skips[skips.len().saturating_sub(MAX_SKIPS)..];
-        for (n, &entry) in kept.iter().enumerate() {
-            self.store_entry(SKIPS + n * ENTRY, entry);
+        for (n, &named) in kept.iter().enumerate() {
+            self.store(SKIPS + n * SLOT, named);
         }
         self.0[SKIP_COUNT].store(kept.len() as u64, Ordering::Release);
     }
 
-    /// Returns the entries to skip, by topic. A page whose count is past
+    /// Returns the skip slots in use. A page whose count is past
     /// [`MAX_SKIPS`] is read as holding [`MAX_SKIPS`].
-    pub fn skips(&self) -> HashMap<TopicId, Skips> {
+    fn held(&self) -> Vec<Held> {
         let count = usize::try_from(self.0[SKIP_COUNT].load(Ordering::Acquire))
             .unwrap_or(MAX_SKIPS)
             .min(MAX_SKIPS);
-        let mut skips: HashMap<TopicId, Skips> = HashMap::new();
-        for n in 0..count {
-            let (topic, lsn) = self.load_entry(SKIPS + n * ENTRY);
-            skips.entry(topic).or_default().insert(lsn);
-        }
-        skips
+        (0..count).map(|n| self.load(SKIPS + n * SLOT)).collect()
     }
 
-    fn store_entry(&self, at: usize, (topic, lsn): Entry) {
+    fn clear_training(&self, n: usize) {
+        self.0[SKIPS + n * SLOT + 2].store(CLEARED, Ordering::Relaxed);
+    }
+
+    fn store(&self, at: usize, (topic, suspect): (TopicId, Suspect)) {
         let (halves, _) = topic.0.as_chunks::<8>();
         for (slot, half) in self.0[at..at + 2].iter().zip(halves) {
             slot.store(u64::from_le_bytes(*half), Ordering::Relaxed);
         }
-        self.0[at + 2].store(lsn.0, Ordering::Relaxed);
+        let (kind, value) = match suspect {
+            Suspect::Entry(lsn) => (ENTRY, lsn.0),
+            Suspect::Training { trained } => (TRAINING, trained),
+        };
+        self.0[at + 2].store(kind, Ordering::Relaxed);
+        self.0[at + 3].store(value, Ordering::Relaxed);
     }
 
-    fn load_entry(&self, at: usize) -> Entry {
+    fn load(&self, at: usize) -> Held {
         let mut topic = TopicId([0; 16]);
         let (halves, _) = topic.0.as_chunks_mut::<8>();
         for (half, slot) in halves.iter_mut().zip(&self.0[at..at + 2]) {
             *half = slot.load(Ordering::Relaxed).to_le_bytes();
         }
-        (topic, Lsn(self.0[at + 2].load(Ordering::Relaxed)))
+        let value = self.0[at + 3].load(Ordering::Relaxed);
+        match self.0[at + 2].load(Ordering::Relaxed) {
+            TRAINING => Held::Skip((topic, Suspect::Training { trained: value })),
+            CLEARED => Held::Cleared(topic, value),
+            _ => Held::Skip((topic, Suspect::Entry(Lsn(value)))),
+        }
     }
 }
 
-/// The indexer's side: beats into the page, and skips what the page said to
-/// skip when the indexer started.
+/// The indexer's side: beats into the page, skips what the page said to
+/// skip when the indexer started, and clears a training skip on it once the
+/// topic's index records it.
 pub struct Watched {
     page: Page,
-    skips: HashMap<TopicId, Skips>,
+    entries: HashMap<TopicId, Skips>,
+    trainings: HashMap<TopicId, usize>,
 }
 
 impl Watched {
     pub fn new(page: Page) -> Self {
-        let skips = page.skips();
-        Self { page, skips }
+        let mut entries: HashMap<TopicId, Skips> = HashMap::new();
+        let mut trainings = HashMap::new();
+        for (n, held) in page.held().into_iter().enumerate() {
+            match held {
+                Held::Skip((topic, Suspect::Entry(lsn))) => {
+                    entries.entry(topic).or_default().insert(lsn);
+                }
+                Held::Skip((topic, Suspect::Training { .. })) => {
+                    trainings.insert(topic, n);
+                }
+                Held::Cleared(..) => {}
+            }
+        }
+        Self {
+            page,
+            entries,
+            trainings,
+        }
     }
 }
 
 impl Watchdog for Watched {
-    fn beat(&self, parsing: Option<Entry>) {
-        self.page.beat(parsing);
+    fn beat(&self, suspect: Option<(TopicId, Suspect)>) {
+        self.page.beat(suspect);
     }
 
     fn skips(&self, topic: TopicId) -> &Skips {
         static NONE: Skips = Skips::NONE;
-        self.skips.get(&topic).unwrap_or(&NONE)
+        self.entries.get(&topic).unwrap_or(&NONE)
+    }
+
+    fn skipped_training(&self, topic: TopicId) -> Option<u64> {
+        let &n = self.trainings.get(&topic)?;
+        match self.page.load(SKIPS + n * SLOT) {
+            Held::Skip((_, Suspect::Training { trained })) => Some(trained),
+            Held::Skip(_) | Held::Cleared(..) => None,
+        }
+    }
+
+    fn clear_training(&self, topic: TopicId) {
+        if let Some(&n) = self.trainings.get(&topic) {
+            self.page.clear_training(n);
+        }
     }
 }
 
-/// The starter's account of the indexer's failures: an entry that fails
-/// twice in a row is skipped from then on.
+/// The starter's account of the indexer's failures: what fails it twice in
+/// a row is skipped from then on, a training until an indexer records it.
 #[derive(Debug, Default)]
 pub struct Failures {
-    last: Option<Entry>,
-    skips: Vec<Entry>,
+    last: Option<(TopicId, Suspect)>,
+    skips: Vec<(TopicId, Suspect)>,
 }
 
 impl Failures {
-    /// Records a failure while parsing `parsing`, if the indexer was, and
-    /// returns the entry to skip from now on if it failed twice.
-    pub fn failed(&mut self, parsing: Option<Entry>) -> Option<Entry> {
-        let Some(entry) = parsing else {
+    /// Records a failure while the indexer's last beat named `suspect`, and
+    /// returns the skip made if it failed twice in a row. The skip is the
+    /// newest, in place of the same one and of the topic's earlier training
+    /// skip.
+    pub fn failed(&mut self, suspect: Option<(TopicId, Suspect)>) -> Option<(TopicId, Suspect)> {
+        let Some(named) = suspect else {
             self.last = None;
             return None;
         };
-        if self.last.replace(entry) != Some(entry) {
+        if self.last.replace(named) != Some(named) {
             return None;
         }
         self.last = None;
-        self.skips.retain(|&skip| skip != entry);
-        self.skips.push(entry);
-        Some(entry)
+        let (topic, suspect) = named;
+        let replaced = |skip: Suspect| match (skip, suspect) {
+            (Suspect::Training { .. }, Suspect::Training { .. }) => true,
+            _ => skip == suspect,
+        };
+        self.skips
+            .retain(|&(other, skip)| other != topic || !replaced(skip));
+        self.skips.push(named);
+        Some(named)
     }
 
-    /// Returns the entries to skip, the newest last.
-    pub fn skips(&self) -> &[Entry] {
+    /// Drops the training skips in `cleared`, which an indexer recorded.
+    fn drop_cleared(&mut self, cleared: &[(TopicId, u64)]) {
+        self.skips.retain(|&(topic, skip)| match skip {
+            Suspect::Training { trained } => !cleared.contains(&(topic, trained)),
+            Suspect::Entry(_) => true,
+        });
+    }
+
+    /// Returns the skips, the newest last.
+    pub fn skips(&self) -> &[(TopicId, Suspect)] {
         &self.skips
     }
 }
 
 /// The starter's side: the page every indexer it starts beats, when it
-/// last saw the beats move, and the entries that crashed the indexer.
+/// last saw the beats move, and what crashed the indexer.
 pub struct Supervisor {
     fd: OwnedFd,
     page: Page,
@@ -194,10 +269,10 @@ pub struct Supervisor {
 /// What the starter learns of an indexer that failed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Failed {
-    /// The entry it was parsing, if it was.
-    pub parsing: Option<Entry>,
-    /// The entry skipped from now on, having failed it twice.
-    pub skipped: Option<Entry>,
+    /// What its last beat named, if anything.
+    pub suspect: Option<(TopicId, Suspect)>,
+    /// The skip made, having failed it twice.
+    pub skipped: Option<(TopicId, Suspect)>,
 }
 
 impl Supervisor {
@@ -216,8 +291,8 @@ impl Supervisor {
         })
     }
 
-    /// Readies the page for the next indexer, naming no entry and the
-    /// entries to skip so far, and returns it to hand over.
+    /// Readies the page for the next indexer, naming nothing and the skips
+    /// so far, and returns it to hand over.
     pub fn hand_over(&self) -> BorrowedFd<'_> {
         self.page.clear();
         self.page.set_skips(self.failures.skips());
@@ -231,39 +306,50 @@ impl Supervisor {
     }
 
     /// Records that the starter injected a fault into the running indexer,
-    /// before it does: whatever the indexer was parsing, its failure is no
-    /// entry's and leaves the account of failures in a row as it was.
+    /// before it does: whatever its last beat named, its failure is no
+    /// suspect's and leaves the account of failures in a row as it was.
     pub fn injected(&mut self) {
         self.injected = true;
     }
 
     /// Returns when the indexer counts as hung unless it beats again, noting
-    /// the beats it made by `now`: `parsing` after its last beat if that
-    /// named an entry, else `otherwise`, as recovering an index or applying
-    /// a batch can take far longer than any one entry.
-    pub fn deadline(&mut self, now: Instant, parsing: Duration, otherwise: Duration) -> Instant {
-        let (beats, parsing_entry) = self.page.beats();
+    /// the beats it made by `now`: `suspect` after its last beat if that
+    /// named a suspect, else `otherwise`, as recovering an index or applying
+    /// a batch can take far longer than any one entry or training.
+    pub fn deadline(&mut self, now: Instant, suspect: Duration, otherwise: Duration) -> Instant {
+        let (beats, named) = self.page.beats();
         if beats != self.seen.0 {
             self.seen = (beats, now);
         }
-        let timeout = if parsing_entry { parsing } else { otherwise };
+        let timeout = if named { suspect } else { otherwise };
         self.seen.1 + timeout
     }
 
-    /// Returns the entry the indexer last said it was parsing, if it was.
-    pub fn parsing(&self) -> Option<Entry> {
-        self.page.parsing()
+    /// Returns what the indexer's last beat named, if anything.
+    pub fn suspect(&self) -> Option<(TopicId, Suspect)> {
+        self.page.suspect()
     }
 
-    /// Records that the indexer failed.
+    /// Records that the indexer failed, then drops the training skips it
+    /// cleared, having recorded them in their topics' indexes.
     pub fn failed(&mut self) -> Failed {
-        let parsing = self.page.parsing();
+        let suspect = self.page.suspect();
         let skipped = if self.injected {
             None
         } else {
-            self.failures.failed(parsing)
+            self.failures.failed(suspect)
         };
-        Failed { parsing, skipped }
+        let cleared: Vec<(TopicId, u64)> = self
+            .page
+            .held()
+            .into_iter()
+            .filter_map(|held| match held {
+                Held::Cleared(topic, trained) => Some((topic, trained)),
+                Held::Skip(_) => None,
+            })
+            .collect();
+        self.failures.drop_cleared(&cleared);
+        Failed { suspect, skipped }
     }
 }
 
@@ -271,9 +357,24 @@ impl Supervisor {
 mod tests {
     use super::*;
     use taipe_core::clock::{Clock as _, SystemClock};
+    use taipe_core::index::conformance::Lines;
+    use taipe_core::index::{IndexWrite as _, Indexer, MemoryIndexes, Parsers};
+    use taipe_core::log::conformance::{push, stream};
+    use taipe_core::log::{Harness, MemoryLog, ReadLimit};
+    use taipe_roles::indexer::Scheduler;
 
     const A: TopicId = TopicId([1; 16]);
     const B: TopicId = TopicId([0xb2; 16]);
+
+    fn entry_skips(page: &Page) -> HashMap<TopicId, Skips> {
+        let mut skips: HashMap<TopicId, Skips> = HashMap::new();
+        for held in page.held() {
+            if let Held::Skip((topic, Suspect::Entry(lsn))) = held {
+                skips.entry(topic).or_default().insert(lsn);
+            }
+        }
+        skips
+    }
 
     fn shared() -> (Page, Page) {
         let fd = Page::create().unwrap();
@@ -283,37 +384,41 @@ mod tests {
     #[test]
     fn the_starter_sees_the_indexers_beats_and_last_entry() {
         let (indexer, starter) = shared();
-        assert_eq!((starter.beats().0, starter.parsing()), (0, None));
-        indexer.beat(Some((B, Lsn(7))));
+        assert_eq!((starter.beats().0, starter.suspect()), (0, None));
+        indexer.beat(Some((B, Suspect::Entry(Lsn(7)))));
         assert_eq!(
-            (starter.beats().0, starter.parsing()),
-            (1, Some((B, Lsn(7))))
+            (starter.beats().0, starter.suspect()),
+            (1, Some((B, Suspect::Entry(Lsn(7)))))
         );
         indexer.beat(None);
-        assert_eq!((starter.beats().0, starter.parsing()), (2, None));
-        indexer.beat(Some((A, Lsn(u64::MAX))));
+        assert_eq!((starter.beats().0, starter.suspect()), (2, None));
+        indexer.beat(Some((A, Suspect::Entry(Lsn(u64::MAX)))));
         starter.clear();
-        assert_eq!(starter.parsing(), None);
+        assert_eq!(starter.suspect(), None);
     }
 
     #[test]
     fn an_entry_an_indexer_fails_on_twice_is_skipped_by_the_next() {
         let mut supervisor = Supervisor::new(SystemClock.now()).unwrap();
-        let entry = (A, Lsn(5));
+        let entry = (A, Suspect::Entry(Lsn(5)));
         for failure in 0..2 {
             let indexer = Watched::new(Page::map(supervisor.hand_over()).unwrap());
             assert!(!indexer.skips(A).contains(Lsn(5)), "failure {failure}");
             indexer.beat(Some(entry));
             let failed = supervisor.failed();
-            assert_eq!(failed.parsing, Some(entry));
+            assert_eq!(failed.suspect, Some(entry));
             assert_eq!(failed.skipped, (failure == 1).then_some(entry));
         }
         let indexer = Watched::new(Page::map(supervisor.hand_over()).unwrap());
         assert!(indexer.skips(A).contains(Lsn(5)));
-        assert_eq!(supervisor.parsing(), None);
+        assert_eq!(supervisor.suspect(), None);
     }
 
-    fn fail_parsing(supervisor: &mut Supervisor, entry: Entry, injected: bool) -> Failed {
+    fn fail_parsing(
+        supervisor: &mut Supervisor,
+        entry: (TopicId, Suspect),
+        injected: bool,
+    ) -> Failed {
         let indexer = Watched::new(Page::map(supervisor.hand_over()).unwrap());
         supervisor.started(SystemClock.now());
         indexer.beat(Some(entry));
@@ -326,13 +431,13 @@ mod tests {
     #[test]
     fn a_failure_the_starter_injected_is_no_entrys() {
         let mut supervisor = Supervisor::new(SystemClock.now()).unwrap();
-        let entry = (A, Lsn(5));
+        let entry = (A, Suspect::Entry(Lsn(5)));
         for _ in 0..3 {
             let failed = fail_parsing(&mut supervisor, entry, true);
             assert_eq!(
                 failed,
                 Failed {
-                    parsing: Some(entry),
+                    suspect: Some(entry),
                     skipped: None
                 }
             );
@@ -343,7 +448,7 @@ mod tests {
     #[test]
     fn a_failure_the_starter_injected_leaves_the_failures_in_a_row() {
         let mut supervisor = Supervisor::new(SystemClock.now()).unwrap();
-        let entry = (A, Lsn(5));
+        let entry = (A, Suspect::Entry(Lsn(5)));
         assert_eq!(fail_parsing(&mut supervisor, entry, false).skipped, None);
         assert_eq!(fail_parsing(&mut supervisor, entry, true).skipped, None);
         assert_eq!(
@@ -355,7 +460,7 @@ mod tests {
     #[test]
     fn an_injected_fault_marks_only_the_indexer_it_was_injected_into() {
         let mut supervisor = Supervisor::new(SystemClock.now()).unwrap();
-        let entry = (B, Lsn(2));
+        let entry = (B, Suspect::Entry(Lsn(2)));
         fail_parsing(&mut supervisor, entry, true);
         assert_eq!(fail_parsing(&mut supervisor, entry, false).skipped, None);
         assert_eq!(
@@ -375,7 +480,7 @@ mod tests {
             supervisor.deadline(start + parsing, parsing, otherwise),
             start + otherwise
         );
-        indexer.beat(Some((A, Lsn(1))));
+        indexer.beat(Some((A, Suspect::Entry(Lsn(1)))));
         let later = start + parsing;
         assert_eq!(
             supervisor.deadline(later, parsing, otherwise),
@@ -403,7 +508,7 @@ mod tests {
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 while !stop.load(Ordering::Relaxed) {
-                    indexer.beat(Some((A, Lsn(1))));
+                    indexer.beat(Some((A, Suspect::Entry(Lsn(1)))));
                     indexer.beat(None);
                 }
             });
@@ -424,7 +529,11 @@ mod tests {
     #[test]
     fn the_indexer_reads_the_skips_the_starter_set() {
         let (indexer, starter) = shared();
-        starter.set_skips(&[(A, Lsn(3)), (B, Lsn(4)), (A, Lsn(9))]);
+        starter.set_skips(&[
+            (A, Suspect::Entry(Lsn(3))),
+            (B, Suspect::Entry(Lsn(4))),
+            (A, Suspect::Entry(Lsn(9))),
+        ]);
         let watched = Watched::new(indexer);
         assert!(watched.skips(A).contains(Lsn(3)) && watched.skips(A).contains(Lsn(9)));
         assert!(watched.skips(B).contains(Lsn(4)) && !watched.skips(B).contains(Lsn(3)));
@@ -434,9 +543,11 @@ mod tests {
     #[test]
     fn a_page_keeps_the_newest_skips() {
         let (_, page) = shared();
-        let skips: Vec<Entry> = (0..MAX_SKIPS as u64 + 2).map(|n| (A, Lsn(n))).collect();
+        let skips: Vec<(TopicId, Suspect)> = (0..MAX_SKIPS as u64 + 2)
+            .map(|n| (A, Suspect::Entry(Lsn(n))))
+            .collect();
         page.set_skips(&skips);
-        let kept = &page.skips()[&A];
+        let kept = &entry_skips(&page)[&A];
         assert!(!kept.contains(Lsn(0)) && !kept.contains(Lsn(1)));
         assert!(kept.contains(Lsn(2)) && kept.contains(Lsn(MAX_SKIPS as u64 + 1)));
     }
@@ -444,32 +555,230 @@ mod tests {
     #[test]
     fn a_skip_made_again_is_the_newest_and_on_the_next_page() {
         let mut supervisor = Supervisor::new(SystemClock.now()).unwrap();
-        let again = (B, Lsn(1));
-        for entry in std::iter::once(again).chain((0..MAX_SKIPS as u64).map(|n| (A, Lsn(n)))) {
+        let again = (B, Suspect::Entry(Lsn(1)));
+        for entry in
+            std::iter::once(again).chain((0..MAX_SKIPS as u64).map(|n| (A, Suspect::Entry(Lsn(n)))))
+        {
             supervisor.failures.failed(Some(entry));
             supervisor.failures.failed(Some(entry));
         }
         let page = Page::map(supervisor.hand_over()).unwrap();
-        assert!(!page.skips().contains_key(&B), "the oldest is left out");
+        assert!(
+            !entry_skips(&page).contains_key(&B),
+            "the oldest is left out"
+        );
 
         assert_eq!(supervisor.failures.failed(Some(again)), None);
         assert_eq!(supervisor.failures.failed(Some(again)), Some(again));
         assert_eq!(supervisor.failures.skips().last(), Some(&again));
         assert_eq!(supervisor.failures.skips().len(), MAX_SKIPS + 1);
         let page = Page::map(supervisor.hand_over()).unwrap();
-        assert!(page.skips()[&B].contains(Lsn(1)));
-        assert!(!page.skips()[&A].contains(Lsn(0)));
+        assert!(entry_skips(&page)[&B].contains(Lsn(1)));
+        assert!(!entry_skips(&page)[&A].contains(Lsn(0)));
     }
 
     #[test]
     fn an_entry_is_skipped_once_it_failed_twice_in_a_row() {
         let mut failures = Failures::default();
-        assert_eq!(failures.failed(Some((A, Lsn(5)))), None);
-        assert_eq!(failures.failed(Some((A, Lsn(6)))), None);
+        assert_eq!(failures.failed(Some((A, Suspect::Entry(Lsn(5))))), None);
+        assert_eq!(failures.failed(Some((A, Suspect::Entry(Lsn(6))))), None);
         assert_eq!(failures.failed(None), None);
-        assert_eq!(failures.failed(Some((A, Lsn(6)))), None);
-        assert_eq!(failures.failed(Some((A, Lsn(6)))), Some((A, Lsn(6))));
-        assert_eq!(failures.failed(Some((A, Lsn(6)))), None);
-        assert_eq!(failures.skips(), [(A, Lsn(6))]);
+        assert_eq!(failures.failed(Some((A, Suspect::Entry(Lsn(6))))), None);
+        assert_eq!(
+            failures.failed(Some((A, Suspect::Entry(Lsn(6))))),
+            Some((A, Suspect::Entry(Lsn(6))))
+        );
+        assert_eq!(failures.failed(Some((A, Suspect::Entry(Lsn(6))))), None);
+        assert_eq!(failures.skips(), [(A, Suspect::Entry(Lsn(6)))]);
+    }
+
+    fn training(topic: TopicId, trained: u64) -> (TopicId, Suspect) {
+        (topic, Suspect::Training { trained })
+    }
+
+    #[test]
+    fn the_page_carries_every_suspect() {
+        let (indexer, starter) = shared();
+        for suspect in [
+            (A, Suspect::Entry(Lsn(u64::MAX))),
+            training(B, u64::MAX),
+            training(A, 0),
+        ] {
+            indexer.beat(Some(suspect));
+            assert_eq!(starter.suspect(), Some(suspect));
+        }
+        starter.set_skips(&[(A, Suspect::Entry(Lsn(3))), training(B, 7)]);
+        let watched = Watched::new(indexer);
+        assert!(watched.skips(A).contains(Lsn(3)));
+        assert_eq!(watched.skipped_training(B), Some(7));
+        assert_eq!(watched.skipped_training(A), None);
+        assert!(!watched.skips(B).contains(Lsn(7)));
+    }
+
+    #[test]
+    fn a_hang_in_training_is_timed_as_a_suspect_and_blamed_on_it() {
+        let mut supervisor = Supervisor::new(SystemClock.now()).unwrap();
+        let indexer = Watched::new(Page::map(supervisor.hand_over()).unwrap());
+        let (suspect, otherwise) = (Duration::from_secs(30), Duration::from_secs(600));
+        let start = SystemClock.now();
+        supervisor.started(start);
+        indexer.beat(Some(training(A, 9)));
+        assert_eq!(
+            supervisor.deadline(start, suspect, otherwise),
+            start + suspect
+        );
+        assert_eq!(supervisor.failed().suspect, Some(training(A, 9)));
+    }
+
+    #[test]
+    fn a_training_an_indexer_fails_on_twice_is_skipped_by_the_next() {
+        let mut supervisor = Supervisor::new(SystemClock.now()).unwrap();
+        for failure in 0..2 {
+            let indexer = Watched::new(Page::map(supervisor.hand_over()).unwrap());
+            assert_eq!(indexer.skipped_training(A), None, "failure {failure}");
+            indexer.beat(Some(training(A, 9)));
+            let failed = supervisor.failed();
+            assert_eq!(failed.suspect, Some(training(A, 9)));
+            assert_eq!(failed.skipped, (failure == 1).then_some(training(A, 9)));
+        }
+        let indexer = Watched::new(Page::map(supervisor.hand_over()).unwrap());
+        assert_eq!(indexer.skipped_training(A), Some(9));
+    }
+
+    fn make(failures: &mut Failures, skip: (TopicId, Suspect)) {
+        failures.failed(Some(skip));
+        assert_eq!(failures.failed(Some(skip)), Some(skip));
+    }
+
+    #[test]
+    fn a_training_skip_made_past_64_entry_skips_is_on_the_page() {
+        let mut supervisor = Supervisor::new(SystemClock.now()).unwrap();
+        for n in 0..MAX_SKIPS as u64 {
+            make(&mut supervisor.failures, (B, Suspect::Entry(Lsn(n))));
+        }
+        make(&mut supervisor.failures, training(A, 9));
+        let indexer = Watched::new(Page::map(supervisor.hand_over()).unwrap());
+        assert_eq!(indexer.skipped_training(A), Some(9));
+    }
+
+    #[test]
+    fn a_topic_s_training_skip_replaces_its_earlier_one_as_the_newest() {
+        let mut failures = Failures::default();
+        make(&mut failures, training(A, 9));
+        make(&mut failures, training(B, 4));
+        for n in 0..MAX_SKIPS as u64 {
+            make(&mut failures, (B, Suspect::Entry(Lsn(n))));
+        }
+        make(&mut failures, training(A, 30));
+        assert_eq!(failures.skips().len(), MAX_SKIPS + 2);
+        assert!(!failures.skips().contains(&training(A, 9)));
+        assert_eq!(failures.skips().last(), Some(&training(A, 30)));
+        let (indexer, starter) = shared();
+        starter.set_skips(failures.skips());
+        assert_eq!(Watched::new(indexer).skipped_training(A), Some(30));
+    }
+
+    #[test]
+    fn the_starter_drops_the_training_skips_the_indexer_cleared() {
+        let mut supervisor = Supervisor::new(SystemClock.now()).unwrap();
+        make(&mut supervisor.failures, training(A, 9));
+        make(&mut supervisor.failures, training(B, 9));
+        make(&mut supervisor.failures, (A, Suspect::Entry(Lsn(9))));
+        let indexer = Watched::new(Page::map(supervisor.hand_over()).unwrap());
+        indexer.clear_training(A);
+        assert_eq!(indexer.skipped_training(A), None);
+        make(&mut supervisor.failures, training(B, 12));
+        supervisor.failed();
+        assert_eq!(
+            supervisor.failures.skips(),
+            [(A, Suspect::Entry(Lsn(9))), training(B, 12)]
+        );
+    }
+
+    #[test]
+    fn a_skip_made_again_at_the_failure_of_the_indexer_that_cleared_it_is_dropped() {
+        let mut supervisor = Supervisor::new(SystemClock.now()).unwrap();
+        make(&mut supervisor.failures, training(A, 9));
+        let indexer = Watched::new(Page::map(supervisor.hand_over()).unwrap());
+        indexer.clear_training(A);
+        supervisor.failures.failed(Some(training(A, 9)));
+        indexer.beat(Some(training(A, 9)));
+        assert_eq!(supervisor.failed().skipped, Some(training(A, 9)));
+        assert_eq!(supervisor.failures.skips(), []);
+    }
+
+    /// Crashes, as the indexer's process does, as a beat names a training.
+    struct Crashing<'a>(&'a Watched);
+
+    impl Watchdog for Crashing<'_> {
+        fn beat(&self, suspect: Option<(TopicId, Suspect)>) {
+            self.0.beat(suspect);
+            if let Some((_, Suspect::Training { .. })) = suspect {
+                panic!("the training crashed");
+            }
+        }
+
+        fn skips(&self, topic: TopicId) -> &Skips {
+            self.0.skips(topic)
+        }
+
+        fn skipped_training(&self, topic: TopicId) -> Option<u64> {
+            self.0.skipped_training(topic)
+        }
+
+        fn clear_training(&self, topic: TopicId) {
+            self.0.clear_training(topic);
+        }
+    }
+
+    /// Runs a new indexer over `topics` until it has no work, or crashes.
+    fn life(supervisor: &mut Supervisor, topics: &mut MemoryIndexes) -> bool {
+        let watched = Watched::new(Page::map(supervisor.hand_over()).unwrap());
+        supervisor.started(SystemClock.now());
+        let indexer = Indexer::new(
+            Parsers::new(1, 1 << 20).with(Harness::from("lines"), Box::new(Lines)),
+            ReadLimit::entries(1),
+        );
+        let mut scheduler = Scheduler::new(indexer, Box::new(SystemClock));
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            scheduler.discover(topics);
+            while scheduler.round(topics, &Crashing(&watched)).worked {}
+        }))
+        .is_ok()
+    }
+
+    #[test]
+    fn a_training_that_crashes_the_indexer_twice_is_not_run_again_after_restarts() {
+        let mut topics = MemoryIndexes::default();
+        let mut log = MemoryLog::new(A);
+        for n in 0..11 {
+            push(
+                &mut log,
+                &stream(1, "a"),
+                "lines",
+                &[format!("{n:0>8192}\n")],
+            );
+        }
+        topics.insert(A, log);
+        let mut supervisor = Supervisor::new(SystemClock.now()).unwrap();
+        let at = training(A, 11 * 8192);
+        for failure in 0..2 {
+            assert!(!life(&mut supervisor, &mut topics), "failure {failure}");
+            assert_eq!(supervisor.failed().skipped, (failure == 1).then_some(at));
+        }
+        assert!(life(&mut supervisor, &mut topics));
+        let index = topics.index(A).unwrap();
+        assert_eq!(index.skipped_training().unwrap(), Some(11 * 8192));
+        assert_eq!(index.trainable().unwrap().trained, 0);
+        assert_eq!(
+            supervisor.failed().skipped,
+            None,
+            "stopped for another reason"
+        );
+        assert_eq!(supervisor.failures.skips(), []);
+        assert!(
+            life(&mut supervisor, &mut topics),
+            "with no skip on the page"
+        );
     }
 }
