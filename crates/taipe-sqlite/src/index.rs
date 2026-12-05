@@ -2633,6 +2633,25 @@ mod tests {
         }
 
         #[test]
+        fn a_training_does_not_read_a_truncated_doc() {
+            let mut docs = wide(1, 10);
+            docs[9].truncated = true;
+            let mut index = in_memory();
+            apply_all(&mut index, &docs);
+            index
+                .db
+                .conn
+                .execute(
+                    "UPDATE docs SET bytes = zeroblob(length(bytes)) WHERE lsn = 10",
+                    [],
+                )
+                .unwrap();
+            assert!(read(&index, 10).is_err());
+            train(&mut index);
+            assert_eq!(ids(&index), [Some(1)]);
+        }
+
+        #[test]
         fn a_training_whose_dictionary_fails_to_commit_fails_and_leaves_none_in_use() {
             let mut index = in_memory();
             apply_all(&mut index, &wide(1, 10));
