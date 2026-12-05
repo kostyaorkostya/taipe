@@ -737,13 +737,13 @@ or runs one training of the index.
   bytes, those its newest dictionary was trained at, and the later of the
   trainable bytes at the topic's last failed training and those of the
   index's skipped training ([The watchdog](#the-watchdog)). A topic whose
-  index is due has work. A turn of it, once the index is recovered if it needs
-  it, checks again and, if the index is still due, trains it instead of
-  applying a batch. A training turn, whatever its outcome, leaves the
-  topic not due until the next check. A check that cannot read the
-  index's trainable bytes or its skipped training is reported as a failed
-  training, records nothing and leaves the topic not due; indexing goes
-  on.
+  index is due has work. A turn of it, once the index is recovered if it
+  needs it, checks again and, if the index is still due, trains it
+  instead of applying a batch. A training turn, whatever its outcome,
+  leaves the topic not due until the next check. A check that cannot
+  read the index's trainable bytes or its skipped training is reported as
+  a failed training, records nothing and leaves the topic not due;
+  indexing goes on.
 - A training fails when the index's `train` returns a `TrainError`
   (`crates/taipe-core/src/log/training.rs`). A failed training records,
   for its topic and in memory only, the trainable bytes it failed at. An
