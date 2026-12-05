@@ -482,6 +482,14 @@ impl IndexWrite for TrainedIndex {
             .push((self.topic, bytes, trained.is_ok()));
         trained
     }
+
+    fn skipped_training(&self) -> Result<Option<u64>, StorageError> {
+        self.index.skipped_training()
+    }
+
+    fn skip_training(&mut self, trained: u64) -> Result<(), StorageError> {
+        self.index.skip_training(trained)
+    }
 }
 
 /// Logs and their [`TrainedIndex`]es, as [`MemoryIndexes`] keeps them.

@@ -43,7 +43,8 @@ pub enum IndexError {
 impl Indexer {
     /// Returns `index`'s trainable bytes if it is due to train by
     /// [`Thresholds::INDEX`], given the trainable bytes its last training
-    /// failed at, if it failed.
+    /// failed at, if it failed, and those of its skipped training: the later
+    /// of the two holds it back.
     ///
     /// # Errors
     ///
@@ -53,6 +54,7 @@ impl Indexer {
         failed_at: Option<u64>,
     ) -> Result<Option<Trainable>, StorageError> {
         let trainable = index.trainable()?;
+        let failed_at = failed_at.max(index.skipped_training()?);
         Ok(trainable
             .is_due_by(Thresholds::INDEX, failed_at)
             .then_some(trainable))
@@ -588,6 +590,47 @@ mod tests {
         fn train(&mut self, sample: u64) -> Result<Option<Trained>, TrainError> {
             self.index.train(sample)
         }
+
+        fn skipped_training(&self) -> Result<Option<u64>, StorageError> {
+            self.index.skipped_training()
+        }
+
+        fn skip_training(&mut self, trained: u64) -> Result<(), StorageError> {
+            self.index.skip_training(trained)
+        }
+    }
+
+    #[test]
+    fn a_skipped_training_holds_the_index_until_it_is_due_past_it() {
+        use crate::index::conformance::{HEADER, apply, doc};
+        let mut index = MemoryIndex::new();
+        index.reset(HEADER).unwrap();
+        let grow = |index: &mut MemoryIndex, to: u64| {
+            let from = index.position().unwrap().lsn.0 + 1;
+            let docs: Vec<_> = (from..=to)
+                .map(|lsn| doc(lsn, 0, &format!("k{lsn}"), &"x".repeat(16 << 10)))
+                .collect();
+            apply(index, to, docs);
+            index.trainable().unwrap().bytes
+        };
+        let skipped = grow(&mut index, 6);
+        assert!(Indexer::due(&index, None).unwrap().is_some());
+        index.skip_training(skipped).unwrap();
+        assert_eq!(Indexer::due(&index, None).unwrap(), None);
+
+        grow(&mut index, 23);
+        assert_eq!(Indexer::due(&index, None).unwrap(), None);
+        let past = grow(&mut index, 24);
+        assert_eq!(
+            Indexer::due(&index, Some(1)).unwrap().map(|due| due.bytes),
+            Some(past),
+            "the skipped training is the later"
+        );
+        assert_eq!(
+            Indexer::due(&index, Some(past)).unwrap(),
+            None,
+            "the failed training is the later"
+        );
     }
 
     #[test]

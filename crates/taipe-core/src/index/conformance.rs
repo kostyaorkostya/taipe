@@ -71,6 +71,9 @@ macro_rules! index_conformance {
             docs_applied_before_and_after_trainings_read_back,
             a_rewind_subtracts_its_docs_and_drops_the_trainings_past_them,
             a_reset_drops_every_training,
+            a_skipped_training_is_kept_until_a_training,
+            a_rewind_and_a_reset_clear_the_skipped_training,
+            an_index_without_a_header_keeps_no_skipped_training,
         );
         $crate::index_conformance!(@panics $new;
             apply_before_reset_panics => "apply before reset",
@@ -888,6 +891,41 @@ pub fn a_rewind_subtracts_its_docs_and_drops_the_trainings_past_them(index: &mut
     let mut docs = first;
     docs.extend(after);
     assert_eq!(all(index), held(&docs));
+}
+
+fn skipped_training(index: &dyn IndexWrite) -> Option<u64> {
+    index.skipped_training().expect("skipped training")
+}
+
+pub fn a_skipped_training_is_kept_until_a_training(index: &mut dyn IndexWrite) {
+    reset(index);
+    assert_eq!(skipped_training(index), None);
+    let bytes = apply_prose(index, &prose(1, 400));
+    index.skip_training(bytes).expect("skip");
+    assert_eq!(skipped_training(index), Some(bytes));
+    index.skip_training(bytes - 1).expect("skip");
+    assert_eq!(skipped_training(index), Some(bytes - 1), "replaced");
+    apply_prose(index, &prose(401, 10));
+    assert_eq!(skipped_training(index), Some(bytes - 1));
+    index.train(2 * MIB).unwrap().expect("trained");
+    assert_eq!(skipped_training(index), None);
+}
+
+pub fn a_rewind_and_a_reset_clear_the_skipped_training(index: &mut dyn IndexWrite) {
+    reset(index);
+    apply_prose(index, &prose(1, 10));
+    index.skip_training(7).expect("skip");
+    index.rewind(Lsn(10)).unwrap();
+    assert_eq!(skipped_training(index), None, "a rewind to the position");
+    index.skip_training(7).expect("skip");
+    reset(index);
+    assert_eq!(skipped_training(index), None);
+}
+
+pub fn an_index_without_a_header_keeps_no_skipped_training(index: &mut dyn IndexWrite) {
+    index.skip_training(7).expect("skip");
+    assert_eq!(skipped_training(index), None);
+    assert_eq!(index.header().expect("header"), None);
 }
 
 pub fn a_reset_drops_every_training(index: &mut dyn IndexWrite) {

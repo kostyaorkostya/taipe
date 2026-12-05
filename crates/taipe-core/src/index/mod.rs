@@ -372,6 +372,24 @@ pub trait IndexWrite: IndexRead {
     /// [`TrainError::Storage`] if the store fails, a doc of the sample whose
     /// text does not read back included.
     fn train(&mut self, sample: u64) -> Result<Option<Trained>, TrainError>;
+
+    /// Returns the trainable bytes of the index's skipped training, if it
+    /// has one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if the store fails.
+    fn skipped_training(&self) -> Result<Option<u64>, StorageError>;
+
+    /// Makes `trained` the trainable bytes of the index's skipped training,
+    /// until a training, a rewind or a reset clears them. An index with no
+    /// header keeps none.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if the store fails; the index is then
+    /// unchanged.
+    fn skip_training(&mut self, trained: u64) -> Result<(), StorageError>;
 }
 
 /// What an index was built from: the topic, the version of the parsers and

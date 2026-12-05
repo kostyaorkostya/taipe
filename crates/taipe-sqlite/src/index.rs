@@ -118,7 +118,8 @@ CREATE TABLE header (
     topic BLOB NOT NULL CHECK (length(topic) = 16),
     parsers INTEGER NOT NULL,
     line_ceiling INTEGER NOT NULL,
-    trainable INTEGER NOT NULL DEFAULT 0
+    trainable INTEGER NOT NULL DEFAULT 0,
+    skipped_training INTEGER
 ) STRICT;
 
 CREATE TABLE dictionaries (
@@ -715,6 +716,14 @@ impl IndexDb {
         )?)
     }
 
+    fn skipped_training(&self) -> Result<Option<u64>> {
+        Ok(self
+            .conn
+            .query_row("SELECT skipped_training FROM header", [], |row| row.get(0))
+            .optional()?
+            .flatten())
+    }
+
     fn fill(&self, sample: &mut Sample) -> Result<()> {
         self.decoding(|| {
             let mut stmt = self.conn.prepare_cached(concat!(
@@ -1174,11 +1183,22 @@ impl IndexWrite for SqliteIndex {
         let (dictionary, trained) = taken.train()?;
         let tx = IndexTx::begin(&mut self.db.conn)?;
         let id = tx.insert_dictionary(trainable.bytes, &dictionary)?;
+        tx.skip_training(None)?;
         tx.commit()?;
         if let Err(error) = self.encoder.set_dictionary(id, &dictionary) {
             self.db.report_failed_load(&error);
         }
         Ok(Some(trained))
+    }
+
+    fn skipped_training(&self) -> Result<Option<u64>, StorageError> {
+        Ok(self.db.skipped_training()?)
+    }
+
+    fn skip_training(&mut self, trained: u64) -> Result<(), StorageError> {
+        let tx = IndexTx::begin(&mut self.db.conn)?;
+        tx.skip_training(Some(trained))?;
+        Ok(tx.commit()?)
     }
 }
 
@@ -1323,7 +1343,7 @@ impl<'c> IndexTx<'c> {
             }
         }
         self.0.execute(
-            "UPDATE header SET trainable = trainable - :trainable",
+            "UPDATE header SET trainable = trainable - :trainable, skipped_training = NULL",
             named_params! { ":trainable": trainable },
         )?;
         self.0.execute(
@@ -1390,6 +1410,14 @@ impl<'c> IndexTx<'c> {
                 },
                 |row| row.get(0),
             )?)
+    }
+
+    fn skip_training(&self, trained: Option<u64>) -> Result<()> {
+        self.0.execute(
+            "UPDATE header SET skipped_training = :trained",
+            named_params! { ":trained": trained },
+        )?;
+        Ok(())
     }
 
     fn insert_dictionary(&self, trained: u64, dictionary: &[u8]) -> Result<DictionaryId> {

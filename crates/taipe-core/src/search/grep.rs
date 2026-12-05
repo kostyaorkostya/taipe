@@ -143,6 +143,14 @@ impl<I: IndexWrite> IndexWrite for GrepSearch<I> {
     fn train(&mut self, sample: u64) -> Result<Option<Trained>, TrainError> {
         self.index.train(sample)
     }
+
+    fn skipped_training(&self) -> Result<Option<u64>, StorageError> {
+        self.index.skipped_training()
+    }
+
+    fn skip_training(&mut self, trained: u64) -> Result<(), StorageError> {
+        self.index.skip_training(trained)
+    }
 }
 
 #[cfg(test)]

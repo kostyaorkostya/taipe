@@ -18,6 +18,7 @@ pub struct MemoryIndex {
     subagents: BTreeMap<SubagentHandle, SubagentRow>,
     trainable: u64,
     trained_at: Vec<u64>,
+    skipped_training: Option<u64>,
 }
 
 impl MemoryIndex {
@@ -153,6 +154,7 @@ impl IndexWrite for MemoryIndex {
         });
         self.trainable -= dropped.values().map(Self::trainable_of).sum::<u64>();
         self.trained_at.retain(|&trained| trained <= self.trainable);
+        self.skipped_training = None;
         self.keys = self
             .docs
             .values()
@@ -187,7 +189,19 @@ impl IndexWrite for MemoryIndex {
         }
         let trained = sampling.check()?.trained(trainable, 0);
         self.trained_at.push(trainable.bytes);
+        self.skipped_training = None;
         Ok(Some(trained))
+    }
+
+    fn skipped_training(&self) -> Result<Option<u64>, StorageError> {
+        Ok(self.skipped_training)
+    }
+
+    fn skip_training(&mut self, trained: u64) -> Result<(), StorageError> {
+        if self.header.is_some() {
+            self.skipped_training = Some(trained);
+        }
+        Ok(())
     }
 }
 
