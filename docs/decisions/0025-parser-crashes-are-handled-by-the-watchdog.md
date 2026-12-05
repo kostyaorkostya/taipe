@@ -54,12 +54,18 @@ row ([spec/processes.md](../spec/processes.md), "The watchdog").
 
 - A training's skip holds the trainable bytes the training ran at, and the
   topic's index trains again only once it is due past them, so indexing
-  goes on and the index keeps compressing its docs as it did. Unlike an
-  entry's skip, which a rebuild needs again, a training's skip ends once
-  the indexer that holds it trains the topic's index or drops its record
-  of the failed training.
-- The indexer, not the starter, ends a training's skip, by clearing it on
-  the heartbeat page: the starter cannot see a training or a reset.
+  goes on and the index keeps compressing its docs as it did. The indexer
+  keeps a training's skip in the topic's index, as it keeps an entry's as
+  a placeholder doc, so the skip outlives the indexer and the starter,
+  unless a power loss rolls back its commit, and does not depend on room
+  on the page. It ends when the topic trains. A reset or a rewind clears
+  the index's record of it. A skip still on the page, uncleared because
+  its recording failed or because the page left it out, is recorded at
+  the topic's next first turn even into an index that started over, which
+  delays that index's training.
+- The page carries a training's skip only until the next indexer records
+  it in the index. The indexer then clears it on the page, because the
+  starter cannot see the index.
 - A training cannot beat while it runs, and its trainer takes about a
   tenth of a second on a 2 MiB sample, so a beat that names a training
   shares the entry's short timeout, `starter.parse_timeout` renamed
@@ -72,5 +78,6 @@ row ([spec/processes.md](../spec/processes.md), "The watchdog").
   ends.
 - A training that crashes the indexer costs two restarts before it is
   skipped, and indexing stops for every topic meanwhile, as for an entry.
-  A starter that dies forgets its training skips, and each costs two more
-  failures to find again.
+  A starter that dies forgets only the training skips no indexer has
+  recorded yet. A power loss can roll back a recorded one, which then
+  costs two more failures.

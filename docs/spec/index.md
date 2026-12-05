@@ -126,7 +126,8 @@ the position.
   ceiling and the entries skipped, whose placeholder docs it holds, and
   building it again from LSN 0 with the same skips gives the same docs.
   Its dictionaries, and the totals they were trained at, depend on when
-  it trained ([Dictionaries](#dictionaries)).
+  it trained, and its skipped training on which trainings crashed the
+  indexer ([Dictionaries](#dictionaries)).
 - The index's docs, checkpoints, rows and trainable bytes up to an LSN
   are the same however its entries were batched: a parser sees one
   entry, and copies and tools resolve only against earlier docs.
@@ -206,6 +207,10 @@ its entries ([log.md](log.md#dictionaries)):
 - A rewind subtracts what the docs it drops added, and drops every
   dictionary trained at a total above the one left. A reset drops every
   dictionary and the total.
+- The index keeps the trainable bytes of its skipped training, if it has
+  one ([processes.md](processes.md#the-watchdog)). `skip_training` sets
+  them and `skipped_training` returns them. A training, a rewind and a
+  reset clear them.
 - The in-memory reference trains nothing, keeps the same numbers and takes
   the same samples.
 
@@ -335,6 +340,10 @@ The index's side of that contract:
   as for any other.
 - The doc is stored with its batch, so an entry's skip needs no state of
   its own and outlives restarts of the indexer and of the starter.
+- A training's skip is kept in the index ([Dictionaries](#dictionaries)),
+  so once the indexer has recorded it, it outlives restarts of the indexer
+  and of the starter, unless a power loss rolls back its commit
+  ([ADR 0003](../decisions/0003-rolled-back-commits-and-the-topic-chain.md)).
 
 When the watchdog decides to skip an entry, and how the skip set reaches
 the indexer, is in [processes.md](processes.md).

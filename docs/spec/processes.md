@@ -734,19 +734,19 @@ or runs one training of the index.
   of it, the indexer checks whether the index is due to train. Whether it
   is due is `Trainable::is_due_by` with `Thresholds::INDEX`, in
   `crates/taipe-core/src/log/training.rs`, over the index's trainable
-  bytes, the bytes it last trained at and the trainable bytes at the
-  topic's last failed training. A topic whose index is due has work. A
-  turn of it, once the index is recovered if it needs it, checks again and,
-  if the index is still due, trains it instead of applying a batch. A
-  training turn, whatever its outcome, leaves the topic not due until the
-  next check. A check that cannot read the index's trainable bytes is
+  bytes, the bytes it last trained at, and the later of the trainable
+  bytes at the topic's last failed training and those of the index's
+  skipped training ([The watchdog](#the-watchdog)). A topic whose index
+  is due has work. A turn of it, once the index is recovered if it needs
+  it, checks again and, if the index is still due, trains it instead of
+  applying a batch. A training turn, whatever its outcome, leaves the
+  topic not due until the next check. A check that cannot read the index's trainable bytes is
   reported as a failed training, records nothing and leaves the topic not
   due; indexing goes on.
 - A training fails when the index's `train` returns a `TrainError`
   (`crates/taipe-core/src/log/training.rs`). A failed training records,
   for its topic and in memory only, the trainable bytes it failed at. An
-  indexer that starts holds only those its training skips give it
-  ([The watchdog](#the-watchdog)), and it drops a topic's record whenever
+  indexer that starts holds none, and it drops a topic's record whenever
   a recovery resets or rewinds the topic's index, and once another log
   takes the place of the one it read. A failed training does not stop the
   topic's indexing.
@@ -790,13 +790,14 @@ as a fold is in [index.md](index.md).
   entry's placeholder doc is applied costs one more failure to find the
   entry again.
 - A training's skip names the topic and the trainable bytes the training
-  ran at, and replaces the topic's earlier one. The indexer takes those
-  bytes as the topic's failed training ([The indexer](#the-indexer)), so
-  the topic's index trains again only once it is due past them. The
-  indexer clears a topic's training skip on the page once the topic's
-  index trains and whenever it drops the topic's record of a failed
-  training. Before it hands the page to the next indexer, the starter
-  drops the training skips the indexer before it cleared.
+  ran at, and replaces the topic's earlier one. On the topic's first turn,
+  before it recovers the topic's index, the indexer records those bytes in
+  the index as its skipped training ([index.md](index.md#dictionaries)),
+  then clears the skip on the page. If recording fails, it reports it,
+  holds the bytes as the topic's failed training, and leaves the skip on
+  the page for the next indexer. The topic's index trains again only once
+  it is due past them. Before it hands the page to the next indexer, the
+  starter drops the training skips the indexer before it cleared.
 - Every process aborts on a panic. A parser's panic, a stack overflow and
   an out-of-memory kill are all the indexer's exit, and the watchdog is
   the one path that handles them.

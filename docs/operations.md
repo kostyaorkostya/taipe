@@ -427,6 +427,10 @@ Events an operator acts on:
   search or a show that reads a doc compressed with the damaged one
   fails, as does the verifier's check of that index (`cannot verify the
   index`);
+- from the indexer, `recording a training's skip failed`, with the topic
+  and the error, when it cannot write a training's skip into the topic's
+  index; the training is still held back, and the next indexer tries
+  again;
 - from the verifier: a log that does not scrub clean (`the log does not
   scrub clean`, or `cannot scrub the log`), each way an index disagrees
   with its log, an entry a verifier failed parsing, and an index that
