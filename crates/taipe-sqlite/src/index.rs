@@ -2290,8 +2290,8 @@ mod tests {
         use std::sync::{Arc, Mutex};
 
         use rusqlite::{Connection, StatementStatus, named_params};
-        use taipe_core::index::conformance::{HEADER, Parsed, apply, doc, held};
-        use taipe_core::index::{DocId, IndexRead, IndexWrite};
+        use taipe_core::index::conformance::{HEADER, Parsed, apply, doc, harness, held};
+        use taipe_core::index::{DocId, IndexRead, IndexWrite, SessionHandle};
         use taipe_core::log::{Digest, Lsn, StorageError, TrainError};
         use taipe_core::search::conformance::interrupt_after;
         use taipe_core::search::{Order, PlainSeal, Query, Search};
@@ -2635,14 +2635,7 @@ mod tests {
             assert_eq!(dictionary_loads(&index) - before, 4);
         }
 
-        #[test]
-        fn a_reader_keeps_no_dictionary_from_one_call_to_the_next() {
-            let dir = TempDir::new().unwrap();
-            let path = dir.path().join("index.db");
-            let mut index = trained(fresh(&path), true);
-            let reader = SqliteIndexReader::open(&path, CEILING).unwrap();
-            assert_eq!(read(&reader, 21).unwrap(), read(&index, 21).unwrap());
-
+        fn train_another_dictionary_2(index: &mut SqliteIndex) -> String {
             index.rewind(Lsn(10)).unwrap();
             let other: Vec<Parsed> = (11..=21)
                 .map(|lsn| {
@@ -2650,12 +2643,46 @@ mod tests {
                     doc(lsn, 0, &format!("o{lsn}"), &text)
                 })
                 .collect();
-            apply_all(&mut index, &other[..10]);
+            apply_all(index, &other[..10]);
+            train(index);
+            apply_all(index, &other[10..]);
+            assert_eq!(ids(index), [Some(1), Some(2)]);
+            assert_eq!(used(index)[20], Some(2));
+            other[10].text.clone()
+        }
+
+        #[test]
+        fn a_reader_keeps_no_dictionary_from_one_call_to_the_next() {
+            let session = SessionHandle::derive(HEADER.topic, &harness(), "s");
+            for name in ["texts_of", "scan", "newest_of"] {
+                let dir = TempDir::new().unwrap();
+                let path = dir.path().join("index.db");
+                let mut index = fresh(&path);
+                apply_all(&mut index, &wide(1, 10));
+                train(&mut index);
+                apply_all(&mut index, &wide(11, 10));
+                train(&mut index);
+                apply_all(&mut index, &[wide(21, 1).remove(0).of("s", None)]);
+                assert_eq!(used(&index)[20], Some(2));
+                let reader = SqliteIndexReader::open(&path, CEILING).unwrap();
+                match name {
+                    "texts_of" => drop(read(&reader, 21).unwrap()),
+                    "scan" => {
+                        assert_eq!(reader.scan(None, Lsn::MAX, usize::MAX).unwrap().len(), 21);
+                    }
+                    _ => assert_eq!(reader.newest_of(session).unwrap().id.lsn, Lsn(21)),
+                }
+                let text = train_another_dictionary_2(&mut index);
+                assert_eq!(read(&reader, 21).unwrap(), text, "{name}");
+            }
+        }
+
+        #[test]
+        fn a_training_keeps_no_dictionary_past_its_sample() {
+            let mut index = trained(in_memory(), true);
             train(&mut index);
-            apply_all(&mut index, &other[10..]);
-            assert_eq!(ids(&index), [Some(1), Some(2)]);
-            assert_eq!(used(&index)[20], Some(2));
-            assert_eq!(read(&reader, 21).unwrap(), other[10].text);
+            let text = train_another_dictionary_2(&mut index);
+            assert_eq!(read(&index, 21).unwrap(), text);
         }
 
         #[test]
