@@ -199,12 +199,12 @@ exactly one writing process
   stored bytes over that ceiling, or bytes that do not decode to exactly
   the stored length of UTF-8, fail the read, and stored bytes over it are
   not read.
-- A dictionary is loaded only when a doc being decoded needs it, or when
-  the writer takes the newest to compress with, and is checked against
-  its stored digest at every load. A dictionary larger than the largest a
-  training makes (`Sample` in `crates/taipe-sqlite/src/sample.rs`), or
-  whose digest does not match, fails the load, and its stored bytes over
-  that size are not read. Nothing checks a dictionary before then:
+- A dictionary is loaded from the index only when a doc being decoded
+  needs it, or when the writer takes the newest to compress with, and is
+  checked against its stored digest at every such load. A dictionary
+  larger than the largest a training makes (`Sample` in
+  `crates/taipe-sqlite/src/sample.rs`), or whose digest does not match,
+  fails the load, and its stored bytes over that size are not read. Nothing checks a dictionary before then:
   checking an index is the verifier's work.
 - A doc whose dictionary fails to load, or is not in the index, fails its
   read; other docs read back.
