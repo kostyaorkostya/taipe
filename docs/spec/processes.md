@@ -724,9 +724,10 @@ The starter runs the server in restore mode when told to
 
 The indexer folds each topic's log into the topic's index and trains the
 index's dictionaries ([index.md](index.md)). It shares its time between
-the topics with work by the wall time each topic's turns took: each turn
-goes to the topic that has used the least, and either applies one batch
-or runs one training of that topic's index.
+the topics with work through `Fair` in `crates/taipe-roles/src/fair.rs`,
+charging each topic the wall time its turns take; a topic banks no time
+while it has no work. Each turn either applies one batch or runs one
+training of that topic's index.
 
 - After each batch it applies to a topic's index, the indexer checks
   whether the index is due to train. Whether it is due is
