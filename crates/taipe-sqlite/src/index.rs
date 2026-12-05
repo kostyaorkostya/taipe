@@ -230,6 +230,43 @@ impl SqliteIndex {
         Ok(index)
     }
 
+    /// Stores `dictionary`, trained at `trained` on `sample`, once the
+    /// encoder has compressed the sample with it: zstd parses a dictionary
+    /// only as it first compresses with it, and a crash there is to be the
+    /// training's. On a failure the encoder goes back to the newest stored
+    /// dictionary.
+    fn store_dictionary(
+        &mut self,
+        trained: u64,
+        dictionary: &[u8],
+        sample: &Sample,
+    ) -> Result<(), TrainError> {
+        let tx = IndexTx::begin(&mut self.db.conn)?;
+        let id = tx.insert_dictionary(trained, dictionary)?;
+        tx.skip_training(None)?;
+        let stored = Self::compress_sample(&mut self.encoder, id, dictionary, sample)
+            .map_err(|error| TrainError::Failed(error.into()))
+            .and_then(|()| Ok(tx.commit()?));
+        if stored.is_err() {
+            self.compress_with_the_newest()?;
+        }
+        stored
+    }
+
+    fn compress_sample(
+        encoder: &mut Encoder,
+        id: DictionaryId,
+        dictionary: &[u8],
+        sample: &Sample,
+    ) -> io::Result<()> {
+        encoder.set_dictionary(id, dictionary)?;
+        for item in sample.items() {
+            encoder.encode(item)?;
+        }
+        encoder.encode(sample.bytes())?;
+        Ok(())
+    }
+
     fn compress_with_the_newest(&mut self) -> Result<()> {
         self.encoder.clear_dictionary()?;
         let loaded = self.db.newest_dictionary().and_then(|newest| match newest {
@@ -1181,13 +1218,7 @@ impl IndexWrite for SqliteIndex {
         let mut taken = Sample::new(sample, trainable);
         self.db.fill(&mut taken)?;
         let (dictionary, trained) = taken.train()?;
-        let tx = IndexTx::begin(&mut self.db.conn)?;
-        let id = tx.insert_dictionary(trainable.bytes, &dictionary)?;
-        tx.skip_training(None)?;
-        tx.commit()?;
-        if let Err(error) = self.encoder.set_dictionary(id, &dictionary) {
-            self.db.report_failed_load(&error);
-        }
+        self.store_dictionary(trainable.bytes, &dictionary, &taken)?;
         Ok(Some(trained))
     }
 
@@ -2825,6 +2856,42 @@ mod tests {
             train(&mut index);
             let text = retrain_under_the_same_id(&mut index);
             assert_eq!(read(&index, 21).unwrap(), text);
+        }
+
+        fn sample(index: &SqliteIndex) -> Sample {
+            let mut sample = Sample::new(SAMPLE, index.trainable().unwrap());
+            index.db.fill(&mut sample).unwrap();
+            sample
+        }
+
+        #[test]
+        fn a_dictionary_zstd_cannot_compress_with_is_not_stored_nor_used() {
+            let mut index = trained(in_memory(), false);
+            index.skip_training(5).unwrap();
+            let mut corrupt = 0xEC30_A437_u32.to_le_bytes().to_vec();
+            corrupt.extend([0xff; 1024]);
+            let sample = sample(&index);
+            let stored = index.store_dictionary(999, &corrupt, &sample);
+            assert!(matches!(stored, Err(TrainError::Failed(_))), "{stored:?}");
+            assert_eq!(ids(&index), [Some(1)]);
+            assert_eq!(index.skipped_training().unwrap(), Some(5));
+            apply_all(&mut index, &wide(21, 1));
+            assert_eq!(used(&index)[20], Some(1));
+        }
+
+        #[test]
+        fn docs_applied_after_a_training_of_either_size_read_back() {
+            let mut index = trained(in_memory(), false);
+            train(&mut index);
+            let large = format!("{} large", "lorem ipsum dolor sit amet ".repeat(1000));
+            assert!(large.len() > 16 << 10);
+            apply_all(
+                &mut index,
+                &[wide(21, 1).remove(0), doc(22, 0, "large", &large)],
+            );
+            assert_eq!(&used(&index)[20..], [Some(2), Some(2)]);
+            assert_eq!(read(&index, 21).unwrap(), wide(21, 1)[0].text);
+            assert_eq!(read(&index, 22).unwrap(), large);
         }
 
         #[test]

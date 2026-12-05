@@ -39,7 +39,21 @@ impl Sample {
         }
     }
 
-    pub fn train(self) -> Result<(Vec<u8>, Trained), TrainError> {
+    /// Returns each item taken, in the order taken.
+    pub fn items(&self) -> impl Iterator<Item = &[u8]> {
+        self.sizes.iter().scan(0, |at, &size| {
+            let item = &self.bytes[*at..*at + size];
+            *at += size;
+            Some(item)
+        })
+    }
+
+    /// Returns every item taken, one after another.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn train(&self) -> Result<(Vec<u8>, Trained), TrainError> {
         let sampling = self.sampling.check()?;
         let capacity = usize::try_from(self.trainable.bytes / Self::DICTIONARY_SHARE)
             .unwrap_or(usize::MAX)
