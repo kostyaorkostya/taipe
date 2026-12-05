@@ -391,6 +391,7 @@ fn the_config_reads_times_with_their_units() {
 struct Trainer {
     refusing: Cell<bool>,
     unreadable: Cell<bool>,
+    unreadable_skip: Cell<bool>,
     cost: Option<(Clock, Duration)>,
     trained: RefCell<Vec<(TopicId, u64, bool)>>,
     unrecordable: Cell<bool>,
@@ -418,8 +419,8 @@ impl Trainer {
     }
 }
 
-/// A [`MemoryIndex`] whose trainings and reads of trainable bytes go through
-/// a [`Trainer`].
+/// A [`MemoryIndex`] whose trainings, and reads of its trainable bytes and
+/// skipped training, go through a [`Trainer`].
 struct TrainedIndex {
     topic: TopicId,
     index: MemoryIndex,
@@ -507,6 +508,9 @@ impl IndexWrite for TrainedIndex {
     }
 
     fn skipped_training(&self) -> Result<Option<u64>, StorageError> {
+        if self.trainer.unreadable_skip.get() {
+            return Err(StorageError::new("the header is damaged"));
+        }
         self.index.skipped_training()
     }
 
@@ -761,6 +765,32 @@ fn an_unreadable_trainable_total_is_a_failed_training_that_records_nothing() {
     );
 
     topics.trainer.unreadable.set(false);
+    push(
+        topics.logs.get_mut(&A).unwrap(),
+        &stream(1, "a"),
+        "lines",
+        &[format!("{:0>8192}\n", 12)],
+    );
+    assert!(settle(&mut scheduler, &mut topics, &Unwatched).is_empty());
+    assert_eq!(topics.trainer.trained(A), [(104 * KIB, true)]);
+}
+
+#[test]
+fn an_unreadable_skipped_training_is_a_failed_training_that_records_nothing() {
+    let mut topics = Trainings::new(Trainer::default());
+    topics.trainer.unreadable_skip.set(true);
+    topics.insert(A, long_lines(A, 0, 12));
+    let mut scheduler = scheduler(1);
+    let log = reported::Log::start();
+    assert!(settle(&mut scheduler, &mut topics, &Unwatched).is_empty());
+    assert_eq!(topics.trainer.trained(A), []);
+    assert_eq!(topics.docs(A), 12);
+    assert!(
+        log.take().contains("training a dictionary failed"),
+        "reported"
+    );
+
+    topics.trainer.unreadable_skip.set(false);
     push(
         topics.logs.get_mut(&A).unwrap(),
         &stream(1, "a"),
