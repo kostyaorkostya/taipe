@@ -1,5 +1,6 @@
 //! The indexer: folds every topic's log into the topic's index, one batch at
-//! a time per topic. It has no network and no async runtime.
+//! a time per topic, and trains the index's dictionaries. It has no network
+//! and no async runtime.
 
 use std::collections::BTreeMap;
 use std::thread;
@@ -87,8 +88,8 @@ impl Heartbeat for TopicBeat<'_> {
     }
 }
 
-/// Folds every topic's log in `topics` into its index with `parsers`, until
-/// `stop` returns true. Looks for new and removed topics before every round,
+/// Folds every topic's log in `topics` into its index with `parsers`, and
+/// trains the index's dictionaries, until `stop` returns true. Looks for new and removed topics before every round,
 /// so a deleted topic's backlog is not indexed to its end, and waits
 /// `config.poll` whenever no topic has work.
 pub fn run(
@@ -119,10 +120,8 @@ pub fn run(
     }
 }
 
-/// Shares the indexer's time fairly between the topics with work, charging
-/// each topic the wall time of its turns, each a batch or a training, so
-/// that a backfill on one topic does not starve the others, and a topic of
-/// large batches or trainings gets fewer turns than one of small batches.
+/// Gives the topics with work their turns, as `docs/spec/processes.md`, "The
+/// indexer", states.
 pub struct Scheduler {
     indexer: Indexer,
     states: BTreeMap<TopicId, State>,
@@ -216,8 +215,9 @@ impl Scheduler {
         round
     }
 
-    /// Queues the topics that have work, then runs as many batches as they
-    /// number, each for the topic that has used the least indexer time.
+    /// Queues the topics that have work, then runs as many turns as they
+    /// number, each a batch or a training, for the topic that has used the
+    /// least indexer time.
     pub fn round(&mut self, topics: &mut dyn Indexes, watchdog: &dyn Watchdog) -> Round {
         let mut round = Round::default();
         for (&topic, state) in &mut self.states {
@@ -281,11 +281,10 @@ impl State {
             .map(|trainable| trainable.bytes)
     }
 
-    /// Trains `index`, due at trainable `bytes`, recording them if it fails.
     fn train(
         &mut self,
         topic: TopicId,
-        bytes: u64,
+        due_at: u64,
         index: &mut dyn IndexWrite,
         watchdog: &dyn Watchdog,
     ) {
@@ -302,7 +301,7 @@ impl State {
             Ok(None) => {}
             Err(error) => {
                 warn!(?topic, %error, "training a dictionary failed");
-                self.failed_at = Some(bytes);
+                self.failed_at = Some(due_at);
             }
         }
     }
@@ -333,8 +332,8 @@ fn turn(
     }
     if state.due {
         state.due = false;
-        if let Some(bytes) = state.due_at(topic, index) {
-            state.train(topic, bytes, index, watchdog);
+        if let Some(due_at) = state.due_at(topic, index) {
+            state.train(topic, due_at, index, watchdog);
             return Ok(true);
         }
     }
