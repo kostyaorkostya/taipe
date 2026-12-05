@@ -2669,7 +2669,7 @@ mod tests {
             assert_eq!(dictionary_loads(&index) - before, 4);
         }
 
-        fn train_another_dictionary_2(index: &mut SqliteIndex) -> String {
+        fn retrain_under_the_same_id(index: &mut SqliteIndex) -> String {
             index.rewind(Lsn(10)).unwrap();
             let other: Vec<Parsed> = (11..=21)
                 .map(|lsn| {
@@ -2706,7 +2706,7 @@ mod tests {
                     }
                     _ => assert_eq!(reader.newest_of(session).unwrap().id.lsn, Lsn(21)),
                 }
-                let text = train_another_dictionary_2(&mut index);
+                let text = retrain_under_the_same_id(&mut index);
                 assert_eq!(read(&reader, 21).unwrap(), text, "{name}");
             }
         }
@@ -2715,7 +2715,7 @@ mod tests {
         fn a_training_keeps_no_dictionary_past_its_sample() {
             let mut index = trained(in_memory(), true);
             train(&mut index);
-            let text = train_another_dictionary_2(&mut index);
+            let text = retrain_under_the_same_id(&mut index);
             assert_eq!(read(&index, 21).unwrap(), text);
         }
 
