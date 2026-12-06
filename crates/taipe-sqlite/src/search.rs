@@ -761,6 +761,38 @@ mod tests {
     }
 
     #[test]
+    fn a_search_leaves_out_a_doc_that_does_not_read_back_but_fails_on_one_past_the_ceiling() {
+        let query = Query {
+            order: Order::Newest,
+            ..Query::default()
+        };
+        let whole = search(&mixed(), &query).unwrap();
+        for damage in [
+            "UPDATE docs SET bytes = x'ffff', len = 2 WHERE lsn = 12",
+            "UPDATE docs SET bytes = CAST('abc' AS BLOB) WHERE lsn = 12",
+        ] {
+            let damaged = mixed();
+            damaged.db.conn.execute(damage, []).unwrap();
+            let (page, reports) = reported(|| search(&damaged, &query).unwrap());
+            assert_eq!(page.hits, whole.hits[1..], "{damage}");
+            assert_eq!(
+                reports.matches("a doc does not read back").count(),
+                1,
+                "{damage}: {reports}"
+            );
+        }
+        let damaged = mixed();
+        damaged
+            .db
+            .conn
+            .execute("UPDATE docs SET len = 2000000 WHERE lsn = 12", [])
+            .unwrap();
+        let (failed, reports) = reported(|| search(&damaged, &query));
+        assert!(matches!(failed, Err(SearchError::Storage(_))), "{failed:?}");
+        assert_eq!(reports, "");
+    }
+
+    #[test]
     fn a_filtered_search_decodes_no_doc_its_filters_reject() {
         let collapsed = |query: Query| Query {
             collapse: Some(Collapse::Session),

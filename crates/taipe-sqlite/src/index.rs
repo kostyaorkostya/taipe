@@ -2627,6 +2627,50 @@ mod tests {
         }
 
         #[test]
+        fn a_search_leaves_out_the_docs_of_a_dictionary_that_fails_to_load() {
+            let query = Query {
+                terms: vec!["lorem".to_owned()],
+                order: Order::Oldest,
+                limit: 30,
+                ..Query::default()
+            };
+            let search = |index: &SqliteIndex| {
+                index.search(&query, &PlainSeal, &interrupt_after(usize::MAX).0)
+            };
+            for sql in DAMAGES {
+                let dir = TempDir::new().unwrap();
+                let path = dir.path().join("index.db");
+                drop(trained(fresh(&path), false));
+                damage(&path, sql);
+                let index = SqliteIndex::open(&path, CEILING).unwrap();
+                let (page, reports) = reported(|| search(&index).unwrap());
+                let hits: Vec<&str> = page
+                    .hits
+                    .iter()
+                    .map(|hit| {
+                        assert_eq!(hit.snippet.start, 0);
+                        hit.snippet.text.split_once(':').unwrap().0
+                    })
+                    .collect();
+                let expected: Vec<String> = (1..=10).map(|lsn| lsn.to_string()).collect();
+                assert_eq!(hits, expected, "{sql}");
+                assert_eq!(
+                    reports.matches("a doc does not read back").count(),
+                    10,
+                    "{sql}: {reports}"
+                );
+            }
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("index.db");
+            drop(trained(fresh(&path), false));
+            let index = SqliteIndex::open(&path, CEILING).unwrap();
+            damage(&path, DROPPED);
+            let (failed, reports) = reported(|| search(&index));
+            assert!(failed.is_err(), "{failed:?}");
+            assert!(!reports.contains("a doc does not read back"), "{reports}");
+        }
+
+        #[test]
         fn a_failed_load_is_reported_without_a_topic_when_the_header_cannot_be_read() {
             let dir = TempDir::new().unwrap();
             let path = dir.path().join("index.db");

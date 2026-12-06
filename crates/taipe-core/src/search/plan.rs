@@ -672,7 +672,8 @@ mod tests {
 
     use bumpalo::Bump;
 
-    use super::{DocView, Plan, Scratch};
+    use super::{Chosen, DocView, Plan, Scratch};
+    use crate::search::conformance::interrupt_after;
     use crate::index::conformance::{HEADER, Parsed, apply, doc};
     use crate::index::{Doc, IndexRead, IndexWrite, Kind, MemoryIndex};
     use crate::log::Lsn;
@@ -797,6 +798,40 @@ mod tests {
             ..Query::default()
         });
         assert_eq!(read_texts(&query), [6, 4, 2]);
+    }
+
+    #[test]
+    fn a_page_leaves_out_a_hit_that_does_not_read_back_and_stops_once_interrupted() {
+        let index = index();
+        let docs = index.scan(None, Lsn(6), 6).unwrap();
+        let chosen = || Chosen {
+            hits: docs.iter().map(|doc| doc.id).collect(),
+            next: None,
+        };
+        let query = Query::default();
+        let plan = Plan::new(&index, &query, &PlainSeal, &Interrupt::NEVER).unwrap();
+        let page = plan
+            .page(chosen(), |id| {
+                let entry = index.checkpoint_at_or_before(id.lsn)?;
+                Ok((id.lsn.0 % 2 == 0).then(|| {
+                    let doc = docs.iter().find(|doc| doc.id == id).unwrap().clone();
+                    (doc, index.printed_entry(entry).unwrap())
+                }))
+            })
+            .unwrap();
+        let read: Vec<&str> = page
+            .hits
+            .iter()
+            .map(|hit| hit.snippet.text.as_str())
+            .collect();
+        assert_eq!(read, ["needle 2", "needle 4", "needle 6"]);
+
+        let (interrupt, _) = interrupt_after(1);
+        let plan = Plan::new(&index, &query, &PlainSeal, &interrupt).unwrap();
+        let stopped = plan.page(chosen(), |_| -> Result<Option<(Doc, _)>, _> {
+            panic!("read after the interrupt")
+        });
+        assert!(matches!(stopped, Err(SearchError::Interrupted)));
     }
 
     #[test]
