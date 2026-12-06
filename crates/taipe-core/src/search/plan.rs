@@ -234,7 +234,8 @@ impl<'q> Plan<'q> {
     /// Returns whether `doc` passes every part of the query and the
     /// cursor's time range, but the cursor's place. Reads its text with
     /// `text` only once it passes the filters, and only if the query has
-    /// terms or excluded terms.
+    /// terms or excluded terms; a doc whose text does not read back, for
+    /// which `text` gives `None`, passes none.
     ///
     /// # Errors
     ///
@@ -242,7 +243,7 @@ impl<'q> Plan<'q> {
     pub fn admits<T: AsRef<str>>(
         &self,
         doc: &DocView<'_>,
-        text: impl FnOnce() -> Result<T, SearchError>,
+        text: impl FnOnce() -> Result<Option<T>, SearchError>,
         scratch: &mut Scratch,
     ) -> Result<bool, SearchError> {
         if !self.matcher.reads_text() {
@@ -276,7 +277,8 @@ impl<'q> Plan<'q> {
 
     /// Returns the page of `chosen`, reading each doc and its entry's
     /// printed reference with `read`, printing its handles among those of
-    /// the plan's index, and sealing its cursor.
+    /// the plan's index, and sealing its cursor. A doc whose text does not
+    /// read back, for which `read` gives `None`, is left out.
     ///
     /// # Errors
     ///
@@ -285,14 +287,19 @@ impl<'q> Plan<'q> {
     pub fn page(
         &self,
         chosen: Chosen,
-        mut read: impl FnMut(DocId) -> Result<(Doc, Printed), SearchError>,
+        mut read: impl FnMut(DocId) -> Result<Option<(Doc, Printed)>, SearchError>,
     ) -> Result<Page, SearchError> {
         let hits = chosen
             .hits
             .into_iter()
-            .map(|id| {
-                self.interrupt.check()?;
-                let (doc, reference) = read(id)?;
+            .filter_map(|id| {
+                if let Err(error) = self.interrupt.check() {
+                    return Some(Err(error));
+                }
+                read(id).transpose()
+            })
+            .map(|read| {
+                let (doc, reference) = read?;
                 let session = doc
                     .session
                     .map(|session| self.index.printed_session(session))
@@ -327,15 +334,18 @@ impl<'q> Plan<'q> {
     fn check<T: AsRef<str>>(
         &self,
         doc: &DocView<'_>,
-        text: impl FnOnce() -> Result<T, SearchError>,
+        text: impl FnOnce() -> Result<Option<T>, SearchError>,
         scratch: &mut Scratch,
     ) -> Result<Option<usize>, SearchError> {
         if !self.filters(doc) {
             return Ok(None);
         }
+        let Some(text) = text()? else {
+            return Ok(None);
+        };
         Ok(self
             .matcher
-            .matches(text()?.as_ref(), &mut scratch.folded, &mut scratch.tf))
+            .matches(text.as_ref(), &mut scratch.folded, &mut scratch.tf))
     }
 
     fn filters(&self, doc: &DocView<'_>) -> bool {
@@ -523,7 +533,8 @@ pub struct Ranked<'a> {
 
 impl Ranked<'_> {
     /// Offers the next doc, and breaks once [`RELEVANCE_CAP`] docs matched.
-    /// Reads its text with `text` only if it passes the query's filters.
+    /// Reads its text with `text` only if it passes the query's filters, as
+    /// [`Plan::admits`] does.
     ///
     /// # Errors
     ///
@@ -531,7 +542,7 @@ impl Ranked<'_> {
     pub fn push<T: AsRef<str>>(
         &mut self,
         doc: &DocView<'_>,
-        text: impl FnOnce() -> Result<T, SearchError>,
+        text: impl FnOnce() -> Result<Option<T>, SearchError>,
     ) -> Result<ControlFlow<()>, SearchError> {
         self.plan.interrupt.check()?;
         if let Some(chars) = self.plan.check(doc, text, &mut self.scratch)? {
@@ -604,7 +615,7 @@ impl Timeline<'_> {
     pub fn push<T: AsRef<str>>(
         &mut self,
         doc: &DocView<'_>,
-        text: impl FnOnce() -> Result<T, SearchError>,
+        text: impl FnOnce() -> Result<Option<T>, SearchError>,
         shown_earlier: impl FnOnce(SessionHandle) -> Result<bool, SearchError>,
     ) -> Result<ControlFlow<()>, SearchError> {
         self.plan.interrupt.check()?;
@@ -704,7 +715,7 @@ mod tests {
             let doc = doc.clone();
             move || {
                 read.borrow_mut().push(doc.id.lsn.0);
-                Ok::<_, SearchError>(doc.text)
+                Ok::<_, SearchError>(Some(doc.text))
             }
         };
         let bump = Bump::new();
@@ -793,7 +804,7 @@ mod tests {
         let index = index();
         let docs = index.scan(None, Lsn(6), 6).unwrap();
         let (response, prompt) = (&docs[0], &docs[1]);
-        let unread = || -> Result<&str, SearchError> { panic!("the text was read") };
+        let unread = || -> Result<Option<&str>, SearchError> { panic!("the text was read") };
         let with_terms = prompts(Query {
             terms: vec!["needle".to_owned()],
             ..Query::default()
@@ -809,12 +820,18 @@ mod tests {
         let admitted = plan.admits(&DocView::from(prompt), unread, &mut scratch);
         assert!(admitted.unwrap());
         let plan = Plan::new(&index, &with_terms, &PlainSeal, &Interrupt::NEVER).unwrap();
-        let text = || Ok(prompt.text.as_str());
+        let text = || Ok(Some(prompt.text.as_str()));
         assert!(
             plan.admits(&DocView::from(prompt), text, &mut scratch)
                 .unwrap()
         );
-        let failed = || -> Result<&str, SearchError> { Err(SearchError::Interrupted) };
+        let unreadable = || -> Result<Option<&str>, SearchError> { Ok(None) };
+        assert!(
+            !plan
+                .admits(&DocView::from(prompt), unreadable, &mut scratch)
+                .unwrap()
+        );
+        let failed = || -> Result<Option<&str>, SearchError> { Err(SearchError::Interrupted) };
         assert!(matches!(
             plan.admits(&DocView::from(prompt), failed, &mut scratch),
             Err(SearchError::Interrupted)

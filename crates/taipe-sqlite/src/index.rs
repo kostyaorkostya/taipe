@@ -679,6 +679,30 @@ impl IndexDb {
         String::from_utf8(decoded).map_err(|error| TextError::Utf8(error).at(row, "bytes"))
     }
 
+    /// Reads a doc's text as [`Self::text`] does, but gives `None`, and
+    /// reports it, for a doc whose bytes do not decode to its text. A stored
+    /// length or stored bytes past the line ceiling, and a failure to read
+    /// the index, still fail.
+    pub(crate) fn readable_text(&self, row: &Row<'_>) -> rusqlite::Result<Option<String>> {
+        match self.text(row) {
+            Ok(text) => Ok(Some(text)),
+            Err(error) if TextError::does_not_read_back(&error) => {
+                let topic = self
+                    .header()
+                    .ok()
+                    .flatten()
+                    .map(|header| tracing::field::debug(header.topic));
+                let doc = DocId {
+                    lsn: Lsn(row.get("lsn")?),
+                    n: row.get("n")?,
+                };
+                warn!(topic, doc = ?doc, %error, "a doc does not read back");
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Runs `read`, which decodes docs' text, keeping the dictionaries it
     /// loads only until it returns: a rewind can drop a dictionary and a
     /// later training store another under its id.
@@ -782,6 +806,18 @@ impl IndexDb {
     }
 
     pub(crate) fn doc(&self, row: &Row<'_>) -> rusqlite::Result<Doc> {
+        Self::doc_with(row, self.text(row)?)
+    }
+
+    /// Reads the doc of `row`, or `None` if its text does not read back, as
+    /// [`Self::readable_text`] does.
+    pub(crate) fn readable_doc(&self, row: &Row<'_>) -> rusqlite::Result<Option<Doc>> {
+        self.readable_text(row)?
+            .map(|text| Self::doc_with(row, text))
+            .transpose()
+    }
+
+    fn doc_with(row: &Row<'_>, text: String) -> rusqlite::Result<Doc> {
         let key_column = row.as_ref().column_index("key")?;
         let key = StoredKey {
             kind: row.get("key_kind")?,
@@ -805,7 +841,7 @@ impl IndexDb {
             kind: row.get::<_, KindCode>("kind")?.0,
             tool: row.get("tool")?,
             call: row.get("call")?,
-            text: self.text(row)?,
+            text,
             truncated: row.get("truncated")?,
         })
     }
@@ -826,6 +862,25 @@ enum TextError {
 }
 
 impl TextError {
+    /// Whether `error`, from [`IndexDb::text`], says the doc's bytes do not
+    /// decode to its text, rather than that they are past the line ceiling
+    /// or that the index could not be read.
+    fn does_not_read_back(error: &rusqlite::Error) -> bool {
+        match error {
+            rusqlite::Error::IntegralValueOutOfRange(_, _) => true,
+            rusqlite::Error::FromSqlConversionFailure(_, _, cause) => {
+                match cause.downcast_ref::<Self>() {
+                    Some(Self::Frame(error)) => error
+                        .get_ref()
+                        .is_none_or(|inner| !inner.is::<rusqlite::Error>()),
+                    Some(Self::Decoded(_) | Self::Utf8(_)) => true,
+                    Some(Self::Length(_) | Self::Stored(_)) | None => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
     fn at(self, row: &Row<'_>, column: &str) -> rusqlite::Error {
         match row.as_ref().column_index(column) {
             Ok(index) => {

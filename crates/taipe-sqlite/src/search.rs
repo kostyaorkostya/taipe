@@ -157,7 +157,7 @@ impl IndexDb {
         while let Some(row) = rows.next().map_err(storage)? {
             if ranked
                 .push(&Self::view(row).map_err(storage)?, || {
-                    self.text(row).map_err(storage)
+                    self.readable_text(row).map_err(storage)
                 })?
                 .is_break()
             {
@@ -167,7 +167,7 @@ impl IndexDb {
         ranked.finish()
     }
 
-    fn hit(&self, id: DocId) -> Result<(Doc, Printed), SearchError> {
+    fn hit(&self, id: DocId) -> Result<Option<(Doc, Printed)>, SearchError> {
         let (doc, topic_chain, crowded) = self
             .conn
             .prepare_cached(HIT)
@@ -180,7 +180,7 @@ impl IndexDb {
                     },
                     |row| {
                         Ok((
-                            self.doc(row)?,
+                            self.readable_doc(row)?,
                             row.digest("topic_chain")?,
                             row.get::<_, bool>("crowded")?,
                         ))
@@ -188,6 +188,9 @@ impl IndexDb {
                 )
             })
             .map_err(storage)?;
+        let Some(doc) = doc else {
+            return Ok(None);
+        };
         let reference = if crowded {
             self.printed_ref(Checkpoint {
                 lsn: id.lsn,
@@ -197,7 +200,7 @@ impl IndexDb {
         } else {
             Printed::reference(&topic_chain, [])
         };
-        Ok((doc, reference))
+        Ok(Some((doc, reference)))
     }
 
     fn view<'r>(row: &'r Row<'_>) -> rusqlite::Result<DocView<'r>> {
@@ -289,7 +292,7 @@ impl<'a> Walk<'a> {
             let flow = match select {
                 Select::Views => timeline.push(
                     &IndexDb::view(row).map_err(storage)?,
-                    || self.db.text(row).map_err(storage),
+                    || self.db.readable_text(row).map_err(storage),
                     |session| self.shown_earlier(session),
                 )?,
                 Select::CandidateIds => {
@@ -297,7 +300,7 @@ impl<'a> Walk<'a> {
                     self.by_id(id, |view, row| {
                         timeline.push(
                             view,
-                            || self.db.text(row).map_err(storage),
+                            || self.db.readable_text(row).map_err(storage),
                             |session| self.shown_earlier(session),
                         )
                     })?
@@ -339,7 +342,7 @@ impl<'a> Walk<'a> {
             if self.is_candidate(row)?
                 && self.plan.admits(
                     &IndexDb::view(row).map_err(storage)?,
-                    || self.db.text(row).map_err(storage),
+                    || self.db.readable_text(row).map_err(storage),
                     &mut scratch,
                 )?
             {
@@ -486,6 +489,7 @@ mod tests {
 
     use super::{BY_ID, Direction, HIT, RELEVANCE, SESSION_ID, Select, storage, walk_sql};
     use crate::SqliteIndex;
+    use crate::testing::reported;
 
     /// Binds whichever of the search statements' parameters `stmt` has.
     fn bind(stmt: &mut rusqlite::Statement<'_>) {
@@ -700,6 +704,10 @@ mod tests {
     }
 
     fn mixed() -> SqliteIndex {
+        mixed_with(|lsn| format!("abc doc {lsn}"))
+    }
+
+    fn mixed_with(text: impl Fn(u64) -> String) -> SqliteIndex {
         let mut index = SqliteIndex::open_in_memory(1 << 20).unwrap();
         index.reset(HEADER).unwrap();
         let docs: Vec<Parsed> = (1..=12)
@@ -711,7 +719,7 @@ mod tests {
                 } else {
                     Kind::Response
                 },
-                ..doc(lsn, 0, &format!("r{lsn}"), &format!("abc doc {lsn}"))
+                ..doc(lsn, 0, &format!("r{lsn}"), &text(lsn))
             })
             .collect();
         apply(&mut index, 12, docs);
@@ -782,24 +790,25 @@ mod tests {
         undecodable(&damaged, "lsn % 2 = 1");
         for query in queries.map(prompts) {
             let first = search(&whole, &query).unwrap();
-            assert_eq!(search(&damaged, &query).unwrap(), first, "{query:?}");
+            let (page, reports) = reported(|| search(&damaged, &query).unwrap());
+            assert_eq!(page, first, "{query:?}");
+            assert_eq!(reports, "", "{query:?}");
             let next = Query {
                 after: first.next.clone(),
                 ..query.clone()
             };
             if next.after.is_some() {
-                assert_eq!(
-                    search(&damaged, &next).unwrap(),
-                    search(&whole, &next).unwrap(),
-                    "{next:?}"
-                );
+                let (page, reports) = reported(|| search(&damaged, &next).unwrap());
+                assert_eq!(page, search(&whole, &next).unwrap(), "{next:?}");
+                assert_eq!(reports, "", "{next:?}");
             }
             let unfiltered = Query {
                 filter: Filter::default(),
                 ..query
             };
+            let (_, reports) = reported(|| search(&damaged, &unfiltered).unwrap());
             assert!(
-                search(&damaged, &unfiltered).is_err(),
+                reports.contains("a doc does not read back"),
                 "{unfiltered:?} decodes a response"
             );
         }
@@ -830,20 +839,26 @@ mod tests {
             let second = search(&whole, &next).unwrap();
             let damaged = mixed();
             undecodable(&damaged, &format!("lsn NOT IN ({first_hits})"));
-            assert_eq!(search(&damaged, &query).unwrap(), first, "{query:?}");
+            let (page, reports) = reported(|| search(&damaged, &query).unwrap());
+            assert_eq!((page, reports.as_str()), (first, ""), "{query:?}");
             let damaged = mixed();
             undecodable(&damaged, &format!("lsn NOT IN ({second_hits})"));
-            assert_eq!(search(&damaged, &next).unwrap(), second, "{next:?}");
+            let (page, reports) = reported(|| search(&damaged, &next).unwrap());
+            assert_eq!((page, reports.as_str()), (second.clone(), ""), "{next:?}");
             undecodable(&damaged, &format!("lsn IN ({second_hits})"));
-            assert!(
-                search(&damaged, &next).is_err(),
-                "{next:?} decodes its hits"
+            let (page, reports) = reported(|| search(&damaged, &next).unwrap());
+            assert_eq!(page.hits, [], "{next:?} leaves out its hits");
+            assert_eq!(page.next, second.next, "{next:?}");
+            assert_eq!(
+                reports.matches("a doc does not read back").count(),
+                second.hits.len(),
+                "{next:?}: {reports}"
             );
         }
     }
 
     #[test]
-    fn a_collapsed_page_fails_on_an_earlier_doc_of_its_session_that_does_not_decode() {
+    fn a_collapsed_page_passes_over_an_earlier_doc_of_its_session_that_does_not_read_back() {
         let excluding = Query {
             exclude: vec!["nowhere".to_owned()],
             order: Order::Newest,
@@ -863,10 +878,19 @@ mod tests {
             };
             let damaged = mixed();
             undecodable(&damaged, "lsn = 12");
-            assert!(
-                matches!(search(&damaged, &next), Err(SearchError::Storage(_))),
-                "{next:?}"
-            );
+            let unmatched = mixed_with(|lsn| {
+                if lsn == 12 {
+                    "nowhere".to_owned()
+                } else {
+                    format!("abc doc {lsn}")
+                }
+            });
+            let (page, reports) = reported(|| search(&damaged, &next).unwrap());
+            assert_eq!(page, search(&unmatched, &next).unwrap(), "{next:?}");
+            assert_ne!(page, search(&whole, &next).unwrap(), "{next:?}");
+            assert!(reports.contains("lsn: Lsn(12)"), "{reports}");
+            let topic = format!("topic={:?}", HEADER.topic);
+            assert!(reports.contains(&topic), "{reports}");
         }
     }
 
