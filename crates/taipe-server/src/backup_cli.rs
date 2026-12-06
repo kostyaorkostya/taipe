@@ -14,7 +14,7 @@ use taipe_core::clock::Clock;
 use taipe_core::log::section::{self, Fold, Section};
 use taipe_core::log::{End, Lsn, TopicId};
 use taipe_core::registry::{Audited, OperationId, Topic};
-use taipe_proto::backup::v1::{Record, record};
+use taipe_proto::backup::v1::{self as backup, Record, entry, record};
 use taipe_wire::admin::{AdminAnswer, AdminRequest, Begun};
 use taipe_wire::backup::{BackupAnswer, BackupClient, BackupRequest, Event, Failure};
 
@@ -398,6 +398,17 @@ fn check_archive_file(path: &Path, section: Section) -> Result<(), CliError> {
     Ok(())
 }
 
+/// Says on standard error how many lost entries the section of `topic`
+/// holds, if it holds any.
+fn report_lost(topic: TopicId, lost: u64) {
+    if lost > 0 {
+        eprintln!(
+            "taipe-server admin: the section of topic {} holds {lost} lost entries",
+            hex::encode(topic.0)
+        );
+    }
+}
+
 /// Asks on the terminal whether to remove the log of the topic `name` now
 /// that `file` holds it; anything but yes, or no terminal, is no.
 fn confirmed(name: &str, file: &Path) -> Result<bool, CliError> {
@@ -527,6 +538,7 @@ impl BackupConnection {
             section.into_record(),
         )))?;
         let mut fold = Fold::new(End::start(section.topic));
+        let mut lost = 0;
         let mut after = Lsn(0);
         while after < section.end.lsn {
             let read = BackupRequest::ReadSection {
@@ -539,6 +551,7 @@ impl BackupConnection {
                     let entry =
                         section::Entry::from_record(entry.clone()).map_err(CliError::Record)?;
                     fold.check(&entry)?;
+                    lost += u64::from(entry.kept.is_lost());
                 }
                 writer.push(&record)
             })?;
@@ -559,6 +572,7 @@ impl BackupConnection {
                 hex::encode(section.topic.0)
             )));
         }
+        report_lost(section.topic, lost);
         writer.push(&Record::from(record::Body::SectionEnd(
             section.into_record(),
         )))
@@ -576,9 +590,17 @@ impl BackupConnection {
             .client
             .send(operation, BackupRequest::StoreSection { section })?;
         let mut out = Vec::new();
+        let mut lost = 0;
         loop {
             let record = file.next()?.ok_or(ReadError::Truncated)?;
             let end = matches!(record.body, Some(record::Body::SectionEnd(_)));
+            lost += u64::from(matches!(
+                record.body,
+                Some(record::Body::Entry(backup::Entry {
+                    kept: Some(entry::Kept::Lost(_)),
+                    ..
+                }))
+            ));
             self.client.send_record(&record)?;
             out.clear();
             self.client.drain_output(&mut out);
@@ -588,7 +610,10 @@ impl BackupConnection {
             }
         }
         match self.answer_to(id, &mut |_| Ok(()))?? {
-            BackupAnswer::Stored => Ok(()),
+            BackupAnswer::Stored => {
+                report_lost(section.topic, lost);
+                Ok(())
+            }
             _ => Err(Failure::Unspecified.into()),
         }
     }

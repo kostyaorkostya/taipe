@@ -8,10 +8,10 @@ use std::time::Duration;
 use taipe_backup::{Convert, Kind, Writer};
 use taipe_core::index::Timestamp;
 use taipe_core::log::section::Section;
-use taipe_core::log::{self, IdentityId};
+use taipe_core::log::{self, IdentityId, LogRead, Lsn, Problem, ProblemKind, ReadLimit, Scrub};
 use taipe_core::registry::{Audited, Capabilities, Change, PublicKey, RegistryWrite};
 use taipe_proto::backup::v1::{Record, record};
-use taipe_sqlite::{SqliteLog, SqliteRegistry, log_path, restoring_marker};
+use taipe_sqlite::{SqliteLog, SqliteReader, SqliteRegistry, log_path, restoring_marker};
 use tempfile::TempDir;
 
 mod support;
@@ -386,4 +386,75 @@ async fn a_restored_log_has_a_dictionary_once_its_section_passes_the_training_th
     drop(server);
     let restored = SqliteLog::open(log_path(&dir.path().join("data"), support::TOPIC)).unwrap();
     assert!(log::LogWrite::trainable(&restored).unwrap().trained > 0);
+}
+
+#[compio::test]
+async fn an_entry_whose_bytes_do_not_decode_is_backed_up_and_restored_as_lost() {
+    let source = TempDir::new().unwrap();
+    fs::create_dir(source.path().join("data")).unwrap();
+    register(source.path());
+    let server = Server::start_with_backup(source.path(), "");
+    ready(&server);
+    let mut collector = Collector::connect(&server).await;
+    let mut head = log::Head::empty(0);
+    for n in 0..5 {
+        head = collector.append(head, &format!("{{\"n\":{n}}}\n")).await;
+    }
+    collector.finish().await;
+    let source_log = log_path(&source.path().join("data"), support::TOPIC);
+    rusqlite::Connection::open(&source_log)
+        .unwrap()
+        .execute(
+            "UPDATE entries SET codec = 1, dictionary = NULL, bytes = x'28b52ffd00' WHERE lsn = 3",
+            [],
+        )
+        .unwrap();
+    let first = source.path().join("first.backup");
+    let backed_up = ran(admin(source.path()).arg("backup").arg(&first));
+    succeeded(&backed_up);
+    drop(server);
+    let said = String::from_utf8(backed_up.stderr).unwrap();
+    let lost = format!(
+        "the section of topic {} holds 1 lost entries",
+        hex::encode(support::TOPIC.0)
+    );
+    assert!(said.contains(&lost), "{said}");
+    let original = SqliteReader::open(&source_log)
+        .unwrap()
+        .read(Lsn(1), ReadLimit::UNLIMITED)
+        .unwrap();
+    assert!(original[2].kept.is_lost());
+
+    let (dir, server) = restoring();
+    let restored = restore(dir.path(), &first);
+    succeeded(&restored);
+    let said = String::from_utf8(restored.stderr).unwrap();
+    assert!(said.contains(&lost), "{said}");
+    wait_for(
+        || !restoring_marker(&dir.path().join("data")).exists(),
+        "the marker's removal",
+    );
+    drop(server);
+    let reader = SqliteReader::open(log_path(&dir.path().join("data"), support::TOPIC)).unwrap();
+    assert_eq!(reader.read(Lsn(1), ReadLimit::UNLIMITED).unwrap(), original);
+    let report = reader.scrub().unwrap();
+    assert_eq!(report.topic_problems, []);
+    assert!(
+        matches!(
+            report.problems[..],
+            [Problem {
+                kind: ProblemKind::Lost { seq: 2 },
+                ..
+            }]
+        ),
+        "{:?}",
+        report.problems
+    );
+    drop(reader);
+
+    let server = Server::start_with_backup(dir.path(), "");
+    ready(&server);
+    let second = source.path().join("second.backup");
+    succeeded(&ran(admin(dir.path()).arg("backup").arg(&second)));
+    assert!(fs::read(&first).unwrap() == fs::read(&second).unwrap());
 }

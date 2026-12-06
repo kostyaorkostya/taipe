@@ -2644,6 +2644,7 @@ dependencies = [
  "jiff",
  "mimalloc",
  "prost",
+ "rusqlite",
  "rustix",
  "serde",
  "serde_json",

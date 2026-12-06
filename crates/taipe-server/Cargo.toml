@@ -41,6 +41,7 @@ bytes.workspace = true
 rustix = { workspace = true, features = ["pty"] }
 compio = { workspace = true, features = ["net", "time"] }
 curve25519-dalek.workspace = true
+rusqlite.workspace = true
 taipe.workspace = true
 taipe-client.workspace = true
 taipe-collector.workspace = true
