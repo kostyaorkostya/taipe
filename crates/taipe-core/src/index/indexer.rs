@@ -119,7 +119,7 @@ impl Indexer {
     /// each entry's LSN before parsing it and with `None` once the entries
     /// are parsed, so that a failure while the batch is applied is no
     /// entry's, and puts the skipped doc in place of each entry `watch`
-    /// skips. Relinks the topic chain over them on the way, so the
+    /// skips and of each lost entry. Relinks the topic chain over them on the way, so the
     /// index only ever holds what extends the chain it already covers.
     ///
     /// # Errors
@@ -149,7 +149,7 @@ impl Indexer {
                 topic_chain,
             };
             chains.push(topic_chain);
-            if watch.skips.contains(entry.lsn) {
+            if watch.skips.contains(entry.lsn) || entry.kept.is_lost() {
                 docs.push(skipped(entry));
             } else {
                 watch.heartbeat.beat(Some(entry.lsn));
@@ -175,7 +175,7 @@ mod tests {
     use super::*;
     use crate::index::conformance::Words;
     use crate::index::{Doc, DocId, IndexRead, Kind, MAX_ID_BYTES, MemoryIndex, Skips};
-    use crate::log::conformance::{push, stream};
+    use crate::log::conformance::{losing, push, stream};
     use crate::log::{Harness, MemoryLog, TopicId, TrainError, Trainable, Trained};
 
     const TOPIC: TopicId = TopicId([1; 16]);
@@ -676,6 +676,32 @@ mod tests {
         assert_eq!(skipped.id, DocId { lsn: Lsn(3), n: 0 });
         assert_eq!(skipped.kind, Kind::Other);
         assert_eq!(skipped.text, "[SKPPD]");
+        assert!(!beats.0.into_inner().contains(&Some(Lsn(3))));
+    }
+
+    #[test]
+    fn a_lost_entry_is_not_parsed_and_holds_the_skipped_doc() {
+        let log = losing(&log_of(&LINES), &[Lsn(3)]);
+        let indexer = indexer(1, 16);
+        let mut index = MemoryIndex::new();
+        indexer.recover(&log, &mut index).unwrap();
+        let beats = Beats::default();
+        let watch = Watch {
+            heartbeat: &beats,
+            skips: &Skips::NONE,
+        };
+
+        assert_eq!(
+            indexer.step(&log, &mut index, watch).unwrap(),
+            Step::Indexed(Lsn(5))
+        );
+        let entry = log.read(Lsn(3), ReadLimit::entries(1)).unwrap().remove(0);
+        assert!(entry.kept.is_lost());
+        let held: Vec<Doc> = docs(&index)
+            .into_iter()
+            .filter(|doc| doc.id.lsn == Lsn(3))
+            .collect();
+        assert_eq!(held, [skipped(&entry).to_doc(TOPIC)]);
         assert!(!beats.0.into_inner().contains(&Some(Lsn(3))));
     }
 }

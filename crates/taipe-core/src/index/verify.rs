@@ -153,6 +153,9 @@ impl Verifier {
                 .filter(|doc| doc.id.lsn == entry.lsn)
                 .collect();
             checked.upto = entry.lsn;
+            if entry.kept.is_lost() {
+                continue;
+            }
             if held_as_skip(index, topic, entry, &held)? {
                 checked.skips.push(entry.lsn);
                 continue;
@@ -286,7 +289,7 @@ mod tests {
     use crate::index::{
         DocKey, Header, IndexWrite, MemoryIndex, SessionRow, Skips, SubagentRow, Unnamed,
     };
-    use crate::log::conformance::stream;
+    use crate::log::conformance::{losing, stream};
     use crate::log::{Digest, End, EntryMeta, MemoryLog, StreamId};
 
     #[derive(Default)]
@@ -631,6 +634,28 @@ mod tests {
                 findings: Vec::new(),
                 skips: vec![Lsn(1), Lsn(3)],
             }
+        );
+    }
+
+    #[test]
+    fn a_lost_entry_is_not_parsed_and_its_docs_are_not_checked() {
+        let log = log_of(&["k1 other - - one", "k2 other - - two", "k3 other - - three"]);
+        let index = built(&log, &Skips::NONE);
+        let lost = losing(&log, &[Lsn(2)]);
+        let checked = verify(&lost, &index, 10);
+        assert_eq!(
+            checked,
+            Checked {
+                upto: Lsn(3),
+                findings: Vec::new(),
+                skips: Vec::new(),
+            }
+        );
+        let broken = holding(&log, &[doc(1, 0, "k1", "one"), doc(3, 0, "k3", "three")]);
+        assert_eq!(verify(&lost, &broken, 10).findings, []);
+        assert_eq!(
+            verify(&log, &broken, 10).findings,
+            [Finding::Missing(id(2, 0))]
         );
     }
 
