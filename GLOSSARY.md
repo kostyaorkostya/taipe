@@ -125,6 +125,12 @@ bytes, with the whole line's length and digest and, unless it is
 redacted, the chaining values of the bytes between.
 _Avoid_: truncated line, truncated entry
 
+**Lost entry**:
+An entry whose kept bytes cannot be read back, as when the dictionary it
+was compressed with is damaged, or which a restore or an unarchive stored
+without them. It keeps its place in the log and both chains.
+_Avoid_: damaged entry, unreadable entry, corrupt entry
+
 **Chaining values**:
 Values from BLAKE3's tree that stand for the bytes a stub leaves out,
 which the collector sends with the stub and the log keeps with it unless

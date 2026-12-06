@@ -215,6 +215,12 @@ docs are never named, and never make another entry's reference longer.
 
 ## Hits
 
+- A doc whose text does not read back ([storage.md](storage.md#index-database))
+  is no hit: a search leaves it out, wherever it would match or be on the
+  page, and reports it ([operations.md](../operations.md)). A page can
+  therefore hold fewer hits than its limit and still carry a cursor.
+  Any other read of such a text fails its request: a show's, and that of
+  a session or an entry a refusal offers.
 - A hit carries the entry reference of its entry, printed as [Entry
   references](#entry-references) states.
 - A hit carries its kind and tool, which is how it says what produced it,

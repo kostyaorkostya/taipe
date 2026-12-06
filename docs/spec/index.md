@@ -122,9 +122,10 @@ the position.
 - A parser sees one entry and nothing else; which entries are parsed,
   and how one over the line ceiling is indexed, is decided before it. An
   index's docs, checkpoints, rows and trainable bytes are therefore a
-  function of the log up to its position, the parsers' version, the line
-  ceiling and the entries skipped, whose placeholder docs it holds, and
-  building it again from LSN 0 with the same skips gives the same docs.
+  function of the log up to its position as read, its lost entries
+  included, the parsers' version, the line ceiling and the entries
+  skipped, whose placeholder docs it holds, and building it again from
+  LSN 0 with the same skips and lost entries gives the same docs.
   Its dictionaries, and the totals they were trained at, depend on when
   it trained, and its skipped training depends on which training failed
   the indexer twice in a row ([Dictionaries](#dictionaries)).
@@ -338,6 +339,8 @@ The index's side of that contract:
   doc, numbered 0 and keyed by the entry's line, whose text is
   `[SKPPD]`, which does not say why. The entry's checkpoint is recorded
   as for any other.
+- The indexer applies the same doc in place of a lost entry
+  ([log.md](log.md#entries-and-lsns)), which it does not parse.
 - The doc is stored with its batch, so an entry's skip needs no state of
   its own and outlives restarts of the indexer and of the starter.
 - A training's skip is kept in the index ([Dictionaries](#dictionaries)),

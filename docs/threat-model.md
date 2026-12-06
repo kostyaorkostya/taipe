@@ -337,7 +337,12 @@ The ingest worker moves an unarchived log into place only if its entries
 end at the LSN and topic chain the registry recorded when the topic was
 archived, which commits to every entry, and outside restore mode creates
 no other log for the topic. An archive file changed or swapped for
-another topic's is refused, and what it stored is removed. The admin CLI
+another topic's is refused, and what it stored is removed. The topic
+chain commits to a lost entry's `stored_digest` and not to its bytes, so
+a file that stands a lost record in for an entry is moved into place,
+with that entry lost; the admin CLI reports how many lost entries it
+stored
+([ADR 0039](decisions/0039-lost-entries-are-read-indexed-and-backed-up-as-lost.md)). The admin CLI
 completes the unarchiving only once the backup server answers that the
 log is in place
 ([ADR 0032](decisions/0032-archived-topics-keep-their-end-in-the-registry.md)).

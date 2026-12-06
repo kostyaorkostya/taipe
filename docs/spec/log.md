@@ -18,6 +18,12 @@ that it and the SQLite implementation in `crates/taipe-sqlite` both pass
 - An entry carries its stream, harness, generation, seq, offset, `len`,
   `digest`, what the log kept of its line, whether that is a stub, whether
   it is redacted, `stored_digest`, and the topic chain at its LSN.
+- A lost entry carries all of that but what the log kept of its line.
+  An entry whose kept bytes do not decode reads as lost, and one a restore
+  stored as lost has no kept bytes
+  ([ADR 0039](../decisions/0039-lost-entries-are-read-indexed-and-backed-up-as-lost.md)).
+  Nothing decodes a lost entry's bytes, and every chain over it holds, as
+  its leaf needs none of them.
 - The log treats the harness as an opaque name and knows nothing about
   formats. It keeps every generation as sent. Telling format versions
   apart and deduplicating across generations belong to indexing
@@ -205,6 +211,9 @@ bytes and compresses the lines, in one transaction.
   none; a line kept whole and not redacted must have its `digest`; it
   must end its generation within 2⁶³ − 1 bytes; and its `stored_digest` is
   computed from the bytes it keeps.
+- A restore's lost entry ([backup.md](backup.md#what-a-backup-holds)) is
+  stored as lost, with the `stored_digest` its record carries. Its
+  generation and its end are checked as any entry's; nothing else is.
 - After a restore's last entry the log must end at the end the section
   names, and an unarchive's at the end the registry recorded.
 - Only an append redacts. No other path stores lines it has not taken
@@ -318,7 +327,8 @@ this contract, except for training:
   store's transaction, and each dictionary records the total it was
   trained at. `trainable` returns both. What an entry adds is
   `Kept::trainable` in `crates/taipe-core/src/log/mod.rs`: the bytes a
-  whole entry keeps, up to a cap, and nothing for a stub. A training
+  whole entry keeps, up to a cap, and nothing for a stub or for a lost
+  entry a restore stores. A training passes over lost entries, and
   samples the start of each of the newest whole entries, up to the same
   cap (`Sampling` in `crates/taipe-core/src/log/training.rs`).
 - `train` is conditional, as an append is on its head: it trains only if
@@ -332,10 +342,10 @@ this contract, except for training:
 
 ## Reads
 
-- `read` returns entries from an LSN on, in LSN order. It stops at the
-  limit's count of entries, or after the entry that brings their stored
-  bytes to the limit's bytes, so it returns at least one entry when one
-  exists.
+- `read` returns entries from an LSN on, in LSN order, each lost entry
+  marked lost in its place. It stops at the limit's count of entries, or
+  after the entry that brings their stored bytes to the limit's bytes, so
+  it returns at least one entry when one exists.
 - `read_stream` returns the entries of one generation of one stream by
   seq, without the bytes they keep.
 - `topic` returns the id of the topic the log was made for, whose seed
@@ -349,8 +359,10 @@ this contract, except for training:
 
 A scrub decodes every entry, recomputes every `stored_digest` and both
 chains, and reports what does not agree
-(`crates/taipe-core/src/log/scrub.rs`). It detects damage, not a writer of
-the database who rewrites digests and chains together.
+(`crates/taipe-core/src/log/scrub.rs`). It reports an entry a restore
+stored as lost as lost, not as damage, and links both chains over it. It
+detects damage, not a writer of the database who rewrites digests and
+chains together.
 
 ## References
 

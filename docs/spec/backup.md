@@ -51,6 +51,12 @@ operation, and the server runs one at a time
   suffix with its chaining values, if it has any) and whether it is
   redacted. Its LSN, seq, offset, `stored_digest` and topic chain follow
   from its place and the bytes it keeps, and are not held.
+- A lost entry ([log.md](log.md#entries-and-lsns)) holds its stream,
+  harness, generation, `len`, `digest`, `stored_digest` and whether it is
+  redacted, and nothing it kept. A restore stores it as lost
+  ([ADR 0039](../decisions/0039-lost-entries-are-read-indexed-and-backed-up-as-lost.md)).
+- The admin CLI reports how many lost entries each section it writes or
+  stores holds.
 - Nothing else. Heads, streams, harnesses and trainable totals are folds
   over the entries, and dictionaries and an index are made from its log.
   A backup holds no dictionary, no index, no entry the watchdog skips,
@@ -449,7 +455,8 @@ record, and stops at a chunk that does not check; salvaging, it prints
 such a chunk as a line of its own and goes on. Kept bytes
 and paths are printed as strings when they are UTF-8, and otherwise in
 base64 under a key of their own, with the suffix `_base64`. A stub's
-chaining values, when it has any, are printed in hex. The command is in [operations.md](../operations.md).
+chaining values, when it has any, and a lost entry's `stored_digest` are
+printed in hex. The command is in [operations.md](../operations.md).
 
 ## References
 

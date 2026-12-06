@@ -174,3 +174,14 @@ restore is run again
 `incoming/` and `logs/.outcomes/` are gone: the ingest worker is handed
 nothing through files, and the backup server writes no tree
 ([spec/storage.md](../spec/storage.md)).
+
+## Update, 2026-12-06
+
+A backup or an archive file holds an entry whose kept bytes cannot be read
+back as a lost record, and a restore or an unarchive stores it as a lost
+entry with the topic chain it had. A lost entry adds nothing to the
+trainable bytes, so a restored log's total can fall short of the
+original's by what its lost entries added
+([ADR 0039](0039-lost-entries-are-read-indexed-and-backed-up-as-lost.md)).
+The determinism above still holds: backing up what a backup restored
+writes the same lost records.

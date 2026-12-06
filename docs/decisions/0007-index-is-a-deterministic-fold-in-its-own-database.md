@@ -58,3 +58,11 @@ training failed the indexer twice in a row
 dictionaries ([ADR 0008](0008-a-database-pair-per-topic.md)), and keeps a
 training's skip so that it outlives the indexer and the starter
 ([ADR 0025](0025-parser-crashes-are-handled-by-the-watchdog.md)).
+
+## Update, 2026-12-06
+
+An index's docs are a fold over the log as read: an entry whose kept bytes
+cannot be read back is a lost entry, and the indexer puts a placeholder
+doc in its place. The same log therefore indexes differently where a
+dictionary is damaged than where it is not
+([ADR 0039](0039-lost-entries-are-read-indexed-and-backed-up-as-lost.md)).

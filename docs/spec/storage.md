@@ -142,6 +142,8 @@ exactly one writing process
   with, and its frame carries the content size, so that a stub decodes
   into no more than it keeps, but not the dictionary's id, which the row
   holds.
+- A lost entry a restore stores has no kept bytes and no codec, and
+  keeps its `stored_digest` ([log.md](log.md#entries-and-lsns)).
 - The log of a topic being archived records the LSN and topic chain at
   which its writer stopped, and the id of the operation it stopped for.
   While the log holds that record the writer stores nothing and trains no
@@ -159,9 +161,13 @@ exactly one writing process
   placeholder can be longer than the secret it replaces.
 - A dictionary is checked against its stored digest whenever it is
   loaded, because entries decoded with a damaged dictionary would come
-  out wrong instead of failing. Reads that need a damaged dictionary
-  fail, and the writer refuses to open a log whose newest dictionary is
-  damaged.
+  out wrong instead of failing. An entry whose dictionary fails to load,
+  or whose bytes otherwise do not decode, reads as a lost entry; other
+  entries read back.
+- Where the writer loads the newest dictionary to compress with, at open
+  and after a training, a load that fails leaves it compressing with
+  none, and reports a warning ([operations.md](../operations.md)). The
+  failed load does not fail the open or the training.
 - The log's tables have no `ON DELETE CASCADE`. Nothing deletes stored
   entries as a side effect of deleting another row.
 - A topic directory whose database is broken is still listed. It fails
@@ -196,9 +202,8 @@ exactly one writing process
   text was compressed with (`dictionary`).
 - The writer and every reader decode a doc's text within their own line
   ceiling, not the one the index's header holds. A stored length or
-  stored bytes over that ceiling, or bytes that do not decode to exactly
-  the stored length of UTF-8, fail the read, and stored bytes over it are
-  not read.
+  stored bytes over that ceiling fail the read, and stored bytes over it
+  are not read.
 - A dictionary is loaded from the index only when a doc being decoded
   needs it, or when the writer takes the newest to compress with, and is
   checked against its stored digest at every such load. A dictionary
@@ -207,8 +212,10 @@ exactly one writing process
   fails the load, and its stored bytes over that size are not read.
   Nothing checks a dictionary before then: checking an index is the
   verifier's work.
-- A doc whose dictionary fails to load, or is not in the index, fails its
-  read; other docs read back.
+- A doc whose dictionary fails to load or is not in the index, or whose
+  bytes do not decode to exactly its stored length of UTF-8, does not read
+  back; other docs do. A search leaves it out, and a show that reads it
+  fails ([search.md](search.md#hits)).
 - Where the writer loads the newest dictionary to compress with, at open,
   after a rewind and after a training that fails, a load that fails leaves
   it compressing with none, as in an index that has no dictionary, and
@@ -250,7 +257,8 @@ not stop at the first:
 
 - each dictionary against its digest, a bad one reported once and not as
   every entry it fails to decode;
-- each entry's decoded bytes against its stored digest and, for a line
+- each lost entry a restore stored, reported as lost;
+- each other entry's decoded bytes against its stored digest and, for a line
   kept whole and unredacted, against its digest, for an unredacted stub,
   with its chaining values against its digest, and for a redacted stub,
   that it keeps no chaining values ([log.md](log.md#stubs));

@@ -262,6 +262,11 @@ starter.
   its log in place leaves the topic stranded, which the ingest worker
   reports; restore an earlier backup or delete the topic
   ([ADR 0032](decisions/0032-archived-topics-keep-their-end-in-the-registry.md)).
+- A backup, an archiving, a restore and an unarchiving each print how
+  many lost entries each topic's section holds, when it holds any. A lost
+  entry is one whose bytes did not decode when the section was read; a
+  restore or an unarchive stores it as lost, and the scrub of its log
+  reports it ([spec/backup.md](spec/backup.md#what-a-backup-holds)).
 - `print` checks each chunk and the order of the records, and stops at the
   first that does not check; `--salvage` goes on past such a chunk and
   prints a line for it.
@@ -426,10 +431,19 @@ Events an operator acts on:
   and, when the index's header reads, the topic, when the dictionary a
   topic's index compresses with fails to load as the indexer opens the
   index, rewinds it or trains it.
-  The index's new docs are then stored without a dictionary, and a
-  search or a show that reads a doc compressed with the damaged one
-  fails, as does the verifier's check of that index (`cannot verify the
-  index`);
+  The index's new docs are then stored without a dictionary. A search
+  leaves out a doc compressed with the damaged one, and a show that reads
+  one fails, as does the verifier's check of that index (`cannot verify
+  the index`);
+- from the query worker, `a doc does not read back`, with the topic, the
+  doc and the error, for each doc a search leaves out because its text
+  does not decode ([spec/search.md](spec/search.md#hits));
+- from the ingest worker, `cannot load the log's dictionary`, with the
+  topic and the error, when the dictionary a topic's log compresses with
+  fails to load as the worker opens the log or trains it. The log's new
+  entries are then stored without a dictionary, and those compressed
+  with the damaged one read as lost entries
+  ([spec/storage.md](spec/storage.md#log-database));
 - from the indexer, `recording a training's skip failed`, with the topic
   and the error, when it cannot write a training's skip into the topic's
   index ([spec/processes.md](spec/processes.md#the-watchdog) says what
