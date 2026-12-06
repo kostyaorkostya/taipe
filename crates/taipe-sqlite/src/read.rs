@@ -433,12 +433,9 @@ impl LogDb {
         let len = row.get("len")?;
         let redacted_len: Option<u64> = row.get("redacted_len")?;
         let bytes = decoder
-            .decode(
-                row.codec()?,
-                stored,
-                redacted_len.unwrap_or(len),
-                |id| self.dictionary(id),
-            )
+            .decode(row.codec()?, stored, redacted_len.unwrap_or(len), |id| {
+                self.dictionary(id)
+            })
             .map_err(|error| {
                 rusqlite::Error::FromSqlConversionFailure(bytes_column, Type::Blob, Box::new(error))
             })?;

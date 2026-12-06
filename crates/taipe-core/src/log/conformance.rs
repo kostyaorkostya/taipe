@@ -19,7 +19,8 @@ use super::stub::{Cuts, ProofError, Stub};
 use super::{
     Append, AppendError, Appended, Corrupt, Digest, End, Entry, EntryMeta, Harness, Head,
     IdentityId, Kept, Line, LogRead, LogWrite, Logs, Lsn, MemoryLog, PLACEHOLDER, ProblemKind,
-    ReadLimit, Redact, Report, Scrub, Stopped, StorageError, Stored, StreamId, TopicId, TrainError, Trainable,
+    ReadLimit, Redact, Report, Scrub, Stopped, StorageError, Stored, StreamId, TopicId, TrainError,
+    Trainable,
 };
 use crate::registry::OperationId;
 

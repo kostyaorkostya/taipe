@@ -673,10 +673,10 @@ mod tests {
     use bumpalo::Bump;
 
     use super::{Chosen, DocView, Plan, Scratch};
-    use crate::search::conformance::interrupt_after;
     use crate::index::conformance::{HEADER, Parsed, apply, doc};
     use crate::index::{Doc, IndexRead, IndexWrite, Kind, MemoryIndex};
     use crate::log::Lsn;
+    use crate::search::conformance::interrupt_after;
     use crate::search::{Filter, Interrupt, Order, PlainSeal, Query, SearchError};
 
     fn index() -> MemoryIndex {

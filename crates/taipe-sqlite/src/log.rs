@@ -474,7 +474,10 @@ impl<'c> Writer<'c> {
             };
             trainable += entry.kept.trainable();
             let (kept, suffix_len, chaining_values) = Self::columns(entry.kept);
-            let stored = kept.as_deref().map(|kept| encoder.encode(kept)).transpose()?;
+            let stored = kept
+                .as_deref()
+                .map(|kept| encoder.encode(kept))
+                .transpose()?;
             let codec = stored.as_ref().map(|stored| stored.codec);
             insert.execute(named_params! {
                 ":lsn": entry.lsn.0,
@@ -838,16 +841,24 @@ mod tests {
         let (mut log, reports) = reported(|| SqliteLog::open(&path).unwrap());
         assert_eq!(reports.lines().count(), 1, "{reports}");
         assert!(reports.contains("WARN"), "{reports}");
-        assert!(reports.contains("cannot load the log's dictionary"), "{reports}");
+        assert!(
+            reports.contains("cannot load the log's dictionary"),
+            "{reports}"
+        );
         assert!(reports.contains("does not match its digest"), "{reports}");
-        assert!(reports.contains(&format!("topic={:?}", TopicId([1; 16]))), "{reports}");
+        assert!(
+            reports.contains(&format!("topic={:?}", TopicId([1; 16]))),
+            "{reports}"
+        );
 
         let line = [RECORD, b"\n"].concat().repeat(3);
         push(&mut log, &stream(1, "a"), "claude-code", &[&line]);
         let codec: Codec = log
             .db
             .conn()
-            .query_row("SELECT codec, dictionary FROM entries", [], |row| row.codec())
+            .query_row("SELECT codec, dictionary FROM entries", [], |row| {
+                row.codec()
+            })
             .unwrap();
         assert_eq!(codec, Codec::Zstd(None));
         assert_eq!(kept(&log), [Kept::Whole(Bytes::from(line))]);

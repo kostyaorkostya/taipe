@@ -1,6 +1,6 @@
 use std::io;
-use std::sync::{Arc, Mutex};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use rusqlite::Connection;
 use taipe_core::log::conformance::RedactSecret;
