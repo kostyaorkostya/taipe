@@ -2355,10 +2355,8 @@ mod tests {
     }
 
     mod dictionaries {
-        use std::io;
         use std::ops::RangeInclusive;
         use std::path::Path;
-        use std::sync::{Arc, Mutex};
         use std::time::Duration;
 
         use rusqlite::{Connection, ErrorCode, StatementStatus, named_params};
@@ -2373,6 +2371,7 @@ mod tests {
         use crate::codec::DictionaryId;
         use crate::error::Error;
         use crate::sample::Sample;
+        use crate::testing::reported;
         use crate::wal::StorageFailure;
 
         const CEILING: u64 = 1 << 20;
@@ -2511,31 +2510,6 @@ mod tests {
             assert_eq!(reports, "");
             apply_all(&mut index, &wide(31, 5));
             assert_eq!(used(&index)[30..], [Some(2); 5]);
-        }
-
-        #[derive(Clone, Default)]
-        struct Reports(Arc<Mutex<Vec<u8>>>);
-
-        impl io::Write for Reports {
-            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-
-        fn reported<T>(run: impl FnOnce() -> T) -> (T, String) {
-            let reports = Reports::default();
-            let writer = reports.clone();
-            let subscriber = tracing_subscriber::fmt()
-                .with_writer(move || writer.clone())
-                .finish();
-            let result = tracing::subscriber::with_default(subscriber, run);
-            let reports = String::from_utf8(reports.0.lock().unwrap().clone()).unwrap();
-            (result, reports)
         }
 
         fn assert_warned(reports: &str, sql: &str) {

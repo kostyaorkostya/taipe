@@ -1,3 +1,5 @@
+use std::io;
+use std::sync::{Arc, Mutex};
 use std::path::Path;
 
 use rusqlite::Connection;
@@ -49,4 +51,30 @@ pub fn push_stub(log: &mut dyn LogWrite, stream: &StreamId, head: Head) {
         log.append(stream, append, &RedactSecret).unwrap(),
         Appended::Committed(next)
     );
+}
+
+#[derive(Clone, Default)]
+struct Reports(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for Reports {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Runs `run`, returning what it reported through `tracing`.
+pub fn reported<T>(run: impl FnOnce() -> T) -> (T, String) {
+    let reports = Reports::default();
+    let writer = reports.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .finish();
+    let result = tracing::subscriber::with_default(subscriber, run);
+    let reports = String::from_utf8(reports.0.lock().unwrap().clone()).unwrap();
+    (result, reports)
 }
