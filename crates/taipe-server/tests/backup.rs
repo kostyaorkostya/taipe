@@ -119,6 +119,8 @@ async fn a_backup_of_a_serving_server_holds_the_registry_and_each_log_up_to_its_
     assert_eq!(*entries, logged(dir.path(), TOPIC, section.end.lsn));
     let printed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(printed["sections"], 1);
+    let said = String::from_utf8(output.stderr).unwrap();
+    assert!(!said.contains("lost entries"), "{said}");
 }
 
 fn wait_output(child: &mut Child) -> Output {
