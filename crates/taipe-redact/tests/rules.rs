@@ -30,7 +30,7 @@ fn whole(line: &str) -> Kept {
 fn redacted(rules: &RedactionRules, line: &str) -> Option<String> {
     match rules.redact(&whole(line))? {
         Kept::Whole(bytes) => Some(String::from_utf8(bytes.to_vec()).unwrap()),
-        Kept::Stub { .. } => panic!("a whole line came back as a stub"),
+        kept => panic!("a whole line came back as {kept:?}"),
     }
 }
 
@@ -45,7 +45,7 @@ fn stub(rules: &RedactionRules, prefix: &str, suffix: &str) -> Option<(String, S
             String::from_utf8(prefix.to_vec()).unwrap(),
             String::from_utf8(suffix.to_vec()).unwrap(),
         )),
-        Kept::Whole(_) => panic!("a stub came back whole"),
+        kept => panic!("a stub came back as {kept:?}"),
     }
 }
 

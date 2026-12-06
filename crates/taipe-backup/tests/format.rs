@@ -8,7 +8,7 @@ use taipe_core::index::Timestamp;
 use taipe_core::log::section::{self, Section};
 use taipe_core::log::{Digest, End, Harness, IdentityId, Kept, Lsn, StreamId, TopicId};
 use taipe_core::registry::{Audited, Change};
-use taipe_proto::backup::v1::{Record, record};
+use taipe_proto::backup::v1::{Record, entry, record};
 
 // Computed with Python's `blake3` package from docs/spec/backup.md, not with
 // this code: the keys, and the first chunk of a backup, which holds its
@@ -439,7 +439,11 @@ fn records_convert_to_the_core_types_and_back() {
     let mut odd = entry(4, 40);
     odd.stream = StreamId::new(IdentityId([7; 16]), vec![0xff, b'/', 0x80]);
     assert!(matches!(&odd.kept, Kept::Stub { chaining_values, .. } if chaining_values.len() == 64));
-    for entry in [entry(0, 10), odd] {
+    let mut lost = entry(1, 10);
+    lost.kept = Kept::Lost {
+        stored_digest: Digest::from_bytes([9; 32]),
+    };
+    for entry in [entry(0, 10), odd, lost.clone()] {
         assert_eq!(
             section::Entry::from_record(entry.clone().into_record()).unwrap(),
             entry
@@ -460,6 +464,9 @@ fn records_convert_to_the_core_types_and_back() {
     let mut short = entry(0, 10).into_record();
     short.digest = Bytes::from_static(&[1; 31]);
     assert!(section::Entry::from_record(short).is_err());
+    let mut lost_short = lost.into_record();
+    lost_short.kept = Some(entry::Kept::Lost(Bytes::from_static(&[1; 31])));
+    assert!(section::Entry::from_record(lost_short).is_err());
     let mut endless = section(1).into_record();
     endless.end = None;
     assert!(Section::from_record(endless).is_err());

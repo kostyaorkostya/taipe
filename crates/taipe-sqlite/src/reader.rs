@@ -116,7 +116,7 @@ mod tests {
     use taipe_core::log::backend::Commit;
     use taipe_core::log::conformance::{push, restart, stream};
     use taipe_core::log::{
-        Digest, End, Entry, EntryMeta, Head, LogRead, LogWrite, Lsn, ProblemKind, ReadLimit,
+        Digest, End, Entry, EntryMeta, Head, Kept, LogRead, LogWrite, Lsn, ProblemKind, ReadLimit,
         Report, Scrub, Stopped, StorageError, Stored, StreamId, TopicId, TopicProblem, TrainError,
         Trainable, Trained,
     };
@@ -271,6 +271,13 @@ mod tests {
     /// line) and generation 1 (one line, then a stub with two chaining
     /// values) after running `damage` on it.
     fn report_after(damage: &str) -> Report {
+        let (_dir, reader) = reader_after(damage);
+        reader.scrub().unwrap()
+    }
+
+    /// Returns a reader of the topic [`report_after`] scrubs, after running
+    /// `damage` on it.
+    fn reader_after(damage: &str) -> (TempDir, SqliteReader) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("topic.sqlite");
         let repetitive = br#"{"type":"user","cwd":"/home/a"}"#.repeat(64);
@@ -291,7 +298,8 @@ mod tests {
             .execute_batch(damage)
             .unwrap();
         drop(SqliteLog::open(&path).unwrap());
-        SqliteReader::open(&path).unwrap().scrub().unwrap()
+        let reader = SqliteReader::open(&path).unwrap();
+        (dir, reader)
     }
 
     fn scrub_after(damage: &str) -> Vec<ProblemKind> {
@@ -410,6 +418,23 @@ mod tests {
     }
 
     #[test]
+    fn an_entry_whose_bytes_do_not_decode_reads_as_lost() {
+        let (_dir, healthy) = reader_after("");
+        let (_dir, damaged) = reader_after(
+            "UPDATE entries SET bytes = x'28b52ffd00' WHERE generation = 0 AND seq = 2",
+        );
+        let mut expected = healthy.read(Lsn(0), ReadLimit::UNLIMITED).unwrap();
+        assert!(matches!(expected[2].kept, Kept::Whole(_)));
+        expected[2].kept = Kept::Lost {
+            stored_digest: expected[2].stored_digest,
+        };
+        assert_eq!(
+            damaged.read(Lsn(0), ReadLimit::UNLIMITED).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
     fn scrub_reports_a_frame_claiming_more_than_its_line() {
         let problems = scrub_after(
             "UPDATE entries SET bytes = x'28b52ffde00000000000200000010000'
@@ -497,10 +522,10 @@ mod tests {
     }
 
     #[test]
-    fn scrub_reports_a_damaged_dictionary_once_and_reading_with_it_fails() {
+    fn scrub_reports_a_damaged_dictionary_once_and_its_entries_read_as_lost() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("topic.sqlite");
-        log_with_dictionaries(&path);
+        let written = log_with_dictionaries(&path);
         Connection::open(&path)
             .unwrap()
             .execute(
@@ -515,8 +540,22 @@ mod tests {
         assert_eq!(report.problems, []);
         assert_eq!(report.topic_problems, [TopicProblem::Dictionary { id: 1 }]);
         assert_eq!(report.entries, 5);
-        assert!(reader.read(Lsn(2), ReadLimit::entries(1)).is_err());
-        assert_eq!(reader.read(Lsn(4), ReadLimit::entries(2)).unwrap().len(), 2);
+        let lost = |entry: &Entry| Entry {
+            kept: Kept::Lost {
+                stored_digest: entry.stored_digest,
+            },
+            ..entry.clone()
+        };
+        assert_eq!(
+            reader.read(Lsn(0), ReadLimit::UNLIMITED).unwrap(),
+            [
+                written[0].clone(),
+                lost(&written[1]),
+                lost(&written[2]),
+                written[3].clone(),
+                written[4].clone(),
+            ]
+        );
     }
 
     #[test]

@@ -68,6 +68,7 @@ impl Parser for Text {
                 let both = [&prefix[..], &suffix[..]].concat();
                 arena.alloc_str(std::str::from_utf8(&both).unwrap().trim_end())
             }
+            Kept::Lost { .. } => return,
         };
         if text.starts_with("meta") {
             return;

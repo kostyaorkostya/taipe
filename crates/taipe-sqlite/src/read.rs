@@ -351,15 +351,14 @@ impl LogDb {
                 row.digest("digest")?,
             );
             if row
-                .codec()?
-                .dictionary()
+                .get::<_, Option<DictionaryId>>("dictionary")?
                 .is_some_and(|id| damaged.contains(&id))
             {
                 check.undecoded(seq, offset, len, digest);
                 continue;
             }
-            match self.entry(row, &mut decoder) {
-                Ok(entry) => check.entry(&entry),
+            match self.kept(row, &mut decoder) {
+                Ok(kept) => check.entry(&Self::entry_keeping(row, kept)?),
                 Err(error) => check.unreadable(seq, offset, len, digest, error.to_string()),
             }
         }
@@ -411,21 +410,39 @@ impl LogDb {
         }
     }
 
+    /// Reads the entry of `row`, as lost if its bytes do not decode.
     fn entry(&self, row: &Row<'_>, decoder: &mut Decoder) -> rusqlite::Result<Entry> {
+        let kept = match self.kept(row, decoder) {
+            Ok(kept) => kept,
+            Err(_) => Kept::Lost {
+                stored_digest: row.digest("stored_digest")?,
+            },
+        };
+        Self::entry_keeping(row, kept)
+    }
+
+    /// Reads what the entry of `row` keeps, failing if its bytes do not
+    /// decode. A restore's lost entry has no bytes.
+    fn kept(&self, row: &Row<'_>, decoder: &mut Decoder) -> rusqlite::Result<Kept> {
         let bytes_column = row.as_ref().column_index("bytes")?;
+        let Some(stored) = row.get_ref(bytes_column)?.as_blob_or_null()? else {
+            return Ok(Kept::Lost {
+                stored_digest: row.digest("stored_digest")?,
+            });
+        };
         let len = row.get("len")?;
         let redacted_len: Option<u64> = row.get("redacted_len")?;
         let bytes = decoder
             .decode(
                 row.codec()?,
-                row.get_ref(bytes_column)?.as_blob()?,
+                stored,
                 redacted_len.unwrap_or(len),
                 |id| self.dictionary(id),
             )
             .map_err(|error| {
                 rusqlite::Error::FromSqlConversionFailure(bytes_column, Type::Blob, Box::new(error))
             })?;
-        let kept = match row.get::<_, Option<usize>>("suffix_len")? {
+        Ok(match row.get::<_, Option<usize>>("suffix_len")? {
             None => Kept::Whole(bytes),
             Some(suffix_len) => {
                 let split = bytes.len().checked_sub(suffix_len).ok_or_else(|| {
@@ -443,7 +460,11 @@ impl LogDb {
                         .map_or_else(Bytes::new, Bytes::from),
                 }
             }
-        };
+        })
+    }
+
+    fn entry_keeping(row: &Row<'_>, kept: Kept) -> rusqlite::Result<Entry> {
+        let redacted_len: Option<u64> = row.get("redacted_len")?;
         Ok(Entry {
             lsn: Lsn(row.get("lsn")?),
             stream: row.stream()?,
@@ -451,7 +472,7 @@ impl LogDb {
             generation: row.get("generation")?,
             seq: row.get("seq")?,
             offset: row.get("offset")?,
-            len,
+            len: row.get("len")?,
             digest: row.digest("digest")?,
             kept,
             redacted: redacted_len.is_some(),

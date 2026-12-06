@@ -8,6 +8,7 @@
 
 #![allow(clippy::missing_panics_doc, reason = "test cases assert")]
 
+use std::collections::HashSet;
 use std::ops::Range;
 
 use bytes::Bytes;
@@ -17,8 +18,8 @@ use super::section;
 use super::stub::{Cuts, ProofError, Stub};
 use super::{
     Append, AppendError, Appended, Corrupt, Digest, End, Entry, EntryMeta, Harness, Head,
-    IdentityId, Kept, Line, LogRead, LogWrite, Logs, Lsn, MemoryLog, PLACEHOLDER, ReadLimit,
-    Redact, Report, Scrub, Stopped, StorageError, Stored, StreamId, TopicId, TrainError, Trainable,
+    IdentityId, Kept, Line, LogRead, LogWrite, Logs, Lsn, MemoryLog, PLACEHOLDER, ProblemKind,
+    ReadLimit, Redact, Report, Scrub, Stopped, StorageError, Stored, StreamId, TopicId, TrainError, Trainable,
 };
 use crate::registry::OperationId;
 
@@ -79,6 +80,8 @@ macro_rules! log_conformance {
             a_second_stop_names_the_later_operation,
             a_section_restored_into_an_empty_log_reads_back_entry_for_entry,
             a_restore_in_several_batches_equals_one_in_one,
+            a_restored_lost_entry_keeps_its_place_and_both_chains,
+            a_lost_entry_that_skips_a_generation_is_not_restored,
             a_generation_that_skips_is_not_restored,
             a_stub_that_keeps_too_much_is_not_restored,
             a_redacted_stub_that_keeps_more_than_its_line_is_restored,
@@ -702,7 +705,7 @@ fn kept(line: &str, prefix: usize, suffix: usize) -> Kept {
 fn whole(entry: &Entry) -> Bytes {
     match &entry.kept {
         Kept::Whole(bytes) => bytes.clone(),
-        stub @ Kept::Stub { .. } => panic!("expected a whole line, got {stub:?}"),
+        kept => panic!("expected a whole line, got {kept:?}"),
     }
 }
 
@@ -888,6 +891,7 @@ fn redact_secret(kept: &Kept, placeholder: &[u8]) -> Option<Kept> {
                 chaining_values: chaining_values.clone(),
             })
         }
+        Kept::Lost { .. } => None,
     }
 }
 
@@ -1287,6 +1291,29 @@ pub fn section_of(log: &dyn LogRead) -> Vec<section::Entry> {
         .collect()
 }
 
+/// Returns `log` restored into a log of its topic with its entries at
+/// `lost` lost.
+#[must_use]
+pub fn losing(log: &MemoryLog, lost: &[Lsn]) -> MemoryLog {
+    let mut losing = MemoryLog::new(log.topic());
+    let section = section_of(log)
+        .into_iter()
+        .zip(1..)
+        .map(|(mut entry, lsn)| {
+            if lost.contains(&Lsn(lsn)) {
+                entry.kept = Kept::Lost {
+                    stored_digest: entry.kept.digest(),
+                };
+            }
+            entry
+        })
+        .collect();
+    losing
+        .restore(End::start(log.topic()), section)
+        .expect("restore");
+    losing
+}
+
 /// Returns `entries` with their topic chain linked again from `seed`.
 fn rechained(entries: Vec<Entry>, seed: Digest) -> Vec<Entry> {
     let mut chain = seed;
@@ -1342,6 +1369,75 @@ pub fn a_restore_in_several_batches_equals_one_in_one(log: &mut dyn Log) {
         end = restore(log, end, batch.to_vec());
     }
     assert_restored_from(log, &source);
+}
+
+/// Returns `entry` as lost, keeping only the digest of what it kept.
+fn lost(kept: &Kept) -> Kept {
+    Kept::Lost {
+        stored_digest: kept.digest(),
+    }
+}
+
+pub fn a_restored_lost_entry_keeps_its_place_and_both_chains(log: &mut dyn Log) {
+    let source = source();
+    let mut section = section_of(&source);
+    let losing = [1, 2, 3];
+    assert!(section[1].kept.trainable() > 0);
+    assert!(section[2].redacted && section[3].kept.is_stub());
+    for &at in &losing {
+        section[at].kept = lost(&section[at].kept);
+    }
+    let end = end_of(log);
+    restore(log, end, section);
+
+    let seed = topic_chain_at(log, Lsn(0)).expect("seed");
+    let mut expected = rechained(all(&source), seed);
+    for &at in &losing {
+        expected[at].kept = lost(&expected[at].kept);
+    }
+    let restored = all(log);
+    assert_eq!(restored, expected);
+    assert_eq!(rechained(restored.clone(), seed), restored);
+    for entry in &expected {
+        assert_eq!(head_of(log, &entry.stream), head_of(&source, &entry.stream));
+    }
+    let lost_trainable: u64 = losing
+        .iter()
+        .map(|&at| all(&source)[at].kept.trainable())
+        .sum();
+    assert_eq!(
+        trainable(log).bytes,
+        trainable(&source).bytes - lost_trainable
+    );
+    let report = log.scrub().expect("scrub");
+    let reported: Vec<(StreamId, u64)> = report
+        .problems
+        .into_iter()
+        .map(|problem| match problem.kind {
+            ProblemKind::Lost { seq } => (problem.stream, seq),
+            kind => panic!("expected only lost entries, got {kind:?}"),
+        })
+        .collect();
+    let expected_lost: Vec<(StreamId, u64)> = losing
+        .iter()
+        .map(|&at| (expected[at].stream.clone(), expected[at].seq))
+        .collect();
+    assert_eq!(
+        reported.iter().collect::<HashSet<_>>(),
+        expected_lost.iter().collect::<HashSet<_>>()
+    );
+    assert_eq!(reported.len(), losing.len());
+    assert_eq!(report.topic_problems, Vec::new());
+}
+
+pub fn a_lost_entry_that_skips_a_generation_is_not_restored(log: &mut dyn Log) {
+    let s = stream(1, "a");
+    let mut skipping = kept_whole(&s, 2, "two\n");
+    skipping.kept = lost(&skipping.kept);
+    assert!(matches!(
+        assert_not_restored(log, vec![kept_whole(&s, 0, "one\n"), skipping]),
+        section::RestoreError::Generation { generation: 2, .. }
+    ));
 }
 
 /// Returns a whole, unredacted entry of `stream` in `generation`.
@@ -1430,7 +1526,7 @@ fn stub_in(section: &mut [section::Entry]) -> (&mut bool, &mut Bytes) {
             Kept::Stub {
                 chaining_values, ..
             } => Some((&mut entry.redacted, chaining_values)),
-            Kept::Whole(_) => None,
+            Kept::Whole(_) | Kept::Lost { .. } => None,
         })
         .expect("the section holds a stub")
 }

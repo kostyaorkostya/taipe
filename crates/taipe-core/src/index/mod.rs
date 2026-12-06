@@ -898,8 +898,8 @@ mod tests {
 
     impl Parser for Raw {
         fn parse<'b>(&self, entry: &'b Entry, arena: &'b Bump, out: &mut Vec<DocRef<'b>>) {
-            out.push(match &entry.kept {
-                Kept::Whole(line) => DocRef {
+            out.extend(match &entry.kept {
+                Kept::Whole(line) => Some(DocRef {
                     id: DocId {
                         lsn: entry.lsn,
                         n: 0,
@@ -914,8 +914,11 @@ mod tests {
                     call: None,
                     text: DocRef::text_of(line, arena),
                     truncated: false,
-                },
-                Kept::Stub { prefix, suffix, .. } => DocRef::ends(entry, prefix, suffix, arena),
+                }),
+                Kept::Stub { prefix, suffix, .. } => {
+                    Some(DocRef::ends(entry, prefix, suffix, arena))
+                }
+                Kept::Lost { .. } => None,
             });
         }
     }

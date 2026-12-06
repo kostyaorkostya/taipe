@@ -127,6 +127,7 @@ impl Parser for ClaudeCode {
             Kept::Stub { prefix, suffix, .. } => {
                 out.push(DocRef::ends(entry, prefix, suffix, arena));
             }
+            Kept::Lost { .. } => {}
         }
     }
 }

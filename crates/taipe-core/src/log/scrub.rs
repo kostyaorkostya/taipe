@@ -49,6 +49,10 @@ pub struct Problem {
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum ProblemKind {
+    /// A lost entry a restore stored, which keeps no bytes to check.
+    Lost {
+        seq: u64,
+    },
     /// The stored bytes could not be decoded.
     Unreadable {
         seq: u64,
@@ -112,6 +116,7 @@ impl GenerationCheck {
             self.problem(ProblemKind::StoredDigest { seq });
         }
         match &entry.kept {
+            Kept::Lost { .. } => self.problem(ProblemKind::Lost { seq }),
             Kept::Stub {
                 chaining_values, ..
             } if entry.redacted && !chaining_values.is_empty() => {

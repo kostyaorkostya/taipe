@@ -173,7 +173,7 @@ fn whole(lines: &[Vec<u8>]) -> Vec<Line> {
 /// `originals`, by its digest.
 fn stored_line(entry: &Entry, originals: &HashMap<Digest, Line>) -> Line {
     match &entry.kept {
-        Kept::Stub { .. } => originals[&entry.digest].clone(),
+        Kept::Stub { .. } | Kept::Lost { .. } => originals[&entry.digest].clone(),
         Kept::Whole(bytes) => Line::Whole(bytes.clone()),
     }
 }

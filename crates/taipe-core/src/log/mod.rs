@@ -372,7 +372,7 @@ impl ReadLimit {
     /// bytes and a stub's chaining values.
     fn stored(kept: &Kept) -> u64 {
         match kept {
-            Kept::Whole(_) => kept.len(),
+            Kept::Whole(_) | Kept::Lost { .. } => kept.len(),
             Kept::Stub {
                 chaining_values, ..
             } => kept.len() + chaining_values.len() as u64,
@@ -505,7 +505,8 @@ pub enum Line {
     Stub(stub::Stub),
 }
 
-/// What the log keeps of a line: all of it, or a stub's first and last bytes.
+/// What the log keeps of a line: all of it, a stub's first and last bytes,
+/// or, for a lost entry, only the digest of what it kept.
 #[derive(Clone, PartialEq, Eq, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Kept {
@@ -517,6 +518,9 @@ pub enum Kept {
         /// its line's digest; empty when the entry is redacted.
         chaining_values: Bytes,
     },
+    Lost {
+        stored_digest: Digest,
+    },
 }
 
 impl Kept {
@@ -526,12 +530,13 @@ impl Kept {
     pub const TRAINABLE_PREFIX: u64 = 16 << 10;
 
     /// Returns what this entry adds to its log's trainable bytes: none for a
-    /// stub, whose line is too long to resemble the rest.
+    /// stub, whose line is too long to resemble the rest, nor for a lost
+    /// entry.
     #[must_use]
     pub fn trainable(&self) -> u64 {
         match self {
             Self::Whole(_) => self.len().min(Self::TRAINABLE_PREFIX),
-            Self::Stub { .. } => 0,
+            Self::Stub { .. } | Self::Lost { .. } => 0,
         }
     }
 
@@ -542,6 +547,7 @@ impl Kept {
         match self {
             Self::Whole(bytes) => bytes.len() as u64,
             Self::Stub { prefix, suffix, .. } => (prefix.len() + suffix.len()) as u64,
+            Self::Lost { .. } => 0,
         }
     }
 
@@ -557,7 +563,7 @@ impl Kept {
 
     /// Returns the server's digest of the kept bytes. A stub's covers where its
     /// prefix ends but not its chaining values, so moving bytes between
-    /// prefix and suffix changes it.
+    /// prefix and suffix changes it. A lost entry's is the one it kept.
     #[must_use]
     pub fn digest(&self) -> Digest {
         match self {
@@ -569,7 +575,13 @@ impl Kept {
                 hasher.update(suffix);
                 hasher.finalize().into()
             }
+            Self::Lost { stored_digest } => *stored_digest,
         }
+    }
+
+    #[must_use]
+    pub fn is_lost(&self) -> bool {
+        matches!(self, Self::Lost { .. })
     }
 }
 

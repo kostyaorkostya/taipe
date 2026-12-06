@@ -15,12 +15,16 @@ use taipe_core::registry::OperationId;
 use tracing::warn;
 
 use crate::checkpoint::{self, CheckpointMode, WalCheckpoint};
-use crate::codec::{DictionaryId, Encoder};
+use crate::codec::{Codec, DictionaryId, Encoder};
 use crate::error::Result;
 use crate::read::LogDb;
 use crate::sample::Sample;
 use crate::schema;
 use crate::sql::RowExt;
+
+/// An entry's `bytes`, before they are encoded, `suffix_len` and
+/// `chaining_values` columns.
+type Columns<'k> = (Option<Cow<'k, [u8]>>, Option<u64>, Option<&'k [u8]>);
 
 /// [`LogWrite`] and [`LogRead`] over one topic's SQLite database.
 pub struct SqliteLog {
@@ -470,7 +474,8 @@ impl<'c> Writer<'c> {
             };
             trainable += entry.kept.trainable();
             let (kept, suffix_len, chaining_values) = Self::columns(entry.kept);
-            let stored = encoder.encode(&kept)?;
+            let stored = kept.as_deref().map(|kept| encoder.encode(kept)).transpose()?;
+            let codec = stored.as_ref().map(|stored| stored.codec);
             insert.execute(named_params! {
                 ":lsn": entry.lsn.0,
                 ":topic_chain": entry.topic_chain.as_bytes(),
@@ -480,9 +485,9 @@ impl<'c> Writer<'c> {
                 ":offset": leaf.offset,
                 ":harness": harness,
                 ":digest": leaf.digest.as_bytes(),
-                ":codec": stored.codec,
-                ":dictionary": stored.codec.dictionary(),
-                ":bytes": stored.bytes.as_ref(),
+                ":codec": codec,
+                ":dictionary": codec.and_then(Codec::dictionary),
+                ":bytes": stored.as_ref().map(|stored| stored.bytes.as_ref()),
                 ":suffix_len": suffix_len,
                 ":redacted_len": leaf.redacted.then(|| entry.kept.len()),
                 ":chaining_values": chaining_values,
@@ -499,18 +504,19 @@ impl<'c> Writer<'c> {
 
     /// Returns what an entry's `bytes`, `suffix_len` and `chaining_values`
     /// columns hold of `kept`, before `bytes` is encoded.
-    fn columns(kept: &Kept) -> (Cow<'_, [u8]>, Option<u64>, Option<&[u8]>) {
+    fn columns(kept: &Kept) -> Columns<'_> {
         match kept {
-            Kept::Whole(bytes) => (Cow::Borrowed(bytes.as_ref()), None, None),
+            Kept::Whole(bytes) => (Some(Cow::Borrowed(bytes.as_ref())), None, None),
             Kept::Stub {
                 prefix,
                 suffix,
                 chaining_values,
             } => (
-                Cow::Owned([prefix.as_ref(), suffix.as_ref()].concat()),
+                Some(Cow::Owned([prefix.as_ref(), suffix.as_ref()].concat())),
                 Some(suffix.len() as u64),
                 (!chaining_values.is_empty()).then_some(chaining_values.as_ref()),
             ),
+            Kept::Lost { .. } => (None, None, None),
         }
     }
 
@@ -878,7 +884,7 @@ mod tests {
             .into_iter()
             .map(|entry| match entry.kept {
                 Kept::Whole(bytes) => bytes,
-                stub @ Kept::Stub { .. } => panic!("expected a whole line, got {stub:?}"),
+                kept => panic!("expected a whole line, got {kept:?}"),
             })
             .collect();
         assert_eq!(read, [repetitive, short]);

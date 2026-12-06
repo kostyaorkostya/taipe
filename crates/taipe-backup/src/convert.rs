@@ -34,6 +34,7 @@ impl Convert for section::Entry {
                 suffix,
                 chaining_values,
             }),
+            Kept::Lost { stored_digest } => entry::Kept::Lost(stored_digest.into_wire()),
         };
         backup::Entry {
             identity: self.stream.identity.0.into_wire(),
@@ -58,6 +59,9 @@ impl Convert for section::Entry {
                 prefix,
                 suffix,
                 chaining_values,
+            },
+            entry::Kept::Lost(stored_digest) => Kept::Lost {
+                stored_digest: Wire::from_wire(stored_digest)?,
             },
         };
         Ok(Self {

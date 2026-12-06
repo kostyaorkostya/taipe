@@ -128,6 +128,9 @@ impl PrintArgs {
                 }
                 json.insert("stub".into(), stub.into());
             }
+            Kept::Lost { stored_digest } => {
+                json.insert("lost".into(), hex::encode(stored_digest.as_bytes()).into());
+            }
         }
         json.insert("redacted".into(), redacted.into());
         json.into()

@@ -181,6 +181,7 @@ impl Redact for RedactionRules {
         match kept {
             Kept::Whole(line) => span::replace(line, self.matches(line)).map(Kept::Whole),
             Kept::Stub { prefix, suffix, .. } => self.redact_stub(prefix, suffix),
+            Kept::Lost { .. } => None,
         }
     }
 }

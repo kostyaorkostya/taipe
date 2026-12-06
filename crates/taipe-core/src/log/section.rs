@@ -10,7 +10,8 @@ use super::stub::{self, ProofError};
 use super::{Digest, End, Harness, Head, Kept, Stopped, StorageError, StreamId, TopicId};
 
 /// An entry as a backup holds it: its LSN, seq, offset, `stored_digest` and
-/// topic chain follow from its place in its section and the bytes it keeps.
+/// topic chain follow from its place in its section and the bytes it keeps,
+/// or, for a lost entry, the `stored_digest` it holds.
 #[derive(Clone, PartialEq, Eq, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Entry {
@@ -24,20 +25,22 @@ pub struct Entry {
 }
 
 impl Entry {
-    /// Returns the digest of the line an unredacted entry keeps.
-    fn line_digest(&self) -> Result<Digest, RestoreError> {
+    /// Returns the digest of the line an unredacted entry keeps, or `None`
+    /// for a lost entry, which keeps none.
+    fn line_digest(&self) -> Result<Option<Digest>, RestoreError> {
         match &self.kept {
-            Kept::Whole(bytes) => Ok(Digest::of(bytes)),
+            Kept::Whole(bytes) => Ok(Some(Digest::of(bytes))),
             Kept::Stub {
                 prefix,
                 suffix,
                 chaining_values,
-            } => stub::digest(self.len, prefix, suffix, chaining_values).map_err(|error| {
-                RestoreError::Unproven {
+            } => stub::digest(self.len, prefix, suffix, chaining_values)
+                .map(Some)
+                .map_err(|error| RestoreError::Unproven {
                     stream: self.stream.clone(),
                     error,
-                }
-            }),
+                }),
+            Kept::Lost { .. } => Ok(None),
         }
     }
 }
@@ -171,7 +174,10 @@ impl Fold {
                     stream: entry.stream.clone(),
                 });
             }
-        } else if entry.line_digest()? != entry.digest {
+        } else if entry
+            .line_digest()?
+            .is_some_and(|digest| digest != entry.digest)
+        {
             return Err(RestoreError::Altered {
                 stream: entry.stream.clone(),
             });

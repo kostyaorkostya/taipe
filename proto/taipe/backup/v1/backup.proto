@@ -55,6 +55,10 @@ message Entry {
     // The line, or what redaction left of it.
     bytes whole = 7;
     Stub stub = 8;
+    // The stored digest of a lost entry, 32 bytes: one whose kept bytes did
+    // not decode when the section was read, as docs/spec/log.md "Entries and
+    // LSNs" defines it.
+    bytes lost = 10;
   }
   bool redacted = 9;
 }
