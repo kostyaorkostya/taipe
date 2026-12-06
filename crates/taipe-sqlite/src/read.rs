@@ -102,11 +102,12 @@ impl LogDb {
         .optional()
     }
 
-    pub fn latest_dictionary(&self) -> Result<Option<(DictionaryId, Vec<u8>)>> {
+    pub fn latest_dictionary(&self) -> io::Result<Option<(DictionaryId, Vec<u8>)>> {
         let latest = self
             .conn
-            .prepare_cached("SELECT max(id) FROM dictionaries")?
-            .query_row([], |row| row.get::<_, Option<DictionaryId>>(0))?;
+            .prepare_cached("SELECT max(id) FROM dictionaries")
+            .and_then(|mut stmt| stmt.query_row([], |row| row.get::<_, Option<DictionaryId>>(0)))
+            .map_err(io::Error::other)?;
         latest.map(|id| Ok((id, self.dictionary(id)?))).transpose()
     }
 

@@ -3,6 +3,7 @@ use std::ops::Range;
 use std::path::Path;
 
 use std::collections::HashMap;
+use std::io;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, named_params};
 use taipe_core::log::backend::Commit;
@@ -76,11 +77,23 @@ impl SqliteLog {
 
     fn new(conn: Connection) -> Result<Self> {
         let db = LogDb::new(conn)?;
-        let mut encoder = Encoder::new()?;
-        if let Some((id, dictionary)) = db.latest_dictionary()? {
-            encoder.set_dictionary(id, &dictionary)?;
+        let mut log = Self {
+            db,
+            encoder: Encoder::new()?,
+        };
+        let loaded = log.db.latest_dictionary().and_then(|latest| match latest {
+            Some((id, dictionary)) => log.encoder.set_dictionary(id, &dictionary),
+            None => Ok(()),
+        });
+        if let Err(error) = loaded {
+            log.report_failed_load(&error);
         }
-        Ok(Self { db, encoder })
+        Ok(log)
+    }
+
+    fn report_failed_load(&self, error: &io::Error) {
+        let topic = tracing::field::debug(self.db.topic());
+        warn!(topic, %error, "cannot load the log's dictionary");
     }
 
     /// Copies committed pages from the WAL back into the database, returning
@@ -206,7 +219,7 @@ impl SqliteLog {
                 |row| row.get("id"),
             )?;
         if let Err(error) = self.encoder.set_dictionary(id, dictionary) {
-            warn!(%error, "the new dictionary could not be loaded; lines are stored without one");
+            self.report_failed_load(&error);
         }
         Ok(())
     }
@@ -540,7 +553,7 @@ mod tests {
     use crate::SqliteReader;
     use crate::codec::Codec;
     use crate::sql::RowExt;
-    use crate::testing::{RECORD, add_dictionary, dictionaries_used, kept, push_stub};
+    use crate::testing::{RECORD, add_dictionary, dictionaries_used, kept, push_stub, reported};
 
     fn in_memory() -> SqliteLog {
         SqliteLog::create_in_memory(TopicId([1; 16])).expect("open in-memory log")
@@ -806,7 +819,7 @@ mod tests {
     }
 
     #[test]
-    fn a_damaged_latest_dictionary_is_not_compressed_with() {
+    fn a_log_whose_latest_dictionary_is_damaged_opens_and_compresses_with_none() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("topic.sqlite");
         drop(SqliteLog::create(&path, TopicId([1; 16])).unwrap());
@@ -816,8 +829,22 @@ mod tests {
             .execute("UPDATE dictionaries SET bytes = zeroblob(64)", [])
             .unwrap();
 
-        let refused = SqliteLog::open(&path).err().unwrap();
-        assert!(refused.to_string().contains("digest"), "{refused}");
+        let (mut log, reports) = reported(|| SqliteLog::open(&path).unwrap());
+        assert_eq!(reports.lines().count(), 1, "{reports}");
+        assert!(reports.contains("WARN"), "{reports}");
+        assert!(reports.contains("cannot load the log's dictionary"), "{reports}");
+        assert!(reports.contains("does not match its digest"), "{reports}");
+        assert!(reports.contains(&format!("topic={:?}", TopicId([1; 16]))), "{reports}");
+
+        let line = [RECORD, b"\n"].concat().repeat(3);
+        push(&mut log, &stream(1, "a"), "claude-code", &[&line]);
+        let codec: Codec = log
+            .db
+            .conn()
+            .query_row("SELECT codec, dictionary FROM entries", [], |row| row.codec())
+            .unwrap();
+        assert_eq!(codec, Codec::Zstd(None));
+        assert_eq!(kept(&log), [Kept::Whole(Bytes::from(line))]);
     }
 
     #[test]
