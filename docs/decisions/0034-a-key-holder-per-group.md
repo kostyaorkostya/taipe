@@ -355,6 +355,6 @@ request. The invariants on vouchers hold for list vouchers too: a worker
 MACs an answer to a list only under a list voucher or a denial voucher
 that verifies under its group's voucher key, an id of a connection gets
 at most one of a voucher, a list voucher and a denial voucher, and no
-request of a connection whose lifetime has ended gets any of them. A list voucher
-expires within the show cap, so a page outlives a disallow or a
-revocation until then.
+request of a connection whose lifetime has ended gets any of them. A
+list voucher expires within the show cap, so a page outlives a disallow
+or a revocation until then.
