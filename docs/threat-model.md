@@ -91,10 +91,9 @@ past its handshake deadline
 Acts as one identity: on the topics it is allowed, with the capabilities
 each allowance gives, or on its write topic with `write`, and no others
 ([ADR 0001](decisions/0001-topic-is-the-isolation-unit.md),
-[ADR 0040](decisions/0040-a-query-names-its-topic-by-id.md)). An identity
-that writes reads nothing. A query request names its topic, and a denial
-of it does not tell whether that topic exists
-([spec/wire.md](spec/wire.md),
+[ADR 0040](decisions/0040-a-query-names-its-topic-by-id.md)). A query
+request names its topic, and a denial of it does not tell whether that
+topic exists ([spec/wire.md](spec/wire.md),
 [ADR 0040](decisions/0040-a-query-names-its-topic-by-id.md)). It cannot
 read another client's traffic. Every request is authorized again, so
 revoking the identity cuts off its open connections, but for requests
@@ -115,10 +114,10 @@ What a holder of `write` can do is append: it cannot remove or change
 entries, and a stale or replayed append cannot corrupt a stream
 ([spec/log.md](spec/log.md)). It can fill its write topic.
 
-A holder of `read` without `search` on a topic can still list its entries:
-`show` resolves an entry reference's prefix of any length, and answers
-an ambiguous one with some of the entries it names, so a few letters
-tried in turn reach every entry the index holds docs for
+A holder of `read` without `search` on a topic can still enumerate its
+entries: `show` resolves an entry reference's prefix of any length, and
+answers an ambiguous one with some of the entries it names, so a few
+letters tried in turn reach every entry the index holds docs for
 ([ADR 0037](decisions/0037-entry-references-are-prefixes-of-the-topic-chain.md)).
 
 ### Later leak of a static key
