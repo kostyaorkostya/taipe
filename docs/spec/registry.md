@@ -45,8 +45,9 @@ Terms are those of [GLOSSARY.md](../../GLOSSARY.md).
   full. It holds `list` or not, apart from any topic.
 - An identity may hold nothing that authorizes, once the topics it is
   allowed or its write topic are deleted, or after a disallow. It stays
-  live, and is refused at every listener (see Authorization) until an
-  allow gives it an access.
+  live, and its hello is refused (see Authorization): an identity without
+  a write topic until an allow gives it an access, a write identity until
+  it is revoked.
 - No capability manages the registry. Topics and identities are managed
   over the admin socket only, and whoever can open it may make every
   change ([ADR 0022](../decisions/0022-admin-is-a-unix-socket.md)).
@@ -66,14 +67,16 @@ refuse alike, and a refused change stores nothing. The changes and what
 | `DeleteTopic` | the topic is not deleted; the operation in progress does not archive or unarchive it |
 | `ArchiveTopic` | the topic is live |
 | `UnarchiveTopic` | the topic is archived |
-| `AddIdentity` | the name is valid; the registry never held the id or the key; the key does not have small order; no live identity has the name; it gives a write topic, or an allowance, `list` or both, and not a write topic with either; the allowance's capabilities are not empty; the write topic or the topic allowed is not deleted |
+| `AddIdentity` | the name is valid; the registry never held the id or the key; the key does not have small order; no live identity has the name; it gives a write topic, or allowances, `list` or both, and not a write topic with either; it gives at most `MAX_FIRST_ALLOWANCES` (256) allowances, each with capabilities not empty; the write topic and every topic allowed are not deleted |
 | `Allow` naming a topic | the identity is live; it has no write topic; the capabilities are not empty; the topic is not deleted |
 | `Allow` naming no topic | the identity is live; it has no write topic |
 | `Disallow` naming a topic | the identity is live; it holds an allowance of the topic |
 | `Disallow` naming no topic | the identity is live; it holds `list` |
 | `RevokeIdentity` | the identity is live |
 
-- `AddIdentity` gives at most one allowance; `Allow` gives the others.
+- `AddIdentity` gives at most `MAX_FIRST_ALLOWANCES` allowances, one per
+  topic, as one change; `Allow` gives any others. The bound is on the
+  change, not on the allowances an identity holds.
 - `Allow` naming a topic sets the identity's capabilities on it, in place
   of any it held there; naming no topic, it gives the identity `list`.
   `Disallow` naming a topic removes the identity's allowance of it;
@@ -82,7 +85,8 @@ refuse alike, and a refused change stores nothing. The changes and what
 - An archived topic may be allowed: it is denied until it is unarchived.
 - `DeleteTopic` marks the topic deleted and revokes no identity. The
   topic's allowances and its write identities stay recorded, and
-  authorize nothing.
+  authorize nothing. The admin socket names topics among those not
+  deleted, so it disallows no allowance of a deleted topic.
 - `ArchiveTopic` marks a topic archived and records the LSN and topic
   chain it names, at which the topic's log ended. `UnarchiveTopic` marks
   it live and keeps the recorded end as the end it was unarchived at. Each
@@ -195,6 +199,9 @@ named, and for `Write`, the identity's write topic, or denies:
 - a topic that is deleted or archived, and `Write` on a topic that the
   operation in progress archives.
 
+`authorize` takes no access for `list`: an identity holds `list` or not,
+and only admission checks it (below).
+
 Rules for its use
 ([ADR 0016](../decisions/0016-authorize-every-request-and-fail-closed.md)):
 
@@ -240,8 +247,7 @@ A topic exists when the registry holds it, and is deleted by the
 ([ADR 0014](../decisions/0014-deleted-topics-keep-their-row.md)):
 
 1. From the change's commit, the ACL servers deny every access to the
-   topic, and refuse the hello of an identity left holding none of the
-   accesses their listener serves. No identity is revoked.
+   topic ([Authorization](#authorization)). No identity is revoked.
 2. The ingest worker removes the topic's log. Once it has read the
    change it refuses the topic even while the log remains, and it removes
    what an unarchive staged for it.
@@ -273,8 +279,12 @@ commands, arguments and defaults are its `--help`
 beyond that:
 
 - Topics and identities are named by name, and an allowance's
-  capabilities are given as a comma-separated list of capability names.
-- No command gives `list` unless it is told to with `--list`.
+  capabilities are given beside its topic as a comma-separated list of
+  capability names.
+- `identity issue` and `identity grant` take a write topic, any number of
+  first allowances and `list`, each optional, and send what they are
+  given for the registry to admit or refuse.
+- No command gives `list` unless it is told to.
 - A command that succeeds prints its outcome as one line of JSON on
   standard output: the topic or identity it changed, or an array for a
   list. Ids and keys are in hex.
