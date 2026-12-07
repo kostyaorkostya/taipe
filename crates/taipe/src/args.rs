@@ -8,10 +8,11 @@ use std::path::PathBuf;
 
 use argh::{EarlyExit, FromArgs};
 use taipe_core::index::{HandlePrefix, Kind, PrefixError, RefPrefix, Timestamp};
+use taipe_core::log::TopicId;
 use taipe_core::search::{
     Collapse, Filter, Input, MAX_CONTEXT, MAX_LIMIT, Order, Query, SearchError,
 };
-use taipe_wire::query::{SearchArgs, ShowArgs};
+use taipe_wire::query::{ListArgs, SearchArgs, ShowArgs};
 
 use crate::Invocation;
 use crate::render::escape;
@@ -24,16 +25,18 @@ pub const DEFAULT_LIMIT: u16 = 20;
 /// Entries `show` gives on each side of the named one unless given.
 pub const DEFAULT_CONTEXT: u32 = 3;
 
-/// Searches and reads the session logs kept in a topic.
+/// Searches and reads the session logs kept in a topic, and lists the
+/// topics this identity may use.
 #[derive(FromArgs, Debug)]
 pub struct Args {
     /// the configuration file; $XDG_CONFIG_HOME/taipe/query.toml unless
     /// given
     #[argh(option)]
     pub config: Option<PathBuf>,
-    /// the id of the topic to read, as the admin CLI prints it
+    /// the id of the topic to read, as the admin CLI or topics prints it;
+    /// every command but topics needs it
     #[argh(option)]
-    pub topic: HexTopicId,
+    pub topic: Option<HexTopicId>,
     #[argh(subcommand)]
     pub command: Command,
 }
@@ -46,6 +49,7 @@ pub enum Command {
     Show(Show),
     Session(Session),
     Sessions(Sessions),
+    Topics(Topics),
 }
 
 /// Finds docs that hold every term, ignoring case, as `grep -F -i` would:
@@ -166,19 +170,53 @@ pub struct Sessions {
     pub json: bool,
 }
 
+/// Lists the topics this identity may use, a page at a time, each as its
+/// id, its capabilities and its name: `taipe topics`.
+#[derive(FromArgs, Clone, PartialEq, Debug)]
+#[argh(subcommand, name = "topics", help_triggers("-h", "--help"))]
+pub struct Topics {
+    /// the id after which the page starts, as a page's next command gives it
+    #[argh(option)]
+    pub after: Option<HexTopicId>,
+    /// print JSON
+    #[argh(switch)]
+    pub json: bool,
+}
+
+impl Topics {
+    /// Returns the words of the command that gives the page after the topic
+    /// `last`.
+    #[must_use]
+    pub fn next(&self, last: TopicId) -> Vec<String> {
+        let mut words = vec!["topics".to_owned()];
+        each(&mut words, "--after", [HexTopicId(last)]);
+        if self.json {
+            words.push("--json".to_owned());
+        }
+        words
+    }
+}
+
 /// What a command asks of the server, ready to send.
 #[derive(Debug, PartialEq)]
 #[allow(clippy::large_enum_variant, reason = "made once per run")]
 pub enum Request {
     Search {
+        topic: TopicId,
         args: SearchArgs,
         /// The command as the agent gave it.
         listing: Listing,
     },
     Show {
+        topic: TopicId,
         args: ShowArgs,
         /// The command as the agent gave it.
         show: Show,
+    },
+    Topics {
+        args: ListArgs,
+        /// The command as the agent gave it.
+        topics: Topics,
     },
 }
 
@@ -328,15 +366,44 @@ impl Command {
     /// # Errors
     ///
     /// Returns [`Usage`] for a command line past the core's caps, one that
-    /// gives a cursor with a time flag, or one that gives a value of the
-    /// wrong kind.
+    /// gives a cursor with a time flag, one that gives a value of the wrong
+    /// kind, and one that gives `--topic` to `topics` or none to another
+    /// command.
     pub fn request(self, now: jiff::Timestamp, invocation: &Invocation) -> Result<Request, Usage> {
+        let json = match &self {
+            Self::Search(search) => search.json,
+            Self::Show(show) => show.json,
+            Self::Session(session) => session.json,
+            Self::Sessions(sessions) => sessions.json,
+            Self::Topics(topics) => topics.json,
+        };
+        let topic = || {
+            invocation.topic.map(|topic| topic.0).ok_or_else(|| {
+                Usage(format!(
+                    "give the id of the topic to read with --topic, before the command; list \
+                     the topics this identity may use with: {}",
+                    invocation.command_as(&["topics"], json)
+                ))
+            })
+        };
         match self {
+            Self::Topics(topics) => {
+                if invocation.topic.is_some() {
+                    return Err(Usage(
+                        "topics lists every topic this identity may use, and takes no --topic"
+                            .to_owned(),
+                    ));
+                }
+                let args = ListArgs {
+                    after: topics.after.map(|after| after.0),
+                };
+                Ok(Request::Topics { args, topics })
+            }
             Self::Search(search) => {
                 let listing = Listing::Search(search.clone());
-                search.request(now, listing, invocation)
+                search.request(now, listing, topic()?, invocation)
             }
-            Self::Show(show) => show.request(invocation),
+            Self::Show(show) => show.request(topic()?, invocation),
             Self::Session(session) => {
                 let listing = Listing::Session(session.clone());
                 Search {
@@ -348,7 +415,7 @@ impl Command {
                     json: session.json,
                     ..Search::empty()
                 }
-                .request(now, listing, invocation)
+                .request(now, listing, topic()?, invocation)
             }
             Self::Sessions(sessions) => {
                 let listing = Listing::Sessions(sessions.clone());
@@ -362,7 +429,7 @@ impl Command {
                     json: sessions.json,
                     ..Search::empty()
                 }
-                .request(now, listing, invocation)
+                .request(now, listing, topic()?, invocation)
             }
         }
     }
@@ -447,6 +514,7 @@ impl Search {
         self,
         now: jiff::Timestamp,
         listing: Listing,
+        topic: TopicId,
         invocation: &Invocation,
     ) -> Result<Request, Usage> {
         let (terms, kinds) = (self.terms(), self.kinds());
@@ -494,6 +562,7 @@ impl Search {
         };
         query.check().map_err(usage)?;
         Ok(Request::Search {
+            topic,
             args: SearchArgs { query },
             listing,
         })
@@ -601,7 +670,7 @@ impl Show {
         words
     }
 
-    fn request(self, invocation: &Invocation) -> Result<Request, Usage> {
+    fn request(self, topic: TopicId, invocation: &Invocation) -> Result<Request, Usage> {
         let side = |given: Option<u32>| {
             let count = given.or(self.context).unwrap_or(DEFAULT_CONTEXT);
             if count > MAX_CONTEXT {
@@ -610,6 +679,7 @@ impl Show {
             Ok(count)
         };
         Ok(Request::Show {
+            topic,
             args: ShowArgs {
                 entry: self.entry(invocation)?.to_string(),
                 before: side(self.before)?,
@@ -644,6 +714,11 @@ pub fn parse(program: &str, args: &[&str]) -> Result<Args, EarlyExit> {
                 None => rest.lines().next(),
             });
         match (exit.status, command, unknown) {
+            (Err(()), Some(&"topics"), Some("--topic")) => EarlyExit {
+                output: "topics lists every topic this identity may use, and takes no --topic\n"
+                    .to_owned(),
+                status: Err(()),
+            },
             (Err(()), Some(_), Some("--topic")) if !topic_given => EarlyExit {
                 output: "--topic goes before the command, not after it\n".to_owned(),
                 status: Err(()),
@@ -676,7 +751,7 @@ mod tests {
         Invocation {
             program: "taipe".to_owned(),
             config: config.map(str::to_owned),
-            topic: TOPIC.parse().unwrap(),
+            topic: Some(TOPIC.parse().unwrap()),
         }
     }
 
@@ -698,8 +773,8 @@ mod tests {
 
     fn search(args: &[&str]) -> (Query, Vec<String>) {
         match request(args).unwrap() {
-            Request::Search { args, listing } => (args.query, listing.words()),
-            Request::Show { .. } => panic!("not a search"),
+            Request::Search { args, listing, .. } => (args.query, listing.words()),
+            Request::Show { .. } | Request::Topics { .. } => panic!("not a search"),
         }
     }
 
@@ -1091,7 +1166,7 @@ mod tests {
         let entry = "zyxwvuts";
         let shown = |args: &[&str]| match request(args).unwrap() {
             Request::Show { args, .. } => (args.before, args.after),
-            Request::Search { .. } => panic!("not a show"),
+            Request::Search { .. } | Request::Topics { .. } => panic!("not a show"),
         };
         assert_eq!(shown(&["show", entry]), (3, 3));
         assert_eq!(shown(&["show", entry, "-C", "5"]), (5, 5));
@@ -1103,7 +1178,7 @@ mod tests {
     fn show_sends_a_reference_of_any_length_in_lower_case() {
         let sent = |value: &str| match request(&["show", value]).unwrap() {
             Request::Show { args, .. } => args.entry,
-            Request::Search { .. } => panic!("not a show"),
+            Request::Search { .. } | Request::Topics { .. } => panic!("not a show"),
         };
         assert_eq!(sent("zyx"), "zyx");
         assert_eq!(sent("ZyXwVuTsR"), "zyxwvutsr");
@@ -1116,8 +1191,8 @@ mod tests {
     #[test]
     fn a_first_page_command_names_the_times_the_agent_gave() {
         let listing = |args: &[&str]| match request(args).unwrap() {
-            Request::Search { args, listing } => (args.query.filter.time, listing),
-            Request::Show { .. } => panic!("not a search"),
+            Request::Search { args, listing, .. } => (args.query.filter.time, listing),
+            Request::Show { .. } | Request::Topics { .. } => panic!("not a search"),
         };
         let (time, given) = listing(&["search", "error", "--since", "7d", "--until", "1h"]);
         let words = given.first_page();

@@ -1,5 +1,5 @@
-//! Pages and shown entries as an agent reads them: text by default, JSON on
-//! request. Their text is untrusted, so text output escapes whatever could
+//! Pages, shown entries and listed topics as an agent reads them: text by
+//! default, JSON on request. Their text is untrusted, so text output escapes whatever could
 //! steer a terminal or reorder what is shown.
 
 use std::borrow::Cow;
@@ -8,6 +8,7 @@ use std::io::{self, Write};
 
 use serde_json::{Map, Value};
 use taipe_core::index::{Kind, Printed, Timestamp};
+use taipe_core::registry::{Capabilities, TopicPage};
 use taipe_core::search::{Candidate, Hit, Input, MAX_CONTEXT, Page, Shown, ShownDoc, ShownEntry};
 
 use crate::Invocation;
@@ -478,6 +479,74 @@ impl Entries<'_> {
     }
 }
 
+/// A page of the topics the identity may use, with the command that gives
+/// the next one.
+pub struct Listed<'a> {
+    pub page: &'a TopicPage,
+    /// The command line that gives the next page.
+    pub next_command: Option<String>,
+}
+
+impl Listed<'_> {
+    pub fn text(&self, out: &mut impl Write) -> io::Result<()> {
+        for topic in &self.page.topics {
+            writeln!(
+                out,
+                "{} {} {}",
+                hex::encode(topic.id.0),
+                Self::capabilities(topic.capabilities),
+                Self::name(&topic.name)
+            )?;
+        }
+        if let Some(command) = &self.next_command {
+            writeln!(out, "-- next: {command}")?;
+        }
+        Ok(())
+    }
+
+    pub fn json(&self, out: &mut impl Write) -> io::Result<()> {
+        for topic in &self.page.topics {
+            Object::default()
+                .with("topic", Some(hex::encode(topic.id.0)))
+                .with("name", Some(topic.name.as_str()))
+                .flag("read", topic.capabilities.read)
+                .flag("search", topic.capabilities.search)
+                .write(out)?;
+        }
+        if let (Some(command), Some(last)) = (&self.next_command, self.page.topics.last()) {
+            Object::default()
+                .with("next", Some(command.as_str()))
+                .with("after", Some(hex::encode(last.id.0)))
+                .write(out)?;
+        }
+        Ok(())
+    }
+
+    /// Returns `capabilities` comma-separated, as the admin CLI takes them.
+    fn capabilities(capabilities: Capabilities) -> String {
+        let names = [("read", capabilities.read), ("search", capabilities.search)];
+        let held: Vec<&str> = names
+            .into_iter()
+            .filter_map(|(name, held)| held.then_some(name))
+            .collect();
+        held.join(",")
+    }
+
+    /// Returns `name` escaped as [`escape`] does, with tabs escaped too, so
+    /// that each topic stays one line of three fields.
+    fn name(name: &str) -> String {
+        name.chars()
+            .map(|c| {
+                if c == '\t' || is_hidden(c, false) {
+                    format!("\\u{{{:x}}}", u32::from(c))
+                } else {
+                    c.to_string()
+                }
+            })
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::ops::Range;
@@ -545,7 +614,7 @@ mod tests {
             Command::Search(search) => Listing::Search(search),
             Command::Session(session) => Listing::Session(session),
             Command::Sessions(sessions) => Listing::Sessions(sessions),
-            Command::Show(_) => panic!("not a listing"),
+            Command::Show(_) | Command::Topics(_) => panic!("not a listing"),
         }
     }
 
@@ -720,7 +789,7 @@ mod tests {
                 invocation: &Invocation {
                     program: "taipe".to_owned(),
                     config: Some("/etc/taipe/q.toml".to_owned()),
-                    topic: TOPIC.parse().unwrap(),
+                    topic: Some(TOPIC.parse().unwrap()),
                 },
             }
             .text(out)
@@ -994,7 +1063,7 @@ mod tests {
                 invocation: &Invocation {
                     program: "taipe".to_owned(),
                     config: Some("/etc/taipe/q.toml".to_owned()),
-                    topic: TOPIC.parse().unwrap(),
+                    topic: Some(TOPIC.parse().unwrap()),
                 },
             }
             .json(out)

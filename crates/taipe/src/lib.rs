@@ -1,5 +1,5 @@
 //! The query CLI: the agent's tool to search and read the session logs kept
-//! in a topic.
+//! in a topic, and to list the topics its identity may use.
 
 pub mod args;
 pub mod config;
@@ -20,12 +20,15 @@ use taipe_core::clock::Instant;
 use taipe_client::{ConnectError, Connection, Credential, Stream};
 use taipe_core::clock::Clock;
 use taipe_core::log::TopicId;
+use taipe_core::registry::TopicPage;
 use taipe_core::search::{Candidate, Input, Page, Shown};
 use taipe_wire::Random;
-use taipe_wire::query::{Event, Failure, QueryClient, Reason, SearchArgs, SendError, ShowArgs};
+use taipe_wire::query::{
+    Event, Failure, ListArgs, QueryClient, Reason, SearchArgs, SendError, ShowArgs,
+};
 
-use crate::args::{Listing, Request, Show};
-use crate::render::{Entries, Object, Results};
+use crate::args::{Listing, Request, Show, Topics};
+use crate::render::{Entries, Listed, Object, Results};
 
 /// How long connecting and the handshake may take.
 const CONNECT_WAIT: Duration = Duration::from_secs(10);
@@ -107,22 +110,24 @@ impl Dial for TcpDial {
 const TEST_TOPIC: &str = "00112233445566778899aabbccddeeff";
 
 /// How the CLI was run, so that the commands it prints run it the same way,
-/// on the same topic.
+/// on the same topic, if it was given one.
 pub struct Invocation {
     pub program: String,
     pub config: Option<String>,
-    pub topic: token::HexTopicId,
+    pub topic: Option<token::HexTopicId>,
 }
 
 impl Invocation {
     /// Returns the command line that runs the CLI with `words`.
     pub fn command<S: AsRef<str>>(&self, words: &[S]) -> String {
-        let topic = self.topic.to_string();
+        let topic = self.topic.map(|topic| topic.to_string());
         let mut all = vec![self.program.as_str()];
         if let Some(config) = &self.config {
             all.extend(["--config", config]);
         }
-        all.extend(["--topic", &topic]);
+        if let Some(topic) = &topic {
+            all.extend(["--topic", topic]);
+        }
         all.extend(words.iter().map(AsRef::as_ref));
         shell::command(&all)
     }
@@ -340,11 +345,16 @@ pub fn execute(
     let json = match &request {
         Request::Search { listing, .. } => listing.json(),
         Request::Show { show, .. } => show.json,
+        Request::Topics { topics, .. } => topics.json,
     };
     let written = match request {
-        Request::Search { args, listing } => {
+        Request::Search {
+            topic,
+            args,
+            listing,
+        } => {
             let searching = Searching {
-                topic: invocation.topic.0,
+                topic,
                 args: &args,
                 listing: &listing,
             };
@@ -369,9 +379,9 @@ pub fn execute(
                 }
             })
         }
-        Request::Show { args, show } => {
+        Request::Show { topic, args, show } => {
             let showing = Showing {
-                topic: invocation.topic.0,
+                topic,
                 args: &args,
                 show: &show,
             };
@@ -384,6 +394,28 @@ pub fn execute(
                     entries.json(out)
                 } else {
                     entries.text(out)
+                }
+            })
+        }
+        Request::Topics { args, topics } => {
+            let listing = ListingTopics {
+                args,
+                topics: &topics,
+            };
+            ask(dial, &listing, invocation).map(|page| {
+                let next_command = page
+                    .topics
+                    .last()
+                    .filter(|_| page.more)
+                    .map(|last| invocation.command(&topics.next(last.id)));
+                let listed = Listed {
+                    page: &page,
+                    next_command,
+                };
+                if json {
+                    listed.json(out)
+                } else {
+                    listed.text(out)
                 }
             })
         }
@@ -424,8 +456,19 @@ trait Ask {
     /// `candidate` in place of its `input`.
     fn offer(&self, input: Input, candidate: &Candidate, invocation: &Invocation) -> String;
 
-    /// Returns the command a search comes from, or `None` for a show.
+    /// Returns the command a search comes from, or `None` for a show or a
+    /// list.
     fn listing(&self) -> Option<&Listing>;
+
+    /// Says what to do once the request is denied.
+    fn denied(&self) -> &'static str {
+        "denied: this identity is revoked, or may not do this on the topic --topic names; check \
+         --topic, or report it to the operator"
+    }
+
+    /// Says what to do once the request ran past its budget: not for a page
+    /// past the first, which its listing says.
+    fn late(&self) -> String;
 }
 
 /// A search of `topic`, and the command the agent gave for it.
@@ -481,6 +524,10 @@ impl Ask for Searching<'_> {
     fn listing(&self) -> Option<&Listing> {
         Some(self.listing)
     }
+
+    fn late(&self) -> String {
+        self.listing.first_page_past_budget()
+    }
 }
 
 /// A show in `topic`, and the command the agent gave for it.
@@ -514,6 +561,52 @@ impl Ask for Showing<'_> {
 
     fn listing(&self) -> Option<&Listing> {
         None
+    }
+
+    fn late(&self) -> String {
+        "the server did not show the entry in time; try again".to_owned()
+    }
+}
+
+/// A list of the topics the identity may use, and the command the agent
+/// gave for it.
+struct ListingTopics<'a> {
+    args: ListArgs,
+    topics: &'a Topics,
+}
+
+impl Ask for ListingTopics<'_> {
+    type Answer = TopicPage;
+
+    fn send(&self, client: &mut QueryClient) -> Result<u64, SendError> {
+        client.list(self.args)
+    }
+
+    fn take(event: Event) -> Result<Result<Self::Answer, Failure>, Event> {
+        match event {
+            Event::List { answer, .. } => Ok(answer),
+            other => Err(other),
+        }
+    }
+
+    fn given(&self, _: Input) -> Option<String> {
+        None
+    }
+
+    fn offer(&self, _: Input, _: &Candidate, invocation: &Invocation) -> String {
+        invocation.command_as(&["topics"], self.topics.json)
+    }
+
+    fn listing(&self) -> Option<&Listing> {
+        None
+    }
+
+    fn denied(&self) -> &'static str {
+        "denied: this identity is revoked or does not hold list; report it to the operator"
+    }
+
+    fn late(&self) -> String {
+        "the server did not list the topics in time; try again".to_owned()
     }
 }
 
@@ -618,13 +711,8 @@ fn failure_message(failure: &Failure, request: &impl Ask, invocation: &Invocatio
             later.stale_cursor(invocation)
         }
         Failure::Deadline if let Some(later) = later => later.later_page_past_budget(),
-        Failure::Deadline => request.listing().map_or_else(
-            || "the server did not show the entry in time; try again".to_owned(),
-            Listing::first_page_past_budget,
-        ),
-        Failure::Denied => "denied: this identity is revoked, or may not do this on the topic \
-                            --topic names; check --topic, or report it to the operator"
-            .to_owned(),
+        Failure::Deadline => request.late(),
+        Failure::Denied => request.denied().to_owned(),
         Failure::Unavailable => {
             "the server cannot reach its storage, is restarting, or the topic has no log; try again \
              shortly, and report it to the operator if it lasts"

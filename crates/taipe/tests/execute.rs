@@ -17,7 +17,7 @@ use taipe_client::testing::{self, Request, Server};
 use taipe_client::{ConnectError, Connection, Credential};
 use taipe_core::index::{Kind, Printed, Timestamp};
 use taipe_core::log::{Digest, TopicId};
-use taipe_core::registry::PublicKey;
+use taipe_core::registry::{Capabilities, ListedTopic, PublicKey, TopicPage};
 use taipe_core::search::{
     Candidate, Hit, Input, Page, SealedCursor, Shown, ShownDoc, ShownEntry, Snippet,
 };
@@ -27,7 +27,9 @@ use taipe_proto::query::v1::{
 use taipe_wire::auth::{ConnectionId, ConnectionKeyRoot, ResponseKey};
 use taipe_wire::message::{write_encoded, write_message};
 use taipe_wire::noise::{ServerKey, Transport};
-use taipe_wire::query::{self as wire, Failure, Limits, QueryServer, Reason, SearchArgs, ShowArgs};
+use taipe_wire::query::{
+    self as wire, Failure, Limits, ListArgs, QueryServer, Reason, SearchArgs, ShowArgs,
+};
 use zeroize::Zeroizing;
 
 const SERVER: [u8; 32] = [42; 32];
@@ -47,6 +49,8 @@ enum Script {
     Search(Result<Page, Failure>),
     /// Answers a show.
     Show(Result<Shown, Failure>),
+    /// Answers a list.
+    List(Result<TopicPage, Failure>),
     /// Reads the request, then sends these bytes as the server's messages,
     /// and closes the connection.
     Raw(Vec<u8>),
@@ -60,6 +64,7 @@ enum Script {
 enum Seen {
     Search(TopicId, Box<SearchArgs>),
     Show(TopicId, ShowArgs),
+    List(ListArgs),
     /// Whether the CLI still waited for the server's `End` after its own.
     Waited(bool),
 }
@@ -168,6 +173,10 @@ fn serve(mut stream: UnixStream, script: &Script, read: &Mutex<Vec<Seen>>) {
         (Request::Show { topic, show, reply }, Script::Show(answer)) => {
             read.lock().unwrap().push(Seen::Show(topic, show));
             reply.show(queries, answer.clone());
+        }
+        (Request::List { list, reply }, Script::List(answer)) => {
+            read.lock().unwrap().push(Seen::List(list));
+            reply.list(queries, answer.clone());
         }
         (request, _) => panic!("unscripted {request:?}"),
     });
@@ -331,13 +340,18 @@ struct Ran {
 /// Runs the CLI with `args`, after `--topic` and [`TOPIC`] unless they
 /// start with `--topic`.
 fn run(fake: &mut Fake, args: &[&str]) -> Ran {
-    let (mut out, mut err) = (Vec::new(), Vec::new());
     let mut all = Vec::new();
     if args.first() != Some(&"--topic") {
         all.extend(["--topic", TOPIC]);
     }
     all.extend(args);
-    let request = parse("taipe", &all)
+    run_as_given(fake, &all)
+}
+
+/// Runs the CLI with `args` as they are.
+fn run_as_given(fake: &mut Fake, args: &[&str]) -> Ran {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let request = parse("taipe", args)
         .map_err(|exit| exit.output)
         .and_then(|parsed| {
             let invocation = Invocation {
@@ -488,9 +502,9 @@ fn each_request_names_the_topic_given_and_each_command_printed_names_it_too() {
 #[test]
 fn a_command_without_a_topic_or_with_one_that_is_no_topic_id_is_refused() {
     let mut fake = Fake::new([]);
-    let missing = taipe::args::parse("taipe", &["search", "refused"]).unwrap_err();
-    assert!(missing.status.is_err());
-    assert!(missing.output.contains("--topic"), "{}", missing.output);
+    let missing = run_as_given(&mut fake, &["search", "refused"]);
+    assert_eq!(missing.code, ExitCode::from(2));
+    assert!(missing.err.contains("--topic"), "{}", missing.err);
     let short = run(&mut fake, &["--topic", "0011", "search", "refused"]);
     assert_eq!(short.code, ExitCode::from(2));
     assert!(
@@ -1620,5 +1634,173 @@ fn a_show_past_its_deadline_is_told_to_try_again_in_text_and_json() {
             "refused": "deadline",
             "message": "the server did not show the entry in time; try again",
         })
+    );
+}
+
+/// Returns topics `from` to `to`, each named `name` and its number and
+/// allowed `read`, and `search` too on even ones.
+fn listed(from: u8, to: u8) -> Vec<ListedTopic> {
+    (from..=to)
+        .map(|n| ListedTopic {
+            id: TopicId([n; 16]),
+            name: format!("name {n}"),
+            capabilities: Capabilities {
+                read: true,
+                search: n % 2 == 0,
+            },
+        })
+        .collect()
+}
+
+#[test]
+fn topics_prints_each_topic_and_pages_on_with_the_command_it_prints() {
+    let mut fake = Fake::new([
+        Script::List(Ok(TopicPage {
+            topics: listed(1, 2),
+            more: true,
+        })),
+        Script::List(Ok(TopicPage {
+            topics: listed(3, 3),
+            more: false,
+        })),
+    ]);
+    let first = run_as_given(&mut fake, &["topics"]);
+    assert_eq!(first.code, ExitCode::SUCCESS, "{}", first.err);
+    let second_id = hex::encode([2; 16]);
+    assert_eq!(
+        first.out,
+        format!(
+            "{} read name 1\n{second_id} read,search name 2\n-- next: taipe topics --after \
+             {second_id}\n",
+            hex::encode([1; 16])
+        )
+    );
+    let next = first.out.lines().last().unwrap();
+    let words: Vec<&str> = next.strip_prefix("-- next: ").unwrap().split(' ').collect();
+    let second = run_as_given(&mut fake, &words[1..]);
+    assert_eq!(second.code, ExitCode::SUCCESS, "{}", second.err);
+    assert_eq!(
+        second.out,
+        format!("{} read name 3\n", hex::encode([3; 16]))
+    );
+    let read = fake.read();
+    let [Seen::List(first), Seen::List(second)] = &read[..] else {
+        panic!("{read:?}");
+    };
+    assert_eq!((first.after, second.after), (None, Some(TopicId([2; 16]))));
+}
+
+#[test]
+fn topics_under_json_prints_a_record_per_topic_then_the_next_page() {
+    let mut fake = Fake::new([
+        Script::List(Ok(TopicPage {
+            topics: listed(1, 2),
+            more: true,
+        })),
+        Script::List(Ok(TopicPage::default())),
+    ]);
+    let ran = run_as_given(&mut fake, &["topics", "--json"]);
+    assert_eq!(ran.code, ExitCode::SUCCESS, "{}", ran.err);
+    let lines: Vec<serde_json::Value> = ran
+        .out
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let (first, second) = (hex::encode([1; 16]), hex::encode([2; 16]));
+    assert_eq!(
+        lines,
+        [
+            serde_json::json!({"topic": first, "name": "name 1", "read": true}),
+            serde_json::json!({"topic": second, "name": "name 2", "read": true, "search": true}),
+            serde_json::json!({
+                "next": format!("taipe topics --after {second} --json"),
+                "after": second,
+            }),
+        ]
+    );
+    let empty = run_as_given(&mut fake, &["topics", "--json"]);
+    assert_eq!(empty.code, ExitCode::SUCCESS, "{}", empty.err);
+    assert_eq!(empty.out, "");
+}
+
+#[test]
+fn a_topic_name_prints_on_its_own_line_with_every_control_character_escaped() {
+    let topic = ListedTopic {
+        id: TopicId([1; 16]),
+        name: "a\nb\tc\u{1b}[31md\u{202e}".to_owned(),
+        capabilities: Capabilities::READ,
+    };
+    let mut fake = Fake::new([Script::List(Ok(TopicPage {
+        topics: vec![topic],
+        more: false,
+    }))]);
+    let ran = run_as_given(&mut fake, &["topics"]);
+    assert_eq!(ran.code, ExitCode::SUCCESS, "{}", ran.err);
+    assert_eq!(
+        ran.out,
+        format!(
+            "{} read a\\u{{a}}b\\u{{9}}c\\u{{1b}}[31md\\u{{202e}}\n",
+            hex::encode([1; 16])
+        )
+    );
+}
+
+#[test]
+fn topics_takes_no_topic_and_every_other_command_needs_one() {
+    let mut fake = Fake::new([]);
+    for args in [
+        &["--topic", TOPIC, "topics"][..],
+        &["topics", "--topic", TOPIC][..],
+    ] {
+        let ran = run_as_given(&mut fake, args);
+        assert_eq!(ran.code, ExitCode::from(2), "{args:?}");
+        assert_eq!(
+            ran.err.trim_end(),
+            "topics lists every topic this identity may use, and takes no --topic",
+            "{args:?}"
+        );
+    }
+    for (args, listed) in [
+        (&["search", "refused"][..], "taipe topics"),
+        (&["sessions", "--json"][..], "taipe topics --json"),
+        (&["show", "zyxw"][..], "taipe topics"),
+    ] {
+        let ran = run_as_given(&mut fake, args);
+        assert_eq!(ran.code, ExitCode::from(2), "{args:?}");
+        assert_eq!(
+            ran.err,
+            format!(
+                "give the id of the topic to read with --topic, before the command; list the \
+                 topics this identity may use with: {listed}"
+            ),
+            "{args:?}"
+        );
+    }
+    let after = run_as_given(&mut fake, &["topics", "--after", "0011"]);
+    assert_eq!(after.code, ExitCode::from(2));
+    assert!(
+        after.err.contains("`0011` is not a topic id"),
+        "{}",
+        after.err
+    );
+}
+
+#[test]
+fn a_denied_or_late_topics_says_what_fits_a_list() {
+    let mut fake = Fake::new([
+        Script::List(Err(Failure::Denied)),
+        Script::Raw(failed(failure::Reason::Deadline)),
+    ]);
+    let denied = run_as_given(&mut fake, &["topics"]);
+    assert_eq!(denied.code, ExitCode::FAILURE);
+    assert_eq!(
+        denied.err,
+        "denied: this identity is revoked or does not hold list; report it to the operator\n"
+    );
+    let late = run_as_given(&mut fake, &["topics"]);
+    assert_eq!(late.code, ExitCode::FAILURE);
+    assert_eq!(
+        late.err,
+        "the server did not list the topics in time; try again\n"
     );
 }
