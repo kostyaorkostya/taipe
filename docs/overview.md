@@ -77,8 +77,8 @@ In the order an attacker reaches them ([threat-model.md](threat-model.md)):
 - A front: parses what a client sends, holds only the server's public
   keys and opens no database. Its worker runs only requests their client
   MAC'd and the ACL server vouched for, takes the identity and topic
-  from the voucher, and MACs each answer but those that leave a
-  request's outcome unknown.
+  from the voucher and a list's page from the list voucher, and MACs
+  each answer but those that leave a request's outcome unknown.
 - An ACL server: reads the control database and nothing else, and admits
   a hello only by the ticket its key holder minted.
 - A key holder: holds the server's private keys and decrypts hellos,
@@ -120,8 +120,9 @@ Topics and identities:
   ([spec/registry.md](spec/registry.md),
   [ADR 0013](decisions/0013-registry-is-a-fold-over-audited-changes.md)).
 - Every request on a network listener is authorized, and a worker runs it
-  only under its ACL server's voucher and its client's MAC; a registry
-  that cannot be read denies
+  only under its ACL server's voucher and its client's MAC, taking a
+  list's page from the list voucher; a registry that cannot be read
+  denies
   ([spec/registry.md](spec/registry.md),
   [ADR 0016](decisions/0016-authorize-every-request-and-fail-closed.md),
   [ADR 0034](decisions/0034-a-key-holder-per-group.md)).
