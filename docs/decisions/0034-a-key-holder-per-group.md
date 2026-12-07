@@ -348,10 +348,12 @@ voucher, the client's MAC included, and answers with the page
 ([ADR 0040](0040-a-query-names-its-topic-by-id.md)). The ACL server,
 alone, can thus also make up the page that answers a client's list
 request; beside that page, it still forges only the denials and
-fencings above. The invariants on vouchers hold for list vouchers too: a
-worker MACs an answer to a list only under a list voucher or a denial
-voucher that verifies under its group's voucher key, no id of a
-connection gets more than one voucher, list voucher or denial voucher,
-and no request of a connection whose lifetime has ended gets any of
-them. A list voucher expires within the show cap, so a page outlives a
+fencings above. A front can make up a list request on a connection
+whose identity holds `list` and read, from the list voucher its ACL
+server answers, the page it carries, though the worker answers no such
+request. The invariants on vouchers hold for list vouchers too: a worker
+MACs an answer to a list only under a list voucher or a denial voucher
+that verifies under its group's voucher key, no id of a connection gets
+more than one voucher, list voucher or denial voucher, and no request of
+a connection whose lifetime has ended gets any of them. A list voucher expires within the show cap, so a page outlives a
 disallow or a revocation until then.

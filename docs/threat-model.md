@@ -179,9 +179,10 @@ worker MACs under the connection's response key, which no front holds
 either, every answer a client acts on that does not leave a request's
 outcome unknown, and a client acts on no answer without its MAC but a
 few that leave the outcome unknown, such as busy
-([spec/wire.md](spec/wire.md)). A compromised front therefore cannot make
-up a request or alter one, act as an identity that has not connected, or
-reach a topic or capability the identity lacks. For a search or a show,
+([spec/wire.md](spec/wire.md)). A compromised front therefore cannot have
+the worker run or answer a request it makes up, alter a request, act as
+an identity that has not connected, or reach a topic or capability the
+identity lacks. For a search or a show,
 naming its ACL server another topic than its client named, or none when
 its client named one, gets it no answer the worker MACs; for a head or
 an append, the ACL server vouches only for the identity's write topic
