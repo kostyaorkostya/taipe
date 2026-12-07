@@ -2193,7 +2193,26 @@ fn a_malformed_list_is_denied_naming_no_topic_once_the_registry_is_read() {
             Err(Unvouched::Denied),
             "{id}"
         );
+        assert_eq!(
+            authorize_list(&mut server, connection, id, &list_bytes(id, &[], &[])),
+            Err(Unvouched::Refused),
+            "{id}"
+        );
+        assert_eq!(
+            authorize(
+                &mut server,
+                &request(connection, Method::Search, id.try_into().unwrap())
+            ),
+            Err(Unvouched::Refused),
+            "{id}"
+        );
     }
+    let unrecorded = ConnectionId([99; ConnectionId::LEN]);
+    let bytes = list_bytes(5, &[1; 3], &[]);
+    assert_eq!(
+        authorize_list(&mut server, unrecorded, 5, &bytes),
+        Err(Unvouched::Refused)
+    );
     failing.set(true);
     let bytes = list_bytes(4, &[1; 3], &[]);
     assert_eq!(
