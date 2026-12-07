@@ -630,7 +630,9 @@ impl Show {
 pub fn parse(program: &str, args: &[&str]) -> Result<Args, EarlyExit> {
     Args::from_args(&[program], args).map_err(|exit| {
         let mut rest = args;
-        while let ["--config" | "--topic", _, after @ ..] = rest {
+        let mut topic_given = false;
+        while let [option @ ("--config" | "--topic"), _, after @ ..] = rest {
+            topic_given |= *option == "--topic";
             rest = after;
         }
         let command = rest.first();
@@ -642,10 +644,8 @@ pub fn parse(program: &str, args: &[&str]) -> Result<Args, EarlyExit> {
                 None => rest.lines().next(),
             });
         match (exit.status, command, unknown) {
-            (Err(()), Some(command), Some("--topic")) => EarlyExit {
-                output: format!(
-                    "--topic goes before the command: {program} --topic ID {command} ...\n"
-                ),
+            (Err(()), Some(_), Some("--topic")) if !topic_given => EarlyExit {
+                output: "--topic goes before the command, not after it\n".to_owned(),
                 status: Err(()),
             },
             (Err(()), Some(&"search"), Some(unknown)) if unknown.starts_with('-') => EarlyExit {
@@ -1022,14 +1022,19 @@ mod tests {
             &["session", "x"],
             &["sessions"],
         ] {
-            let command = words[0];
             let exit = parse("taipe", &[words, &["--topic", TOPIC]].concat()).unwrap_err();
             assert!(exit.status.is_err());
             assert_eq!(
                 exit.output,
-                format!("--topic goes before the command: taipe --topic ID {command} ...\n")
+                "--topic goes before the command, not after it\n"
             );
         }
+        let exit = parsed(&["search", "--topic"]).unwrap_err();
+        assert_eq!(
+            exit.output,
+            "\"--topic\" is not an option; to search for it, write -e --topic or put it after \
+             --\n"
+        );
     }
 
     #[test]
