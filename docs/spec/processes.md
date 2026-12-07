@@ -633,11 +633,12 @@ voucher. The worker runs the request only if, checked in this order:
 - An answer that [wire.md](wire.md) has followed by a `Mac` reaches the
   client as the worker made it, with the worker's `Mac` under the
   connection's response key.
-- A request whose voucher expired is answered `UNAVAILABLE`.
+- A request whose voucher or list voucher expired is answered
+  `UNAVAILABLE`.
 - The worker rejects a request that fails any other check.
-- It reports at debug level an expired voucher and a client's `Mac` that
-  does not verify, which a client can cause through an honest front; every
-  other failed check it reports as an error.
+- It reports at debug level an expired voucher or list voucher and a
+  client's `Mac` that does not verify, which a client can cause through
+  an honest front; every other failed check it reports as an error.
 - The query worker answers `INVALID` itself, and bounds a search's time
   by its voucher ([search.md](search.md)).
 - The ingest worker answers `DENIED` itself to a request whose topic is
