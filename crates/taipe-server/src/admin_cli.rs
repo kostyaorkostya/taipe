@@ -492,8 +492,10 @@ impl IdentityCommand {
         Ok(())
     }
 
-    /// Returns the request the command makes, the first page of identities
-    /// for a list, once its arguments are checked.
+    /// Returns the request the command makes, once its arguments are
+    /// checked. For a list it returns the request of the first page, which
+    /// only marks the list for [`Self::carry_out`]: [`Self::list`] asks for
+    /// every page itself.
     ///
     /// # Errors
     ///
