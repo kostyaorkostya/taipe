@@ -261,8 +261,7 @@ page depends only on `after` and on the topics `authorize` grants the
 identity `read` or `search` on, with their names and capabilities, and
 tells nothing of a topic it denies.
 The ACL server builds the page from the registry it checks `list`
-against, under the rules of Authorization
-([processes.md](processes.md#authorizing-a-request)).
+against, under the rules of Authorization above.
 
 ## Deleting a topic
 
