@@ -535,15 +535,7 @@ impl Listed<'_> {
     /// Returns `name` escaped as [`escape`] does, with tabs escaped too, so
     /// that each topic stays one line of three fields.
     fn name(name: &str) -> String {
-        name.chars()
-            .map(|c| {
-                if c == '\t' || is_hidden(c, false) {
-                    format!("\\u{{{:x}}}", u32::from(c))
-                } else {
-                    c.to_string()
-                }
-            })
-            .collect()
+        escape(name, false).replace('\t', "\\u{9}")
     }
 }
 
