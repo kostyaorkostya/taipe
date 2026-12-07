@@ -185,7 +185,7 @@ pub struct Topics {
 
 impl Topics {
     /// What a command line that gives `topics` a `--topic` is told.
-    pub const NO_TOPIC: &str =
+    pub const TAKES_NO_TOPIC: &str =
         "topics lists every topic this identity may use, and takes no --topic";
 
     /// Returns the words of the command that gives the page after the topic
@@ -393,7 +393,7 @@ impl Command {
         match self {
             Self::Topics(topics) => {
                 if invocation.topic.is_some() {
-                    return Err(Usage(Topics::NO_TOPIC.to_owned()));
+                    return Err(Usage(Topics::TAKES_NO_TOPIC.to_owned()));
                 }
                 let args = ListArgs {
                     after: topics.after.map(|after| after.0),
@@ -716,7 +716,7 @@ pub fn parse(program: &str, args: &[&str]) -> Result<Args, EarlyExit> {
             });
         match (exit.status, command, unknown) {
             (Err(()), Some(&"topics"), Some("--topic")) => EarlyExit {
-                output: format!("{}\n", Topics::NO_TOPIC),
+                output: format!("{}\n", Topics::TAKES_NO_TOPIC),
                 status: Err(()),
             },
             (Err(()), Some(_), Some("--topic")) if !topic_given => EarlyExit {
