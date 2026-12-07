@@ -24,9 +24,9 @@ use taipe_core::log::{
     MemoryLog, ReadLimit, StorageError, StreamId, TopicId, Unredacted,
 };
 use taipe_core::search::{
-    CONTEXT_BYTES, CursorSeal, ENTRY_BYTES, Filter, GrepSearch, Input, Interrupt, MAX_CONTEXT,
-    MAX_READ_PAST, MemoryReaders, Page, PlainSeal, Query, Readers, SHOW_BYTES, SearchIndex, Shown,
-    TextPosition,
+    CONTEXT_BYTES, CursorAd, CursorSeal, ENTRY_BYTES, Filter, GrepSearch, Input, Interrupt,
+    MAX_CONTEXT, MAX_READ_PAST, MemoryReaders, Page, PlainSeal, Query, Readers, SHOW_BYTES,
+    SearchIndex, Shown, TextPosition,
 };
 use taipe_ipc::{Cancels, Client, Error, IncarnationId, Unanswered};
 use taipe_proto::query::v1::{self, QueryClientMessage, query_client_message, query_request};
@@ -2424,7 +2424,7 @@ fn an_edited_cursor_and_one_from_before_a_restart_are_stale() {
 }
 
 #[test]
-fn a_cursor_from_a_search_of_one_topic_is_stale_on_another() {
+fn a_cursor_sealed_for_one_topics_search_is_stale_on_another_by_its_associated_data_alone() {
     let mut readers = alpha_readers();
     let mut other = MemoryLog::new(OTHER);
     fill(
@@ -2439,30 +2439,32 @@ fn a_cursor_from_a_search_of_one_topic_is_stale_on_another() {
         &seal,
         std::sync::Arc::new(taipe_core::clock::SystemClock),
     );
-    let next = worker.search(alphas(None), &Interrupt::NEVER).unwrap().next;
-    let elsewhere = Searching {
+    let on_other = |after| Searching {
         topic: OTHER,
-        ..alphas(next.clone())
+        ..alphas(after)
     };
-    assert_eq!(
-        worker.search(elsewhere, &Interrupt::NEVER),
-        Err(Failure::Stale(Some(Input::After)))
-    );
-    let first = Searching {
-        topic: OTHER,
-        ..alphas(None)
-    };
-    assert_eq!(
-        worker.search(first, &Interrupt::NEVER).unwrap().hits.len(),
-        2
-    );
+    let next = worker
+        .search(on_other(None), &Interrupt::NEVER)
+        .unwrap()
+        .next
+        .unwrap();
+    let query = alphas(None).query;
+    let none = std::collections::HashSet::new();
+    let ad = |topic| CursorAd::new(topic, &query, &none, &none);
+    let cursor = seal.open(&next, &ad(OTHER)).unwrap();
+    let resealed = seal.seal(&cursor, &ad(OTHER)).unwrap();
     assert_eq!(
         worker
-            .search(alphas(next), &Interrupt::NEVER)
+            .search(on_other(Some(resealed)), &Interrupt::NEVER)
             .unwrap()
             .hits
             .len(),
         2
+    );
+    let under_topic = seal.seal(&cursor, &ad(TOPIC)).unwrap();
+    assert_eq!(
+        worker.search(on_other(Some(under_topic)), &Interrupt::NEVER),
+        Err(Failure::Stale(Some(Input::After)))
     );
 }
 
