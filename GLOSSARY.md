@@ -269,13 +269,12 @@ _Avoid_: user, client, account, key, credential
 
 **Write topic**:
 The one topic an identity holds `write` on, fixed when the identity is
-added. An identity with a write topic holds no other capability.
+added. An identity with a write topic, a write identity, holds no other
+capability.
 _Avoid_: the identity's topic
 
 **Capability**:
-One of `write`, `read`, `search` and `list`. None implies another. An
-identity holds `write` on its write topic, `read` and `search` per topic
-in its allowances, and `list` apart from any topic.
+One of `write`, `read`, `search` and `list`. None implies another.
 _Avoid_: permission, role, scope
 
 **Allowance**:
@@ -283,14 +282,14 @@ An identity's `read`, `search` or both on one topic.
 _Avoid_: grant, permission, ACL entry
 
 **Allow**:
-To set an identity's capabilities on one topic, listed in full, giving it
-an allowance of the topic or changing the one it holds. Naming no topic,
-to give it `list`.
-_Avoid_: grant, set capabilities
+To give an identity an allowance of one topic, its capabilities listed
+in full, or to change the one it holds. Allowing with no topic named
+gives the identity `list`.
+_Avoid_: grant, `SetCapabilities`, allow for authorizing a request
 
 **Disallow**:
-To remove an identity's allowance of one topic. Naming no topic, to take
-`list` from it.
+To remove an identity's allowance of one topic. Disallowing with no
+topic named takes `list` from the identity.
 _Avoid_: revoke, deny
 
 **Method**:
@@ -442,14 +441,14 @@ _Avoid_: session key
 
 **Voucher**:
 What an ACL server hands its front for the worker to check, MAC'd so
-that the front can neither forge nor alter it: for a request it allows,
-the request's connection, method, id and hash, with the identity and
-topic it runs as; for a list request it allows, its connection, method,
-id and hash with the page of topics that answers it; for a request the
-registry denies, the same without the identity and topic; for a
-connection a hello fences, that connection and the hello's timestamp. Unqualified, a voucher is the
-first kind; the others are a list voucher, a denial voucher and a fence
-voucher.
+that the front can neither forge nor alter it: for a request it
+authorizes, the request's connection, method, id and hash, with the
+identity and topic it runs as; for a request the registry denies, the
+same without the identity and topic; for a list request it authorizes,
+its connection, method, id and hash with the page of topics that answers
+it; for a connection a hello fences, that connection and the hello's
+timestamp. Unqualified, a voucher is the first kind; the others are a
+denial voucher, a list voucher and a fence voucher.
 _Avoid_: token, ticket
 
 **Freshness window**:
@@ -548,10 +547,10 @@ _Avoid_: worker thread, channel
 
 **ACL server**:
 The process beside a front that decides, by the registry, which tickets
-to admit and which requests to allow, and hands its front a voucher for
-each request it allows, or a list voucher for a list request, a denial
-voucher for each it denies and a fence voucher for each connection it
-fences.
+to admit and which requests to authorize, and hands its front a list
+voucher for each list request it authorizes, a voucher for each other
+request it authorizes, a denial voucher for each it denies and a fence
+voucher for each connection it fences.
 _Avoid_: auth server, authorizer
 
 **Key holder**:
