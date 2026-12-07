@@ -466,6 +466,12 @@ trait Ask {
          --topic, or report it to the operator"
     }
 
+    /// Says what to do once the request stayed unavailable.
+    fn unavailable(&self) -> &'static str {
+        "the server cannot reach its storage, is restarting, or the topic has no log; try again \
+         shortly, and report it to the operator if it lasts"
+    }
+
     /// Says what to do once the request ran past its budget: not for a page
     /// past the first, which its listing says.
     fn late(&self) -> String;
@@ -605,6 +611,11 @@ impl Ask for ListingTopics<'_> {
         "denied: this identity is revoked or does not hold list; report it to the operator"
     }
 
+    fn unavailable(&self) -> &'static str {
+        "the server cannot read its registry or is restarting; try again shortly, and report it \
+         to the operator if it lasts"
+    }
+
     fn late(&self) -> String {
         "the server did not list the topics in time; try again".to_owned()
     }
@@ -713,11 +724,7 @@ fn failure_message(failure: &Failure, request: &impl Ask, invocation: &Invocatio
         Failure::Deadline if let Some(later) = later => later.later_page_past_budget(),
         Failure::Deadline => request.late(),
         Failure::Denied => request.denied().to_owned(),
-        Failure::Unavailable => {
-            "the server cannot reach its storage, is restarting, or the topic has no log; try again \
-             shortly, and report it to the operator if it lasts"
-                .to_owned()
-        }
+        Failure::Unavailable => request.unavailable().to_owned(),
         Failure::Unsupported => "the server does not know this request; it may be older than \
                                  this CLI. Report it to the operator"
             .to_owned(),

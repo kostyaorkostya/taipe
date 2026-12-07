@@ -1786,10 +1786,12 @@ fn topics_takes_no_topic_and_every_other_command_needs_one() {
 }
 
 #[test]
-fn a_denied_or_late_topics_says_what_fits_a_list() {
+fn a_denied_late_or_unavailable_topics_says_what_fits_a_list() {
     let mut fake = Fake::new([
         Script::List(Err(Failure::Denied)),
         Script::Raw(failed(failure::Reason::Deadline)),
+        Script::Raw(failed(failure::Reason::Unavailable)),
+        Script::Raw(failed(failure::Reason::Unavailable)),
     ]);
     let denied = run_as_given(&mut fake, &["topics"]);
     assert_eq!(denied.code, ExitCode::FAILURE);
@@ -1802,5 +1804,12 @@ fn a_denied_or_late_topics_says_what_fits_a_list() {
     assert_eq!(
         late.err,
         "the server did not list the topics in time; try again\n"
+    );
+    let unavailable = run_as_given(&mut fake, &["topics"]);
+    assert_eq!(unavailable.code, ExitCode::FAILURE);
+    assert_eq!(
+        unavailable.err,
+        "the server cannot read its registry or is restarting; try again shortly, and report it \
+         to the operator if it lasts\n"
     );
 }
