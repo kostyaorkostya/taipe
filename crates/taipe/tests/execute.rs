@@ -1764,6 +1764,7 @@ fn topics_takes_no_topic_and_every_other_command_needs_one() {
         (&["search", "refused"][..], "taipe topics"),
         (&["sessions", "--json"][..], "taipe topics --json"),
         (&["show", "zyxw"][..], "taipe topics"),
+        (&["session", "0d54d8fc"][..], "taipe topics"),
     ] {
         let ran = run_as_given(&mut fake, args);
         assert_eq!(ran.code, ExitCode::from(2), "{args:?}");
