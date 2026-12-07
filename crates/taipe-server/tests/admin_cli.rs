@@ -432,6 +432,59 @@ fn a_changed_identitys_allowances_are_listed_page_after_page() {
 }
 
 #[test]
+fn identities_are_listed_page_after_page() {
+    let dir = TempDir::new().unwrap();
+    let socket = dir.path().join("admin.sock");
+    let other = Identity {
+        id: IdentityId([6; 16]),
+        name: "laptop".into(),
+        ..agent()
+    };
+    let none = || {
+        Ok(AdminAnswer::Allowances(Listed {
+            items: vec![],
+            more: false,
+        }))
+    };
+    let server = answer_each_then_vanish(
+        &socket,
+        vec![
+            Ok(AdminAnswer::Identities(Listed {
+                items: vec![agent()],
+                more: true,
+            })),
+            Ok(AdminAnswer::Identities(Listed {
+                items: vec![other.clone()],
+                more: false,
+            })),
+            none(),
+            none(),
+        ],
+    );
+    let run = admin(&socket, &["identity", "list"]);
+    let requests = server.join().unwrap();
+    let said = String::from_utf8(run.stderr).unwrap();
+    assert!(run.status.success(), "{said}");
+    assert_eq!(
+        requests[..2],
+        [
+            AdminRequest::ListIdentities { after: None },
+            AdminRequest::ListIdentities {
+                after: Some(agent().id)
+            },
+        ]
+    );
+    let printed: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+    let names: Vec<&str> = printed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|identity| identity["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["agent", "laptop"]);
+}
+
+#[test]
 fn a_changed_identity_whose_allowances_cannot_be_listed_is_printed_with_them_unknown() {
     let ran = ran_against(
         AdminAnswer::Identity(Identity {
