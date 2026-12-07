@@ -2279,7 +2279,7 @@ fn a_list_once_its_connections_lifetime_has_ended_is_refused() {
 }
 
 #[test]
-fn a_list_on_the_ingest_listener_is_refused_as_another_listeners() {
+fn a_list_on_the_ingest_listener_is_refused_as_another_listeners_and_its_id_consumed() {
     let registry = listing_registry();
     let mut reader = registry.reader();
     let mut server = server(&mut reader, ingest());
@@ -2289,4 +2289,9 @@ fn a_list_on_the_ingest_listener_is_refused_as_another_listeners() {
     let logged = log.take();
     assert_eq!(refused, Err(Unvouched::Refused));
     assert!(logged.contains("another listener's"), "{logged}");
+    assert_eq!(
+        authorize(&mut server, &request(connection, Method::Append, 1)),
+        Err(Unvouched::Refused)
+    );
+    assert!(authorize(&mut server, &request(connection, Method::Append, 2)).is_ok());
 }
