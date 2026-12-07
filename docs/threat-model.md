@@ -389,12 +389,12 @@ collide with one whose streams the logs still hold
   `ingest.connection_ttl`; at 1 the older hello is told busy
   ([ADR 0034](decisions/0034-a-key-holder-per-group.md)).
 - A request authorized before its identity is revoked, before its topic
-  is disallowed or deleted, or before `list` is taken from it, still runs
-  under its voucher until the voucher expires: a search or a show within
-  the search or show cap it was authorized under, a list's page within
-  the show cap, a head or an append until
-  `ingest.front.accepting.drain_timeout` past the end of its connection's
-  lifetime ([spec/processes.md](spec/processes.md)).
+  is disallowed or deleted, or before `list` is taken from its identity,
+  still runs or is answered under its voucher or list voucher until that
+  expires: a search or a show within the search or show cap it was
+  authorized under, a list's page within the show cap, a head or an
+  append until `ingest.front.accepting.drain_timeout` past the end of its
+  connection's lifetime ([spec/processes.md](spec/processes.md)).
 - A stub that is not redacted keeps the chaining values of the bytes it
   leaves out, in its log and in the backups and archive files that hold
   it. A chaining value lets whoever reads it there and knows the rest of
