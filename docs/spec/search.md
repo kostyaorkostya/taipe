@@ -317,8 +317,8 @@ query; the server never parses query syntax, and no LLM runs on it. The
 hits are the answer, and the calling agent does the synthesis
 ([ADR 0011](../decisions/0011-stateless-query-service-with-checked-references.md)).
 Its commands, options and defaults are its `--help`
-(`crates/taipe/src/args.rs`). All commands are read-only, each within the
-topic it names, and built from the two requests:
+(`crates/taipe/src/args.rs`). All commands are read-only, each but
+`topics` within the topic it names, and built from the three requests:
 
 | Command | Built from |
 |---|---|
@@ -326,13 +326,16 @@ topic it names, and built from the two requests:
 | `show` | `show`, which reads the log and the docs the index holds |
 | `session X` | a search with no terms, session `X`, oldest first |
 | `sessions` | a search with no terms, collapsed by session, newest first |
+| `topics` | a list ([registry.md](registry.md#listing)) |
 
 What it promises beyond the help text:
 
-- Every command takes the id of the topic it reads, in hex as the admin
-  CLI prints it ([registry.md](registry.md#admin-cli)), and sends it in
-  its request. Every command it prints for the agent to run, outside its
-  `--help`, names the same topic.
+- Every command but `topics` takes the id of the topic it reads,
+  `--topic`, in hex as the admin CLI prints it
+  ([registry.md](registry.md#admin-cli)), and sends it in its request.
+  Every command it prints for the agent to run, outside its `--help`,
+  names the same topic. `topics` takes no `--topic`, and a command line
+  that gives one with it, or none with another command, is refused.
 - Terms are written as for `grep`: positional arguments, `-e TERM` for one
   that starts with a dash, and everything after `--`. A term is never
   interpreted, so `error: ENOENT`, `/etc/hosts` and a lowercase `and` are
@@ -376,16 +379,17 @@ What it promises beyond the help text:
 - Every command the CLI prints is complete, and runs as printed where a
   shell finds the program by its name: the file name of the program the
   agent ran, its `--config` if given, `--topic` and the topic id in lower
-  case hex, then the command's words, each quoted for a POSIX shell. A
-  word holding a control or reordering character is written as `$'…'` with
-  that character's bytes as `\xHH` (`crates/taipe/src/shell.rs`), so a
-  printed command is one line.
+  case hex but for `topics`, then the command's words, each quoted for a
+  POSIX shell. A word holding a control or reordering character is
+  written as `$'…'` with that character's bytes as `\xHH`
+  (`crates/taipe/src/shell.rs`), so a printed command is one line.
 - Output is human-readable or JSON. Human-readable output escapes control
   characters other than newline and tab, and the characters that reorder
   text (bidirectional controls, line and paragraph separators), as
-  `\u{…}`, in every text, tool and handle it prints, and in every value
-  of the command line a message quotes: hits carry untrusted text, and
-  terminal escape sequences in it would reach whoever reads them.
+  `\u{…}`, in every text, tool, handle and topic name it prints, and in
+  every value of the command line a message quotes: hits carry untrusted
+  text, and terminal escape sequences in it would reach whoever reads
+  them.
 - Human-readable output prints each hit, or under `show` each entry, as a
   line naming it, then for each of its docs a header indented by four
   spaces and the doc's text indented by eight, each of the text's lines on
@@ -411,8 +415,15 @@ What it promises beyond the help text:
   own, then its newest doc's header, its kind and time, and that doc's
   text, as above. A doc without a session, which collapse keeps on its
   own, has its printed reference in place of a handle.
-- The footers of human-readable output: a page of `search`, `session` or
-  `sessions` that has a next one ends with `-- next: ` and its command.
+- `topics` prints one page of the topics its identity may use, each on a
+  line of its own: its id in lower case hex, its capabilities as the
+  admin CLI gives them (`read`, `search` or `read,search`) and its name,
+  each after a space but the first. `--after` takes a topic id in hex and
+  gives the page that starts after it; a value that is not 32 hex digits
+  is a command line it refuses. A page without a topic prints nothing.
+- The footers of human-readable output: a page of `search`, `session`,
+  `sessions` or `topics` that has a next one ends with `-- next: ` and its
+  command; for `topics`, `topics --after` and the page's last topic's id.
   `show` ends with `-- earlier: ` and the `show` of its first entry with
   `-B` at `MAX_CONTEXT` (`crates/taipe-core/src/search/show.rs`), the most
   it gives, if the generation may hold more before it, then `-- later: `
@@ -422,13 +433,14 @@ What it promises beyond the help text:
   from where it was cut.
 - JSON output (`--json`) is JSON Lines: each record
   ([below](#terms-of-the-json-output)), and each footer, is one JSON
-  object on a line of its own. Each text, tool, handle and reference it
-  carries is as it is, with no escaping beyond JSON's, no match markers
-  and no `…`; a `message` is escaped as human-readable output escapes it,
-  and a command is quoted as every printed command is. A key whose value
-  is absent or false is left out. Every command it prints, in a record, a
-  footer or a refusal, carries `--json`, so that it answers in JSON too,
-  and is otherwise the command human-readable output prints.
+  object on a line of its own. Each text, tool, handle, reference and
+  topic name it carries is as it is, with no escaping beyond JSON's, no
+  match markers and no `…`; a `message` is escaped as human-readable
+  output escapes it, and a command is quoted as every printed command
+  is. A key whose value is absent or false is left out. Every command it
+  prints, in a record, a footer or a refusal, carries `--json`, so that
+  it answers in JSON too, and is otherwise the command human-readable
+  output prints.
 - Under `search` and `session` each hit is a record, and under `show` each
   doc of each entry, in the order human-readable output prints them. Its
   keys:
@@ -447,13 +459,18 @@ What it promises beyond the help text:
 - Under `sessions` each session is a record of its newest doc: `session`,
   its printed handle, or for a doc without a session `ref`, its printed
   reference; and `kind`, `time`, `text` and `excerpt` as above.
+- Under `topics` each topic is a record: `topic`, its id in lower case
+  hex; `name`; and `read` and `search`, each true when its allowance
+  gives that capability.
 - The footers of JSON output: a page of `search`, `session` or `sessions`
   that has a next one ends with `{"next": …, "cursor": …}`, its command
-  and its printed cursor. `show` ends with an object holding `earlier` and
-  `later`, the commands human-readable output prints, each when it prints
-  it, and with no line when it prints neither. No record has a `next`,
-  `cursor`, `earlier` or `later` key, so `select(.next | not)` keeps the
-  records of a page.
+  and its printed cursor, and a page of `topics` that has a next one with
+  `{"next": …, "after": …}`, its command and its last topic's id. `show`
+  ends with an object holding `earlier` and `later`, the commands
+  human-readable output prints, each when it prints it, and with no line
+  when it prints neither. No record has a `next`, `cursor`, `after`,
+  `earlier` or `later` key, so `select(.next | not)` keeps the records of
+  a page.
 - It exits 0 with an answer, even one without hits, 1 when it got none,
   and 2 for a command line it refuses, before it reads any file.
 - It makes one request per connection. A handshake the server does not
@@ -567,5 +584,6 @@ What it promises beyond the help text:
 
 This term holds only within the query CLI's JSON output:
 
-- **Record**: the JSON object of a hit, of a doc `show` shows, or of a
-  session or a doc without a session `sessions` lists.
+- **Record**: the JSON object of a hit, of a doc `show` shows, of a
+  session or a doc without a session `sessions` lists, or of a topic
+  `topics` lists.
