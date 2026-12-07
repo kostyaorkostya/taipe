@@ -21,7 +21,6 @@ impl TopicId {
 impl TryFrom<&[u8]> for TopicId {
     type Error = std::array::TryFromSliceError;
 
-    /// Reads the id from `bytes`, which must be 16 bytes long.
     fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
         <[u8; 16]>::try_from(bytes).map(Self)
     }
