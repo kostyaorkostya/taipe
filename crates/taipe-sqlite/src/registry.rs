@@ -758,30 +758,30 @@ impl From<&Change> for AuditRow {
     fn from(change: &Change) -> Self {
         match change {
             Change::CreateTopic { id, name } => Self {
-                kind: 0,
+                kind: Self::CREATE_TOPIC,
                 topic: Some(id.0),
                 name: Some(name.clone()),
                 ..Self::default()
             },
             Change::RenameTopic { id, name } => Self {
-                kind: 1,
+                kind: Self::RENAME_TOPIC,
                 topic: Some(id.0),
                 name: Some(name.clone()),
                 ..Self::default()
             },
             Change::DeleteTopic { id } => Self {
-                kind: 2,
+                kind: Self::DELETE_TOPIC,
                 topic: Some(id.0),
                 ..Self::default()
             },
             Change::ArchiveTopic { id, end } => Self {
-                kind: 6,
+                kind: Self::ARCHIVE_TOPIC,
                 topic: Some(id.0),
                 end: Some(*end),
                 ..Self::default()
             },
             Change::UnarchiveTopic { id } => Self {
-                kind: 7,
+                kind: Self::UNARCHIVE_TOPIC,
                 topic: Some(id.0),
                 ..Self::default()
             },
@@ -803,20 +803,20 @@ impl From<&Change> for AuditRow {
                 ..Self::default()
             },
             Change::Allow { id, allowance } => Self {
-                kind: 4,
+                kind: Self::ALLOW,
                 identity: Some(id.0),
                 topic: allowance.map(|(topic, _)| topic.0),
                 capabilities: allowance.map(|(_, capabilities)| capabilities),
                 ..Self::default()
             },
             Change::Disallow { id, topic } => Self {
-                kind: 8,
+                kind: Self::DISALLOW,
                 identity: Some(id.0),
                 topic: topic.map(|topic| topic.0),
                 ..Self::default()
             },
             Change::RevokeIdentity { id } => Self {
-                kind: 5,
+                kind: Self::REVOKE_IDENTITY,
                 identity: Some(id.0),
                 ..Self::default()
             },
@@ -825,21 +825,29 @@ impl From<&Change> for AuditRow {
 }
 
 impl AuditRow {
+    const CREATE_TOPIC: i64 = 0;
+    const RENAME_TOPIC: i64 = 1;
+    const DELETE_TOPIC: i64 = 2;
     const ADD_IDENTITY: i64 = 3;
+    const ALLOW: i64 = 4;
+    const REVOKE_IDENTITY: i64 = 5;
+    const ARCHIVE_TOPIC: i64 = 6;
+    const UNARCHIVE_TOPIC: i64 = 7;
+    const DISALLOW: i64 = 8;
 
     fn into_change(self) -> Option<Change> {
         let topic = self.topic.map(TopicId);
         let identity = self.identity.map(IdentityId);
         Some(match self.kind {
-            0 => Change::CreateTopic {
+            Self::CREATE_TOPIC => Change::CreateTopic {
                 id: topic?,
                 name: self.name?,
             },
-            1 => Change::RenameTopic {
+            Self::RENAME_TOPIC => Change::RenameTopic {
                 id: topic?,
                 name: self.name?,
             },
-            2 => Change::DeleteTopic { id: topic? },
+            Self::DELETE_TOPIC => Change::DeleteTopic { id: topic? },
             Self::ADD_IDENTITY => Change::AddIdentity {
                 id: identity?,
                 name: self.name?,
@@ -848,7 +856,7 @@ impl AuditRow {
                 allowances: self.allowances,
                 list: self.list?,
             },
-            4 => Change::Allow {
+            Self::ALLOW => Change::Allow {
                 id: identity?,
                 allowance: match (topic, self.capabilities) {
                     (Some(topic), Some(capabilities)) => Some((topic, capabilities)),
@@ -856,13 +864,13 @@ impl AuditRow {
                     _ => return None,
                 },
             },
-            5 => Change::RevokeIdentity { id: identity? },
-            6 => Change::ArchiveTopic {
+            Self::REVOKE_IDENTITY => Change::RevokeIdentity { id: identity? },
+            Self::ARCHIVE_TOPIC => Change::ArchiveTopic {
                 id: topic?,
                 end: self.end?,
             },
-            7 => Change::UnarchiveTopic { id: topic? },
-            8 => Change::Disallow {
+            Self::UNARCHIVE_TOPIC => Change::UnarchiveTopic { id: topic? },
+            Self::DISALLOW => Change::Disallow {
                 id: identity?,
                 topic,
             },

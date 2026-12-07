@@ -306,15 +306,6 @@ impl Capabilities {
         }
         Ok(())
     }
-
-    #[must_use]
-    pub const fn allows(self, access: Access) -> bool {
-        match access {
-            Access::Read => self.read,
-            Access::Search => self.search,
-            Access::Write => false,
-        }
-    }
 }
 
 /// A capability name [`Capabilities`] does not know.
@@ -459,7 +450,7 @@ pub enum Refusal {
     UnknownIdentity,
     #[error("the identity is revoked")]
     IdentityRevoked,
-    #[error("an identity is added holding something, and an allowance holds a capability")]
+    #[error("the identity would hold nothing, or an allowance no capability")]
     NoCapabilities,
     #[error("an identity with a write topic holds nothing else")]
     WriteIdentity,
@@ -625,18 +616,22 @@ impl Registry {
         if identity.revoked {
             return Err(Denied::Revoked);
         }
-        let topic = if access == Access::Write {
-            identity.write_topic.ok_or(Denied::Lacks(access))?
-        } else {
+        let allowed = |held: fn(Capabilities) -> bool| {
             let topic = named.ok_or(Denied::NoUsableTopic)?;
             let allowance = identity
                 .allowances
                 .get(&topic)
                 .ok_or(Denied::NoUsableTopic)?;
-            if !allowance.allows(access) {
-                return Err(Denied::Lacks(access));
+            if held(*allowance) {
+                Ok(topic)
+            } else {
+                Err(Denied::Lacks(access))
             }
-            topic
+        };
+        let topic = match access {
+            Access::Write => identity.write_topic.ok_or(Denied::Lacks(access))?,
+            Access::Read => allowed(|allowance| allowance.read)?,
+            Access::Search => allowed(|allowance| allowance.search)?,
         };
         match self.topic(topic).map(|topic| topic.state) {
             None | Some(TopicState::Deleted) => return Err(Denied::TopicDeleted),
@@ -661,16 +656,16 @@ impl Registry {
     pub fn holds(&self, identity: &Identity, capability: Capability) -> bool {
         let undeleted =
             |topic: &TopicId| self.topic(*topic).is_some_and(|topic| !topic.is_deleted());
-        let allowed = |access| {
+        let allowed = |held: fn(&Capabilities) -> bool| {
             identity
                 .allowances
                 .iter()
-                .any(|(topic, capabilities)| capabilities.allows(access) && undeleted(topic))
+                .any(|(topic, allowance)| held(allowance) && undeleted(topic))
         };
         match capability {
             Capability::Write => identity.write_topic.as_ref().is_some_and(undeleted),
-            Capability::Read => allowed(Access::Read),
-            Capability::Search => allowed(Access::Search),
+            Capability::Read => allowed(|allowance| allowance.read),
+            Capability::Search => allowed(|allowance| allowance.search),
             Capability::List => identity.list,
         }
     }
