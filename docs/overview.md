@@ -16,13 +16,14 @@ Terms are those of [GLOSSARY.md](../GLOSSARY.md).
 - Server: a starter and the processes it runs, on one host, so that a fault
   in one leaves the others running. The ingest service stores what
   collectors send, in one log per topic. The indexer folds each topic's log
-  into the topic's index. The query service answers searches and `show`.
-  Each service is a front, a worker, an ACL server and a key holder. The
-  admin server keeps the registry of topics and identities. The backup
-  server reads every log for backups and archiving, and hands what a
-  restore or an unarchive stores to the ingest worker.
-- Query CLI: the agent's tool. It searches and reads the topics its
-  identity is allowed, one topic a request, read-only.
+  into the topic's index. The query service answers searches, `show` and
+  lists of the topics an identity is allowed. Each service is a front, a
+  worker, an ACL server and a key holder. The admin server keeps the
+  registry of topics and identities. The backup server reads every log
+  for backups and archiving, and hands what a restore or an unarchive
+  stores to the ingest worker.
+- Query CLI: the agent's tool. It lists, searches and reads the topics
+  its identity is allowed, one topic a search or show, read-only.
 - Admin CLI: the operator's tool for topics and identities, over the admin
   socket on the server host, and for backups, restores and archiving, over
   the admin socket and the backup socket.
