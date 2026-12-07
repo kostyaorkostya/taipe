@@ -21,7 +21,8 @@ Terms are those of [GLOSSARY.md](../GLOSSARY.md).
   admin server keeps the registry of topics and identities. The backup
   server reads every log for backups and archiving, and hands what a
   restore or an unarchive stores to the ingest worker.
-- Query CLI: the agent's tool. It searches and reads one topic, read-only.
+- Query CLI: the agent's tool. It searches and reads the topics its
+  identity is allowed, one topic a request, read-only.
 - Admin CLI: the operator's tool for topics and identities, over the admin
   socket on the server host, and for backups, restores and archiving, over
   the admin socket and the backup socket.
@@ -101,14 +102,18 @@ A change must not break these. Each links where it is stated and argued.
 
 Topics and identities:
 
-- Every entry belongs to one topic, and a reader sees exactly one. A client
-  of a network listener never names an identity; the server derives it
-  from the authenticated key. A query request names its topic and runs
-  only on it, and only if its identity may use it with the request's
-  capability; an ingest request names none, and runs on its identity's
-  write topic
+- Every entry belongs to one topic, and a request that reads or writes
+  entries runs on one. A client of a network listener never names an
+  identity; the server derives it from the authenticated key. A query
+  request names its topic and runs only on it, and only if its identity
+  is allowed it with the request's capability; an ingest request names
+  none, and runs on its identity's write topic
   ([spec/registry.md](spec/registry.md),
   [ADR 0001](decisions/0001-topic-is-the-isolation-unit.md),
+  [ADR 0040](decisions/0040-a-query-names-its-topic-by-id.md)).
+- An identity holds `write` on at most one topic, its write topic, and
+  then nothing else
+  ([spec/registry.md](spec/registry.md),
   [ADR 0040](decisions/0040-a-query-names-its-topic-by-id.md)).
 - The registry never removes a row, and never gives an id or a key again
   ([spec/registry.md](spec/registry.md),

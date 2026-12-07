@@ -96,12 +96,15 @@ Each front also has an `accepting` section (`ingest.front.accepting`,
 | `write_timeout` | How long one write to a client may take before the connection is dropped. | `30s` |
 
 An ACL server's accesses are not configurable: the server sets them per
-listener, `write` for ingest and `read` and `search` for query. A listener
-admits an identity that holds one of its accesses, so an identity given
-`write` with `read` or `search` is admitted by both.
+listener, `write` for ingest and `read`, `search` and `list` for query. A
+listener admits an identity that holds one of its accesses
+([spec/registry.md](spec/registry.md)). An identity with a write topic
+holds nothing else, so no identity is admitted by both, and an identity
+left holding nothing, after a disallow or a topic's deletion, by neither.
 
-`read` lets an identity list its topic's entries by reference prefix,
-the entries an ambiguous prefix names included, even without `search`
+`read` on a topic lets an identity list the topic's entries by reference
+prefix, the entries an ambiguous prefix names included, even without
+`search`
 ([ADR 0037](decisions/0037-entry-references-are-prefixes-of-the-topic-chain.md)).
 
 A service's ACL server, not its front, enforces its `max_connections`

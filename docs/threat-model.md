@@ -8,7 +8,7 @@ decision records; this file states the positions and links both.
 
 - The contents of each topic: its log and its index.
 - The registry: which identities exist, what each may do and on which
-  topic.
+  topics.
 - Credentials, and the server's static private keys.
 - Backups and archive files, once written: they hold every entry of what
   they cover and are in the operator's keeping, not the server's.
@@ -88,11 +88,13 @@ past its handshake deadline
 
 ### Holder of a credential
 
-Acts as one identity: on that identity's one topic, with its capabilities
-and no others
-([ADR 0001](decisions/0001-topic-is-the-isolation-unit.md)). A query
-request names its topic, and a denial of it does not tell whether that
-topic exists ([spec/wire.md](spec/wire.md),
+Acts as one identity: on the topics it is allowed, with the capabilities
+each allowance gives, or on its write topic with `write`, and no others
+([ADR 0001](decisions/0001-topic-is-the-isolation-unit.md),
+[ADR 0040](decisions/0040-a-query-names-its-topic-by-id.md)). An identity
+that writes reads nothing. A query request names its topic, and a denial
+of it does not tell whether that topic exists
+([spec/wire.md](spec/wire.md),
 [ADR 0040](decisions/0040-a-query-names-its-topic-by-id.md)). It cannot
 read another client's traffic. Every request is authorized again, so
 revoking the identity cuts off its open connections, but for requests
@@ -111,9 +113,9 @@ source out of those served first
 
 What a holder of `write` can do is append: it cannot remove or change
 entries, and a stale or replayed append cannot corrupt a stream
-([spec/log.md](spec/log.md)). It can fill its topic.
+([spec/log.md](spec/log.md)). It can fill its write topic.
 
-A holder of `read` without `search` can still list its topic's entries:
+A holder of `read` without `search` on a topic can still list its entries:
 `show` resolves an entry reference's prefix of any length, and answers
 an ambiguous one with some of the entries it names, so a few letters
 tried in turn reach every entry the index holds docs for
@@ -376,9 +378,10 @@ collide with one whose streams the logs still hold
   reconnects, which each does within its lifetime, at most
   `ingest.connection_ttl`; at 1 the older hello is told busy
   ([ADR 0034](decisions/0034-a-key-holder-per-group.md)).
-- A request authorized before its identity is revoked still runs under
-  its voucher until the voucher expires: a search or a show within the
-  search or show cap it was authorized under, a head or an append until
+- A request authorized before its identity is revoked, or before its
+  topic is disallowed or deleted, still runs under its voucher until the
+  voucher expires: a search or a show within the search or show cap it
+  was authorized under, a head or an append until
   `ingest.front.accepting.drain_timeout` past the end of its connection's
   lifetime
   ([spec/processes.md](spec/processes.md)).

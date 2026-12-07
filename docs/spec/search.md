@@ -550,8 +550,8 @@ What it promises beyond the help text:
   (`~/.config` when that is unset): `server`, the query listener as
   `host:port`, and `credential`, the file `identity issue` printed, taken
   from the configuration's directory when relative. The agent can read the
-  key it holds; what keeps it in its topic is that the identity can only
-  read and search that topic.
+  key it holds; what keeps it to the topics its identity is allowed is
+  that the identity can only read and search those.
 - Once it has read its configuration and credential and resolved the
   server's name, it narrows itself as the server's processes do
   ([ADR 0024](../decisions/0024-every-process-narrows-itself.md)): to no
