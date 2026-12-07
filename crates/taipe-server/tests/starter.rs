@@ -23,7 +23,7 @@ use taipe_core::registry::{PublicKey, RegistryWrite};
 use taipe_server::Process;
 use taipe_sqlite::{SqliteReader, SqliteRegistry, log_path, restoring_marker};
 use taipe_wire::admin::{
-    AdminAnswer, AdminClient, AdminRequest, Event as AdminEvent, Failure as AdminFailure, Holds,
+    AdminAnswer, AdminClient, AdminRequest, Event as AdminEvent, Failure as AdminFailure,
     Reason as AdminReason,
 };
 use tempfile::TempDir;
@@ -945,10 +945,9 @@ fn the_admin_socket_changes_the_registry_as_its_user() {
         &socket,
         AdminRequest::IssueIdentity {
             name: "laptop".into(),
-            holds: Holds {
-                write_topic: Some("work".into()),
-                ..Holds::default()
-            },
+            write_topic: Some("work".into()),
+            allowances: std::collections::BTreeMap::new(),
+            list: false,
         },
     );
     let Ok(AdminAnswer::Issued(issued)) = issued else {

@@ -1,12 +1,11 @@
 //! The admin CLI: `taipe-server admin …`, which runs on the server host and
 //! talks to the admin server over its Unix socket.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::slice;
 use std::time::Duration;
 
 use argh::FromArgs;
@@ -15,11 +14,11 @@ use serde_json::{Value, json};
 use taipe_backup::{ReadError, WriteError};
 use taipe_core::clock::Clock;
 use taipe_core::log::section::RestoreError;
-use taipe_core::log::{End, TopicId};
+use taipe_core::log::{End, IdentityId, TopicId};
 use taipe_core::registry::{Audited, Capabilities, Change, Identity, PublicKey, Topic, TopicState};
 use taipe_wire::admin::{
-    AdminAnswer, AdminClient, AdminRequest, Event, Failure, Holds, Issued, Listed, Reason,
-    SendError, Violation,
+    AdminAnswer, AdminClient, AdminRequest, Event, Failure, Issued, Listed, Reason, SendError,
+    Violation,
 };
 
 use crate::backup_cli::{self, Input, Output};
@@ -320,6 +319,10 @@ pub(crate) enum CliError {
     Declined,
     #[error("name a topic and its capabilities, or give --list, not both")]
     AllowForm,
+    #[error("a topic's name is not empty")]
+    EmptyTopic,
+    #[error("a topic is allowed once in one command")]
+    TopicTwice,
     #[error(transparent)]
     Capability(#[from] taipe_core::registry::UnknownCapability),
     #[error("name a topic, or give --list, not both")]
@@ -339,34 +342,32 @@ impl AdminArgs {
     }
 
     fn carry_out(self, clock: &dyn Clock) -> Result<(), CliError> {
-        let command = match self.command {
-            AdminCommand::Identity(identity) => return identity.command.carry_out(&self.socket),
-            command => command,
-        };
-        let mut admin = Connection::open(&self.socket)?;
-        let printed = match command {
+        let open = || Connection::open(&self.socket);
+        let printed = match self.command {
             AdminCommand::Backup(backup) => {
-                return backup_cli::backup(admin, &self.backup_socket, &Output::of(backup.file));
+                return backup_cli::backup(open()?, &self.backup_socket, &Output::of(backup.file));
             }
             AdminCommand::Restore(restore) => {
-                return backup_cli::restore(admin, &self.backup_socket, &Input::of(restore.file));
+                return backup_cli::restore(open()?, &self.backup_socket, &Input::of(restore.file));
             }
             AdminCommand::Topic(TopicArgs {
                 command: TopicCommand::Archive(TopicArchive { name, file, yes }),
             }) => {
-                return backup_cli::archive(admin, &self.backup_socket, &name, &file, yes, clock);
+                return backup_cli::archive(open()?, &self.backup_socket, &name, &file, yes, clock);
             }
             AdminCommand::Topic(TopicArgs {
                 command: TopicCommand::Unarchive(unarchive),
             }) => {
                 return backup_cli::unarchive(
-                    admin,
+                    open()?,
                     &self.backup_socket,
                     &unarchive.name,
                     &Input::of(unarchive.file),
                 );
             }
+            AdminCommand::Identity(identity) => return identity.command.carry_out(&self.socket),
             AdminCommand::Topic(topic) => {
+                let mut admin = open()?;
                 let request = match topic.command {
                     TopicCommand::Create(create) => AdminRequest::CreateTopic { name: create.name },
                     TopicCommand::Rename(rename) => AdminRequest::RenameTopic {
@@ -383,16 +384,19 @@ impl AdminArgs {
                         unreachable!("carried out above")
                     }
                 };
-                topic_json(&admin.ask(request)?)
+                let printed = topic_json(&admin.ask(request)?);
+                (admin, printed)
             }
-            AdminCommand::Identity(_) => unreachable!("carried out above"),
             AdminCommand::Audit(audit) => {
+                let mut admin = open()?;
                 let records = admin.all(|last: Option<&Audited>| AdminRequest::ReadAudit {
                     after: last.map_or(audit.after, |record| record.seq),
                 })?;
-                Value::Array(records.iter().map(audited_json).collect())
+                let printed = Value::Array(records.iter().map(audited_json).collect());
+                (admin, printed)
             }
         };
+        let (admin, printed) = printed;
         admin.print(&printed);
         Ok(())
     }
@@ -401,71 +405,137 @@ impl AdminArgs {
 impl IdentityCommand {
     /// Carries out the command through the admin socket at `socket`, once
     /// its arguments are checked, and prints its outcome.
-    fn carry_out(self, socket: &std::path::Path) -> Result<(), CliError> {
-        let request = match self {
-            IdentityCommand::Issue(issue) => {
-                let mut admin = Connection::open(socket)?;
-                let mut issued: Issued = admin.ask(AdminRequest::IssueIdentity {
-                    name: issue.name,
-                    holds: Holds {
-                        write_topic: issue.write,
-                        allowances: issue.allow,
-                        list: issue.list,
-                    },
+    fn carry_out(self, socket: &Path) -> Result<(), CliError> {
+        let request = self.request()?;
+        let mut admin = Connection::open(socket)?;
+        let Some(request) = request else {
+            let mut identities =
+                admin.all(|last: Option<&Identity>| AdminRequest::ListIdentities {
+                    after: last.map(|identity| identity.id),
                 })?;
-                admin.with_allowances(slice::from_mut(&mut issued.identity));
-                let names = admin.topic_names(slice::from_ref(&issued.identity));
-                admin.print(&issued_json(&issued, &names));
-                return Ok(());
+            for identity in &mut identities {
+                identity.allowances = admin.allowances(identity.id)?;
             }
-            IdentityCommand::Grant(grant) => AdminRequest::GrantIdentity {
+            let names =
+                admin.topic_names(identities.iter().any(|identity| {
+                    identity.write_topic.is_some() || !identity.allowances.is_empty()
+                }));
+            let listed = identities
+                .iter()
+                .map(|identity| {
+                    identity_json(identity, &held_json(&identity.allowances, &names), &names)
+                })
+                .collect();
+            admin.print(&Value::Array(listed));
+            return Ok(());
+        };
+        let given = match &request {
+            AdminRequest::IssueIdentity { allowances, .. }
+            | AdminRequest::GrantIdentity { allowances, .. } => Some(allowances.clone()),
+            _ => None,
+        };
+        let (identity, issued) = match request {
+            AdminRequest::IssueIdentity { .. } => {
+                let issued: Issued = admin.ask(request)?;
+                (issued.identity.clone(), Some(issued))
+            }
+            _ => (admin.ask(request)?, None),
+        };
+        let held = match given {
+            Some(_) => None,
+            None => Some(admin.allowances(identity.id).map_err(|error| {
+                eprintln!("taipe-server admin: cannot list the allowances: {error}");
+            })),
+        };
+        let names = admin.topic_names(
+            identity.write_topic.is_some()
+                || given.as_ref().is_some_and(|given| !given.is_empty())
+                || held
+                    .as_ref()
+                    .is_some_and(|held| held.as_ref().map_or(true, |held| !held.is_empty())),
+        );
+        let allowances = match (&given, &held) {
+            (Some(given), _) => allowances_json(given.iter().map(|(name, capabilities)| {
+                let id = names
+                    .iter()
+                    .find_map(|(id, named)| (named == name).then_some(*id));
+                (id, Some(name.clone()), *capabilities)
+            })),
+            (None, Some(Ok(held))) => held_json(held, &names),
+            (None, _) => Value::Null,
+        };
+        let printed = identity_json(&identity, &allowances, &names);
+        admin.print(&match issued {
+            Some(issued) => issued_json(&issued, &printed),
+            None => printed,
+        });
+        Ok(())
+    }
+
+    /// Returns the request the command makes, `None` for a list, once its
+    /// arguments are checked.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError`] for a topic named empty or twice, and for an
+    /// allow or a disallow naming both a topic and `--list`, or neither.
+    fn request(self) -> Result<Option<AdminRequest>, CliError> {
+        Ok(Some(match self {
+            Self::Issue(issue) => AdminRequest::IssueIdentity {
+                name: issue.name,
+                write_topic: issue.write.map(Self::topic).transpose()?,
+                allowances: Self::first_allowances(issue.allow)?,
+                list: issue.list,
+            },
+            Self::Grant(grant) => AdminRequest::GrantIdentity {
                 name: grant.name,
                 key: grant.key,
-                holds: Holds {
-                    write_topic: grant.write,
-                    allowances: grant.allow,
-                    list: grant.list,
-                },
+                write_topic: grant.write.map(Self::topic).transpose()?,
+                allowances: Self::first_allowances(grant.allow)?,
+                list: grant.list,
             },
-            IdentityCommand::Allow(allow) => AdminRequest::Allow {
+            Self::Allow(allow) => AdminRequest::Allow {
                 name: allow.name,
-                allowance: match (allow.allowance.as_slice(), allow.list) {
-                    ([topic, caps], false) => Some((topic.clone(), caps.parse()?)),
-                    ([], true) => None,
+                allowance: match (<[String; 2]>::try_from(allow.allowance), allow.list) {
+                    (Ok([topic, caps]), false) => Some((Self::topic(topic)?, caps.parse()?)),
+                    (Err(none), true) if none.is_empty() => None,
                     _ => return Err(CliError::AllowForm),
                 },
             },
-            IdentityCommand::Disallow(disallow) => AdminRequest::Disallow {
+            Self::Disallow(disallow) => AdminRequest::Disallow {
                 name: disallow.name,
                 topic: match (disallow.topic, disallow.list) {
-                    (Some(topic), false) => Some(topic),
+                    (Some(topic), false) => Some(Self::topic(topic)?),
                     (None, true) => None,
                     _ => return Err(CliError::DisallowForm),
                 },
             },
-            IdentityCommand::Revoke(revoke) => AdminRequest::RevokeIdentity { name: revoke.name },
-            IdentityCommand::List(IdentityList {}) => {
-                let mut admin = Connection::open(socket)?;
-                let mut identities =
-                    admin.all(|last: Option<&Identity>| AdminRequest::ListIdentities {
-                        after: last.map(|identity| identity.id),
-                    })?;
-                admin.with_allowances(&mut identities);
-                let names = admin.topic_names(&identities);
-                let listed = identities
-                    .iter()
-                    .map(|identity| identity_json(identity, &names))
-                    .collect();
-                admin.print(&Value::Array(listed));
-                return Ok(());
+            Self::Revoke(revoke) => AdminRequest::RevokeIdentity { name: revoke.name },
+            Self::List(IdentityList {}) => return Ok(None),
+        }))
+    }
+
+    /// Returns `name`, which an empty name would send as no topic.
+    fn topic(name: String) -> Result<String, CliError> {
+        if name.is_empty() {
+            return Err(CliError::EmptyTopic);
+        }
+        Ok(name)
+    }
+
+    fn first_allowances(
+        given: Vec<(String, Capabilities)>,
+    ) -> Result<BTreeMap<String, Capabilities>, CliError> {
+        let mut allowances = BTreeMap::new();
+        for (topic, capabilities) in given {
+            if allowances
+                .insert(Self::topic(topic)?, capabilities)
+                .is_some()
+            {
+                return Err(CliError::TopicTwice);
             }
-        };
-        let mut admin = Connection::open(socket)?;
-        let mut changed: Identity = admin.ask(request)?;
-        admin.with_allowances(slice::from_mut(&mut changed));
-        let names = admin.topic_names(slice::from_ref(&changed));
-        admin.print(&identity_json(&changed, &names));
-        Ok(())
+        }
+        Ok(allowances)
     }
 }
 
@@ -477,7 +547,7 @@ pub(crate) struct Connection {
 }
 
 impl Connection {
-    fn open(path: &std::path::Path) -> Result<Self, CliError> {
+    fn open(path: &Path) -> Result<Self, CliError> {
         let stream = UnixStream::connect(path).map_err(|error| CliError::Connect {
             what: "admin",
             path: path.display().to_string(),
@@ -602,35 +672,23 @@ impl Connection {
         })
     }
 
-    /// Fills in the allowances of `identities`, which answers leave out.
-    /// They describe the answer to a request already carried out, so failing
-    /// to ask is only warned of.
-    fn with_allowances(&mut self, identities: &mut [Identity]) {
-        for identity in identities {
-            let id = identity.id;
-            match self.all(
+    /// Returns the allowances of identity `id`, which answers leave out.
+    fn allowances(&mut self, id: IdentityId) -> Result<BTreeMap<TopicId, Capabilities>, CliError> {
+        let allowances =
+            self.all(
                 |last: Option<&(TopicId, Capabilities)>| AdminRequest::ListAllowances {
                     identity: id,
                     after: last.map(|(topic, _)| *topic),
                 },
-            ) {
-                Ok(allowances) => identity.allowances = allowances.into_iter().collect(),
-                Err(error) => {
-                    eprintln!("taipe-server admin: cannot list the allowances: {error}");
-                    return;
-                }
-            }
-        }
+            )?;
+        Ok(allowances.into_iter().collect())
     }
 
-    /// Returns the names of the topics `identities` hold, by id, asking for
-    /// them only if one holds a topic. They name the answer to a request
-    /// already carried out, so failing to ask is only warned of.
-    fn topic_names(&mut self, identities: &[Identity]) -> HashMap<TopicId, String> {
-        if identities
-            .iter()
-            .all(|identity| identity.write_topic.is_none() && identity.allowances.is_empty())
-        {
+    /// Returns the names of the topics, by id, asking for them only if
+    /// `needed`. They name the answer to a request already carried out, so
+    /// failing to ask is only warned of.
+    fn topic_names(&mut self, needed: bool) -> HashMap<TopicId, String> {
+        if !needed {
             return HashMap::new();
         }
         match self.all_topics() {
@@ -648,9 +706,9 @@ impl Connection {
 
 /// Returns the credential `issue` prints: the private key, held nowhere
 /// else, and the server's public key, which the client pins.
-fn issued_json(issued: &Issued, topics: &HashMap<TopicId, String>) -> Value {
+fn issued_json(issued: &Issued, identity: &Value) -> Value {
     json!({
-        "identity": identity_json(&issued.identity, topics),
+        "identity": identity,
         "private_key": hex::encode(issued.private_key.as_slice()),
         "server_key": hex::encode(issued.server_key),
     })
@@ -680,18 +738,44 @@ pub(crate) fn end_json(end: End) -> Value {
     json!({ "lsn": end.lsn.0, "topic_chain": hex::encode(end.topic_chain.as_bytes()) })
 }
 
-fn identity_json(identity: &Identity, topics: &HashMap<TopicId, String>) -> Value {
-    let allowances: Vec<_> = identity
-        .allowances
-        .iter()
-        .map(|(topic, capabilities)| {
-            json!({
-                "topic": hex::encode(topic.0),
-                "topic_name": topics.get(topic),
-                "capabilities": caps_json(*capabilities),
+/// Returns allowances as printed, each its topic's id, its name and its
+/// capabilities; an id or a name not known is null.
+fn allowances_json(
+    allowances: impl Iterator<Item = (Option<TopicId>, Option<String>, Capabilities)>,
+) -> Value {
+    Value::Array(
+        allowances
+            .map(|(id, name, capabilities)| {
+                json!({
+                    "topic": id.map(|id| hex::encode(id.0)),
+                    "topic_name": name,
+                    "capabilities": caps_json(capabilities),
+                })
             })
-        })
-        .collect();
+            .collect(),
+    )
+}
+
+/// Returns the allowances an identity holds as printed, named as `topics`
+/// names them.
+fn held_json(
+    allowances: &BTreeMap<TopicId, Capabilities>,
+    topics: &HashMap<TopicId, String>,
+) -> Value {
+    allowances_json(
+        allowances
+            .iter()
+            .map(|(id, capabilities)| (Some(*id), topics.get(id).cloned(), *capabilities)),
+    )
+}
+
+/// Returns `identity` with `allowances`, as printed: an array, or null when
+/// they could not be listed.
+fn identity_json(
+    identity: &Identity,
+    allowances: &Value,
+    topics: &HashMap<TopicId, String>,
+) -> Value {
     json!({
         "id": hex::encode(identity.id.0),
         "name": identity.name,

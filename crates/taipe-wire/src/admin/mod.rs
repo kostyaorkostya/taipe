@@ -5,6 +5,8 @@ mod client;
 mod convert;
 mod server;
 
+use std::collections::BTreeMap;
+
 pub use convert::Wire;
 
 use taipe_core::log::{End, IdentityId, TopicId};
@@ -43,14 +45,21 @@ pub enum AdminRequest {
     ListTopics {
         after: Option<TopicId>,
     },
+    /// Adds an identity under a key pair the server makes, with a write
+    /// topic, or first allowances, `list` or both, its topics by name.
     IssueIdentity {
         name: String,
-        holds: Holds,
+        write_topic: Option<String>,
+        allowances: BTreeMap<String, Capabilities>,
+        list: bool,
     },
+    /// Adds an identity holding `key`, as `IssueIdentity` does.
     GrantIdentity {
         name: String,
         key: PublicKey,
-        holds: Holds,
+        write_topic: Option<String>,
+        allowances: BTreeMap<String, Capabilities>,
+        list: bool,
     },
     /// Sets the identity's capabilities on a topic, or with `None` gives it
     /// `list`.
@@ -103,16 +112,6 @@ pub enum AdminRequest {
     EndReplay,
 }
 
-/// What an identity is added with, its topics by name: a write topic, or
-/// allowances, `list` or both.
-#[derive(Clone, PartialEq, Eq, Default, Debug)]
-pub struct Holds {
-    pub write_topic: Option<String>,
-    /// As sent: a topic named twice is refused as invalid when received.
-    pub allowances: Vec<(String, Capabilities)>,
-    pub list: bool,
-}
-
 impl AdminRequest {
     /// Returns whether the request changes the registry other than by
     /// completing an operation.
@@ -138,9 +137,9 @@ pub enum AdminAnswer {
     Topic(Topic),
     Topics(Listed<Topic>),
     Issued(Issued),
-    /// An identity, its allowances left out.
+    /// An identity, its allowances left out on the wire.
     Identity(Identity),
-    /// Identities, their allowances left out.
+    /// Identities, their allowances left out on the wire.
     Identities(Listed<Identity>),
     Allowances(Listed<(TopicId, Capabilities)>),
     Audit(Listed<Audited>),

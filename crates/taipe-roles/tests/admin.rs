@@ -9,7 +9,7 @@ use taipe_core::registry::{
 use taipe_roles::Mode;
 use taipe_roles::admin::{Admin, Stamp};
 use taipe_wire::admin::{
-    AdminAnswer, AdminRequest, Begun, Failure, Holds, Listed, OperationRefusal, PAGE,
+    AdminAnswer, AdminRequest, Begun, Failure, Listed, OperationRefusal, PAGE,
 };
 
 const SERVER_KEY: [u8; 32] = [42; 32];
@@ -79,19 +79,17 @@ fn topics_are_created_renamed_and_deleted_by_name() {
     assert_ne!(create(&mut registry, "jobs"), id);
 }
 
-/// Returns what an identity writing `topic` is added with.
-fn writing(topic: &str) -> Holds {
-    Holds {
-        write_topic: Some(topic.into()),
-        ..Holds::default()
-    }
-}
-
-/// Returns what an identity allowed `allowances`, holding `list` if `list`,
-/// is added with.
-fn allowed(allowances: &[(&str, Capabilities)], list: bool) -> Holds {
-    Holds {
-        write_topic: None,
+/// Returns the request that issues `name`, writing `write_topic` or
+/// allowed `allowances`, and holding `list` if `list`.
+fn issue(
+    name: &str,
+    write_topic: Option<&str>,
+    allowances: &[(&str, Capabilities)],
+    list: bool,
+) -> AdminRequest {
+    AdminRequest::IssueIdentity {
+        name: name.into(),
+        write_topic: write_topic.map(Into::into),
         allowances: allowances
             .iter()
             .map(|(topic, capabilities)| ((*topic).into(), *capabilities))
@@ -100,17 +98,37 @@ fn allowed(allowances: &[(&str, Capabilities)], list: bool) -> Holds {
     }
 }
 
+/// Returns the request that grants `name` holding `key`, allowed
+/// `allowances`, and holding `list` if `list`.
+fn grant(
+    name: &str,
+    key: PublicKey,
+    allowances: &[(&str, Capabilities)],
+    list: bool,
+) -> AdminRequest {
+    let AdminRequest::IssueIdentity {
+        name,
+        write_topic,
+        allowances,
+        list,
+    } = issue(name, None, allowances, list)
+    else {
+        unreachable!("issue makes an IssueIdentity");
+    };
+    AdminRequest::GrantIdentity {
+        name,
+        key,
+        write_topic,
+        allowances,
+        list,
+    }
+}
+
 #[test]
 fn an_issued_credential_makes_its_identity_known_to_the_server() {
     let mut registry = MemoryRegistry::new();
     let topic = create(&mut registry, "work");
-    let issued = answer(
-        &mut registry,
-        AdminRequest::IssueIdentity {
-            name: "laptop".into(),
-            holds: writing("work"),
-        },
-    );
+    let issued = answer(&mut registry, issue("laptop", Some("work"), &[], false));
     let Ok(AdminAnswer::Issued(issued)) = issued else {
         panic!("{issued:?}");
     };
@@ -132,26 +150,14 @@ fn an_issued_credential_makes_its_identity_known_to_the_server() {
             .is_err()
     );
 
-    let other = answer(
-        &mut registry,
-        AdminRequest::IssueIdentity {
-            name: "desktop".into(),
-            holds: writing("work"),
-        },
-    );
+    let other = answer(&mut registry, issue("desktop", Some("work"), &[], false));
     let Ok(AdminAnswer::Issued(other)) = other else {
         panic!("{other:?}");
     };
     assert_ne!(other.private_key, issued.private_key);
     assert_ne!(other.identity.id, issued.identity.id);
     assert_eq!(
-        answer(
-            &mut registry,
-            AdminRequest::IssueIdentity {
-                name: "phone".into(),
-                holds: writing("nowhere"),
-            }
-        ),
+        answer(&mut registry, issue("phone", Some("nowhere"), &[], false)),
         refused(Refusal::UnknownTopic)
     );
 }
@@ -164,18 +170,20 @@ fn an_identity_is_added_with_its_first_allowances_and_list_in_one_change() {
     let before = registry.audit(0, 100).unwrap().len();
     let issued = answer(
         &mut registry,
-        AdminRequest::IssueIdentity {
-            name: "agent".into(),
-            holds: allowed(
-                &[("a", Capabilities::READ), ("b", Capabilities::SEARCH)],
-                true,
-            ),
-        },
+        issue(
+            "agent",
+            None,
+            &[("a", Capabilities::READ), ("b", Capabilities::SEARCH)],
+            true,
+        ),
     );
     let Ok(AdminAnswer::Issued(issued)) = issued else {
         panic!("{issued:?}");
     };
-    assert!(issued.identity.allowances.is_empty());
+    assert_eq!(
+        issued.identity.allowances,
+        [(a, Capabilities::READ), (b, Capabilities::SEARCH)].into()
+    );
     assert!(issued.identity.list);
     assert_eq!(issued.identity.write_topic, None);
     let audit = registry.audit(0, 100).unwrap();
@@ -199,44 +207,30 @@ fn an_identity_is_added_with_its_first_allowances_and_list_in_one_change() {
 
     let lister = answer(
         &mut registry,
-        AdminRequest::GrantIdentity {
-            name: "lister".into(),
-            key: PublicKey::of(&[9; 32]),
-            holds: allowed(&[], true),
-        },
+        grant("lister", PublicKey::of(&[9; 32]), &[], true),
     );
     assert!(matches!(lister, Ok(AdminAnswer::Identity(identity)) if identity.list));
-    for (holds, refusal) in [
-        (allowed(&[], false), Refusal::NoCapabilities),
+    for (request, refusal) in [
+        (issue("refused", None, &[], false), Refusal::NoCapabilities),
         (
-            allowed(&[("a", Capabilities::NONE)], false),
+            issue("refused", None, &[("a", Capabilities::NONE)], false),
             Refusal::NoCapabilities,
         ),
         (
-            Holds {
-                list: true,
-                ..writing("a")
-            },
+            issue("refused", Some("a"), &[], true),
             Refusal::WriteIdentity,
         ),
         (
-            allowed(
+            issue(
+                "refused",
+                None,
                 &[("a", Capabilities::READ), ("c", Capabilities::READ)],
                 false,
             ),
             Refusal::UnknownTopic,
         ),
     ] {
-        assert_eq!(
-            answer(
-                &mut registry,
-                AdminRequest::IssueIdentity {
-                    name: "refused".into(),
-                    holds,
-                }
-            ),
-            refused(refusal)
-        );
+        assert_eq!(answer(&mut registry, request), refused(refusal));
     }
 }
 
@@ -244,11 +238,7 @@ fn an_identity_is_added_with_its_first_allowances_and_list_in_one_change() {
 fn a_grant_takes_the_clients_key_and_refuses_weak_or_reused_ones() {
     let mut registry = MemoryRegistry::new();
     create(&mut registry, "work");
-    let grant = |name: &str, key| AdminRequest::GrantIdentity {
-        name: name.into(),
-        key,
-        holds: allowed(&[("work", Capabilities::ALL)], false),
-    };
+    let grant = |name: &str, key| grant(name, key, &[("work", Capabilities::ALL)], false);
     let key = PublicKey::of(&[7; 32]);
     let granted = answer(&mut registry, grant("agent", key));
     assert!(matches!(granted, Ok(AdminAnswer::Identity(identity)) if identity.key == key));
@@ -274,11 +264,7 @@ fn allowances_change_by_name_and_a_revoked_identity_is_gone_by_name() {
     let key = PublicKey::of(&[7; 32]);
     let granted = answer(
         &mut registry,
-        AdminRequest::GrantIdentity {
-            name: "agent".into(),
-            key,
-            holds: allowed(&[("work", Capabilities::READ)], false),
-        },
+        grant("agent", key, &[("work", Capabilities::READ)], false),
     );
     let Ok(AdminAnswer::Identity(identity)) = granted else {
         panic!("{granted:?}");
@@ -293,7 +279,7 @@ fn allowances_change_by_name_and_a_revoked_identity_is_gone_by_name() {
     };
     assert!(matches!(
         answer(&mut registry, allow(Some("play"), Capabilities::SEARCH)),
-        Ok(AdminAnswer::Identity(changed)) if changed.allowances.is_empty() && !changed.list
+        Ok(AdminAnswer::Identity(changed)) if changed.allowances.len() == 2 && !changed.list
     ));
     assert!(matches!(
         answer(&mut registry, allow(None, Capabilities::NONE)),
@@ -374,11 +360,7 @@ fn an_identitys_allowances_come_a_page_at_a_time_in_topic_id_order() {
     }
     let granted = answer(
         &mut registry,
-        AdminRequest::GrantIdentity {
-            name: "agent".into(),
-            key: PublicKey::of(&[7; 32]),
-            holds: allowed(&[], true),
-        },
+        grant("agent", PublicKey::of(&[7; 32]), &[], true),
     );
     let Ok(AdminAnswer::Identity(identity)) = granted else {
         panic!("{granted:?}");
@@ -1023,15 +1005,13 @@ fn a_request_that_draws_an_id_or_a_key_is_answered_unavailable_without_randomnes
     let mut admin = Admin::new(&mut registry, SERVER_KEY, Mode::Serving, &Failing);
     for drawing in [
         AdminRequest::CreateTopic { name: "new".into() },
-        AdminRequest::IssueIdentity {
-            name: "laptop".into(),
-            holds: writing("work"),
-        },
-        AdminRequest::GrantIdentity {
-            name: "agent".into(),
-            key: PublicKey([7; 32]),
-            holds: allowed(&[("work", Capabilities::READ)], false),
-        },
+        issue("laptop", Some("work"), &[], false),
+        grant(
+            "agent",
+            PublicKey([7; 32]),
+            &[("work", Capabilities::READ)],
+            false,
+        ),
         AdminRequest::BeginBackup,
         AdminRequest::BeginArchiving {
             name: "work".into(),

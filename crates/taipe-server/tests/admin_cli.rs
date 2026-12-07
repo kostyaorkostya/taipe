@@ -13,8 +13,9 @@ use taipe_core::log::{Digest, End, IdentityId, Lsn, TopicId};
 use taipe_core::registry::{
     Audited, Capabilities, Change, Identity, PublicKey, Refusal, Topic, TopicState,
 };
-use taipe_wire::admin::{AdminAnswer, AdminRequest, AdminServer, Failure, Holds, Listed};
+use taipe_wire::admin::{AdminAnswer, AdminRequest, AdminServer, Failure, Issued, Listed};
 use tempfile::TempDir;
+use zeroize::Zeroizing;
 
 const BIN: &str = env!("CARGO_BIN_EXE_taipe-server");
 
@@ -57,70 +58,89 @@ fn agent() -> Identity {
     }
 }
 
+/// What `admin` printed and said, and the request a server answering
+/// `answer` once read.
+struct Ran {
+    request: AdminRequest,
+    printed: serde_json::Value,
+    said: String,
+}
+
+/// Runs the admin CLI with `args` against a server that answers its first
+/// request with `answer` and hangs up, so that any later request fails.
+fn ran_against(answer: AdminAnswer, args: &[&str]) -> Ran {
+    let dir = TempDir::new().unwrap();
+    let socket = dir.path().join("admin.sock");
+    let server = answer_then_vanish(&socket, Ok(answer));
+    let run = admin(&socket, args);
+    let request = server.join().unwrap();
+    let said = String::from_utf8(run.stderr).unwrap();
+    assert!(run.status.success(), "{said}");
+    Ran {
+        request,
+        printed: serde_json::from_slice(&run.stdout).unwrap(),
+        said,
+    }
+}
+
 /// Runs the admin CLI with `args` against a server answering with `agent`,
 /// and returns the request it sent.
 fn sent(args: &[&str]) -> AdminRequest {
-    let dir = TempDir::new().unwrap();
-    let socket = dir.path().join("admin.sock");
-    let server = answer_then_vanish(&socket, Ok(AdminAnswer::Identity(agent())));
-    let run = admin(&socket, args);
-    let request = server.join().unwrap();
-    assert!(
-        run.status.success(),
-        "{}",
-        String::from_utf8_lossy(&run.stderr)
-    );
-    let printed: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
-    assert_eq!(printed["name"], "agent");
-    request
+    let ran = ran_against(AdminAnswer::Identity(agent()), args);
+    assert_eq!(ran.printed["name"], "agent");
+    ran.request
 }
+
+/// What an identity is added with: its write topic, first allowances and
+/// whether it holds `list`.
+type Added = (Option<String>, BTreeMap<String, Capabilities>, bool);
 
 #[test]
 fn identity_commands_send_what_they_are_given_and_give_list_only_when_told() {
     let key = "09".repeat(32);
-    let grant = |args: &[&str]| {
+    let grant = |args: &[&str]| -> Added {
         let mut all = vec!["identity", "grant", "agent", "--key", &key];
         all.extend(args);
         match sent(&all) {
-            AdminRequest::GrantIdentity { name, key, holds } => {
+            AdminRequest::GrantIdentity {
+                name,
+                key,
+                write_topic,
+                allowances,
+                list,
+            } => {
                 assert_eq!((name.as_str(), key), ("agent", PublicKey([9; 32])));
-                holds
+                (write_topic, allowances, list)
             }
             other => panic!("{other:?}"),
         }
     };
+    let none = BTreeMap::new();
     assert_eq!(
         grant(&["--write", "work"]),
-        Holds {
-            write_topic: Some("work".into()),
-            ..Holds::default()
-        }
+        (Some("work".into()), none.clone(), false)
     );
     assert_eq!(
         grant(&["--allow", "a=b=read", "--allow", "c=search,read"]),
-        Holds {
-            allowances: vec![
+        (
+            None,
+            [
                 ("a=b".into(), Capabilities::READ),
                 ("c".into(), Capabilities::ALL)
-            ],
-            ..Holds::default()
-        }
+            ]
+            .into(),
+            false
+        )
     );
-    assert_eq!(
-        grant(&["--list"]),
-        Holds {
-            list: true,
-            ..Holds::default()
-        }
-    );
-    assert_eq!(grant(&[]), Holds::default());
+    assert_eq!(grant(&["--list"]), (None, none.clone(), true));
+    assert_eq!(grant(&[]), (None, none, false));
     assert_eq!(
         grant(&["--allow", "a=", "--write", "b", "--list"]),
-        Holds {
-            write_topic: Some("b".into()),
-            allowances: vec![("a".into(), Capabilities::NONE)],
-            list: true,
-        }
+        (
+            Some("b".into()),
+            [("a".into(), Capabilities::NONE)].into(),
+            true
+        )
     );
     for (args, request) in [
         (
@@ -157,7 +177,52 @@ fn identity_commands_send_what_they_are_given_and_give_list_only_when_told() {
 }
 
 #[test]
-fn an_allow_or_disallow_naming_both_or_neither_is_refused_before_connecting() {
+fn an_issue_gives_list_only_when_told_and_prints_its_credential_however_naming_ends() {
+    let issued = |list| {
+        AdminAnswer::Issued(Issued {
+            identity: Identity { list, ..agent() },
+            private_key: Zeroizing::new([6; 32]),
+            server_key: [7; 32],
+        })
+    };
+    let ran = ran_against(issued(true), &["identity", "issue", "agent", "--list"]);
+    let AdminRequest::IssueIdentity {
+        write_topic: None,
+        allowances,
+        list: true,
+        ..
+    } = &ran.request
+    else {
+        panic!("{:?}", ran.request);
+    };
+    assert!(allowances.is_empty());
+    assert_eq!(ran.printed["private_key"], "06".repeat(32));
+    assert_eq!(ran.printed["identity"]["list"], true);
+    assert_eq!(ran.printed["identity"]["allowances"], serde_json::json!([]));
+
+    let ran = ran_against(
+        issued(false),
+        &["identity", "issue", "agent", "--allow", "work=read"],
+    );
+    let AdminRequest::IssueIdentity { list: false, .. } = &ran.request else {
+        panic!("{:?}", ran.request);
+    };
+    assert_eq!(ran.printed["private_key"], "06".repeat(32));
+    assert_eq!(ran.printed["server_key"], "07".repeat(32));
+    assert_eq!(
+        ran.printed["identity"]["allowances"],
+        serde_json::json!([{
+            "topic": null,
+            "topic_name": "work",
+            "capabilities": { "read": true, "search": false },
+        }])
+    );
+    assert!(ran.said.contains("cannot name the topics"), "{}", ran.said);
+}
+
+#[test]
+fn a_topic_named_empty_or_twice_and_an_allow_or_disallow_naming_both_or_neither_are_refused_before_connecting()
+ {
     let dir = TempDir::new().unwrap();
     let absent = dir.path().join("absent.sock");
     for args in [
@@ -165,14 +230,30 @@ fn an_allow_or_disallow_naming_both_or_neither_is_refused_before_connecting() {
         &["identity", "allow", "agent", "work"],
         &["identity", "allow", "agent", "work", "read", "--list"],
         &["identity", "allow", "agent", "work", "write"],
+        &["identity", "allow", "agent", "", "read"],
         &["identity", "disallow", "agent"],
         &["identity", "disallow", "agent", "work", "--list"],
+        &["identity", "disallow", "agent", ""],
+        &["identity", "issue", "agent", "--write", ""],
+        &["identity", "issue", "agent", "--allow", "=read"],
+        &[
+            "identity", "issue", "agent", "--allow", "a=read", "--allow", "a=search",
+        ],
+        &[
+            "identity",
+            "grant",
+            "agent",
+            "--key",
+            &"09".repeat(32),
+            "--allow",
+            "=read",
+        ],
     ] {
         let run = admin(&absent, args);
         assert_eq!(run.status.code(), Some(1), "{args:?}");
         assert!(run.stdout.is_empty(), "{:?}", run.stdout);
         let said = String::from_utf8(run.stderr).unwrap();
-        assert!(!said.contains("absent.sock"), "{said}");
+        assert!(!said.contains("absent.sock"), "{args:?}: {said}");
     }
     let run = admin(&absent, &["identity", "issue", "agent", "--allow", "work"]);
     assert_ne!(run.status.code(), Some(0));
@@ -181,22 +262,22 @@ fn an_allow_or_disallow_naming_both_or_neither_is_refused_before_connecting() {
 }
 
 #[test]
-fn an_identity_is_printed_with_its_write_topic_or_allowances_and_list() {
-    let dir = TempDir::new().unwrap();
-    let socket = dir.path().join("admin.sock");
-    let server = answer_then_vanish(
-        &socket,
-        Ok(AdminAnswer::Identity(Identity {
+fn a_changed_identity_whose_allowances_cannot_be_listed_is_printed_with_them_unknown() {
+    let ran = ran_against(
+        AdminAnswer::Identity(Identity {
             write_topic: Some(TopicId([3; 16])),
             ..agent()
-        })),
+        }),
+        &["identity", "revoke", "agent"],
     );
-    let run = admin(&socket, &["identity", "revoke", "agent"]);
-    server.join().unwrap();
-    let printed: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
-    assert_eq!(printed["write_topic"], "03".repeat(16));
-    assert_eq!(printed["allowances"], serde_json::json!([]));
-    assert_eq!(printed["list"], false);
+    assert_eq!(ran.printed["write_topic"], "03".repeat(16));
+    assert_eq!(ran.printed["allowances"], serde_json::Value::Null);
+    assert_eq!(ran.printed["list"], false);
+    assert!(
+        ran.said.contains("cannot list the allowances"),
+        "{}",
+        ran.said
+    );
 }
 
 #[test]

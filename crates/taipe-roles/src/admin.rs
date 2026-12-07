@@ -6,12 +6,12 @@ use std::collections::BTreeMap;
 use taipe_core::index::Timestamp;
 use taipe_core::log::{End, IdentityId, TopicId};
 use taipe_core::registry::{
-    Audited, BeginError, Change, ChangeError, Identity, Operation, OperationId, PublicKey, Refusal,
-    Registry, RegistryWrite, Topic, TopicState,
+    Audited, BeginError, Capabilities, Change, ChangeError, Identity, Operation, OperationId,
+    PublicKey, Refusal, Registry, RegistryWrite, Topic, TopicState,
 };
 use taipe_wire::Random;
 use taipe_wire::admin::{
-    AdminAnswer, AdminRequest, Begun, Failure, Holds, Issued, Listed, OperationRefusal, PAGE,
+    AdminAnswer, AdminRequest, Begun, Failure, Issued, Listed, OperationRefusal, PAGE,
 };
 use tracing::{error, info};
 use zeroize::Zeroizing;
@@ -103,10 +103,26 @@ impl<'a> Admin<'a> {
                     .filter(|topic| after.is_none_or(|after| topic.id > after))
                     .cloned(),
             ))),
-            AdminRequest::IssueIdentity { name, holds } => self.issue(name, &holds, stamp),
-            AdminRequest::GrantIdentity { name, key, holds } => {
-                Ok(AdminAnswer::Identity(self.add(name, key, &holds, stamp)?))
-            }
+            AdminRequest::IssueIdentity {
+                name,
+                write_topic,
+                allowances,
+                list,
+            } => self.issue(name, write_topic.as_deref(), &allowances, list, stamp),
+            AdminRequest::GrantIdentity {
+                name,
+                key,
+                write_topic,
+                allowances,
+                list,
+            } => Ok(AdminAnswer::Identity(self.add(
+                name,
+                key,
+                write_topic.as_deref(),
+                &allowances,
+                list,
+                stamp,
+            )?)),
             AdminRequest::Allow { name, allowance } => {
                 let id = self.identity(&name)?.id;
                 let allowance = match allowance {
@@ -308,12 +324,19 @@ impl<'a> Admin<'a> {
         self.answer_topic(id)
     }
 
-    /// Adds an identity under a fresh key pair, whose private key goes back
-    /// in the answer and is kept nowhere.
-    fn issue(&mut self, name: String, holds: &Holds, stamp: Stamp) -> Result<AdminAnswer, Failure> {
+    /// Adds an identity under a fresh key pair, as [`Self::add`] does, whose
+    /// private key goes back in the answer and is kept nowhere.
+    fn issue(
+        &mut self,
+        name: String,
+        write_topic: Option<&str>,
+        allowances: &BTreeMap<String, Capabilities>,
+        list: bool,
+        stamp: Stamp,
+    ) -> Result<AdminAnswer, Failure> {
         let private_key = Zeroizing::new(self.random()?);
         let key = PublicKey::of(&private_key);
-        let identity = self.add(name, key, holds, stamp)?;
+        let identity = self.add(name, key, write_topic, allowances, list, stamp)?;
         info!(name = identity.name, "issued an identity");
         Ok(AdminAnswer::Issued(Issued {
             identity,
@@ -322,58 +345,46 @@ impl<'a> Admin<'a> {
         }))
     }
 
-    /// Adds an identity holding `key` under a fresh id, with what `holds`
-    /// names, its topics resolved among those not deleted. The answer leaves
-    /// its allowances out.
+    /// Adds an identity holding `key` under a fresh id, writing `write_topic`
+    /// or allowed `allowances`, and holding `list` if `list`, its topics
+    /// named among those not deleted, and returns it as the registry holds it.
     fn add(
         &mut self,
         name: String,
         key: PublicKey,
-        holds: &Holds,
+        write_topic: Option<&str>,
+        allowances: &BTreeMap<String, Capabilities>,
+        list: bool,
         stamp: Stamp,
     ) -> Result<Identity, Failure> {
-        let write_topic = holds
-            .write_topic
-            .as_deref()
-            .map(|topic| self.topic(topic))
-            .transpose()?;
-        let allowances = holds
-            .allowances
+        let write_topic = write_topic.map(|topic| self.topic(topic)).transpose()?;
+        let allowances = allowances
             .iter()
             .map(|(topic, capabilities)| Ok((self.topic(topic)?, *capabilities)))
             .collect::<Result<_, Failure>>()?;
         let id = IdentityId(self.random()?);
         let added = Change::AddIdentity {
             id,
-            name: name.clone(),
-            key,
-            write_topic,
-            allowances,
-            list: holds.list,
-        };
-        self.apply(added, stamp)?;
-        Ok(Identity {
-            id,
             name,
             key,
             write_topic,
-            allowances: BTreeMap::new(),
-            list: holds.list,
-            revoked: false,
-        })
+            allowances,
+            list,
+        };
+        self.apply(added, stamp)?;
+        self.identity_now(id)
     }
 
-    /// Answers with identity `id` as the registry holds it now, its
-    /// allowances left out.
+    /// Answers with identity `id` as the registry holds it now.
     fn answer_identity(&self, id: IdentityId) -> Result<AdminAnswer, Failure> {
-        let identity = self.registry()?.identity(id).cloned().ok_or_else(|| {
+        self.identity_now(id).map(AdminAnswer::Identity)
+    }
+
+    fn identity_now(&self, id: IdentityId) -> Result<Identity, Failure> {
+        self.registry()?.identity(id).cloned().ok_or_else(|| {
             error!(?id, "the identity just changed is gone from the registry");
             Failure::Unavailable
-        })?;
-        Ok(AdminAnswer::Identity(Identity {
-            allowances: BTreeMap::new(),
-            ..identity
-        }))
+        })
     }
 
     fn apply(&mut self, change: Change, stamp: Stamp) -> Result<(), Failure> {

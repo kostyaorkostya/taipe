@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use taipe_core::index::Timestamp;
 use taipe_core::log::{Digest, End, IdentityId, Lsn, TopicId};
 use taipe_core::registry::OperationId;
@@ -11,8 +13,7 @@ use taipe_proto::admin::v1::{
 };
 use taipe_wire::admin::{
     AUDIT_PAGE_BYTES, AdminAnswer, AdminClient, AdminRequest, AdminServer, Begun, Error, Event,
-    Failure, Holds, Issued, Listed, OperationRefusal, PAGE, Reason, Reply, SendError, Violation,
-    Wire,
+    Failure, Issued, Listed, OperationRefusal, PAGE, Reason, Reply, SendError, Violation, Wire,
 };
 use taipe_wire::message::MAX_MESSAGE;
 use taipe_wire::message::write_message;
@@ -183,28 +184,24 @@ fn requests() -> Vec<AdminRequest> {
         },
         AdminRequest::IssueIdentity {
             name: "laptop".into(),
-            holds: Holds {
-                write_topic: Some("work".into()),
-                ..Holds::default()
-            },
+            write_topic: Some("work".into()),
+            allowances: BTreeMap::new(),
+            list: false,
         },
         AdminRequest::IssueIdentity {
             name: "lister".into(),
-            holds: Holds {
-                list: true,
-                ..Holds::default()
-            },
+            write_topic: None,
+            allowances: BTreeMap::new(),
+            list: true,
         },
         AdminRequest::GrantIdentity {
             name: longest(0),
             key: PublicKey([9; 32]),
-            holds: Holds {
-                write_topic: Some(longest(1)),
-                allowances: (0..MAX_FIRST_ALLOWANCES)
-                    .map(|n| (longest(n), Capabilities::ALL))
-                    .collect(),
-                list: true,
-            },
+            write_topic: Some(longest(1)),
+            allowances: (0..MAX_FIRST_ALLOWANCES)
+                .map(|n| (longest(n), Capabilities::ALL))
+                .collect(),
+            list: true,
         },
         AdminRequest::Allow {
             name: "agent".into(),
