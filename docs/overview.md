@@ -104,8 +104,9 @@ Topics and identities:
 - Every entry belongs to one topic, and a reader sees exactly one. A client
   of a network listener never names an identity; the server derives it
   from the authenticated key. A query request names its topic and runs
-  only on it, and only if its identity may use it there; an ingest request
-  names none, and runs on its identity's topic
+  only on it, and only if its identity may use it with the request's
+  capability; an ingest request names none, and runs on its identity's
+  write topic
   ([spec/registry.md](spec/registry.md),
   [ADR 0001](decisions/0001-topic-is-the-isolation-unit.md),
   [ADR 0040](decisions/0040-a-query-names-its-topic-by-id.md)).

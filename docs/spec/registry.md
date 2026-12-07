@@ -183,7 +183,7 @@ Rules for its use
   request authorized.
 - A client never names an identity: the identity of a request is the one
   the ACL server admitted the request's connection as. A search or a show
-  names its topic, and runs on it only if `authorize` allows it; a head or
+  names its topic, and runs on it unless `authorize` denies it; a head or
   an append names none, and runs on the topic `authorize` returns
   ([ADR 0040](../decisions/0040-a-query-names-its-topic-by-id.md)).
 - The access is derived from the request's method: a head and an append

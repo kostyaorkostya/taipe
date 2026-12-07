@@ -77,9 +77,10 @@ allowance of with the capability, one the registry does not hold, and a
 deleted or archived one, all alike. The worker runs the request only if
 the topic the client named, under its MAC, is the voucher's, and answers
 it denied only if that topic is the one the denial voucher names. A
-front that names another topic therefore gets no answer the worker MACs,
-and cannot have the request run on any topic but the one its client
-named ([ADR 0040](0040-a-query-names-its-topic-by-id.md)). The query
-listener also serves `list`, which an identity holds apart from any
-topic. An identity that holds `write` holds nothing else, so no identity
-is accepted by both listeners.
+front that names another topic than its client named, or none when its
+client named one, therefore gets no answer the worker MACs, and cannot
+have the request run on any topic but the one its client named
+([ADR 0040](0040-a-query-names-its-topic-by-id.md)). The query listener
+also serves `list`, which an identity holds apart from any topic. An
+identity that holds `write` holds nothing else, so no identity is
+accepted by both listeners.

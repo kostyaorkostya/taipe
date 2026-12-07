@@ -91,10 +91,9 @@ past its handshake deadline
 Acts as one identity: on that identity's one topic, with its capabilities
 and no others
 ([ADR 0001](decisions/0001-topic-is-the-isolation-unit.md)). A query
-request names its topic; one naming another topic, one the server does
-not hold, or a deleted or archived one is denied alike, so the denial
-does not tell whether that topic exists
-([ADR 0040](decisions/0040-a-query-names-its-topic-by-id.md)). It cannot
+request names its topic, and a denial of it does not tell whether that
+topic exists ([spec/wire.md](spec/wire.md),
+[ADR 0040](decisions/0040-a-query-names-its-topic-by-id.md)). It cannot
 read another client's traffic. Every request is authorized again, so
 revoking the identity cuts off its open connections, but for requests
 already authorized (see Accepted costs), and a registry that cannot be
@@ -179,12 +178,13 @@ few that leave the outcome unknown, such as busy
 ([spec/wire.md](spec/wire.md)). A compromised front therefore cannot make
 up a request or alter one, act as an identity that has not connected, or
 reach a topic or capability the identity lacks, and naming its ACL
-server another topic than its client named gets it no answer the worker
-MACs. It cannot forge or alter an acknowledgement, a head, `Corrupt`, a
-denial, a fencing, a hit, a doc or the limits a client keeps, nor make a collector exit or stop sending a stream. It still
-reads every connection's traffic, and with an answer of those few can
-make a client send again or reconnect, or make the query CLI give up a
-request, as cutting the connection can. It can drop, delay and withhold
+server another topic than its client named, or none when its client
+named one, gets it no answer the worker MACs. It cannot forge or alter
+an acknowledgement, a head, `Corrupt`, a denial, a fencing, a hit, a doc
+or the limits a client keeps, nor make a collector exit or stop sending
+a stream. It still reads every connection's traffic, and with an answer
+of those few can make a client send again or reconnect, or make the
+query CLI give up a request, as cutting the connection can. It can drop, delay and withhold
 requests, and pass a withheld one on until the end of its connection's
 lifetime, or, once the ACL server has vouched for it, until its voucher
 expires: a head or an append `ingest.front.accepting.drain_timeout` past
@@ -281,12 +281,12 @@ each hello its front asks it to admit, and cannot take the server's keys.
 It can answer its own front wrongly; it cannot issue an identity, grant
 a capability or answer the other front. It holds its group's voucher
 key, so it can vouch for a request its client sent as another identity,
-for a query on the topic its client named even one the identity may not
-use, for a head or an append on any topic, and for one id twice.
-With a denial or a fence voucher it can have the worker deny any request
-of its front's clients and, on the ingest listener, end any collector
-connection of its front with `FENCED`, either of which makes the
-collector exit. It holds no request or response key, so it cannot make
+for a query on the topic its client named, even one the identity may
+not use, for a head or an append on any topic, and for one id twice.
+With a denial or a fence voucher it can have the worker deny any
+well-formed request of its front's clients and, on the ingest listener,
+end any collector connection of its front with `FENCED`, either of which
+makes the collector exit. It holds no request or response key, so it cannot make
 up a request or forge any other answer. Only the admin server,
 behind the admin socket, changes the registry.
 
