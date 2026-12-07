@@ -508,8 +508,8 @@ whose method it does not know it answers `UNSUPPORTED` itself
 The ACL server checks, in this order:
 
 - For an `AuthorizeList`, it refuses, with one answer that names no
-  reason, bytes that are not one query protocol message holding a list
-  request, with no byte left over and not empty, and records no id.
+  reason, bytes that are not one message of the query listener holding a
+  list request, with no byte left over and not empty, and records no id.
   Otherwise it takes the request's id from the bytes, and its hash over
   the bytes as given ([wire.md](wire.md)), and checks on as for a list.
 - It refuses, with one answer that names no reason, a request whose
