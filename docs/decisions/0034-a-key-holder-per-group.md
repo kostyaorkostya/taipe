@@ -330,9 +330,9 @@ denial voucher naming no topic, under which the worker answers it
 `INVALID`. ADR 0040 refuses such a request as invalid, and a client acts
 on `INVALID` only under the worker's MAC, which the worker gives only
 under a voucher or a denial voucher. Answering it `DENIED`, or having the
-front end the connection with `PROTOCOL`, would break that rule; a
-voucher kind of its own would cost another structure and domain string
-for the same answer. The invariant that a worker MACs only `DENIED`
+front end the connection with `PROTOCOL`, would not refuse it as
+invalid; a voucher kind of its own would cost another structure and
+domain string for the same answer. The invariant that a worker MACs only `DENIED`
 under a denial voucher therefore now reads: under a denial voucher, a
 worker MACs `DENIED` to a search or a show that names the topic the
 denial voucher names and to a head or an append under one naming no

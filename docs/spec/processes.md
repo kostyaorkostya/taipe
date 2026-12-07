@@ -614,9 +614,9 @@ together ([operations.md](../operations.md)). The worker answers only a
 request that passes every check above but the expiry, check 5 comparing
 the request with the denial voucher, and answers with its `Mac`:
 
-- `DENIED` to a search or a show that names the topic the denial voucher
-  names, and to a head or an append under a denial voucher naming no
-  topic;
+- `DENIED` to a search or a show that names a topic, under a denial
+  voucher naming that topic, and to a head or an append under a denial
+  voucher naming no topic;
 - `INVALID` to a search or a show whose topic field is not 16 bytes,
   under a denial voucher naming no topic.
 
