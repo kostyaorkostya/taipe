@@ -1,7 +1,7 @@
 //! The server as it runs: the binary's starter and the processes it starts,
 //! reached over TCP as a collector reaches them.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
 use std::net::{SocketAddr, TcpListener};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
@@ -1161,6 +1161,93 @@ fn the_admin_cli_allows_and_disallows_topics_and_list_by_name() {
     assert_eq!(records[2]["list"], false);
     assert_eq!(records[2]["allowances"].as_array().unwrap().len(), 2);
     assert_eq!(records[4]["topic"], serde_json::Value::Null);
+}
+
+#[compio::test]
+async fn an_identity_allowed_two_topics_searches_each_over_the_wire() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    let server = Server::start(dir.path(), "");
+    let socket = dir.path().join("admin.sock");
+    let deadline = SystemClock.now() + WITHIN;
+    while !socket.exists() {
+        assert!(SystemClock.now() < deadline, "no admin socket");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let json = |out: String| -> serde_json::Value { serde_json::from_str(&out).unwrap() };
+    let mut ids = HashMap::new();
+    for name in ["work", "play"] {
+        let created = json(cli(&socket, &["topic", "create", name]));
+        ids.insert(name, created["id"].as_str().unwrap().to_owned());
+    }
+    let reader = cli(
+        &socket,
+        &[
+            "identity",
+            "issue",
+            "agent",
+            "--allow",
+            "work=search",
+            "--allow",
+            "play=read,search",
+        ],
+    );
+    let credential = dir.path().join("agent.json");
+    std::fs::write(&credential, reader).unwrap();
+    for (topic, text) in [("work", "zebrawork"), ("play", "quokkaplay")] {
+        let writer = json(cli(
+            &socket,
+            &[
+                "identity",
+                "issue",
+                &format!("{topic}-laptop"),
+                "--write",
+                topic,
+            ],
+        ));
+        let private = <[u8; 32]>::from_hex(writer["private_key"].as_str().unwrap()).unwrap();
+        let mut collector = Collector::connect_as(&server, &private).await;
+        collector
+            .append(
+                log::Head::empty(0),
+                &prompt("u-1", "2026-11-09T10:00:00Z", text),
+            )
+            .await;
+        collector.finish().await;
+    }
+
+    let address = server.address("query");
+    let mut dial = Polling::new(
+        taipe::TcpDial {
+            server: address.to_string(),
+            addresses: vec![address],
+            credential: taipe_client::Credential::load(&credential).unwrap(),
+            random: std::sync::Arc::new(taipe_wire::OsRandom),
+            clock: std::rc::Rc::new(taipe_core::clock::SystemClock),
+        },
+        &credential,
+    );
+    for (topic, found, elsewhere) in [
+        ("work", "zebrawork", "quokkaplay"),
+        ("play", "quokkaplay", "zebrawork"),
+    ] {
+        let id = ids[topic].as_str();
+        let deadline = SystemClock.now() + WITHIN;
+        loop {
+            let (ok, out, err) = query_cli(&mut dial, &["--topic", id, "search", found]);
+            if ok && out.contains(found) {
+                break;
+            }
+            assert!(
+                SystemClock.now() < deadline,
+                "{topic} was never searched: {out}{err}"
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+        let (ok, out, err) = query_cli(&mut dial, &["--topic", id, "search", elsewhere]);
+        assert!(ok, "{err}");
+        assert!(!out.contains(elsewhere), "{out}");
+    }
 }
 
 #[compio::test]
