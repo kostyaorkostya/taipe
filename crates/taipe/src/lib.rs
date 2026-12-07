@@ -1,4 +1,5 @@
-//! The query CLI: the agent's tool to search and read its topic's session logs.
+//! The query CLI: the agent's tool to search and read the session logs kept
+//! in a topic.
 
 pub mod args;
 pub mod config;
@@ -25,7 +26,6 @@ use taipe_wire::query::{Event, Failure, QueryClient, Reason, SearchArgs, SendErr
 
 use crate::args::{Listing, Request, Show};
 use crate::render::{Entries, Object, Results};
-use crate::token::Topic;
 
 /// How long connecting and the handshake may take.
 const CONNECT_WAIT: Duration = Duration::from_secs(10);
@@ -102,12 +102,16 @@ impl Dial for TcpDial {
     }
 }
 
+/// The topic id the CLI's unit tests name.
+#[cfg(test)]
+const TEST_TOPIC: &str = "00112233445566778899aabbccddeeff";
+
 /// How the CLI was run, so that the commands it prints run it the same way,
 /// on the same topic.
 pub struct Invocation {
     pub program: String,
     pub config: Option<String>,
-    pub topic: Topic,
+    pub topic: token::TopicId,
 }
 
 impl Invocation {

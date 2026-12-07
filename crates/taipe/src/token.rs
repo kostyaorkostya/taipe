@@ -9,7 +9,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hex::FromHex;
 use taipe_core::index::{RefError, RefPrefix};
-use taipe_core::log::TopicId;
+use taipe_core::log;
 use taipe_core::search::{SealedCursor, TextPosition};
 
 use crate::render::escape;
@@ -17,19 +17,19 @@ use crate::render::escape;
 /// A topic's id in hex, as the admin CLI prints it, upper case read as
 /// lower.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Topic(pub TopicId);
+pub struct TopicId(pub log::TopicId);
 
-impl fmt::Display for Topic {
+impl fmt::Display for TopicId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&hex::encode(self.0.0))
     }
 }
 
-impl FromStr for Topic {
+impl FromStr for TopicId {
     type Err = String;
 
     fn from_str(text: &str) -> Result<Self, String> {
-        TopicId::from_hex(text).map(Self).map_err(|_| {
+        log::TopicId::from_hex(text).map(Self).map_err(|_| {
             format!(
                 "`{}` is not a topic id: 32 hex digits, as the admin CLI prints it",
                 escape(text, false)
@@ -132,9 +132,9 @@ mod tests {
     proptest! {
         #[test]
         fn a_topic_reads_back_in_lower_case(digits in "[0-9a-fA-F]{32}") {
-            let topic: Topic = digits.parse().unwrap();
+            let topic: TopicId = digits.parse().unwrap();
             prop_assert_eq!(topic.to_string(), digits.to_ascii_lowercase());
-            prop_assert_eq!(topic.to_string().parse::<Topic>(), Ok(topic));
+            prop_assert_eq!(topic.to_string().parse::<TopicId>(), Ok(topic));
         }
 
         #[test]
@@ -157,8 +157,8 @@ mod tests {
     fn a_value_that_is_no_topic_id_is_refused() {
         let digits = "0123456789abcdef0123456789abcdef";
         assert_eq!(
-            digits.parse::<Topic>(),
-            Ok(Topic(TopicId(<[u8; 16]>::from_hex(digits).unwrap())))
+            digits.parse::<TopicId>(),
+            Ok(TopicId(log::TopicId(<[u8; 16]>::from_hex(digits).unwrap())))
         );
         for value in [
             "",
@@ -168,7 +168,7 @@ mod tests {
             "\u{1b}",
         ] {
             assert_eq!(
-                value.parse::<Topic>(),
+                value.parse::<TopicId>(),
                 Err(format!(
                     "`{}` is not a topic id: 32 hex digits, as the admin CLI prints it",
                     escape(value, false)

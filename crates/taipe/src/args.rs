@@ -17,7 +17,7 @@ use crate::Invocation;
 use crate::render::escape;
 use crate::shell;
 use crate::time::When;
-use crate::token::{Cursor, Position, Ref, Topic};
+use crate::token::{Cursor, Position, Ref, TopicId};
 
 /// Hits per page unless given.
 pub const DEFAULT_LIMIT: u16 = 20;
@@ -33,7 +33,7 @@ pub struct Args {
     pub config: Option<PathBuf>,
     /// the id of the topic to read, as the admin CLI prints it
     #[argh(option)]
-    pub topic: Topic,
+    pub topic: TopicId,
     #[argh(subcommand)]
     pub command: Command,
 }
@@ -127,8 +127,8 @@ pub struct Show {
 #[derive(FromArgs, Clone, PartialEq, Debug)]
 #[argh(subcommand, name = "session", help_triggers("-h", "--help"))]
 pub struct Session {
-    /// the session's handle, or a prefix of it, as a hit or `taipe sessions`
-    /// prints it
+    /// the session's handle, or a prefix of it, as a hit or
+    /// `taipe --topic ID sessions` prints it
     #[argh(positional)]
     pub handle: String,
     /// only this kind, as search takes it
@@ -642,6 +642,12 @@ pub fn parse(program: &str, args: &[&str]) -> Result<Args, EarlyExit> {
                 None => rest.lines().next(),
             });
         match (exit.status, command, unknown) {
+            (Err(()), Some(command), Some("--topic")) => EarlyExit {
+                output: format!(
+                    "--topic goes before the command: {program} --topic ID {command} ...\n"
+                ),
+                status: Err(()),
+            },
             (Err(()), Some(&"search"), Some(unknown)) if unknown.starts_with('-') => EarlyExit {
                 output: format!(
                     "{unknown:?} is not an option; to search for it, write -e {} or put it \
@@ -660,12 +666,11 @@ mod tests {
     use taipe_core::search::{MAX_TERMS, SealedCursor};
 
     use super::*;
+    use crate::TEST_TOPIC as TOPIC;
 
     fn now() -> jiff::Timestamp {
         "2026-11-09T12:00:00Z".parse().unwrap()
     }
-
-    const TOPIC: &str = "00112233445566778899aabbccddeeff";
 
     fn invocation(config: Option<&str>) -> Invocation {
         Invocation {
@@ -740,9 +745,9 @@ mod tests {
         assert!(parsed(&["search", "--help"]).is_err());
         assert_eq!(
             request(&["session", "help"]),
-            Err(Usage(
-                "`help` is not a session handle; list sessions with: taipe --topic 00112233445566778899aabbccddeeff sessions".to_owned()
-            ))
+            Err(Usage(format!(
+                "`help` is not a session handle; list sessions with: taipe --topic {TOPIC} sessions"
+            )))
         );
     }
 
@@ -942,28 +947,33 @@ mod tests {
         let cases = [
             (
                 "",
-                "a session prefix cannot be empty; list sessions with: taipe --topic 00112233445566778899aabbccddeeff sessions".to_owned(),
+                format!(
+                    "a session prefix cannot be empty; list sessions with: taipe --topic {TOPIC} sessions"
+                ),
             ),
             (
                 uuid,
-                format!("`{uuid}` is not a session handle; list sessions with: taipe --topic 00112233445566778899aabbccddeeff sessions"),
+                format!(
+                    "`{uuid}` is not a session handle; list sessions with: taipe --topic {TOPIC} sessions"
+                ),
             ),
             (
                 &reference,
                 format!(
-                    "`{reference}` is not a session handle; list sessions with: taipe --topic 00112233445566778899aabbccddeeff sessions"
+                    "`{reference}` is not a session handle; list sessions with: taipe --topic {TOPIC} sessions"
                 ),
             ),
             (
                 "0d5\u{1b}",
-                "`0d5\\u{1b}` is not a session handle; list sessions with: taipe --topic 00112233445566778899aabbccddeeff sessions"
-                    .to_owned(),
+                format!(
+                    "`0d5\\u{{1b}}` is not a session handle; list sessions with: taipe --topic {TOPIC} sessions"
+                ),
             ),
             (
                 &long,
                 format!(
                     "`{long}` is longer than a session handle, 32 hex digits; list sessions \
-                     with: taipe --topic 00112233445566778899aabbccddeeff sessions"
+                     with: taipe --topic {TOPIC} sessions"
                 ),
             ),
         ];
@@ -991,7 +1001,7 @@ mod tests {
                 request(&["show", value]),
                 Err(Usage(format!(
                     "`{value}` is not an entry reference; to list it as a session: \
-                     taipe --topic 00112233445566778899aabbccddeeff session {value}"
+                     taipe --topic {TOPIC} session {value}"
                 ))),
             );
         }
@@ -1002,6 +1012,24 @@ mod tests {
                 "`{longer}` is not an entry reference; a search prints them"
             ))),
         );
+    }
+
+    #[test]
+    fn a_topic_given_after_the_command_is_said_to_go_before_it() {
+        for words in [
+            &["search", "x"][..],
+            &["show", "x"],
+            &["session", "x"],
+            &["sessions"],
+        ] {
+            let command = words[0];
+            let exit = parse("taipe", &[words, &["--topic", TOPIC]].concat()).unwrap_err();
+            assert!(exit.status.is_err());
+            assert_eq!(
+                exit.output,
+                format!("--topic goes before the command: taipe --topic ID {command} ...\n")
+            );
+        }
     }
 
     #[test]
@@ -1119,11 +1147,10 @@ mod tests {
         ] {
             assert_eq!(
                 request(words),
-                Err(Usage(
+                Err(Usage(format!(
                     "`zyxwvuts` is not a session handle; to show it as an entry reference: \
-                     taipe --topic 00112233445566778899aabbccddeeff show zyxwvuts"
-                        .to_owned()
-                )),
+                     taipe --topic {TOPIC} show zyxwvuts"
+                ))),
                 "{words:?}"
             );
         }
