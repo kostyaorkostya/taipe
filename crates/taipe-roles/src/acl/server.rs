@@ -9,8 +9,8 @@ use taipe_core::log::IdentityId;
 use taipe_core::registry::{Capability, Denied, Registry, RegistryRead};
 use taipe_ipc::{IncarnationId, serve};
 use taipe_wire::auth::{
-    Authorized, ConnectionId, ListVoucher, Listener, Method, Ticket, TicketKey, Unopened, Voucher,
-    VoucherKey,
+    Authorized, ConnectionId, DenialVoucher, ListVoucher, Listener, Method, Ticket, TicketKey,
+    Unopened, Voucher, VoucherKey,
 };
 use taipe_wire::noise::{HASH_LEN, Hello, KEY_LEN};
 use taipe_wire::query::ListArgs;
@@ -423,30 +423,15 @@ impl<'a> Server<'a> {
     ) -> Result<Voucher, Unauthorized> {
         self.table.sweep(now);
         self.voucher(request, now).map_err(|unvouched| {
-            Self::report_refusal(
-                "authorize",
-                &unvouched,
-                matches!(unvouched, Unvouched::Storage(_)),
-            );
-            match unvouched {
-                Unvouched::Unrecorded
-                | Unvouched::Stale { .. }
-                | Unvouched::OtherListener
-                | Unvouched::ListAsRequest
-                | Unvouched::NotAList => Unauthorized::Refused,
-                Unvouched::Denied(Denied::BeingArchived) | Unvouched::Storage(_) => {
-                    Unauthorized::Unavailable
-                }
-                Unvouched::Denied(_) | Unvouched::Invalid(_) => {
-                    Unauthorized::Denied(self.vouchers.key.deny(
-                        request.connection,
-                        request.topic,
-                        request.method,
-                        request.id,
-                        request.hash,
-                    ))
-                }
-            }
+            self.unauthorized("authorize", &unvouched, |key| {
+                key.deny(
+                    request.connection,
+                    request.topic,
+                    request.method,
+                    request.id,
+                    request.hash,
+                )
+            })
         })
     }
 
@@ -469,25 +454,39 @@ impl<'a> Server<'a> {
         };
         self.list_voucher(connection, id, hash, list, now)
             .map_err(|unvouched| {
-                Self::report_refusal(
-                    "authorize_list",
-                    &unvouched,
-                    matches!(unvouched, Unvouched::Storage(_)),
-                );
-                match unvouched {
-                    Unvouched::Unrecorded
-                    | Unvouched::Stale { .. }
-                    | Unvouched::OtherListener
-                    | Unvouched::ListAsRequest
-                    | Unvouched::NotAList => Unauthorized::Refused,
-                    Unvouched::Storage(_) => Unauthorized::Unavailable,
-                    Unvouched::Denied(_) | Unvouched::Invalid(_) => Unauthorized::Denied(
-                        self.vouchers
-                            .key
-                            .deny(connection, None, Method::List, id, hash),
-                    ),
-                }
+                self.unauthorized("authorize_list", &unvouched, |key| {
+                    key.deny(connection, None, Method::List, id, hash)
+                })
             })
+    }
+
+    /// Reports why a request of `method` gets no voucher, and returns the
+    /// answer that says so, with the denial voucher `deny` makes under the
+    /// voucher key if the registry denies the request.
+    fn unauthorized(
+        &self,
+        method: &str,
+        unvouched: &Unvouched,
+        deny: impl FnOnce(&VoucherKey) -> DenialVoucher,
+    ) -> Unauthorized {
+        Self::report_refusal(
+            method,
+            unvouched,
+            matches!(unvouched, Unvouched::Storage(_)),
+        );
+        match unvouched {
+            Unvouched::Unrecorded
+            | Unvouched::Stale { .. }
+            | Unvouched::OtherListener
+            | Unvouched::ListAsRequest
+            | Unvouched::NotAList => Unauthorized::Refused,
+            Unvouched::Denied(Denied::BeingArchived) | Unvouched::Storage(_) => {
+                Unauthorized::Unavailable
+            }
+            Unvouched::Denied(_) | Unvouched::Invalid(_) => {
+                Unauthorized::Denied(deny(&self.vouchers.key))
+            }
+        }
     }
 
     /// Checks the connection of the list of `id` and the id, recording the
