@@ -4,7 +4,7 @@ use chacha20poly1305::{KeyInit, XChaCha20Poly1305};
 use proptest::prelude::*;
 use taipe_core::clock::{Clock as _, SystemClock};
 use taipe_core::log::{Head, IdentityId, TopicId};
-use taipe_core::registry::PublicKey;
+use taipe_core::registry::{Capabilities, ListedTopic, PublicKey, TopicPage};
 use taipe_core::search::Query;
 use taipe_proto::query::v1::{self, QueryClientMessage, query_client_message, query_request};
 use taipe_wire::auth::{
@@ -737,6 +737,61 @@ fn a_denial_voucher_is_keyed_blake3_over_its_fields_and_the_topic_it_names_if_an
         tags.push(voucher.tag);
     }
     assert!(tags[0] != tags[1] && tags[1] != tags[2] && tags[0] != tags[2]);
+}
+
+#[test]
+fn a_list_voucher_is_keyed_blake3_over_its_fields_and_each_topic_counted_and_length_prefixed() {
+    let id = 0x1112_1314_1516_1718_u64;
+    let expiry = 0x2122_2324_2526_2728_u64;
+    let page = TopicPage {
+        topics: vec![
+            ListedTopic {
+                id: TopicId([6; 16]),
+                name: "work".into(),
+                capabilities: Capabilities::READ,
+            },
+            ListedTopic {
+                id: TopicId([9; 16]),
+                name: "home lab".into(),
+                capabilities: Capabilities {
+                    read: true,
+                    search: true,
+                },
+            },
+        ],
+        more: true,
+    };
+    let mut input = b"taipe list v1".to_vec();
+    input.extend_from_slice(&[1; 16]);
+    input.push(5);
+    input.extend_from_slice(&id.to_le_bytes());
+    input.extend_from_slice(&[7; 32]);
+    input.extend_from_slice(&expiry.to_le_bytes());
+    input.extend_from_slice(&2_u32.to_le_bytes());
+    input.extend_from_slice(&[6; 16]);
+    input.push(1);
+    input.extend_from_slice(&4_u32.to_le_bytes());
+    input.extend_from_slice(b"work");
+    input.extend_from_slice(&[9; 16]);
+    input.push(3);
+    input.extend_from_slice(&8_u32.to_le_bytes());
+    input.extend_from_slice(b"home lab");
+    input.push(1);
+    let voucher = voucher_key(8).list(CONNECTION, id, [7; 32], expiry, page.clone());
+    assert_eq!(
+        (
+            voucher.connection,
+            voucher.id,
+            voucher.hash,
+            voucher.expiry,
+            voucher.page
+        ),
+        (CONNECTION, id, [7; 32], expiry, page)
+    );
+    assert_eq!(
+        voucher.tag,
+        *blake3::keyed_hash(&[8; 32], &input).as_bytes()
+    );
 }
 
 #[test]
