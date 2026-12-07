@@ -95,9 +95,9 @@ Each front also has an `accepting` section (`ingest.front.accepting`,
 | `drain_timeout` | How long a stopping front waits for its connections before it drops them. On the ingest front, also how long past the end of a connection's lifetime the ingest worker still runs a head or an append vouched for on it ([spec/processes.md](spec/processes.md)). | `10s` |
 | `write_timeout` | How long one write to a client may take before the connection is dropped. | `30s` |
 
-An ACL server's accesses are not configurable: the server sets them per
-listener, `write` for ingest and `read`, `search` and `list` for query. A
-listener admits an identity that holds one of its accesses
+An ACL server's capabilities are not configurable: the server sets them
+per listener, `write` for ingest and `read`, `search` and `list` for
+query. A listener admits an identity that holds one of its capabilities
 ([spec/registry.md](spec/registry.md#authorization)).
 
 `read` on a topic lets an identity enumerate the topic's entries by

@@ -46,8 +46,8 @@ Terms are those of [GLOSSARY.md](../../GLOSSARY.md).
 - An identity may hold nothing that authorizes, once the topics it is
   allowed or its write topic are deleted, or after a disallow. It stays
   live, and its hello is refused (see Authorization): an identity without
-  a write topic until an allow gives it an access, a write identity for
-  good; revoking it frees its name.
+  a write topic until an allow gives it a capability, a write identity
+  for good; revoking it frees its name.
 - No capability manages the registry. Topics and identities are managed
   over the admin socket only, and whoever can open it may make every
   change ([ADR 0022](../decisions/0022-admin-is-a-unix-socket.md)).
@@ -221,8 +221,8 @@ Rules for its use
 - The ingest listener serves `write`; the query listener serves `read`,
   `search` and `list`. Each listener's ACL server refuses a request whose
   method its listener does not serve, and refuses the ticket of a hello
-  from an identity that holds none of the accesses its listener serves.
-  The accesses a listener serves are not configurable.
+  from an identity that holds none of the capabilities its listener
+  serves. The capabilities a listener serves are not configurable.
 - An identity holds `write` while it has a write topic that is not
   deleted, `read` or `search` while it holds an allowance with that
   capability of a topic not deleted, and `list` while it holds `list`.
