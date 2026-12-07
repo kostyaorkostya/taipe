@@ -284,6 +284,19 @@ fn methods_belong_to_their_listeners_and_need_their_accesses() {
     assert_eq!(Method::List.access(), None);
 }
 
+#[test]
+fn methods_are_named_as_reports_give_them() {
+    let named = [
+        Method::Head,
+        Method::Append,
+        Method::Search,
+        Method::Show,
+        Method::List,
+    ]
+    .map(Method::name);
+    assert_eq!(named, ["head", "append", "search", "show", "list"]);
+}
+
 fn search_args() -> SearchArgs {
     SearchArgs {
         query: Query {
