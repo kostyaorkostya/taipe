@@ -334,8 +334,9 @@ What it promises beyond the help text:
   `--topic`, in hex as the admin CLI prints it
   ([registry.md](registry.md#admin-cli)), and sends it in its request.
   Every command it prints for the agent to run, outside its `--help`,
-  names the same topic. `topics` takes no `--topic`, and a command line
-  that gives one with it, or none with another command, is refused.
+  names the same topic, but for a `topics` command, which names none.
+  `topics` takes no `--topic`, and a command line that gives one with it,
+  or none with another command, is refused.
 - Terms are written as for `grep`: positional arguments, `-e TERM` for one
   that starts with a dash, and everything after `--`. A term is never
   interpreted, so `error: ENOENT`, `/etc/hosts` and a lowercase `and` are
@@ -505,7 +506,8 @@ What it promises beyond the help text:
   `--kind` or `--tool` under `search`, `--kind` under `session`, and
   `--since` under `sessions`. A page past the first is told to run the
   same command again, or to start again from the first page with those
-  flags. A `show` refused as past its deadline is told to try again.
+  flags. A `show` or a `topics` refused as past its deadline is told to
+  try again.
 - A topic not indexed yet is told to try again shortly.
 - The start of a session handle refused as stale is named, with that an
   index being rebuilt may not hold it yet, and the message ends with the
