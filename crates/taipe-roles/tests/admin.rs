@@ -1089,3 +1089,28 @@ fn the_audit_is_paged_by_bytes_as_well_as_by_count() {
     assert_eq!(seen, usize::from(adds));
     assert_eq!(last, created + u64::from(adds));
 }
+
+#[test]
+fn an_allow_the_registry_refuses_is_answered_with_its_refusal() {
+    let mut registry = MemoryRegistry::new();
+    create(&mut registry, "work");
+    answer(&mut registry, issue("laptop", Some("work"), &[], false)).unwrap();
+    answer(&mut registry, issue("agent", None, &[], true)).unwrap();
+    let allow = |name: &str, allowance: Option<Capabilities>| AdminRequest::Allow {
+        name: name.into(),
+        allowance: allowance.map(|capabilities| ("work".into(), capabilities)),
+    };
+    for (request, refusal) in [
+        (
+            allow("laptop", Some(Capabilities::READ)),
+            Refusal::WriteIdentity,
+        ),
+        (allow("laptop", None), Refusal::WriteIdentity),
+        (
+            allow("agent", Some(Capabilities::NONE)),
+            Refusal::NoCapabilities,
+        ),
+    ] {
+        assert_eq!(answer(&mut registry, request), refused(refusal));
+    }
+}
