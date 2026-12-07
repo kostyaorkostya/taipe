@@ -485,6 +485,35 @@ fn identities_are_listed_page_after_page() {
 }
 
 #[test]
+fn an_identity_list_whose_allowances_cannot_be_listed_prints_nothing_and_exits_1() {
+    let dir = TempDir::new().unwrap();
+    let socket = dir.path().join("admin.sock");
+    let server = answer_each_then_vanish(
+        &socket,
+        vec![
+            Ok(AdminAnswer::Identities(Listed {
+                items: vec![agent()],
+                more: false,
+            })),
+            Err(Failure::Unavailable),
+        ],
+    );
+    let run = admin(&socket, &["identity", "list"]);
+    let requests = server.join().unwrap();
+    assert_eq!(
+        requests[1],
+        AdminRequest::ListAllowances {
+            identity: agent().id,
+            after: None
+        }
+    );
+    assert_eq!(run.status.code(), Some(1));
+    assert!(run.stdout.is_empty(), "{:?}", run.stdout);
+    let said = String::from_utf8(run.stderr).unwrap();
+    assert!(said.contains("cannot reach its database"), "{said}");
+}
+
+#[test]
 fn a_changed_identity_whose_allowances_cannot_be_listed_is_printed_with_them_unknown() {
     let ran = ran_against(
         AdminAnswer::Identity(Identity {
