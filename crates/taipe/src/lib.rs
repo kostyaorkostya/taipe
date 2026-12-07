@@ -618,8 +618,8 @@ fn failure_message(failure: &Failure, request: &impl Ask, invocation: &Invocatio
             || "the server did not show the entry in time; try again".to_owned(),
             Listing::first_page_past_budget,
         ),
-        Failure::Denied => "denied: this identity lacks the capability, is revoked, or its \
-                            topic is gone; report it to the operator"
+        Failure::Denied => "denied: this identity is revoked, or may not do this on the topic \
+                            --topic names; check --topic, or report it to the operator"
             .to_owned(),
         Failure::Unavailable => {
             "the server cannot reach its storage, is restarting, or the topic has no log; try again \

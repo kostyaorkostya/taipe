@@ -696,8 +696,8 @@ fn each_failure_says_what_happened_and_what_to_do_next() {
         ),
         (
             Failure::Denied,
-            "denied: this identity lacks the capability, is revoked, or its topic is gone; \
-             report it to the operator\n",
+            "denied: this identity is revoked, or may not do this on the topic --topic names; \
+             check --topic, or report it to the operator\n",
         ),
         (
             Failure::Invalid("terms too short".to_owned()),
