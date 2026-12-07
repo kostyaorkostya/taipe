@@ -329,11 +329,22 @@ fn a_topic_named_empty_or_twice_and_an_allow_or_disallow_naming_both_or_neither_
 #[test]
 fn an_identity_command_refused_failing_or_unreachable_prints_nothing_and_exits_1() {
     let dir = TempDir::new().unwrap();
+    let key = "09".repeat(32);
     for (n, (answer, args, says)) in [
         (
             Err(Failure::Refused(Some(Refusal::NoCapabilities))),
             &["identity", "issue", "agent"][..],
             "the identity would hold nothing",
+        ),
+        (
+            Err(Failure::Refused(Some(Refusal::KeyTaken))),
+            &["identity", "grant", "agent", "--key", &key, "--list"],
+            "an identity with this key exists or existed",
+        ),
+        (
+            Err(Failure::Refused(Some(Refusal::WriteIdentity))),
+            &["identity", "allow", "laptop", "work", "read"],
+            "an identity with a write topic holds nothing else",
         ),
         (
             Err(Failure::Unavailable),
