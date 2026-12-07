@@ -317,13 +317,13 @@ names the topic the ACL server authorized; the worker runs a request only
 if the topic it decodes is the voucher's
 ([ADR 0040](0040-a-query-names-its-topic-by-id.md)). The ACL server, alone,
 can therefore vouch for a query only on the topic its client named,
-even one the identity is not allowed, and for an append still on
-any topic.
+even one the identity is not allowed, and for an ingest request, a head
+or an append, still on any topic.
 
-A list request goes whole to the ACL server, which builds the page from
-the registry and answers with a list voucher: the voucher's fields under
-a domain string of their own, then the page, under one tag. The worker
-checks it as any voucher, the client's MAC over the request's hash
-included, and answers with the page. The ACL server, alone, can thus also
-make up the page that answers a client's list request; it forges no
-other answer.
+The ACL server answers a list request with a list voucher that carries
+the page it builds from the registry; the worker checks it as any
+voucher, the client's MAC included, and answers with the page
+([ADR 0040](0040-a-query-names-its-topic-by-id.md)). The ACL server,
+alone, can thus also make up the page that answers a client's list
+request; beside that page, it still forges only the denials and
+fencings above.

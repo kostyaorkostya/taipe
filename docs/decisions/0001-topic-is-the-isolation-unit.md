@@ -38,6 +38,7 @@ any number of topics, each with its own capabilities
 ([ADR 0040](0040-a-query-names-its-topic-by-id.md)). Writing is
 unchanged: an identity writes to at most one topic, fixed when it is
 added, and an ingest request names no topic. The topic stays the unit of
-isolation: a request runs on one topic, and only on one its identity is
-allowed. Moving a reader to another topic is an allow, not a new
+isolation: a search or a show runs on one topic, and only on one its
+identity is allowed; a head or an append runs only on its identity's
+write topic; a list request runs on no topic. Moving a reader to another topic is an allow, not a new
 identity; moving a collector still takes a new identity.
