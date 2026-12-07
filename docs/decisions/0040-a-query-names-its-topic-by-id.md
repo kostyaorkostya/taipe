@@ -141,6 +141,6 @@ search or a show, and none for a list.
 
 A page lists only the live topics the identity is allowed. An allowance
 of an archived or deleted topic is left off, and counts toward neither
-the 64 topics of a page nor whether more follow: such a topic is denied
+the topics of a page nor whether more follow: such a topic is denied
 alike with one the registry does not hold, so listing it would tell the
 client what a denial does not.

@@ -252,16 +252,17 @@ one that does not hold `list`, and otherwise returns a page
 
 - the live topics the identity holds an allowance of whose id is greater
   than `after`, in the order of their ids' bytes, at most
-  `TopicPage::MOST` (64), each with its id, its name and its allowance's
-  capabilities;
+  `TopicPage::MOST`, the cap `ListResponse.topics` in
+  `proto/taipe/query/v1/query.proto` states, each with its id, its name
+  and its allowance's capabilities;
 - whether another such topic follows the last one on the page.
 
 An allowance of an archived or deleted topic counts toward neither, so a
 page depends only on `after` and on the topics `authorize` grants the
 identity `read` or `search` on, with their names and capabilities, and
-tells nothing of a topic it denies.
-The ACL server builds the page from the registry it checks `list`
-against, under the rules of Authorization above.
+tells nothing of a topic it denies. The ACL server builds the page from
+the registry it checks `list` against, under the rules of Authorization
+above.
 
 ## Deleting a topic
 
