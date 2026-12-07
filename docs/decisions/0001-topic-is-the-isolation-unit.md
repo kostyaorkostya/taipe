@@ -32,7 +32,7 @@ client of a network listener names either.
 
 ## Update, 2026-12-07
 
-A client names the topic it reads: every query request names the one
+A client names the topic it reads: every search or show names the one
 topic it runs on by its id, and an identity is allowed to read and search
 any number of topics, each with its own capabilities
 ([ADR 0040](0040-a-query-names-its-topic-by-id.md)). Writing is
