@@ -8,8 +8,12 @@ use std::time::Duration;
 use taipe_backup::{Convert, Kind, Writer};
 use taipe_core::index::Timestamp;
 use taipe_core::log::section::Section;
-use taipe_core::log::{self, IdentityId, LogRead, Lsn, Problem, ProblemKind, ReadLimit, Scrub};
-use taipe_core::registry::{Audited, Capabilities, Change, PublicKey, RegistryWrite};
+use taipe_core::log::{
+    self, IdentityId, LogRead, Lsn, Problem, ProblemKind, ReadLimit, Scrub, TopicId,
+};
+use taipe_core::registry::{
+    Audited, Capabilities, Change, Identity, MAX_FIRST_ALLOWANCES, PublicKey, RegistryWrite, Topic,
+};
 use taipe_proto::backup::v1::{Record, record};
 use taipe_sqlite::{SqliteLog, SqliteReader, SqliteRegistry, log_path, restoring_marker};
 use tempfile::TempDir;
@@ -30,10 +34,78 @@ fn ready(server: &Server) {
     server.reported("starting", 1);
 }
 
+/// Returns the topics and identities the registry under `dir` holds.
+fn held(dir: &Path) -> (Vec<Topic>, Vec<Identity>) {
+    let registry = SqliteRegistry::open(dir.join("data"))
+        .unwrap()
+        .registry()
+        .unwrap();
+    (
+        registry.topics().cloned().collect(),
+        registry.identities().cloned().collect(),
+    )
+}
+
+/// Applies to `registry` an identity added with the most first allowances,
+/// of topics deleted since, then allowed and disallowed a topic and `list`.
+fn allow_and_disallow(registry: &mut SqliteRegistry) {
+    let topics: Vec<TopicId> = (0..MAX_FIRST_ALLOWANCES)
+        .map(|n| {
+            let mut id = [5; 16];
+            id[..8].copy_from_slice(&u64::try_from(n).unwrap().to_le_bytes());
+            TopicId(id)
+        })
+        .collect();
+    let id = IdentityId([8; 16]);
+    let mut changes: Vec<Change> = topics
+        .iter()
+        .zip(0..)
+        .map(|(topic, n)| Change::CreateTopic {
+            id: *topic,
+            name: format!("gone-{n}"),
+        })
+        .collect();
+    changes.push(Change::AddIdentity {
+        id,
+        name: "agent".into(),
+        key: PublicKey([8; 32]),
+        write_topic: None,
+        allowances: topics
+            .iter()
+            .map(|topic| (*topic, Capabilities::ALL))
+            .collect(),
+        list: true,
+    });
+    changes.extend([
+        Change::Allow {
+            id,
+            allowance: Some((support::TOPIC, Capabilities::SEARCH)),
+        },
+        Change::Disallow {
+            id,
+            topic: Some(topics[0]),
+        },
+        Change::Disallow { id, topic: None },
+        Change::Allow {
+            id,
+            allowance: None,
+        },
+    ]);
+    changes.extend(
+        topics
+            .iter()
+            .map(|topic| Change::DeleteTopic { id: *topic }),
+    );
+    for change in changes {
+        registry.apply(change, Timestamp(2)).unwrap();
+    }
+}
+
 /// Makes a backup at `file` of a server holding the topic of [`register`],
 /// another topic, and entries in the first, of 60 kB each if `large`, and
-/// returns the head its collector reached.
-async fn backed_up(file: &Path, large: bool) -> log::Head {
+/// returns the head its collector reached, with the topics and identities
+/// its registry held.
+async fn backed_up(file: &Path, large: bool) -> (log::Head, (Vec<Topic>, Vec<Identity>)) {
     let dir = TempDir::new().unwrap();
     fs::create_dir(dir.path().join("data")).unwrap();
     register(dir.path());
@@ -47,10 +119,11 @@ async fn backed_up(file: &Path, large: bool) -> log::Head {
             key: PublicKey(key),
             write_topic: None,
             allowances: [(support::TOPIC, Capabilities::READ)].into(),
-            list: false,
+            list: n % 2 == 1,
         };
         registry.apply(added, Timestamp(1)).unwrap();
     }
+    allow_and_disallow(&mut registry);
     drop(registry);
     let server = Server::start_with_backup(dir.path(), "");
     ready(&server);
@@ -69,7 +142,7 @@ async fn backed_up(file: &Path, large: bool) -> log::Head {
     }
     collector.finish().await;
     succeeded(&ran(admin(dir.path()).arg("backup").arg(file)));
-    head
+    (head, held(dir.path()))
 }
 
 /// Starts a server in restore mode on a fresh directory without a data
@@ -107,7 +180,7 @@ fn restore(dir: &Path, file: &Path) -> Output {
 async fn a_backup_restored_and_backed_up_again_is_the_same_bytes() {
     let source = TempDir::new().unwrap();
     let first = source.path().join("first.backup");
-    let head = backed_up(&first, false).await;
+    let (head, registry) = backed_up(&first, false).await;
 
     let (dir, server) = restoring();
     let marker = restoring_marker(&dir.path().join("data"));
@@ -149,6 +222,7 @@ async fn a_backup_restored_and_backed_up_again_is_the_same_bytes() {
     assert!(error.contains("missing or empty"), "{error}");
     drop(again);
 
+    assert_eq!(held(dir.path()), registry);
     let server = Server::start_with_backup(dir.path(), "");
     ready(&server);
     let second = source.path().join("second.backup");
