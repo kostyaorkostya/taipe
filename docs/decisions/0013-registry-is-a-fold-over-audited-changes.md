@@ -31,3 +31,12 @@ refusals.
 - Names are at most 128 bytes, so that a page of them fits one message.
 - A credential holds no address: the server knows only the address it
   listens on, not the one each client dials.
+
+## Update, 2026-12-07
+
+An identity no longer names one topic: it has a write topic or
+allowances of any number of topics, and deleting a topic revokes no
+identity ([ADR 0040](0040-a-query-names-its-topic-by-id.md)). The
+example above now reads: adding an identity with a topic as its write
+topic or allowing it the topic must not race the topic's deletion. The
+decision stands.
