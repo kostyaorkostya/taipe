@@ -23,7 +23,7 @@ pub struct Config {
     /// an identity holding one. Set by the server for each listener rather
     /// than configured, as it keeps the two listeners' identities apart.
     #[serde(skip)]
-    pub accesses: Vec<Capability>,
+    pub capabilities: Vec<Capability>,
     /// How far a handshake's timestamp may be from the server's clock, such
     /// as `2m`.
     #[serde(
@@ -40,7 +40,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            accesses: Vec::new(),
+            capabilities: Vec::new(),
             freshness: Self::default_freshness(),
             recorded: Self::default_recorded(),
         }
@@ -119,7 +119,7 @@ pub struct Caps {
 pub struct Server<'a> {
     registry: &'a mut dyn RegistryRead,
     seen: Registry,
-    accesses: Vec<Capability>,
+    capabilities: Vec<Capability>,
     freshness: Duration,
     recorded: usize,
     tickets: Tickets,
@@ -151,7 +151,7 @@ enum Refusal {
     UnknownKey,
     #[error("the identity is revoked")]
     Revoked,
-    #[error("the identity holds none of the accesses this listener serves")]
+    #[error("the identity holds none of the capabilities this listener serves")]
     NoAccess,
     #[error("the hello was recorded before, or is older than those still recorded")]
     Replayed,
@@ -342,7 +342,7 @@ impl<'a> Server<'a> {
         Self {
             registry,
             seen: Registry::default(),
-            accesses: config.accesses,
+            capabilities: config.capabilities,
             freshness: config.freshness,
             recorded: config.recorded,
             table: Table::new(caps, tickets.listener == Listener::Ingest),
@@ -507,7 +507,7 @@ impl<'a> Server<'a> {
             return Err(Refusal::Revoked);
         }
         if !self
-            .accesses
+            .capabilities
             .iter()
             .any(|&capability| self.seen.holds(identity, capability))
         {

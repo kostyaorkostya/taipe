@@ -150,7 +150,7 @@ fn acl_server(writer: IdentityId, started: jiff::Timestamp) -> (Runtime, Client<
     let mut reader = registry.reader();
     thread::spawn(move || {
         let config = acl::Config {
-            accesses: vec![Capability::Write],
+            capabilities: vec![Capability::Write],
             ..acl::Config::default()
         };
         let tickets = acl::Tickets {

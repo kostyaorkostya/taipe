@@ -60,7 +60,7 @@ fn after_start(seconds: i64) -> Timestamp {
 
 fn ingest() -> Config {
     Config {
-        accesses: vec![Capability::Write],
+        capabilities: vec![Capability::Write],
         freshness: Duration::from_secs(120),
         recorded: 256,
     }
@@ -331,7 +331,10 @@ fn a_ticket_is_refused_for_a_key_that_cannot_use_this_listener() {
     let unknown = refusal(&mut server, &ticket(&hello(PublicKey([9; 32]), now)), now);
     assert!(unknown.contains("no identity has this key"), "{unknown}");
     let reader = refusal(&mut server, &ticket(&hello(READER_KEY, now)), now);
-    assert!(reader.contains("holds none of the accesses"), "{reader}");
+    assert!(
+        reader.contains("holds none of the capabilities"),
+        "{reader}"
+    );
     apply(&mut registry, Change::RevokeIdentity { id: WRITER });
     let revoked = refusal(&mut server, &ticket(&hello(WRITER_KEY, now)), now);
     assert!(revoked.contains("the identity is revoked"), "{revoked}");
@@ -501,7 +504,7 @@ fn a_ticket_admitted_before_is_a_replay_whatever_the_order() {
     let registry = registry();
     let mut reader = registry.reader();
     let config = Config {
-        accesses: vec![Capability::Read, Capability::Search, Capability::Write],
+        capabilities: vec![Capability::Read, Capability::Search, Capability::Write],
         ..ingest()
     };
     let mut server = server(&mut reader, config);
@@ -610,7 +613,7 @@ fn an_identity_admitted_through_a_previous_key_is_reported_once() {
     let registry = registry();
     let mut reader = registry.reader();
     let config = Config {
-        accesses: vec![Capability::Read, Capability::Write],
+        capabilities: vec![Capability::Read, Capability::Write],
         ..ingest()
     };
     let mut server = server(&mut reader, config);
@@ -741,11 +744,11 @@ fn voucher(request: &Authorize, identity: IdentityId, expiry: u64) -> Vouched {
     }))
 }
 
-/// A query server reading `reader`, its tickets and accesses the query
+/// A query server reading `reader`, its tickets and capabilities the query
 /// listener's.
 fn query_server(reader: &mut dyn RegistryRead) -> Server<'_> {
     let config = Config {
-        accesses: vec![Capability::Read, Capability::Search, Capability::List],
+        capabilities: vec![Capability::Read, Capability::Search, Capability::List],
         ..ingest()
     };
     let tickets = Tickets {
@@ -1498,7 +1501,7 @@ fn query_connections_are_never_fenced() {
     let registry = registry();
     let mut reader = registry.reader();
     let config = Config {
-        accesses: vec![Capability::Read, Capability::Search, Capability::List],
+        capabilities: vec![Capability::Read, Capability::Search, Capability::List],
         ..ingest()
     };
     let tickets = Tickets {
@@ -1923,7 +1926,10 @@ fn the_query_listener_admits_a_hello_of_an_identity_holding_list_or_an_allowance
         Ok(READER)
     );
     let writer = refusal(&mut server, &ticket_of(WRITER_KEY), now);
-    assert!(writer.contains("holds none of the accesses"), "{writer}");
+    assert!(
+        writer.contains("holds none of the capabilities"),
+        "{writer}"
+    );
 
     apply(
         &mut registry,
@@ -1934,13 +1940,13 @@ fn the_query_listener_admits_a_hello_of_an_identity_holding_list_or_an_allowance
     );
     let lister_now = refusal(&mut server, &ticket_of(lister_key), now);
     assert!(
-        lister_now.contains("holds none of the accesses"),
+        lister_now.contains("holds none of the capabilities"),
         "{lister_now}"
     );
     apply(&mut registry, Change::DeleteTopic { id: TOPIC });
     let reader_now = refusal(&mut server, &ticket_of(READER_KEY), now);
     assert!(
-        reader_now.contains("holds none of the accesses"),
+        reader_now.contains("holds none of the capabilities"),
         "{reader_now}"
     );
     let registry = registry.registry().unwrap();
@@ -1961,7 +1967,10 @@ fn the_ingest_listener_refuses_a_writer_whose_write_topic_is_deleted() {
     );
     apply(&mut registry, Change::DeleteTopic { id: TOPIC });
     let deleted = refusal(&mut server, &ticket(&other_hello(WRITER_KEY, now, 1)), now);
-    assert!(deleted.contains("holds none of the accesses"), "{deleted}");
+    assert!(
+        deleted.contains("holds none of the capabilities"),
+        "{deleted}"
+    );
     assert!(
         !registry
             .registry()

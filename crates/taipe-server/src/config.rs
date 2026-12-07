@@ -439,7 +439,7 @@ impl ServerConfig {
         AclConfig {
             data: self.data,
             acl: acl::Config {
-                accesses: vec![Capability::Write],
+                capabilities: vec![Capability::Write],
                 ..self.ingest.acl
             },
             listener: Listener::Ingest,
@@ -479,7 +479,7 @@ impl ServerConfig {
         AclConfig {
             data: self.data,
             acl: acl::Config {
-                accesses: vec![Capability::Read, Capability::Search, Capability::List],
+                capabilities: vec![Capability::Read, Capability::Search, Capability::List],
                 ..self.query.acl
             },
             listener: Listener::Query,

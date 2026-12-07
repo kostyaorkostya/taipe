@@ -1143,10 +1143,10 @@ freshness = "30s"
     assert_eq!(worker.ingest.rules.len(), 1);
     assert_eq!(worker.checkpoints.every, Duration::from_millis(250));
     let ingest_acl = server_config(&text).unwrap().into_ingest_acl();
-    assert_eq!(ingest_acl.acl.accesses, [Capability::Write]);
+    assert_eq!(ingest_acl.acl.capabilities, [Capability::Write]);
     let query_acl = server_config(&text).unwrap().into_query_acl();
     assert_eq!(
-        query_acl.acl.accesses,
+        query_acl.acl.capabilities,
         [Capability::Read, Capability::Search, Capability::List]
     );
     assert_eq!(query_acl.acl.freshness, Duration::from_secs(30));
@@ -1502,7 +1502,7 @@ fn a_config_file_refuses_what_no_process_takes() {
         "[query.front]\nmax_in_flight = 0\n",
         "[ingest.front]\nline_ceiling = 0\n",
         "[ingest.front]\nmax_handshakes = 8\n",
-        "[ingest.acl]\naccesses = [\"read\"]\n",
+        "[ingest.acl]\ncapabilities = [\"read\"]\n",
         "[query.worker]\nlanes = 0\n",
         "[log]\nformat = \"syslog\"\n",
         "[checkpoints]\nevery = \"soon\"\n",
@@ -1632,12 +1632,13 @@ async fn an_acl_server_answers_from_the_control_database_as_it_changes() {
 }
 
 /// Returns how the tests' ACL servers on the control database under `data`
-/// serve `listener`, whose requests may take `accesses`.
-fn acl_config(data: &Path, listener: auth::Listener, accesses: Vec<Capability>) -> AclConfig {
+/// serve `listener`, admitting a hello of an identity that holds one of
+/// `capabilities`.
+fn acl_config(data: &Path, listener: auth::Listener, capabilities: Vec<Capability>) -> AclConfig {
     AclConfig {
         data: data.to_owned(),
         acl: acl::Config {
-            accesses,
+            capabilities,
             freshness: Duration::from_secs(120),
             recorded: 256,
         },

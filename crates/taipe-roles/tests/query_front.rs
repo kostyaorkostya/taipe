@@ -157,7 +157,7 @@ async fn acl_server_asking(
     let started = jiff::Timestamp::now();
     thread::spawn(move || {
         let config = acl::Config {
-            accesses: vec![Capability::Read, Capability::Search, Capability::List],
+            capabilities: vec![Capability::Read, Capability::Search, Capability::List],
             freshness: Duration::from_secs(120),
             recorded: 256,
         };

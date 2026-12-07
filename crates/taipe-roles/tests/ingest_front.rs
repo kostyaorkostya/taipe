@@ -156,7 +156,7 @@ async fn acl_server_with(registry: &MemoryRegistry, caps: acl::Caps) -> Client<A
     let started = jiff::Timestamp::now();
     thread::spawn(move || {
         let config = acl::Config {
-            accesses: vec![Capability::Write],
+            capabilities: vec![Capability::Write],
             freshness: Duration::from_secs(120),
             recorded: 256,
         };
@@ -1656,7 +1656,7 @@ impl HeldAcl {
         thread::spawn(move || {
             let mut reader = registry.reader();
             let config = acl::Config {
-                accesses: vec![Capability::Write],
+                capabilities: vec![Capability::Write],
                 ..acl::Config::default()
             };
             let tickets = support::tickets(auth::Listener::Ingest, public(SERVER));
@@ -2366,7 +2366,7 @@ async fn expiring_acl() -> Client<Acl> {
     thread::spawn(move || {
         let mut reader = registry.reader();
         let config = acl::Config {
-            accesses: vec![Capability::Write],
+            capabilities: vec![Capability::Write],
             ..acl::Config::default()
         };
         let tickets = support::tickets(auth::Listener::Ingest, public(SERVER));
@@ -2594,7 +2594,7 @@ async fn refusing_acl() -> Client<Acl> {
     thread::spawn(move || {
         let mut reader = registry.reader();
         let config = acl::Config {
-            accesses: vec![Capability::Write],
+            capabilities: vec![Capability::Write],
             ..acl::Config::default()
         };
         let tickets = support::tickets(auth::Listener::Ingest, public(SERVER));
@@ -2928,7 +2928,7 @@ async fn holding_acl(
     thread::spawn(move || {
         let mut reader = registry.reader();
         let config = acl::Config {
-            accesses: vec![Capability::Write],
+            capabilities: vec![Capability::Write],
             ..acl::Config::default()
         };
         let tickets = support::tickets(auth::Listener::Ingest, public(SERVER));
