@@ -292,7 +292,7 @@ enum Unvouched {
     },
 }
 
-/// What the ACL server gave for a request it allowed: a voucher for a
+/// What the ACL server gave for a request it vouched for: a voucher for a
 /// search or a show, a list voucher for a list.
 enum Vouched {
     Search(Voucher),
@@ -317,7 +317,7 @@ impl Vouched {
             }
             Self::List(voucher) => {
                 let listed = Forwarded::new(voucher, sent);
-                (Front::DENIALS, Job::List(List { listed }, answer))
+                (Front::NO_TOPIC, Job::List(List { listed }, answer))
             }
         }
     }
@@ -362,12 +362,11 @@ impl Unvouched {
 }
 
 impl Front {
-    /// The topic the scheduler queues every denial and every list under,
-    /// beside the real topics, so that a client naming many topics it may
-    /// not use opens no queue for each: denials and lists share one topic's
-    /// part of the worker, and within it each identity its own. Topics are
-    /// drawn at random, so a real one is all zeros only by a 2⁻¹²⁸ chance.
-    const DENIALS: TopicId = TopicId([0; 16]);
+    /// The topic the scheduler queues every denial and list under, so that
+    /// they open no queue per topic named: they share one topic's part of
+    /// the worker, and within it each identity its own. Topics are drawn at
+    /// random, so a real one is all zeros only by a 2⁻¹²⁸ chance.
+    const NO_TOPIC: TopicId = TopicId([0; 16]);
 
     /// Serves hellos to the server's keys whose public keys are `keys`, the
     /// primary key first, which `key_holder` answers, asking `acl` about
@@ -572,7 +571,7 @@ impl Front {
             Err(Unvouched::Denied(voucher)) => {
                 let denied = Forwarded::new(voucher, sent);
                 let job = Job::Deny(Deny { denied }, sender);
-                self.queue(Self::DENIALS, identity, deadline, job);
+                self.queue(Self::NO_TOPIC, identity, deadline, job);
             }
             Err(Unvouched::Failed { given, close }) => {
                 if let Some(reason) = close {
