@@ -130,3 +130,17 @@ ingest request names no topic.
 - An ingest request runs only on its identity's write topic.
 - An identity has at most one topic it holds `write` on.
 - An identity that holds `write` holds nothing else.
+
+## Update, 2026-12-07
+
+A list names no topic. A search's or a show's `QueryRequest` carries the
+topic's id, 16 bytes; a list's leaves the field empty, and a list whose
+topic field is not empty, or whose `after` is neither empty nor 16
+bytes, is refused as invalid. The query CLI takes the topic's id for a
+search or a show, and none for a list.
+
+A page lists only the live topics the identity is allowed. An allowance
+of an archived or deleted topic is left off, and counts toward neither
+the 64 topics of a page nor whether more follow: such a topic is denied
+alike with one the registry does not hold, so listing it would tell the
+client what a denial does not.

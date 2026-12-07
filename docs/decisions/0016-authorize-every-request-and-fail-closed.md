@@ -70,17 +70,20 @@ request already vouched for, until its voucher expires.
 
 ## Update, 2026-12-07
 
-A query request names its topic, and the front names it to its ACL server
-beside the connection id, method, id and hash. The ACL server authorizes
-`read` and `search` on that topic: it denies a topic the identity holds no
-allowance of with the capability, one the registry does not hold, and a
-deleted or archived one, all alike. The worker runs the request only if
+A search or a show names its topic, and the front names it to its ACL
+server beside the connection id, method, id and hash. The ACL server
+authorizes `read` and `search` on that topic: it denies a topic the
+identity holds no allowance of with the capability, one the registry
+does not hold, and a deleted or archived one, all alike. The worker runs the request only if
 the topic the client named, under its MAC, is the voucher's, and answers
 it denied only if that topic is the one the denial voucher names. A
 front that names another topic than its client named, or none when its
 client named one, therefore gets no answer the worker MACs, and cannot
 have the request run on any topic but the one its client named
 ([ADR 0040](0040-a-query-names-its-topic-by-id.md)). The query listener
-also serves `list`, which an identity holds apart from any topic. An
-identity that holds `write` holds nothing else, so no identity is
-accepted by both listeners.
+also serves `list`, which an identity holds apart from any topic. A list
+names no topic, and the front sends it whole to its ACL server in place
+of its method, id and hash; the ACL server hashes it itself, checks
+`list` for each list request against the registry as it is now, and
+builds the page from that registry. An identity that holds `write` holds
+nothing else, so no identity is accepted by both listeners.

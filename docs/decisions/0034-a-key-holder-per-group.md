@@ -311,19 +311,19 @@ restore mode it is five processes when a backup server runs.
 
 ## Update, 2026-12-07
 
-A query request names its topic by id, under the client's MAC, and the
-front names that topic to its ACL server. The voucher keeps its layout and
-names the topic the ACL server authorized; the worker runs a request only
-if the topic it decodes is the voucher's
-([ADR 0040](0040-a-query-names-its-topic-by-id.md)). The ACL server, alone,
-can therefore vouch for a query only on the topic its client named,
-even one the identity is not allowed, and for an ingest request, a head
-or an append, still on any topic.
+A search or a show names its topic by id, under the client's MAC, and
+the front names that topic to its ACL server. The voucher keeps its
+layout and names the topic the ACL server authorized; the worker runs a
+request only if the topic it decodes is the voucher's
+([ADR 0040](0040-a-query-names-its-topic-by-id.md)). The ACL server,
+alone, can therefore vouch for a search or a show only on the topic its
+client named, even one the identity is not allowed, and for an ingest
+request, a head or an append, still on any topic.
 
 A denial voucher names the topic the front named, if any, under its
-tag, and the worker answers a query `DENIED` under it only if the topic
-it decodes is that one. A search or a show whose topic field is not 16
-bytes is named to the ACL server as naming no topic. The ACL server
+tag, and the worker answers a search or a show `DENIED` under it only if
+the topic it decodes is that one. A search or a show whose topic field
+is not 16 bytes is named to the ACL server as naming no topic. The ACL server
 reads the registry for it as for every request, so it fails as
 unavailable while the registry cannot be read, and otherwise answers a
 denial voucher naming no topic, under which the worker answers it
@@ -337,7 +337,10 @@ domain string for the same answer. The invariant that a worker MACs only
 voucher, a worker MACs `DENIED` to a search or a show that names the
 topic the denial voucher names and to a head or an append under one
 naming no topic, and `INVALID` to a search or a show whose topic field
-is not 16 bytes under one naming no topic.
+is not 16 bytes under one naming no topic. A list names no topic, and
+under a denial voucher naming none the worker answers it `INVALID` when
+its `after` is neither empty nor 16 bytes or its topic field is not
+empty, and `DENIED` otherwise.
 
 The ACL server answers a list request with a list voucher that carries
 the page it builds from the registry; the worker checks it as any
@@ -345,4 +348,10 @@ voucher, the client's MAC included, and answers with the page
 ([ADR 0040](0040-a-query-names-its-topic-by-id.md)). The ACL server,
 alone, can thus also make up the page that answers a client's list
 request; beside that page, it still forges only the denials and
-fencings above.
+fencings above. The invariants on vouchers hold for list vouchers too: a
+worker MACs an answer to a list only under a list voucher or a denial
+voucher that verifies under its group's voucher key, no id of a
+connection gets more than one voucher, list voucher or denial voucher,
+and no request of a connection whose lifetime has ended gets any of
+them. A list voucher expires within the show cap, so a page outlives a
+disallow or a revocation until then.
