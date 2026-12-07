@@ -1078,7 +1078,10 @@ fn a_query_on_a_topic_not_its_identitys_is_denied_alike_whether_the_topic_exists
             let denied = authorize(&mut server, &request);
             let logged = log.take();
             assert_eq!(denied, Err(Unvouched::Denied), "{method:?} {named:?}");
-            assert!(logged.contains("may not use the topic named"), "{logged}");
+            assert!(
+                logged.contains("names no topic the identity may use"),
+                "{logged}"
+            );
         }
         id += 1;
         let request = request(connection, method, id);
@@ -1122,7 +1125,10 @@ fn a_query_naming_no_topic_gets_a_denial_voucher_naming_none_once_the_registry_i
         );
     }
     let logged = log.take();
-    assert!(logged.contains("may not use the topic named"), "{logged}");
+    assert!(
+        logged.contains("names no topic the identity may use"),
+        "{logged}"
+    );
     assert!(!logged.contains("ERROR"), "{logged}");
     failing.set(true);
     assert_eq!(

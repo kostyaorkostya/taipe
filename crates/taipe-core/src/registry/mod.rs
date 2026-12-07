@@ -462,8 +462,8 @@ pub enum Denied {
     Revoked,
     #[error("the identity lacks {0:?} access")]
     Lacks(Access),
-    #[error("the identity may not use the topic named")]
-    OtherTopic,
+    #[error("the request names no topic the identity may use")]
+    NoUsableTopic,
     #[error("the identity's topic is deleted")]
     TopicDeleted,
     #[error("the identity's topic is being archived")]
@@ -597,7 +597,7 @@ impl Registry {
         }
         let topic = identity.topic;
         if access != Access::Write && named != Some(topic) {
-            return Err(Denied::OtherTopic);
+            return Err(Denied::NoUsableTopic);
         }
         match self.topic(topic).map(|topic| topic.state) {
             None | Some(TopicState::Deleted) => return Err(Denied::TopicDeleted),

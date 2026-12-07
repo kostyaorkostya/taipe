@@ -7,7 +7,7 @@ use taipe_proto::query::v1::{
     query_response, query_server_message,
 };
 
-use super::{Error, Failure, Limits, Reason, Unauthenticated, Violation, named_topic};
+use super::{Error, Failure, Limits, Reason, Unauthenticated, Violation};
 use crate::auth::{Authenticated, MAC_LEN, Method, Sent};
 use crate::message::{Framed, MAX_MESSAGE, MessageReader, write_encoded, write_message};
 
@@ -279,7 +279,7 @@ impl QueryServer {
         };
         self.awaiting = Some(Awaiting {
             id,
-            held: kind.map(|kind| (kind, bytes, named_topic(&request.topic))),
+            held: kind.map(|kind| (kind, bytes, TopicId::try_from(&request.topic[..]).ok())),
         });
         Ok(None)
     }

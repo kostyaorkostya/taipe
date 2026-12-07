@@ -648,7 +648,7 @@ pub fn authorize_denies_a_topic_named_other_than_the_identitys(registries: &mut 
         ] {
             assert_eq!(
                 registry.authorize(identity_id(1), access, named),
-                Err(Denied::OtherTopic),
+                Err(Denied::NoUsableTopic),
                 "{access:?} {named:?}"
             );
         }

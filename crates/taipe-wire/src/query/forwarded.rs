@@ -13,7 +13,7 @@ use taipe_proto::query::v1::{
 };
 
 use super::convert::Wire;
-use super::{Failure, SearchArgs, ShowArgs, named_topic};
+use super::{Failure, SearchArgs, ShowArgs};
 use crate::auth::{
     Authenticated, CheckError, DenialVoucher, Forwarded, Method, Rejection, ResponseKey, WorkerKeys,
 };
@@ -137,7 +137,7 @@ pub fn open_denied(
         Method::Show => show(messages, method, id)?.1,
         Method::Head | Method::Append => return Err(Rejection::Request),
     };
-    match (named_topic(&field), topic) {
+    match (TopicId::try_from(&field[..]).ok(), topic) {
         (Some(named), Some(topic)) if named == topic => Ok(Answer::Denied),
         (None, None) => Ok(Answer::Invalid(format!(
             "the topic id is {} bytes, not 16",
@@ -150,7 +150,7 @@ pub fn open_denied(
 /// Checks that the request, whose topic field is `field`, names `topic`,
 /// the one its voucher names.
 fn vouched(field: &[u8], topic: TopicId) -> Result<(), Rejection> {
-    if named_topic(field) == Some(topic) {
+    if TopicId::try_from(field).ok() == Some(topic) {
         Ok(())
     } else {
         Err(Rejection::Request)
