@@ -62,8 +62,8 @@ pub struct ShowArgs {
     pub from: Option<TextPosition>,
 }
 
-/// What a query CLI asks to be listed: the page of the topics it may use
-/// after `after`, from the first if `None`.
+/// What a query CLI asks to be listed: the page of the topics its identity
+/// may use after `after`, from the first if `None`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ListArgs {
     pub after: Option<TopicId>,

@@ -648,8 +648,9 @@ enum Admission {
 struct Fences {
     acl: Client<Acl>,
     connections: RefCell<HashMap<ConnectionId, Rc<Fence>>>,
-    /// How many `Admit`s, `Authorize`s and `AuthorizeList`s were asked: each call's number,
-    /// in the order the calls are made, which is the order of their answers.
+    /// How many `Admit`s, `Authorize`s and `AuthorizeList`s were asked:
+    /// each call's number, in the order the calls are made, which is the
+    /// order of their answers.
     calls: Cell<u64>,
     /// The numbers of the `Admit`s whose answers are not taken yet.
     admitting: RefCell<BTreeSet<u64>>,
@@ -658,10 +659,11 @@ struct Fences {
 }
 
 impl Fences {
-    /// Asks the ACL server for a voucher for `request` before returning, so
-    /// that calls are made in the order of these calls. A refusal is
-    /// returned only once the answers of the `Admit`s asked before it are
-    /// taken: a connection one of them fenced then shows as fenced.
+    /// Asks the ACL server for a voucher or a list voucher for `request`
+    /// before returning, so that calls are made in the order of these
+    /// calls. A refusal is returned only once the answers of the `Admit`s
+    /// asked before it are taken: a connection one of them fenced then shows
+    /// as fenced.
     fn authorize<M, V>(
         self: &Rc<Self>,
         request: M,

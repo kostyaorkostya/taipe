@@ -89,6 +89,7 @@ impl Request {
             Self::Search { sent, .. } | Self::Show { sent, .. } | Self::List { sent, .. } => sent,
         }
     }
+
     /// Returns the topic a search or a show names, `None` if its topic
     /// field is not 16 bytes, and for a list, which names none.
     #[must_use]

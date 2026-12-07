@@ -1,6 +1,6 @@
 //! Pages, shown entries and listed topics as an agent reads them: text by
-//! default, JSON on request. Their text is untrusted, so text output escapes whatever could
-//! steer a terminal or reorder what is shown.
+//! default, JSON on request. Their text is untrusted, so text output
+//! escapes whatever could steer a terminal or reorder what is shown.
 
 use std::borrow::Cow;
 use std::fmt::{self, Write as _};
