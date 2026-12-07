@@ -482,10 +482,9 @@ Each ACL server keeps a connection table in memory: each connection it
 admitted, with its identity, its hello's timestamp and the end of its
 lifetime, until it fences the connection or its front sends `Closed` for
 it. When it answers an `Admit`, an `Authorize` or an `AuthorizeList` it
-first drops the connections whose lifetime has ended. `Closed` for a connection not in
-the table changes nothing.
-The caps on connections, in all and for each identity, count the
-table's connections
+first drops the connections whose lifetime has ended. `Closed` for a
+connection not in the table changes nothing. The caps on connections, in
+all and for each identity, count the table's connections
 ([wire.md](wire.md)); `<service>.front.max_connections` and
 `max_connections_per_identity` set them
 ([operations.md](../operations.md)), and a front counts none of them.
@@ -649,12 +648,12 @@ voucher. The worker runs the request only if, checked in this order:
 For a request its ACL server answered with a denial voucher, a front
 sends its worker what it sends for a vouched request, with the denial
 voucher in place of the voucher. The ingest front sends it outside its
-scheduler (see What a front keeps toward its worker); the
-query front queues it like any request, under the request's deadline,
-charged to the identity in a share of the worker all denials and lists
-take together ([operations.md](../operations.md)). The worker answers only a
-request that passes every check above but the expiry, check 5 comparing
-the request with the denial voucher, and answers with its `Mac`:
+scheduler (see What a front keeps toward its worker); the query front
+queues it like any request, under the request's deadline, charged to the
+identity in a share of the worker all denials and lists take together
+([operations.md](../operations.md)). The worker answers only a request
+that passes every check above but the expiry, check 5 comparing the
+request with the denial voucher, and answers with its `Mac`:
 
 - `DENIED` to a search or a show that names a topic, under a denial
   voucher naming that topic, and to a head or an append under a denial

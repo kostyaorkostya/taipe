@@ -320,17 +320,17 @@ alone, can therefore vouch for a search or a show only on the topic its
 client named, even one the identity is not allowed, and for an ingest
 request, a head or an append, still on any topic.
 
-A denial voucher names the topic the front named, if any, under its
-tag, and the worker answers a search or a show `DENIED` under it only if
-the topic it decodes is that one. A search or a show whose topic field
-is not 16 bytes is named to the ACL server as naming no topic. The ACL server
-reads the registry for it as for every request, so it fails as
+A denial voucher names the topic the front named, if any, under its tag,
+and the worker answers a search or a show `DENIED` under it only if the
+topic it decodes is that one. A search or a show whose topic field is
+not 16 bytes is named to the ACL server as naming no topic. The ACL
+server reads the registry for it as for every request, so it fails as
 unavailable while the registry cannot be read, and otherwise answers a
 denial voucher naming no topic, under which the worker answers it
 `INVALID`. ADR 0040 refuses such a request as invalid, and a client acts
 on `INVALID` only under the worker's MAC, which the worker gives only
-under a voucher or a denial voucher. Answering it `DENIED`, or having the
-front end the connection with `PROTOCOL`, would not refuse it as
+under a voucher or a denial voucher. Answering it `DENIED`, or having
+the front end the connection with `PROTOCOL`, would not refuse it as
 invalid; a voucher kind of its own would cost another structure and
 domain string for the same answer. The invariant that a worker MACs only
 `DENIED` under a denial voucher therefore now reads: under a denial
@@ -355,5 +355,6 @@ request. The invariants on vouchers hold for list vouchers too: a worker
 MACs an answer to a list only under a list voucher or a denial voucher
 that verifies under its group's voucher key, no id of a connection gets
 more than one voucher, list voucher or denial voucher, and no request of
-a connection whose lifetime has ended gets any of them. A list voucher expires within the show cap, so a page outlives a
-disallow or a revocation until then.
+a connection whose lifetime has ended gets any of them. A list voucher
+expires within the show cap, so a page outlives a disallow or a
+revocation until then.
