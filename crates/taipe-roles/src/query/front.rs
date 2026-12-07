@@ -830,7 +830,8 @@ impl Job {
     }
 
     /// Returns what answers the client from what the worker `answered` to
-    /// a denial: `DENIED`, or nothing for a request that failed its checks.
+    /// a denial: `DENIED` or `INVALID`, as the denial voucher and the
+    /// request decide, or nothing for a request that failed its checks.
     fn denied(answered: Result<Option<Authenticated>, taipe_ipc::Error>) -> Option<Given> {
         let failure = match answered {
             Ok(denied) => return denied.map(Given::Authenticated),

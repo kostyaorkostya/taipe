@@ -58,8 +58,9 @@ pub struct List {
     pub listed: Forwarded<ListVoucher>,
 }
 
-/// Asks for the answer `DENIED` to the client's request in `denied`, which
-/// its ACL server denied.
+/// Asks for the answer to the client's request in `denied`, which its ACL
+/// server denied: `DENIED` or `INVALID`, as the denial voucher and the
+/// request decide.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Deny {
     pub denied: Forwarded<DenialVoucher>,
@@ -115,8 +116,8 @@ impl Method<Queries> for List {
 }
 
 impl Method<Queries> for Deny {
-    /// `DENIED`, MAC'd for the client; `None` if the request failed a
-    /// check.
+    /// `DENIED` or `INVALID`, as the denial voucher and the request decide,
+    /// MAC'd for the client; `None` if the request failed a check.
     type Response = Option<Authenticated>;
 }
 
