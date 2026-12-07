@@ -10,8 +10,8 @@ use std::collections::BTreeMap;
 
 use super::{
     Access, Audited, BeginError, Capabilities, Capability, Change, ChangeError, Denied, Identity,
-    MAX_FIRST_ALLOWANCES, MAX_NAME_BYTES, Operation, OperationId, PublicKey, Refusal, Registry,
-    RegistryRead, RegistryWrite, RestoreRecord, Topic, TopicState,
+    ListedTopic, MAX_FIRST_ALLOWANCES, MAX_NAME_BYTES, Operation, OperationId, PublicKey, Refusal,
+    Registry, RegistryRead, RegistryWrite, RestoreRecord, Topic, TopicPage, TopicState,
 };
 use crate::index::Timestamp;
 use crate::log::{Digest, End, IdentityId, Lsn, TopicId};
@@ -89,6 +89,13 @@ macro_rules! registry_conformance {
             no_replay_is_applied_once_the_replay_ended,
             authorize_denies_writing_a_topic_being_archived,
             authorize_denies_every_access_to_an_archived_topic,
+            list_pages_the_allowed_topics_in_id_order,
+            list_says_more_only_past_a_full_page,
+            list_leaves_out_archived_and_deleted_topics,
+            list_depends_only_on_the_topics_the_identity_may_use,
+            list_of_an_identity_holding_only_list_is_empty,
+            list_denies_without_list_revoked_and_unknown_identities,
+            list_shows_a_topics_current_name,
         );
     };
     (@tests $new:expr; $($name:ident),* $(,)?) => {
@@ -1955,5 +1962,195 @@ pub fn no_replay_is_applied_once_the_replay_ended(registries: &mut dyn Registrie
     assert_eq!(
         replay(registries, audited(2, create_topic(2, "b"))),
         Err(Refusal::ReplayEnded)
+    );
+}
+
+/// Returns the capabilities identity `1` of the list cases holds on topic
+/// `n`: read on odd topics, read and search on even ones.
+fn listed_capabilities(n: u8) -> Capabilities {
+    if n.is_multiple_of(2) {
+        Capabilities::ALL
+    } else {
+        Capabilities::READ
+    }
+}
+
+fn listed(n: u8) -> ListedTopic {
+    ListedTopic {
+        id: topic_id(n),
+        name: n.to_string(),
+        capabilities: listed_capabilities(n),
+    }
+}
+
+/// Applies topics `1` to `count`, each named its number, and identity `1`,
+/// which holds `list` and an allowance of each.
+fn lister_of(registries: &mut dyn Registries, count: u8) {
+    for n in 1..=count {
+        apply(registries, create_topic(n, &n.to_string()));
+    }
+    let allowances: Vec<_> = (1..=count)
+        .map(|n| (topic_id(n), listed_capabilities(n)))
+        .collect();
+    apply(registries, add_reader(1, "l", &allowances, true));
+}
+
+fn page(registries: &mut dyn Registries, after: Option<u8>) -> TopicPage {
+    registry(registries)
+        .list(identity_id(1), after.map(topic_id))
+        .expect("list")
+}
+
+pub fn list_pages_the_allowed_topics_in_id_order(registries: &mut dyn Registries) {
+    lister_of(registries, 70);
+    assert_eq!(
+        page(registries, None),
+        TopicPage {
+            topics: (1..=64).map(listed).collect(),
+            more: true,
+        }
+    );
+    assert_eq!(
+        page(registries, Some(64)),
+        TopicPage {
+            topics: (65..=70).map(listed).collect(),
+            more: false,
+        }
+    );
+    assert_eq!(
+        page(registries, Some(70)),
+        TopicPage {
+            topics: Vec::new(),
+            more: false,
+        }
+    );
+    let mut after_two = [2; 16];
+    after_two[15] = 3;
+    assert!(TopicId(after_two) > topic_id(2) && TopicId(after_two) < topic_id(3));
+    let from_unknown = registry(registries)
+        .list(identity_id(1), Some(TopicId(after_two)))
+        .expect("list");
+    assert_eq!(from_unknown.topics.first(), Some(&listed(3)));
+    assert_eq!(from_unknown.topics.len(), TopicPage::MOST);
+    assert!(from_unknown.more);
+}
+
+pub fn list_says_more_only_past_a_full_page(registries: &mut dyn Registries) {
+    lister_of(registries, 65);
+    let first = page(registries, None);
+    assert_eq!(first.topics.len(), TopicPage::MOST);
+    assert!(first.more);
+    assert_eq!(page(registries, Some(1)).topics.len(), TopicPage::MOST);
+    assert!(!page(registries, Some(1)).more);
+    apply(registries, disallow(1, topic_id(65)));
+    let first = page(registries, None);
+    assert_eq!(first.topics, (1..=64).map(listed).collect::<Vec<_>>());
+    assert!(!first.more);
+}
+
+pub fn list_leaves_out_archived_and_deleted_topics(registries: &mut dyn Registries) {
+    lister_of(registries, 68);
+    apply(registries, archive_topic(3));
+    apply(registries, Change::DeleteTopic { id: topic_id(5) });
+    let expected = |range: std::ops::RangeInclusive<u8>| {
+        range
+            .filter(|n| ![3, 5].contains(n))
+            .map(listed)
+            .collect::<Vec<_>>()
+    };
+    let first = page(registries, None);
+    assert_eq!(first.topics, expected(1..=66));
+    assert!(first.more);
+    apply(registries, archive_topic(67));
+    apply(registries, Change::DeleteTopic { id: topic_id(68) });
+    let first = page(registries, None);
+    assert_eq!(first.topics, expected(1..=66));
+    assert!(!first.more);
+    apply(registries, unarchive_topic(3));
+    assert_eq!(page(registries, None).topics.get(2), Some(&listed(3)));
+}
+
+pub fn list_depends_only_on_the_topics_the_identity_may_use(registries: &mut dyn Registries) {
+    lister_of(registries, 66);
+    let afters = [None, Some(0), Some(1), Some(64), Some(66), Some(200)];
+    let pages = |registries: &mut dyn Registries| afters.map(|after| page(registries, after));
+    let before = pages(registries);
+    for n in 100..=110 {
+        apply(registries, create_topic(n, &n.to_string()));
+    }
+    apply(registries, allow(1, topic_id(100), Capabilities::ALL));
+    apply(registries, allow(1, topic_id(101), Capabilities::READ));
+    apply(registries, archive_topic(100));
+    apply(registries, Change::DeleteTopic { id: topic_id(101) });
+    apply(registries, archive_topic(102));
+    apply(
+        registries,
+        add_reader(2, "other", &[(topic_id(103), Capabilities::ALL)], true),
+    );
+    assert_eq!(pages(registries), before);
+}
+
+pub fn list_of_an_identity_holding_only_list_is_empty(registries: &mut dyn Registries) {
+    topic_with_writer(registries);
+    apply(registries, add_reader(2, "l", &[], true));
+    assert_eq!(
+        registry(registries).list(identity_id(2), None),
+        Ok(TopicPage::default())
+    );
+}
+
+pub fn list_denies_without_list_revoked_and_unknown_identities(registries: &mut dyn Registries) {
+    topic_with_writer(registries);
+    apply(
+        registries,
+        add_reader(2, "r", &[(topic_id(1), Capabilities::ALL)], false),
+    );
+    apply(
+        registries,
+        add_reader(3, "l", &[(topic_id(1), Capabilities::ALL)], true),
+    );
+    let list = |registries: &mut dyn Registries, n| registry(registries).list(identity_id(n), None);
+    assert_eq!(list(registries, 1), Err(Denied::NoList));
+    assert_eq!(list(registries, 2), Err(Denied::NoList));
+    assert_eq!(list(registries, 9), Err(Denied::UnknownIdentity));
+    assert!(list(registries, 3).is_ok());
+    apply(
+        registries,
+        Change::Disallow {
+            id: identity_id(3),
+            topic: None,
+        },
+    );
+    assert_eq!(list(registries, 3), Err(Denied::NoList));
+    apply(
+        registries,
+        Change::Allow {
+            id: identity_id(3),
+            allowance: None,
+        },
+    );
+    assert!(list(registries, 3).is_ok());
+    apply(registries, Change::RevokeIdentity { id: identity_id(3) });
+    assert_eq!(list(registries, 3), Err(Denied::Revoked));
+}
+
+pub fn list_shows_a_topics_current_name(registries: &mut dyn Registries) {
+    lister_of(registries, 2);
+    apply(
+        registries,
+        Change::RenameTopic {
+            id: topic_id(2),
+            name: "renamed".to_owned(),
+        },
+    );
+    assert_eq!(
+        page(registries, None).topics,
+        [
+            listed(1),
+            ListedTopic {
+                name: "renamed".to_owned(),
+                ..listed(2)
+            }
+        ]
     );
 }

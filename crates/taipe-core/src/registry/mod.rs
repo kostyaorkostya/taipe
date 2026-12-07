@@ -6,6 +6,7 @@ pub mod conformance;
 mod memory;
 
 use std::collections::{BTreeMap, HashMap};
+use std::ops::Bound;
 
 use crate::index::Timestamp;
 use crate::log::{End, IdentityId, StorageError, TopicId};
@@ -354,6 +355,31 @@ pub enum Access {
     Write,
 }
 
+/// One page of the topics an identity may use, as [`Registry::list`] gives
+/// it.
+#[derive(Clone, PartialEq, Eq, Default, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TopicPage {
+    /// In the order of their ids, at most [`Self::MOST`].
+    pub topics: Vec<ListedTopic>,
+    /// More topics the identity may use follow the last one.
+    pub more: bool,
+}
+
+impl TopicPage {
+    /// Most topics on a page, so that the page's answer fits one message.
+    pub const MOST: usize = 64;
+}
+
+/// A topic on a [`TopicPage`], with its allowance's capabilities.
+#[derive(Clone, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ListedTopic {
+    pub id: TopicId,
+    pub name: String,
+    pub capabilities: Capabilities,
+}
+
 /// A capability an identity may hold, of those a listener serves.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -498,6 +524,8 @@ pub enum Denied {
     Lacks(Access),
     #[error("the request names no topic the identity may use")]
     NoUsableTopic,
+    #[error("the identity does not hold list")]
+    NoList,
     #[error("the topic is deleted")]
     TopicDeleted,
     #[error("the topic is being archived")]
@@ -653,6 +681,39 @@ impl Registry {
             return Err(Denied::BeingArchived);
         }
         Ok(topic)
+    }
+
+    /// Returns the page of the live topics `identity` holds an allowance of
+    /// whose ids are greater than `after`, so the topics [`Self::authorize`]
+    /// grants it `read` or `search` on.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Denied`] if the identity is unknown, revoked or does not
+    /// hold `list`.
+    pub fn list(&self, identity: IdentityId, after: Option<TopicId>) -> Result<TopicPage, Denied> {
+        let identity = self.identity(identity).ok_or(Denied::UnknownIdentity)?;
+        if identity.revoked {
+            return Err(Denied::Revoked);
+        }
+        if !identity.list {
+            return Err(Denied::NoList);
+        }
+        let from = after.map_or(Bound::Unbounded, Bound::Excluded);
+        let mut listable = identity
+            .allowances
+            .range((from, Bound::Unbounded))
+            .filter_map(|(id, capabilities)| {
+                let topic = self.topic(*id).filter(|topic| topic.is_live())?;
+                Some(ListedTopic {
+                    id: *id,
+                    name: topic.name.clone(),
+                    capabilities: *capabilities,
+                })
+            });
+        let topics = listable.by_ref().take(TopicPage::MOST).collect();
+        let more = listable.next().is_some();
+        Ok(TopicPage { topics, more })
     }
 
     /// Returns whether `identity` holds `capability`: `write` while its write
