@@ -1409,6 +1409,7 @@ fn only_one_list_request_whole_is_read_as_a_list() {
         framed(&[QueryClientMessage::default()]),
         [&bytes[..], &[0]].concat(),
         bytes[..bytes.len() - 1].to_vec(),
+        vec![2, 0xff, 0xff],
         Vec::new(),
     ] {
         assert_eq!(ListArgs::read(&not_one), None, "{not_one:?}");

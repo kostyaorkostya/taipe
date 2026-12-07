@@ -2238,7 +2238,8 @@ fn bytes_that_are_not_one_list_request_are_refused_and_record_no_id() {
     let twice = Bytes::from([&list[..], &list[..]].concat());
     let trailing = Bytes::from([&list[..], &[0][..]].concat());
     let cut = list.slice(..list.len() - 1);
-    for bytes in [search, twice, trailing, cut, Bytes::new()] {
+    let undecodable = Bytes::from_static(&[2, 0xff, 0xff]);
+    for bytes in [search, twice, trailing, cut, undecodable, Bytes::new()] {
         let log = Log::start();
         let refused = authorize_list(&mut server, connection, 1, &bytes);
         let logged = log.take();
