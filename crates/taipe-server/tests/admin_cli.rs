@@ -19,31 +19,46 @@ use zeroize::Zeroizing;
 
 const BIN: &str = env!("CARGO_BIN_EXE_taipe-server");
 
-/// Serves one connection on `socket`, answering its first request with
-/// `answer`, then hangs up without ending the connection as the protocol
-/// does, as a server killed right after a change would. Returns the request.
-fn answer_then_vanish(
+/// Serves one connection on `socket`, answering its requests in turn with
+/// `answers`, then hangs up without ending the connection as the protocol
+/// does, as a server killed right after a change would. Returns the
+/// requests it answered.
+fn answer_each_then_vanish(
     socket: &Path,
-    answer: Result<AdminAnswer, Failure>,
-) -> thread::JoinHandle<AdminRequest> {
+    answers: Vec<Result<AdminAnswer, Failure>>,
+) -> thread::JoinHandle<Vec<AdminRequest>> {
     let listener = UnixListener::bind(socket).unwrap();
     thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         let mut server = AdminServer::new();
         let mut chunk = vec![0; 1 << 16];
-        let (request, reply) = loop {
-            if let Some(request) = server.next_request().unwrap() {
-                break request;
-            }
-            let read = stream.read(&mut chunk).unwrap();
-            server.push(&chunk[..read]);
-        };
-        server.answer(reply, answer);
-        let mut out = Vec::new();
-        server.drain_output(&mut out);
-        stream.write_all(&out).unwrap();
-        request
+        let mut requests = Vec::new();
+        for answer in answers {
+            let (request, reply) = loop {
+                if let Some(request) = server.next_request().unwrap() {
+                    break request;
+                }
+                let read = stream.read(&mut chunk).unwrap();
+                server.push(&chunk[..read]);
+            };
+            requests.push(request);
+            server.answer(reply, answer);
+            let mut out = Vec::new();
+            server.drain_output(&mut out);
+            stream.write_all(&out).unwrap();
+        }
+        requests
     })
+}
+
+/// Serves one connection on `socket` as [`answer_each_then_vanish`] does,
+/// answering its first request alone, and returns that request.
+fn answer_then_vanish(
+    socket: &Path,
+    answer: Result<AdminAnswer, Failure>,
+) -> thread::JoinHandle<AdminRequest> {
+    let server = answer_each_then_vanish(socket, vec![answer]);
+    thread::spawn(move || server.join().unwrap().remove(0))
 }
 
 fn agent() -> Identity {
@@ -218,6 +233,51 @@ fn an_issue_gives_list_only_when_told_and_prints_its_credential_however_naming_e
         }])
     );
     assert!(ran.said.contains("cannot name the topics"), "{}", ran.said);
+}
+
+#[test]
+fn an_issue_prints_the_id_of_the_topic_not_deleted_of_each_name_it_allows() {
+    let dir = TempDir::new().unwrap();
+    let socket = dir.path().join("admin.sock");
+    let topic = |n, state| Topic {
+        id: TopicId([n; 16]),
+        name: "work".into(),
+        state,
+    };
+    let server = answer_each_then_vanish(
+        &socket,
+        vec![
+            Ok(AdminAnswer::Issued(Issued {
+                identity: agent(),
+                private_key: Zeroizing::new([6; 32]),
+                server_key: [7; 32],
+            })),
+            Ok(AdminAnswer::Topics(Listed {
+                items: vec![
+                    topic(1, TopicState::Deleted),
+                    topic(2, TopicState::Live { unarchived: None }),
+                    topic(3, TopicState::Deleted),
+                ],
+                more: false,
+            })),
+        ],
+    );
+    let run = admin(
+        &socket,
+        &["identity", "issue", "agent", "--allow", "work=search"],
+    );
+    server.join().unwrap();
+    let said = String::from_utf8(run.stderr).unwrap();
+    assert!(run.status.success(), "{said}");
+    let printed: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(
+        printed["identity"]["allowances"],
+        serde_json::json!([{
+            "topic": "02".repeat(16),
+            "topic_name": "work",
+            "capabilities": { "read": false, "search": true },
+        }])
+    );
 }
 
 #[test]

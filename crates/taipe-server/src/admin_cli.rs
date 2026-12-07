@@ -442,7 +442,9 @@ impl IdentityCommand {
     }
 
     /// Adds an identity with `request`, an issue or a grant, and prints it
-    /// with the allowances it was `given`, and an issued credential.
+    /// with the allowances it was `given`, each topic's id that of the topic
+    /// not deleted of its name, as the admin server resolves it, and an
+    /// issued credential.
     fn add(
         mut admin: Connection,
         request: AdminRequest,
@@ -454,13 +456,18 @@ impl IdentityCommand {
         } else {
             (admin.ask(request)?, None)
         };
-        let names = admin.topic_names(identity.write_topic.is_some() || !given.is_empty());
+        let topics = admin.topics(identity.write_topic.is_some() || !given.is_empty());
         let allowances = allowances_json(given.iter().map(|(name, capabilities)| {
-            let id = names
+            let id = topics
                 .iter()
-                .find_map(|(id, named)| (named == name).then_some(*id));
+                .find(|topic| !topic.is_deleted() && topic.name == *name)
+                .map(|topic| topic.id);
             (id, Some(name.clone()), *capabilities)
         }));
+        let names = topics
+            .into_iter()
+            .map(|topic| (topic.id, topic.name))
+            .collect();
         let printed = identity_json(&identity, &allowances, &names);
         admin.print(&match issued {
             Some(issued) => issued_json(&issued, &printed),
@@ -701,19 +708,22 @@ impl Connection {
     /// `needed`. They name the answer to a request already carried out, so
     /// failing to ask is only warned of.
     fn topic_names(&mut self, needed: bool) -> HashMap<TopicId, String> {
+        self.topics(needed)
+            .into_iter()
+            .map(|topic| (topic.id, topic.name))
+            .collect()
+    }
+
+    /// Returns every topic, deleted ones included, asking only if `needed`,
+    /// and warning of a failure to ask, as [`Self::topic_names`] does.
+    fn topics(&mut self, needed: bool) -> Vec<Topic> {
         if !needed {
-            return HashMap::new();
+            return Vec::new();
         }
-        match self.all_topics() {
-            Ok(topics) => topics
-                .into_iter()
-                .map(|topic| (topic.id, topic.name))
-                .collect(),
-            Err(error) => {
-                eprintln!("taipe-server admin: cannot name the topics: {error}");
-                HashMap::new()
-            }
-        }
+        self.all_topics().unwrap_or_else(|error| {
+            eprintln!("taipe-server admin: cannot name the topics: {error}");
+            Vec::new()
+        })
     }
 }
 
