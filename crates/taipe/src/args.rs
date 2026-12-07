@@ -17,7 +17,7 @@ use crate::Invocation;
 use crate::render::escape;
 use crate::shell;
 use crate::time::When;
-use crate::token::{Cursor, Position, Ref, TopicId};
+use crate::token::{Cursor, HexTopicId, Position, Ref};
 
 /// Hits per page unless given.
 pub const DEFAULT_LIMIT: u16 = 20;
@@ -33,7 +33,7 @@ pub struct Args {
     pub config: Option<PathBuf>,
     /// the id of the topic to read, as the admin CLI prints it
     #[argh(option)]
-    pub topic: TopicId,
+    pub topic: HexTopicId,
     #[argh(subcommand)]
     pub command: Command,
 }

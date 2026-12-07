@@ -111,7 +111,7 @@ const TEST_TOPIC: &str = "00112233445566778899aabbccddeeff";
 pub struct Invocation {
     pub program: String,
     pub config: Option<String>,
-    pub topic: token::TopicId,
+    pub topic: token::HexTopicId,
 }
 
 impl Invocation {
