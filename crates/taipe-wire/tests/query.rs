@@ -3,6 +3,7 @@ use taipe_core::index::{
     HandlePrefix, Kind, MAX_ID_BYTES, Printed, RefPrefix, Timestamp, VariantArray,
 };
 use taipe_core::log::{IdentityId, TopicId};
+use taipe_core::registry::{Capabilities, ListedTopic, MAX_NAME_BYTES, TopicPage};
 use taipe_core::search::{
     Ambiguous, Candidate, Collapse, Filter, Hit, Input, MAX_CANDIDATES, MAX_LIMIT, MAX_LISTED,
     MAX_TERM_BYTES, MAX_TERMS, Order, Page, Query, SNIPPET_BYTES, Shown, ShownDoc, ShownEntry,
@@ -15,9 +16,9 @@ use taipe_wire::auth::{
 use taipe_wire::message::{self, MAX_MESSAGE, MessageReader, write_message};
 use taipe_wire::noise::HASH_LEN;
 use taipe_wire::query::{
-    self as wire, Answer, Error, Event, Failure, Limits, MAX_CURSOR, QueryClient, QueryServer,
-    Reason, Reply, Request, SealedCursor, SearchArgs, SendError, ShowArgs, Unauthenticated,
-    Violation,
+    self as wire, Answer, Error, Event, Failure, Limits, ListArgs, MAX_CURSOR, QueryClient,
+    QueryServer, Reason, Reply, Request, SealedCursor, SearchArgs, SendError, ShowArgs,
+    Unauthenticated, Violation,
 };
 
 mod support;
@@ -40,7 +41,8 @@ struct Answering {
 
 fn answering(request: Request) -> Answering {
     let (id, hash) = (request.sent().id, request.sent().hash);
-    let (Request::Search { reply, .. } | Request::Show { reply, .. }) = request;
+    let (Request::Search { reply, .. } | Request::Show { reply, .. } | Request::List { reply, .. }) =
+        request;
     Answering { reply, id, hash }
 }
 
@@ -1302,4 +1304,182 @@ fn a_failure_sent_without_a_mac_carries_none() {
             Some((1, v1::failure::Reason::Unavailable))
         ]
     );
+}
+
+/// Returns a page of `count` topics, each with a name of the longest a
+/// registry gives and both capabilities.
+fn longest_page(count: usize) -> TopicPage {
+    TopicPage {
+        topics: (0..count)
+            .map(|n| ListedTopic {
+                id: TopicId([u8::try_from(n % 256).unwrap(); 16]),
+                name: "n".repeat(MAX_NAME_BYTES),
+                capabilities: Capabilities::ALL,
+            })
+            .collect(),
+        more: true,
+    }
+}
+
+#[test]
+fn a_list_arrives_with_the_after_it_was_sent_with_and_no_topic_and_its_page_comes_back() {
+    let (mut client, mut server) = connected();
+    let after = TopicId([3; 16]);
+    let id = client.list(ListArgs { after: Some(after) }).unwrap();
+    let (mut requests, _) = pump(&mut client, &mut server);
+    let request = requests.pop().unwrap();
+    assert_eq!(request.topic(), None);
+    let sent = request.sent().clone();
+    assert_eq!(sent.method, Method::List);
+    let (read_id, hash, list) = ListArgs::read(&sent.bytes).unwrap();
+    assert_eq!(
+        (read_id, hash, list),
+        (id, sent.hash, Ok(ListArgs { after: Some(after) }))
+    );
+    let page = TopicPage {
+        topics: vec![ListedTopic {
+            id: TopicId([4; 16]),
+            name: "four".into(),
+            capabilities: Capabilities::SEARCH,
+        }],
+        more: true,
+    };
+    answering(request).give(&mut server, Answer::List(page.clone()));
+    let (_, events) = pump(&mut client, &mut server);
+    assert_eq!(
+        events,
+        [Event::List {
+            id,
+            answer: Ok(page)
+        }]
+    );
+}
+
+#[test]
+fn a_first_list_sends_an_empty_after() {
+    let (mut client, mut server) = connected();
+    client.list(ListArgs { after: None }).unwrap();
+    let (mut requests, _) = pump(&mut client, &mut server);
+    let (_, _, list) = ListArgs::read(&requests.pop().unwrap().sent().bytes).unwrap();
+    assert_eq!(list, Ok(ListArgs { after: None }));
+}
+
+/// Returns list `id`'s request message, after `after`, its topic field
+/// `topic`.
+fn raw_list(id: u64, after: &[u8], topic: &[u8]) -> QueryClientMessage {
+    QueryClientMessage {
+        body: Some(query_client_message::Body::Request(v1::QueryRequest {
+            id,
+            topic: Bytes::copy_from_slice(topic),
+            body: Some(query_request::Body::List(v1::ListRequest {
+                after: Bytes::copy_from_slice(after),
+            })),
+        })),
+    }
+}
+
+fn framed(messages: &[QueryClientMessage]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for message in messages {
+        write_message(&mut bytes, message).unwrap();
+    }
+    bytes
+}
+
+#[test]
+fn only_one_list_request_whole_is_read_as_a_list() {
+    let list = raw_list(7, &[], &[]);
+    let bytes = framed(std::slice::from_ref(&list));
+    assert_eq!(
+        ListArgs::read(&bytes),
+        Some((
+            7,
+            *blake3::hash(&bytes).as_bytes(),
+            Ok(ListArgs { after: None })
+        ))
+    );
+    let search = raw_search(7, |_| {});
+    let end = QueryClientMessage {
+        body: Some(query_client_message::Body::End(v1::End::default())),
+    };
+    for not_one in [
+        framed(&[search]),
+        framed(&[list.clone(), list.clone()]),
+        framed(&[end]),
+        framed(&[QueryClientMessage::default()]),
+        [&bytes[..], &[0]].concat(),
+        bytes[..bytes.len() - 1].to_vec(),
+        Vec::new(),
+    ] {
+        assert_eq!(ListArgs::read(&not_one), None, "{not_one:?}");
+    }
+}
+
+#[test]
+fn a_list_naming_a_topic_or_after_an_id_of_another_length_breaks_a_rule() {
+    let read = |after: &[u8], topic: &[u8]| {
+        ListArgs::read(&framed(&[raw_list(0, after, topic)]))
+            .unwrap()
+            .2
+    };
+    assert_eq!(
+        read(&[9; 16], &[]),
+        Ok(ListArgs {
+            after: Some(TopicId([9; 16]))
+        })
+    );
+    for len in [1, 15, 17] {
+        assert_eq!(
+            read(&vec![9; len], &[]),
+            Err(format!("the list's after is {len} bytes, not 16 or none"))
+        );
+    }
+    for len in [1, 16] {
+        assert_eq!(
+            read(&[], &vec![9; len]),
+            Err(format!(
+                "a list names no topic, and this one's topic id is {len} bytes"
+            ))
+        );
+    }
+}
+
+#[test]
+fn a_listed_topic_whose_id_is_not_16_bytes_breaks_the_protocol() {
+    let (mut client, mut server) = connected();
+    client.list(ListArgs { after: None }).unwrap();
+    let (mut requests, _) = pump(&mut client, &mut server);
+    let answering = answering(requests.pop().unwrap());
+    let response = v1::QueryServerMessage {
+        body: Some(v1::query_server_message::Body::Response(
+            v1::QueryResponse {
+                id: answering.id,
+                body: Some(v1::query_response::Body::List(v1::ListResponse {
+                    topics: vec![v1::ListedTopic {
+                        id: Bytes::from_static(&[1; 15]),
+                        ..v1::ListedTopic::default()
+                    }],
+                    more: false,
+                })),
+            },
+        )),
+    };
+    let message = prost::Message::encode_to_vec(&response);
+    let answer = response_key().response(answering.id, &answering.hash, message);
+    server.answer(answering.reply, answer);
+    let mut back = Vec::new();
+    server.drain_output(&mut back);
+    client.push(&back);
+    assert!(matches!(
+        client.next_event(),
+        Err(Error::Violation(Violation::TopicId))
+    ));
+}
+
+#[test]
+fn the_largest_page_fits_one_message() {
+    let answer = Answer::List(longest_page(TopicPage::MOST));
+    let authenticated = answer.authenticate(&response_key(), u64::MAX, &[0; HASH_LEN]);
+    let len = authenticated.unwrap().message().len();
+    assert!(len <= MAX_MESSAGE, "{len}");
 }

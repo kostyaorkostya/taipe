@@ -7,16 +7,20 @@ mod cursor;
 mod forwarded;
 mod server;
 
+use taipe_core::log::TopicId;
 use taipe_core::search::{Ambiguous, Candidate, Input, Query, TextPosition};
-use taipe_proto::query::v1::{self, end, failure};
+use taipe_proto::query::v1::{
+    self, QueryClientMessage, end, failure, query_client_message, query_request,
+};
 
 use self::convert::Wire;
 use crate::auth::{Listener, MAC_LEN};
+use crate::message::MessageReader;
 use crate::{message, noise};
 
 pub use client::{Event, QueryClient, SendError};
 pub use cursor::CursorKey;
-pub use forwarded::{Answer, open_denied, open_search, open_show};
+pub use forwarded::{Answer, open_denied, open_list, open_search, open_show};
 pub use server::{QueryServer, Reply, Request};
 pub use taipe_core::search::{MAX_CURSOR, SealedCursor};
 
@@ -56,6 +60,58 @@ pub struct ShowArgs {
     pub before: u32,
     pub after: u32,
     pub from: Option<TextPosition>,
+}
+
+/// What a query CLI asks to be listed: the page of the topics it may use
+/// after `after`, from the first if `None`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ListArgs {
+    pub after: Option<TopicId>,
+}
+
+impl ListArgs {
+    /// Reads `bytes` as one list request, as its client sent it, and returns
+    /// its id, its hash, and what it asks or why it cannot be answered as
+    /// asked: `None` unless `bytes` hold exactly one message, not empty, that
+    /// is a list request.
+    #[must_use]
+    pub fn read(bytes: &[u8]) -> Option<(u64, [u8; noise::HASH_LEN], Result<Self, String>)> {
+        let mut reader = MessageReader::new();
+        reader.push(bytes);
+        let message: QueryClientMessage = reader.next_message().ok()??;
+        if reader.end().is_err() {
+            return None;
+        }
+        let Some(query_client_message::Body::Request(request)) = message.body else {
+            return None;
+        };
+        let Some(query_request::Body::List(list)) = &request.body else {
+            return None;
+        };
+        let hash = *blake3::hash(bytes).as_bytes();
+        Some((request.id, hash, Self::from_wire(list, &request.topic)))
+    }
+
+    /// Reads what the list `list` asks, sent with the topic field `topic`,
+    /// or says why it cannot be answered as asked.
+    pub(crate) fn from_wire(list: &v1::ListRequest, topic: &[u8]) -> Result<Self, String> {
+        if !topic.is_empty() {
+            return Err(format!(
+                "a list names no topic, and this one's topic id is {} bytes",
+                topic.len()
+            ));
+        }
+        if list.after.is_empty() {
+            return Ok(Self { after: None });
+        }
+        let after = TopicId::try_from(&list.after[..]).map_err(|_| {
+            format!(
+                "the list's after is {} bytes, not 16 or none",
+                list.after.len()
+            )
+        })?;
+        Ok(Self { after: Some(after) })
+    }
 }
 
 /// Why a request was not answered as asked.
@@ -167,6 +223,8 @@ pub enum Violation {
     Matches,
     #[error("the server sent a cursor it cannot have made")]
     Cursor,
+    #[error("a listed topic's id is not 16 bytes")]
+    TopicId,
     #[error("response {id} answers no request in flight")]
     Unsolicited { id: u64 },
     #[error("response {id} does not fit its request's method")]

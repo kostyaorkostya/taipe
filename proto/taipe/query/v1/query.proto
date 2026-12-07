@@ -31,8 +31,11 @@ message QueryRequest {
     SearchRequest search = 2;
     // Needs the `read` capability.
     ShowRequest show = 3;
+    // Needs the `list` capability.
+    ListRequest list = 5;
   }
-  // The id of the topic the request runs on, 16 bytes; docs/spec/wire.md
+  // For a search or a show, the id of the topic the request runs on, 16
+  // bytes; a list names no topic and leaves it empty. docs/spec/wire.md
   // "Query" states how the server answers another length.
   bytes topic = 4;
 }
@@ -50,6 +53,7 @@ message QueryResponse {
     SearchResponse search = 2;
     ShowResponse show = 3;
     Failure failure = 4;
+    ListResponse list = 5;
   }
 }
 
@@ -186,6 +190,33 @@ message ShowRequest {
   TextPosition from = 4;
 }
 
+// Asks for one page of the topics the identity may use, as
+// docs/spec/registry.md "Listing" states.
+message ListRequest {
+  // The id of the last topic of the previous page, 16 bytes; empty for the
+  // first page. docs/spec/wire.md "Query" states how the server answers
+  // another length.
+  bytes after = 1;
+}
+
+message ListResponse {
+  // At most 64.
+  repeated ListedTopic topics = 1;
+  // More topics follow the last one listed; the next page's `after` is its
+  // id.
+  bool more = 2;
+}
+
+// A topic the identity may use, with the capabilities its allowance gives:
+// `read`, `search` or both.
+message ListedTopic {
+  // 16 bytes.
+  bytes id = 1;
+  string name = 2;
+  bool read = 3;
+  bool search = 4;
+}
+
 message TextPosition {
   // Which of the entry's docs, from 0.
   uint32 doc = 1;
@@ -250,17 +281,18 @@ message Doc {
 message Failure {
   enum Reason {
     REASON_UNSPECIFIED = 0;
-    // The identity may not make the request: it is revoked, or may not use
-    // the topic the request names with the request's capability. A topic the
-    // server does not hold, and a deleted or archived one, are denied alike,
-    // so the failure does not tell whether the topic exists.
+    // The identity may not make the request: it is revoked, may not use
+    // the topic the request names with the request's capability, or, for a
+    // list, does not hold `list`. A topic the server does not hold, and a
+    // deleted or archived one, are denied alike, so the failure does not
+    // tell whether the topic exists.
     REASON_DENIED = 1;
     // Storage failed, the server is restarting, the topic has no log yet,
-    // the request's voucher expired before it ran, the server could not draw
-    // a nonce for the next page's cursor, or the connection reached the end
-    // of its lifetime; the request may succeed if sent again. A
-    // topic whose unarchiving completed without its log in place stays
-    // without one until the operator recovers it.
+    // the request's voucher or list voucher expired before it ran, the
+    // server could not draw a nonce for the next page's cursor, or the
+    // connection reached the end of its lifetime; the request may succeed if
+    // sent again. A topic whose unarchiving completed without its log in
+    // place stays without one until the operator recovers it.
     REASON_UNAVAILABLE = 2;
     // The server does not know the request's method.
     REASON_UNSUPPORTED = 3;

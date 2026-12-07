@@ -6,12 +6,15 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use taipe_core::log::{IdentityId, TopicId};
+use taipe_core::registry::TopicPage;
 use taipe_core::search::{Ambiguous, Page, Shown};
 use taipe_wire::auth::{
     Authorized, ConnectionId, ConnectionKeyRoot, Forwarded, VoucherKey, WorkerKeys,
 };
 use taipe_wire::noise::{Answer, HASH_LEN, HelloReader, ServerKey, ServerKeys, Transport};
-use taipe_wire::query::{self, Failure, QueryServer, SearchArgs, ShowArgs, Unauthenticated};
+use taipe_wire::query::{
+    self, Failure, ListArgs, QueryServer, SearchArgs, ShowArgs, Unauthenticated,
+};
 use taipe_wire::{OsRandom, Random};
 use zeroize::Zeroizing;
 
@@ -32,10 +35,14 @@ fn voucher_key() -> VoucherKey {
     VoucherKey::new(Zeroizing::new([8; VoucherKey::LEN]))
 }
 
-/// A request a client sent, as the query worker reads it, with the topic
-/// it names.
+/// A request a client sent, as the query worker reads it, with the topic a
+/// search or a show names.
 #[derive(Debug)]
 pub enum Request {
+    List {
+        list: ListArgs,
+        reply: Reply,
+    },
     Search {
         topic: TopicId,
         search: Box<SearchArgs>,
@@ -66,6 +73,11 @@ impl Reply {
     /// Answers the show on `server` with `answer`.
     pub fn show(self, server: &mut QueryServer, answer: Result<Shown, Failure>) {
         self.answer(server, answer.map(query::Answer::Show));
+    }
+
+    /// Answers the list on `server` with `answer`.
+    pub fn list(self, server: &mut QueryServer, answer: Result<TopicPage, Failure>) {
+        self.answer(server, answer.map(query::Answer::List));
     }
 
     /// Answers on `server` with `answer`, MAC'd under the connection's
@@ -119,25 +131,28 @@ impl Reply {
 ///
 /// # Panics
 ///
-/// Panics if the request names no topic, fails the worker's checks or is
-/// not one it can run as asked.
+/// Panics if a search or a show names no topic, if the request fails the
+/// worker's checks, or if it is not one it can answer as asked.
 #[must_use]
 pub fn open(request: query::Request) -> Request {
-    let sent = request.sent();
-    let topic = request.topic().expect("a request naming a topic");
-    let voucher = voucher_key().issue(Authorized {
-        connection: CONNECTION,
-        identity: IdentityId([0; 16]),
-        topic,
-        method: sent.method,
-        id: sent.id,
-        hash: sent.hash,
-        expiry: u64::MAX,
-    });
     let keys = WorkerKeys::new(voucher_key(), root());
-    let (id, hash) = (sent.id, sent.hash);
+    let (id, hash) = (request.sent().id, request.sent().hash);
+    let issue = |topic: Option<TopicId>, method| {
+        let topic = topic.expect("a request naming a topic");
+        let voucher = voucher_key().issue(Authorized {
+            connection: CONNECTION,
+            identity: IdentityId([0; 16]),
+            topic,
+            method,
+            id,
+            hash,
+            expiry: u64::MAX,
+        });
+        (topic, voucher)
+    };
     match request {
-        query::Request::Search { sent, reply, .. } => {
+        query::Request::Search { sent, topic, reply } => {
+            let (topic, voucher) = issue(topic, sent.method);
             let search = query::open_search(&keys, &Forwarded::new(voucher, sent), 0)
                 .expect("a request its client sent")
                 .expect("a search the worker can run");
@@ -151,12 +166,27 @@ pub fn open(request: query::Request) -> Request {
                 },
             }
         }
-        query::Request::Show { sent, reply, .. } => {
+        query::Request::Show { sent, topic, reply } => {
+            let (topic, voucher) = issue(topic, sent.method);
             let show = query::open_show(&keys, &Forwarded::new(voucher, sent), 0)
                 .expect("a request its client sent");
             Request::Show {
                 topic,
                 show,
+                reply: Reply {
+                    wire: reply,
+                    id,
+                    hash,
+                },
+            }
+        }
+        query::Request::List { sent, reply } => {
+            let (_, _, list) = ListArgs::read(&sent.bytes).expect("a list request");
+            let voucher = voucher_key().list(CONNECTION, id, hash, u64::MAX, TopicPage::default());
+            query::open_list(&keys, &Forwarded::new(voucher, sent), 0)
+                .expect("a request its client sent");
+            Request::List {
+                list: list.expect("a list the worker can answer"),
                 reply: Reply {
                     wire: reply,
                     id,

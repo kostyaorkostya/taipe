@@ -155,7 +155,7 @@ pub fn open_denied(
             unnamed()?;
             append(messages, method, id, ceiling).map(drop)
         }
-        Method::Search | Method::Show => Err(Rejection::Request),
+        Method::Search | Method::Show | Method::List => Err(Rejection::Request),
     }
 }
 

@@ -9,13 +9,15 @@ use taipe_core::search::{
     Shown,
 };
 use taipe_ipc::{Cancels, IncarnationId, serve};
-use taipe_wire::auth::{Authenticated, Authorized, Method, WorkerKeys};
+use taipe_wire::auth::{Authenticated, ConnectionId, Method, WorkerKeys};
+use taipe_wire::noise::HASH_LEN;
 use taipe_wire::query::{self as wire, Answer, ShowArgs};
 use tracing::{debug, error};
 
 use super::show::{self, Around};
 use super::{
-    Answered, Deny, Queries, ReadError, Search, SearchError, Service, Show, ShowError, dispatch,
+    Answered, Deny, List, Queries, ReadError, Search, SearchError, Service, Show, ShowError,
+    dispatch,
 };
 use crate::Unchecked;
 
@@ -100,18 +102,24 @@ impl From<Plain> for Answered {
 }
 
 impl Serving<'_, '_> {
-    /// Returns how the worker answers the request `authorized` names with
-    /// `answer`, MAC'd unless it is one sent without a `Mac`.
-    fn answered(&self, authorized: &Authorized, answer: Result<Answer, Plain>) -> Answered {
+    /// Returns how the worker answers the request of `id` on `connection`,
+    /// whose messages hash to `hash`, with `answer`, MAC'd unless it is one
+    /// sent without a `Mac`. `topic` is the topic it ran on, if any.
+    fn answered(
+        &self,
+        (connection, id, hash): (ConnectionId, u64, &[u8; HASH_LEN]),
+        topic: Option<TopicId>,
+        answer: Result<Answer, Plain>,
+    ) -> Answered {
         let answer = match answer {
             Ok(answer) => answer,
             Err(plain) => return plain.into(),
         };
-        let key = self.keys.response_key(authorized.connection);
-        match answer.authenticate(&key, authorized.id, &authorized.hash) {
+        let key = self.keys.response_key(connection);
+        match answer.authenticate(&key, id, hash) {
             Ok(answer) => Answered::Authenticated(answer),
             Err(error) => {
-                error!(topic = ?authorized.topic, %error, "an answer does not fit a message");
+                error!(?topic, %error, "an answer does not fit a message");
                 Answered::Unavailable
             }
         }
@@ -148,7 +156,8 @@ impl Service for Serving<'_, '_> {
             Err(error) => debug!(?topic, %error, "search refused"),
         }
         Ok(self.answered(
-            &authorized,
+            (authorized.connection, authorized.id, &authorized.hash),
+            Some(topic),
             page.map_or_else(SearchError::answer, |page| Ok(Answer::Search(page))),
         ))
     }
@@ -167,8 +176,20 @@ impl Service for Serving<'_, '_> {
             Ok(_) => {}
         }
         Ok(self.answered(
-            &authorized,
+            (authorized.connection, authorized.id, &authorized.hash),
+            Some(topic),
             shown.map_or_else(ShowError::answer, |shown| Ok(Answer::Show(shown))),
+        ))
+    }
+
+    fn list(&mut self, List { listed }: List) -> Result<Answered, Unchecked> {
+        let page = wire::open_list(self.keys, &listed, self.worker.clock.now().as_nanos())
+            .map_err(|error| Unchecked::of(&error, Method::List))?;
+        let voucher = &listed.voucher;
+        Ok(self.answered(
+            (voucher.connection, voucher.id, &voucher.hash),
+            None,
+            Ok(Answer::List(page)),
         ))
     }
 

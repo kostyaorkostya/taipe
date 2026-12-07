@@ -11,7 +11,7 @@ use chacha20poly1305::aead::AeadInOut;
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305};
 use prost::Message;
 use taipe_core::log::{IdentityId, TopicId};
-use taipe_core::registry::{Access, PublicKey};
+use taipe_core::registry::{Access, Capabilities, PublicKey, TopicPage};
 use zeroize::Zeroizing;
 
 use crate::ingest;
@@ -215,6 +215,7 @@ pub enum Method {
     Append = 2,
     Search = 3,
     Show = 4,
+    List = 5,
 }
 
 impl Method {
@@ -223,7 +224,7 @@ impl Method {
     pub fn listener(self) -> Listener {
         match self {
             Self::Head | Self::Append => Listener::Ingest,
-            Self::Search | Self::Show => Listener::Query,
+            Self::Search | Self::Show | Self::List => Listener::Query,
         }
     }
 
@@ -235,16 +236,19 @@ impl Method {
             Self::Append => "append",
             Self::Search => "search",
             Self::Show => "show",
+            Self::List => "list",
         }
     }
 
-    /// Returns the access whose capability it needs.
+    /// Returns the access whose capability it needs, `None` for a list,
+    /// which needs `list`, held apart from any topic.
     #[must_use]
-    pub fn access(self) -> Access {
+    pub fn access(self) -> Option<Access> {
         match self {
-            Self::Head | Self::Append => Access::Write,
-            Self::Search => Access::Search,
-            Self::Show => Access::Read,
+            Self::Head | Self::Append => Some(Access::Write),
+            Self::Search => Some(Access::Search),
+            Self::Show => Some(Access::Read),
+            Self::List => None,
         }
     }
 }
@@ -484,6 +488,22 @@ pub struct DenialVoucher {
     pub tag: [u8; MAC_LEN],
 }
 
+/// The ACL server's word to the worker that `page` answers the list request
+/// of `id` on `connection`, whose messages hash to `hash`, until `expiry`,
+/// carried by the front, which cannot forge it. It has no `PartialEq`, as
+/// [`Voucher`] has none.
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ListVoucher {
+    pub connection: ConnectionId,
+    pub id: u64,
+    pub hash: [u8; HASH_LEN],
+    /// In nanoseconds of `CLOCK_MONOTONIC`.
+    pub expiry: u64,
+    pub page: TopicPage,
+    pub tag: [u8; MAC_LEN],
+}
+
 /// The ACL server's word to the worker that the connection `connection`
 /// was fenced by a hello sent at `hello`, in nanoseconds since the Unix
 /// epoch, carried by the front, which cannot forge it. It has no
@@ -496,8 +516,8 @@ pub struct FenceVoucher {
     pub tag: [u8; MAC_LEN],
 }
 
-/// The key the ACL server tags vouchers, denial vouchers and fence
-/// vouchers under and the worker checks them with.
+/// The key the ACL server tags vouchers, denial vouchers, list vouchers and
+/// fence vouchers under and the worker checks them with.
 pub struct VoucherKey(Zeroizing<[u8; Self::LEN]>);
 
 impl VoucherKey {
@@ -505,6 +525,7 @@ impl VoucherKey {
     const VOUCHER: &[u8] = b"taipe voucher v1";
     const DENIAL: &[u8] = b"taipe denial v1";
     const FENCE: &[u8] = b"taipe fence v1";
+    const LIST: &[u8] = b"taipe list v1";
 
     #[must_use]
     pub fn new(key: Zeroizing<[u8; Self::LEN]>) -> Self {
@@ -541,6 +562,30 @@ impl VoucherKey {
             tag: [0; MAC_LEN],
         };
         voucher.tag = *self.denial_tag(&voucher).as_bytes();
+        voucher
+    }
+
+    /// Returns the list voucher for `page`, the answer to the list request
+    /// of `id` on `connection` whose messages hash to `hash`, holding until
+    /// `expiry`.
+    #[must_use]
+    pub fn list(
+        &self,
+        connection: ConnectionId,
+        id: u64,
+        hash: [u8; HASH_LEN],
+        expiry: u64,
+        page: TopicPage,
+    ) -> ListVoucher {
+        let mut voucher = ListVoucher {
+            connection,
+            id,
+            hash,
+            expiry,
+            page,
+            tag: [0; MAC_LEN],
+        };
+        voucher.tag = *self.list_tag(&voucher).as_bytes();
         voucher
     }
 
@@ -582,6 +627,34 @@ impl VoucherKey {
             .finalize()
     }
 
+    fn list_tag(&self, voucher: &ListVoucher) -> blake3::Hash {
+        let mut hasher = blake3::Hasher::new_keyed(&self.0);
+        hasher
+            .update(Self::LIST)
+            .update(&voucher.connection.0)
+            .update(&[Method::List as u8])
+            .update(&voucher.id.to_le_bytes())
+            .update(&voucher.hash)
+            .update(&voucher.expiry.to_le_bytes())
+            .update(&Self::count(voucher.page.topics.len()).to_le_bytes());
+        for topic in &voucher.page.topics {
+            let Capabilities { read, search } = topic.capabilities;
+            hasher
+                .update(&topic.id.0)
+                .update(&[u8::from(read) | (u8::from(search) << 1)])
+                .update(&Self::count(topic.name.len()).to_le_bytes())
+                .update(topic.name.as_bytes());
+        }
+        hasher.update(&[u8::from(voucher.page.more)]).finalize()
+    }
+
+    /// Returns `count`, a page's topics or a name's bytes, as its tag input
+    /// holds it. A page and its names fit a channel frame, far below the
+    /// largest `u32`.
+    fn count(count: usize) -> u32 {
+        u32::try_from(count).expect("a list voucher fits a channel frame")
+    }
+
     fn fence_tag(&self, connection: ConnectionId, hello: u64) -> blake3::Hash {
         blake3::Hasher::new_keyed(&self.0)
             .update(Self::FENCE)
@@ -600,6 +673,12 @@ impl VoucherKey {
     /// constant time.
     fn verifies_denial(&self, voucher: &DenialVoucher) -> bool {
         self.denial_tag(voucher) == blake3::Hash::from_bytes(voucher.tag)
+    }
+
+    /// Returns whether `voucher` is one this key issued, comparing in
+    /// constant time.
+    fn verifies_list(&self, voucher: &ListVoucher) -> bool {
+        self.list_tag(voucher) == blake3::Hash::from_bytes(voucher.tag)
     }
 
     /// Returns whether `voucher` is one this key issued, comparing in
@@ -751,6 +830,36 @@ impl WorkerKeys {
             hash: &voucher.hash,
         };
         self.read(named, &denied.bytes, &denied.mac, most)
+    }
+
+    /// Checks that its ACL server answered `listed` with its list voucher and
+    /// its client sent it, and returns its messages, as [`Self::open`] does
+    /// for a voucher, with the list voucher's tag and expiry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CheckError::Expired`] past the list voucher's expiry, and
+    /// [`CheckError::Rejected`] if any other check fails.
+    pub fn open_list<M: Message + Default>(
+        &self,
+        listed: &Forwarded<ListVoucher>,
+        now: u64,
+        most: &dyn Fn(&M) -> usize,
+    ) -> Result<Vec<M>, CheckError> {
+        let voucher = &listed.voucher;
+        if !self.voucher.verifies_list(voucher) {
+            return Err(Rejection::Voucher.into());
+        }
+        if now >= voucher.expiry {
+            return Err(CheckError::Expired);
+        }
+        let named = Named {
+            connection: voucher.connection,
+            method: Method::List,
+            id: voucher.id,
+            hash: &voucher.hash,
+        };
+        Ok(self.read(named, &listed.bytes, &listed.mac, most)?)
     }
 
     /// Returns the response key of the connection `voucher` names, once

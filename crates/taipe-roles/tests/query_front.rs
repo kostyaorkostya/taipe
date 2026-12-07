@@ -21,7 +21,8 @@ use taipe_core::log::{
     Harness, IdentityId, LogRead, Lsn, MemoryLog, ReadLimit, StorageError, TopicId,
 };
 use taipe_core::registry::{
-    Capabilities, Capability, Change, MemoryRegistry, PublicKey, RegistryWrite,
+    Capabilities, Capability, Change, ListedTopic, MemoryRegistry, PublicKey, RegistryWrite,
+    TopicPage,
 };
 use taipe_core::search::{
     CursorSeal, Filter, GrepSearch, Interrupt, Page, PlainSeal, Query, Readers, Search,
@@ -34,7 +35,9 @@ use taipe_roles::query::front::{Accepting, Config, Front};
 use taipe_roles::query::{Queries, Worker};
 use taipe_wire::auth::{self, Method};
 use taipe_wire::noise::{ClientHandshake, Transport};
-use taipe_wire::query::{Event, Failure, Limits, QueryClient, Reason, SearchArgs, ShowArgs};
+use taipe_wire::query::{
+    Event, Failure, Limits, ListArgs, QueryClient, Reason, SearchArgs, ShowArgs,
+};
 
 pub mod keys;
 mod reported;
@@ -1475,6 +1478,7 @@ async fn recording_worker(asks: &Asks, searched: &Searched) -> (Client<Queries>,
                 let asked = match &request {
                     taipe_roles::query::Request::Search(_) => "search",
                     taipe_roles::query::Request::Show(_) => "show",
+                    taipe_roles::query::Request::List(_) => "list",
                     taipe_roles::query::Request::Deny(_) => {
                         if let Some(held) = held.take() {
                             let _ = held.recv();
@@ -1647,4 +1651,109 @@ async fn a_denial_its_worker_holds_past_its_deadline_is_answered_deadline_and_th
     ));
     assert_eq!(cli.page("beta").await, Err(Failure::Denied));
     assert_eq!(*asks.lock().unwrap(), ["deny", "deny"]);
+}
+
+const LISTER: IdentityId = IdentityId([10; 16]);
+const LISTING_NOTHING: IdentityId = IdentityId([11; 16]);
+
+/// Returns `registry()` with topics `[2; 16]` to `[70; 16]` beside `TOPIC`,
+/// each named its number, [`LISTER`] holding `list` and allowed `read` on
+/// all 70, and [`LISTING_NOTHING`] holding `list` alone.
+fn listing_registry() -> MemoryRegistry {
+    let mut registry = registry();
+    for n in 2..=70 {
+        apply(
+            &mut registry,
+            Change::CreateTopic {
+                id: TopicId([n; 16]),
+                name: n.to_string(),
+            },
+        );
+    }
+    for (id, allowed) in [(LISTER, 70), (LISTING_NOTHING, 0)] {
+        apply(
+            &mut registry,
+            Change::AddIdentity {
+                id,
+                name: format!("cli {}", id.0[0]),
+                key: PublicKey(public(id.0[0])),
+                write_topic: None,
+                allowances: (1..=allowed)
+                    .map(|n| (TopicId([n; 16]), Capabilities::READ))
+                    .collect(),
+                list: true,
+            },
+        );
+    }
+    registry
+}
+
+impl<S: AsyncRead + AsyncWrite> Cli<S> {
+    async fn list(&mut self, after: Option<TopicId>) -> Result<TopicPage, Failure> {
+        self.client.list(ListArgs { after }).unwrap();
+        self.flush().await;
+        match self.event().await {
+            Some(Event::List { answer, .. }) => answer,
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// Returns topics `from` to `to` as a page lists [`LISTER`]'s.
+fn listed(from: u8, to: u8) -> Vec<ListedTopic> {
+    let named = |n: u8| {
+        if n == 1 {
+            "topic".to_owned()
+        } else {
+            n.to_string()
+        }
+    };
+    (from..=to)
+        .map(|n| ListedTopic {
+            id: TopicId([n; 16]),
+            name: named(n),
+            capabilities: Capabilities::READ,
+        })
+        .collect()
+}
+
+#[compio::test]
+async fn a_cli_lists_its_topics_a_page_at_a_time_through_the_front() {
+    let config = config();
+    let acl = acl_server(&listing_registry(), &config).await;
+    let front = front_on(config, 1, acl).await;
+    let mut cli = connect(&front, LISTER).await;
+    assert_eq!(
+        cli.list(None).await,
+        Ok(TopicPage {
+            topics: listed(1, 64),
+            more: true,
+        })
+    );
+    assert_eq!(
+        cli.list(Some(TopicId([64; 16]))).await,
+        Ok(TopicPage {
+            topics: listed(65, 70),
+            more: false,
+        })
+    );
+    assert_eq!(
+        cli.list(Some(TopicId([7; 16]))).await,
+        Ok(TopicPage {
+            topics: listed(8, 70),
+            more: false,
+        })
+    );
+    let mut nothing = connect(&front, LISTING_NOTHING).await;
+    assert_eq!(nothing.list(None).await, Ok(TopicPage::default()));
+}
+
+#[compio::test]
+async fn a_list_from_an_identity_without_list_is_denied_and_the_next_request_answered() {
+    let config = config();
+    let acl = acl_server(&listing_registry(), &config).await;
+    let front = front_on(config, 1, acl).await;
+    let mut cli = connect(&front, READER).await;
+    assert_eq!(cli.list(None).await, Err(Failure::Denied));
+    assert!(cli.page("beta").await.is_ok());
 }

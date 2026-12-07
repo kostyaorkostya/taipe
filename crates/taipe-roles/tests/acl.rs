@@ -5,24 +5,28 @@ use std::time::Duration;
 use taipe_core::clock::Instant;
 use taipe_core::clock::{Clock as _, SystemClock};
 
+use bytes::Bytes;
 use jiff::{SignedDuration, Timestamp};
 use proptest::prelude::*;
 use taipe_core::index;
 use taipe_core::log::{IdentityId, StorageError, TopicId};
 use taipe_core::registry::conformance::Unreadable;
 use taipe_core::registry::{
-    Capabilities, Capability, Change, MemoryRegistry, Operation, OperationId, PublicKey,
-    RegistryRead, RegistryWrite,
+    Capabilities, Capability, Change, ListedTopic, MemoryRegistry, Operation, OperationId,
+    PublicKey, RegistryRead, RegistryWrite, TopicPage,
 };
 use taipe_ipc::{Client, IncarnationId};
+use taipe_proto::query::v1::{self, QueryClientMessage, query_client_message, query_request};
 use taipe_roles::acl::{
-    Acl, Admit, Admitted, Authorize, Caps, Closed, Config, Refused, Request, Server, Service,
-    Tickets, Unauthorized, Vouchers,
+    Acl, Admit, Admitted, Authorize, AuthorizeList, Caps, Closed, Config, Refused, Request, Server,
+    Service, Tickets, Unauthorized, Vouchers,
 };
 use taipe_wire::auth::{
     Authorized, ConnectionId, Listener, MAC_LEN, Method, Ticket, TicketKey, Voucher, WorkerKeys,
 };
+use taipe_wire::message::write_message;
 use taipe_wire::noise::Hello;
+use taipe_wire::query::{self as wire, QueryServer};
 use zeroize::Zeroizing;
 
 pub mod keys;
@@ -667,7 +671,7 @@ fn connected(server: &mut Server<'_>, key: PublicKey, listener: Listener) -> Con
 fn request(connection: ConnectionId, method: Method, id: u8) -> Authorize {
     let topic = match method {
         Method::Search | Method::Show => Some(TOPIC),
-        Method::Head | Method::Append => None,
+        Method::Head | Method::Append | Method::List => None,
     };
     Authorize {
         connection,
@@ -1979,4 +1983,310 @@ fn the_ingest_listener_refuses_a_writer_whose_write_topic_is_deleted() {
             .unwrap()
             .revoked
     );
+}
+
+const LISTER: IdentityId = IdentityId([21; 16]);
+const LISTER_KEY: PublicKey = PublicKey([21; 32]);
+
+/// Returns `registry()` with topics `[2; 16]` and `[3; 16]` beside
+/// [`TOPIC`], all allowed to [`LISTER`], which holds `list`.
+fn listing_registry() -> MemoryRegistry {
+    let mut registry = registry();
+    for n in [2, 3] {
+        apply(
+            &mut registry,
+            Change::CreateTopic {
+                id: TopicId([n; 16]),
+                name: format!("topic {n}"),
+            },
+        );
+    }
+    apply(
+        &mut registry,
+        Change::AddIdentity {
+            id: LISTER,
+            name: "lister".into(),
+            key: LISTER_KEY,
+            write_topic: None,
+            allowances: [
+                (TOPIC, Capabilities::ALL),
+                (TopicId([2; 16]), Capabilities::READ),
+                (TopicId([3; 16]), Capabilities::SEARCH),
+            ]
+            .into_iter()
+            .collect(),
+            list: true,
+        },
+    );
+    registry
+}
+
+/// Returns `message` as its client sends it, length prefix included,
+/// followed by no `Mac`, which the ACL server does not read.
+fn sent_bytes(message: &QueryClientMessage) -> Bytes {
+    let mut bytes = Vec::new();
+    write_message(&mut bytes, message).unwrap();
+    Bytes::from(bytes)
+}
+
+/// Returns the bytes of list `id` after `after`, whose topic field is
+/// `topic`, as its client sends it.
+fn list_bytes(id: u64, after: &[u8], topic: &[u8]) -> Bytes {
+    sent_bytes(&QueryClientMessage {
+        body: Some(query_client_message::Body::Request(v1::QueryRequest {
+            id,
+            topic: Bytes::copy_from_slice(topic),
+            body: Some(query_request::Body::List(v1::ListRequest {
+                after: Bytes::copy_from_slice(after),
+            })),
+        })),
+    })
+}
+
+/// A list voucher as its id, hash, expiry, page and tag, to compare whole.
+type ListVouched = (u64, [u8; 32], u64, TopicPage, [u8; MAC_LEN]);
+
+/// Returns what the ACL server answers `bytes` sent on `connection` with:
+/// the list voucher's fields, or why there is none, a denial voucher once it
+/// names the list of `id`, no topic and the hash of `bytes`.
+fn authorize_list(
+    server: &mut Server<'_>,
+    connection: ConnectionId,
+    id: u64,
+    bytes: &Bytes,
+) -> Result<ListVouched, Unvouched> {
+    let request = AuthorizeList {
+        connection,
+        request: bytes.clone(),
+    };
+    match server.authorize_list_at(&request, Instant::from_nanos(AUTHORIZED)) {
+        Ok(voucher) => {
+            assert_eq!(voucher.connection, connection);
+            Ok((
+                voucher.id,
+                voucher.hash,
+                voucher.expiry,
+                voucher.page,
+                voucher.tag,
+            ))
+        }
+        Err(Unauthorized::Denied(denial)) => {
+            let hash = blake3_of(bytes);
+            let expected = voucher_key().deny(connection, None, Method::List, id, hash);
+            assert_eq!(
+                (
+                    denial.connection,
+                    denial.topic,
+                    denial.method,
+                    denial.id,
+                    denial.hash,
+                    denial.tag
+                ),
+                (
+                    expected.connection,
+                    expected.topic,
+                    expected.method,
+                    expected.id,
+                    expected.hash,
+                    expected.tag
+                )
+            );
+            Err(Unvouched::Denied)
+        }
+        Err(Unauthorized::Unavailable) => Err(Unvouched::Unavailable),
+        Err(Unauthorized::Refused) => Err(Unvouched::Refused),
+    }
+}
+
+/// Returns the hash a front reads `bytes`, a request's message, with.
+fn blake3_of(bytes: &Bytes) -> [u8; 32] {
+    let mut message = bytes.to_vec();
+    write_message(
+        &mut message,
+        &QueryClientMessage {
+            body: Some(query_client_message::Body::Mac(v1::Mac {
+                tag: Bytes::from_static(&[0; 32]),
+            })),
+        },
+    )
+    .unwrap();
+    let mut server = QueryServer::new(wire::Limits { max_in_flight: 1 });
+    server.push(&message);
+    server.next_request().unwrap().unwrap().sent().hash
+}
+
+fn listed_topic(n: u8, name: &str, capabilities: Capabilities) -> ListedTopic {
+    ListedTopic {
+        id: TopicId([n; 16]),
+        name: name.into(),
+        capabilities,
+    }
+}
+
+#[test]
+fn a_list_gets_a_list_voucher_with_the_page_after_the_after_its_bytes_name() {
+    let registry = listing_registry();
+    let mut reader = registry.reader();
+    let mut server = query_server(&mut reader);
+    let connection = connected(&mut server, LISTER_KEY, Listener::Query);
+    let all = vec![
+        listed_topic(1, "topic", Capabilities::ALL),
+        listed_topic(2, "topic 2", Capabilities::READ),
+        listed_topic(3, "topic 3", Capabilities::SEARCH),
+    ];
+    let expiry = AUTHORIZED + u64::try_from(SHOW_VOUCHER.as_nanos()).unwrap();
+    for (id, after, topics) in [
+        (1, &[][..], all.clone()),
+        (2, &[1; 16][..], all[1..].to_vec()),
+        (3, &[2; 16][..], all[2..].to_vec()),
+        (4, &[3; 16][..], Vec::new()),
+    ] {
+        let bytes = list_bytes(id, after, &[]);
+        let hash = blake3_of(&bytes);
+        let page = TopicPage {
+            topics,
+            more: false,
+        };
+        let tag = voucher_key()
+            .list(connection, id, hash, expiry, page.clone())
+            .tag;
+        assert_eq!(
+            authorize_list(&mut server, connection, id, &bytes),
+            Ok((id, hash, expiry, page, tag)),
+            "{id}"
+        );
+    }
+}
+
+#[test]
+fn a_list_from_an_identity_without_list_is_denied_naming_no_topic() {
+    let registry = listing_registry();
+    let mut reader = registry.reader();
+    let mut server = query_server(&mut reader);
+    let connection = connected(&mut server, READER_KEY, Listener::Query);
+    let log = Log::start();
+    let denied = authorize_list(&mut server, connection, 1, &list_bytes(1, &[], &[]));
+    let logged = log.take();
+    assert_eq!(denied, Err(Unvouched::Denied));
+    assert!(logged.contains("does not hold list"), "{logged}");
+}
+
+#[test]
+fn a_malformed_list_is_denied_naming_no_topic_once_the_registry_is_read() {
+    let registry = listing_registry();
+    let mut reader = registry.reader();
+    let failing = Cell::new(false);
+    let mut failing_reader = Failing {
+        registry: &mut reader,
+        failing: &failing,
+    };
+    let mut server = query_server(&mut failing_reader);
+    let connection = connected(&mut server, LISTER_KEY, Listener::Query);
+    for (id, after, topic) in [
+        (1, &[1; 3][..], &[][..]),
+        (2, &[1; 17][..], &[][..]),
+        (3, &[][..], &[1; 16][..]),
+    ] {
+        let bytes = list_bytes(id, after, topic);
+        assert_eq!(
+            authorize_list(&mut server, connection, id, &bytes),
+            Err(Unvouched::Denied),
+            "{id}"
+        );
+    }
+    failing.set(true);
+    let bytes = list_bytes(4, &[1; 3], &[]);
+    assert_eq!(
+        authorize_list(&mut server, connection, 4, &bytes),
+        Err(Unvouched::Unavailable)
+    );
+}
+
+#[test]
+fn bytes_that_are_not_one_list_request_are_refused_and_record_no_id() {
+    let registry = listing_registry();
+    let mut reader = registry.reader();
+    let mut server = query_server(&mut reader);
+    let connection = connected(&mut server, LISTER_KEY, Listener::Query);
+    let search = sent_bytes(&QueryClientMessage {
+        body: Some(query_client_message::Body::Request(v1::QueryRequest {
+            id: 1,
+            topic: Bytes::copy_from_slice(&TOPIC.0),
+            body: Some(query_request::Body::Search(v1::SearchRequest::default())),
+        })),
+    });
+    let list = list_bytes(1, &[], &[]);
+    let twice = Bytes::from([&list[..], &list[..]].concat());
+    let trailing = Bytes::from([&list[..], &[0][..]].concat());
+    let cut = list.slice(..list.len() - 1);
+    for bytes in [search, twice, trailing, cut, Bytes::new()] {
+        let log = Log::start();
+        let refused = authorize_list(&mut server, connection, 1, &bytes);
+        let logged = log.take();
+        assert_eq!(refused, Err(Unvouched::Refused), "{bytes:?}");
+        assert!(logged.contains("not one list request"), "{logged}");
+    }
+    assert!(authorize_list(&mut server, connection, 1, &list).is_ok());
+}
+
+#[test]
+fn a_list_asked_as_a_request_is_refused_and_ids_are_one_sequence_whichever_call_carries_them() {
+    let registry = listing_registry();
+    let mut reader = registry.reader();
+    let mut server = query_server(&mut reader);
+    let connection = connected(&mut server, LISTER_KEY, Listener::Query);
+    let log = Log::start();
+    let refused = authorize(&mut server, &request(connection, Method::List, 1));
+    let logged = log.take();
+    assert_eq!(refused, Err(Unvouched::Refused));
+    assert!(logged.contains("only as a list"), "{logged}");
+    assert_eq!(
+        authorize_list(&mut server, connection, 1, &list_bytes(1, &[], &[])),
+        Err(Unvouched::Refused)
+    );
+    assert!(authorize_list(&mut server, connection, 2, &list_bytes(2, &[], &[])).is_ok());
+    assert_eq!(
+        authorize(&mut server, &request(connection, Method::Search, 2)),
+        Err(Unvouched::Refused)
+    );
+    assert!(authorize(&mut server, &request(connection, Method::Search, 3)).is_ok());
+    assert_eq!(
+        authorize_list(&mut server, connection, 3, &list_bytes(3, &[], &[])),
+        Err(Unvouched::Refused)
+    );
+}
+
+#[test]
+fn a_list_once_its_connections_lifetime_has_ended_is_refused() {
+    let registry = listing_registry();
+    let mut reader = registry.reader();
+    let mut server = query_server(&mut reader);
+    let lifetime_end = MINTED + 1_000_000_000;
+    let connection = connected_for(&mut server, LISTER_KEY, Listener::Query, 1_000_000_000, 10);
+    let at = |server: &mut Server<'_>, id, now| {
+        let request = AuthorizeList {
+            connection,
+            request: list_bytes(id, &[], &[]),
+        };
+        server.authorize_list_at(&request, Instant::from_nanos(now))
+    };
+    assert!(at(&mut server, 1, lifetime_end - 1).is_ok());
+    let log = Log::start();
+    let refused = at(&mut server, 2, lifetime_end);
+    let logged = log.take();
+    assert!(matches!(refused, Err(Unauthorized::Refused)), "{refused:?}");
+    assert!(logged.contains("not recorded"), "{logged}");
+}
+
+#[test]
+fn a_list_on_the_ingest_listener_is_refused_as_another_listeners() {
+    let registry = listing_registry();
+    let mut reader = registry.reader();
+    let mut server = server(&mut reader, ingest());
+    let connection = connected(&mut server, WRITER_KEY, Listener::Ingest);
+    let log = Log::start();
+    let refused = authorize_list(&mut server, connection, 1, &list_bytes(1, &[], &[]));
+    let logged = log.take();
+    assert_eq!(refused, Err(Unvouched::Refused));
+    assert!(logged.contains("another listener's"), "{logged}");
 }

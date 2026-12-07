@@ -613,6 +613,67 @@ mod tests {
         frame.len()
     }
 
+    /// Returns the bytes `message` takes in a channel frame.
+    fn framed(message: &impl serde::Serialize) -> usize {
+        let mut frame = Vec::new();
+        taipe_ipc::frame::write_message(&mut frame, usize::MAX, message).unwrap();
+        frame.len()
+    }
+
+    #[test]
+    fn the_largest_list_voucher_and_list_calls_each_fit_a_channel_frame() {
+        use taipe_core::registry::{Capabilities, ListedTopic, MAX_NAME_BYTES, TopicPage};
+        use taipe_roles::{acl, query};
+
+        let page = TopicPage {
+            topics: (0..TopicPage::MOST)
+                .map(|n| ListedTopic {
+                    id: TopicId([u8::try_from(n).unwrap(); 16]),
+                    name: "n".repeat(MAX_NAME_BYTES),
+                    capabilities: Capabilities::ALL,
+                })
+                .collect(),
+            more: true,
+        };
+        let connection = ConnectionId([1; ConnectionId::LEN]);
+        let voucher = VoucherKey::new(Zeroizing::new([3; VoucherKey::LEN])).list(
+            connection,
+            u64::MAX,
+            [4; 32],
+            u64::MAX,
+            page,
+        );
+        let request = Bytes::from(vec![5; MAX_MESSAGE + 3]);
+        let answer: Result<_, acl::Unauthorized> = Ok(voucher.clone());
+        let answered = framed(&answer) + taipe_ipc::ANSWER_FRAMING;
+        let asked = framed(&(
+            u64::MAX,
+            None::<u64>,
+            acl::Request::AuthorizeList(acl::AuthorizeList {
+                connection,
+                request: request.clone(),
+            }),
+        ));
+        let forwarded = framed(&(
+            u64::MAX,
+            None::<u64>,
+            query::Request::List(query::List {
+                listed: Forwarded {
+                    voucher,
+                    bytes: request,
+                    mac: [6; 32],
+                },
+            }),
+        ));
+        for len in [answered, asked, forwarded] {
+            assert!(
+                len <= ServerConfig::CHANNEL_FRAME,
+                "{len} > {}",
+                ServerConfig::CHANNEL_FRAME
+            );
+        }
+    }
+
     /// Returns the appends that take most of a frame under `ceiling`: one
     /// whole line as long as the ceiling allows, and as many stubs of a line
     /// one byte past the chunk boundary above the longest whole line,

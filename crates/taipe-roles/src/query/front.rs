@@ -17,16 +17,18 @@ use local_event::Event;
 use serde::Deserialize;
 use taipe_core::log::{IdentityId, TopicId};
 use taipe_ipc::{Client, Method, Unanswered};
-use taipe_wire::auth::{Authenticated, ConnectionId, DenialVoucher, Forwarded, Sent, Voucher};
+use taipe_wire::auth::{
+    Authenticated, ConnectionId, DenialVoucher, Forwarded, ListVoucher, Sent, Voucher,
+};
 use taipe_wire::noise::{KEY_LEN, Transport};
 use taipe_wire::query::{self as wire, QueryServer, Reason, Request, Unauthenticated};
 use taipe_wire::{Random, RetryAfter};
 use tracing::{debug, error, warn};
 
 use super::schedule::{self, Next, Scheduler};
-use super::{Answered, Deny, Queries, Search, Show};
+use super::{Answered, Deny, List, Queries, Search, Show};
 use crate::Unchecked;
-use crate::acl::{Acl, Authorize, Unauthorized};
+use crate::acl::{Acl, Authorize, AuthorizeList, Unauthorized};
 use crate::front::{self as shared, Connection, Front as _, Gate, Listed, Recorded, Session};
 pub use crate::front::{Accepting, HandshakeTimeout, Listener, Source};
 use crate::key_holder::KeyHolder;
@@ -265,6 +267,7 @@ struct Work {
 enum Job {
     Search(Search, oneshot::Sender<Option<Given>>),
     Show(Show, oneshot::Sender<Option<Given>>),
+    List(List, oneshot::Sender<Option<Given>>),
     Deny(Deny, oneshot::Sender<Option<Given>>),
 }
 
@@ -289,20 +292,52 @@ enum Unvouched {
     },
 }
 
-/// The ACL server's answer about one request: its voucher, or why it has
-/// none.
-type Authorizing = Pin<Box<dyn Future<Output = Result<Voucher, Unvouched>>>>;
+/// What the ACL server gave for a request it allowed: a voucher for a
+/// search or a show, a list voucher for a list.
+enum Vouched {
+    Search(Voucher),
+    Show(Voucher),
+    List(ListVoucher),
+}
+
+impl Vouched {
+    /// Returns the job that runs `sent` under it, answering to `answer`,
+    /// and the topic the scheduler queues it under.
+    fn job(self, sent: Sent, answer: oneshot::Sender<Option<Given>>) -> (TopicId, Job) {
+        match self {
+            Self::Search(voucher) => {
+                let topic = voucher.authorized.topic;
+                let forwarded = Forwarded::new(voucher, sent);
+                (topic, Job::Search(Search { forwarded }, answer))
+            }
+            Self::Show(voucher) => {
+                let topic = voucher.authorized.topic;
+                let forwarded = Forwarded::new(voucher, sent);
+                (topic, Job::Show(Show { forwarded }, answer))
+            }
+            Self::List(voucher) => {
+                let listed = Forwarded::new(voucher, sent);
+                (Front::DENIALS, Job::List(List { listed }, answer))
+            }
+        }
+    }
+}
+
+/// The ACL server's answer about one request: what it gave to run it
+/// under, or why it gave nothing.
+type Authorizing = Pin<Box<dyn Future<Output = Result<Vouched, Unvouched>>>>;
 
 impl Unvouched {
-    /// Returns the voucher in what the ACL server `answered`, taken at `now`,
-    /// about a request of `identity` on a connection whose lifetime ends at
-    /// `lifetime_end`, or why there is none.
-    fn of(
-        answered: Result<Result<Voucher, Unauthorized>, taipe_ipc::Error>,
+    /// Returns the voucher or list voucher in what the ACL server
+    /// `answered`, taken at `now`, about a request of `identity` on a
+    /// connection whose lifetime ends at `lifetime_end`, or why there is
+    /// none.
+    fn of<V>(
+        answered: Result<Result<V, Unauthorized>, taipe_ipc::Error>,
         identity: IdentityId,
         lifetime_end: Instant,
         now: Instant,
-    ) -> Result<Voucher, Self> {
+    ) -> Result<V, Self> {
         let unavailable = Some(Given::Unauthenticated(Unauthenticated::Unavailable));
         let (given, close) = match answered {
             Ok(Ok(voucher)) => return Ok(voucher),
@@ -327,11 +362,11 @@ impl Unvouched {
 }
 
 impl Front {
-    /// The topic the scheduler queues every denial under, beside the real
-    /// topics, so that a client naming many topics it may not use opens no
-    /// queue for each: denials share one topic's part of the worker, and
-    /// within it each identity its own. Topics are drawn at random, so a
-    /// real one is all zeros only by a 2⁻¹²⁸ chance.
+    /// The topic the scheduler queues every denial and every list under,
+    /// beside the real topics, so that a client naming many topics it may
+    /// not use opens no queue for each: denials and lists share one topic's
+    /// part of the worker, and within it each identity its own. Topics are
+    /// drawn at random, so a real one is all zeros only by a 2⁻¹²⁸ chance.
     const DENIALS: TopicId = TopicId([0; 16]);
 
     /// Serves hellos to the server's keys whose public keys are `keys`, the
@@ -495,21 +530,13 @@ impl Front {
         acl: Authorizing,
         expired: &CancelToken,
     ) {
-        let (sent, reply, deadline, job): (_, _, _, fn(Forwarded, _) -> Job) = match request {
-            Request::Search { sent, reply, .. } => (
-                sent,
-                reply,
-                read + self.config.search_budget,
-                |forwarded, sender| Job::Search(Search { forwarded }, sender),
-            ),
-            Request::Show { sent, reply, .. } => (
-                sent,
-                reply,
-                read + self.config.show_budget,
-                |forwarded, sender| Job::Show(Show { forwarded }, sender),
-            ),
+        let (sent, reply, budget) = match request {
+            Request::Search { sent, reply, .. } => (sent, reply, self.config.search_budget),
+            Request::Show { sent, reply, .. } | Request::List { sent, reply } => {
+                (sent, reply, self.config.show_budget)
+            }
         };
-        let asked = pin!(self.ask(identity, connection, acl, sent, deadline, job));
+        let asked = pin!(self.ask(identity, connection, acl, sent, read + budget));
         let given = match select(asked, pin!(expired.clone().wait())).await {
             Either::Left((given, _)) => given,
             Either::Right(((), _)) => Some(Given::Unauthenticated(Unauthenticated::Unavailable)),
@@ -524,10 +551,10 @@ impl Front {
         connection.wake();
     }
 
-    /// Queues the job `job` makes of `sent` under the voucher `acl`
-    /// resolves to, of its topic, or a denial of `sent` under the denial
-    /// voucher it resolves to, and returns what answers it, `None` for
-    /// nothing, closing the connection if the ACL server's failure says to.
+    /// Queues the job of `sent` under what `acl` resolves to, a voucher or
+    /// a list voucher, or a denial of `sent` under the denial voucher it
+    /// resolves to, and returns what answers it, `None` for nothing, closing
+    /// the connection if the ACL server's failure says to.
     async fn ask(
         &self,
         identity: IdentityId,
@@ -535,14 +562,12 @@ impl Front {
         acl: Authorizing,
         sent: Sent,
         deadline: Instant,
-        job: fn(Forwarded, oneshot::Sender<Option<Given>>) -> Job,
     ) -> Option<Given> {
         let (sender, receiver) = oneshot::channel();
         match acl.await {
-            Ok(voucher) => {
-                let topic = voucher.authorized.topic;
-                let forwarded = Forwarded::new(voucher, sent);
-                self.queue(topic, identity, deadline, job(forwarded, sender));
+            Ok(vouched) => {
+                let (topic, job) = vouched.job(sent, sender);
+                self.queue(topic, identity, deadline, job);
             }
             Err(Unvouched::Denied(voucher)) => {
                 let denied = Forwarded::new(voucher, sent);
@@ -563,8 +588,9 @@ impl Front {
 
     /// Asks the ACL server of `gate` for a voucher for `request` of
     /// `identity` on the connection `connection`, whose lifetime ends at
-    /// `lifetime_end`, on the topic it names, before returning, so that it
-    /// is asked in the order of these calls.
+    /// `lifetime_end`, on the topic it names, or for a list voucher, sending
+    /// a list whole, before returning, so that it is asked in the order of
+    /// these calls.
     fn authorize(
         gate: &Gate,
         identity: IdentityId,
@@ -572,7 +598,22 @@ impl Front {
         lifetime_end: Instant,
         request: &Request,
     ) -> Authorizing {
+        let clock = Rc::clone(gate.clock());
         let sent = request.sent();
+        let vouched: fn(Voucher) -> Vouched = match request {
+            Request::List { .. } => {
+                let call = gate.authorize(AuthorizeList {
+                    connection,
+                    request: sent.bytes.clone(),
+                });
+                return Box::pin(async move {
+                    Unvouched::of(call.await, identity, lifetime_end, clock.now())
+                        .map(Vouched::List)
+                });
+            }
+            Request::Search { .. } => Vouched::Search,
+            Request::Show { .. } => Vouched::Show,
+        };
         let call = gate.authorize(Authorize {
             connection,
             method: sent.method,
@@ -580,10 +621,8 @@ impl Front {
             hash: sent.hash,
             topic: request.topic(),
         });
-        let clock = Rc::clone(gate.clock());
         Box::pin(async move {
-            let answered = call.await;
-            Unvouched::of(answered, identity, lifetime_end, clock.now())
+            Unvouched::of(call.await, identity, lifetime_end, clock.now()).map(vouched)
         })
     }
 
@@ -729,15 +768,19 @@ impl Job {
     /// Returns whether no one waits for the answer any more.
     fn is_abandoned(&self) -> bool {
         match self {
-            Self::Search(_, answer) | Self::Show(_, answer) | Self::Deny(_, answer) => {
-                answer.is_canceled()
-            }
+            Self::Search(_, answer)
+            | Self::Show(_, answer)
+            | Self::List(_, answer)
+            | Self::Deny(_, answer) => answer.is_canceled(),
         }
     }
 
     fn fail(self, failure: Unauthenticated) {
         match self {
-            Self::Search(_, answer) | Self::Show(_, answer) | Self::Deny(_, answer) => {
+            Self::Search(_, answer)
+            | Self::Show(_, answer)
+            | Self::List(_, answer)
+            | Self::Deny(_, answer) => {
                 let _ = answer.send(Some(Given::Unauthenticated(failure)));
             }
         }
@@ -748,13 +791,17 @@ impl Job {
         match self {
             Self::Search(search, answer) => {
                 let topic = search.forwarded.voucher.authorized.topic;
-                let given = |answered| Self::given(topic, answered);
+                let given = |answered| Self::given(Some(topic), answered);
                 Self::submit(worker, search, deadline, answer, given).await;
             }
             Self::Show(show, answer) => {
                 let topic = show.forwarded.voucher.authorized.topic;
-                let given = |answered| Self::given(topic, answered);
+                let given = |answered| Self::given(Some(topic), answered);
                 Self::submit(worker, show, deadline, answer, given).await;
+            }
+            Self::List(list, answer) => {
+                let given = |answered| Self::given(None, answered);
+                Self::submit(worker, list, deadline, answer, given).await;
             }
             Self::Deny(deny, answer) => {
                 Self::submit(worker, deny, deadline, answer, Self::denied).await;
@@ -801,9 +848,9 @@ impl Job {
     }
 
     /// Returns what answers the client from what the worker `answered`
-    /// about a request of `topic`.
+    /// about a request of `topic`, `None` for a list.
     fn given(
-        topic: TopicId,
+        topic: Option<TopicId>,
         answered: Result<Result<Answered, Unchecked>, taipe_ipc::Error>,
     ) -> Option<Given> {
         let failure = match answered {
@@ -873,7 +920,7 @@ mod tests {
     /// Returns the reason the connection ends for after a refusal answered
     /// at `now` on a connection whose lifetime ends at `lifetime_end`.
     fn closed_after_a_refusal(lifetime_end: Instant, now: Instant) -> Option<Reason> {
-        let refused = Ok(Err(Unauthorized::Refused));
+        let refused: Result<Result<Voucher, _>, _> = Ok(Err(Unauthorized::Refused));
         match Unvouched::of(refused, IdentityId([7; 16]), lifetime_end, now) {
             Err(Unvouched::Failed { given: None, close }) => close,
             _ => panic!("a refusal gets no answer"),

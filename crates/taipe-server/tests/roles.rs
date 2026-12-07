@@ -273,7 +273,8 @@ fn query_request(topic: TopicId, send: impl FnOnce(&mut QueryClient)) -> (Forwar
     let request = server.next_request().unwrap().unwrap();
     let forwarded = vouched(request.sent(), IdentityId([9; 16]), topic);
     let (taipe_wire::query::Request::Search { reply, .. }
-    | taipe_wire::query::Request::Show { reply, .. }) = request;
+    | taipe_wire::query::Request::Show { reply, .. }
+    | taipe_wire::query::Request::List { reply, .. }) = request;
     let asked = QueryAsked {
         client,
         server,

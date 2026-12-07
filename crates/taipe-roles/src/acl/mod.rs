@@ -3,11 +3,12 @@
 
 mod server;
 
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use taipe_core::log::{IdentityId, TopicId};
 use taipe_ipc::{Method as Call, Protocol, Reply, Sent};
 use taipe_wire::auth::{
-    ConnectionId, DenialVoucher, FenceVoucher, MAC_LEN, Method, Ticket, Voucher,
+    ConnectionId, DenialVoucher, FenceVoucher, ListVoucher, MAC_LEN, Method, Ticket, Voucher,
 };
 use taipe_wire::noise::HASH_LEN;
 
@@ -25,6 +26,7 @@ impl Protocol for Acl {
 pub enum Request {
     Admit(Admit),
     Authorize(Authorize),
+    AuthorizeList(AuthorizeList),
     Closed(Closed),
 }
 
@@ -50,6 +52,16 @@ pub struct Authorize {
     pub topic: Option<TopicId>,
 }
 
+/// Asks for a list voucher for the list request `request`, its client's
+/// message as sent, length prefix included, on the connection
+/// `connection`. The ACL server reads the request's id from it and hashes
+/// it itself.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct AuthorizeList {
+    pub connection: ConnectionId,
+    pub request: Bytes,
+}
+
 /// Tells the ACL server that the connection it recorded as `connection` is
 /// closed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -69,6 +81,12 @@ impl From<Authorize> for Request {
     }
 }
 
+impl From<AuthorizeList> for Request {
+    fn from(authorize: AuthorizeList) -> Self {
+        Self::AuthorizeList(authorize)
+    }
+}
+
 impl From<Closed> for Request {
     fn from(closed: Closed) -> Self {
         Self::Closed(closed)
@@ -83,6 +101,10 @@ impl Call<Acl> for Authorize {
     type Response = Result<Voucher, Unauthorized>;
 }
 
+impl Call<Acl> for AuthorizeList {
+    type Response = Result<ListVoucher, Unauthorized>;
+}
+
 impl Call<Acl> for Closed {
     type Response = ();
 }
@@ -91,6 +113,7 @@ impl Call<Acl> for Closed {
 pub trait Service {
     fn admit(&mut self, request: Admit) -> Result<Admitted, Refused>;
     fn authorize(&mut self, request: Authorize) -> Result<Voucher, Unauthorized>;
+    fn authorize_list(&mut self, request: AuthorizeList) -> Result<ListVoucher, Unauthorized>;
     fn closed(&mut self, request: Closed);
 }
 
@@ -107,6 +130,9 @@ pub fn dispatch<'a>(
     match request {
         Request::Admit(request) => reply.answer(request, |request| service.admit(request)),
         Request::Authorize(request) => reply.answer(request, |request| service.authorize(request)),
+        Request::AuthorizeList(request) => {
+            reply.answer(request, |request| service.authorize_list(request))
+        }
         Request::Closed(request) => reply.answer(request, |request| service.closed(request)),
     }
 }
@@ -126,7 +152,8 @@ pub enum Unauthorized {
     /// The request is not one the client may make on its connection: the
     /// connection is not recorded, as once it closed, was fenced or reached
     /// the end of its lifetime, its id does not follow the last, or its
-    /// method is another listener's.
+    /// method is another listener's. Also a list asked with [`Authorize`],
+    /// and bytes asked with [`AuthorizeList`] that are not a list request.
     #[error("the request is refused")]
     Refused,
 }

@@ -26,14 +26,14 @@ use futures_util::future::{Either, select};
 use local_event::Event;
 use serde::Deserialize;
 use taipe_core::log::IdentityId;
-use taipe_ipc::{Client, Unanswered};
+use taipe_ipc::{Client, Method, Unanswered};
 use taipe_wire::Random;
-use taipe_wire::auth::{ConnectionId, FenceVoucher, Ticket, Voucher};
+use taipe_wire::auth::{ConnectionId, FenceVoucher, Ticket};
 use taipe_wire::message::MAX_MESSAGE;
 use taipe_wire::noise::{HelloReader, KEY_LEN, Reached, Transport};
 use tracing::{debug, warn};
 
-use crate::acl::{Acl, Admit, Admitted, Authorize, Closed, Refused, Unauthorized};
+use crate::acl::{Acl, Admit, Admitted, Closed, Refused, Unauthorized};
 use crate::fair::{Fair, Turn};
 use crate::key_holder::{Handshake, Handshaken, KeyHolder};
 
@@ -304,12 +304,17 @@ impl Gate {
         }
     }
 
-    /// Asks the ACL server for a voucher for `request`, as
+    /// Asks the ACL server for a voucher for `request`, an
+    /// [`Authorize`](crate::acl::Authorize) or an
+    /// [`AuthorizeList`](crate::acl::AuthorizeList), as
     /// [`Fences::authorize`] does.
-    pub fn authorize(
+    pub fn authorize<M, V>(
         &self,
-        request: Authorize,
-    ) -> impl Future<Output = Result<Result<Voucher, Unauthorized>, taipe_ipc::Error>> + use<> {
+        request: M,
+    ) -> impl Future<Output = Result<Result<V, Unauthorized>, taipe_ipc::Error>> + use<M, V>
+    where
+        M: Method<Acl, Response = Result<V, Unauthorized>>,
+    {
         self.fences.authorize(request)
     }
 
@@ -643,7 +648,7 @@ enum Admission {
 struct Fences {
     acl: Client<Acl>,
     connections: RefCell<HashMap<ConnectionId, Rc<Fence>>>,
-    /// How many `Admit`s and `Authorize`s were asked: each call's number,
+    /// How many `Admit`s, `Authorize`s and `AuthorizeList`s were asked: each call's number,
     /// in the order the calls are made, which is the order of their answers.
     calls: Cell<u64>,
     /// The numbers of the `Admit`s whose answers are not taken yet.
@@ -657,10 +662,13 @@ impl Fences {
     /// that calls are made in the order of these calls. A refusal is
     /// returned only once the answers of the `Admit`s asked before it are
     /// taken: a connection one of them fenced then shows as fenced.
-    fn authorize(
+    fn authorize<M, V>(
         self: &Rc<Self>,
-        request: Authorize,
-    ) -> impl Future<Output = Result<Result<Voucher, Unauthorized>, taipe_ipc::Error>> + use<> {
+        request: M,
+    ) -> impl Future<Output = Result<Result<V, Unauthorized>, taipe_ipc::Error>> + use<M, V>
+    where
+        M: Method<Acl, Response = Result<V, Unauthorized>>,
+    {
         let fences = Rc::clone(self);
         let call = fences.number();
         let answer = fences.acl.call(request);
@@ -1440,9 +1448,10 @@ mod tests {
 
     use super::*;
 
-    use crate::acl::Request;
+    use crate::acl::{Authorize, Request};
     use crate::key_holder;
     use taipe_core::clock::SystemClock;
+    use taipe_wire::auth::Voucher;
 
     const INCARNATION: IncarnationId = IncarnationId([3; 32]);
     const MAX_FRAME: usize = 1 << 16;
@@ -1477,6 +1486,7 @@ mod tests {
                         reply.answer(closed, |_| ())
                     }
                     Request::Authorize(authorize) => panic!("{authorize:?} is not asked of a gate"),
+                    Request::AuthorizeList(list) => panic!("{list:?} is not asked of a gate"),
                 },
             )
         });

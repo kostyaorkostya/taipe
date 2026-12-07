@@ -276,10 +276,12 @@ fn methods_belong_to_their_listeners_and_need_their_accesses() {
     assert_eq!(Method::Append.listener(), Listener::Ingest);
     assert_eq!(Method::Search.listener(), Listener::Query);
     assert_eq!(Method::Show.listener(), Listener::Query);
-    assert_eq!(Method::Head.access(), Access::Write);
-    assert_eq!(Method::Append.access(), Access::Write);
-    assert_eq!(Method::Search.access(), Access::Search);
-    assert_eq!(Method::Show.access(), Access::Read);
+    assert_eq!(Method::List.listener(), Listener::Query);
+    assert_eq!(Method::Head.access(), Some(Access::Write));
+    assert_eq!(Method::Append.access(), Some(Access::Write));
+    assert_eq!(Method::Search.access(), Some(Access::Search));
+    assert_eq!(Method::Show.access(), Some(Access::Read));
+    assert_eq!(Method::List.access(), None);
 }
 
 fn search_args() -> SearchArgs {

@@ -58,10 +58,11 @@ struct Awaiting {
 enum Kind {
     Search,
     Show,
+    List,
 }
 
-/// A request read with its `Mac`, and the topic it names, `None` if its
-/// topic field is not 16 bytes.
+/// A request read with its `Mac`, and, for a search or a show, the topic it
+/// names, `None` if its topic field is not 16 bytes.
 #[derive(Debug)]
 pub enum Request {
     Search {
@@ -74,6 +75,10 @@ pub enum Request {
         topic: Option<TopicId>,
         reply: Reply,
     },
+    List {
+        sent: Sent,
+        reply: Reply,
+    },
 }
 
 impl Request {
@@ -81,16 +86,16 @@ impl Request {
     #[must_use]
     pub fn sent(&self) -> &Sent {
         match self {
-            Self::Search { sent, .. } | Self::Show { sent, .. } => sent,
+            Self::Search { sent, .. } | Self::Show { sent, .. } | Self::List { sent, .. } => sent,
         }
     }
-
-    /// Returns the topic it names, `None` if its topic field is not 16
-    /// bytes.
+    /// Returns the topic a search or a show names, `None` if its topic
+    /// field is not 16 bytes, and for a list, which names none.
     #[must_use]
     pub fn topic(&self) -> Option<TopicId> {
         match self {
             Self::Search { topic, .. } | Self::Show { topic, .. } => *topic,
+            Self::List { .. } => None,
         }
     }
 }
@@ -276,6 +281,7 @@ impl QueryServer {
             None => None,
             Some(query_request::Body::Search(_)) => Some(Kind::Search),
             Some(query_request::Body::Show(_)) => Some(Kind::Show),
+            Some(query_request::Body::List(_)) => Some(Kind::List),
         };
         self.awaiting = Some(Awaiting {
             id,
@@ -304,6 +310,7 @@ impl QueryServer {
         let method = match kind {
             Kind::Search => Method::Search,
             Kind::Show => Method::Show,
+            Kind::List => Method::List,
         };
         let sent = Sent {
             method,
@@ -316,6 +323,7 @@ impl QueryServer {
         Ok(Some(match kind {
             Kind::Search => Request::Search { sent, topic, reply },
             Kind::Show => Request::Show { sent, topic, reply },
+            Kind::List => Request::List { sent, reply },
         }))
     }
 

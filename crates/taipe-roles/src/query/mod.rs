@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use taipe_core::log::Lsn;
 use taipe_core::search::{Ambiguous, Input, Interrupt};
 use taipe_ipc::{Method, Protocol, Reply, Sent, Stop};
-use taipe_wire::auth::{Authenticated, DenialVoucher, Forwarded};
+use taipe_wire::auth::{Authenticated, DenialVoucher, Forwarded, ListVoucher};
 
 use crate::Unchecked;
 
@@ -33,6 +33,7 @@ impl Protocol for Queries {
 pub enum Request {
     Search(Search),
     Show(Show),
+    List(List),
     Deny(Deny),
 }
 
@@ -50,6 +51,13 @@ pub struct Show {
     pub forwarded: Forwarded,
 }
 
+/// Asks for the page in the list voucher of `listed` as the answer to the
+/// client's list in it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct List {
+    pub listed: Forwarded<ListVoucher>,
+}
+
 /// Asks for the answer `DENIED` to the client's request in `denied`, which
 /// its ACL server denied.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -57,7 +65,7 @@ pub struct Deny {
     pub denied: Forwarded<DenialVoucher>,
 }
 
-/// How the worker answers a search or a show it ran.
+/// How the worker answers a search or a show it ran, or a list.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Answered {
     /// With a response MAC'd for the client.
@@ -82,6 +90,12 @@ impl From<Show> for Request {
     }
 }
 
+impl From<List> for Request {
+    fn from(list: List) -> Self {
+        Self::List(list)
+    }
+}
+
 impl From<Deny> for Request {
     fn from(deny: Deny) -> Self {
         Self::Deny(deny)
@@ -93,6 +107,10 @@ impl Method<Queries> for Search {
 }
 
 impl Method<Queries> for Show {
+    type Response = Result<Answered, Unchecked>;
+}
+
+impl Method<Queries> for List {
     type Response = Result<Answered, Unchecked>;
 }
 
@@ -108,6 +126,7 @@ pub trait Service {
     /// `interrupt` says to.
     fn search(&mut self, request: Search, interrupt: &Interrupt) -> Result<Answered, Unchecked>;
     fn show(&mut self, request: Show) -> Result<Answered, Unchecked>;
+    fn list(&mut self, request: List) -> Result<Answered, Unchecked>;
     fn deny(&mut self, request: Deny) -> Option<Authenticated>;
 }
 
@@ -129,6 +148,7 @@ pub fn dispatch<'a>(
             reply.answer(request, |request| service.search(request, &interrupt))
         }
         Request::Show(request) => reply.answer(request, |request| service.show(request)),
+        Request::List(request) => reply.answer(request, |request| service.list(request)),
         Request::Deny(request) => reply.answer(request, |request| service.deny(request)),
     }
 }

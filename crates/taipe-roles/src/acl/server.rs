@@ -9,12 +9,17 @@ use taipe_core::log::IdentityId;
 use taipe_core::registry::{Capability, Denied, Registry, RegistryRead};
 use taipe_ipc::{IncarnationId, serve};
 use taipe_wire::auth::{
-    Authorized, ConnectionId, Listener, Method, Ticket, TicketKey, Unopened, Voucher, VoucherKey,
+    Authorized, ConnectionId, ListVoucher, Listener, Method, Ticket, TicketKey, Unopened, Voucher,
+    VoucherKey,
 };
 use taipe_wire::noise::{HASH_LEN, Hello, KEY_LEN};
+use taipe_wire::query::ListArgs;
 use tracing::{debug, error, info};
 
-use super::{Acl, Admit, Admitted, Authorize, Closed, Refused, Service, Unauthorized, dispatch};
+use super::{
+    Acl, Admit, Admitted, Authorize, AuthorizeList, Closed, Refused, Service, Unauthorized,
+    dispatch,
+};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -97,7 +102,7 @@ impl Vouchers {
         let (from, holds) = match method {
             Method::Head | Method::Append => (lifetime_end, self.drain),
             Method::Search => (now.as_nanos(), self.search),
-            Method::Show => (now.as_nanos(), self.show),
+            Method::Show | Method::List => (now.as_nanos(), self.show),
         };
         from.saturating_add(u64::try_from(holds.as_nanos()).unwrap_or(u64::MAX))
     }
@@ -169,6 +174,12 @@ enum Unvouched {
     Stale { id: u64, last: u64 },
     #[error("the method is another listener's")]
     OtherListener,
+    #[error("a list is authorized only as a list")]
+    ListAsRequest,
+    #[error("the bytes are not one list request")]
+    NotAList,
+    #[error("the list breaks a rule: {0}")]
+    Invalid(String),
     #[error(transparent)]
     Denied(Denied),
     #[error("cannot read the registry: {0}")]
@@ -418,21 +429,107 @@ impl<'a> Server<'a> {
                 matches!(unvouched, Unvouched::Storage(_)),
             );
             match unvouched {
-                Unvouched::Unrecorded | Unvouched::Stale { .. } | Unvouched::OtherListener => {
-                    Unauthorized::Refused
-                }
+                Unvouched::Unrecorded
+                | Unvouched::Stale { .. }
+                | Unvouched::OtherListener
+                | Unvouched::ListAsRequest
+                | Unvouched::NotAList => Unauthorized::Refused,
                 Unvouched::Denied(Denied::BeingArchived) | Unvouched::Storage(_) => {
                     Unauthorized::Unavailable
                 }
-                Unvouched::Denied(_) => Unauthorized::Denied(self.vouchers.key.deny(
-                    request.connection,
-                    request.topic,
-                    request.method,
-                    request.id,
-                    request.hash,
-                )),
+                Unvouched::Denied(_) | Unvouched::Invalid(_) => {
+                    Unauthorized::Denied(self.vouchers.key.deny(
+                        request.connection,
+                        request.topic,
+                        request.method,
+                        request.id,
+                        request.hash,
+                    ))
+                }
             }
         })
+    }
+
+    /// Answers `request` as [`Service::authorize_list`] does, with `now` as
+    /// the time on the clock list vouchers expire by.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Unauthorized`] if the request gets no list voucher.
+    pub fn authorize_list_at(
+        &mut self,
+        request: &AuthorizeList,
+        now: Instant,
+    ) -> Result<ListVoucher, Unauthorized> {
+        self.table.sweep(now);
+        let connection = request.connection;
+        let Some((id, hash, list)) = ListArgs::read(&request.request) else {
+            Self::report_refusal("authorize_list", &Unvouched::NotAList, false);
+            return Err(Unauthorized::Refused);
+        };
+        self.list_voucher(connection, id, hash, list, now)
+            .map_err(|unvouched| {
+                Self::report_refusal(
+                    "authorize_list",
+                    &unvouched,
+                    matches!(unvouched, Unvouched::Storage(_)),
+                );
+                match unvouched {
+                    Unvouched::Unrecorded
+                    | Unvouched::Stale { .. }
+                    | Unvouched::OtherListener
+                    | Unvouched::ListAsRequest
+                    | Unvouched::NotAList => Unauthorized::Refused,
+                    Unvouched::Storage(_) => Unauthorized::Unavailable,
+                    Unvouched::Denied(_) | Unvouched::Invalid(_) => Unauthorized::Denied(
+                        self.vouchers
+                            .key
+                            .deny(connection, None, Method::List, id, hash),
+                    ),
+                }
+            })
+    }
+
+    /// Checks the connection of the list of `id` and the id, recording the
+    /// id, then the registry and the list, and returns its list voucher.
+    fn list_voucher(
+        &mut self,
+        connection: ConnectionId,
+        id: u64,
+        hash: [u8; HASH_LEN],
+        list: Result<ListArgs, String>,
+        now: Instant,
+    ) -> Result<ListVoucher, Unvouched> {
+        let (identity, lifetime_end) = self.record_id(connection, Method::List, id)?;
+        self.refresh().map_err(Unvouched::Storage)?;
+        let ListArgs { after } = list.map_err(Unvouched::Invalid)?;
+        let page = self.seen.list(identity, after).map_err(Unvouched::Denied)?;
+        let expiry = self.vouchers.expiry(Method::List, lifetime_end, now);
+        Ok(self.vouchers.key.list(connection, id, hash, expiry, page))
+    }
+
+    /// Checks that `connection` is recorded and that `id` follows its last
+    /// id, records `id` as its last, then checks that its listener serves
+    /// `method`, and returns its identity and the end of its lifetime.
+    fn record_id(
+        &mut self,
+        connection: ConnectionId,
+        method: Method,
+        id: u64,
+    ) -> Result<(IdentityId, u64), Unvouched> {
+        let entry = self
+            .table
+            .connections
+            .get_mut(&connection)
+            .ok_or(Unvouched::Unrecorded)?;
+        if let Some(last) = entry.last_id.filter(|&last| id <= last) {
+            return Err(Unvouched::Stale { id, last });
+        }
+        entry.last_id = Some(id);
+        if method.listener() != self.tickets.listener {
+            return Err(Unvouched::OtherListener);
+        }
+        Ok((entry.identity, entry.lifetime_end))
     }
 
     /// Checks the connection and the id of `request`, recording the id, and
@@ -445,23 +542,12 @@ impl<'a> Server<'a> {
             hash,
             topic: named,
         } = *request;
-        let entry = self
-            .table
-            .connections
-            .get_mut(&connection)
-            .ok_or(Unvouched::Unrecorded)?;
-        if let Some(last) = entry.last_id.filter(|&last| id <= last) {
-            return Err(Unvouched::Stale { id, last });
-        }
-        entry.last_id = Some(id);
-        let (identity, lifetime_end) = (entry.identity, entry.lifetime_end);
-        if method.listener() != self.tickets.listener {
-            return Err(Unvouched::OtherListener);
-        }
+        let (identity, lifetime_end) = self.record_id(connection, method, id)?;
+        let access = method.access().ok_or(Unvouched::ListAsRequest)?;
         self.refresh().map_err(Unvouched::Storage)?;
         let topic = self
             .seen
-            .authorize(identity, method.access(), named)
+            .authorize(identity, access, named)
             .map_err(Unvouched::Denied)?;
         let expiry = self.vouchers.expiry(method, lifetime_end, now);
         Ok(self.vouchers.key.issue(Authorized {
@@ -592,6 +678,10 @@ impl Service for Server<'_> {
     fn authorize(&mut self, request: Authorize) -> Result<Voucher, Unauthorized> {
         self.authorize_at(&request, self.clock.now())
     }
+
+    fn authorize_list(&mut self, request: AuthorizeList) -> Result<ListVoucher, Unauthorized> {
+        self.authorize_list_at(&request, self.clock.now())
+    }
 }
 
 #[cfg(test)]
@@ -629,6 +719,7 @@ mod tests {
                 (Method::Append, lifetime_end, drain),
                 (Method::Search, now, search),
                 (Method::Show, now, show),
+                (Method::List, now, show),
             ] {
                 let expected = (u128::from(from) + u128::from(holds)).min(u128::from(u64::MAX));
                 let expiry = vouchers.expiry(method, lifetime_end, Instant::from_nanos(now));
@@ -640,7 +731,13 @@ mod tests {
     #[test]
     fn a_voucher_held_longer_than_a_u64_of_nanoseconds_expires_at_the_last_one() {
         let vouchers = vouchers(Duration::MAX, Duration::MAX, Duration::MAX);
-        for method in [Method::Head, Method::Append, Method::Search, Method::Show] {
+        for method in [
+            Method::Head,
+            Method::Append,
+            Method::Search,
+            Method::Show,
+            Method::List,
+        ] {
             assert_eq!(
                 vouchers.expiry(method, 0, Instant::from_nanos(0)),
                 u64::MAX,

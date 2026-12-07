@@ -6,6 +6,7 @@
 use bytes::Bytes;
 use prost::Message;
 use taipe_core::log::TopicId;
+use taipe_core::registry::TopicPage;
 use taipe_core::search::{Ambiguous, Input, Page, Shown};
 use taipe_proto::query::v1::{
     self, QueryClientMessage, QueryServerMessage, query_client_message, query_request,
@@ -13,9 +14,10 @@ use taipe_proto::query::v1::{
 };
 
 use super::convert::Wire;
-use super::{Failure, SearchArgs, ShowArgs};
+use super::{Failure, ListArgs, SearchArgs, ShowArgs};
 use crate::auth::{
-    Authenticated, CheckError, DenialVoucher, Forwarded, Method, Rejection, ResponseKey, WorkerKeys,
+    Authenticated, CheckError, DenialVoucher, Forwarded, ListVoucher, Method, Rejection,
+    ResponseKey, WorkerKeys,
 };
 use crate::message::{self, MAX_MESSAGE};
 use crate::noise::HASH_LEN;
@@ -26,6 +28,7 @@ use crate::noise::HASH_LEN;
 pub enum Answer {
     Search(Page),
     Show(Shown),
+    List(TopicPage),
     Denied,
     /// The request breaks the rule the text states.
     Invalid(String),
@@ -53,6 +56,7 @@ impl Answer {
         let body = match self {
             Self::Search(page) => query_response::Body::Search(page.into_wire()),
             Self::Show(shown) => query_response::Body::Show(shown.into_wire()),
+            Self::List(page) => query_response::Body::List(page.into_wire()),
             Self::Denied => failure(Failure::Denied),
             Self::Invalid(detail) => failure(Failure::Invalid(detail)),
             Self::NotIndexed => failure(Failure::NotIndexed),
@@ -112,12 +116,33 @@ pub fn open_show(
     Ok(show)
 }
 
+/// Checks `listed` at `now` as [`WorkerKeys::open_list`] does, and that it
+/// is the list its list voucher names, and returns the page that answers
+/// it.
+///
+/// # Errors
+///
+/// Returns [`CheckError::Expired`] past the list voucher's expiry, and
+/// [`CheckError::Rejected`] if a check fails.
+pub fn open_list(
+    keys: &WorkerKeys,
+    listed: &Forwarded<ListVoucher>,
+    now: u64,
+) -> Result<TopicPage, CheckError> {
+    let messages = keys.open_list(listed, now, &|_| 1)?;
+    let _ = list(messages, Method::List, listed.voucher.id)?;
+    Ok(listed.voucher.page.clone())
+}
+
 /// Checks `denied` as [`WorkerKeys::open_denied`] does, and that it is the
-/// search or the show its denial voucher names, and returns what the worker
-/// answers it: [`Answer::Denied`] if it names the topic the denial voucher
-/// names, and [`Answer::Invalid`] if its topic field is not 16 bytes and the
-/// denial voucher names no topic. A search that breaks another rule its
-/// client is told about as invalid is answered as denied.
+/// request its denial voucher names, and returns what the worker answers
+/// it. A search or a show gets [`Answer::Denied`] if it names the topic the
+/// denial voucher names, and [`Answer::Invalid`] if its topic field is not
+/// 16 bytes and the denial voucher names no topic. A list gets
+/// [`Answer::Invalid`] if its `after` or its topic field breaks a rule, and
+/// [`Answer::Denied`] otherwise, under a denial voucher naming no topic. A
+/// search that breaks another rule its client is told about as invalid is
+/// answered as denied.
 ///
 /// # Errors
 ///
@@ -135,7 +160,13 @@ pub fn open_denied(
     let field = match method {
         Method::Search => search(messages, method, id)?.1,
         Method::Show => show(messages, method, id)?.1,
-        Method::Head | Method::Append => return Err(Rejection::Request),
+        Method::List if topic.is_none() => {
+            return Ok(match list(messages, method, id)? {
+                Ok(_) => Answer::Denied,
+                Err(detail) => Answer::Invalid(detail),
+            });
+        }
+        Method::List | Method::Head | Method::Append => return Err(Rejection::Request),
     };
     match (TopicId::try_from(&field[..]).ok(), topic) {
         (Some(named), Some(topic)) if named == topic => Ok(Answer::Denied),
@@ -187,6 +218,21 @@ fn show(
     Ok((ShowArgs::from_wire(show), topic))
 }
 
+/// Returns what the list `messages` hold asks, or why it cannot be answered
+/// as asked, if it is the list of `method` and `id`.
+fn list(
+    messages: Vec<QueryClientMessage>,
+    method: Method,
+    id: u64,
+) -> Result<Result<ListArgs, String>, Rejection> {
+    let Some((query_request::Body::List(list), topic)) =
+        request(messages, Method::List, method, id)
+    else {
+        return Err(Rejection::Request);
+    };
+    Ok(ListArgs::from_wire(&list, &topic))
+}
+
 /// Returns the body of the request in `messages`, which hold at most one
 /// message, and its topic field, if it is a request of `asked` and the one
 /// of `method` and `id` that its voucher names.
@@ -205,6 +251,7 @@ fn request(
     let sent = match body {
         query_request::Body::Search(_) => Method::Search,
         query_request::Body::Show(_) => Method::Show,
+        query_request::Body::List(_) => Method::List,
     };
     (sent == asked && method == asked && request.id == id).then_some((body, request.topic))
 }

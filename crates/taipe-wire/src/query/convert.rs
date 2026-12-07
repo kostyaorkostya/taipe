@@ -2,6 +2,8 @@
 
 use bytes::Bytes;
 use taipe_core::index::{HandlePrefix, Kind, Printed, Timestamp};
+use taipe_core::log::TopicId;
+use taipe_core::registry::{Capabilities, ListedTopic, TopicPage};
 use taipe_core::search::{
     Candidate, Collapse, Filter, Hit, Input, MAX_LIMIT, Order, Page, Query, SealedCursor, Shown,
     ShownDoc, ShownEntry, Snippet, TextPosition,
@@ -191,6 +193,52 @@ impl Wire for Page {
                 .map(Hit::from_wire)
                 .collect::<Result<_, _>>()?,
             next,
+        })
+    }
+}
+
+impl Wire for TopicPage {
+    type Message = v1::ListResponse;
+
+    fn into_wire(self) -> v1::ListResponse {
+        v1::ListResponse {
+            topics: self.topics.into_iter().map(Wire::into_wire).collect(),
+            more: self.more,
+        }
+    }
+
+    fn from_wire(page: v1::ListResponse) -> Result<Self, Violation> {
+        Ok(Self {
+            topics: page
+                .topics
+                .into_iter()
+                .map(ListedTopic::from_wire)
+                .collect::<Result<_, _>>()?,
+            more: page.more,
+        })
+    }
+}
+
+impl Wire for ListedTopic {
+    type Message = v1::ListedTopic;
+
+    fn into_wire(self) -> v1::ListedTopic {
+        v1::ListedTopic {
+            id: Bytes::copy_from_slice(&self.id.0),
+            name: self.name,
+            read: self.capabilities.read,
+            search: self.capabilities.search,
+        }
+    }
+
+    fn from_wire(topic: v1::ListedTopic) -> Result<Self, Violation> {
+        Ok(Self {
+            id: TopicId::try_from(&topic.id[..]).map_err(|_| Violation::TopicId)?,
+            name: topic.name,
+            capabilities: Capabilities {
+                read: topic.read,
+                search: topic.search,
+            },
         })
     }
 }

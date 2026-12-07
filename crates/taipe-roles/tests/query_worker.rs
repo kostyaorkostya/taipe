@@ -23,6 +23,7 @@ use taipe_core::log::{
     self, Digest, Entry, EntryMeta, Harness, IdentityId, Kept, Line, LogRead, LogWrite, Lsn,
     MemoryLog, ReadLimit, StorageError, StreamId, TopicId, Unredacted,
 };
+use taipe_core::registry::{Capabilities, ListedTopic, TopicPage};
 use taipe_core::search::{
     CONTEXT_BYTES, CursorAd, CursorSeal, ENTRY_BYTES, Filter, GrepSearch, Input, Interrupt,
     MAX_CONTEXT, MAX_READ_PAST, MemoryReaders, Page, PlainSeal, Query, Readers, SHOW_BYTES,
@@ -32,14 +33,14 @@ use taipe_ipc::{Cancels, Client, Error, IncarnationId, Unanswered};
 use taipe_proto::query::v1::{self, QueryClientMessage, query_client_message, query_request};
 use taipe_roles::Unchecked;
 use taipe_roles::query::{
-    Answered, Deny, Queries, Search, Service, Serving, Show, Worker, WorkerSeal,
+    Answered, Deny, List, Queries, Search, Service, Serving, Show, Worker, WorkerSeal,
 };
 use taipe_wire::auth::Method;
 use taipe_wire::auth::{Authorized, ConnectionId, Forwarded, Sent, WorkerKeys};
 use taipe_wire::message::write_message;
 use taipe_wire::query::{
-    self as wire, CursorKey, Event, Failure, QueryClient, QueryServer, Reply, SealedCursor,
-    SearchArgs, ShowArgs, Unauthenticated,
+    self as wire, CursorKey, Event, Failure, ListArgs, QueryClient, QueryServer, Reply,
+    SealedCursor, SearchArgs, ShowArgs, Unauthenticated,
 };
 use taipe_wire::{Random, RandomError};
 use zeroize::Zeroizing;
@@ -170,9 +171,9 @@ fn sent(send: impl FnOnce(&mut QueryClient)) -> Sent {
     let mut server = QueryServer::new(limits);
     server.push(&bytes);
     let (request, reply) = match server.next_request().unwrap().unwrap() {
-        wire::Request::Search { sent, reply, .. } | wire::Request::Show { sent, reply, .. } => {
-            (sent, reply)
-        }
+        wire::Request::Search { sent, reply, .. }
+        | wire::Request::Show { sent, reply, .. }
+        | wire::Request::List { sent, reply } => (sent, reply),
     };
     PIPES.with_borrow_mut(|pipes| {
         pipes.entry(request.hash).or_default().push_back(Pipe {
@@ -2583,4 +2584,243 @@ fn an_ambiguous_session_on_a_later_page_flags_the_cursors_session_under_the_work
         .map(|candidate| candidate.text)
         .collect();
     assert_eq!(flagged, [format!("text 2 of {}", pair[0])]);
+}
+
+/// Returns a page of topics `1` to `count`, each named its number and
+/// allowed `read`, then `search` too on even ones.
+fn page_of(count: u8, more: bool) -> TopicPage {
+    TopicPage {
+        topics: (1..=count)
+            .map(|n| ListedTopic {
+                id: TopicId([n; 16]),
+                name: n.to_string(),
+                capabilities: Capabilities {
+                    read: true,
+                    search: n % 2 == 0,
+                },
+            })
+            .collect(),
+        more,
+    }
+}
+
+/// Returns the list after `after` a query CLI sends, as its front forwards
+/// it under a list voucher carrying `page` and expiring at `expiry`.
+fn listing(after: Option<TopicId>, page: TopicPage, expiry: u64) -> List {
+    let sent = sent(|client| {
+        client.list(ListArgs { after }).unwrap();
+    });
+    let voucher = voucher_key().list(CONNECTION, sent.id, sent.hash, expiry, page);
+    List {
+        listed: Forwarded::new(voucher, sent),
+    }
+}
+
+/// Returns what the CLI that sent `list` reads of `serving`'s answer.
+fn listed(mut serving: Serving<'_, '_>, list: List) -> Result<TopicPage, Failure> {
+    let hash = list.listed.voucher.hash;
+    match heard(serving.list(list), hash) {
+        Event::List { answer, .. } => answer,
+        other => panic!("not a list's answer: {other:?}"),
+    }
+}
+
+/// Returns a worker whose readers hold no topic.
+fn empty_readers() -> MemoryReaders {
+    MemoryReaders::default()
+}
+
+#[test]
+fn a_list_is_answered_with_its_list_vouchers_page_and_reads_no_topic() {
+    let mut readers = empty_readers();
+    let mut worker = Worker::new(&mut readers, &PlainSeal, std::sync::Arc::new(SystemClock));
+    for page in [page_of(0, false), page_of(3, true), page_of(64, true)] {
+        let list = listing(Some(TopicId([9; 16])), page.clone(), u64::MAX);
+        assert_eq!(listed(worker.serving(&KEYS), list), Ok(page));
+    }
+}
+
+#[test]
+fn a_list_voucher_whose_page_or_fields_were_altered_is_rejected_and_reported_as_an_error() {
+    let mut readers = empty_readers();
+    let mut worker = Worker::new(&mut readers, &PlainSeal, std::sync::Arc::new(SystemClock));
+    let alterations: [fn(&mut taipe_wire::auth::ListVoucher); 10] = [
+        |voucher| voucher.page.topics[0].name.push('x'),
+        |voucher| voucher.page.topics[1].capabilities.search = false,
+        |voucher| voucher.page.topics[1].capabilities.read = false,
+        |voucher| voucher.page.topics[0].id.0[0] ^= 1,
+        |voucher| drop(voucher.page.topics.pop()),
+        |voucher| voucher.page.more = !voucher.page.more,
+        |voucher| voucher.expiry -= 1,
+        |voucher| voucher.id += 1,
+        |voucher| voucher.hash[0] ^= 1,
+        |voucher| voucher.connection.0[0] ^= 1,
+    ];
+    for (n, alter) in alterations.iter().enumerate() {
+        let mut list = listing(None, page_of(3, true), u64::MAX);
+        alter(&mut list.listed.voucher);
+        let log = Log::start();
+        let answered = worker.serving(&KEYS).list(list);
+        let logged = log.take();
+        assert!(matches!(answered, Err(Unchecked::Rejected)), "{n}");
+        failed_a_check_at(&logged, "ERROR");
+    }
+}
+
+#[test]
+fn a_list_voucher_tag_takes_each_names_length() {
+    let voucher = |names: [&str; 2]| {
+        let mut page = page_of(2, false);
+        for (topic, name) in page.topics.iter_mut().zip(names) {
+            topic.name = name.to_owned();
+        }
+        voucher_key()
+            .list(CONNECTION, 0, [0; 32], u64::MAX, page)
+            .tag
+    };
+    assert_ne!(voucher(["ab", "c"]), voucher(["a", "bc"]));
+}
+
+#[test]
+fn a_list_voucher_for_another_list_than_its_client_sent_is_rejected() {
+    let mut readers = empty_readers();
+    let mut worker = Worker::new(&mut readers, &PlainSeal, std::sync::Arc::new(SystemClock));
+    let client = listing(Some(TopicId([1; 16])), page_of(1, false), u64::MAX).listed;
+    let other = listing(Some(TopicId([7; 16])), page_of(1, false), u64::MAX).listed;
+    let page = page_of(2, false);
+    let others_voucher =
+        |page: TopicPage| voucher_key().list(CONNECTION, 0, other.voucher.hash, u64::MAX, page);
+    let swapped_voucher = List {
+        listed: Forwarded {
+            voucher: others_voucher(page.clone()),
+            bytes: client.bytes.clone(),
+            mac: client.mac,
+        },
+    };
+    let swapped_bytes = List {
+        listed: Forwarded {
+            voucher: others_voucher(page),
+            bytes: other.bytes.clone(),
+            mac: client.mac,
+        },
+    };
+    for (n, list) in [swapped_voucher, swapped_bytes].into_iter().enumerate() {
+        let log = Log::start();
+        let answered = worker.serving(&KEYS).list(list);
+        log.take();
+        assert!(matches!(answered, Err(Unchecked::Rejected)), "{n}");
+    }
+}
+
+#[test]
+fn a_list_voucher_and_a_voucher_do_not_stand_in_for_each_other() {
+    let mut readers = readers(STREAMS, true);
+    let mut worker = Worker::new(&mut readers, &PlainSeal, std::sync::Arc::new(SystemClock));
+    let search = Search::from(search(&["alpha5"])).forwarded;
+    let list_of_search = List {
+        listed: Forwarded::new(
+            voucher_key().list(
+                CONNECTION,
+                0,
+                search.voucher.authorized.hash,
+                u64::MAX,
+                page_of(1, false),
+            ),
+            Sent {
+                method: Method::Search,
+                id: 0,
+                hash: search.voucher.authorized.hash,
+                bytes: search.bytes.clone(),
+                mac: search.mac,
+            },
+        ),
+    };
+    let list = listing(None, page_of(1, false), u64::MAX).listed;
+    let search_of_list = Search {
+        forwarded: forwarded(
+            Sent {
+                method: Method::Search,
+                id: list.voucher.id,
+                hash: list.voucher.hash,
+                bytes: list.bytes.clone(),
+                mac: list.mac,
+            },
+            TOPIC,
+            u64::MAX,
+        ),
+    };
+    let log = Log::start();
+    let listed = worker.serving(&KEYS).list(list_of_search);
+    let searched = worker
+        .serving(&KEYS)
+        .search(search_of_list, &Interrupt::NEVER);
+    log.take();
+    assert!(matches!(listed, Err(Unchecked::Rejected)));
+    assert!(matches!(searched, Err(Unchecked::Rejected)));
+}
+
+#[test]
+fn a_list_whose_voucher_expired_is_not_answered_and_may_be_sent_again() {
+    let mut readers = empty_readers();
+    let mut worker = Worker::new(&mut readers, &PlainSeal, std::sync::Arc::new(SystemClock));
+    let list = listing(None, page_of(1, false), SystemClock.now().as_nanos());
+    let log = Log::start();
+    let answered = worker.serving(&KEYS).list(list);
+    let logged = log.take();
+    assert!(matches!(answered, Err(Unchecked::Expired)));
+    failed_a_check_at(&logged, "DEBUG");
+}
+
+/// Returns `sent`, a list, as its front forwards it once its ACL server
+/// denied it under a denial voucher naming `topic`.
+fn denied_list(sent: Sent, topic: Option<TopicId>) -> Deny {
+    let voucher = voucher_key().deny(CONNECTION, topic, Method::List, sent.id, sent.hash);
+    Deny {
+        denied: Forwarded::new(voucher, sent),
+    }
+}
+
+#[test]
+fn a_list_its_acl_server_denied_is_answered_denied_or_invalid_by_its_own_bytes() {
+    let mut readers = empty_readers();
+    let mut worker = Worker::new(&mut readers, &PlainSeal, std::sync::Arc::new(SystemClock));
+    let list = |after: &[u8], topic: &[u8]| {
+        let body = query_request::Body::List(v1::ListRequest {
+            after: Bytes::copy_from_slice(after),
+        });
+        raw_sent_naming(body, Method::List, topic)
+    };
+    let response_key = connection_key_root().response_key(CONNECTION);
+    for (sent, answer) in [
+        (list(&[], &[]), wire::Answer::Denied),
+        (list(&[5; 16], &[]), wire::Answer::Denied),
+        (
+            list(&[5; 3], &[]),
+            wire::Answer::Invalid("the list's after is 3 bytes, not 16 or none".to_owned()),
+        ),
+        (
+            list(&[], &[1; 16]),
+            wire::Answer::Invalid(
+                "a list names no topic, and this one's topic id is 16 bytes".to_owned(),
+            ),
+        ),
+    ] {
+        let hash = sent.hash;
+        assert!(
+            worker
+                .serving(&KEYS)
+                .deny(denied_list(sent.clone(), Some(TOPIC)))
+                .is_none()
+        );
+        let answered = worker
+            .serving(&KEYS)
+            .deny(denied_list(sent, None))
+            .expect("a list denied naming no topic is answered");
+        let expected = answer
+            .clone()
+            .authenticate(&response_key, 0, &hash)
+            .unwrap();
+        assert_eq!(answered.message(), expected.message(), "{answer:?}");
+        assert_eq!(answered.tag(), expected.tag(), "{answer:?}");
+    }
 }

@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 
 use bytes::Bytes;
 use taipe_core::log::TopicId;
+use taipe_core::registry::TopicPage;
 use taipe_core::search::{Page, Shown};
 use taipe_proto::query::v1::{
     self, QueryClientMessage, QueryServerMessage, failure, query_client_message, query_request,
@@ -9,7 +10,7 @@ use taipe_proto::query::v1::{
 };
 
 use super::convert::Wire;
-use super::{Error, Failure, Limits, Reason, SearchArgs, ShowArgs, Violation};
+use super::{Error, Failure, Limits, ListArgs, Reason, SearchArgs, ShowArgs, Violation};
 use crate::auth::{ConnectionKeys, MAC_LEN, Method};
 use crate::message::{Framed, MessageReader, write_message};
 use crate::noise::HASH_LEN;
@@ -47,6 +48,7 @@ struct Pending {
 enum Kind {
     Search,
     Show,
+    List,
 }
 
 #[derive(Debug, PartialEq)]
@@ -58,6 +60,10 @@ pub enum Event {
     Show {
         id: u64,
         answer: Result<Shown, Failure>,
+    },
+    List {
+        id: u64,
+        answer: Result<TopicPage, Failure>,
     },
     /// The server's last message; requests still unanswered have no answer.
     End(Reason),
@@ -127,7 +133,7 @@ impl QueryClient {
     /// fit one message. Nothing is sent then.
     pub fn search(&mut self, topic: TopicId, search: &SearchArgs) -> Result<u64, SendError> {
         let body = query_request::Body::Search(search.to_wire());
-        self.request(topic, body, Kind::Search)
+        self.request(Bytes::copy_from_slice(&topic.0), body, Kind::Search)
     }
 
     /// Asks to be shown what `show` names in `topic`, and returns the
@@ -138,7 +144,21 @@ impl QueryClient {
     /// Returns [`SendError::NotReady`] unless [`Self::can_send`].
     pub fn show(&mut self, topic: TopicId, show: &ShowArgs) -> Result<u64, SendError> {
         let body = query_request::Body::Show(show.to_wire());
-        self.request(topic, body, Kind::Show)
+        self.request(Bytes::copy_from_slice(&topic.0), body, Kind::Show)
+    }
+
+    /// Asks for the page of the topics the identity may use that `list`
+    /// names, and returns the request's id.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SendError::NotReady`] unless [`Self::can_send`].
+    pub fn list(&mut self, list: ListArgs) -> Result<u64, SendError> {
+        let after = list
+            .after
+            .map_or_else(Bytes::new, |after| Bytes::copy_from_slice(&after.0));
+        let body = query_request::Body::List(v1::ListRequest { after });
+        self.request(Bytes::new(), body, Kind::List)
     }
 
     /// Sends the client's `End`; the server answers what it read, then ends
@@ -183,7 +203,7 @@ impl QueryClient {
 
     fn request(
         &mut self,
-        topic: TopicId,
+        topic: Bytes,
         body: query_request::Body,
         kind: Kind,
     ) -> Result<u64, SendError> {
@@ -195,7 +215,7 @@ impl QueryClient {
             body: Some(query_client_message::Body::Request(v1::QueryRequest {
                 id,
                 body: Some(body),
-                topic: Bytes::copy_from_slice(&topic.0),
+                topic,
             })),
         };
         let start = self.out.len();
@@ -203,6 +223,7 @@ impl QueryClient {
         let method = match kind {
             Kind::Search => Method::Search,
             Kind::Show => Method::Show,
+            Kind::List => Method::List,
         };
         let hash = *blake3::hash(&self.out[start..]).as_bytes();
         let mac = self.keys.request.mac(method, id, &hash);
@@ -307,6 +328,14 @@ impl QueryClient {
                 answer: Ok(Shown::from_wire(shown)?),
             },
             (Kind::Show, Some(query_response::Body::Failure(failure))) => Event::Show {
+                id,
+                answer: Err(Failure::from_wire(failure)?),
+            },
+            (Kind::List, Some(query_response::Body::List(page))) => Event::List {
+                id,
+                answer: Ok(TopicPage::from_wire(page)?),
+            },
+            (Kind::List, Some(query_response::Body::Failure(failure))) => Event::List {
                 id,
                 answer: Err(Failure::from_wire(failure)?),
             },
