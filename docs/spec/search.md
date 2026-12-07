@@ -376,10 +376,10 @@ What it promises beyond the help text:
 - Every command the CLI prints is complete, and runs as printed where a
   shell finds the program by its name: the file name of the program the
   agent ran, its `--config` if given, `--topic` and the topic id in lower
-  case hex, then the command's words, each
-  quoted for a POSIX shell. A word holding a control or reordering
-  character is written as `$'…'` with that character's bytes as `\xHH`
-  (`crates/taipe/src/shell.rs`), so a printed command is one line.
+  case hex, then the command's words, each quoted for a POSIX shell. A
+  word holding a control or reordering character is written as `$'…'` with
+  that character's bytes as `\xHH` (`crates/taipe/src/shell.rs`), so a
+  printed command is one line.
 - Output is human-readable or JSON. Human-readable output escapes control
   characters other than newline and tab, and the characters that reorder
   text (bidirectional controls, line and paragraph separators), as

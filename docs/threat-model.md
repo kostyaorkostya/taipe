@@ -179,25 +179,25 @@ few that leave the outcome unknown, such as busy
 up a request or alter one, act as an identity that has not connected, or
 reach a topic or capability the identity lacks. For a query, naming its
 ACL server another topic than its client named, or none when its client
-named one, gets it no answer the worker MACs; for a head or an append,
-the ACL server vouches only for the identity's write topic whatever the
-front names, and the worker answers no denial that names a topic. It
-cannot forge or alter
-an acknowledgement, a head, `Corrupt`, a denial, a fencing, a hit, a doc
-or the limits a client keeps, nor make a collector exit or stop sending
-a stream. It still reads every connection's traffic, and with an answer
-of those few can make a client send again or reconnect, or make the
-query CLI give up a request, as cutting the connection can. It can drop, delay and withhold
-requests, and pass a withheld one on until the end of its connection's
-lifetime, or, once the ACL server has vouched for it, until its voucher
-expires: a head or an append `ingest.front.accepting.drain_timeout` past
-the end of that lifetime ([spec/processes.md](spec/processes.md)). It
-can have the worker run a request the ACL server vouched for again: an
-append then comes back `Duplicate` or `Conflict`, and a query runs again
-until its voucher expires. It cannot reach the database
-files, the host's network beyond its listener or the other service's
-worker, and it cannot decrypt frames recorded before the compromise,
-since both ends replace their keys after every frame.
+named one, gets it no answer the worker MACs; for a head or an append, the
+ACL server vouches only for the identity's write topic whatever the front
+names, and the worker answers no denial that names a topic. It cannot
+forge or alter an acknowledgement, a head, `Corrupt`, a denial, a fencing,
+a hit, a doc or the limits a client keeps, nor make a collector exit or
+stop sending a stream. It still reads every connection's traffic, and with
+an answer of those few can make a client send again or reconnect, or make
+the query CLI give up a request, as cutting the connection can. It can
+drop, delay and withhold requests, and pass a withheld one on until the
+end of its connection's lifetime, or, once the ACL server has vouched for
+it, until its voucher expires: a head or an append
+`ingest.front.accepting.drain_timeout` past the end of that lifetime
+([spec/processes.md](spec/processes.md)). It can have the worker run a
+request the ACL server vouched for again: an append then comes back
+`Duplicate` or `Conflict`, and a query runs again until its voucher
+expires. It cannot reach the database files, the host's network beyond its
+listener or the other service's worker, and it cannot decrypt frames
+recorded before the compromise, since both ends replace their keys after
+every frame.
 
 A front holds the server's public keys and neither a private key, the
 ticket key, the voucher key nor the connection-key root, so it cannot
