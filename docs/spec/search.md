@@ -389,7 +389,8 @@ What it promises beyond the help text:
   `\u{…}`, in every text, tool, handle and topic name it prints, and in
   every value of the command line a message quotes: hits carry untrusted
   text, and terminal escape sequences in it would reach whoever reads
-  them.
+  them. In a topic name it escapes newline and tab too, so each topic
+  `topics` lists stays on its line.
 - Human-readable output prints each hit, or under `show` each entry, as a
   line naming it, then for each of its docs a header indented by four
   spaces and the doc's text indented by eight, each of the text's lines on
