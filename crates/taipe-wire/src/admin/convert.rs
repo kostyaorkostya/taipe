@@ -93,38 +93,19 @@ impl Wire for PublicKey {
 }
 
 /// An optional id travels as its bytes, or none.
-macro_rules! optional_id {
-    ($($id:ty),* $(,)?) => {$(
-        impl Wire for Option<$id> {
-            type Message = Bytes;
+impl<T: Wire<Message = Bytes>> Wire for Option<T> {
+    type Message = Bytes;
 
-            fn into_wire(self) -> Bytes {
-                self.map_or_default(Wire::into_wire)
-            }
-
-            fn from_wire(bytes: Bytes) -> Result<Self, Violation> {
-                if bytes.is_empty() {
-                    Ok(None)
-                } else {
-                    Wire::from_wire(bytes).map(Some)
-                }
-            }
-        }
-    )*};
-}
-
-optional_id!(TopicId, IdentityId);
-
-/// A topic named in a request travels as its name, or empty for none.
-impl Wire for Option<String> {
-    type Message = String;
-
-    fn into_wire(self) -> String {
-        self.unwrap_or_default()
+    fn into_wire(self) -> Bytes {
+        self.map_or_default(Wire::into_wire)
     }
 
-    fn from_wire(name: String) -> Result<Self, Violation> {
-        Ok((!name.is_empty()).then_some(name))
+    fn from_wire(bytes: Bytes) -> Result<Self, Violation> {
+        if bytes.is_empty() {
+            Ok(None)
+        } else {
+            T::from_wire(bytes).map(Some)
+        }
     }
 }
 
@@ -209,21 +190,31 @@ where
     }
 }
 
-/// What an allow gives travels as its topic, empty for `list`, and the
-/// capabilities, which come with a topic and only with one.
-impl<T> Wire for Option<(T, Capabilities)>
-where
-    Option<T>: Wire,
-{
-    type Message = (<Option<T> as Wire>::Message, Option<v1::Capabilities>);
+/// The topic and capabilities of an allow as `Allow` and `IdentityAllowed`
+/// carry them, in fields of their own: no topic gives `list`, and
+/// capabilities come with a topic and only with one.
+struct AllowFields<T> {
+    topic: Option<T>,
+    capabilities: Option<v1::Capabilities>,
+}
 
-    fn into_wire(self) -> Self::Message {
-        let (topic, capabilities) = self.unzip();
-        (topic.into_wire(), capabilities.map(Wire::into_wire))
+impl<T> AllowFields<T> {
+    fn of(allowance: Option<(T, Capabilities)>) -> Self {
+        let (topic, capabilities) = allowance.unzip();
+        Self {
+            topic,
+            capabilities: capabilities.map(Wire::into_wire),
+        }
     }
 
-    fn from_wire((topic, capabilities): Self::Message) -> Result<Self, Violation> {
-        match (Option::<T>::from_wire(topic)?, capabilities) {
+    /// Returns the topic and capabilities the allow gives, `None` for `list`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Violation::CapabilitiesWithoutTopic`] for capabilities
+    /// without a topic, and [`Violation::Missing`] for a topic without them.
+    fn allowance(self) -> Result<Option<(T, Capabilities)>, Violation> {
+        match (self.topic, self.capabilities) {
             (Some(topic), capabilities) => Ok(Some((
                 topic,
                 Wire::from_required(capabilities, "capabilities")?,
@@ -374,11 +365,11 @@ impl Wire for Audited {
                 list,
             }),
             Change::Allow { id, allowance } => {
-                let (topic, capabilities) = allowance.into_wire();
+                let fields = AllowFields::of(allowance);
                 change::Body::IdentityAllowed(v1::IdentityAllowed {
                     id: id.into_wire(),
-                    topic,
-                    capabilities,
+                    topic: fields.topic.into_wire(),
+                    capabilities: fields.capabilities,
                 })
             }
             Change::Disallow { id, topic } => {
@@ -433,7 +424,11 @@ impl Wire for Audited {
             },
             change::Body::IdentityAllowed(allowed) => Change::Allow {
                 id: Wire::from_wire(allowed.id)?,
-                allowance: Wire::from_wire((allowed.topic, allowed.capabilities))?,
+                allowance: AllowFields {
+                    topic: Wire::from_wire(allowed.topic)?,
+                    capabilities: allowed.capabilities,
+                }
+                .allowance()?,
             },
             change::Body::IdentityDisallowed(disallowed) => Change::Disallow {
                 id: Wire::from_wire(disallowed.id)?,
@@ -550,6 +545,11 @@ page!(
 );
 
 impl AdminRequest {
+    /// Returns the topic a request names, which an empty name leaves out.
+    fn topic(name: String) -> Option<String> {
+        (!name.is_empty()).then_some(name)
+    }
+
     pub(crate) fn into_wire(self) -> admin_request::Body {
         match self {
             Self::CreateTopic { name } => {
@@ -571,7 +571,7 @@ impl AdminRequest {
                 list,
             } => admin_request::Body::IssueIdentity(v1::IssueIdentity {
                 name,
-                write_topic: write_topic.into_wire(),
+                write_topic: write_topic.unwrap_or_default(),
                 allowances: allowances.into_wire(),
                 list,
             }),
@@ -584,21 +584,21 @@ impl AdminRequest {
             } => admin_request::Body::GrantIdentity(v1::GrantIdentity {
                 name,
                 public_key: key.into_wire(),
-                write_topic: write_topic.into_wire(),
+                write_topic: write_topic.unwrap_or_default(),
                 allowances: allowances.into_wire(),
                 list,
             }),
             Self::Allow { name, allowance } => {
-                let (topic, capabilities) = allowance.into_wire();
+                let fields = AllowFields::of(allowance);
                 admin_request::Body::Allow(v1::Allow {
                     name,
-                    topic,
-                    capabilities,
+                    topic: fields.topic.unwrap_or_default(),
+                    capabilities: fields.capabilities,
                 })
             }
             Self::Disallow { name, topic } => admin_request::Body::Disallow(v1::Disallow {
                 name,
-                topic: topic.into_wire(),
+                topic: topic.unwrap_or_default(),
             }),
             Self::ListAllowances { identity, after } => {
                 admin_request::Body::ListAllowances(v1::ListAllowances {
@@ -651,24 +651,28 @@ impl AdminRequest {
             },
             admin_request::Body::IssueIdentity(issue) => Self::IssueIdentity {
                 name: issue.name,
-                write_topic: Wire::from_wire(issue.write_topic)?,
+                write_topic: Self::topic(issue.write_topic),
                 allowances: Wire::from_wire(issue.allowances)?,
                 list: issue.list,
             },
             admin_request::Body::GrantIdentity(grant) => Self::GrantIdentity {
                 name: grant.name,
                 key: Wire::from_wire(grant.public_key)?,
-                write_topic: Wire::from_wire(grant.write_topic)?,
+                write_topic: Self::topic(grant.write_topic),
                 allowances: Wire::from_wire(grant.allowances)?,
                 list: grant.list,
             },
             admin_request::Body::Allow(allow) => Self::Allow {
                 name: allow.name,
-                allowance: Wire::from_wire((allow.topic, allow.capabilities))?,
+                allowance: AllowFields {
+                    topic: Self::topic(allow.topic),
+                    capabilities: allow.capabilities,
+                }
+                .allowance()?,
             },
             admin_request::Body::Disallow(disallow) => Self::Disallow {
                 name: disallow.name,
-                topic: Wire::from_wire(disallow.topic)?,
+                topic: Self::topic(disallow.topic),
             },
             admin_request::Body::ListAllowances(list) => Self::ListAllowances {
                 identity: Wire::from_wire(list.identity)?,
