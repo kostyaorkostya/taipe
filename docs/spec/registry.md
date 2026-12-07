@@ -14,7 +14,9 @@ Terms are those of [GLOSSARY.md](../../GLOSSARY.md).
 ## Topics and identities
 
 - A topic has an id and a name. An identity has an id, a name, an X25519
-  public key, a set of capabilities and one topic.
+  public key, and either a write topic or else its allowances and whether
+  it holds `list`
+  ([ADR 0040](../decisions/0040-a-query-names-its-topic-by-id.md)).
 - An id is 16 random bytes from the operating system's random source,
   made by whoever applies the change
   ([ADR 0013](../decisions/0013-registry-is-a-fold-over-audited-changes.md)).
@@ -33,11 +35,18 @@ Terms are those of [GLOSSARY.md](../../GLOSSARY.md).
 
 ## Capabilities
 
-- The capabilities are `write`, `read` and `search`. None implies
-  another, and an identity's capabilities are always listed in full.
-- An identity holds at least one capability.
-- An identity is added with its topic, which never changes
+- The capabilities are `write`, `read`, `search` and `list`. None implies
+  another.
+- An identity with a write topic holds `write` on it and nothing else.
+  The write topic is given when the identity is added and never changes
   ([ADR 0001](../decisions/0001-topic-is-the-isolation-unit.md)).
+- An identity without a write topic holds an allowance of each topic it
+  is allowed, at most one per topic: `read`, `search` or both, listed in
+  full. It holds `list` or not, apart from any topic.
+- An identity may hold nothing that authorizes, once the topics it is
+  allowed or its write topic are deleted, or after a disallow. It stays
+  live, and is refused at every listener (see Authorization) until an
+  allow gives it an access.
 - No capability manages the registry. Topics and identities are managed
   over the admin socket only, and whoever can open it may make every
   change ([ADR 0022](../decisions/0022-admin-is-a-unix-socket.md)).
@@ -57,12 +66,23 @@ refuse alike, and a refused change stores nothing. The changes and what
 | `DeleteTopic` | the topic is not deleted; the operation in progress does not archive or unarchive it |
 | `ArchiveTopic` | the topic is live |
 | `UnarchiveTopic` | the topic is archived |
-| `AddIdentity` | the name is valid; the registry never held the id or the key; the key does not have small order; no live identity has the name; the capabilities are not empty; the topic is not deleted |
-| `SetCapabilities` | the identity is live; the capabilities are not empty |
+| `AddIdentity` | the name is valid; the registry never held the id or the key; the key does not have small order; no live identity has the name; it gives a write topic, or an allowance, `list` or both, and not a write topic with either; the allowance's capabilities are not empty; the write topic or the topic allowed is not deleted |
+| `Allow` naming a topic | the identity is live; it has no write topic; the capabilities are not empty; the topic is not deleted |
+| `Allow` naming no topic | the identity is live; it has no write topic |
+| `Disallow` naming a topic | the identity is live; it holds an allowance of the topic |
+| `Disallow` naming no topic | the identity is live; it holds `list` |
 | `RevokeIdentity` | the identity is live |
 
-- `DeleteTopic` marks the topic deleted and revokes every identity of it,
-  as one change.
+- `AddIdentity` gives at most one allowance; `Allow` gives the others.
+- `Allow` naming a topic sets the identity's capabilities on it, in place
+  of any it held there; naming no topic, it gives the identity `list`.
+  `Disallow` naming a topic removes the identity's allowance of it;
+  naming no topic, it takes `list`. An `Allow` that changes nothing is
+  admitted.
+- An archived topic may be allowed: it is denied until it is unarchived.
+- `DeleteTopic` marks the topic deleted and revokes no identity. The
+  topic's allowances and its write identities stay recorded, and
+  authorize nothing.
 - `ArchiveTopic` marks a topic archived and records the LSN and topic
   chain it names, at which the topic's log ended. `UnarchiveTopic` marks
   it live and keeps the recorded end as the end it was unarchived at. Each
@@ -149,10 +169,10 @@ archiving or an unarchiving in progress is an operation
 ## Issuing and granting
 
 - Issue: the server makes the key pair and the identity's id, records the
-  public key with the identity's name, capabilities and topic, and prints
-  the credential once. The credential holds the identity's private key
-  and the server's public key, which the client pins. The server does not
-  keep the private key.
+  public key with the identity's name and what `AddIdentity` gives it,
+  and prints the credential once. The credential holds the identity's
+  private key and the server's public key, which the client pins. The
+  server does not keep the private key.
 - Grant: the key pair is made on the client host. Only the public key
   reaches the server, which makes the id.
 - The registry stores public keys only.
@@ -163,15 +183,17 @@ archiving or an unarchiving in progress is an operation
 
 `Registry::authorize` is a pure function of a `Registry`, an identity, an
 access (`Read`, `Search` or `Write`) and, for `Read` and `Search`, the
-topic a request names. It returns the identity's topic, or denies:
+topic a request names. It returns, for `Read` and `Search`, the topic
+named, and for `Write`, the identity's write topic, or denies:
 
 - an identity the registry does not hold;
 - a revoked identity;
-- an identity that lacks the capability;
-- for `Read` and `Search`, a topic named other than the identity's;
-- an identity whose topic is deleted;
-- `Write` on a topic that the operation in progress archives, and every
-  access on a topic that is archived.
+- for `Read` and `Search`, a topic the identity holds no allowance of with
+  the capability, a topic the registry does not hold, and a request that
+  names no topic;
+- for `Write`, an identity without a write topic;
+- a topic that is deleted or archived, and `Write` on a topic that the
+  operation in progress archives.
 
 Rules for its use
 ([ADR 0016](../decisions/0016-authorize-every-request-and-fail-closed.md)):
@@ -184,15 +206,19 @@ Rules for its use
 - A client never names an identity: the identity of a request is the one
   the ACL server admitted the request's connection as. A search or a show
   names its topic, and runs on it unless `authorize` denies it; a head or
-  an append names none, and runs on the topic `authorize` returns
+  an append names none, and runs on the identity's write topic
   ([ADR 0040](../decisions/0040-a-query-names-its-topic-by-id.md)).
 - The access is derived from the request's method: a head and an append
   need `write`, a `search` needs `search` and a `show` needs `read`.
-- The ingest listener serves `write`; the query listener serves `read`
-  and `search`. Each listener's ACL server refuses a request whose method
-  its listener does not serve, and refuses the ticket of a hello from an
-  identity that holds none of the accesses its listener serves. The
-  accesses a listener serves are not configurable.
+- The ingest listener serves `write`; the query listener serves `read`,
+  `search` and `list`. Each listener's ACL server refuses a request whose
+  method its listener does not serve, and refuses the ticket of a hello
+  from an identity that holds none of the accesses its listener serves.
+  The accesses a listener serves are not configurable.
+- An identity holds `write` while it has a write topic that is not
+  deleted, `read` or `search` while it holds an allowance with that
+  capability of a topic not deleted, and `list` while it holds `list`.
+  An archived topic still counts: its requests are denied, not its hello.
 - The ticket is also refused for a key no identity has and for a revoked
   identity. [processes.md](processes.md) states the rest of what admitting
   a ticket checks, and [wire.md](wire.md) that a refused hello gets no
@@ -213,8 +239,9 @@ A topic exists when the registry holds it, and is deleted by the
 `DeleteTopic` change, which keeps it
 ([ADR 0014](../decisions/0014-deleted-topics-keep-their-row.md)):
 
-1. From the change's commit, the ACL servers refuse the topic and every
-   identity of it.
+1. From the change's commit, the ACL servers deny every access to the
+   topic, and refuse the hello of an identity left holding none of the
+   accesses their listener serves. No identity is revoked.
 2. The ingest worker removes the topic's log. Once it has read the
    change it refuses the topic even while the log remains, and it removes
    what an unarchive staged for it.
@@ -245,8 +272,9 @@ commands, arguments and defaults are its `--help`
 (`crates/taipe-server/src/admin_cli.rs`). What a caller can rely on
 beyond that:
 
-- Topics and identities are named by name, and capabilities are given as
-  a comma-separated list of capability names.
+- Topics and identities are named by name, and an allowance's
+  capabilities are given as a comma-separated list of capability names.
+- No command gives `list` unless it is told to with `--list`.
 - A command that succeeds prints its outcome as one line of JSON on
   standard output: the topic or identity it changed, or an array for a
   list. Ids and keys are in hex.
