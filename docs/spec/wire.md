@@ -431,8 +431,9 @@ An `End` with `FENCED` answers no request, and its tag is over:
   reading a connection whose answers wait to be written past a message's
   worth.
 - A search or a `show` whose topic field is not 16 bytes is answered
-  `INVALID`, and one on a topic its identity may not use with the
-  request's capability `DENIED`, as `Failure.Reason` in the proto states.
+  `INVALID`. One on a topic its identity may not use with the request's
+  capability is answered `DENIED`, as `Failure.Reason` in the proto
+  states.
 - A list whose `after` is neither empty nor 16 bytes, or whose topic field
   is not empty, is answered `INVALID`. A list from an identity that is
   revoked or does not hold `list` is answered `DENIED`.
