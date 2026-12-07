@@ -460,8 +460,8 @@ What it promises beyond the help text:
   answer within 10 seconds is reported with the causes the CLI cannot tell
   apart: a server key that is not this server's, an unknown or revoked
   identity, an identity that holds none of the accesses the query
-  listener serves ([registry](registry.md#authorization)), a clock off by
-  more than the freshness window, or an address that is not the query
+  listener serves ([registry.md](registry.md#authorization)), a clock off
+  by more than the freshness window, or an address that is not the query
   listener.
 - A request or connection refused as busy is sent again after the wait the
   server named, held to at least half a second, for up to 30 seconds in

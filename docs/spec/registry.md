@@ -46,8 +46,8 @@ Terms are those of [GLOSSARY.md](../../GLOSSARY.md).
 - An identity may hold nothing that authorizes, once the topics it is
   allowed or its write topic are deleted, or after a disallow. It stays
   live, and its hello is refused (see Authorization): an identity without
-  a write topic until an allow gives it an access, a write identity until
-  it is revoked.
+  a write topic until an allow gives it an access, a write identity for
+  good; revoking it frees its name.
 - No capability manages the registry. Topics and identities are managed
   over the admin socket only, and whoever can open it may make every
   change ([ADR 0022](../decisions/0022-admin-is-a-unix-socket.md)).
@@ -85,8 +85,9 @@ refuse alike, and a refused change stores nothing. The changes and what
 - An archived topic may be allowed: it is denied until it is unarchived.
 - `DeleteTopic` marks the topic deleted and revokes no identity. The
   topic's allowances and its write identities stay recorded, and
-  authorize nothing. The admin socket names topics among those not
-  deleted, so it disallows no allowance of a deleted topic.
+  authorize nothing. A topic is named over the admin socket among those
+  not deleted, so no `Disallow` there reaches a deleted topic's allowance
+  (`admin.proto`).
 - `ArchiveTopic` marks a topic archived and records the LSN and topic
   chain it names, at which the topic's log ended. `UnarchiveTopic` marks
   it live and keeps the recorded end as the end it was unarchived at. Each
@@ -247,7 +248,7 @@ A topic exists when the registry holds it, and is deleted by the
 ([ADR 0014](../decisions/0014-deleted-topics-keep-their-row.md)):
 
 1. From the change's commit, the ACL servers deny every access to the
-   topic ([Authorization](#authorization)). No identity is revoked.
+   topic (see Authorization). No identity is revoked.
 2. The ingest worker removes the topic's log. Once it has read the
    change it refuses the topic even while the log remains, and it removes
    what an unarchive staged for it.
@@ -283,7 +284,8 @@ beyond that:
   capability names.
 - `identity issue` and `identity grant` take a write topic, any number of
   first allowances and `list`, each optional, and send what they are
-  given for the registry to admit or refuse.
+  given; the admin server answers a topic given twice as invalid, and the
+  registry admits or refuses the rest.
 - No command gives `list` unless it is told to.
 - A command that succeeds prints its outcome as one line of JSON on
   standard output: the topic or identity it changed, or an array for a
