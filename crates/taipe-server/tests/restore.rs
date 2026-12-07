@@ -45,11 +45,9 @@ async fn backed_up(file: &Path, large: bool) -> log::Head {
             id: IdentityId([key[0], key[1], 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9]),
             name: format!("identity-{n}"),
             key: PublicKey(key),
-            capabilities: Capabilities {
-                read: true,
-                ..Capabilities::default()
-            },
-            topic: support::TOPIC,
+            write_topic: None,
+            allowances: [(support::TOPIC, Capabilities::READ)].into(),
+            list: false,
         };
         registry.apply(added, Timestamp(1)).unwrap();
     }

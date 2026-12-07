@@ -730,15 +730,8 @@ fn found(dial: &mut Polling, text: &str) -> String {
 #[compio::test]
 async fn a_topic_archived_and_unarchived_twice_is_searched_and_written_again() {
     let (dir, server) = serving();
-    let issued = ran(admin(dir.path()).args([
-        "identity",
-        "issue",
-        "agent",
-        "--caps",
-        "read,search",
-        "--topic",
-        "topic",
-    ]));
+    let issued =
+        ran(admin(dir.path()).args(["identity", "issue", "agent", "--allow", "topic=read,search"]));
     succeeded(&issued);
     let credential = dir.path().join("agent.json");
     fs::write(&credential, &issued.stdout).unwrap();

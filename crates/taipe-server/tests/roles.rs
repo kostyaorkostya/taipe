@@ -24,7 +24,7 @@ use taipe_core::log::{
     self, Appended, Harness, IdentityId, Kept, LogRead, Lsn, ReadLimit, TopicId,
 };
 use taipe_core::registry::{
-    Access, Capabilities, Change, Operation, OperationId, PublicKey, RegistryWrite,
+    Capabilities, Capability, Change, Operation, OperationId, PublicKey, RegistryWrite,
 };
 use taipe_core::search::{Interrupt, PlainSeal, Query, Search as _};
 use taipe_ipc::frame::{FrameReader, write_frame, write_message};
@@ -1143,9 +1143,12 @@ freshness = "30s"
     assert_eq!(worker.ingest.rules.len(), 1);
     assert_eq!(worker.checkpoints.every, Duration::from_millis(250));
     let ingest_acl = server_config(&text).unwrap().into_ingest_acl();
-    assert_eq!(ingest_acl.acl.accesses, [Access::Write]);
+    assert_eq!(ingest_acl.acl.accesses, [Capability::Write]);
     let query_acl = server_config(&text).unwrap().into_query_acl();
-    assert_eq!(query_acl.acl.accesses, [Access::Read, Access::Search]);
+    assert_eq!(
+        query_acl.acl.accesses,
+        [Capability::Read, Capability::Search, Capability::List]
+    );
     assert_eq!(query_acl.acl.freshness, Duration::from_secs(30));
     assert_eq!(query_acl.search, Duration::from_secs(7));
     let ingest_acl = server_config(&text).unwrap().into_ingest_acl();
@@ -1523,16 +1526,14 @@ async fn an_acl_server_answers_from_the_control_database_as_it_changes() {
                 id: writer,
                 name: "collector".into(),
                 key,
-                capabilities: Capabilities {
-                    write: true,
-                    ..Capabilities::default()
-                },
-                topic: TOPIC,
+                write_topic: Some(TOPIC),
+                allowances: std::collections::BTreeMap::new(),
+                list: false,
             },
             Timestamp(0),
         )
         .unwrap();
-    let config = acl_config(data.path(), auth::Listener::Ingest, vec![Access::Write]);
+    let config = acl_config(data.path(), auth::Listener::Ingest, vec![Capability::Write]);
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
     let server = thread::spawn(move || {
         taipe_server::acl(
@@ -1632,7 +1633,7 @@ async fn an_acl_server_answers_from_the_control_database_as_it_changes() {
 
 /// Returns how the tests' ACL servers on the control database under `data`
 /// serve `listener`, whose requests may take `accesses`.
-fn acl_config(data: &Path, listener: auth::Listener, accesses: Vec<Access>) -> AclConfig {
+fn acl_config(data: &Path, listener: auth::Listener, accesses: Vec<Capability>) -> AclConfig {
     AclConfig {
         data: data.to_owned(),
         acl: acl::Config {
@@ -1801,11 +1802,9 @@ async fn a_collector_appends_through_the_assembled_ingest_server() {
                 id: writer,
                 name: "collector".into(),
                 key: PublicKey(MontgomeryPoint::mul_base_clamped(client_private).to_bytes()),
-                capabilities: Capabilities {
-                    write: true,
-                    ..Capabilities::default()
-                },
-                topic: TOPIC,
+                write_topic: Some(TOPIC),
+                allowances: std::collections::BTreeMap::new(),
+                list: false,
             },
             Timestamp(0),
         )
@@ -1816,7 +1815,7 @@ async fn a_collector_appends_through_the_assembled_ingest_server() {
     let worker =
         thread::spawn(move || ingest_on(ingest_config, &mut worker_theirs, None, &worker_keys()));
     let (acl_ours, mut acl_theirs) = net::UnixStream::pair().unwrap();
-    let acl_config = acl_config(data.path(), auth::Listener::Ingest, vec![Access::Write]);
+    let acl_config = acl_config(data.path(), auth::Listener::Ingest, vec![Capability::Write]);
     let acl_server = thread::spawn(move || {
         taipe_server::acl(
             acl_config,
@@ -1968,12 +1967,9 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
                 id: reader,
                 name: "cli".into(),
                 key: PublicKey(MontgomeryPoint::mul_base_clamped(client_private).to_bytes()),
-                capabilities: Capabilities {
-                    read: true,
-                    search: true,
-                    ..Capabilities::default()
-                },
-                topic: TOPIC,
+                write_topic: None,
+                allowances: [(TOPIC, Capabilities::ALL)].into(),
+                list: false,
             },
             Timestamp(0),
         )
@@ -2007,7 +2003,7 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
     let acl_config = acl_config(
         data.path(),
         auth::Listener::Query,
-        vec![Access::Read, Access::Search],
+        vec![Capability::Read, Capability::Search, Capability::List],
     );
     let acl_server = thread::spawn(move || {
         taipe_server::acl(
@@ -2144,7 +2140,7 @@ async fn front_beside(
     let data = TempDir::new().unwrap();
     register(data.path(), TOPIC);
     let (acl_ours, mut acl_theirs) = net::UnixStream::pair().unwrap();
-    let acl_config = acl_config(data.path(), auth::Listener::Ingest, vec![Access::Write]);
+    let acl_config = acl_config(data.path(), auth::Listener::Ingest, vec![Capability::Write]);
     let acl_server = thread::spawn(move || {
         taipe_server::acl(
             acl_config,

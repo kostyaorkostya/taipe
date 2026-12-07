@@ -1,15 +1,17 @@
 //! The admin server's role: carries out the admin CLI's requests on the
 //! topic registry, the only writer of it.
 
+use std::collections::BTreeMap;
+
 use taipe_core::index::Timestamp;
 use taipe_core::log::{End, IdentityId, TopicId};
 use taipe_core::registry::{
-    Audited, BeginError, Capabilities, Change, ChangeError, Identity, Operation, OperationId,
-    PublicKey, Refusal, Registry, RegistryWrite, Topic, TopicState,
+    Audited, BeginError, Change, ChangeError, Identity, Operation, OperationId, PublicKey, Refusal,
+    Registry, RegistryWrite, Topic, TopicState,
 };
 use taipe_wire::Random;
 use taipe_wire::admin::{
-    AdminAnswer, AdminRequest, Begun, Failure, Issued, Listed, OperationRefusal, PAGE,
+    AdminAnswer, AdminRequest, Begun, Failure, Holds, Issued, Listed, OperationRefusal, PAGE,
 };
 use tracing::{error, info};
 use zeroize::Zeroizing;
@@ -101,34 +103,24 @@ impl<'a> Admin<'a> {
                     .filter(|topic| after.is_none_or(|after| topic.id > after))
                     .cloned(),
             ))),
-            AdminRequest::IssueIdentity {
-                name,
-                capabilities,
-                topic,
-            } => self.issue(name, capabilities, &topic, stamp),
-            AdminRequest::GrantIdentity {
-                name,
-                key,
-                capabilities,
-                topic,
-            } => Ok(AdminAnswer::Identity(self.add(
-                name,
-                key,
-                capabilities,
-                &topic,
-                stamp,
-            )?)),
-            AdminRequest::SetCapabilities { name, capabilities } => {
-                let identity = self.identity(&name)?;
-                let set = Change::SetCapabilities {
-                    id: identity.id,
-                    capabilities,
+            AdminRequest::IssueIdentity { name, holds } => self.issue(name, &holds, stamp),
+            AdminRequest::GrantIdentity { name, key, holds } => {
+                Ok(AdminAnswer::Identity(self.add(name, key, &holds, stamp)?))
+            }
+            AdminRequest::Allow { name, allowance } => {
+                let id = self.identity(&name)?.id;
+                let allowance = match allowance {
+                    Some((topic, capabilities)) => Some((self.topic(&topic)?, capabilities)),
+                    None => None,
                 };
-                self.apply(set, stamp)?;
-                Ok(AdminAnswer::Identity(Identity {
-                    capabilities,
-                    ..identity
-                }))
+                self.apply(Change::Allow { id, allowance }, stamp)?;
+                self.answer_identity(id)
+            }
+            AdminRequest::Disallow { name, topic } => {
+                let id = self.identity(&name)?.id;
+                let topic = topic.map(|topic| self.topic(&topic)).transpose()?;
+                self.apply(Change::Disallow { id, topic }, stamp)?;
+                self.answer_identity(id)
             }
             AdminRequest::RevokeIdentity { name } => {
                 let identity = self.identity(&name)?;
@@ -144,12 +136,22 @@ impl<'a> Admin<'a> {
                     .filter(|identity| after.is_none_or(|after| identity.id > after))
                     .cloned(),
             ))),
+            AdminRequest::ListAllowances { identity, after } => {
+                let registry = self.registry()?;
+                let allowances = registry
+                    .identity(identity)
+                    .into_iter()
+                    .flat_map(|identity| &identity.allowances)
+                    .filter(|(topic, _)| after.is_none_or(|after| **topic > after))
+                    .map(|(topic, capabilities)| (*topic, *capabilities));
+                Ok(AdminAnswer::Allowances(Listed::first(allowances)))
+            }
             AdminRequest::ReadAudit { after } => {
                 let records = self.registry.audit(after, PAGE + 1).map_err(|error| {
                     error!(%error, "cannot read the audit log");
                     Failure::Unavailable
                 })?;
-                Ok(AdminAnswer::Audit(Listed::first(records)))
+                Ok(AdminAnswer::Audit(Listed::audit_page(records)))
             }
         }
     }
@@ -308,16 +310,10 @@ impl<'a> Admin<'a> {
 
     /// Adds an identity under a fresh key pair, whose private key goes back
     /// in the answer and is kept nowhere.
-    fn issue(
-        &mut self,
-        name: String,
-        capabilities: Capabilities,
-        topic: &str,
-        stamp: Stamp,
-    ) -> Result<AdminAnswer, Failure> {
+    fn issue(&mut self, name: String, holds: &Holds, stamp: Stamp) -> Result<AdminAnswer, Failure> {
         let private_key = Zeroizing::new(self.random()?);
         let key = PublicKey::of(&private_key);
-        let identity = self.add(name, key, capabilities, topic, stamp)?;
+        let identity = self.add(name, key, holds, stamp)?;
         info!(name = identity.name, "issued an identity");
         Ok(AdminAnswer::Issued(Issued {
             identity,
@@ -326,34 +322,58 @@ impl<'a> Admin<'a> {
         }))
     }
 
-    /// Adds an identity holding `key` under a fresh id, issued the topic
-    /// named `topic`.
+    /// Adds an identity holding `key` under a fresh id, with what `holds`
+    /// names, its topics resolved among those not deleted. The answer leaves
+    /// its allowances out.
     fn add(
         &mut self,
         name: String,
         key: PublicKey,
-        capabilities: Capabilities,
-        topic: &str,
+        holds: &Holds,
         stamp: Stamp,
     ) -> Result<Identity, Failure> {
-        let topic = self.topic(topic)?;
+        let write_topic = holds
+            .write_topic
+            .as_deref()
+            .map(|topic| self.topic(topic))
+            .transpose()?;
+        let allowances = holds
+            .allowances
+            .iter()
+            .map(|(topic, capabilities)| Ok((self.topic(topic)?, *capabilities)))
+            .collect::<Result<_, Failure>>()?;
         let id = IdentityId(self.random()?);
         let added = Change::AddIdentity {
             id,
             name: name.clone(),
             key,
-            capabilities,
-            topic,
+            write_topic,
+            allowances,
+            list: holds.list,
         };
         self.apply(added, stamp)?;
         Ok(Identity {
             id,
             name,
             key,
-            capabilities,
-            topic,
+            write_topic,
+            allowances: BTreeMap::new(),
+            list: holds.list,
             revoked: false,
         })
+    }
+
+    /// Answers with identity `id` as the registry holds it now, its
+    /// allowances left out.
+    fn answer_identity(&self, id: IdentityId) -> Result<AdminAnswer, Failure> {
+        let identity = self.registry()?.identity(id).cloned().ok_or_else(|| {
+            error!(?id, "the identity just changed is gone from the registry");
+            Failure::Unavailable
+        })?;
+        Ok(AdminAnswer::Identity(Identity {
+            allowances: BTreeMap::new(),
+            ..identity
+        }))
     }
 
     fn apply(&mut self, change: Change, stamp: Stamp) -> Result<(), Failure> {

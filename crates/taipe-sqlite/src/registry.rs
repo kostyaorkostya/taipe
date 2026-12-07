@@ -1,4 +1,5 @@
 use std::cell::{RefCell, RefMut};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -40,14 +41,22 @@ CREATE TABLE identities (
     id BLOB PRIMARY KEY CHECK (length(id) = 16),
     name TEXT NOT NULL,
     public_key BLOB NOT NULL UNIQUE CHECK (length(public_key) = 32),
-    can_read INTEGER NOT NULL CHECK (can_read IN (0, 1)),
-    can_search INTEGER NOT NULL CHECK (can_search IN (0, 1)),
-    can_write INTEGER NOT NULL CHECK (can_write IN (0, 1)),
-    topic BLOB NOT NULL REFERENCES topics (id),
-    revoked INTEGER NOT NULL CHECK (revoked IN (0, 1))
+    write_topic BLOB REFERENCES topics (id),
+    list INTEGER NOT NULL CHECK (list IN (0, 1)),
+    revoked INTEGER NOT NULL CHECK (revoked IN (0, 1)),
+    CHECK (write_topic IS NULL OR list = 0)
 ) STRICT, WITHOUT ROWID;
 
 CREATE UNIQUE INDEX live_identity_names ON identities (name) WHERE revoked = 0;
+
+CREATE TABLE allowances (
+    identity BLOB NOT NULL REFERENCES identities (id),
+    topic BLOB NOT NULL REFERENCES topics (id),
+    can_read INTEGER NOT NULL CHECK (can_read IN (0, 1)),
+    can_search INTEGER NOT NULL CHECK (can_search IN (0, 1)),
+    CHECK (can_read = 1 OR can_search = 1),
+    PRIMARY KEY (identity, topic)
+) STRICT, WITHOUT ROWID;
 
 CREATE TABLE operation (
     only INTEGER PRIMARY KEY CHECK (only = 0),
@@ -67,7 +76,7 @@ CREATE TABLE audit (
     seq INTEGER PRIMARY KEY,
     at INTEGER NOT NULL,
     uid INTEGER CHECK (uid BETWEEN 0 AND 4294967295),
-    kind INTEGER NOT NULL CHECK (kind BETWEEN 0 AND 7),
+    kind INTEGER NOT NULL CHECK (kind BETWEEN 0 AND 8),
     topic BLOB,
     lsn INTEGER,
     topic_chain BLOB CHECK (length(topic_chain) = 32),
@@ -76,8 +85,16 @@ CREATE TABLE audit (
     public_key BLOB,
     can_read INTEGER,
     can_search INTEGER,
-    can_write INTEGER
+    list INTEGER
 ) STRICT;
+
+CREATE TABLE audit_allowances (
+    seq INTEGER NOT NULL REFERENCES audit (seq),
+    topic BLOB NOT NULL CHECK (length(topic) = 16),
+    can_read INTEGER NOT NULL CHECK (can_read IN (0, 1)),
+    can_search INTEGER NOT NULL CHECK (can_search IN (0, 1)),
+    PRIMARY KEY (seq, topic)
+) STRICT, WITHOUT ROWID;
 ",
 );
 
@@ -347,22 +364,40 @@ impl Tables<'_> {
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let identities = conn
+        let mut identities = conn
             .prepare_cached(
-                "SELECT id, name, public_key, can_read, can_search, can_write, topic, revoked
-                 FROM identities",
+                "SELECT id, name, public_key, write_topic, list, revoked FROM identities",
             )?
             .query_map([], |row| {
-                Ok(Identity {
-                    id: IdentityId(row.get("id")?),
+                let id = IdentityId(row.get("id")?);
+                let identity = Identity {
+                    id,
                     name: row.get("name")?,
                     key: PublicKey(row.get("public_key")?),
-                    capabilities: Self::capabilities(row)?,
-                    topic: TopicId(row.get("topic")?),
+                    write_topic: row.get::<_, Option<_>>("write_topic")?.map(TopicId),
+                    allowances: BTreeMap::new(),
+                    list: row.get("list")?,
                     revoked: row.get("revoked")?,
-                })
+                };
+                Ok((id, identity))
+            })?
+            .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+        let allowances = conn
+            .prepare_cached("SELECT identity, topic, can_read, can_search FROM allowances")?
+            .query_map([], |row| {
+                Ok((
+                    IdentityId(row.get("identity")?),
+                    TopicId(row.get("topic")?),
+                    Self::capabilities(row)?,
+                ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (identity, topic, capabilities) in allowances {
+            if let Some(identity) = identities.get_mut(&identity) {
+                identity.allowances.insert(topic, capabilities);
+            }
+        }
+        let identities = identities.into_values();
         Ok(Registry::new(
             topics,
             identities,
@@ -495,7 +530,6 @@ impl Tables<'_> {
         Ok(Capabilities {
             read: row.get("can_read")?,
             search: row.get("can_search")?,
-            write: row.get("can_write")?,
         })
     }
 
@@ -520,8 +554,6 @@ impl Tables<'_> {
                      WHERE id = :id",
                 )?
                 .execute(named_params! { ":id": id.0, ":deleted": Self::DELETED })?;
-                conn.prepare_cached("UPDATE identities SET revoked = 1 WHERE topic = :id")?
-                    .execute(named_params! { ":id": id.0 })?;
             }
             Change::ArchiveTopic { id, end } => {
                 conn.prepare_cached(
@@ -544,42 +576,71 @@ impl Tables<'_> {
                 id,
                 name,
                 key,
-                capabilities,
-                topic,
+                write_topic,
+                allowances,
+                list,
             } => {
                 conn.prepare_cached(
-                    "INSERT INTO identities
-                         (id, name, public_key, can_read, can_search, can_write, topic, revoked)
-                     VALUES (:id, :name, :key, :read, :search, :write, :topic, 0)",
+                    "INSERT INTO identities (id, name, public_key, write_topic, list, revoked)
+                     VALUES (:id, :name, :key, :write_topic, :list, 0)",
                 )?
                 .execute(named_params! {
                     ":id": id.0,
                     ":name": name,
                     ":key": key.0,
-                    ":read": capabilities.read,
-                    ":search": capabilities.search,
-                    ":write": capabilities.write,
-                    ":topic": topic.0,
+                    ":write_topic": write_topic.map(|topic| topic.0),
+                    ":list": list,
                 })?;
+                for (topic, capabilities) in allowances {
+                    self.allow(*id, *topic, *capabilities)?;
+                }
             }
-            Change::SetCapabilities { id, capabilities } => {
+            Change::Allow {
+                id,
+                allowance: Some((topic, capabilities)),
+            } => self.allow(*id, *topic, *capabilities)?,
+            Change::Allow {
+                id,
+                allowance: None,
+            } => {
+                conn.prepare_cached("UPDATE identities SET list = 1 WHERE id = :id")?
+                    .execute(named_params! { ":id": id.0 })?;
+            }
+            Change::Disallow {
+                id,
+                topic: Some(topic),
+            } => {
                 conn.prepare_cached(
-                    "UPDATE identities
-                     SET can_read = :read, can_search = :search, can_write = :write
-                     WHERE id = :id",
+                    "DELETE FROM allowances WHERE identity = :id AND topic = :topic",
                 )?
-                .execute(named_params! {
-                    ":id": id.0,
-                    ":read": capabilities.read,
-                    ":search": capabilities.search,
-                    ":write": capabilities.write,
-                })?;
+                .execute(named_params! { ":id": id.0, ":topic": topic.0 })?;
+            }
+            Change::Disallow { id, topic: None } => {
+                conn.prepare_cached("UPDATE identities SET list = 0 WHERE id = :id")?
+                    .execute(named_params! { ":id": id.0 })?;
             }
             Change::RevokeIdentity { id } => {
                 conn.prepare_cached("UPDATE identities SET revoked = 1 WHERE id = :id")?
                     .execute(named_params! { ":id": id.0 })?;
             }
         }
+        Ok(())
+    }
+
+    fn allow(self, identity: IdentityId, topic: TopicId, capabilities: Capabilities) -> Result<()> {
+        self.0
+            .prepare_cached(
+                "INSERT INTO allowances (identity, topic, can_read, can_search)
+                 VALUES (:identity, :topic, :read, :search)
+                 ON CONFLICT (identity, topic)
+                 DO UPDATE SET can_read = :read, can_search = :search",
+            )?
+            .execute(named_params! {
+                ":identity": identity.0,
+                ":topic": topic.0,
+                ":read": capabilities.read,
+                ":search": capabilities.search,
+            })?;
         Ok(())
     }
 
@@ -596,9 +657,9 @@ impl Tables<'_> {
         conn.prepare_cached(
             "INSERT INTO audit
                  (seq, at, uid, kind, topic, lsn, topic_chain, identity, name, public_key,
-                  can_read, can_search, can_write)
+                  can_read, can_search, list)
              VALUES (:seq, :at, :uid, :kind, :topic, :lsn, :topic_chain, :identity, :name, :key,
-                     :read, :search, :write)",
+                     :read, :search, :list)",
         )?
         .execute(named_params! {
             ":seq": seq,
@@ -613,28 +674,73 @@ impl Tables<'_> {
             ":key": row.key,
             ":read": row.capabilities.map(|capabilities| capabilities.read),
             ":search": row.capabilities.map(|capabilities| capabilities.search),
-            ":write": row.capabilities.map(|capabilities| capabilities.write),
+            ":list": row.list,
         })?;
+        for (topic, capabilities) in &row.allowances {
+            conn.prepare_cached(
+                "INSERT INTO audit_allowances (seq, topic, can_read, can_search)
+                 VALUES (:seq, :topic, :read, :search)",
+            )?
+            .execute(named_params! {
+                ":seq": seq,
+                ":topic": topic.0,
+                ":read": capabilities.read,
+                ":search": capabilities.search,
+            })?;
+        }
         Ok(())
     }
 
     fn audit(self, after: u64, limit: usize) -> Result<Vec<Audited>> {
         let mut stmt = self.0.prepare_cached(
             "SELECT seq, at, uid, kind, topic, lsn, topic_chain, identity, name, public_key,
-                    can_read, can_search, can_write
+                    can_read, can_search, list
              FROM audit WHERE seq > :after ORDER BY seq LIMIT :limit",
         )?;
-        let audit = stmt
+        let rows = stmt
             .query_map(
                 named_params! { ":after": bound(after), ":limit": bound(limit) },
-                AuditRow::audited,
+                AuditRow::read,
             )?
-            .collect::<rusqlite::Result<_>>()?;
-        Ok(audit)
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter()
+            .map(|(seq, at, uid, mut row)| {
+                if row.kind == AuditRow::ADD_IDENTITY {
+                    row.allowances = self.audit_allowances(seq)?;
+                }
+                let change = row.into_change().ok_or_else(|| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Integer,
+                        Box::new(FromSqlError::Other("bad audit row".into())),
+                    )
+                })?;
+                Ok(Audited {
+                    seq,
+                    at,
+                    uid,
+                    change,
+                })
+            })
+            .collect()
+    }
+
+    fn audit_allowances(self, seq: u64) -> Result<BTreeMap<TopicId, Capabilities>> {
+        Ok(self
+            .0
+            .prepare_cached(
+                "SELECT topic, can_read, can_search FROM audit_allowances WHERE seq = :seq",
+            )?
+            .query_map(named_params! { ":seq": seq }, |row| {
+                Ok((TopicId(row.get("topic")?), Tables::capabilities(row)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?)
     }
 }
 
-/// The audit columns that hold a change, those it does not use left null.
+/// The audit columns that hold a change, those it does not use left null,
+/// with the allowances an `AddIdentity` gives, which `audit_allowances`
+/// holds.
 #[derive(Default)]
 struct AuditRow {
     kind: i64,
@@ -644,6 +750,8 @@ struct AuditRow {
     name: Option<String>,
     key: Option<[u8; 32]>,
     capabilities: Option<Capabilities>,
+    list: Option<bool>,
+    allowances: BTreeMap<TopicId, Capabilities>,
 }
 
 impl From<&Change> for AuditRow {
@@ -681,21 +789,30 @@ impl From<&Change> for AuditRow {
                 id,
                 name,
                 key,
-                capabilities,
-                topic,
+                write_topic,
+                allowances,
+                list,
             } => Self {
-                kind: 3,
-                topic: Some(topic.0),
+                kind: Self::ADD_IDENTITY,
+                topic: write_topic.map(|topic| topic.0),
                 identity: Some(id.0),
                 name: Some(name.clone()),
                 key: Some(key.0),
-                capabilities: Some(*capabilities),
-                end: None,
+                list: Some(*list),
+                allowances: allowances.clone(),
+                ..Self::default()
             },
-            Change::SetCapabilities { id, capabilities } => Self {
+            Change::Allow { id, allowance } => Self {
                 kind: 4,
                 identity: Some(id.0),
-                capabilities: Some(*capabilities),
+                topic: allowance.map(|(topic, _)| topic.0),
+                capabilities: allowance.map(|(_, capabilities)| capabilities),
+                ..Self::default()
+            },
+            Change::Disallow { id, topic } => Self {
+                kind: 8,
+                identity: Some(id.0),
+                topic: topic.map(|topic| topic.0),
                 ..Self::default()
             },
             Change::RevokeIdentity { id } => Self {
@@ -708,6 +825,8 @@ impl From<&Change> for AuditRow {
 }
 
 impl AuditRow {
+    const ADD_IDENTITY: i64 = 3;
+
     fn into_change(self) -> Option<Change> {
         let topic = self.topic.map(TopicId);
         let identity = self.identity.map(IdentityId);
@@ -721,16 +840,21 @@ impl AuditRow {
                 name: self.name?,
             },
             2 => Change::DeleteTopic { id: topic? },
-            3 => Change::AddIdentity {
+            Self::ADD_IDENTITY => Change::AddIdentity {
                 id: identity?,
                 name: self.name?,
                 key: PublicKey(self.key?),
-                capabilities: self.capabilities?,
-                topic: topic?,
+                write_topic: topic,
+                allowances: self.allowances,
+                list: self.list?,
             },
-            4 => Change::SetCapabilities {
+            4 => Change::Allow {
                 id: identity?,
-                capabilities: self.capabilities?,
+                allowance: match (topic, self.capabilities) {
+                    (Some(topic), Some(capabilities)) => Some((topic, capabilities)),
+                    (None, None) => None,
+                    _ => return None,
+                },
             },
             5 => Change::RevokeIdentity { id: identity? },
             6 => Change::ArchiveTopic {
@@ -738,11 +862,17 @@ impl AuditRow {
                 end: self.end?,
             },
             7 => Change::UnarchiveTopic { id: topic? },
+            8 => Change::Disallow {
+                id: identity?,
+                topic,
+            },
             _ => return None,
         })
     }
 
-    fn audited(row: &Row<'_>) -> rusqlite::Result<Audited> {
+    /// Reads an audit row as its `seq`, time, user and columns, without the
+    /// allowances an `AddIdentity` gives.
+    fn read(row: &Row<'_>) -> rusqlite::Result<(u64, Timestamp, Option<u32>, Self)> {
         let capabilities = row
             .get::<_, Option<bool>>("can_read")?
             .map(|_| Tables::capabilities(row))
@@ -754,7 +884,7 @@ impl AuditRow {
             }),
             _ => None,
         };
-        let change = Self {
+        let columns = Self {
             kind: row.get("kind")?,
             topic: row.get("topic")?,
             end,
@@ -762,21 +892,15 @@ impl AuditRow {
             name: row.get("name")?,
             key: row.get("public_key")?,
             capabilities,
-        }
-        .into_change()
-        .ok_or_else(|| {
-            rusqlite::Error::FromSqlConversionFailure(
-                row.as_ref().column_index("kind").unwrap_or_default(),
-                rusqlite::types::Type::Integer,
-                Box::new(FromSqlError::Other("bad audit row".into())),
-            )
-        })?;
-        Ok(Audited {
-            seq: row.get("seq")?,
-            at: Timestamp(row.get("at")?),
-            uid: row.get("uid")?,
-            change,
-        })
+            list: row.get("list")?,
+            allowances: BTreeMap::new(),
+        };
+        Ok((
+            row.get("seq")?,
+            Timestamp(row.get("at")?),
+            row.get("uid")?,
+            columns,
+        ))
     }
 }
 

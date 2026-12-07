@@ -2,16 +2,19 @@ use taipe_core::index::Timestamp;
 use taipe_core::log::{Digest, End, IdentityId, Lsn, TopicId};
 use taipe_core::registry::OperationId;
 use taipe_core::registry::{
-    Audited, Capabilities, Change, Identity, MAX_NAME_BYTES, PublicKey, Refusal, Topic, TopicState,
+    Audited, Capabilities, Change, Identity, MAX_FIRST_ALLOWANCES, MAX_NAME_BYTES, PublicKey,
+    Refusal, Topic, TopicState,
 };
 use taipe_proto::admin::v1::{
     self, AdminClientMessage, admin_client_message, admin_request, admin_response,
     admin_server_message, change,
 };
 use taipe_wire::admin::{
-    AdminAnswer, AdminClient, AdminRequest, AdminServer, Begun, Error, Event, Failure, Issued,
-    Listed, OperationRefusal, PAGE, Reason, Reply, SendError, Violation,
+    AUDIT_PAGE_BYTES, AdminAnswer, AdminClient, AdminRequest, AdminServer, Begun, Error, Event,
+    Failure, Holds, Issued, Listed, OperationRefusal, PAGE, Reason, Reply, SendError, Violation,
+    Wire,
 };
+use taipe_wire::message::MAX_MESSAGE;
 use taipe_wire::message::write_message;
 use zeroize::Zeroizing;
 
@@ -67,23 +70,48 @@ fn topic(n: u8) -> Topic {
     }
 }
 
+/// Returns an identity as answers carry it, without allowances.
 fn identity(n: u8) -> Identity {
     Identity {
         id: IdentityId([n; 16]),
         name: longest(n.into()),
         key: PublicKey([n; 32]),
-        capabilities: Capabilities {
-            read: true,
-            search: true,
-            write: true,
-        },
-        topic: TopicId([n; 16]),
+        write_topic: n.is_multiple_of(3).then_some(TopicId([n; 16])),
+        allowances: std::collections::BTreeMap::new(),
+        list: n % 3 == 1,
         revoked: n % 2 == 1,
     }
 }
 
+/// Returns topic id `n` of many.
+fn many(n: usize) -> TopicId {
+    let mut id = [0xff; 16];
+    id[..8].copy_from_slice(&(n as u64).to_be_bytes());
+    TopicId(id)
+}
+
+/// Returns an `AddIdentity` record giving `allowances` first allowances,
+/// each `read` and `search`.
+fn added(n: u8, allowances: usize) -> Audited {
+    Audited {
+        seq: u64::MAX - u64::from(n),
+        at: Timestamp(i64::MIN),
+        uid: Some(u32::MAX),
+        change: Change::AddIdentity {
+            id: IdentityId([n; 16]),
+            name: longest(n.into()),
+            key: PublicKey([n; 32]),
+            write_topic: None,
+            allowances: (0..allowances)
+                .map(|topic| (many(topic), Capabilities::ALL))
+                .collect(),
+            list: true,
+        },
+    }
+}
+
 fn audited(n: u8) -> Audited {
-    let change = match n % 8 {
+    let change = match n % 9 {
         0 => Change::CreateTopic {
             id: TopicId([n; 16]),
             name: longest(n.into()),
@@ -99,12 +127,21 @@ fn audited(n: u8) -> Audited {
             id: IdentityId([n; 16]),
             name: longest(n.into()),
             key: PublicKey([n; 32]),
-            capabilities: Capabilities::READ,
-            topic: TopicId([n; 16]),
+            write_topic: n.is_multiple_of(2).then_some(TopicId([n; 16])),
+            allowances: (0..usize::from(n % 4))
+                .map(|topic| (many(topic), Capabilities::SEARCH))
+                .collect(),
+            list: n % 2 == 1,
         },
-        4 => Change::SetCapabilities {
+        4 => Change::Allow {
             id: IdentityId([n; 16]),
-            capabilities: Capabilities::WRITE,
+            allowance: n
+                .is_multiple_of(2)
+                .then_some((TopicId([n; 16]), Capabilities::READ)),
+        },
+        8 => Change::Disallow {
+            id: IdentityId([n; 16]),
+            topic: n.is_multiple_of(2).then_some(TopicId([n; 16])),
         },
         5 => Change::RevokeIdentity {
             id: IdentityId([n; 16]),
@@ -146,25 +183,55 @@ fn requests() -> Vec<AdminRequest> {
         },
         AdminRequest::IssueIdentity {
             name: "laptop".into(),
-            capabilities: Capabilities::WRITE,
-            topic: "work".into(),
+            holds: Holds {
+                write_topic: Some("work".into()),
+                ..Holds::default()
+            },
+        },
+        AdminRequest::IssueIdentity {
+            name: "lister".into(),
+            holds: Holds {
+                list: true,
+                ..Holds::default()
+            },
         },
         AdminRequest::GrantIdentity {
-            name: "agent".into(),
+            name: longest(0),
             key: PublicKey([9; 32]),
-            capabilities: Capabilities {
-                read: true,
-                search: true,
-                ..Capabilities::NONE
+            holds: Holds {
+                write_topic: Some(longest(1)),
+                allowances: (0..MAX_FIRST_ALLOWANCES)
+                    .map(|n| (longest(n), Capabilities::ALL))
+                    .collect(),
+                list: true,
             },
-            topic: "work".into(),
         },
-        AdminRequest::SetCapabilities {
+        AdminRequest::Allow {
             name: "agent".into(),
-            capabilities: Capabilities::READ,
+            allowance: Some(("work".into(), Capabilities::READ)),
+        },
+        AdminRequest::Allow {
+            name: "agent".into(),
+            allowance: None,
+        },
+        AdminRequest::Disallow {
+            name: "agent".into(),
+            topic: Some("work".into()),
+        },
+        AdminRequest::Disallow {
+            name: "agent".into(),
+            topic: None,
         },
         AdminRequest::RevokeIdentity {
             name: "agent".into(),
+        },
+        AdminRequest::ListAllowances {
+            identity: IdentityId([3; 16]),
+            after: None,
+        },
+        AdminRequest::ListAllowances {
+            identity: IdentityId([3; 16]),
+            after: Some(TopicId([7; 16])),
         },
         AdminRequest::ListIdentities { after: None },
         AdminRequest::ListIdentities {
@@ -235,16 +302,22 @@ fn answer_to(request: &AdminRequest) -> AdminAnswer {
             server_key: [6; 32],
         }),
         AdminRequest::GrantIdentity { .. }
-        | AdminRequest::SetCapabilities { .. }
+        | AdminRequest::Allow { .. }
+        | AdminRequest::Disallow { .. }
         | AdminRequest::RevokeIdentity { .. } => AdminAnswer::Identity(identity(2)),
         AdminRequest::ListIdentities { .. } => AdminAnswer::Identities(Listed {
             items: page(PAGE).map(identity).collect(),
             more: false,
         }),
-        AdminRequest::ReadAudit { .. } => AdminAnswer::Audit(Listed {
-            items: page(PAGE).map(audited).collect(),
+        AdminRequest::ListAllowances { .. } => AdminAnswer::Allowances(Listed {
+            items: (0..PAGE).map(|n| (many(n), Capabilities::ALL)).collect(),
             more: true,
         }),
+        AdminRequest::ReadAudit { .. } => {
+            AdminAnswer::Audit(Listed::audit_page(page(PAGE).map(audited).chain(
+                (0..PAGE).map(|n| added(u8::try_from(n).unwrap(), MAX_FIRST_ALLOWANCES)),
+            )))
+        }
     }
 }
 
@@ -291,6 +364,9 @@ fn every_refusal_and_failure_arrives_as_sent() {
         Refusal::UnknownIdentity,
         Refusal::IdentityRevoked,
         Refusal::NoCapabilities,
+        Refusal::WriteIdentity,
+        Refusal::NotHeld,
+        Refusal::TooManyAllowances,
         Refusal::OutOfOrder,
         Refusal::RestoreBegun,
         Refusal::ReplayEnded,
@@ -366,39 +442,76 @@ fn a_malformed_or_unknown_request_is_answered_without_being_handed_out() {
     let short_key = admin_request::Body::GrantIdentity(v1::GrantIdentity {
         name: "agent".into(),
         public_key: vec![1; 31].into(),
-        capabilities: Some(v1::Capabilities::default()),
-        topic: String::new(),
+        list: true,
+        ..v1::GrantIdentity::default()
     });
-    write_message(&mut bytes, &request(0, Some(short_key))).unwrap();
-    write_message(&mut bytes, &request(1, None)).unwrap();
+    let first = |topic: &str| v1::FirstAllowance {
+        topic: topic.into(),
+        capabilities: Some(v1::Capabilities {
+            read: true,
+            search: false,
+        }),
+    };
+    let topic_twice = admin_request::Body::IssueIdentity(v1::IssueIdentity {
+        name: "agent".into(),
+        allowances: vec![first("a"), first("b"), first("a")],
+        ..v1::IssueIdentity::default()
+    });
+    let no_capabilities = admin_request::Body::IssueIdentity(v1::IssueIdentity {
+        name: "agent".into(),
+        allowances: vec![v1::FirstAllowance {
+            topic: "a".into(),
+            capabilities: None,
+        }],
+        ..v1::IssueIdentity::default()
+    });
+    let capabilities_without_topic = admin_request::Body::Allow(v1::Allow {
+        name: "agent".into(),
+        topic: String::new(),
+        capabilities: Some(v1::Capabilities::default()),
+    });
+    let malformed = [
+        short_key,
+        topic_twice,
+        no_capabilities,
+        capabilities_without_topic,
+    ];
+    for (id, body) in (0..).zip(malformed) {
+        write_message(&mut bytes, &request(id, Some(body))).unwrap();
+    }
+    write_message(&mut bytes, &request(4, None)).unwrap();
     server.push(&bytes);
     assert!(server.next_request().unwrap().is_none());
     let mut out = Vec::new();
     server.drain_output(&mut out);
 
     let mut client = AdminClient::new();
-    client
-        .send(AdminRequest::DeleteTopic { name: "a".into() })
-        .unwrap();
-    client
-        .send(AdminRequest::DeleteTopic { name: "b".into() })
-        .unwrap();
+    for name in ["a", "b", "c", "d", "e"] {
+        client
+            .send(AdminRequest::DeleteTopic { name: name.into() })
+            .unwrap();
+    }
     client.drain_output(&mut Vec::new());
     client.push(&out);
     let events: Vec<Event> = std::iter::from_fn(|| client.next_event().unwrap()).collect();
-    assert!(matches!(
-        &events[..],
+    let invalid = |detail: &str| Failure::Invalid(detail.into());
+    assert_eq!(
+        events,
         [
-            Event::Answer {
-                id: 0,
-                answer: Err(Failure::Invalid(_))
-            },
-            Event::Answer {
-                id: 1,
-                answer: Err(Failure::Unsupported)
-            },
+            invalid(&Violation::KeyLength.to_string()),
+            invalid(&Violation::TopicRepeated.to_string()),
+            invalid(&Violation::Missing("capabilities").to_string()),
+            invalid(&Violation::CapabilitiesWithoutTopic.to_string()),
+            Failure::Unsupported,
         ]
-    ));
+        .into_iter()
+        .zip(0..)
+        .map(|(failure, id)| Event::Answer {
+            id,
+            answer: Err(failure)
+        })
+        .collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -659,4 +772,34 @@ fn a_begun_answer_naming_no_valid_operation_topic_or_end_breaks_the_protocol() {
             ..
         })
     ));
+}
+
+#[test]
+fn an_audit_page_holds_at_most_a_page_and_stops_before_its_byte_bound() {
+    let length = |record: &Audited| prost::Message::encoded_len(&record.clone().into_wire());
+    let largest = added(0, MAX_FIRST_ALLOWANCES);
+    let fit = AUDIT_PAGE_BYTES / length(&largest);
+    let page = Listed::audit_page(
+        (0..PAGE).map(|n| added(u8::try_from(n).unwrap(), MAX_FIRST_ALLOWANCES)),
+    );
+    assert_eq!(page.items.len(), fit);
+    assert!(page.more);
+    let bytes: usize = page.items.iter().map(length).sum();
+    assert!(bytes <= AUDIT_PAGE_BYTES);
+    assert!(bytes + length(&largest) > AUDIT_PAGE_BYTES);
+    let answer = v1::AdminServerMessage {
+        body: Some(admin_server_message::Body::Response(v1::AdminResponse {
+            id: u64::MAX,
+            body: Some(admin_response::Body::Audit(page.into_wire())),
+        })),
+    };
+    assert!(prost::Message::encoded_len(&answer) <= MAX_MESSAGE);
+
+    let small = |n: usize| audited(u8::try_from(n % 9).unwrap() * 9 + 2);
+    let full = Listed::audit_page((0..PAGE).map(small));
+    assert_eq!((full.items.len(), full.more), (PAGE, false));
+    let past = Listed::audit_page((0..=PAGE).map(small));
+    assert_eq!((past.items.len(), past.more), (PAGE, true));
+    let empty = Listed::audit_page(std::iter::empty());
+    assert_eq!((empty.items.len(), empty.more), (0, false));
 }

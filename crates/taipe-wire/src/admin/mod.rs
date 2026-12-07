@@ -19,9 +19,13 @@ use crate::message;
 pub use client::{AdminClient, Event, SendError};
 pub use server::{AdminServer, Reply};
 
-/// Most topics, identities or audit records one answer holds; with names
-/// capped at 128 bytes, a full page fits one message.
+/// Most topics, identities, allowances or audit records one answer holds;
+/// with names capped at 128 bytes, a full page fits one message. An audit
+/// page is bounded by [`AUDIT_PAGE_BYTES`] too.
 pub const PAGE: usize = 200;
+
+/// Most bytes of audit records one page holds, its first record aside.
+pub const AUDIT_PAGE_BYTES: usize = 32 << 10;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum AdminRequest {
@@ -41,21 +45,33 @@ pub enum AdminRequest {
     },
     IssueIdentity {
         name: String,
-        capabilities: Capabilities,
-        topic: String,
+        holds: Holds,
     },
     GrantIdentity {
         name: String,
         key: PublicKey,
-        capabilities: Capabilities,
-        topic: String,
+        holds: Holds,
     },
-    SetCapabilities {
+    /// Sets the identity's capabilities on a topic, or with `None` gives it
+    /// `list`.
+    Allow {
         name: String,
-        capabilities: Capabilities,
+        allowance: Option<(String, Capabilities)>,
+    },
+    /// Removes the identity's allowance of a topic, or with `None` takes
+    /// `list`.
+    Disallow {
+        name: String,
+        topic: Option<String>,
     },
     RevokeIdentity {
         name: String,
+    },
+    /// Lists the allowances of `identity` after the topic `after`, by
+    /// topic id.
+    ListAllowances {
+        identity: IdentityId,
+        after: Option<TopicId>,
     },
     /// Lists the identities after `after`, by id.
     ListIdentities {
@@ -87,6 +103,16 @@ pub enum AdminRequest {
     EndReplay,
 }
 
+/// What an identity is added with, its topics by name: a write topic, or
+/// allowances, `list` or both.
+#[derive(Clone, PartialEq, Eq, Default, Debug)]
+pub struct Holds {
+    pub write_topic: Option<String>,
+    /// As sent: a topic named twice is refused as invalid when received.
+    pub allowances: Vec<(String, Capabilities)>,
+    pub list: bool,
+}
+
 impl AdminRequest {
     /// Returns whether the request changes the registry other than by
     /// completing an operation.
@@ -99,7 +125,8 @@ impl AdminRequest {
                 | Self::DeleteTopic { .. }
                 | Self::IssueIdentity { .. }
                 | Self::GrantIdentity { .. }
-                | Self::SetCapabilities { .. }
+                | Self::Allow { .. }
+                | Self::Disallow { .. }
                 | Self::RevokeIdentity { .. }
         )
     }
@@ -111,8 +138,11 @@ pub enum AdminAnswer {
     Topic(Topic),
     Topics(Listed<Topic>),
     Issued(Issued),
+    /// An identity, its allowances left out.
     Identity(Identity),
+    /// Identities, their allowances left out.
     Identities(Listed<Identity>),
+    Allowances(Listed<(TopicId, Capabilities)>),
     Audit(Listed<Audited>),
     Begun(Begun),
     /// The `seq` of the last record a replay applied, or of the last change
@@ -155,6 +185,7 @@ answer_holds!(
     Issued(Issued),
     Identity(Identity),
     Identities(Listed<Identity>),
+    Allowances(Listed<(TopicId, Capabilities)>),
     Audit(Listed<Audited>),
     Begun(Begun),
 );
@@ -173,6 +204,24 @@ impl<T> Listed<T> {
         let more = items.len() > PAGE;
         items.truncate(PAGE);
         Self { items, more }
+    }
+}
+
+impl Listed<Audited> {
+    /// Returns the first records of `records` that one audit page holds: at
+    /// most [`PAGE`], and past the first none that would take their encoded
+    /// length past [`AUDIT_PAGE_BYTES`]; and whether any was left out.
+    pub fn audit_page(records: impl IntoIterator<Item = Audited>) -> Self {
+        let (mut items, mut bytes) = (Vec::new(), 0);
+        for record in records {
+            let length = prost::Message::encoded_len(&record.clone().into_wire());
+            if items.len() == PAGE || (!items.is_empty() && bytes + length > AUDIT_PAGE_BYTES) {
+                return Self { items, more: true };
+            }
+            bytes += length;
+            items.push(record);
+        }
+        Self { items, more: false }
     }
 }
 
@@ -298,6 +347,10 @@ pub enum Violation {
     DigestLength,
     #[error("a required field is missing: {0}")]
     Missing(&'static str),
+    #[error("capabilities are given with no topic")]
+    CapabilitiesWithoutTopic,
+    #[error("a topic is named twice")]
+    TopicRepeated,
     #[error("response {id} answers no request in flight")]
     Unsolicited { id: u64 },
     #[error("response {id} does not fit its request's method")]

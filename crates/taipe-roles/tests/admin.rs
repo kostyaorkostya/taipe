@@ -9,7 +9,7 @@ use taipe_core::registry::{
 use taipe_roles::Mode;
 use taipe_roles::admin::{Admin, Stamp};
 use taipe_wire::admin::{
-    AdminAnswer, AdminRequest, Begun, Failure, Listed, OperationRefusal, PAGE,
+    AdminAnswer, AdminRequest, Begun, Failure, Holds, Listed, OperationRefusal, PAGE,
 };
 
 const SERVER_KEY: [u8; 32] = [42; 32];
@@ -79,6 +79,27 @@ fn topics_are_created_renamed_and_deleted_by_name() {
     assert_ne!(create(&mut registry, "jobs"), id);
 }
 
+/// Returns what an identity writing `topic` is added with.
+fn writing(topic: &str) -> Holds {
+    Holds {
+        write_topic: Some(topic.into()),
+        ..Holds::default()
+    }
+}
+
+/// Returns what an identity allowed `allowances`, holding `list` if `list`,
+/// is added with.
+fn allowed(allowances: &[(&str, Capabilities)], list: bool) -> Holds {
+    Holds {
+        write_topic: None,
+        allowances: allowances
+            .iter()
+            .map(|(topic, capabilities)| ((*topic).into(), *capabilities))
+            .collect(),
+        list,
+    }
+}
+
 #[test]
 fn an_issued_credential_makes_its_identity_known_to_the_server() {
     let mut registry = MemoryRegistry::new();
@@ -87,15 +108,14 @@ fn an_issued_credential_makes_its_identity_known_to_the_server() {
         &mut registry,
         AdminRequest::IssueIdentity {
             name: "laptop".into(),
-            capabilities: Capabilities::WRITE,
-            topic: "work".into(),
+            holds: writing("work"),
         },
     );
     let Ok(AdminAnswer::Issued(issued)) = issued else {
         panic!("{issued:?}");
     };
     assert_eq!(issued.server_key, SERVER_KEY);
-    assert_eq!(issued.identity.topic, topic);
+    assert_eq!(issued.identity.write_topic, Some(topic));
     assert_eq!(issued.identity.key, PublicKey::of(&issued.private_key));
     let snapshot = registry.registry().unwrap();
     assert_eq!(
@@ -116,8 +136,7 @@ fn an_issued_credential_makes_its_identity_known_to_the_server() {
         &mut registry,
         AdminRequest::IssueIdentity {
             name: "desktop".into(),
-            capabilities: Capabilities::WRITE,
-            topic: "work".into(),
+            holds: writing("work"),
         },
     );
     let Ok(AdminAnswer::Issued(other)) = other else {
@@ -130,12 +149,95 @@ fn an_issued_credential_makes_its_identity_known_to_the_server() {
             &mut registry,
             AdminRequest::IssueIdentity {
                 name: "phone".into(),
-                capabilities: Capabilities::WRITE,
-                topic: "nowhere".into(),
+                holds: writing("nowhere"),
             }
         ),
         refused(Refusal::UnknownTopic)
     );
+}
+
+#[test]
+fn an_identity_is_added_with_its_first_allowances_and_list_in_one_change() {
+    let mut registry = MemoryRegistry::new();
+    let a = create(&mut registry, "a");
+    let b = create(&mut registry, "b");
+    let before = registry.audit(0, 100).unwrap().len();
+    let issued = answer(
+        &mut registry,
+        AdminRequest::IssueIdentity {
+            name: "agent".into(),
+            holds: allowed(
+                &[("a", Capabilities::READ), ("b", Capabilities::SEARCH)],
+                true,
+            ),
+        },
+    );
+    let Ok(AdminAnswer::Issued(issued)) = issued else {
+        panic!("{issued:?}");
+    };
+    assert!(issued.identity.allowances.is_empty());
+    assert!(issued.identity.list);
+    assert_eq!(issued.identity.write_topic, None);
+    let audit = registry.audit(0, 100).unwrap();
+    assert_eq!(audit.len(), before + 1);
+    let Change::AddIdentity { allowances, .. } = &audit[before].change else {
+        panic!("{audit:?}");
+    };
+    assert_eq!(
+        allowances,
+        &[(a, Capabilities::READ), (b, Capabilities::SEARCH)].into()
+    );
+    let snapshot = registry.registry().unwrap();
+    assert_eq!(
+        snapshot.authorize(issued.identity.id, Access::Read, Some(a)),
+        Ok(a)
+    );
+    assert_eq!(
+        snapshot.authorize(issued.identity.id, Access::Search, Some(b)),
+        Ok(b)
+    );
+
+    let lister = answer(
+        &mut registry,
+        AdminRequest::GrantIdentity {
+            name: "lister".into(),
+            key: PublicKey::of(&[9; 32]),
+            holds: allowed(&[], true),
+        },
+    );
+    assert!(matches!(lister, Ok(AdminAnswer::Identity(identity)) if identity.list));
+    for (holds, refusal) in [
+        (allowed(&[], false), Refusal::NoCapabilities),
+        (
+            allowed(&[("a", Capabilities::NONE)], false),
+            Refusal::NoCapabilities,
+        ),
+        (
+            Holds {
+                list: true,
+                ..writing("a")
+            },
+            Refusal::WriteIdentity,
+        ),
+        (
+            allowed(
+                &[("a", Capabilities::READ), ("c", Capabilities::READ)],
+                false,
+            ),
+            Refusal::UnknownTopic,
+        ),
+    ] {
+        assert_eq!(
+            answer(
+                &mut registry,
+                AdminRequest::IssueIdentity {
+                    name: "refused".into(),
+                    holds,
+                }
+            ),
+            refused(refusal)
+        );
+    }
 }
 
 #[test]
@@ -145,12 +247,7 @@ fn a_grant_takes_the_clients_key_and_refuses_weak_or_reused_ones() {
     let grant = |name: &str, key| AdminRequest::GrantIdentity {
         name: name.into(),
         key,
-        capabilities: Capabilities {
-            read: true,
-            search: true,
-            ..Capabilities::NONE
-        },
-        topic: "work".into(),
+        holds: allowed(&[("work", Capabilities::ALL)], false),
     };
     let key = PublicKey::of(&[7; 32]);
     let granted = answer(&mut registry, grant("agent", key));
@@ -170,39 +267,77 @@ fn a_grant_takes_the_clients_key_and_refuses_weak_or_reused_ones() {
 }
 
 #[test]
-fn capabilities_change_and_a_revoked_identity_is_gone_by_name() {
+fn allowances_change_by_name_and_a_revoked_identity_is_gone_by_name() {
     let mut registry = MemoryRegistry::new();
-    create(&mut registry, "work");
+    let work = create(&mut registry, "work");
+    let play = create(&mut registry, "play");
     let key = PublicKey::of(&[7; 32]);
     let granted = answer(
         &mut registry,
         AdminRequest::GrantIdentity {
             name: "agent".into(),
             key,
-            capabilities: Capabilities::READ,
-            topic: "work".into(),
+            holds: allowed(&[("work", Capabilities::READ)], false),
         },
     );
     let Ok(AdminAnswer::Identity(identity)) = granted else {
         panic!("{granted:?}");
     };
-    let set = answer(
-        &mut registry,
-        AdminRequest::SetCapabilities {
-            name: "agent".into(),
-            capabilities: Capabilities::WRITE,
-        },
+    let allow = |topic: Option<&str>, capabilities| AdminRequest::Allow {
+        name: "agent".into(),
+        allowance: topic.map(|topic| (topic.into(), capabilities)),
+    };
+    let disallow = |topic: Option<&str>| AdminRequest::Disallow {
+        name: "agent".into(),
+        topic: topic.map(Into::into),
+    };
+    assert!(matches!(
+        answer(&mut registry, allow(Some("play"), Capabilities::SEARCH)),
+        Ok(AdminAnswer::Identity(changed)) if changed.allowances.is_empty() && !changed.list
+    ));
+    assert!(matches!(
+        answer(&mut registry, allow(None, Capabilities::NONE)),
+        Ok(AdminAnswer::Identity(changed)) if changed.list
+    ));
+    let snapshot = registry.registry().unwrap();
+    assert_eq!(
+        snapshot.authorize(identity.id, Access::Search, Some(play)),
+        Ok(play)
     );
-    assert!(
-        matches!(set, Ok(AdminAnswer::Identity(set)) if set.capabilities == Capabilities::WRITE)
-    );
-    assert!(
+    let allowances = |registry: &MemoryRegistry| {
         registry
             .registry()
             .unwrap()
-            .authorize(identity.id, Access::Write, None)
-            .is_ok()
+            .identity(identity.id)
+            .unwrap()
+            .allowances
+            .clone()
+    };
+    assert_eq!(
+        allowances(&registry),
+        [(work, Capabilities::READ), (play, Capabilities::SEARCH)].into()
     );
+    assert!(matches!(
+        answer(&mut registry, disallow(Some("work"))),
+        Ok(AdminAnswer::Identity(changed)) if changed.list
+    ));
+    assert!(matches!(
+        answer(&mut registry, disallow(None)),
+        Ok(AdminAnswer::Identity(changed)) if !changed.list
+    ));
+    assert_eq!(
+        answer(&mut registry, disallow(None)),
+        refused(Refusal::NotHeld)
+    );
+    assert_eq!(
+        answer(&mut registry, disallow(Some("nowhere"))),
+        refused(Refusal::UnknownTopic)
+    );
+    assert_eq!(
+        answer(&mut registry, allow(Some("nowhere"), Capabilities::READ)),
+        refused(Refusal::UnknownTopic)
+    );
+    assert_eq!(allowances(&registry), [(play, Capabilities::SEARCH)].into());
     let revoked = answer(
         &mut registry,
         AdminRequest::RevokeIdentity {
@@ -214,18 +349,82 @@ fn capabilities_change_and_a_revoked_identity_is_gone_by_name() {
         registry
             .registry()
             .unwrap()
-            .authorize(identity.id, Access::Write, None)
+            .authorize(identity.id, Access::Search, Some(play))
             .is_err()
     );
-    assert_eq!(
-        answer(
-            &mut registry,
-            AdminRequest::RevokeIdentity {
-                name: "agent".into()
-            }
-        ),
-        refused(Refusal::UnknownIdentity)
+    for request in [
+        AdminRequest::RevokeIdentity {
+            name: "agent".into(),
+        },
+        allow(None, Capabilities::NONE),
+        disallow(Some("play")),
+    ] {
+        assert_eq!(
+            answer(&mut registry, request),
+            refused(Refusal::UnknownIdentity)
+        );
+    }
+}
+
+#[test]
+fn an_identitys_allowances_come_a_page_at_a_time_in_topic_id_order() {
+    let mut registry = MemoryRegistry::new();
+    for n in 0..=PAGE {
+        create(&mut registry, &format!("t{n}"));
+    }
+    let granted = answer(
+        &mut registry,
+        AdminRequest::GrantIdentity {
+            name: "agent".into(),
+            key: PublicKey::of(&[7; 32]),
+            holds: allowed(&[], true),
+        },
     );
+    let Ok(AdminAnswer::Identity(identity)) = granted else {
+        panic!("{granted:?}");
+    };
+    for n in 0..=PAGE {
+        let allow = AdminRequest::Allow {
+            name: "agent".into(),
+            allowance: Some((format!("t{n}"), Capabilities::READ)),
+        };
+        answer(&mut registry, allow).unwrap();
+    }
+    let list = |registry: &mut MemoryRegistry, identity, after| match answer(
+        registry,
+        AdminRequest::ListAllowances { identity, after },
+    ) {
+        Ok(AdminAnswer::Allowances(listed)) => listed,
+        other => panic!("{other:?}"),
+    };
+    let first = list(&mut registry, identity.id, None);
+    assert_eq!(first.items.len(), PAGE);
+    assert!(first.more);
+    assert!(first.items.windows(2).all(|pair| pair[0].0 < pair[1].0));
+    let second = list(
+        &mut registry,
+        identity.id,
+        first.items.last().map(|(topic, _)| *topic),
+    );
+    assert_eq!(second.items.len(), 1);
+    assert!(!second.more);
+    assert!(second.items[0].0 > first.items[PAGE - 1].0);
+    assert_eq!(second.items[0].1, Capabilities::READ);
+    assert_eq!(
+        list(&mut registry, IdentityId([0; 16]), None),
+        Listed {
+            items: vec![],
+            more: false
+        }
+    );
+    answer(
+        &mut registry,
+        AdminRequest::RevokeIdentity {
+            name: "agent".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(list(&mut registry, identity.id, None).items.len(), PAGE);
 }
 
 #[test]
@@ -826,14 +1025,12 @@ fn a_request_that_draws_an_id_or_a_key_is_answered_unavailable_without_randomnes
         AdminRequest::CreateTopic { name: "new".into() },
         AdminRequest::IssueIdentity {
             name: "laptop".into(),
-            capabilities: Capabilities::WRITE,
-            topic: "work".into(),
+            holds: writing("work"),
         },
         AdminRequest::GrantIdentity {
             name: "agent".into(),
             key: PublicKey([7; 32]),
-            capabilities: Capabilities::READ,
-            topic: "work".into(),
+            holds: allowed(&[("work", Capabilities::READ)], false),
         },
         AdminRequest::BeginBackup,
         AdminRequest::BeginArchiving {

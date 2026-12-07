@@ -1,6 +1,8 @@
 //! The admin protocol's conversions between core types and the messages
 //! that carry them.
 
+use std::collections::BTreeMap;
+
 use bytes::Bytes;
 use taipe_core::index::Timestamp;
 use taipe_core::log::{Digest, End, IdentityId, Lsn, TopicId};
@@ -10,7 +12,7 @@ use taipe_core::registry::{
 use taipe_proto::admin::v1::{self, admin_request, admin_response, change};
 use zeroize::Zeroizing;
 
-use super::{AdminAnswer, AdminRequest, Begun, Failure, Issued, Listed, Violation};
+use super::{AdminAnswer, AdminRequest, Begun, Failure, Holds, Issued, Listed, Violation};
 
 /// Converts a core type to the message the admin protocol carries it in,
 /// and back. A trait, as `From` cannot join two types foreign to this crate.
@@ -114,7 +116,6 @@ impl Wire for Capabilities {
         v1::Capabilities {
             read: self.read,
             search: self.search,
-            write: self.write,
         }
     }
 
@@ -122,9 +123,49 @@ impl Wire for Capabilities {
         Ok(Self {
             read: capabilities.read,
             search: capabilities.search,
-            write: capabilities.write,
         })
     }
+}
+
+impl Wire for (TopicId, Capabilities) {
+    type Message = v1::Allowance;
+
+    fn into_wire(self) -> v1::Allowance {
+        let (topic, capabilities) = self;
+        v1::Allowance {
+            topic: topic.into_wire(),
+            capabilities: Some(capabilities.into_wire()),
+        }
+    }
+
+    fn from_wire(allowance: v1::Allowance) -> Result<Self, Violation> {
+        Ok((
+            Wire::from_wire(allowance.topic)?,
+            Wire::from_required(allowance.capabilities, "capabilities")?,
+        ))
+    }
+}
+
+/// Collects allowances into a set keyed by topic.
+///
+/// # Errors
+///
+/// Returns [`Violation::TopicRepeated`] if a topic comes twice.
+fn allowance_set(
+    allowances: impl IntoIterator<Item = (TopicId, Capabilities)>,
+) -> Result<BTreeMap<TopicId, Capabilities>, Violation> {
+    let mut set = BTreeMap::new();
+    for (topic, capabilities) in allowances {
+        if set.insert(topic, capabilities).is_some() {
+            return Err(Violation::TopicRepeated);
+        }
+    }
+    Ok(set)
+}
+
+/// A topic named in a request travels as its name, or empty for none.
+fn named(name: String) -> Option<String> {
+    (!name.is_empty()).then_some(name)
 }
 
 impl Wire for Digest {
@@ -199,6 +240,8 @@ impl Wire for Topic {
     }
 }
 
+/// An identity travels without its allowances, which `ListAllowances`
+/// pages, and converts back holding none.
 impl Wire for Identity {
     type Message = v1::Identity;
 
@@ -207,8 +250,8 @@ impl Wire for Identity {
             id: self.id.into_wire(),
             name: self.name,
             public_key: self.key.into_wire(),
-            capabilities: Some(self.capabilities.into_wire()),
-            topic: self.topic.into_wire(),
+            write_topic: self.write_topic.into_wire(),
+            list: self.list,
             revoked: self.revoked,
         }
     }
@@ -218,8 +261,9 @@ impl Wire for Identity {
             id: Wire::from_wire(identity.id)?,
             name: identity.name,
             key: Wire::from_wire(identity.public_key)?,
-            capabilities: Wire::from_required(identity.capabilities, "capabilities")?,
-            topic: Wire::from_wire(identity.topic)?,
+            write_topic: Wire::from_wire(identity.write_topic)?,
+            allowances: BTreeMap::new(),
+            list: identity.list,
             revoked: identity.revoked,
         })
     }
@@ -252,19 +296,26 @@ impl Wire for Audited {
                 id,
                 name,
                 key,
-                capabilities,
-                topic,
+                write_topic,
+                allowances,
+                list,
             } => change::Body::IdentityAdded(v1::IdentityAdded {
                 id: id.into_wire(),
                 name,
                 public_key: key.into_wire(),
-                capabilities: Some(capabilities.into_wire()),
-                topic: topic.into_wire(),
+                write_topic: write_topic.into_wire(),
+                allowances: allowances.into_iter().map(Wire::into_wire).collect(),
+                list,
             }),
-            Change::SetCapabilities { id, capabilities } => {
-                change::Body::CapabilitiesSet(v1::CapabilitiesSet {
+            Change::Allow { id, allowance } => change::Body::IdentityAllowed(v1::IdentityAllowed {
+                id: id.into_wire(),
+                topic: allowance.map(|(topic, _)| topic).into_wire(),
+                capabilities: allowance.map(|(_, capabilities)| capabilities.into_wire()),
+            }),
+            Change::Disallow { id, topic } => {
+                change::Body::IdentityDisallowed(v1::IdentityDisallowed {
                     id: id.into_wire(),
-                    capabilities: Some(capabilities.into_wire()),
+                    topic: topic.into_wire(),
                 })
             }
             Change::RevokeIdentity { id } => {
@@ -307,12 +358,23 @@ impl Wire for Audited {
                 id: Wire::from_wire(added.id)?,
                 name: added.name,
                 key: Wire::from_wire(added.public_key)?,
-                capabilities: Wire::from_required(added.capabilities, "capabilities")?,
-                topic: Wire::from_wire(added.topic)?,
+                write_topic: Wire::from_wire(added.write_topic)?,
+                allowances: allowance_set(
+                    added
+                        .allowances
+                        .into_iter()
+                        .map(Wire::from_wire)
+                        .collect::<Result<Vec<_>, _>>()?,
+                )?,
+                list: added.list,
             },
-            change::Body::CapabilitiesSet(set) => Change::SetCapabilities {
-                id: Wire::from_wire(set.id)?,
-                capabilities: Wire::from_required(set.capabilities, "capabilities")?,
+            change::Body::IdentityAllowed(allowed) => Change::Allow {
+                id: Wire::from_wire(allowed.id)?,
+                allowance: allowance_of(Wire::from_wire(allowed.topic)?, allowed.capabilities)?,
+            },
+            change::Body::IdentityDisallowed(disallowed) => Change::Disallow {
+                id: Wire::from_wire(disallowed.id)?,
+                topic: Wire::from_wire(disallowed.topic)?,
             },
             change::Body::IdentityRevoked(revoked) => Change::RevokeIdentity {
                 id: Wire::from_wire(revoked.id)?,
@@ -324,6 +386,22 @@ impl Wire for Audited {
             uid: record.uid,
             change,
         })
+    }
+}
+
+/// Pairs the topic an allow names, if any, with its capabilities, which
+/// come with a topic and only with one.
+fn allowance_of<T>(
+    topic: Option<T>,
+    capabilities: Option<v1::Capabilities>,
+) -> Result<Option<(T, Capabilities)>, Violation> {
+    match (topic, capabilities) {
+        (Some(topic), capabilities) => Ok(Some((
+            topic,
+            Wire::from_required(capabilities, "capabilities")?,
+        ))),
+        (None, None) => Ok(None),
+        (None, Some(_)) => Err(Violation::CapabilitiesWithoutTopic),
     }
 }
 
@@ -350,6 +428,9 @@ impl Wire for Refusal {
             Self::UnknownIdentity => v1::Refusal::UnknownIdentity,
             Self::IdentityRevoked => v1::Refusal::IdentityRevoked,
             Self::NoCapabilities => v1::Refusal::NoCapabilities,
+            Self::WriteIdentity => v1::Refusal::WriteIdentity,
+            Self::NotHeld => v1::Refusal::NotHeld,
+            Self::TooManyAllowances => v1::Refusal::TooManyAllowances,
             Self::OutOfOrder => v1::Refusal::OutOfOrder,
             Self::RestoreBegun => v1::Refusal::RestoreBegun,
             Self::ReplayEnded => v1::Refusal::ReplayEnded,
@@ -373,6 +454,9 @@ impl Wire for Refusal {
             Ok(v1::Refusal::UnknownIdentity) => Self::UnknownIdentity,
             Ok(v1::Refusal::IdentityRevoked) => Self::IdentityRevoked,
             Ok(v1::Refusal::NoCapabilities) => Self::NoCapabilities,
+            Ok(v1::Refusal::WriteIdentity) => Self::WriteIdentity,
+            Ok(v1::Refusal::NotHeld) => Self::NotHeld,
+            Ok(v1::Refusal::TooManyAllowances) => Self::TooManyAllowances,
             Ok(v1::Refusal::OutOfOrder) => Self::OutOfOrder,
             Ok(v1::Refusal::RestoreBegun) => Self::RestoreBegun,
             Ok(v1::Refusal::ReplayEnded) => Self::ReplayEnded,
@@ -414,8 +498,52 @@ macro_rules! page {
 page!(
     Topic => TopicPage.topics,
     Identity => IdentityPage.identities,
+    (TopicId, Capabilities) => AllowancePage.allowances,
     Audited => AuditPage.records,
 );
+
+impl Holds {
+    fn first_allowances(self) -> Vec<v1::FirstAllowance> {
+        self.allowances
+            .into_iter()
+            .map(|(topic, capabilities)| v1::FirstAllowance {
+                topic,
+                capabilities: Some(capabilities.into_wire()),
+            })
+            .collect()
+    }
+
+    /// Reads what an identity is added with.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Violation::TopicRepeated`] if a topic is named twice, and
+    /// [`Violation::Missing`] for an allowance without capabilities.
+    fn from_wire(
+        write_topic: String,
+        allowances: Vec<v1::FirstAllowance>,
+        list: bool,
+    ) -> Result<Self, Violation> {
+        let mut named = std::collections::BTreeSet::new();
+        let allowances = allowances
+            .into_iter()
+            .map(|allowance| {
+                if !named.insert(allowance.topic.clone()) {
+                    return Err(Violation::TopicRepeated);
+                }
+                Ok((
+                    allowance.topic,
+                    Wire::from_required(allowance.capabilities, "capabilities")?,
+                ))
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            write_topic: self::named(write_topic),
+            allowances,
+            list,
+        })
+    }
+}
 
 impl AdminRequest {
     pub(crate) fn into_wire(self) -> admin_request::Body {
@@ -432,30 +560,39 @@ impl AdminRequest {
             Self::ListTopics { after } => admin_request::Body::ListTopics(v1::ListTopics {
                 after: after.into_wire(),
             }),
-            Self::IssueIdentity {
-                name,
-                capabilities,
-                topic,
-            } => admin_request::Body::IssueIdentity(v1::IssueIdentity {
-                name,
-                capabilities: Some(capabilities.into_wire()),
-                topic,
-            }),
-            Self::GrantIdentity {
-                name,
-                key,
-                capabilities,
-                topic,
-            } => admin_request::Body::GrantIdentity(v1::GrantIdentity {
-                name,
-                public_key: key.into_wire(),
-                capabilities: Some(capabilities.into_wire()),
-                topic,
-            }),
-            Self::SetCapabilities { name, capabilities } => {
-                admin_request::Body::SetCapabilities(v1::SetCapabilities {
+            Self::IssueIdentity { name, holds } => {
+                admin_request::Body::IssueIdentity(v1::IssueIdentity {
                     name,
-                    capabilities: Some(capabilities.into_wire()),
+                    write_topic: holds.write_topic.clone().unwrap_or_default(),
+                    list: holds.list,
+                    allowances: holds.first_allowances(),
+                })
+            }
+            Self::GrantIdentity { name, key, holds } => {
+                admin_request::Body::GrantIdentity(v1::GrantIdentity {
+                    name,
+                    public_key: key.into_wire(),
+                    write_topic: holds.write_topic.clone().unwrap_or_default(),
+                    list: holds.list,
+                    allowances: holds.first_allowances(),
+                })
+            }
+            Self::Allow { name, allowance } => {
+                let (topic, capabilities) = allowance.unzip();
+                admin_request::Body::Allow(v1::Allow {
+                    name,
+                    topic: topic.unwrap_or_default(),
+                    capabilities: capabilities.map(Wire::into_wire),
+                })
+            }
+            Self::Disallow { name, topic } => admin_request::Body::Disallow(v1::Disallow {
+                name,
+                topic: topic.unwrap_or_default(),
+            }),
+            Self::ListAllowances { identity, after } => {
+                admin_request::Body::ListAllowances(v1::ListAllowances {
+                    identity: identity.into_wire(),
+                    after: after.into_wire(),
                 })
             }
             Self::RevokeIdentity { name } => {
@@ -503,18 +640,24 @@ impl AdminRequest {
             },
             admin_request::Body::IssueIdentity(issue) => Self::IssueIdentity {
                 name: issue.name,
-                capabilities: Wire::from_required(issue.capabilities, "capabilities")?,
-                topic: issue.topic,
+                holds: Holds::from_wire(issue.write_topic, issue.allowances, issue.list)?,
             },
             admin_request::Body::GrantIdentity(grant) => Self::GrantIdentity {
                 name: grant.name,
                 key: Wire::from_wire(grant.public_key)?,
-                capabilities: Wire::from_required(grant.capabilities, "capabilities")?,
-                topic: grant.topic,
+                holds: Holds::from_wire(grant.write_topic, grant.allowances, grant.list)?,
             },
-            admin_request::Body::SetCapabilities(set) => Self::SetCapabilities {
-                name: set.name,
-                capabilities: Wire::from_required(set.capabilities, "capabilities")?,
+            admin_request::Body::Allow(allow) => Self::Allow {
+                name: allow.name,
+                allowance: allowance_of(named(allow.topic), allow.capabilities)?,
+            },
+            admin_request::Body::Disallow(disallow) => Self::Disallow {
+                name: disallow.name,
+                topic: named(disallow.topic),
+            },
+            admin_request::Body::ListAllowances(list) => Self::ListAllowances {
+                identity: Wire::from_wire(list.identity)?,
+                after: Wire::from_wire(list.after)?,
             },
             admin_request::Body::RevokeIdentity(revoke) => {
                 Self::RevokeIdentity { name: revoke.name }
@@ -559,6 +702,7 @@ impl AdminAnswer {
             }),
             Self::Identity(identity) => admin_response::Body::Identity(identity.into_wire()),
             Self::Identities(listed) => admin_response::Body::Identities(listed.into_wire()),
+            Self::Allowances(listed) => admin_response::Body::Allowances(listed.into_wire()),
             Self::Audit(listed) => admin_response::Body::Audit(listed.into_wire()),
             Self::Begun(begun) => admin_response::Body::Begun(v1::Begun {
                 operation: begun.operation.0.into_wire(),
@@ -583,6 +727,7 @@ impl AdminAnswer {
             }),
             admin_response::Body::Identity(identity) => Self::Identity(Wire::from_wire(identity)?),
             admin_response::Body::Identities(page) => Self::Identities(Wire::from_wire(page)?),
+            admin_response::Body::Allowances(page) => Self::Allowances(Wire::from_wire(page)?),
             admin_response::Body::Audit(page) => Self::Audit(Wire::from_wire(page)?),
             admin_response::Body::Begun(begun) => Self::Begun(Begun {
                 operation: OperationId(Wire::from_wire(begun.operation)?),

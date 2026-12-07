@@ -32,7 +32,7 @@ message AdminRequest {
     ListTopics list_topics = 5;
     IssueIdentity issue_identity = 6;
     GrantIdentity grant_identity = 7;
-    SetCapabilities set_capabilities = 8;
+    Allow allow = 8;
     RevokeIdentity revoke_identity = 9;
     ListIdentities list_identities = 10;
     ReadAudit read_audit = 11;
@@ -44,6 +44,8 @@ message AdminRequest {
     BeginRestore begin_restore = 17;
     Replay replay = 18;
     EndReplay end_replay = 19;
+    Disallow disallow = 20;
+    ListAllowances list_allowances = 21;
   }
 }
 
@@ -55,7 +57,7 @@ message AdminResponse {
     Topic topic = 2;
     TopicPage topics = 3;
     IssuedIdentity issued = 4;
-    // Answers `grant_identity`, `set_capabilities` and `revoke_identity`
+    // Answers `grant_identity`, `allow`, `disallow` and `revoke_identity`
     // with the identity as it is now.
     Identity identity = 5;
     IdentityPage identities = 6;
@@ -64,6 +66,7 @@ message AdminResponse {
     // Answers each request that begins an operation.
     Begun begun = 9;
     Replayed replayed = 10;
+    AllowancePage allowances = 11;
   }
 }
 
@@ -138,8 +141,9 @@ message RenameTopic {
   string new_name = 2;
 }
 
-// Marks the topic deleted: its log and index are removed, its identities
-// refused, and its row kept.
+// Marks the topic deleted: its log and index are removed, every access to
+// it denied, and its row kept. It revokes no identity: its allowances and
+// its write identities stay recorded, and authorize nothing.
 message DeleteTopic {
   string name = 1;
 }
@@ -186,35 +190,66 @@ message TopicPage {
   bool more = 2;
 }
 
-// Always listed explicitly; none implies another.
+// An allowance's capabilities, always listed in full; neither implies the
+// other.
 message Capabilities {
   bool read = 1;
   bool search = 2;
-  bool write = 3;
+}
+
+// An allowance an identity is added with, its topic by name.
+message FirstAllowance {
+  // The topic, not deleted, by name.
+  string topic = 1;
+  // Not empty.
+  Capabilities capabilities = 2;
 }
 
 // Makes a key pair on the server and an identity holding its public key,
-// and returns the private key, which the server does not keep.
+// and returns the private key, which the server does not keep. The
+// identity is added with a write topic, or allowances, `list` or both, and
+// not a write topic with either.
 message IssueIdentity {
   string name = 1;
-  Capabilities capabilities = 2;
-  // The topic, not deleted, that it reads, searches or writes, by name.
-  string topic = 3;
+  // The topic, not deleted, that it writes, by name; empty for none.
+  string write_topic = 2;
+  // At most 256, none of a topic named twice. A request naming a topic
+  // twice is answered `INVALID`.
+  repeated FirstAllowance allowances = 3;
+  bool list = 4;
 }
 
-// Makes an identity holding a public key made on the client host.
+// Makes an identity holding a public key made on the client host. Its
+// fields but `public_key` are as for `IssueIdentity`.
 message GrantIdentity {
   string name = 1;
   // 32 bytes, an X25519 public key not of small order.
   bytes public_key = 2;
-  Capabilities capabilities = 3;
-  // As for `IssueIdentity.topic`.
-  string topic = 4;
+  string write_topic = 3;
+  repeated FirstAllowance allowances = 4;
+  bool list = 5;
 }
 
-message SetCapabilities {
+// Sets a live identity's capabilities on a topic, not deleted, in place of
+// any it held there; or, with `topic` empty, gives it `list`. Refused for
+// an identity with a write topic.
+message Allow {
+  // The identity, by name.
   string name = 1;
-  Capabilities capabilities = 2;
+  // The topic, not deleted, by name; empty to give `list`.
+  string topic = 2;
+  // Not empty when `topic` is set; unset when it is empty.
+  Capabilities capabilities = 3;
+}
+
+// Removes a live identity's allowance of a topic, not deleted, that it
+// holds one of; or, with `topic` empty, takes `list` from an identity
+// holding it.
+message Disallow {
+  // The identity, by name.
+  string name = 1;
+  // The topic, not deleted, by name; empty to take `list`.
+  string topic = 2;
 }
 
 // Revokes an identity for good; its row is kept.
@@ -230,16 +265,41 @@ message ListIdentities {
   bytes after = 1;
 }
 
+// An identity, without its allowances, which `ListAllowances` lists.
 message Identity {
   // 16 bytes.
   bytes id = 1;
   string name = 2;
   // 32 bytes.
   bytes public_key = 3;
-  Capabilities capabilities = 4;
-  // The id of its topic, 16 bytes.
-  bytes topic = 5;
+  // The id of its write topic, 16 bytes; empty for none.
+  bytes write_topic = 4;
+  bool list = 5;
   bool revoked = 6;
+}
+
+// Lists an identity's allowances, a revoked identity's included, in topic
+// id order, a page at a time. An identity the registry does not hold has
+// none.
+message ListAllowances {
+  // The identity's id, 16 bytes.
+  bytes identity = 1;
+  // The id of the last topic of the previous page, 16 bytes; empty for the
+  // first page.
+  bytes after = 2;
+}
+
+message Allowance {
+  // The topic's id, 16 bytes.
+  bytes topic = 1;
+  Capabilities capabilities = 2;
+}
+
+// Holds at most 200 allowances.
+message AllowancePage {
+  repeated Allowance allowances = 1;
+  // More allowances follow the last one.
+  bool more = 2;
 }
 
 // Holds at most 200 identities.
@@ -263,7 +323,8 @@ message ReadAudit {
   uint64 after = 1;
 }
 
-// Holds at most 200 records, oldest first.
+// Holds at most 200 records, oldest first; past its first record, none
+// that would take its records past 32 KiB.
 message AuditPage {
   repeated AuditRecord records = 1;
   // More records follow the last one.
@@ -287,10 +348,11 @@ message Change {
     TopicRenamed topic_renamed = 2;
     TopicDeleted topic_deleted = 3;
     IdentityAdded identity_added = 4;
-    CapabilitiesSet capabilities_set = 5;
+    IdentityAllowed identity_allowed = 5;
     IdentityRevoked identity_revoked = 6;
     TopicArchived topic_archived = 7;
     TopicUnarchived topic_unarchived = 8;
+    IdentityDisallowed identity_disallowed = 9;
   }
 }
 
@@ -322,13 +384,25 @@ message IdentityAdded {
   bytes id = 1;
   string name = 2;
   bytes public_key = 3;
-  Capabilities capabilities = 4;
-  bytes topic = 5;
+  // Empty for none.
+  bytes write_topic = 4;
+  // In topic id order, none of a topic twice; at most 256.
+  repeated Allowance allowances = 5;
+  bool list = 6;
 }
 
-message CapabilitiesSet {
+message IdentityAllowed {
   bytes id = 1;
-  Capabilities capabilities = 2;
+  // Empty for `list`.
+  bytes topic = 2;
+  // Unset for `list`.
+  Capabilities capabilities = 3;
+}
+
+message IdentityDisallowed {
+  bytes id = 1;
+  // Empty for `list`.
+  bytes topic = 2;
 }
 
 message IdentityRevoked {
@@ -397,6 +471,8 @@ enum Refusal {
   // No live identity has the name.
   REFUSAL_UNKNOWN_IDENTITY = 9;
   REFUSAL_IDENTITY_REVOKED = 10;
+  // The identity would be added holding nothing, or an allowance would
+  // hold no capability.
   REFUSAL_NO_CAPABILITIES = 11;
   // The id the server drew is, or was, another topic's.
   REFUSAL_TOPIC_EXISTS = 14;
@@ -412,6 +488,15 @@ enum Refusal {
   REFUSAL_RESTORE_BEGUN = 20;
   // The restore's replay has ended.
   REFUSAL_REPLAY_ENDED = 21;
+  // A write identity holds nothing else: the identity would be added with
+  // a write topic and an allowance or `list`, or it has a write topic and
+  // would be allowed.
+  REFUSAL_WRITE_IDENTITY = 22;
+  // The identity does not hold what the disallow takes: an allowance of
+  // the topic, or `list`.
+  REFUSAL_NOT_HELD = 23;
+  // The identity would be added with more than 256 allowances.
+  REFUSAL_TOO_MANY_ALLOWANCES = 24;
 }
 
 // Last message from either side; a connection that stops without one was

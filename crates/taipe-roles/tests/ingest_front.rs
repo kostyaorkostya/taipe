@@ -22,7 +22,7 @@ use taipe_core::log::{
     MemoryLogs, ReadLimit, StorageError, StreamId, TopicId,
 };
 use taipe_core::registry::{
-    Access, Capabilities, Change, MemoryRegistry, Operation, OperationId, PublicKey, RegistryWrite,
+    Capability, Change, MemoryRegistry, Operation, OperationId, PublicKey, RegistryWrite,
 };
 use taipe_ipc::{Client, IncarnationId};
 use taipe_roles::acl::{self, Acl};
@@ -116,11 +116,9 @@ fn registry() -> MemoryRegistry {
                 id,
                 name: format!("collector {}", private_of(id)),
                 key: PublicKey(public(private_of(id))),
-                capabilities: Capabilities {
-                    write: true,
-                    ..Capabilities::default()
-                },
-                topic,
+                write_topic: Some(topic),
+                allowances: std::collections::BTreeMap::new(),
+                list: false,
             },
         );
     }
@@ -158,7 +156,7 @@ async fn acl_server_with(registry: &MemoryRegistry, caps: acl::Caps) -> Client<A
     let started = jiff::Timestamp::now();
     thread::spawn(move || {
         let config = acl::Config {
-            accesses: vec![Access::Write],
+            accesses: vec![Capability::Write],
             freshness: Duration::from_secs(120),
             recorded: 256,
         };
@@ -1658,7 +1656,7 @@ impl HeldAcl {
         thread::spawn(move || {
             let mut reader = registry.reader();
             let config = acl::Config {
-                accesses: vec![Access::Write],
+                accesses: vec![Capability::Write],
                 ..acl::Config::default()
             };
             let tickets = support::tickets(auth::Listener::Ingest, public(SERVER));
@@ -2368,7 +2366,7 @@ async fn expiring_acl() -> Client<Acl> {
     thread::spawn(move || {
         let mut reader = registry.reader();
         let config = acl::Config {
-            accesses: vec![Access::Write],
+            accesses: vec![Capability::Write],
             ..acl::Config::default()
         };
         let tickets = support::tickets(auth::Listener::Ingest, public(SERVER));
@@ -2596,7 +2594,7 @@ async fn refusing_acl() -> Client<Acl> {
     thread::spawn(move || {
         let mut reader = registry.reader();
         let config = acl::Config {
-            accesses: vec![Access::Write],
+            accesses: vec![Capability::Write],
             ..acl::Config::default()
         };
         let tickets = support::tickets(auth::Listener::Ingest, public(SERVER));
@@ -2930,7 +2928,7 @@ async fn holding_acl(
     thread::spawn(move || {
         let mut reader = registry.reader();
         let config = acl::Config {
-            accesses: vec![Access::Write],
+            accesses: vec![Capability::Write],
             ..acl::Config::default()
         };
         let tickets = support::tickets(auth::Listener::Ingest, public(SERVER));

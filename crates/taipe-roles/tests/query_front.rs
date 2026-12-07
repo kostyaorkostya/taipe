@@ -21,7 +21,7 @@ use taipe_core::log::{
     Harness, IdentityId, LogRead, Lsn, MemoryLog, ReadLimit, StorageError, TopicId,
 };
 use taipe_core::registry::{
-    Access, Capabilities, Change, MemoryRegistry, PublicKey, RegistryWrite,
+    Capabilities, Capability, Change, MemoryRegistry, PublicKey, RegistryWrite,
 };
 use taipe_core::search::{
     CursorSeal, Filter, GrepSearch, Interrupt, Page, PlainSeal, Query, Readers, Search,
@@ -103,12 +103,9 @@ fn registry() -> MemoryRegistry {
                 id,
                 name: format!("cli {}", id.0[0]),
                 key: PublicKey(public(id.0[0])),
-                capabilities: Capabilities {
-                    read,
-                    search: true,
-                    ..Capabilities::default()
-                },
-                topic: TOPIC,
+                write_topic: None,
+                allowances: [(TOPIC, Capabilities { read, search: true })].into(),
+                list: false,
             },
         );
     }
@@ -160,7 +157,7 @@ async fn acl_server_asking(
     let started = jiff::Timestamp::now();
     thread::spawn(move || {
         let config = acl::Config {
-            accesses: vec![Access::Read, Access::Search],
+            accesses: vec![Capability::Read, Capability::Search, Capability::List],
             freshness: Duration::from_secs(120),
             recorded: 256,
         };

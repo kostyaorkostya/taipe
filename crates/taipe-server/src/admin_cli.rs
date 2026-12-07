@@ -18,8 +18,8 @@ use taipe_core::log::section::RestoreError;
 use taipe_core::log::{End, TopicId};
 use taipe_core::registry::{Audited, Capabilities, Change, Identity, PublicKey, Topic, TopicState};
 use taipe_wire::admin::{
-    AdminAnswer, AdminClient, AdminRequest, Event, Failure, Issued, Listed, Reason, SendError,
-    Violation,
+    AdminAnswer, AdminClient, AdminRequest, Event, Failure, Holds, Issued, Listed, Reason,
+    SendError, Violation,
 };
 
 use crate::backup_cli::{self, Input, Output};
@@ -138,7 +138,8 @@ struct TopicRename {
     new_name: String,
 }
 
-/// Deletes a topic: its log and index are removed, its identities refused.
+/// Deletes a topic: its log and index are removed and every access to it
+/// denied. No identity is revoked.
 #[derive(FromArgs)]
 #[argh(subcommand, name = "delete")]
 struct TopicDelete {
@@ -151,7 +152,7 @@ struct TopicDelete {
 #[argh(subcommand, name = "list")]
 struct TopicList {}
 
-/// Issues, grants, changes, revokes and lists identities.
+/// Issues, grants, allows, disallows, revokes and lists identities.
 #[derive(FromArgs)]
 #[argh(subcommand, name = "identity")]
 struct IdentityArgs {
@@ -164,7 +165,8 @@ struct IdentityArgs {
 enum IdentityCommand {
     Issue(IdentityIssue),
     Grant(IdentityGrant),
-    Caps(IdentityCaps),
+    Allow(IdentityAllow),
+    Disallow(IdentityDisallow),
     Revoke(IdentityRevoke),
     List(IdentityList),
 }
@@ -176,12 +178,16 @@ enum IdentityCommand {
 struct IdentityIssue {
     #[argh(positional)]
     name: String,
-    /// capabilities, comma-separated: read, search, write
+    /// the topic it writes; it then holds nothing else
     #[argh(option)]
-    caps: Capabilities,
-    /// the topic it reads, searches or writes
-    #[argh(option)]
-    topic: String,
+    write: Option<String>,
+    /// a topic it is allowed and its capabilities, comma-separated, as
+    /// <topic>=read,search; repeated for each topic
+    #[argh(option, from_str_fn(first_allowance))]
+    allow: Vec<(String, Capabilities)>,
+    /// let it list the topics it is allowed
+    #[argh(switch)]
+    list: bool,
 }
 
 /// Makes an identity holding a public key made on the client host.
@@ -193,23 +199,45 @@ struct IdentityGrant {
     /// its X25519 public key, 64 hex digits
     #[argh(option, from_str_fn(public_key))]
     key: PublicKey,
-    /// capabilities, comma-separated: read, search, write
+    /// the topic it writes; it then holds nothing else
     #[argh(option)]
-    caps: Capabilities,
-    /// the topic it reads, searches or writes
-    #[argh(option)]
-    topic: String,
+    write: Option<String>,
+    /// a topic it is allowed and its capabilities, comma-separated, as
+    /// <topic>=read,search; repeated for each topic
+    #[argh(option, from_str_fn(first_allowance))]
+    allow: Vec<(String, Capabilities)>,
+    /// let it list the topics it is allowed
+    #[argh(switch)]
+    list: bool,
 }
 
-/// Sets an identity's capabilities.
+/// Sets an identity's capabilities on a topic, comma-separated, as in
+/// `allow agent work read,search`, or with --list lets it list the topics
+/// it is allowed.
 #[derive(FromArgs)]
-#[argh(subcommand, name = "caps")]
-struct IdentityCaps {
+#[argh(subcommand, name = "allow")]
+struct IdentityAllow {
     #[argh(positional)]
     name: String,
-    /// capabilities, comma-separated: read, search, write
-    #[argh(option)]
-    caps: Capabilities,
+    /// the topic, then its capabilities
+    #[argh(positional, arg_name = "topic capabilities")]
+    allowance: Vec<String>,
+    /// give it `list` rather than a topic
+    #[argh(switch)]
+    list: bool,
+}
+
+/// Removes an identity's allowance of a topic, or with --list takes `list`.
+#[derive(FromArgs)]
+#[argh(subcommand, name = "disallow")]
+struct IdentityDisallow {
+    #[argh(positional)]
+    name: String,
+    #[argh(positional)]
+    topic: Option<String>,
+    /// take `list` rather than a topic
+    #[argh(switch)]
+    list: bool,
 }
 
 /// Revokes an identity for good.
@@ -232,6 +260,16 @@ struct AuditArgs {
     /// print only the records after this one
     #[argh(option, default = "0")]
     after: u64,
+}
+
+/// Parses `<topic>=<capabilities>`, split at the last `=`, as a capability
+/// list holds none.
+fn first_allowance(value: &str) -> Result<(String, Capabilities), String> {
+    let (topic, capabilities) = value
+        .rsplit_once('=')
+        .ok_or("an allowance is <topic>=<capabilities>")?;
+    let capabilities = capabilities.parse().map_err(|error| format!("{error}"))?;
+    Ok((topic.to_owned(), capabilities))
 }
 
 fn public_key(hex: &str) -> Result<PublicKey, String> {
@@ -280,6 +318,12 @@ pub(crate) enum CliError {
     NotBackup(String),
     #[error("the removal was not confirmed: the topic is live, and the file archives nothing")]
     Declined,
+    #[error("name a topic and its capabilities, or give --list, not both")]
+    AllowForm,
+    #[error(transparent)]
+    Capability(#[from] taipe_core::registry::UnknownCapability),
+    #[error("name a topic, or give --list, not both")]
+    DisallowForm,
 }
 
 impl AdminArgs {
@@ -295,8 +339,12 @@ impl AdminArgs {
     }
 
     fn carry_out(self, clock: &dyn Clock) -> Result<(), CliError> {
+        let command = match self.command {
+            AdminCommand::Identity(identity) => return identity.command.carry_out(&self.socket),
+            command => command,
+        };
         let mut admin = Connection::open(&self.socket)?;
-        let printed = match self.command {
+        let printed = match command {
             AdminCommand::Backup(backup) => {
                 return backup_cli::backup(admin, &self.backup_socket, &Output::of(backup.file));
             }
@@ -337,49 +385,7 @@ impl AdminArgs {
                 };
                 topic_json(&admin.ask(request)?)
             }
-            AdminCommand::Identity(identity) => {
-                let request = match identity.command {
-                    IdentityCommand::Issue(issue) => {
-                        let issued: Issued = admin.ask(AdminRequest::IssueIdentity {
-                            name: issue.name,
-                            capabilities: issue.caps,
-                            topic: issue.topic,
-                        })?;
-                        let names = admin.topic_names(slice::from_ref(&issued.identity));
-                        admin.print(&issued_json(&issued, &names));
-                        return Ok(());
-                    }
-                    IdentityCommand::Grant(grant) => AdminRequest::GrantIdentity {
-                        name: grant.name,
-                        key: grant.key,
-                        capabilities: grant.caps,
-                        topic: grant.topic,
-                    },
-                    IdentityCommand::Caps(caps) => AdminRequest::SetCapabilities {
-                        name: caps.name,
-                        capabilities: caps.caps,
-                    },
-                    IdentityCommand::Revoke(revoke) => {
-                        AdminRequest::RevokeIdentity { name: revoke.name }
-                    }
-                    IdentityCommand::List(IdentityList {}) => {
-                        let identities =
-                            admin.all(|last: Option<&Identity>| AdminRequest::ListIdentities {
-                                after: last.map(|identity| identity.id),
-                            })?;
-                        let names = admin.topic_names(&identities);
-                        let listed = identities
-                            .iter()
-                            .map(|identity| identity_json(identity, &names))
-                            .collect();
-                        admin.print(&Value::Array(listed));
-                        return Ok(());
-                    }
-                };
-                let changed: Identity = admin.ask(request)?;
-                let names = admin.topic_names(slice::from_ref(&changed));
-                identity_json(&changed, &names)
-            }
+            AdminCommand::Identity(_) => unreachable!("carried out above"),
             AdminCommand::Audit(audit) => {
                 let records = admin.all(|last: Option<&Audited>| AdminRequest::ReadAudit {
                     after: last.map_or(audit.after, |record| record.seq),
@@ -388,6 +394,77 @@ impl AdminArgs {
             }
         };
         admin.print(&printed);
+        Ok(())
+    }
+}
+
+impl IdentityCommand {
+    /// Carries out the command through the admin socket at `socket`, once
+    /// its arguments are checked, and prints its outcome.
+    fn carry_out(self, socket: &std::path::Path) -> Result<(), CliError> {
+        let request = match self {
+            IdentityCommand::Issue(issue) => {
+                let mut admin = Connection::open(socket)?;
+                let mut issued: Issued = admin.ask(AdminRequest::IssueIdentity {
+                    name: issue.name,
+                    holds: Holds {
+                        write_topic: issue.write,
+                        allowances: issue.allow,
+                        list: issue.list,
+                    },
+                })?;
+                admin.with_allowances(slice::from_mut(&mut issued.identity));
+                let names = admin.topic_names(slice::from_ref(&issued.identity));
+                admin.print(&issued_json(&issued, &names));
+                return Ok(());
+            }
+            IdentityCommand::Grant(grant) => AdminRequest::GrantIdentity {
+                name: grant.name,
+                key: grant.key,
+                holds: Holds {
+                    write_topic: grant.write,
+                    allowances: grant.allow,
+                    list: grant.list,
+                },
+            },
+            IdentityCommand::Allow(allow) => AdminRequest::Allow {
+                name: allow.name,
+                allowance: match (allow.allowance.as_slice(), allow.list) {
+                    ([topic, caps], false) => Some((topic.clone(), caps.parse()?)),
+                    ([], true) => None,
+                    _ => return Err(CliError::AllowForm),
+                },
+            },
+            IdentityCommand::Disallow(disallow) => AdminRequest::Disallow {
+                name: disallow.name,
+                topic: match (disallow.topic, disallow.list) {
+                    (Some(topic), false) => Some(topic),
+                    (None, true) => None,
+                    _ => return Err(CliError::DisallowForm),
+                },
+            },
+            IdentityCommand::Revoke(revoke) => AdminRequest::RevokeIdentity { name: revoke.name },
+            IdentityCommand::List(IdentityList {}) => {
+                let mut admin = Connection::open(socket)?;
+                let mut identities =
+                    admin.all(|last: Option<&Identity>| AdminRequest::ListIdentities {
+                        after: last.map(|identity| identity.id),
+                    })?;
+                admin.with_allowances(&mut identities);
+                let names = admin.topic_names(&identities);
+                let listed = identities
+                    .iter()
+                    .map(|identity| identity_json(identity, &names))
+                    .collect();
+                admin.print(&Value::Array(listed));
+                return Ok(());
+            }
+        };
+        let mut admin = Connection::open(socket)?;
+        let mut changed: Identity = admin.ask(request)?;
+        admin.with_allowances(slice::from_mut(&mut changed));
+        let names = admin.topic_names(slice::from_ref(&changed));
+        admin.print(&identity_json(&changed, &names));
         Ok(())
     }
 }
@@ -525,11 +602,35 @@ impl Connection {
         })
     }
 
+    /// Fills in the allowances of `identities`, which answers leave out.
+    /// They describe the answer to a request already carried out, so failing
+    /// to ask is only warned of.
+    fn with_allowances(&mut self, identities: &mut [Identity]) {
+        for identity in identities {
+            let id = identity.id;
+            match self.all(
+                |last: Option<&(TopicId, Capabilities)>| AdminRequest::ListAllowances {
+                    identity: id,
+                    after: last.map(|(topic, _)| *topic),
+                },
+            ) {
+                Ok(allowances) => identity.allowances = allowances.into_iter().collect(),
+                Err(error) => {
+                    eprintln!("taipe-server admin: cannot list the allowances: {error}");
+                    return;
+                }
+            }
+        }
+    }
+
     /// Returns the names of the topics `identities` hold, by id, asking for
-    /// them only if there is an identity. They name the answer to a request
+    /// them only if one holds a topic. They name the answer to a request
     /// already carried out, so failing to ask is only warned of.
     fn topic_names(&mut self, identities: &[Identity]) -> HashMap<TopicId, String> {
-        if identities.is_empty() {
+        if identities
+            .iter()
+            .all(|identity| identity.write_topic.is_none() && identity.allowances.is_empty())
+        {
             return HashMap::new();
         }
         match self.all_topics() {
@@ -559,7 +660,6 @@ fn caps_json(capabilities: Capabilities) -> Value {
     json!({
         "read": capabilities.read,
         "search": capabilities.search,
-        "write": capabilities.write,
     })
 }
 
@@ -581,13 +681,25 @@ pub(crate) fn end_json(end: End) -> Value {
 }
 
 fn identity_json(identity: &Identity, topics: &HashMap<TopicId, String>) -> Value {
+    let allowances: Vec<_> = identity
+        .allowances
+        .iter()
+        .map(|(topic, capabilities)| {
+            json!({
+                "topic": hex::encode(topic.0),
+                "topic_name": topics.get(topic),
+                "capabilities": caps_json(*capabilities),
+            })
+        })
+        .collect();
     json!({
         "id": hex::encode(identity.id.0),
         "name": identity.name,
         "public_key": hex::encode(identity.key.0),
-        "capabilities": caps_json(identity.capabilities),
-        "topic": hex::encode(identity.topic.0),
-        "topic_name": topics.get(&identity.topic),
+        "write_topic": identity.write_topic.map(|topic| hex::encode(topic.0)),
+        "write_topic_name": identity.write_topic.and_then(|topic| topics.get(&topic)),
+        "allowances": allowances,
+        "list": identity.list,
         "revoked": identity.revoked,
     })
 }
@@ -613,20 +725,36 @@ pub(crate) fn audited_json(record: &Audited) -> Value {
             id,
             name,
             key,
-            capabilities,
-            topic,
-        } => json!({
-            "kind": "add_identity",
+            write_topic,
+            allowances,
+            list,
+        } => {
+            let allowances: Vec<_> = allowances
+                .iter()
+                .map(|(topic, capabilities)| {
+                    json!({ "topic": hex::encode(topic.0), "capabilities": caps_json(*capabilities) })
+                })
+                .collect();
+            json!({
+                "kind": "add_identity",
+                "identity": hex::encode(id.0),
+                "name": name,
+                "public_key": hex::encode(key.0),
+                "write_topic": write_topic.map(|topic| hex::encode(topic.0)),
+                "allowances": allowances,
+                "list": list,
+            })
+        }
+        Change::Allow { id, allowance } => json!({
+            "kind": "allow",
             "identity": hex::encode(id.0),
-            "name": name,
-            "public_key": hex::encode(key.0),
-            "capabilities": caps_json(*capabilities),
-            "topic": hex::encode(topic.0),
+            "topic": allowance.map(|(topic, _)| hex::encode(topic.0)),
+            "capabilities": allowance.map(|(_, capabilities)| caps_json(capabilities)),
         }),
-        Change::SetCapabilities { id, capabilities } => json!({
-            "kind": "set_capabilities",
+        Change::Disallow { id, topic } => json!({
+            "kind": "disallow",
             "identity": hex::encode(id.0),
-            "capabilities": caps_json(*capabilities),
+            "topic": topic.map(|topic| hex::encode(topic.0)),
         }),
         Change::RevokeIdentity { id } => {
             json!({ "kind": "revoke_identity", "identity": hex::encode(id.0) })

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use taipe_core::log::ReadLimit;
-use taipe_core::registry::Access;
+use taipe_core::registry::Capability;
 use taipe_redact::{RedactionRules, RuleError};
 use taipe_roles::backup::Batching;
 use taipe_roles::{acl, indexer, ingest, query, verifier};
@@ -439,7 +439,7 @@ impl ServerConfig {
         AclConfig {
             data: self.data,
             acl: acl::Config {
-                accesses: vec![Access::Write],
+                accesses: vec![Capability::Write],
                 ..self.ingest.acl
             },
             listener: Listener::Ingest,
@@ -479,7 +479,7 @@ impl ServerConfig {
         AclConfig {
             data: self.data,
             acl: acl::Config {
-                accesses: vec![Access::Read, Access::Search],
+                accesses: vec![Capability::Read, Capability::Search, Capability::List],
                 ..self.query.acl
             },
             listener: Listener::Query,

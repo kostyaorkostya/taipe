@@ -18,9 +18,7 @@ use divan::Bencher;
 use taipe_core::clock::{Clock as _, SystemClock};
 use taipe_core::index;
 use taipe_core::log::{IdentityId, TopicId};
-use taipe_core::registry::{
-    Access, Capabilities, Change, MemoryRegistry, PublicKey, RegistryWrite,
-};
+use taipe_core::registry::{Capability, Change, MemoryRegistry, PublicKey, RegistryWrite};
 use taipe_ipc::{Client, IncarnationId};
 use taipe_roles::acl::{self, Acl, Admit, Admitted, Authorize};
 use taipe_roles::key_holder::{self, Handshake, KeyHolder};
@@ -139,11 +137,9 @@ fn acl_server(writer: IdentityId, started: jiff::Timestamp) -> (Runtime, Client<
             id: writer,
             name: "writer".into(),
             key: PublicKey::of(&CLIENT),
-            capabilities: Capabilities {
-                write: true,
-                ..Capabilities::default()
-            },
-            topic,
+            write_topic: Some(topic),
+            allowances: std::collections::BTreeMap::new(),
+            list: false,
         },
     ] {
         registry
@@ -154,7 +150,7 @@ fn acl_server(writer: IdentityId, started: jiff::Timestamp) -> (Runtime, Client<
     let mut reader = registry.reader();
     thread::spawn(move || {
         let config = acl::Config {
-            accesses: vec![Access::Write],
+            accesses: vec![Capability::Write],
             ..acl::Config::default()
         };
         let tickets = acl::Tickets {

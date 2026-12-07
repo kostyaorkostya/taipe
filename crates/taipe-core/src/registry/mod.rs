@@ -16,6 +16,11 @@ pub use memory::{MemoryRegistry, MemoryRegistryReader};
 /// small.
 pub const MAX_NAME_BYTES: usize = 128;
 
+/// Most allowances one [`Change::AddIdentity`] gives, so that the request
+/// naming their topics and the audit record holding them each fit one
+/// message.
+pub const MAX_FIRST_ALLOWANCES: usize = 256;
+
 /// The registry as its writer reaches it.
 pub trait RegistryWrite {
     /// Returns the registry as of the last change applied.
@@ -246,35 +251,37 @@ pub enum TopicState {
     Deleted,
 }
 
+/// An identity: either a write topic, on which it holds `write` and
+/// nothing else, or its allowances and whether it holds `list`.
+/// [`Registry::check`] keeps the two apart.
 #[derive(Clone, PartialEq, Eq, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Identity {
     pub id: IdentityId,
     pub name: String,
     pub key: PublicKey,
-    pub capabilities: Capabilities,
-    /// The topic it reads, searches or writes, which never changes.
-    pub topic: TopicId,
+    /// The topic it writes, given when it is added and never changed.
+    pub write_topic: Option<TopicId>,
+    /// Its capabilities on each topic it is allowed.
+    pub allowances: BTreeMap<TopicId, Capabilities>,
+    pub list: bool,
     pub revoked: bool,
 }
 
+/// An allowance's capabilities on one topic, always listed in full.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[allow(clippy::struct_excessive_bools, reason = "one flag per capability")]
 pub struct Capabilities {
-    /// Reads its topic's log: an entry and its context (`show`).
+    /// Reads the topic's log: an entry and its context (`show`).
     pub read: bool,
-    /// Searches its topic's index.
+    /// Searches the topic's index.
     pub search: bool,
-    /// Appends to its topic's log.
-    pub write: bool,
 }
 
 impl Capabilities {
     pub const NONE: Self = Self {
         read: false,
         search: false,
-        write: false,
     };
     pub const READ: Self = Self {
         read: true,
@@ -284,13 +291,13 @@ impl Capabilities {
         search: true,
         ..Self::NONE
     };
-    pub const WRITE: Self = Self {
-        write: true,
-        ..Self::NONE
+    pub const ALL: Self = Self {
+        read: true,
+        search: true,
     };
     #[must_use]
     pub const fn is_empty(self) -> bool {
-        !(self.read || self.search || self.write)
+        !(self.read || self.search)
     }
 
     fn check(self) -> Result<(), Refusal> {
@@ -305,14 +312,14 @@ impl Capabilities {
         match access {
             Access::Read => self.read,
             Access::Search => self.search,
-            Access::Write => self.write,
+            Access::Write => false,
         }
     }
 }
 
 /// A capability name [`Capabilities`] does not know.
 #[derive(Clone, PartialEq, Eq, Debug, thiserror::Error)]
-#[error("unknown capability {0:?}: the capabilities are read, search and write")]
+#[error("unknown capability {0:?}: an allowance's capabilities are read and search")]
 pub struct UnknownCapability(pub String);
 
 impl std::str::FromStr for Capabilities {
@@ -330,7 +337,6 @@ impl std::str::FromStr for Capabilities {
             match name {
                 "read" => capabilities.read = true,
                 "search" => capabilities.search = true,
-                "write" => capabilities.write = true,
                 other => return Err(UnknownCapability(other.to_owned())),
             }
         }
@@ -347,6 +353,16 @@ pub enum Access {
     Write,
 }
 
+/// A capability an identity may hold, of those a listener serves.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum Capability {
+    Write,
+    Read,
+    Search,
+    List,
+}
+
 /// A change to the registry, as the admin server applies it and the audit
 /// log records it.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -360,7 +376,7 @@ pub enum Change {
         id: TopicId,
         name: String,
     },
-    /// Marks the topic deleted and revokes every identity of it.
+    /// Marks the topic deleted; its allowances and write identities stay.
     DeleteTopic {
         id: TopicId,
     },
@@ -377,12 +393,21 @@ pub enum Change {
         id: IdentityId,
         name: String,
         key: PublicKey,
-        capabilities: Capabilities,
-        topic: TopicId,
+        write_topic: Option<TopicId>,
+        allowances: BTreeMap<TopicId, Capabilities>,
+        list: bool,
     },
-    SetCapabilities {
+    /// Sets the identity's capabilities on a topic, in place of any it held
+    /// there, or with `None` gives it `list`.
+    Allow {
         id: IdentityId,
-        capabilities: Capabilities,
+        allowance: Option<(TopicId, Capabilities)>,
+    },
+    /// Removes the identity's allowance of a topic, or with `None` takes
+    /// `list`.
+    Disallow {
+        id: IdentityId,
+        topic: Option<TopicId>,
     },
     RevokeIdentity {
         id: IdentityId,
@@ -434,8 +459,16 @@ pub enum Refusal {
     UnknownIdentity,
     #[error("the identity is revoked")]
     IdentityRevoked,
-    #[error("an identity needs at least one capability")]
+    #[error("an identity is added holding something, and an allowance holds a capability")]
     NoCapabilities,
+    #[error("an identity with a write topic holds nothing else")]
+    WriteIdentity,
+    #[error("the identity does not hold what is disallowed")]
+    NotHeld,
+    #[error(
+        "an identity is added with at most {MAX_FIRST_ALLOWANCES} allowances; allow the others"
+    )]
+    TooManyAllowances,
     #[error("the record does not follow the last change applied")]
     OutOfOrder,
     #[error("a restore has begun in the data directory")]
@@ -464,11 +497,11 @@ pub enum Denied {
     Lacks(Access),
     #[error("the request names no topic the identity may use")]
     NoUsableTopic,
-    #[error("the identity's topic is deleted")]
+    #[error("the topic is deleted")]
     TopicDeleted,
-    #[error("the identity's topic is being archived")]
+    #[error("the topic is being archived")]
     BeingArchived,
-    #[error("the identity's topic is archived")]
+    #[error("the topic is archived")]
     TopicArchived,
 }
 
@@ -574,14 +607,14 @@ impl Registry {
 
     /// Returns the topic that `identity` may `access`: for `Read` and
     /// `Search`, `named`, the topic a request names; for `Write`, the
-    /// identity's topic, whatever `named` is.
+    /// identity's write topic, whatever `named` is.
     ///
     /// # Errors
     ///
-    /// Returns [`Denied`] if the identity is unknown or revoked, lacks the
-    /// capability, or its topic is deleted or archived, or is being archived
-    /// and `access` writes, and for `Read` and `Search` if `named` is not
-    /// the identity's topic.
+    /// Returns [`Denied`] if the identity is unknown or revoked; for `Read`
+    /// and `Search`, if it holds no allowance of `named` with the
+    /// capability; for `Write`, if it has no write topic; and if the topic is
+    /// deleted or archived, or is being archived and `access` writes.
     pub fn authorize(
         &self,
         identity: IdentityId,
@@ -592,13 +625,19 @@ impl Registry {
         if identity.revoked {
             return Err(Denied::Revoked);
         }
-        if !identity.capabilities.allows(access) {
-            return Err(Denied::Lacks(access));
-        }
-        let topic = identity.topic;
-        if access != Access::Write && named != Some(topic) {
-            return Err(Denied::NoUsableTopic);
-        }
+        let topic = if access == Access::Write {
+            identity.write_topic.ok_or(Denied::Lacks(access))?
+        } else {
+            let topic = named.ok_or(Denied::NoUsableTopic)?;
+            let allowance = identity
+                .allowances
+                .get(&topic)
+                .ok_or(Denied::NoUsableTopic)?;
+            if !allowance.allows(access) {
+                return Err(Denied::Lacks(access));
+            }
+            topic
+        };
         match self.topic(topic).map(|topic| topic.state) {
             None | Some(TopicState::Deleted) => return Err(Denied::TopicDeleted),
             Some(TopicState::Archived(_)) => return Err(Denied::TopicArchived),
@@ -612,6 +651,28 @@ impl Registry {
             return Err(Denied::BeingArchived);
         }
         Ok(topic)
+    }
+
+    /// Returns whether `identity` holds `capability`: `write` while its write
+    /// topic is not deleted, `read` or `search` while it holds an allowance
+    /// with it of a topic not deleted, `list` while it holds `list`. An
+    /// archived topic still counts.
+    #[must_use]
+    pub fn holds(&self, identity: &Identity, capability: Capability) -> bool {
+        let undeleted =
+            |topic: &TopicId| self.topic(*topic).is_some_and(|topic| !topic.is_deleted());
+        let allowed = |access| {
+            identity
+                .allowances
+                .iter()
+                .any(|(topic, capabilities)| capabilities.allows(access) && undeleted(topic))
+        };
+        match capability {
+            Capability::Write => identity.write_topic.as_ref().is_some_and(undeleted),
+            Capability::Read => allowed(Access::Read),
+            Capability::Search => allowed(Access::Search),
+            Capability::List => identity.list,
+        }
     }
 
     /// Decides whether `change` may be applied to this registry. Every store
@@ -656,8 +717,9 @@ impl Registry {
                 id,
                 name,
                 key,
-                capabilities,
-                topic,
+                write_topic,
+                allowances,
+                list,
             } => {
                 Self::check_name(name)?;
                 if self.identities.contains_key(id) {
@@ -672,12 +734,44 @@ impl Registry {
                 if self.live_identity(name).is_some() {
                     return Err(Refusal::IdentityNameTaken);
                 }
-                capabilities.check()?;
-                self.undeleted_topic_of(*topic).map(drop)
+                let reads = !allowances.is_empty() || *list;
+                if write_topic.is_some() && reads {
+                    return Err(Refusal::WriteIdentity);
+                }
+                if write_topic.is_none() && !reads {
+                    return Err(Refusal::NoCapabilities);
+                }
+                if allowances.len() > MAX_FIRST_ALLOWANCES {
+                    return Err(Refusal::TooManyAllowances);
+                }
+                for capabilities in allowances.values() {
+                    capabilities.check()?;
+                }
+                for topic in write_topic.iter().chain(allowances.keys()) {
+                    self.undeleted_topic_of(*topic)?;
+                }
+                Ok(())
             }
-            Change::SetCapabilities { id, capabilities } => {
-                self.live_identity_of(*id)?;
-                capabilities.check()
+            Change::Allow { id, allowance } => {
+                if self.live_identity_of(*id)?.write_topic.is_some() {
+                    return Err(Refusal::WriteIdentity);
+                }
+                if let Some((topic, capabilities)) = allowance {
+                    capabilities.check()?;
+                    self.undeleted_topic_of(*topic)?;
+                }
+                Ok(())
+            }
+            Change::Disallow { id, topic } => {
+                let identity = self.live_identity_of(*id)?;
+                let held = match topic {
+                    Some(topic) => identity.allowances.contains_key(topic),
+                    None => identity.list,
+                };
+                if !held {
+                    return Err(Refusal::NotHeld);
+                }
+                Ok(())
             }
             Change::RevokeIdentity { id } => self.live_identity_of(*id).map(drop),
         }
@@ -737,11 +831,6 @@ impl Registry {
                 if let Some(topic) = self.topics.get_mut(id) {
                     topic.state = TopicState::Deleted;
                 }
-                for identity in self.identities.values_mut() {
-                    if identity.topic == *id {
-                        identity.revoked = true;
-                    }
-                }
             }
             Change::ArchiveTopic { id, end } => {
                 if let Some(topic) = self.topics.get_mut(id) {
@@ -761,8 +850,9 @@ impl Registry {
                 id,
                 name,
                 key,
-                capabilities,
-                topic,
+                write_topic,
+                allowances,
+                list,
             } => {
                 self.keys.insert(*key, *id);
                 self.identities.insert(
@@ -771,15 +861,31 @@ impl Registry {
                         id: *id,
                         name: name.clone(),
                         key: *key,
-                        capabilities: *capabilities,
-                        topic: *topic,
+                        write_topic: *write_topic,
+                        allowances: allowances.clone(),
+                        list: *list,
                         revoked: false,
                     },
                 );
             }
-            Change::SetCapabilities { id, capabilities } => {
+            Change::Allow { id, allowance } => {
                 if let Some(identity) = self.identities.get_mut(id) {
-                    identity.capabilities = *capabilities;
+                    match allowance {
+                        Some((topic, capabilities)) => {
+                            identity.allowances.insert(*topic, *capabilities);
+                        }
+                        None => identity.list = true,
+                    }
+                }
+            }
+            Change::Disallow { id, topic } => {
+                if let Some(identity) = self.identities.get_mut(id) {
+                    match topic {
+                        Some(topic) => {
+                            identity.allowances.remove(topic);
+                        }
+                        None => identity.list = false,
+                    }
                 }
             }
             Change::RevokeIdentity { id } => {
@@ -855,21 +961,12 @@ mod tests {
     #[test]
     fn capabilities_parse_from_a_comma_separated_list() {
         assert_eq!("".parse(), Ok(Capabilities::NONE));
+        assert_eq!(" read, search ,".parse(), Ok(Capabilities::ALL));
+        assert_eq!("search".parse(), Ok(Capabilities::SEARCH));
+        assert_eq!("search,read,search".parse(), Ok(Capabilities::ALL));
         assert_eq!(
-            " read, search ,".parse(),
-            Ok(Capabilities {
-                read: true,
-                search: true,
-                ..Capabilities::NONE
-            })
-        );
-        assert_eq!(
-            "write,search,write".parse(),
-            Ok(Capabilities {
-                write: true,
-                search: true,
-                ..Capabilities::NONE
-            })
+            "write".parse::<Capabilities>(),
+            Err(UnknownCapability("write".into()))
         );
         assert_eq!(
             "read,own".parse::<Capabilities>(),

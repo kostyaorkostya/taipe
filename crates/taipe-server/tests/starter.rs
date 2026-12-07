@@ -19,11 +19,11 @@ use rustix::io::fcntl_dupfd_cloexec;
 use rustix::process::{Pid, Signal, kill_process};
 use strum::VariantArray;
 use taipe_core::log::{self, Kept, LogRead, Lsn, ReadLimit};
-use taipe_core::registry::{Capabilities, PublicKey, RegistryWrite};
+use taipe_core::registry::{PublicKey, RegistryWrite};
 use taipe_server::Process;
 use taipe_sqlite::{SqliteReader, SqliteRegistry, log_path, restoring_marker};
 use taipe_wire::admin::{
-    AdminAnswer, AdminClient, AdminRequest, Event as AdminEvent, Failure as AdminFailure,
+    AdminAnswer, AdminClient, AdminRequest, Event as AdminEvent, Failure as AdminFailure, Holds,
     Reason as AdminReason,
 };
 use tempfile::TempDir;
@@ -945,15 +945,17 @@ fn the_admin_socket_changes_the_registry_as_its_user() {
         &socket,
         AdminRequest::IssueIdentity {
             name: "laptop".into(),
-            capabilities: Capabilities::WRITE,
-            topic: "work".into(),
+            holds: Holds {
+                write_topic: Some("work".into()),
+                ..Holds::default()
+            },
         },
     );
     let Ok(AdminAnswer::Issued(issued)) = issued else {
         panic!("{issued:?}");
     };
     assert_eq!(issued.server_key, server.public());
-    assert_eq!(issued.identity.topic, topic.id);
+    assert_eq!(issued.identity.write_topic, Some(topic.id));
 
     let audit = admin(&socket, AdminRequest::ReadAudit { after: 0 });
     let Ok(AdminAnswer::Audit(audit)) = audit else {
@@ -1019,16 +1021,12 @@ async fn an_identity_issued_with_the_admin_cli_appends_until_revoked() {
     assert_eq!(created["state"], "live");
     let credential = json(cli(
         &socket,
-        &[
-            "identity", "issue", "laptop", "--caps", "write", "--topic", "work",
-        ],
+        &["identity", "issue", "laptop", "--write", "work"],
     ));
     assert_eq!(credential["identity"]["name"], "laptop");
-    assert_eq!(credential["identity"]["topic_name"], "work");
-    assert_eq!(
-        credential["identity"]["capabilities"],
-        serde_json::json!({ "read": false, "search": false, "write": true })
-    );
+    assert_eq!(credential["identity"]["write_topic_name"], "work");
+    assert_eq!(credential["identity"]["allowances"], serde_json::json!([]));
+    assert_eq!(credential["identity"]["list"], false);
     let key = |field: &str| <[u8; 32]>::from_hex(credential[field].as_str().unwrap()).unwrap();
     assert_eq!(key("server_key"), server.public());
 
@@ -1047,7 +1045,7 @@ async fn an_identity_issued_with_the_admin_cli_appends_until_revoked() {
     let listed = json(cli(&socket, &["identity", "list"]));
     assert_eq!(listed[0]["name"], "laptop");
     assert_eq!(listed[0]["revoked"], true);
-    assert_eq!(listed[0]["topic_name"], "work");
+    assert_eq!(listed[0]["write_topic_name"], "work");
     let audit = json(cli(&socket, &["audit"]));
     let kinds: Vec<&str> = audit
         .as_array()
@@ -1064,6 +1062,105 @@ async fn an_identity_issued_with_the_admin_cli_appends_until_revoked() {
             .iter()
             .all(|record| record["uid"] == uid)
     );
+}
+
+#[test]
+fn the_admin_cli_allows_and_disallows_topics_and_list_by_name() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    let _server = Server::start(dir.path(), "");
+    let socket = dir.path().join("admin.sock");
+    let deadline = SystemClock.now() + WITHIN;
+    while !socket.exists() {
+        assert!(SystemClock.now() < deadline, "no admin socket");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let json = |out: String| -> serde_json::Value { serde_json::from_str(&out).unwrap() };
+    for name in ["work", "play"] {
+        cli(&socket, &["topic", "create", name]);
+    }
+    let allowance = |topic: &str, read: bool, search: bool| serde_json::json!({ "topic_name": topic, "capabilities": { "read": read, "search": search } });
+    let names = |identity: &serde_json::Value| -> Vec<serde_json::Value> {
+        let mut named: Vec<_> = identity["allowances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|allowance| {
+                serde_json::json!({
+                    "topic_name": allowance["topic_name"],
+                    "capabilities": allowance["capabilities"],
+                })
+            })
+            .collect();
+        named.sort_by_key(|allowance| allowance["topic_name"].to_string());
+        named
+    };
+    let issued = json(cli(
+        &socket,
+        &[
+            "identity",
+            "issue",
+            "agent",
+            "--allow",
+            "work=read",
+            "--allow",
+            "play=read,search",
+        ],
+    ));
+    let expected = [
+        allowance("play", true, true),
+        allowance("work", true, false),
+    ];
+    assert_eq!(names(&issued["identity"]), expected);
+    assert_eq!(issued["identity"]["list"], false);
+    assert_eq!(issued["identity"]["write_topic"], serde_json::Value::Null);
+
+    let changed = json(cli(
+        &socket,
+        &["identity", "allow", "agent", "work", "search"],
+    ));
+    assert!(names(&changed).contains(&allowance("work", false, true)));
+    let changed = json(cli(&socket, &["identity", "allow", "agent", "--list"]));
+    assert_eq!(changed["list"], true);
+    let changed = json(cli(&socket, &["identity", "disallow", "agent", "play"]));
+    assert_eq!(names(&changed), [allowance("work", false, true)]);
+    let changed = json(cli(&socket, &["identity", "disallow", "agent", "--list"]));
+    assert_eq!(changed["list"], false);
+    let listed = json(cli(&socket, &["identity", "list"]));
+    let agent = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|identity| identity["name"] == "agent")
+        .unwrap();
+    assert_eq!(names(agent), [allowance("work", false, true)]);
+    assert_eq!(agent["list"], false);
+    let audit = json(cli(&socket, &["audit"]));
+    let records: Vec<&serde_json::Value> = audit
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|record| &record["change"])
+        .collect();
+    let kinds: Vec<&str> = records
+        .iter()
+        .map(|change| change["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "create_topic",
+            "create_topic",
+            "add_identity",
+            "allow",
+            "allow",
+            "disallow",
+            "disallow",
+        ]
+    );
+    assert_eq!(records[2]["list"], false);
+    assert_eq!(records[2]["allowances"].as_array().unwrap().len(), 2);
+    assert_eq!(records[4]["topic"], serde_json::Value::Null);
 }
 
 #[compio::test]
@@ -1431,21 +1528,11 @@ async fn the_query_cli_searches_and_shows_what_a_collector_appended() {
     cli(&socket, &["topic", "create", "work"]);
     let writer = json(cli(
         &socket,
-        &[
-            "identity", "issue", "laptop", "--caps", "write", "--topic", "work",
-        ],
+        &["identity", "issue", "laptop", "--write", "work"],
     ));
     let reader = cli(
         &socket,
-        &[
-            "identity",
-            "issue",
-            "agent",
-            "--caps",
-            "read,search",
-            "--topic",
-            "work",
-        ],
+        &["identity", "issue", "agent", "--allow", "work=read,search"],
     );
     let credential = dir.path().join("agent.json");
     std::fs::write(&credential, reader).unwrap();
@@ -2012,22 +2099,12 @@ async fn a_cursor_pages_its_own_search_alone_and_not_past_a_restart() {
     cli(&socket, &["topic", "create", "work"]);
     let writer: serde_json::Value = serde_json::from_str(&cli(
         &socket,
-        &[
-            "identity", "issue", "laptop", "--caps", "write", "--topic", "work",
-        ],
+        &["identity", "issue", "laptop", "--write", "work"],
     ))
     .unwrap();
     let reader = cli(
         &socket,
-        &[
-            "identity",
-            "issue",
-            "agent",
-            "--caps",
-            "read,search",
-            "--topic",
-            "work",
-        ],
+        &["identity", "issue", "agent", "--allow", "work=read,search"],
     );
     let credential = dir.path().join("agent.json");
     std::fs::write(&credential, reader).unwrap();

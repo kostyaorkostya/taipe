@@ -26,6 +26,7 @@ enum Expected {
     Issued,
     Identity,
     Identities,
+    Allowances,
     Audit,
     Begun,
     Replayed,
@@ -109,9 +110,11 @@ impl AdminClient {
             AdminRequest::ListTopics { .. } => Expected::Topics,
             AdminRequest::IssueIdentity { .. } => Expected::Issued,
             AdminRequest::GrantIdentity { .. }
-            | AdminRequest::SetCapabilities { .. }
+            | AdminRequest::Allow { .. }
+            | AdminRequest::Disallow { .. }
             | AdminRequest::RevokeIdentity { .. } => Expected::Identity,
             AdminRequest::ListIdentities { .. } => Expected::Identities,
+            AdminRequest::ListAllowances { .. } => Expected::Allowances,
             AdminRequest::ReadAudit { .. } => Expected::Audit,
             AdminRequest::BeginBackup
             | AdminRequest::BeginArchiving { .. }
@@ -217,6 +220,7 @@ impl AdminClient {
                 | (Expected::Issued, admin_response::Body::Issued(_))
                 | (Expected::Identity, admin_response::Body::Identity(_))
                 | (Expected::Identities, admin_response::Body::Identities(_))
+                | (Expected::Allowances, admin_response::Body::Allowances(_))
                 | (Expected::Audit, admin_response::Body::Audit(_))
                 | (Expected::Begun, admin_response::Body::Begun(_))
                 | (Expected::Replayed, admin_response::Body::Replayed(_))

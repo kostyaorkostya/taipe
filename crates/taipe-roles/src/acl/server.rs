@@ -6,7 +6,7 @@ use taipe_core::clock::{Clock, Instant};
 
 use serde::Deserialize;
 use taipe_core::log::IdentityId;
-use taipe_core::registry::{Access, Denied, Registry, RegistryRead};
+use taipe_core::registry::{Capability, Denied, Registry, RegistryRead};
 use taipe_ipc::{IncarnationId, serve};
 use taipe_wire::auth::{
     Authorized, ConnectionId, Listener, Method, Ticket, TicketKey, Unopened, Voucher, VoucherKey,
@@ -19,11 +19,11 @@ use super::{Acl, Admit, Admitted, Authorize, Closed, Refused, Service, Unauthori
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    /// What the front's requests may take; every other access is denied.
-    /// Set by the server for each listener rather than configured, as it
-    /// keeps the two listeners' identities apart.
+    /// The capabilities the listener serves: a hello is admitted only from
+    /// an identity holding one. Set by the server for each listener rather
+    /// than configured, as it keeps the two listeners' identities apart.
     #[serde(skip)]
-    pub accesses: Vec<Access>,
+    pub accesses: Vec<Capability>,
     /// How far a handshake's timestamp may be from the server's clock, such
     /// as `2m`.
     #[serde(
@@ -119,7 +119,7 @@ pub struct Caps {
 pub struct Server<'a> {
     registry: &'a mut dyn RegistryRead,
     seen: Registry,
-    accesses: Vec<Access>,
+    accesses: Vec<Capability>,
     freshness: Duration,
     recorded: usize,
     tickets: Tickets,
@@ -509,7 +509,7 @@ impl<'a> Server<'a> {
         if !self
             .accesses
             .iter()
-            .any(|&access| identity.capabilities.allows(access))
+            .any(|&capability| self.seen.holds(identity, capability))
         {
             return Err(Refusal::NoAccess);
         }

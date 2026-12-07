@@ -23,7 +23,7 @@ use taipe_backup::{Event as FileEvent, Kind, Reader, Writer};
 use taipe_core::index::Timestamp;
 use taipe_core::log::{self, Appended, Harness};
 use taipe_core::log::{IdentityId, TopicId};
-use taipe_core::registry::{Capabilities, Change, PublicKey, RegistryWrite};
+use taipe_core::registry::{Change, PublicKey, RegistryWrite};
 use taipe_proto::backup::v1::{Record, record};
 use taipe_sqlite::SqliteRegistry;
 use taipe_wire::ingest::{self, Event, IngestClient, Reason};
@@ -282,11 +282,9 @@ pub fn register(data: &Path) {
         id: WRITER,
         name: "collector".into(),
         key: PublicKey(MontgomeryPoint::mul_base_clamped(WRITER_KEY).to_bytes()),
-        capabilities: Capabilities {
-            write: true,
-            ..Capabilities::default()
-        },
-        topic: TOPIC,
+        write_topic: Some(TOPIC),
+        allowances: std::collections::BTreeMap::new(),
+        list: false,
     };
     registry.apply(writer, Timestamp(0)).unwrap();
 }
@@ -436,7 +434,8 @@ impl Collector {
 /// yet goes unanswered, and the next one is answered once it has.
 pub struct Polling {
     pub dial: taipe::TcpDial,
-    /// The id of the topic its identity reads, which each command names.
+    /// The id of the first topic its identity is allowed, which each
+    /// command names.
     pub topic: String,
 }
 
@@ -446,7 +445,10 @@ impl Polling {
     pub fn new(dial: taipe::TcpDial, credential: &Path) -> Self {
         let issued: serde_json::Value =
             serde_json::from_slice(&std::fs::read(credential).unwrap()).unwrap();
-        let topic = issued["identity"]["topic"].as_str().unwrap().to_owned();
+        let topic = issued["identity"]["allowances"][0]["topic"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         Self { dial, topic }
     }
 }

@@ -11,8 +11,8 @@ use taipe_core::index;
 use taipe_core::log::{IdentityId, StorageError, TopicId};
 use taipe_core::registry::conformance::Unreadable;
 use taipe_core::registry::{
-    Access, Capabilities, Change, MemoryRegistry, Operation, OperationId, PublicKey, RegistryRead,
-    RegistryWrite,
+    Capabilities, Capability, Change, MemoryRegistry, Operation, OperationId, PublicKey,
+    RegistryRead, RegistryWrite,
 };
 use taipe_ipc::{Client, IncarnationId};
 use taipe_roles::acl::{
@@ -60,7 +60,7 @@ fn after_start(seconds: i64) -> Timestamp {
 
 fn ingest() -> Config {
     Config {
-        accesses: vec![Access::Write],
+        accesses: vec![Capability::Write],
         freshness: Duration::from_secs(120),
         recorded: 256,
     }
@@ -138,36 +138,25 @@ fn registry() -> MemoryRegistry {
             name: "topic".into(),
         },
     );
-    let writer = Capabilities {
-        write: true,
-        ..Capabilities::default()
-    };
-    for (id, name, key, capabilities) in [
-        (WRITER, "writer", WRITER_KEY, writer),
-        (OTHER_WRITER, "other writer", OTHER_WRITER_KEY, writer),
-        (THIRD_WRITER, "third writer", THIRD_WRITER_KEY, writer),
-        (
-            READER,
-            "reader",
-            READER_KEY,
-            Capabilities {
-                read: true,
-                search: true,
-                ..Capabilities::default()
-            },
-        ),
+    for (id, name, key, allowance) in [
+        (WRITER, "writer", WRITER_KEY, None),
+        (OTHER_WRITER, "other writer", OTHER_WRITER_KEY, None),
+        (THIRD_WRITER, "third writer", THIRD_WRITER_KEY, None),
+        (READER, "reader", READER_KEY, Some(Capabilities::ALL)),
     ] {
-        add(&mut registry, id, name, key, capabilities);
+        add(&mut registry, id, name, key, allowance);
     }
     registry
 }
 
+/// Adds an identity allowed `TOPIC` with `allowance`, or writing it if
+/// `None`.
 fn add(
     registry: &mut MemoryRegistry,
     id: IdentityId,
     name: &str,
     key: PublicKey,
-    capabilities: Capabilities,
+    allowance: Option<Capabilities>,
 ) {
     apply(
         registry,
@@ -175,8 +164,12 @@ fn add(
             id,
             name: name.into(),
             key,
-            capabilities,
-            topic: TOPIC,
+            write_topic: allowance.is_none().then_some(TOPIC),
+            allowances: allowance
+                .map(|capabilities| (TOPIC, capabilities))
+                .into_iter()
+                .collect(),
+            list: false,
         },
     );
 }
@@ -451,16 +444,12 @@ fn a_ticket_is_checked_in_order_opened_minted_recorded_listener_freshness_regist
     let unknown = ticket(&hello(PublicKey([9; 32]), now));
     let logged = refusal(&mut server, &unknown, now);
     assert!(logged.contains("no identity has this key"), "{logged}");
-    let capabilities = Capabilities {
-        write: true,
-        ..Capabilities::default()
-    };
     add(
         &mut registry,
         IdentityId([9; 16]),
         "late",
         PublicKey([9; 32]),
-        capabilities,
+        None,
     );
     assert_eq!(
         accepted(&mut server, &unknown, now),
@@ -512,7 +501,7 @@ fn a_ticket_admitted_before_is_a_replay_whatever_the_order() {
     let registry = registry();
     let mut reader = registry.reader();
     let config = Config {
-        accesses: vec![Access::Read, Access::Search, Access::Write],
+        accesses: vec![Capability::Read, Capability::Search, Capability::Write],
         ..ingest()
     };
     let mut server = server(&mut reader, config);
@@ -621,7 +610,7 @@ fn an_identity_admitted_through_a_previous_key_is_reported_once() {
     let registry = registry();
     let mut reader = registry.reader();
     let config = Config {
-        accesses: vec![Access::Read, Access::Write],
+        accesses: vec![Capability::Read, Capability::Write],
         ..ingest()
     };
     let mut server = server(&mut reader, config);
@@ -756,7 +745,7 @@ fn voucher(request: &Authorize, identity: IdentityId, expiry: u64) -> Vouched {
 /// listener's.
 fn query_server(reader: &mut dyn RegistryRead) -> Server<'_> {
     let config = Config {
-        accesses: vec![Access::Read, Access::Search],
+        accesses: vec![Capability::Read, Capability::Search, Capability::List],
         ..ingest()
     };
     let tickets = Tickets {
@@ -1032,10 +1021,7 @@ fn a_capability_the_identity_lacks_is_denied() {
         IdentityId([20; 16]),
         "searcher",
         searcher,
-        Capabilities {
-            search: true,
-            ..Capabilities::default()
-        },
+        Some(Capabilities::SEARCH),
     );
     let mut reader = registry.reader();
     let mut server = query_server(&mut reader);
@@ -1512,7 +1498,7 @@ fn query_connections_are_never_fenced() {
     let registry = registry();
     let mut reader = registry.reader();
     let config = Config {
-        accesses: vec![Access::Read, Access::Search],
+        accesses: vec![Capability::Read, Capability::Search, Capability::List],
         ..ingest()
     };
     let tickets = Tickets {
