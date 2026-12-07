@@ -50,7 +50,7 @@ message QueryResponse {
   }
 }
 
-// Asks for one page of the docs of the identity's topic that match. Every
+// Asks for one page of the docs of the request's topic that match. Every
 // list is capped so that the largest request fits one message; a request
 // past a cap, or holding an enum value the server does not know, is refused
 // as `REASON_INVALID`.
@@ -170,8 +170,8 @@ message Snippet {
 message ShowRequest {
   // An entry reference as a hit or a show printed it, or a prefix of it: 1 to
   // 64 of the letters `z` to `k`, upper case read as lower. It names the one
-  // entry the index holds docs for whose topic chain begins with it. Any
-  // other value is refused as `REASON_INVALID`.
+  // entry the index of the request's topic holds docs for whose topic chain
+  // begins with it. Any other value is refused as `REASON_INVALID`.
   string entry = 1;
   // Entries before the named one, at most 10.
   uint32 before = 2;
@@ -247,8 +247,10 @@ message Doc {
 message Failure {
   enum Reason {
     REASON_UNSPECIFIED = 0;
-    // The identity may not make the request: it lacks the capability, is
-    // revoked, or its topic is gone.
+    // The identity may not make the request: it is revoked, or may not use
+    // the topic the request names with the request's capability. A topic the
+    // server does not hold, and a deleted or archived one, are denied alike,
+    // so the failure does not tell whether the topic exists.
     REASON_DENIED = 1;
     // Storage failed, the server is restarting, the topic has no log yet,
     // the request's voucher expired before it ran, the server could not draw
