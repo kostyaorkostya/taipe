@@ -1,0 +1,132 @@
+# A query names its topic by id, and reading is allowed per topic
+
+An identity had exactly one topic, which every request ran on, and a
+client never named one
+([ADR 0001](0001-topic-is-the-isolation-unit.md)). An agent that needs
+several topics then needs a credential per topic. Reading and searching
+are now allowed per topic, any number of them, and every query request
+names the one topic it runs on by its id. Writing is unchanged: an
+identity writes to at most one topic, fixed when it is added, and an
+ingest request names no topic.
+
+## The model
+
+- An identity has a name, an id, a public key, and either a write topic
+  or a set of allowances and `list`, never both. An allowance is a topic
+  with `read`, `search` or both.
+- An identity with a write topic holds `write` on that topic and
+  nothing else: no allowance, not `list`.
+- `AddIdentity` takes either the write topic, or the first allowances
+  and whether the identity holds `list`. It is refused when it gives
+  both, when it gives nothing, and when its write topic or a topic it
+  allows is deleted.
+- To allow is the change `Allow`: it sets an identity's capabilities on
+  one topic, listed in full, `read`, `search` or both. It is admitted
+  when the identity is live, has no write topic, and the topic is not
+  deleted. An archived
+  topic may be allowed; it is denied until it is unarchived.
+- To disallow is the change `Disallow`: it removes an identity's
+  allowance of one topic. It is admitted when the identity is live and
+  holds an allowance of the topic.
+- `SetCapabilities` goes. `write` is given only by adding an identity and
+  taken only by revoking it.
+- `DeleteTopic` revokes no identity. A deleted topic authorizes nothing,
+  and its allowances and write identities stay recorded, as everything in
+  the registry does
+  ([ADR 0014](0014-deleted-topics-keep-their-row.md)).
+- An identity may hold nothing that authorizes, after a deletion or a
+  disallow. It stays live; a listener refuses its hello as that of an
+  identity holding none of the accesses the listener serves, until an
+  allow gives it one.
+
+## The request
+
+- `QueryRequest` carries the topic's id, 16 bytes. Any other length is
+  refused as invalid.
+- `Registry::authorize` takes the access and, for `read` and `search`,
+  the topic named. It denies a topic the identity holds no allowance of
+  with that capability, a topic the registry does not hold, and a
+  deleted or archived topic, all as one `DENIED`, so a denial does not
+  tell whether a topic exists. For `write` it returns the identity's
+  write topic, as before.
+- The query front sends its ACL server the topic the request names
+  beside the connection id, method, id and hash. The voucher keeps its
+  layout: the topic it carries is the one the ACL server authorized.
+- The query worker runs a request only if the topic it names is the
+  voucher's. The client's `Mac` covers the topic it named, so a front
+  that names another topic to its ACL server gets a request the worker
+  rejects.
+- A cursor's associated data covers the topic, so a cursor pages only
+  the topic its search ran on. An entry reference resolves only in the
+  topic named.
+- A search or a show runs on one topic. Searching several is several
+  searches, which the query CLI may run.
+
+## Listing the topics allowed
+
+- A new capability, `list`, held by the identity and not per topic, lets
+  an identity ask the query listener which topics it is allowed. It is
+  given when the identity is added, and `Allow` and `Disallow` naming no
+  topic give and take it, on an identity with no write topic. Only the
+  operator gives it, explicitly: no command gives it by default.
+- The query listener serves `list`, so an identity holding only `list`
+  is admitted, and its list is empty.
+- A list request carries `after`, the last topic id of the previous
+  page, empty for the first. A page holds at most 64 topics, each with
+  its id, name and capabilities, in id order, and says whether more
+  follow. A topic allowed below `after` while a client pages is missed.
+- The front sends its ACL server a list request whole, as it is small.
+  The ACL server hashes it, reads `after` from it, checks `list` and
+  builds the page from the registry it authorized with. It answers with
+  a list voucher: the voucher's fields under a domain string of its own,
+  then the page, under one tag.
+- The worker checks a list voucher as any voucher, the client's `Mac`
+  over the request's hash included, so the page answers the `after` the
+  client sent. It answers with the page and reads no registry.
+
+## Considered options
+
+- Several topics in one search. Not done: scores of separate indexes do
+  not compare, a cursor would carry a position per topic, and a voucher
+  one topic.
+- Naming the topic by name. Not done: a name changes with a rename and
+  can be given again after a deletion, and the query worker, which does
+  not read the control database, could not check a name against the
+  voucher's topic id without the voucher carrying the name too.
+- Capabilities per identity, applying to every topic it holds. Not done:
+  the operator wanted `read` and `search` given and taken per topic.
+- Allowing `write` per topic as well. Not done: a stream is keyed by its
+  identity and path, and a collector never names a topic, so which topic
+  a host writes still follows from its identity alone.
+- `DeleteTopic` revoking every identity of the topic, as before. Not
+  done: it would cut a reader off from its other topics.
+- The ACL server answering a list request itself. Not done: it would
+  need the connection-key root to MAC the answer, and could then forge
+  any answer to any client.
+- The query worker reading the registry to answer it. Not done: the
+  worker would gain the control database, and read it apart from the
+  read that authorized the request.
+- A cap on allowances, so that a list fits one answer. Not done: the
+  list pages instead.
+
+## Consequences
+
+- An agent's credential can serve several topics, and the operator
+  changes which without issuing a new one.
+- A collector's identity can no longer read or search the topic it
+  writes: reading it takes an identity of its own.
+- Every query request is 18 bytes longer, and the query CLI takes the
+  topic's id on each call.
+- The query front shares the worker between topics, then between
+  identities within a topic, so an identity querying several topics gets
+  a share in each.
+- A write identity whose topic is deleted stays live and is denied; its
+  name stays taken among live identities until it is revoked.
+
+## Invariants
+
+- A query request runs only on the topic its client named, and only if
+  its identity is allowed that topic with the request's capability.
+- An ingest request runs only on its identity's write topic.
+- An identity has at most one topic it holds `write` on.
+- An identity that holds `write` holds nothing else.
