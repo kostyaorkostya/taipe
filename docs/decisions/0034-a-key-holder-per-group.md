@@ -320,6 +320,17 @@ can therefore vouch for a query only on the topic its client named,
 even one the identity is not allowed, and for an ingest request, a head
 or an append, still on any topic.
 
+A denial voucher names the topic the front named, or none, under its
+tag, and the worker answers a query `DENIED` under it only if the topic
+it decodes is that one. A search or a show whose topic id is not 16
+bytes is named to the ACL server as naming no topic, and the worker
+answers it `INVALID` under a denial voucher naming none. The invariant
+that a worker MACs only `DENIED` under a denial voucher therefore now
+reads: under a denial voucher, a worker MACs `DENIED` to a search or a
+show whose topic id is the one the denial voucher names and to a head or
+an append under one naming no topic, and `INVALID` to a search or a show
+whose topic id is not 16 bytes under one naming no topic.
+
 The ACL server answers a list request with a list voucher that carries
 the page it builds from the registry; the worker checks it as any
 voucher, the client's MAC included, and answers with the page

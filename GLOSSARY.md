@@ -443,12 +443,12 @@ _Avoid_: session key
 What an ACL server hands its front for the worker to check, MAC'd so
 that the front can neither forge nor alter it: for a request it
 authorizes, the request's connection, method, id and hash, with the
-identity and topic it runs as; for a request the registry denies, the
-same without the identity and topic; for a list request it authorizes,
-its connection, method, id and hash with the page of topics that answers
-it; for a connection a hello fences, that connection and the hello's
-timestamp. Unqualified, a voucher is the first kind; the others are a
-denial voucher, a list voucher and a fence voucher.
+identity and topic it runs as; for a request it denies, the same with
+the topic named, if any, and without the identity; for a list request it
+authorizes, its connection, method, id and hash with the page of topics
+that answers it; for a connection a hello fences, that connection and
+the hello's timestamp. Unqualified, a voucher is the first kind; the
+others are a denial voucher, a list voucher and a fence voucher.
 _Avoid_: token, ticket
 
 **Freshness window**:

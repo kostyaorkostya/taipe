@@ -102,9 +102,13 @@ A change must not break these. Each links where it is stated and argued.
 Topics and identities:
 
 - Every entry belongs to one topic, and a reader sees exactly one. A client
-  of a network listener never names a topic or an identity; the server
-  derives both from the authenticated key ([spec/registry.md](spec/registry.md),
-  [ADR 0001](decisions/0001-topic-is-the-isolation-unit.md)).
+  of a network listener never names an identity; the server derives it
+  from the authenticated key. A query request names its topic and runs
+  only on it, and only if its identity may use it there; an ingest request
+  names none, and runs on its identity's topic
+  ([spec/registry.md](spec/registry.md),
+  [ADR 0001](decisions/0001-topic-is-the-isolation-unit.md),
+  [ADR 0040](decisions/0040-a-query-names-its-topic-by-id.md)).
 - The registry never removes a row, and never gives an id or a key again
   ([spec/registry.md](spec/registry.md),
   [ADR 0013](decisions/0013-registry-is-a-fold-over-audited-changes.md)).

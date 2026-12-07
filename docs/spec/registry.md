@@ -161,13 +161,14 @@ archiving or an unarchiving in progress is an operation
 
 ## Authorization
 
-`Registry::authorize` is a pure function of a `Registry`, an identity and
-an access (`Read`, `Search` or `Write`). It returns the identity's topic,
-or denies:
+`Registry::authorize` is a pure function of a `Registry`, an identity, an
+access (`Read`, `Search` or `Write`) and, for `Read` and `Search`, the
+topic a request names. It returns the identity's topic, or denies:
 
 - an identity the registry does not hold;
 - a revoked identity;
 - an identity that lacks the capability;
+- for `Read` and `Search`, a topic named other than the identity's;
 - an identity whose topic is deleted;
 - `Write` on a topic that the operation in progress archives, and every
   access on a topic that is archived.
@@ -180,9 +181,11 @@ Rules for its use
   ([processes.md](processes.md)), so nothing touches a log or an index
   unchecked, and a revocation cuts off open connections on their next
   request authorized.
-- A client never names a topic or an identity. The topic of a request is
-  the one `authorize` returns for the identity the ACL server admitted the
-  request's connection as.
+- A client never names an identity: the identity of a request is the one
+  the ACL server admitted the request's connection as. A search or a show
+  names its topic, and runs on it only if `authorize` allows it; a head or
+  an append names none, and runs on the topic `authorize` returns
+  ([ADR 0040](../decisions/0040-a-query-names-its-topic-by-id.md)).
 - The access is derived from the request's method: a head and an append
   need `write`, a `search` needs `search` and a `show` needs `read`.
 - The ingest listener serves `write`; the query listener serves `read`

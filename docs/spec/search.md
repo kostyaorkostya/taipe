@@ -317,8 +317,8 @@ query; the server never parses query syntax, and no LLM runs on it. The
 hits are the answer, and the calling agent does the synthesis
 ([ADR 0011](../decisions/0011-stateless-query-service-with-checked-references.md)).
 Its commands, options and defaults are its `--help`
-(`crates/taipe/src/args.rs`). All commands are read-only, within the
-topic of the identity it holds, and built from the two requests:
+(`crates/taipe/src/args.rs`). All commands are read-only, each within the
+topic it names, and built from the two requests:
 
 | Command | Built from |
 |---|---|
@@ -329,6 +329,9 @@ topic of the identity it holds, and built from the two requests:
 
 What it promises beyond the help text:
 
+- Every command takes the id of the topic it reads, in hex as the admin
+  CLI prints it ([registry.md](registry.md#admin-cli)), and sends it in
+  its request. Every command it prints names the same topic.
 - Terms are written as for `grep`: positional arguments, `-e TERM` for one
   that starts with a dash, and everything after `--`. A term is never
   interpreted, so `error: ENOENT`, `/etc/hosts` and a lowercase `and` are

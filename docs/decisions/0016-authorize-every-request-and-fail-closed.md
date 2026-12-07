@@ -75,10 +75,11 @@ beside the connection id, method, id and hash. The ACL server authorizes
 `read` and `search` on that topic: it denies a topic the identity holds no
 allowance of with the capability, one the registry does not hold, and a
 deleted or archived one, all alike. The worker runs the request only if
-the topic the client named, under its MAC, is the voucher's, so a front
-that names another topic cannot have the request run on any topic but
-the one its client named
-([ADR 0040](0040-a-query-names-its-topic-by-id.md)). The query listener
-also serves `list`, which an identity holds apart from any topic. An
-identity that holds `write` holds nothing else, so no identity is
-accepted by both listeners.
+the topic the client named, under its MAC, is the voucher's, and answers
+it denied only if that topic is the one the denial voucher names. A
+front that names another topic therefore gets no answer the worker MACs,
+and cannot have the request run on any topic but the one its client
+named ([ADR 0040](0040-a-query-names-its-topic-by-id.md)). The query
+listener also serves `list`, which an identity holds apart from any
+topic. An identity that holds `write` holds nothing else, so no identity
+is accepted by both listeners.

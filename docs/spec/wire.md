@@ -227,9 +227,12 @@ Rules common to every protocol:
   reply's `max_in_flight`. The wire has no message to cancel a request.
   Before the first request the server sends nothing but an `End`, and
   its `Mac` where Response MACs requires one.
-- Clients of the ingest and query listeners never name an identity or a
-  topic: the server derives both from the key in the hello
-  ([ADR 0001](../decisions/0001-topic-is-the-isolation-unit.md)). The
+- Clients of the ingest and query listeners never name an identity: the
+  server derives it from the key in the hello. An ingest request names no
+  topic, and the server derives it from the identity
+  ([ADR 0001](../decisions/0001-topic-is-the-isolation-unit.md)); a query
+  request names the topic it runs on
+  ([ADR 0040](../decisions/0040-a-query-names-its-topic-by-id.md)). The
   server authorizes every request, not only the connection
   ([ADR 0016](../decisions/0016-authorize-every-request-and-fail-closed.md)).
 - A request the server cannot answer as asked gets a `Failure` with a
@@ -426,6 +429,11 @@ An `End` with `FENCED` answers no request, and its tag is over:
 - Flow control is `max_in_flight`, as for ingest. The server also stops
   reading a connection whose answers wait to be written past a message's
   worth.
+- A search or a `show` names the topic it runs on by its id. A topic id
+  that is not 16 bytes is answered `INVALID`. A topic the identity may not
+  use with the request's capability, one the server does not hold, and a
+  deleted or archived one are answered `DENIED` alike, so a denial does
+  not tell whether a topic exists.
 - A cursor is bytes the server seals and the client passes back unchanged
   ([Cursors](#cursors)). Nothing between the client and the search reads
   them.

@@ -89,12 +89,16 @@ past its handshake deadline
 ### Holder of a credential
 
 Acts as one identity: on that identity's one topic, with its capabilities
-and no others, and never names a topic itself
-([ADR 0001](decisions/0001-topic-is-the-isolation-unit.md)). It cannot read
-another client's traffic. Every request is authorized again, so revoking
-the identity cuts off its open connections, but for requests already
-authorized (see Accepted costs), and a registry that cannot be read
-denies the request
+and no others
+([ADR 0001](decisions/0001-topic-is-the-isolation-unit.md)). A query
+request names its topic; one naming another topic, one the server does
+not hold, or a deleted or archived one is denied alike, so the denial
+does not tell whether that topic exists
+([ADR 0040](decisions/0040-a-query-names-its-topic-by-id.md)). It cannot
+read another client's traffic. Every request is authorized again, so
+revoking the identity cuts off its open connections, but for requests
+already authorized (see Accepted costs), and a registry that cannot be
+read denies the request
 ([ADR 0016](decisions/0016-authorize-every-request-and-fail-closed.md)).
 A public key of small order is refused, since anyone who knows the
 server's public key could complete a handshake as its identity
@@ -164,16 +168,20 @@ opens no database ([ADR 0023](decisions/0023-front-worker-split.md)). Its
 worker runs a request only if the client MAC'd it under the connection's
 request key, which no front holds, and the ACL server vouched for it by
 the connection, and takes the identity and topic from the voucher
-([ADR 0034](decisions/0034-a-key-holder-per-group.md)). The worker MACs
-under the connection's response key, which no front holds either, every
-answer a client acts on that does not leave a request's outcome unknown,
-and a client acts on no answer without its MAC but a few that leave the
-outcome unknown, such as busy ([spec/wire.md](spec/wire.md)). A
-compromised front therefore cannot make up a request or alter one, act
-as an identity that has not connected, or reach a topic or capability
-the identity lacks. It cannot forge or alter an acknowledgement, a head,
-`Corrupt`, a denial, a fencing, a hit, a doc or the limits a client
-keeps, nor make a collector exit or stop sending a stream. It still
+([ADR 0034](decisions/0034-a-key-holder-per-group.md)). It runs a query,
+or answers it denied, only if the topic its client named is the one the
+voucher or denial voucher names
+([ADR 0040](decisions/0040-a-query-names-its-topic-by-id.md)). The
+worker MACs under the connection's response key, which no front holds
+either, every answer a client acts on that does not leave a request's
+outcome unknown, and a client acts on no answer without its MAC but a
+few that leave the outcome unknown, such as busy
+([spec/wire.md](spec/wire.md)). A compromised front therefore cannot make
+up a request or alter one, act as an identity that has not connected, or
+reach a topic or capability the identity lacks, and naming its ACL
+server another topic than its client named gets it no answer the worker
+MACs. It cannot forge or alter an acknowledgement, a head, `Corrupt`, a
+denial, a fencing, a hit, a doc or the limits a client keeps, nor make a collector exit or stop sending a stream. It still
 reads every connection's traffic, and with an answer of those few can
 make a client send again or reconnect, or make the query CLI give up a
 request, as cutting the connection can. It can drop, delay and withhold
@@ -272,8 +280,9 @@ key and no server key, so it reads the client key, timestamp and hash of
 each hello its front asks it to admit, and cannot take the server's keys.
 It can answer its own front wrongly; it cannot issue an identity, grant
 a capability or answer the other front. It holds its group's voucher
-key, so it can vouch for a request its client sent as another identity
-or on another topic than the connection's, and vouch for one id twice.
+key, so it can vouch for a request its client sent as another identity,
+for a query on the topic its client named even one the identity may not
+use, for a head or an append on any topic, and for one id twice.
 With a denial or a fence voucher it can have the worker deny any request
 of its front's clients and, on the ingest listener, end any collector
 connection of its front with `FENCED`, either of which makes the
