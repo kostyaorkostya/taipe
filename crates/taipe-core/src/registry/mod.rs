@@ -300,6 +300,16 @@ impl Capabilities {
         !(self.read || self.search)
     }
 
+    /// Returns the test of whether an allowance holds `access`, or `None`
+    /// for `write`, which no allowance holds.
+    fn holding(access: Access) -> Option<fn(&Self) -> bool> {
+        match access {
+            Access::Read => Some(|allowance| allowance.read),
+            Access::Search => Some(|allowance| allowance.search),
+            Access::Write => None,
+        }
+    }
+
     fn check(self) -> Result<(), Refusal> {
         if self.is_empty() {
             return Err(Refusal::NoCapabilities);
@@ -616,22 +626,19 @@ impl Registry {
         if identity.revoked {
             return Err(Denied::Revoked);
         }
-        let allowed = |held: fn(Capabilities) -> bool| {
-            let topic = named.ok_or(Denied::NoUsableTopic)?;
-            let allowance = identity
-                .allowances
-                .get(&topic)
-                .ok_or(Denied::NoUsableTopic)?;
-            if held(*allowance) {
-                Ok(topic)
-            } else {
-                Err(Denied::Lacks(access))
+        let topic = match Capabilities::holding(access) {
+            None => identity.write_topic.ok_or(Denied::Lacks(access))?,
+            Some(holds) => {
+                let topic = named.ok_or(Denied::NoUsableTopic)?;
+                let allowance = identity
+                    .allowances
+                    .get(&topic)
+                    .ok_or(Denied::NoUsableTopic)?;
+                if !holds(allowance) {
+                    return Err(Denied::Lacks(access));
+                }
+                topic
             }
-        };
-        let topic = match access {
-            Access::Write => identity.write_topic.ok_or(Denied::Lacks(access))?,
-            Access::Read => allowed(|allowance| allowance.read)?,
-            Access::Search => allowed(|allowance| allowance.search)?,
         };
         match self.topic(topic).map(|topic| topic.state) {
             None | Some(TopicState::Deleted) => return Err(Denied::TopicDeleted),
@@ -656,16 +663,18 @@ impl Registry {
     pub fn holds(&self, identity: &Identity, capability: Capability) -> bool {
         let undeleted =
             |topic: &TopicId| self.topic(*topic).is_some_and(|topic| !topic.is_deleted());
-        let allowed = |held: fn(&Capabilities) -> bool| {
-            identity
-                .allowances
-                .iter()
-                .any(|(topic, allowance)| held(allowance) && undeleted(topic))
+        let allowed = |access| {
+            Capabilities::holding(access).is_some_and(|holds| {
+                identity
+                    .allowances
+                    .iter()
+                    .any(|(topic, allowance)| holds(allowance) && undeleted(topic))
+            })
         };
         match capability {
             Capability::Write => identity.write_topic.as_ref().is_some_and(undeleted),
-            Capability::Read => allowed(|allowance| allowance.read),
-            Capability::Search => allowed(|allowance| allowance.search),
+            Capability::Read => allowed(Access::Read),
+            Capability::Search => allowed(Access::Search),
             Capability::List => identity.list,
         }
     }
