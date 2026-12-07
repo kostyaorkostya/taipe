@@ -599,8 +599,8 @@ fn connect_message(server: &str, error: &ConnectError) -> String {
         format!(
             "{server} did not answer the handshake. A taipe server answers only clients it \
              knows, so check that the credential's server_key is this server's, that the \
-             identity is not revoked, that this host's clock is right, and that {server} is \
-             the server's query listener"
+             identity is not revoked and is allowed a topic or holds list, that this host's \
+             clock is right, and that {server} is the server's query listener"
         )
     } else {
         format!("cannot reach {server}: {error}; try again")
@@ -686,5 +686,32 @@ fn end_message(reason: Reason) -> String {
             "the server ended the connection without an answer; report it to the operator"
                 .to_owned()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unanswered_handshake_names_each_cause_the_cli_cannot_tell_apart() {
+        for silence in [ConnectError::Unanswered, ConnectError::Closed] {
+            let message = connect_message("taipe.example:7443", &silence);
+            for cause in [
+                "server_key is this server's",
+                "not revoked",
+                "allowed a topic or holds list",
+                "clock",
+                "query listener",
+            ] {
+                assert!(message.contains(cause), "{cause}: {message}");
+            }
+        }
+        let refused = ConnectError::Connect(std::io::ErrorKind::ConnectionRefused.into());
+        let message = connect_message("taipe.example:7443", &refused);
+        assert!(
+            message.starts_with("cannot reach taipe.example:7443"),
+            "{message}"
+        );
     }
 }
