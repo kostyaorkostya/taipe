@@ -32,7 +32,8 @@ All of taipe's processes on the server host, taken together.
 _Avoid_: server for one process or one service
 
 **Query CLI**:
-The agent's tool for searching and reading one topic.
+The agent's tool for searching and reading the topics its identity is
+allowed.
 
 **Admin CLI**:
 The operator's tool for topics and identities, used on the server host.
@@ -41,7 +42,8 @@ The operator's tool for topics and identities, used on the server host.
 
 **Topic**:
 The unit of isolation, created by the operator: an append-only log that
-every entry belongs to. A reader sees exactly one topic.
+every entry belongs to. A search, a show, a head and an append each run
+on exactly one topic.
 _Avoid_: project, tenant, namespace
 
 **Log**:
@@ -261,18 +263,40 @@ _Avoid_: budget alone, timeout, deadline
 ### Registry and access
 
 **Identity**:
-What the server knows a client as: a name, an id, a public key, a set of
-capabilities and exactly one topic, which never changes.
+What the server knows a client as: a name, an id, a public key, and
+either a write topic or else its allowances and whether it holds `list`.
 _Avoid_: user, client, account, key, credential
 
+**Write topic**:
+The one topic an identity holds `write` on, fixed when the identity is
+added. An identity with a write topic holds no other capability.
+_Avoid_: the identity's topic
+
 **Capability**:
-One of `write`, `read` and `search`. None implies another.
+One of `write`, `read`, `search` and `list`. None implies another. An
+identity holds `write` on its write topic, `read` and `search` per topic
+in its allowances, and `list` apart from any topic.
 _Avoid_: permission, role, scope
+
+**Allowance**:
+An identity's `read`, `search` or both on one topic.
+_Avoid_: grant, permission, ACL entry
+
+**Allow**:
+To set an identity's capabilities on one topic, listed in full, giving it
+an allowance of the topic or changing the one it holds. Naming no topic,
+to give it `list`.
+_Avoid_: grant, set capabilities
+
+**Disallow**:
+To remove an identity's allowance of one topic. Naming no topic, to take
+`list` from it.
+_Avoid_: revoke, deny
 
 **Method**:
 What a request asks: one of the requests its protocol defines. On the
-ingest and query listeners it is a head, an append, a search or a show,
-each needing one capability.
+ingest and query listeners it is a head, an append, a search, a show or
+a list, each needing one capability.
 _Avoid_: request kind, operation, verb
 
 **Credential**:
@@ -288,12 +312,12 @@ _Avoid_: issue for adding an identity either way, issue for giving a topic
 **Grant**:
 To add an identity for a public key whose private key the client made and
 keeps.
-_Avoid_: grant for setting a capability
+_Avoid_: grant for allowing a topic or giving a capability
 
 **Revoke**:
 To mark an identity as no longer accepted. The identity stays in the
 registry.
-_Avoid_: delete, remove, revoke for taking one capability away
+_Avoid_: delete, remove, revoke for disallowing
 
 **Registry**:
 The topics and identities, deleted and revoked ones included, with the
@@ -420,10 +444,12 @@ _Avoid_: session key
 What an ACL server hands its front for the worker to check, MAC'd so
 that the front can neither forge nor alter it: for a request it allows,
 the request's connection, method, id and hash, with the identity and
-topic it runs as; for a request the registry denies, the same without
-the identity and topic; for a connection a hello fences, that
-connection and the hello's timestamp. Unqualified, a voucher is the
-first kind; the others are a denial voucher and a fence voucher.
+topic it runs as; for a list request it allows, its connection, method,
+id and hash with the page of topics that answers it; for a request the
+registry denies, the same without the identity and topic; for a
+connection a hello fences, that connection and the hello's timestamp. Unqualified, a voucher is the
+first kind; the others are a list voucher, a denial voucher and a fence
+voucher.
 _Avoid_: token, ticket
 
 **Freshness window**:
@@ -523,8 +549,9 @@ _Avoid_: worker thread, channel
 **ACL server**:
 The process beside a front that decides, by the registry, which tickets
 to admit and which requests to allow, and hands its front a voucher for
-each request it allows, a denial voucher for each it denies and a fence
-voucher for each connection it fences.
+each request it allows, or a list voucher for a list request, a denial
+voucher for each it denies and a fence voucher for each connection it
+fences.
 _Avoid_: auth server, authorizer
 
 **Key holder**:
@@ -620,12 +647,13 @@ _Avoid_: ingestion for the ingest service
 ## Relationships
 
 - An **Operator** creates **Topics** and issues or grants **Identities**.
-- An **Identity** has at most one **Topic**; many identities may share a
+- An **Identity** has either one **Write topic** or any number of
+  **Allowances**, each of one **Topic**; many identities may share a
   topic.
 - A **Credential** lets a client act as one **Identity**.
 - A **Collector** has one identity and one or more **Roots**; each root
   has one **Harness**.
-- A **Stream** belongs to one identity and, through it, one topic. A
+- A **Stream** belongs to one identity and, through it, its write topic. A
   stream is a sequence of **Generations**; a generation is a contiguous
   sequence of **Entries**.
 - A **Topic** has one **Log** and one **Index**.
