@@ -420,7 +420,7 @@ What it promises beyond the help text:
 - `topics` prints one page of the topics its identity may use, each on a
   line of its own: its id in lower case hex, its capabilities as the
   admin CLI takes them (`read`, `search` or `read,search`) and its name,
-  each after a space but the first. `--after` takes a topic id in hex and
+  separated by single spaces. `--after` takes a topic id in hex and
   gives the page that starts after it; a value that is not 32 hex digits
   is a command line it refuses. A page without a topic prints nothing.
 - The footers of human-readable output: a page of `search`, `session`,

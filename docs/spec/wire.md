@@ -434,8 +434,8 @@ An `End` with `FENCED` answers no request, and its tag is over:
   `INVALID`, and one on a topic its identity may not use with the
   request's capability `DENIED`, as `Failure.Reason` in the proto states.
 - A list whose `after` is neither empty nor 16 bytes, or whose topic field
-  is not empty, is answered `INVALID`, and one from an identity that is
-  revoked or does not hold `list` `DENIED`.
+  is not empty, is answered `INVALID`. A list from an identity that is
+  revoked or does not hold `list` is answered `DENIED`.
 - A cursor is bytes the server seals and the client passes back unchanged
   ([Cursors](#cursors)). Nothing between the client and the search reads
   them.
