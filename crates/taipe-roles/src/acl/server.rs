@@ -460,20 +460,16 @@ impl<'a> Server<'a> {
             })
     }
 
-    /// Reports why a request of `method` gets no voucher, and returns the
-    /// answer that says so, with the denial voucher `deny` makes under the
-    /// voucher key if the registry denies the request.
+    /// Reports why a request asked with `call` gets no voucher or list
+    /// voucher, and returns the answer that says so, with the denial voucher
+    /// `deny` makes under the voucher key if the registry denies the request.
     fn unauthorized(
         &self,
-        method: &str,
+        call: &str,
         unvouched: &Unvouched,
         deny: impl FnOnce(&VoucherKey) -> DenialVoucher,
     ) -> Unauthorized {
-        Self::report_refusal(
-            method,
-            unvouched,
-            matches!(unvouched, Unvouched::Storage(_)),
-        );
+        Self::report_refusal(call, unvouched, matches!(unvouched, Unvouched::Storage(_)));
         match unvouched {
             Unvouched::Unrecorded
             | Unvouched::Stale { .. }
