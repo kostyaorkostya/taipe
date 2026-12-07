@@ -285,9 +285,9 @@ beyond that:
 - `identity issue` and `identity grant` take a write topic, any number of
   first allowances and `list`, each optional, and the registry admits or
   refuses what they give.
-- A command that names a topic empty, or allows one topic twice, fails
-  before it connects. The admin server answers such a request as
-  `admin.proto` states.
+- An identity command that names a topic empty, or allows one topic
+  twice, fails before it connects. The admin server answers such a
+  request as `admin.proto` states.
 - No command gives `list` unless it is told to.
 - A command that succeeds prints its outcome as one line of JSON on
   standard output: the topic or identity it changed, or an array for a
