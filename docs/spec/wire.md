@@ -230,8 +230,8 @@ Rules common to every protocol:
 - Clients of the ingest and query listeners never name an identity: the
   server derives it from the key in the hello. An ingest request names no
   topic, and the server derives it from the identity
-  ([ADR 0001](../decisions/0001-topic-is-the-isolation-unit.md)); a query
-  request names the topic it runs on by its id
+  ([ADR 0001](../decisions/0001-topic-is-the-isolation-unit.md)); a search
+  or a `show` names the topic it runs on by its id, and a list names none
   ([ADR 0040](../decisions/0040-a-query-names-its-topic-by-id.md)). The
   server authorizes every request, not only the connection
   ([ADR 0016](../decisions/0016-authorize-every-request-and-fail-closed.md)).
@@ -264,7 +264,7 @@ which the reply carries, over:
 | Bytes | Content |
 |---|---|
 | 16 | `taipe request v1` in ASCII |
-| 1 | The method: 1 for a head, 2 for an append, 3 for a search, 4 for a show |
+| 1 | The method: 1 for a head, 2 for an append, 3 for a search, 4 for a show, 5 for a list |
 | 8 | The request's id, little-endian `u64` |
 | 32 | The request's hash |
 
@@ -424,14 +424,18 @@ An `End` with `FENCED` answers no request, and its tag is over:
 - Query shares no message with ingest: it has its own listener, prologue
   and protobuf package.
 - Every request and every response fits one message, with no data
-  messages after it. The caps on a query, a page and a `show` answer keep
-  them so; [search](search.md) states those.
+  messages after it. The caps on a query, a page, a `show` answer and a
+  list's page keep them so; [search](search.md) states the first three,
+  and `ListResponse` in the proto the last.
 - Flow control is `max_in_flight`, as for ingest. The server also stops
   reading a connection whose answers wait to be written past a message's
   worth.
 - A search or a `show` whose topic field is not 16 bytes is answered
   `INVALID`, and one on a topic its identity may not use with the
   request's capability `DENIED`, as `Failure.Reason` in the proto states.
+- A list whose `after` is neither empty nor 16 bytes, or whose topic field
+  is not empty, is answered `INVALID`, and one from an identity that is
+  revoked or does not hold `list` `DENIED`.
 - A cursor is bytes the server seals and the client passes back unchanged
   ([Cursors](#cursors)). Nothing between the client and the search reads
   them.

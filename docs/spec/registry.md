@@ -201,7 +201,7 @@ named, and for `Write`, the identity's write topic, or denies:
   operation in progress archives.
 
 `authorize` takes no access for `list`: an identity holds `list` or not,
-and only admission checks it (below).
+and admission and `Registry::list` check it (below and Listing).
 
 Rules for its use
 ([ADR 0016](../decisions/0016-authorize-every-request-and-fail-closed.md)):
@@ -240,6 +240,29 @@ Rules for its use
   never answered from a registry read earlier.
 - A control database that does not exist reads as an empty registry,
   which denies everything.
+
+## Listing
+
+`Registry::list` is a pure function of a `Registry`, an identity and an
+`after`, a topic id or none, that answers a list request
+([ADR 0040](../decisions/0040-a-query-names-its-topic-by-id.md)). It
+denies an identity the registry does not hold, a revoked identity and
+one that does not hold `list`, and otherwise returns a page
+(`TopicPage`):
+
+- the live topics the identity holds an allowance of whose id is greater
+  than `after`, in the order of their ids' bytes, at most
+  `TopicPage::MOST` (64), each with its id, its name and its allowance's
+  capabilities;
+- whether another such topic follows the last one on the page.
+
+An allowance of an archived or deleted topic counts toward neither, so a
+page depends only on `after` and on the topics `authorize` grants the
+identity `read` or `search` on, with their names and capabilities, and
+tells nothing of a topic it denies.
+The ACL server builds the page from the registry it checks `list`
+against, under the rules of Authorization
+([processes.md](processes.md#authorizing-a-request)).
 
 ## Deleting a topic
 

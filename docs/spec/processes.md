@@ -481,8 +481,8 @@ closes the fenced connection without one.
 Each ACL server keeps a connection table in memory: each connection it
 admitted, with its identity, its hello's timestamp and the end of its
 lifetime, until it fences the connection or its front sends `Closed` for
-it. When it answers an `Admit` or an `Authorize` it first drops the
-connections whose lifetime has ended. `Closed` for a connection not in
+it. When it answers an `Admit`, an `Authorize` or an `AuthorizeList` it
+first drops the connections whose lifetime has ended. `Closed` for a connection not in
 the table changes nothing.
 The caps on connections, in all and for each identity, count the
 table's connections
@@ -496,14 +496,23 @@ A front reads each request whole, with the client's `Mac`
 ([wire.md](wire.md)), and checks its shape and not its `Mac`. A request
 whose method it does not know it answers `UNSUPPORTED` itself
 ([wire.md](wire.md)). For any other request that it does not answer
-`BUSY`, it asks its ACL server with `Authorize`, naming the connection id, the
-method, the id, the request's hash and, for a search or a show, the topic
-the request names if its topic field is 16 bytes, and nothing else.
+`BUSY`, it asks its ACL server, and sends it nothing else:
+
+- for a list, with `AuthorizeList`, naming the connection id and sending
+  the request's message as it read it, with its length prefix;
+- for any other request, with `Authorize`, naming the connection id, the
+  method, the id, the request's hash and, for a search or a show, the
+  topic the request names if its topic field is 16 bytes.
 
 ### Authorizing a request
 
 The ACL server checks, in this order:
 
+- For an `AuthorizeList`, it refuses, with one answer that names no
+  reason, bytes that are not one message of its listener holding a list
+  request, with no byte left over and not empty, and records no id.
+  Otherwise it takes the request's id from the bytes, and its hash over
+  the bytes as given ([wire.md](wire.md)), and checks on as for a list.
 - It refuses, with one answer that names no reason, a request whose
   connection is not in its connection table (a connection whose lifetime
   has ended is dropped from it first, see The connection table), or
@@ -512,20 +521,28 @@ The ACL server checks, in this order:
 - It records the id of every other request as the connection's last,
   whatever it then answers, so no id is vouched for twice.
 - It refuses, as above, a request whose method its listener does not
-  serve.
+  serve, and an `Authorize` naming the list method.
 - It reads the registry afresh, if the control database changed, and
   answers as unavailable if it cannot read it; the front answers
   `UNAVAILABLE` ([wire.md](wire.md)).
 - It answers an `Authorize` for a search or a show that names no topic
   with a denial voucher naming no topic, and the front has its worker
   answer `INVALID` (see Denials).
-- It derives the access from the method and asks the registry about the
-  connection's identity and, for a search or a show, the topic named
-  ([registry.md](registry.md)). A registry denial, whatever its cause, is
-  answered with a denial voucher naming the topic the front named, if
-  any, and the front has its worker answer `DENIED` (see Denials); a
-  write to a topic being archived as unavailable, and the front answers
-  `UNAVAILABLE`.
+- It answers a list whose `after` is neither empty nor 16 bytes, or whose
+  topic field is not empty, with a denial voucher naming no topic, and
+  the front has its worker answer `INVALID` (see Denials).
+- For a list, it asks the registry for the page that answers the list's
+  `after` ([registry.md](registry.md#listing)). A denial is answered with
+  a denial voucher naming no topic, and the front has its worker answer
+  `DENIED` (see Denials). Otherwise it answers with a list voucher
+  carrying the page.
+- For any other request, it derives the access from the method and asks
+  the registry about the connection's identity and, for a search or a
+  show, the topic named ([registry.md](registry.md)). A registry
+  denial, whatever its cause, is answered with a denial voucher naming
+  the topic the front named, if any, and the front has its worker answer
+  `DENIED` (see Denials); a write to a topic being archived as
+  unavailable, and the front answers `UNAVAILABLE`.
 - Otherwise it answers with a voucher for the request, naming the
   identity and the topic the registry authorized: the topic named for a
   search or a show, the identity's write topic for a head or an append.
@@ -565,12 +582,34 @@ key, over the following, with the same encodings:
 | 8 | The request's id |
 | 32 | The request's hash |
 
+A list voucher's tag is BLAKE3 in keyed mode under the group's voucher
+key, over the following, with the same encodings, a count and a length
+each a `u32`:
+
+| Bytes | Content |
+|---|---|
+| 13 | `taipe list v1` in ASCII |
+| 16 | The connection id |
+| 1 | The method, 5 |
+| 8 | The request's id |
+| 32 | The request's hash |
+| 8 | When the list voucher expires, `u64` nanoseconds of `CLOCK_MONOTONIC` |
+| 4 | The number of topics on the page |
+| per topic: 16 | The topic's id |
+| per topic: 1 | Its capabilities: bit 0 `read`, bit 1 `search` |
+| per topic: 4 | Its name's length in bytes |
+| per topic: that many | Its name in UTF-8 |
+| 1 | 1 if more topics follow, 0 if not |
+
+A list voucher expires `query.front.show_budget` after the ACL server
+made it.
+
 ### What a worker runs
 
 For a request its ACL server vouched for, a front sends its worker the
 request's messages as it read them, the client's `Mac`, the voucher and
-the voucher's fields. The worker runs the request only if, checked in this
-order:
+the voucher's fields; for a list, the list voucher in place of the
+voucher. The worker runs the request only if, checked in this order:
 
 1. the voucher's tag verifies under the group's voucher key;
 2. the voucher has not expired when the worker reads the request;
@@ -587,8 +626,10 @@ order:
    lines fit the line ceiling, and no stub fits whole or breaks a cut or
    size rule of [log.md](log.md#stubs).
 
-- It takes the identity and topic from the voucher, and trusts nothing
-  else its front sends.
+- It checks a list voucher by checks 1 to 5, under its own tag, and
+  runs nothing for it: it answers the list with the list voucher's page.
+- It takes the identity and topic from the voucher, and a list's page
+  from the list voucher, and trusts nothing else its front sends.
 - An answer that [wire.md](wire.md) has followed by a `Mac` reaches the
   client as the worker made it, with the worker's `Mac` under the
   connection's response key.
@@ -609,8 +650,8 @@ sends its worker what it sends for a vouched request, with the denial
 voucher in place of the voucher. The ingest front sends it outside its
 scheduler (see What a front keeps toward its worker); the
 query front queues it like any request, under the request's deadline,
-charged to the identity in a share of the worker all denials take
-together ([operations.md](../operations.md)). The worker answers only a
+charged to the identity in a share of the worker all denials and lists
+take together ([operations.md](../operations.md)). The worker answers only a
 request that passes every check above but the expiry, check 5 comparing
 the request with the denial voucher, and answers with its `Mac`:
 
@@ -618,7 +659,10 @@ the request with the denial voucher, and answers with its `Mac`:
   voucher naming that topic, and to a head or an append under a denial
   voucher naming no topic;
 - `INVALID` to a search or a show whose topic field is not 16 bytes,
-  under a denial voucher naming no topic.
+  under a denial voucher naming no topic;
+- under a denial voucher naming no topic, `INVALID` to a list whose
+  `after` is neither empty nor 16 bytes or whose topic field is not
+  empty, and `DENIED` to any other list.
 
 It runs no request under a denial voucher, rejects the request
 otherwise, and reports the failed check as it does a vouched request's.

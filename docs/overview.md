@@ -104,8 +104,8 @@ Topics and identities:
 
 - Every entry belongs to one topic, and a request that reads or writes
   entries runs on one. A client of a network listener never names an
-  identity; the server derives it from the authenticated key. A query
-  request names its topic and runs only on it, and only if its identity
+  identity; the server derives it from the authenticated key. A search
+  or a show names its topic and runs only on it, and only if its identity
   is allowed it with the request's capability; an ingest request names
   none, and runs on its identity's write topic
   ([spec/registry.md](spec/registry.md),

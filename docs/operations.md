@@ -61,9 +61,9 @@ and how to turn each on.
 | `query.front.max_in_flight` | Requests of one connection read and not yet answered. | 2 |
 | `query.front.max_connections` | Connections served at once. Also how many sources admitted recently the front serves first ([spec/processes.md](spec/processes.md)). | 128 |
 | `query.front.max_connections_per_identity` | Connections served at once for one identity. | 32 |
-| `query.front.max_queued_per_identity`, `max_queued_per_topic` | Requests waiting for the worker; one past them is refused as busy. Denials of every topic count as one topic's, and an identity's denials apart from its requests ([spec/processes.md](spec/processes.md)). | 64, 256 |
+| `query.front.max_queued_per_identity`, `max_queued_per_topic` | Requests waiting for the worker; one past them is refused as busy. Denials and lists of every topic count as one topic's, and an identity's denials and lists apart from its requests ([spec/processes.md](spec/processes.md)). | 64, 256 |
 | `query.front.search_budget` | How long a search may take. A search budget near or above the margin in which clients start no request ([spec/wire.md](spec/wire.md#lifetime)) lets a search started just before that margin be cancelled at the end of the lifetime. At least twice `query.front.min_run`. | `2s` |
-| `query.front.show_budget` | How long a `show` may take. | `1s` |
+| `query.front.show_budget` | How long a `show` or a list may take, and how long a list voucher holds. | `1s` |
 | `query.front.lag` | How far behind the others a topic or identity that becomes busy again starts, in worker time. | `250ms` |
 | `query.front.min_run` | Least time a request must have left when its turn comes. | `50ms` |
 | `query.front.retry_after` | About how long a CLI refused as busy waits. CLIs hold the wait to at least 500 ms and give up after 30 s in all ([spec/search.md](spec/search.md)). At least `1s`, so that no wait drawn ([spec/wire.md](spec/wire.md)) is under the 500 ms CLIs wait anyway. | `1s` |
@@ -473,10 +473,10 @@ Events an operator acts on:
   log`), at each sync with the registry (as it starts, and
   each time the registry changes) and on each append or head request to
   it;
-- from a worker, `a forwarded request failed a check` for a voucher or a
-  denial voucher whose tag does not verify, bytes that are not the
-  voucher's request, or an ingest request that breaks a rule of its
-  listener, which no honest front forwards;
+- from a worker, `a forwarded request failed a check` for a voucher, a
+  list voucher or a denial voucher whose tag does not verify, bytes that
+  are not the voucher's request, or an ingest request that breaks a rule
+  of its listener, which no honest front forwards;
 - from the ingest front, `fenced connection cut short`, when as many
   fenced connections as `ingest.front.max_connections` are still
   finishing what their ACL server answered before the fencing, with how
