@@ -315,10 +315,100 @@ fn a_topic_named_empty_or_twice_and_an_allow_or_disallow_naming_both_or_neither_
         let said = String::from_utf8(run.stderr).unwrap();
         assert!(!said.contains("absent.sock"), "{args:?}: {said}");
     }
-    let run = admin(&absent, &["identity", "issue", "agent", "--allow", "work"]);
-    assert_ne!(run.status.code(), Some(0));
+    for (allow, refused) in [
+        ("work", "<topic>=<capabilities>"),
+        ("work=write", "unknown capability"),
+    ] {
+        let run = admin(&absent, &["identity", "issue", "agent", "--allow", allow]);
+        assert_ne!(run.status.code(), Some(0));
+        let said = String::from_utf8(run.stderr).unwrap();
+        assert!(said.contains(refused), "{said}");
+    }
+}
+
+#[test]
+fn an_identity_command_refused_failing_or_unreachable_prints_nothing_and_exits_1() {
+    let dir = TempDir::new().unwrap();
+    for (n, (answer, args, says)) in [
+        (
+            Err(Failure::Refused(Some(Refusal::NoCapabilities))),
+            &["identity", "issue", "agent"][..],
+            "the identity would hold nothing",
+        ),
+        (
+            Err(Failure::Unavailable),
+            &["identity", "list"],
+            "cannot reach its database",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let socket = dir.path().join(format!("admin-{n}.sock"));
+        let server = answer_then_vanish(&socket, answer);
+        let run = admin(&socket, args);
+        server.join().unwrap();
+        assert_eq!(run.status.code(), Some(1), "{args:?}");
+        assert!(run.stdout.is_empty(), "{:?}", run.stdout);
+        let said = String::from_utf8(run.stderr).unwrap();
+        assert!(said.contains(says), "{said}");
+    }
+    let run = admin(&dir.path().join("absent.sock"), &["identity", "list"]);
+    assert_eq!(run.status.code(), Some(1));
+    assert!(run.stdout.is_empty(), "{:?}", run.stdout);
     let said = String::from_utf8(run.stderr).unwrap();
-    assert!(said.contains("<topic>=<capabilities>"), "{said}");
+    assert!(said.contains("absent.sock"), "{said}");
+}
+
+#[test]
+fn a_changed_identitys_allowances_are_listed_page_after_page() {
+    let dir = TempDir::new().unwrap();
+    let socket = dir.path().join("admin.sock");
+    let (first, second) = (TopicId([1; 16]), TopicId([2; 16]));
+    let page = |topic, more| {
+        Ok(AdminAnswer::Allowances(Listed {
+            items: vec![(topic, Capabilities::READ)],
+            more,
+        }))
+    };
+    let server = answer_each_then_vanish(
+        &socket,
+        vec![
+            Ok(AdminAnswer::Identity(agent())),
+            page(first, true),
+            page(second, false),
+            Ok(AdminAnswer::Topics(Listed {
+                items: vec![],
+                more: false,
+            })),
+        ],
+    );
+    let run = admin(&socket, &["identity", "allow", "agent", "--list"]);
+    let requests = server.join().unwrap();
+    let said = String::from_utf8(run.stderr).unwrap();
+    assert!(run.status.success(), "{said}");
+    let identity = agent().id;
+    assert_eq!(
+        requests[1..3],
+        [
+            AdminRequest::ListAllowances {
+                identity,
+                after: None
+            },
+            AdminRequest::ListAllowances {
+                identity,
+                after: Some(first)
+            },
+        ]
+    );
+    let printed: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+    let topics: Vec<&str> = printed["allowances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|allowance| allowance["topic"].as_str().unwrap())
+        .collect();
+    assert_eq!(topics, ["01".repeat(16), "02".repeat(16)]);
 }
 
 #[test]
