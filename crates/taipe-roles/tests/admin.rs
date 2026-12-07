@@ -3,8 +3,9 @@ use taipe_core::log::StorageError;
 use taipe_core::log::{Digest, End, Lsn};
 use taipe_core::log::{IdentityId, TopicId};
 use taipe_core::registry::{
-    Access, Audited, BeginError, Capabilities, Change, ChangeError, MemoryRegistry, Operation,
-    PublicKey, Refusal, Registry, RegistryRead, RegistryWrite, TopicState,
+    Access, Audited, BeginError, Capabilities, Change, ChangeError, MAX_FIRST_ALLOWANCES,
+    MemoryRegistry, Operation, PublicKey, Refusal, Registry, RegistryRead, RegistryWrite,
+    TopicState,
 };
 use taipe_roles::Mode;
 use taipe_roles::admin::{Admin, Stamp};
@@ -1028,4 +1029,63 @@ fn a_request_that_draws_an_id_or_a_key_is_answered_unavailable_without_randomnes
             .answer(AdminRequest::BeginRestore, STAMP),
         Err(Failure::Unavailable)
     );
+}
+
+#[test]
+fn the_audit_is_paged_by_bytes_as_well_as_by_count() {
+    let mut registry = MemoryRegistry::new();
+    let topics: Vec<TopicId> = (0..MAX_FIRST_ALLOWANCES)
+        .map(|n| {
+            let mut id = [0; 16];
+            id[..8].copy_from_slice(&u64::try_from(n).unwrap().to_be_bytes());
+            TopicId(id)
+        })
+        .collect();
+    for (n, topic) in topics.iter().enumerate() {
+        let created = Change::CreateTopic {
+            id: *topic,
+            name: format!("t{n}"),
+        };
+        registry.apply(created, Timestamp(0)).unwrap();
+    }
+    let adds: u8 = 10;
+    for n in 0..adds {
+        let added = Change::AddIdentity {
+            id: IdentityId([n; 16]),
+            name: format!("agent-{n}"),
+            key: PublicKey::of(&[n + 1; 32]),
+            write_topic: None,
+            allowances: topics
+                .iter()
+                .map(|topic| (*topic, Capabilities::ALL))
+                .collect(),
+            list: true,
+        };
+        registry.apply(added, Timestamp(0)).unwrap();
+    }
+    let page = |registry: &mut MemoryRegistry, after| match answer(
+        registry,
+        AdminRequest::ReadAudit { after },
+    ) {
+        Ok(AdminAnswer::Audit(listed)) => listed,
+        other => panic!("{other:?}"),
+    };
+    let created = u64::try_from(MAX_FIRST_ALLOWANCES).unwrap();
+    let first = page(&mut registry, created);
+    assert!(first.more);
+    assert!(first.items.len() < usize::from(adds));
+    assert_eq!(first.items[0].seq, created + 1);
+    let mut seen = first.items.len();
+    let mut last = first.items.last().unwrap().seq;
+    loop {
+        let next = page(&mut registry, last);
+        assert_eq!(next.items[0].seq, last + 1);
+        seen += next.items.len();
+        last = next.items.last().unwrap().seq;
+        if !next.more {
+            break;
+        }
+    }
+    assert_eq!(seen, usize::from(adds));
+    assert_eq!(last, created + u64::from(adds));
 }
