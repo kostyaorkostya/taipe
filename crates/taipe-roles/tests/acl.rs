@@ -1886,3 +1886,88 @@ fn a_hello_that_fences_gives_a_fence_voucher_per_fenced_connection_with_its_time
     let keys = WorkerKeys::new(voucher_key(), connection_key_root());
     assert!(keys.open_fence(&fence).is_ok());
 }
+
+#[test]
+fn the_query_listener_admits_a_hello_of_an_identity_holding_list_or_an_allowance() {
+    let mut registry = registry();
+    let (lister, lister_key) = (IdentityId([21; 16]), PublicKey([21; 32]));
+    apply(
+        &mut registry,
+        Change::AddIdentity {
+            id: lister,
+            name: "lister".into(),
+            key: lister_key,
+            write_topic: None,
+            allowances: std::collections::BTreeMap::new(),
+            list: true,
+        },
+    );
+    let mut reader = registry.reader();
+    let mut server = query_server(&mut reader);
+    let now = after_start(60);
+    let mut n = 0;
+    let mut ticket_of = |key| {
+        n += 1;
+        minted(
+            &other_hello(key, after_start(10), n),
+            Listener::Query,
+            &ticket_key(),
+        )
+    };
+    assert_eq!(
+        accepted(&mut server, &ticket_of(lister_key), now),
+        Ok(lister)
+    );
+    assert_eq!(
+        accepted(&mut server, &ticket_of(READER_KEY), now),
+        Ok(READER)
+    );
+    let writer = refusal(&mut server, &ticket_of(WRITER_KEY), now);
+    assert!(writer.contains("holds none of the accesses"), "{writer}");
+
+    apply(
+        &mut registry,
+        Change::Disallow {
+            id: lister,
+            topic: None,
+        },
+    );
+    let lister_now = refusal(&mut server, &ticket_of(lister_key), now);
+    assert!(
+        lister_now.contains("holds none of the accesses"),
+        "{lister_now}"
+    );
+    apply(&mut registry, Change::DeleteTopic { id: TOPIC });
+    let reader_now = refusal(&mut server, &ticket_of(READER_KEY), now);
+    assert!(
+        reader_now.contains("holds none of the accesses"),
+        "{reader_now}"
+    );
+    let registry = registry.registry().unwrap();
+    for identity in [lister, READER] {
+        assert!(!registry.identity(identity).unwrap().revoked);
+    }
+}
+
+#[test]
+fn the_ingest_listener_refuses_a_writer_whose_write_topic_is_deleted() {
+    let mut registry = registry();
+    let mut reader = registry.reader();
+    let mut server = server(&mut reader, ingest());
+    let now = after_start(10);
+    assert_eq!(
+        accepted(&mut server, &ticket(&hello(WRITER_KEY, now)), now),
+        Ok(WRITER)
+    );
+    apply(&mut registry, Change::DeleteTopic { id: TOPIC });
+    let deleted = refusal(&mut server, &ticket(&other_hello(WRITER_KEY, now, 1)), now);
+    assert!(deleted.contains("holds none of the accesses"), "{deleted}");
+    assert!(
+        !registry
+            .registry()
+            .unwrap()
+            .identity(WRITER)
+            .unwrap()
+            .revoked
+    );
+}
