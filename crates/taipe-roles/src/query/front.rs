@@ -239,8 +239,8 @@ pub enum ConfigError {
 }
 
 /// Serves query CLIs' connections, passing their requests, once the ACL
-/// server allows them, to the query worker's channels in the order a fair
-/// scheduler picks.
+/// server authorizes them, to the query worker's channels in the order a
+/// fair scheduler picks.
 pub struct Front {
     gate: Gate,
     config: Config,

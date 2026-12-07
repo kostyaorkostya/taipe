@@ -184,8 +184,8 @@ pub enum ConfigError {
 }
 
 /// Serves collectors' connections, passing their requests, once the ACL
-/// server allows them, to the ingest worker in the order a fair scheduler
-/// picks.
+/// server authorizes them, to the ingest worker in the order a fair
+/// scheduler picks.
 pub struct Front {
     gate: Gate,
     limits: ingest::Limits,

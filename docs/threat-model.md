@@ -294,12 +294,12 @@ deletes it
 Reads the control database and nothing else. It holds its group's ticket
 key and no server key, so it reads the client key, timestamp and hash of
 each hello its front asks it to admit, and cannot take the server's keys.
-It can answer its own front wrongly; it cannot issue an identity, grant
-a capability or answer the other front. It holds its group's voucher
-key, so it can vouch for a request its client sent as another identity,
-for a search or a show on the topic its client named, even one the
-identity may not use, for a head or an append on any topic, and for one
-id twice. With a list voucher it can make up the page that answers a
+It can answer its own front wrongly; it cannot issue an identity, allow
+a topic, give a capability or answer the other front. It holds its
+group's voucher key, so it can vouch for a request its client sent as
+another identity, for a search or a show on the topic its client named,
+even one the identity may not use, for a head or an append on any topic,
+and for one id twice. With a list voucher it can make up the page that answers a
 list request of its front's clients: topics the identity is not allowed,
 their names and capabilities, and whether more follow.
 With a denial or a fence voucher it can have the worker deny any

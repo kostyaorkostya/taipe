@@ -258,8 +258,8 @@ one that does not hold `list`, and otherwise returns a page
 - whether another such topic follows the last one on the page.
 
 An allowance of an archived or deleted topic counts toward neither, so a
-page depends only on `after` and on the topics `authorize` grants the
-identity `read` or `search` on, with their names and capabilities, and
+page depends only on `after` and on the topics `authorize` authorizes
+the identity to read or search, with their names and capabilities, and
 tells nothing of a topic it denies. The ACL server builds the page from
 the registry it checks `list` against, under the rules of Authorization
 above.

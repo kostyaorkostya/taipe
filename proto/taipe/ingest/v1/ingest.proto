@@ -139,8 +139,8 @@ message Corrupt {
 message Failure {
   enum Reason {
     REASON_UNSPECIFIED = 0;
-    // The identity may not write its topic, or the topic is gone; the server
-    // answers what it read before, then ends the connection with
+    // The identity may not write its write topic, or the topic is gone; the
+    // server answers what it read before, then ends the connection with
     // `REASON_DONE`.
     REASON_DENIED = 1;
     // Storage failed, the topic is being archived, or the request's voucher

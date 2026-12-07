@@ -685,7 +685,7 @@ impl Registry {
 
     /// Returns the page of the live topics `identity` holds an allowance of
     /// whose ids are greater than `after`, so the topics [`Self::authorize`]
-    /// grants it `read` or `search` on.
+    /// authorizes it to read or search.
     ///
     /// # Errors
     ///
