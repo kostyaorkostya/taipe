@@ -165,12 +165,13 @@ collector holds one `write` credential and is a holder of it, as above.
 
 ### Compromised front
 
-A front is the process an attacker reaches first. It terminates Noise and
-opens no database ([ADR 0023](decisions/0023-front-worker-split.md)). Its
-worker runs a request only if the client MAC'd it under the connection's
-request key, which no front holds, and the ACL server vouched for it by
-the connection, and takes the identity and topic from the voucher, and
-a list's page from the list voucher
+A front is the process an attacker reaches first. It terminates Noise
+and opens no database
+([ADR 0023](decisions/0023-front-worker-split.md)). Its worker runs a
+request only if the client MAC'd it under the connection's request key,
+which no front holds, and the ACL server vouched for it by the
+connection, and takes the identity and topic from the voucher, and a
+list's page from the list voucher
 ([ADR 0034](decisions/0034-a-key-holder-per-group.md)). It runs a search
 or a show, or answers it denied, only if the topic its client named is
 the one the voucher or denial voucher names
@@ -179,36 +180,35 @@ worker MACs under the connection's response key, which no front holds
 either, every answer a client acts on that does not leave a request's
 outcome unknown, and a client acts on no answer without its MAC but a
 few that leave the outcome unknown, such as busy
-([spec/wire.md](spec/wire.md)). A compromised front therefore cannot have
-the worker run or answer a request it makes up, alter a request, act as
-an identity that has not connected, or reach a topic or capability the
-identity lacks. For a search or a show,
-naming its ACL server another topic than its client named, or none when
-its client named one, gets it no answer the worker MACs; for a head or
-an append, the ACL server vouches only for the identity's write topic
-whatever the front names, and the worker answers no denial that names a
-topic. It cannot forge or alter an acknowledgement, a head, `Corrupt`, a
-denial, a fencing, a hit, a doc, a list's page or the limits a client
-keeps, nor make a collector exit or stop sending a stream. It still
-reads every connection's traffic. For any connection, it learns whether
-its identity may read or search each topic id it names in a search or a
-show it makes up, from the voucher or denial voucher its ACL server
-answers, each such request using up an id of the connection; for a
-connection whose identity holds `list`, it also learns the ids,
-names and capabilities of the topics that identity may use, from the
-list voucher of a list request it makes up and its ACL server answers.
-With an answer of those few it can make a
-client send again or reconnect, or make the query CLI give up a request,
-as cutting the connection can. It can drop, delay and withhold
-requests, and pass a withheld one on until the end of its connection's
-lifetime, or, once the ACL server has vouched for it, until its voucher
-expires: a head or an append
+([spec/wire.md](spec/wire.md)). A compromised front therefore cannot
+have the worker run or answer a request it makes up, alter a request,
+act as an identity that has not connected, or reach a topic or
+capability the identity lacks. For a search or a show, naming its ACL
+server another topic than its client named, or none when its client
+named one, gets it no answer the worker MACs; for a head or an append,
+the ACL server vouches only for the identity's write topic whatever the
+front names, and the worker answers no denial that names a topic. It
+cannot forge or alter an acknowledgement, a head, `Corrupt`, a denial, a
+fencing, a hit, a doc, a list's page or the limits a client keeps, nor
+make a collector exit or stop sending a stream. It still reads every
+connection's traffic. For any connection, it learns whether its identity
+may read or search each topic id it names in a search or a show it makes
+up, from the voucher or denial voucher its ACL server answers, each such
+request using up an id of the connection; for a connection whose
+identity holds `list`, it also learns the ids, names and capabilities of
+the topics that identity may use, from the list voucher of a list
+request it makes up and its ACL server answers. With an answer of those
+few it can make a client send again or reconnect, or make the query CLI
+give up a request, as cutting the connection can. It can drop, delay and
+withhold requests, and pass a withheld one on until the end of its
+connection's lifetime, or, once the ACL server has vouched for it, until
+its voucher expires: a head or an append
 `ingest.front.accepting.drain_timeout` past the end of that lifetime
 ([spec/processes.md](spec/processes.md)). It can have the worker run a
 request the ACL server vouched for again: an append then comes back
 `Duplicate` or `Conflict`, and a query runs again until its voucher
-expires. It cannot reach the database files, the host's network beyond its
-listener or the other service's worker, and it cannot decrypt frames
+expires. It cannot reach the database files, the host's network beyond
+its listener or the other service's worker, and it cannot decrypt frames
 recorded before the compromise, since both ends replace their keys after
 every frame.
 
