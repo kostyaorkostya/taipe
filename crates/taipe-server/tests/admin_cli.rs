@@ -295,6 +295,15 @@ fn a_topic_named_empty_or_twice_and_an_allow_or_disallow_naming_both_or_neither_
         &["identity", "disallow", "agent", "work", "--list"],
         &["identity", "disallow", "agent", ""],
         &["identity", "issue", "agent", "--write", ""],
+        &[
+            "identity",
+            "grant",
+            "agent",
+            "--key",
+            &"09".repeat(32),
+            "--write",
+            "",
+        ],
         &["identity", "issue", "agent", "--allow", "=read"],
         &[
             "identity", "issue", "agent", "--allow", "a=read", "--allow", "a=search",
