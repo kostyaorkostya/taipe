@@ -91,9 +91,11 @@ past its handshake deadline
 Acts as one identity: on the topics it is allowed, with the capabilities
 each allowance gives, or on its write topic with `write`, and no others
 ([ADR 0001](decisions/0001-topic-is-the-isolation-unit.md),
-[ADR 0040](decisions/0040-a-query-names-its-topic-by-id.md)). A query
-request names its topic, and a denial of it does not tell whether that
-topic exists ([spec/wire.md](spec/wire.md),
+[ADR 0040](decisions/0040-a-query-names-its-topic-by-id.md)). A search
+or a show names its topic, and a denial of it does not tell whether that
+topic exists; a list gives only the topics the identity may use now
+([spec/wire.md](spec/wire.md),
+[spec/registry.md](spec/registry.md#listing),
 [ADR 0040](decisions/0040-a-query-names-its-topic-by-id.md)). It cannot
 read another client's traffic. Every request is authorized again, so
 revoking the identity cuts off its open connections, but for requests
@@ -167,10 +169,11 @@ A front is the process an attacker reaches first. It terminates Noise and
 opens no database ([ADR 0023](decisions/0023-front-worker-split.md)). Its
 worker runs a request only if the client MAC'd it under the connection's
 request key, which no front holds, and the ACL server vouched for it by
-the connection, and takes the identity and topic from the voucher
-([ADR 0034](decisions/0034-a-key-holder-per-group.md)). It runs a query,
-or answers it denied, only if the topic its client named is the one the
-voucher or denial voucher names
+the connection, and takes the identity and topic from the voucher, and
+a list's page from the list voucher
+([ADR 0034](decisions/0034-a-key-holder-per-group.md)). It runs a search
+or a show, or answers it denied, only if the topic its client named is
+the one the voucher or denial voucher names
 ([ADR 0040](decisions/0040-a-query-names-its-topic-by-id.md)). The
 worker MACs under the connection's response key, which no front holds
 either, every answer a client acts on that does not leave a request's
@@ -178,19 +181,23 @@ outcome unknown, and a client acts on no answer without its MAC but a
 few that leave the outcome unknown, such as busy
 ([spec/wire.md](spec/wire.md)). A compromised front therefore cannot make
 up a request or alter one, act as an identity that has not connected, or
-reach a topic or capability the identity lacks. For a query, naming its
-ACL server another topic than its client named, or none when its client
-named one, gets it no answer the worker MACs; for a head or an append, the
-ACL server vouches only for the identity's write topic whatever the front
-names, and the worker answers no denial that names a topic. It cannot
-forge or alter an acknowledgement, a head, `Corrupt`, a denial, a fencing,
-a hit, a doc or the limits a client keeps, nor make a collector exit or
-stop sending a stream. It still reads every connection's traffic, and with
-an answer of those few can make a client send again or reconnect, or make
-the query CLI give up a request, as cutting the connection can. It can
-drop, delay and withhold requests, and pass a withheld one on until the
-end of its connection's lifetime, or, once the ACL server has vouched for
-it, until its voucher expires: a head or an append
+reach a topic or capability the identity lacks. For a search or a show,
+naming its ACL server another topic than its client named, or none when
+its client named one, gets it no answer the worker MACs; for a head or
+an append, the ACL server vouches only for the identity's write topic
+whatever the front names, and the worker answers no denial that names a
+topic. It cannot forge or alter an acknowledgement, a head, `Corrupt`, a
+denial, a fencing, a hit, a doc, a list's page or the limits a client
+keeps, nor make a collector exit or stop sending a stream. It still
+reads every connection's traffic, and, for a connection whose identity
+holds `list`, the ids, names and capabilities of the topics that
+identity may use, from the list voucher of a list request it makes up
+and its ACL server answers. With an answer of those few it can make a
+client send again or reconnect, or make the query CLI give up a request,
+as cutting the connection can. It can drop, delay and withhold
+requests, and pass a withheld one on until the end of its connection's
+lifetime, or, once the ACL server has vouched for it, until its voucher
+expires: a head or an append
 `ingest.front.accepting.drain_timeout` past the end of that lifetime
 ([spec/processes.md](spec/processes.md)). It can have the worker run a
 request the ACL server vouched for again: an append then comes back
@@ -285,14 +292,17 @@ each hello its front asks it to admit, and cannot take the server's keys.
 It can answer its own front wrongly; it cannot issue an identity, grant
 a capability or answer the other front. It holds its group's voucher
 key, so it can vouch for a request its client sent as another identity,
-for a query on the topic its client named, even one the identity may
-not use, for a head or an append on any topic, and for one id twice.
+for a search or a show on the topic its client named, even one the
+identity may not use, for a head or an append on any topic, and for one
+id twice. With a list voucher it can make up the page that answers a
+list request of its front's clients: topics the identity is not allowed,
+their names and capabilities, and whether more follow.
 With a denial or a fence voucher it can have the worker deny any
 well-formed request of its front's clients and, on the ingest listener,
 end any collector connection of its front with `FENCED`, either of which
-makes the collector exit. It holds no request or response key, so it cannot make
-up a request or forge any other answer. Only the admin server,
-behind the admin socket, changes the registry.
+makes the collector exit. It holds no request or response key, so it
+cannot make up a request or forge any other answer. Only the admin
+server, behind the admin socket, changes the registry.
 
 ### Compromised key holder
 
@@ -380,9 +390,9 @@ collide with one whose streams the logs still hold
 - A request authorized before its identity is revoked, or before its
   topic is disallowed or deleted, still runs under its voucher until the
   voucher expires: a search or a show within the search or show cap it
-  was authorized under, a head or an append until
-  `ingest.front.accepting.drain_timeout` past the end of its connection's
-  lifetime
+  was authorized under, a list's page within the show cap, a head or an
+  append until `ingest.front.accepting.drain_timeout` past the end of its
+  connection's lifetime
   ([spec/processes.md](spec/processes.md)).
 - A stub that is not redacted keeps the chaining values of the bytes it
   leaves out, in its log and in the backups and archive files that hold
