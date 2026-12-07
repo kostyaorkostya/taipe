@@ -351,10 +351,14 @@ request; beside that page, it still forges only the denials and
 fencings above. A front can make up a list request on a connection
 whose identity holds `list` and read, from the list voucher its ACL
 server answers, the page it carries, though the worker answers no such
-request. The invariants on vouchers hold for list vouchers too: a worker
-MACs an answer to a list only under a list voucher or a denial voucher
-that verifies under its group's voucher key, an id of a connection gets
-at most one of a voucher, a list voucher and a denial voucher, and no
-request of a connection whose lifetime has ended gets any of them. A
-list voucher expires within the show cap, so a page outlives a disallow
-or a revocation until then.
+request. On any connection, whether its identity holds `list` or not,
+a front learns whether that identity may read or search a topic id from
+the voucher or denial voucher its ACL server answers to a search or a
+show it makes up naming that id, each such request using up an id of
+the connection. The invariants on vouchers hold for list vouchers too:
+a worker MACs an answer to a list only under a list voucher or a
+denial voucher that verifies under its group's voucher key, an id of a
+connection gets at most one of a voucher, a list voucher and a denial
+voucher, and no request of a connection whose lifetime has ended gets
+any of them. A list voucher expires within the show cap, so a page
+outlives a disallow or a revocation until then.

@@ -190,10 +190,14 @@ whatever the front names, and the worker answers no denial that names a
 topic. It cannot forge or alter an acknowledgement, a head, `Corrupt`, a
 denial, a fencing, a hit, a doc, a list's page or the limits a client
 keeps, nor make a collector exit or stop sending a stream. It still
-reads every connection's traffic, and, for a connection whose identity
-holds `list`, the ids, names and capabilities of the topics that
-identity may use, from the list voucher of a list request it makes up
-and its ACL server answers. With an answer of those few it can make a
+reads every connection's traffic. For any connection, it learns whether
+its identity may read or search each topic id it names in a search or a
+show it makes up, from the voucher or denial voucher its ACL server
+answers, each such request using up an id of the connection; for a
+connection whose identity holds `list`, it also learns the ids,
+names and capabilities of the topics that identity may use, from the
+list voucher of a list request it makes up and its ACL server answers.
+With an answer of those few it can make a
 client send again or reconnect, or make the query CLI give up a request,
 as cutting the connection can. It can drop, delay and withhold
 requests, and pass a withheld one on until the end of its connection's
