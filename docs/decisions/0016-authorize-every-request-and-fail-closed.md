@@ -67,3 +67,18 @@ before it runs the request
 ([ADR 0034](0034-a-key-holder-per-group.md)), so a front can no longer
 name an identity, a topic or an access. A revocation no longer stops a
 request already vouched for, until its voucher expires.
+
+## Update, 2026-12-07
+
+A query request names its topic, and the front names it to its ACL server
+beside the connection id, method, id and hash. The ACL server authorizes
+`read` and `search` on that topic: it denies a topic the identity holds no
+allowance of with the capability, one the registry does not hold, and a
+deleted or archived one, all alike. The worker runs the request only if
+the topic the client named, under its MAC, is the voucher's, so a front
+that names another topic gets the request rejected
+([ADR 0040](0040-a-query-names-its-topic-by-id.md)). The query listener
+also serves `list`, which an identity holds apart from any topic, and the
+front sends a list request whole to its ACL server, which answers with a
+list voucher carrying the page. An identity that holds `write` holds
+nothing else, so no identity is accepted by both listeners.

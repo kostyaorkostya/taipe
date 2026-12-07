@@ -29,3 +29,15 @@ restore, archive and unarchive them
 ([ADR 0031](0031-backups-are-logical-and-restored-through-the-writers.md)).
 It is a Unix socket on the server host, like the admin socket, and no
 client of a network listener names either.
+
+## Update, 2026-12-07
+
+A client names the topic it reads: every query request names the one
+topic it runs on by its id, and an identity is allowed to read and search
+any number of topics, each with its own capabilities
+([ADR 0040](0040-a-query-names-its-topic-by-id.md)). Writing is
+unchanged: an identity writes to at most one topic, fixed when it is
+added, and an ingest request names no topic. The topic stays the unit of
+isolation: a request runs on one topic, and only on one its identity is
+allowed. Moving a reader to another topic is an allow, not a new
+identity; moving a collector still takes a new identity.

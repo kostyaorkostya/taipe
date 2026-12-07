@@ -308,3 +308,22 @@ the ingest worker and no key
 ([ADR 0031](0031-backups-are-logical-and-restored-through-the-writers.md),
 [ADR 0035](0035-the-backup-servers-channel-carries-no-key.md)): outside
 restore mode it is five processes when a backup server runs.
+
+## Update, 2026-12-07
+
+A query request names its topic by id, under the client's MAC, and the
+front names that topic to its ACL server. The voucher keeps its layout and
+names the topic the ACL server authorized; the worker runs a request only
+if the topic it decodes is the voucher's
+([ADR 0040](0040-a-query-names-its-topic-by-id.md)). The ACL server, alone,
+can therefore vouch for a query only on the topic its client named,
+even one the identity is not allowed, and for an append still on
+any topic.
+
+A list request goes whole to the ACL server, which builds the page from
+the registry and answers with a list voucher: the voucher's fields under
+a domain string of their own, then the page, under one tag. The worker
+checks it as any voucher, the client's MAC over the request's hash
+included, and answers with the page. The ACL server, alone, can thus also
+make up the page that answers a client's list request; it forges no
+other answer.
