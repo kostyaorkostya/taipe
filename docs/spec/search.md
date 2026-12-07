@@ -331,7 +331,8 @@ What it promises beyond the help text:
 
 - Every command takes the id of the topic it reads, in hex as the admin
   CLI prints it ([registry.md](registry.md#admin-cli)), and sends it in
-  its request. Every command it prints names the same topic.
+  its request. Every command it prints for the agent to run, outside its
+  `--help`, names the same topic.
 - Terms are written as for `grep`: positional arguments, `-e TERM` for one
   that starts with a dash, and everything after `--`. A term is never
   interpreted, so `error: ENOENT`, `/etc/hosts` and a lowercase `and` are
@@ -374,7 +375,8 @@ What it promises beyond the help text:
   handle as the agent typed it.
 - Every command the CLI prints is complete, and runs as printed where a
   shell finds the program by its name: the file name of the program the
-  agent ran, its `--config` if given, then the command's words, each
+  agent ran, its `--config` if given, `--topic` and the topic id in lower
+  case hex, then the command's words, each
   quoted for a POSIX shell. A word holding a control or reordering
   character is written as `$'…'` with that character's bytes as `\xHH`
   (`crates/taipe/src/shell.rs`), so a printed command is one line.

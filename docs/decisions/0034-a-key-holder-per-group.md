@@ -332,12 +332,12 @@ on `INVALID` only under the worker's MAC, which the worker gives only
 under a voucher or a denial voucher. Answering it `DENIED`, or having the
 front end the connection with `PROTOCOL`, would not refuse it as
 invalid; a voucher kind of its own would cost another structure and
-domain string for the same answer. The invariant that a worker MACs only `DENIED`
-under a denial voucher therefore now reads: under a denial voucher, a
-worker MACs `DENIED` to a search or a show that names the topic the
-denial voucher names and to a head or an append under one naming no
-topic, and `INVALID` to a search or a show whose topic field is not 16
-bytes under one naming no topic.
+domain string for the same answer. The invariant that a worker MACs only
+`DENIED` under a denial voucher therefore now reads: under a denial
+voucher, a worker MACs `DENIED` to a search or a show that names the
+topic the denial voucher names and to a head or an append under one
+naming no topic, and `INVALID` to a search or a show whose topic field
+is not 16 bytes under one naming no topic.
 
 The ACL server answers a list request with a list voucher that carries
 the page it builds from the registry; the worker checks it as any

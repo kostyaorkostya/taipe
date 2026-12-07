@@ -177,9 +177,12 @@ outcome unknown, and a client acts on no answer without its MAC but a
 few that leave the outcome unknown, such as busy
 ([spec/wire.md](spec/wire.md)). A compromised front therefore cannot make
 up a request or alter one, act as an identity that has not connected, or
-reach a topic or capability the identity lacks, and naming its ACL
-server another topic than its client named, or none when its client
-named one, gets it no answer the worker MACs. It cannot forge or alter
+reach a topic or capability the identity lacks. For a query, naming its
+ACL server another topic than its client named, or none when its client
+named one, gets it no answer the worker MACs; for a head or an append,
+the ACL server vouches only for the identity's write topic whatever the
+front names, and the worker answers no denial that names a topic. It
+cannot forge or alter
 an acknowledgement, a head, `Corrupt`, a denial, a fencing, a hit, a doc
 or the limits a client keeps, nor make a collector exit or stop sending
 a stream. It still reads every connection's traffic, and with an answer
