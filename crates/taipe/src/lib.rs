@@ -398,11 +398,11 @@ pub fn execute(
             })
         }
         Request::Topics { args, topics } => {
-            let listing = ListingTopics {
+            let asking = AskingList {
                 args,
                 topics: &topics,
             };
-            ask(dial, &listing, invocation).map(|page| {
+            ask(dial, &asking, invocation).map(|page| {
                 let next_command = page
                     .topics
                     .last()
@@ -576,12 +576,12 @@ impl Ask for Showing<'_> {
 
 /// A list of the topics the identity may use, and the command the agent
 /// gave for it.
-struct ListingTopics<'a> {
+struct AskingList<'a> {
     args: ListArgs,
     topics: &'a Topics,
 }
 
-impl Ask for ListingTopics<'_> {
+impl Ask for AskingList<'_> {
     type Answer = TopicPage;
 
     fn send(&self, client: &mut QueryClient) -> Result<u64, SendError> {
