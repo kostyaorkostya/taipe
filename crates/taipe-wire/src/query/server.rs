@@ -1,12 +1,13 @@
 use std::collections::VecDeque;
 
 use bytes::Bytes;
+use taipe_core::log::TopicId;
 use taipe_proto::query::v1::{
     self, QueryClientMessage, QueryServerMessage, query_client_message, query_request,
     query_response, query_server_message,
 };
 
-use super::{Error, Failure, Limits, Reason, Unauthenticated, Violation};
+use super::{Error, Failure, Limits, Reason, Unauthenticated, Violation, named_topic};
 use crate::auth::{Authenticated, MAC_LEN, Method, Sent};
 use crate::message::{Framed, MAX_MESSAGE, MessageReader, write_encoded, write_message};
 
@@ -47,11 +48,11 @@ enum Out {
     Authenticated(Authenticated),
 }
 
-/// A request read whose `Mac` is still to arrive, with its message unless
-/// it is of a method the server does not know.
+/// A request read whose `Mac` is still to arrive, with its message and the
+/// topic it names unless it is of a method the server does not know.
 struct Awaiting {
     id: u64,
-    held: Option<(Kind, Bytes)>,
+    held: Option<(Kind, Bytes, Option<TopicId>)>,
 }
 
 enum Kind {
@@ -59,10 +60,20 @@ enum Kind {
     Show,
 }
 
+/// A request read with its `Mac`, and the topic it names, `None` if its
+/// topic field is not 16 bytes.
 #[derive(Debug)]
 pub enum Request {
-    Search { sent: Sent, reply: Reply },
-    Show { sent: Sent, reply: Reply },
+    Search {
+        sent: Sent,
+        topic: Option<TopicId>,
+        reply: Reply,
+    },
+    Show {
+        sent: Sent,
+        topic: Option<TopicId>,
+        reply: Reply,
+    },
 }
 
 impl Request {
@@ -71,6 +82,15 @@ impl Request {
     pub fn sent(&self) -> &Sent {
         match self {
             Self::Search { sent, .. } | Self::Show { sent, .. } => sent,
+        }
+    }
+
+    /// Returns the topic it names, `None` if its topic field is not 16
+    /// bytes.
+    #[must_use]
+    pub fn topic(&self) -> Option<TopicId> {
+        match self {
+            Self::Search { topic, .. } | Self::Show { topic, .. } => *topic,
         }
     }
 }
@@ -259,7 +279,7 @@ impl QueryServer {
         };
         self.awaiting = Some(Awaiting {
             id,
-            held: kind.map(|kind| (kind, bytes)),
+            held: kind.map(|kind| (kind, bytes, named_topic(request))),
         });
         Ok(None)
     }
@@ -272,7 +292,7 @@ impl QueryServer {
             .awaiting
             .take()
             .expect("a MAC is read only after its request");
-        let Some((kind, bytes)) = held else {
+        let Some((kind, bytes, topic)) = held else {
             self.pending.push_back(Slot {
                 id,
                 answer: Some(Out::Plain(Failure::Unsupported)),
@@ -294,8 +314,8 @@ impl QueryServer {
         };
         let reply = Reply { id };
         Ok(Some(match kind {
-            Kind::Search => Request::Search { sent, reply },
-            Kind::Show => Request::Show { sent, reply },
+            Kind::Search => Request::Search { sent, topic, reply },
+            Kind::Show => Request::Show { sent, topic, reply },
         }))
     }
 

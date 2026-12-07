@@ -4,6 +4,7 @@
 //! the client.
 
 use prost::Message;
+use taipe_core::log::TopicId;
 use taipe_core::search::{Ambiguous, Input, Page, Shown};
 use taipe_proto::query::v1::{
     self, QueryClientMessage, QueryServerMessage, query_client_message, query_request,
@@ -11,7 +12,7 @@ use taipe_proto::query::v1::{
 };
 
 use super::convert::Wire;
-use super::{Failure, SearchArgs, ShowArgs};
+use super::{Failure, SearchArgs, ShowArgs, named_topic};
 use crate::auth::{
     Authenticated, CheckError, DenialVoucher, Forwarded, Method, Rejection, ResponseKey, WorkerKeys,
 };
@@ -71,8 +72,8 @@ impl Answer {
 }
 
 /// Checks `forwarded` at `now` as [`WorkerKeys::open`] does, and that it is
-/// the search its voucher names, and returns what it asks, or why it
-/// cannot run as asked, for the client to read.
+/// the search its voucher names, on the voucher's topic, and returns what
+/// it asks, or why it cannot run as asked, for the client to read.
 ///
 /// # Errors
 ///
@@ -85,11 +86,14 @@ pub fn open_search(
 ) -> Result<Result<SearchArgs, String>, CheckError> {
     let authorized = &forwarded.voucher.authorized;
     let messages = keys.open(forwarded, now, &|_| 1)?;
-    Ok(search(messages, authorized.method, authorized.id)?)
+    let (search, topic) = search(messages, authorized.method, authorized.id)?;
+    vouched(topic, authorized.topic)?;
+    Ok(search)
 }
 
 /// Checks `forwarded` at `now` as [`WorkerKeys::open`] does, and that it is
-/// the show its voucher names, and returns what it asks.
+/// the show its voucher names, on the voucher's topic, and returns what it
+/// asks.
 ///
 /// # Errors
 ///
@@ -102,7 +106,9 @@ pub fn open_show(
 ) -> Result<ShowArgs, CheckError> {
     let authorized = &forwarded.voucher.authorized;
     let messages = keys.open(forwarded, now, &|_| 1)?;
-    Ok(show(messages, authorized.method, authorized.id)?)
+    let (show, topic) = show(messages, authorized.method, authorized.id)?;
+    vouched(topic, authorized.topic)?;
+    Ok(show)
 }
 
 /// Checks `denied` as [`WorkerKeys::open_denied`] does, and that it is the
@@ -122,47 +128,64 @@ pub fn open_denied(keys: &WorkerKeys, denied: &Forwarded<DenialVoucher>) -> Resu
     }
 }
 
+/// Checks that the request names `topic`, the one its voucher names.
+fn vouched(named: Option<TopicId>, topic: TopicId) -> Result<(), Rejection> {
+    if named == Some(topic) {
+        Ok(())
+    } else {
+        Err(Rejection::Request)
+    }
+}
+
 /// Returns what the search `messages` hold asks, or why it cannot run as
-/// asked, if it is the search of `method` and `id`.
+/// asked, and the topic it names, if it is the search of `method` and `id`.
 fn search(
     messages: Vec<QueryClientMessage>,
     method: Method,
     id: u64,
-) -> Result<Result<SearchArgs, String>, Rejection> {
-    let Some(query_request::Body::Search(search)) = request(messages, Method::Search, method, id)
+) -> Result<(Result<SearchArgs, String>, Option<TopicId>), Rejection> {
+    let Some((query_request::Body::Search(search), topic)) =
+        request(messages, Method::Search, method, id)
     else {
         return Err(Rejection::Request);
     };
-    Ok(SearchArgs::from_wire(search))
+    Ok((SearchArgs::from_wire(search), topic))
 }
 
-/// Returns what the show `messages` hold asks, if it is the show of
-/// `method` and `id`.
-fn show(messages: Vec<QueryClientMessage>, method: Method, id: u64) -> Result<ShowArgs, Rejection> {
-    let Some(query_request::Body::Show(show)) = request(messages, Method::Show, method, id) else {
+/// Returns what the show `messages` hold asks, and the topic it names, if
+/// it is the show of `method` and `id`.
+fn show(
+    messages: Vec<QueryClientMessage>,
+    method: Method,
+    id: u64,
+) -> Result<(ShowArgs, Option<TopicId>), Rejection> {
+    let Some((query_request::Body::Show(show), topic)) =
+        request(messages, Method::Show, method, id)
+    else {
         return Err(Rejection::Request);
     };
-    Ok(ShowArgs::from_wire(show))
+    Ok((ShowArgs::from_wire(show), topic))
 }
 
 /// Returns the body of the request in `messages`, which hold at most one
-/// message, if it is a request of `asked` and the one of `method` and `id`
-/// that its voucher names.
+/// message, and the topic it names, if it is a request of `asked` and the
+/// one of `method` and `id` that its voucher names.
 fn request(
     messages: Vec<QueryClientMessage>,
     asked: Method,
     method: Method,
     id: u64,
-) -> Option<query_request::Body> {
+) -> Option<(query_request::Body, Option<TopicId>)> {
     let Some(query_client_message::Body::Request(request)) =
         messages.into_iter().next().and_then(|first| first.body)
     else {
         return None;
     };
+    let topic = named_topic(&request);
     let body = request.body?;
     let sent = match body {
         query_request::Body::Search(_) => Method::Search,
         query_request::Body::Show(_) => Method::Show,
     };
-    (sent == asked && method == asked && request.id == id).then_some(body)
+    (sent == asked && method == asked && request.id == id).then_some((body, topic))
 }

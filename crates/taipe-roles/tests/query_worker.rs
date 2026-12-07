@@ -170,7 +170,7 @@ fn sent(send: impl FnOnce(&mut QueryClient)) -> Sent {
     let mut server = QueryServer::new(limits);
     server.push(&bytes);
     let (request, reply) = match server.next_request().unwrap().unwrap() {
-        wire::Request::Search { sent, reply, .. } | wire::Request::Show { sent, reply } => {
+        wire::Request::Search { sent, reply, .. } | wire::Request::Show { sent, reply, .. } => {
             (sent, reply)
         }
     };
@@ -234,7 +234,7 @@ impl From<Searching> for Search {
     fn from(Searching { topic, query }: Searching) -> Self {
         let args = SearchArgs { query };
         let sent = sent(|client| {
-            client.search(&args).unwrap();
+            client.search(topic, &args).unwrap();
         });
         Search {
             forwarded: forwarded(sent, topic, u64::MAX),
@@ -260,7 +260,7 @@ impl From<Showing> for Show {
             from: showing.from,
         };
         let sent = sent(|client| {
-            client.show(&args).unwrap();
+            client.show(showing.topic, &args).unwrap();
         });
         Show {
             forwarded: forwarded(sent, showing.topic, u64::MAX),
@@ -525,6 +525,7 @@ fn raw_sent(body: query_request::Body, method: Method) -> Sent {
     let message = QueryClientMessage {
         body: Some(query_client_message::Body::Request(v1::QueryRequest {
             id: 0,
+            topic: Bytes::copy_from_slice(&TOPIC.0),
             body: Some(body),
         })),
     };
@@ -775,6 +776,51 @@ fn a_forwarded_request_that_fails_a_check_is_rejected_or_expired_and_reported_by
     let shown = worker.serving(&KEYS).show(show);
     let logged = log.take();
     assert!(matches!(shown, Err(Unchecked::Rejected)));
+    failed_a_check_at(&logged, "ERROR");
+}
+
+#[test]
+fn a_request_vouched_for_on_another_topic_than_it_names_is_rejected_and_reported_as_an_error() {
+    let mut readers = readers(STREAMS, true);
+    readers.insert(OTHER, MemoryLog::new(OTHER), None);
+    let mut worker = Worker::new(
+        &mut readers,
+        &PlainSeal,
+        std::sync::Arc::new(taipe_core::clock::SystemClock),
+    );
+    let entry = hit(&mut worker, "alpha5");
+    let args = SearchArgs {
+        query: search(&["alpha5"]).query,
+    };
+    let searched = sent(|client| {
+        client.search(TOPIC, &args).unwrap();
+    });
+    let log = Log::start();
+    let answered = worker.serving(&KEYS).search(
+        Search {
+            forwarded: forwarded(searched, OTHER, u64::MAX),
+        },
+        &Interrupt::NEVER,
+    );
+    let logged = log.take();
+    assert!(matches!(answered, Err(Unchecked::Rejected)));
+    failed_a_check_at(&logged, "ERROR");
+
+    let args = ShowArgs {
+        entry,
+        before: 0,
+        after: 0,
+        from: None,
+    };
+    let shown = sent(|client| {
+        client.show(OTHER, &args).unwrap();
+    });
+    let log = Log::start();
+    let answered = worker.serving(&KEYS).show(Show {
+        forwarded: forwarded(shown, TOPIC, u64::MAX),
+    });
+    let logged = log.take();
+    assert!(matches!(answered, Err(Unchecked::Rejected)));
     failed_a_check_at(&logged, "ERROR");
 }
 
@@ -2287,6 +2333,49 @@ fn an_edited_cursor_and_one_from_before_a_restart_are_stale() {
             Err(Failure::Stale(Some(Input::After)))
         );
     }
+}
+
+#[test]
+fn a_cursor_from_a_search_of_one_topic_is_stale_on_another() {
+    let mut readers = alpha_readers();
+    let mut other = MemoryLog::new(OTHER);
+    fill(
+        &mut other,
+        &[("a", &["alpha1", "alpha2", "alpha3", "alpha4", "alpha5"])],
+    );
+    let index = index_of(&other, Lsn::MAX);
+    readers.insert(OTHER, other, Some(index));
+    let seal = worker_seal(9, false);
+    let mut worker = Worker::new(
+        &mut readers,
+        &seal,
+        std::sync::Arc::new(taipe_core::clock::SystemClock),
+    );
+    let next = worker.search(alphas(None), &Interrupt::NEVER).unwrap().next;
+    let elsewhere = Searching {
+        topic: OTHER,
+        ..alphas(next.clone())
+    };
+    assert_eq!(
+        worker.search(elsewhere, &Interrupt::NEVER),
+        Err(Failure::Stale(Some(Input::After)))
+    );
+    let first = Searching {
+        topic: OTHER,
+        ..alphas(None)
+    };
+    assert_eq!(
+        worker.search(first, &Interrupt::NEVER).unwrap().hits.len(),
+        2
+    );
+    assert_eq!(
+        worker
+            .search(alphas(next), &Interrupt::NEVER)
+            .unwrap()
+            .hits
+            .len(),
+        2
+    );
 }
 
 #[test]

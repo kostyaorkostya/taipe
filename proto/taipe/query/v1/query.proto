@@ -32,6 +32,9 @@ message QueryRequest {
     // Needs the `read` capability.
     ShowRequest show = 3;
   }
+  // The id of the topic the request runs on, 16 bytes; docs/spec/wire.md
+  // "Query" states how the server answers another length.
+  bytes topic = 4;
 }
 
 // Authenticates the request, or the server's message, before it under the

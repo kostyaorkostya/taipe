@@ -12,6 +12,7 @@ use taipe_core::clock::{Clock as _, SystemClock};
 
 use taipe_client::testing::{self, Request, Server};
 use taipe_client::{ConnectError, Connection, Credential, Error};
+use taipe_core::log::TopicId;
 use taipe_core::registry::PublicKey;
 use taipe_core::search::{Page, Query};
 use taipe_wire::auth::ResponseKey;
@@ -19,6 +20,8 @@ use taipe_wire::message::write_encoded;
 use taipe_wire::noise::{HandshakeError, Lifetime, ServerKey};
 use taipe_wire::query::{self, Event, Failure, QueryServer, Reason, SearchArgs, SendError};
 use zeroize::Zeroizing;
+
+const TOPIC: TopicId = TopicId([6; 16]);
 
 const SERVER: [u8; 32] = [42; 32];
 const CLIENT: [u8; 32] = [7; 32];
@@ -41,7 +44,7 @@ fn credential(server_key: [u8; 32]) -> Credential {
 /// Answers a search for `page` with an empty page, any other with a failure
 /// naming its terms.
 fn answer(request: Request, queries: &mut QueryServer) {
-    let Request::Search { search, reply } = request else {
+    let Request::Search { search, reply, .. } = request else {
         panic!("only searches are sent");
     };
     let answer = if search.query.terms == ["page"] {
@@ -112,7 +115,7 @@ fn searches_in_turn_and_ends() {
     let mut connection = connected(answering);
     let deadline = SystemClock.now() + ANSWERED;
 
-    connection.client().search(&search("page")).unwrap();
+    connection.client().search(TOPIC, &search("page")).unwrap();
     let Some(Event::Search {
         id: 0,
         answer: Ok(page),
@@ -128,7 +131,7 @@ fn searches_in_turn_and_ends() {
         }
     );
 
-    connection.client().search(&search("other")).unwrap();
+    connection.client().search(TOPIC, &search("other")).unwrap();
     assert_eq!(
         connection.next_event(deadline).unwrap(),
         Some(Event::Search {
@@ -165,10 +168,10 @@ fn the_last_start_is_the_margin_before_the_end_of_the_lifetime_its_reply_carried
 fn a_connection_sends_no_more_requests_at_once_than_its_reply_allows() {
     let mut connection = connected(answering);
     for _ in 0..4 {
-        connection.client().search(&search("page")).unwrap();
+        connection.client().search(TOPIC, &search("page")).unwrap();
     }
     assert!(matches!(
-        connection.client().search(&search("page")),
+        connection.client().search(TOPIC, &search("page")),
         Err(SendError::NotReady)
     ));
 }
@@ -184,7 +187,7 @@ fn connects_over_tcp() {
         std::rc::Rc::new(taipe_core::clock::SystemClock),
     )
     .unwrap();
-    connection.client().search(&search("page")).unwrap();
+    connection.client().search(TOPIC, &search("page")).unwrap();
     assert!(matches!(
         connection.next_event(deadline).unwrap(),
         Some(Event::Search { answer: Ok(_), .. })
@@ -262,7 +265,7 @@ fn an_answer_that_does_not_come_expires_at_the_deadline() {
             Server::accept(stream, handshake).drain();
         }
     });
-    connection.client().search(&search("page")).unwrap();
+    connection.client().search(TOPIC, &search("page")).unwrap();
     let deadline = SystemClock.now() + UNANSWERED;
     assert!(matches!(
         connection.next_event(deadline),
@@ -313,7 +316,7 @@ fn refused<S: taipe_client::Stream>(
 ) {
     go.send(()).unwrap();
     closed.recv().unwrap();
-    connection.client().search(&search("page")).unwrap();
+    connection.client().search(TOPIC, &search("page")).unwrap();
     assert_eq!(
         connection.next_event(SystemClock.now() + ANSWERED).unwrap(),
         Some(Event::End(Reason::Busy {
@@ -377,7 +380,7 @@ fn a_response_without_its_mac_fails_the_connection() {
         let mut chunk = [0; 1024];
         while stream.read(&mut chunk).is_ok_and(|read| read > 0) {}
     });
-    connection.client().search(&search("page")).unwrap();
+    connection.client().search(TOPIC, &search("page")).unwrap();
     let error = connection
         .next_event(SystemClock.now() + ANSWERED)
         .unwrap_err();

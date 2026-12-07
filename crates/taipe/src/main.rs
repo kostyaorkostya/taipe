@@ -48,6 +48,7 @@ fn main() -> ExitCode {
             .config
             .as_ref()
             .map(|config| config.display().to_string()),
+        topic: parsed.topic,
     };
     let request = match parsed.command.request(SystemClock.wall(), &invocation) {
         Ok(request) => request,

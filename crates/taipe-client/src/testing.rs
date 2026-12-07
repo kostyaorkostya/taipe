@@ -32,14 +32,17 @@ fn voucher_key() -> VoucherKey {
     VoucherKey::new(Zeroizing::new([8; VoucherKey::LEN]))
 }
 
-/// A request a client sent, as the query worker reads it.
+/// A request a client sent, as the query worker reads it, with the topic
+/// it names.
 #[derive(Debug)]
 pub enum Request {
     Search {
+        topic: TopicId,
         search: Box<SearchArgs>,
         reply: Reply,
     },
     Show {
+        topic: TopicId,
         show: ShowArgs,
         reply: Reply,
     },
@@ -116,15 +119,16 @@ impl Reply {
 ///
 /// # Panics
 ///
-/// Panics if the request fails the worker's checks or is not one it can
-/// run as asked.
+/// Panics if the request names no topic, fails the worker's checks or is
+/// not one it can run as asked.
 #[must_use]
 pub fn open(request: query::Request) -> Request {
     let sent = request.sent();
+    let topic = request.topic().expect("a request naming a topic");
     let voucher = voucher_key().issue(Authorized {
         connection: CONNECTION,
         identity: IdentityId([0; 16]),
-        topic: TopicId([0; 16]),
+        topic,
         method: sent.method,
         id: sent.id,
         hash: sent.hash,
@@ -138,6 +142,7 @@ pub fn open(request: query::Request) -> Request {
                 .expect("a request its client sent")
                 .expect("a search the worker can run");
             Request::Search {
+                topic,
                 search: Box::new(search),
                 reply: Reply {
                     wire: reply,
@@ -146,10 +151,11 @@ pub fn open(request: query::Request) -> Request {
                 },
             }
         }
-        query::Request::Show { sent, reply } => {
+        query::Request::Show { sent, reply, .. } => {
             let show = query::open_show(&keys, &Forwarded::new(voucher, sent), 0)
                 .expect("a request its client sent");
             Request::Show {
+                topic,
                 show,
                 reply: Reply {
                     wire: reply,

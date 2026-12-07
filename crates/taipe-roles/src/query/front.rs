@@ -500,13 +500,13 @@ impl Front {
         expired: &CancelToken,
     ) {
         let (sent, reply, deadline, job): (_, _, _, fn(Forwarded, _) -> Job) = match request {
-            Request::Search { sent, reply } => (
+            Request::Search { sent, reply, .. } => (
                 sent,
                 reply,
                 read + self.config.search_budget,
                 |forwarded, sender| Job::Search(Search { forwarded }, sender),
             ),
-            Request::Show { sent, reply } => (
+            Request::Show { sent, reply, .. } => (
                 sent,
                 reply,
                 read + self.config.show_budget,

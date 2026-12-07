@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 
 use bytes::Bytes;
+use taipe_core::log::TopicId;
 use taipe_core::search::{Page, Shown};
 use taipe_proto::query::v1::{
     self, QueryClientMessage, QueryServerMessage, failure, query_client_message, query_request,
@@ -116,26 +117,28 @@ impl QueryClient {
         self.ended
     }
 
-    /// Asks for a page of what `search` names, and returns the request's id.
+    /// Asks for a page of what `search` names in `topic`, and returns the
+    /// request's id.
     ///
     /// # Errors
     ///
     /// Returns [`SendError::NotReady`] unless [`Self::can_send`], and
     /// [`SendError::TooLarge`] for a query past the core's caps that does not
     /// fit one message. Nothing is sent then.
-    pub fn search(&mut self, search: &SearchArgs) -> Result<u64, SendError> {
+    pub fn search(&mut self, topic: TopicId, search: &SearchArgs) -> Result<u64, SendError> {
         let body = query_request::Body::Search(search.to_wire());
-        self.request(body, Kind::Search)
+        self.request(topic, body, Kind::Search)
     }
 
-    /// Asks to be shown what `show` names, and returns the request's id.
+    /// Asks to be shown what `show` names in `topic`, and returns the
+    /// request's id.
     ///
     /// # Errors
     ///
     /// Returns [`SendError::NotReady`] unless [`Self::can_send`].
-    pub fn show(&mut self, show: &ShowArgs) -> Result<u64, SendError> {
+    pub fn show(&mut self, topic: TopicId, show: &ShowArgs) -> Result<u64, SendError> {
         let body = query_request::Body::Show(show.to_wire());
-        self.request(body, Kind::Show)
+        self.request(topic, body, Kind::Show)
     }
 
     /// Sends the client's `End`; the server answers what it read, then ends
@@ -178,7 +181,12 @@ impl QueryClient {
         }
     }
 
-    fn request(&mut self, body: query_request::Body, kind: Kind) -> Result<u64, SendError> {
+    fn request(
+        &mut self,
+        topic: TopicId,
+        body: query_request::Body,
+        kind: Kind,
+    ) -> Result<u64, SendError> {
         if !self.can_send() {
             return Err(SendError::NotReady);
         }
@@ -187,6 +195,7 @@ impl QueryClient {
             body: Some(query_client_message::Body::Request(v1::QueryRequest {
                 id,
                 body: Some(body),
+                topic: Bytes::copy_from_slice(&topic.0),
             })),
         };
         let start = self.out.len();

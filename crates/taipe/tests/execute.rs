@@ -16,7 +16,7 @@ use taipe::{Dial, Invocation, execute};
 use taipe_client::testing::{self, Request, Server};
 use taipe_client::{ConnectError, Connection, Credential};
 use taipe_core::index::{Kind, Printed, Timestamp};
-use taipe_core::log::Digest;
+use taipe_core::log::{Digest, TopicId};
 use taipe_core::registry::PublicKey;
 use taipe_core::search::{
     Candidate, Hit, Input, Page, SealedCursor, Shown, ShownDoc, ShownEntry, Snippet,
@@ -31,6 +31,8 @@ use taipe_wire::query::{self as wire, Failure, Limits, QueryServer, Reason, Sear
 use zeroize::Zeroizing;
 
 const SERVER: [u8; 32] = [42; 32];
+/// The topic every command names unless a test gives another.
+const TOPIC: &str = "00112233445566778899aabbccddeeff";
 
 /// What the server does on one connection.
 enum Script {
@@ -53,11 +55,11 @@ enum Script {
     Unknown,
 }
 
-/// What the server read.
+/// What the server read, each request with the topic it names.
 #[derive(Debug)]
 enum Seen {
-    Search(Box<SearchArgs>),
-    Show(ShowArgs),
+    Search(TopicId, Box<SearchArgs>),
+    Show(TopicId, ShowArgs),
     /// Whether the CLI still waited for the server's `End` after its own.
     Waited(bool),
 }
@@ -152,12 +154,19 @@ fn serve(mut stream: UnixStream, script: &Script, read: &Mutex<Vec<Seen>>) {
         return;
     }
     testing::serve(stream, &key, |request, queries| match (request, script) {
-        (Request::Search { search, reply }, Script::Search(answer)) => {
-            read.lock().unwrap().push(Seen::Search(search));
+        (
+            Request::Search {
+                topic,
+                search,
+                reply,
+            },
+            Script::Search(answer),
+        ) => {
+            read.lock().unwrap().push(Seen::Search(topic, search));
             reply.search(queries, answer.clone());
         }
-        (Request::Show { show, reply }, Script::Show(answer)) => {
-            read.lock().unwrap().push(Seen::Show(show));
+        (Request::Show { topic, show, reply }, Script::Show(answer)) => {
+            read.lock().unwrap().push(Seen::Show(topic, show));
             reply.show(queries, answer.clone());
         }
         (request, _) => panic!("unscripted {request:?}"),
@@ -275,10 +284,15 @@ fn watch(mut stream: UnixStream, answer: &Result<Page, Failure>, read: &Mutex<Ve
         queries.push(&plain);
         while let Some(request) = queries.next_request().unwrap() {
             let request = testing::open(request);
-            let Request::Search { search, reply } = request else {
+            let Request::Search {
+                topic,
+                search,
+                reply,
+            } = request
+            else {
                 panic!("unscripted {request:?}");
             };
-            read.lock().unwrap().push(Seen::Search(search));
+            read.lock().unwrap().push(Seen::Search(topic, search));
             reply.search(&mut queries, answer.clone());
             send(&mut queries, &mut transport, &mut stream).unwrap();
         }
@@ -314,22 +328,31 @@ struct Ran {
     err: String,
 }
 
+/// Runs the CLI with `args`, after `--topic` and [`TOPIC`] unless they
+/// start with `--topic`.
 fn run(fake: &mut Fake, args: &[&str]) -> Ran {
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    let invocation = Invocation {
-        program: "taipe".to_owned(),
-        config: None,
-    };
-    let request = parse("taipe", args)
+    let mut all = Vec::new();
+    if args.first() != Some(&"--topic") {
+        all.extend(["--topic", TOPIC]);
+    }
+    all.extend(args);
+    let request = parse("taipe", &all)
         .map_err(|exit| exit.output)
         .and_then(|parsed| {
+            let invocation = Invocation {
+                program: "taipe".to_owned(),
+                config: None,
+                topic: parsed.topic,
+            };
             parsed
                 .command
                 .request(now(), &invocation)
+                .map(|request| (request, invocation))
                 .map_err(|usage| usage.to_string())
         });
     let code = match request {
-        Ok(request) => execute(request, &invocation, fake, &mut out, &mut err),
+        Ok((request, invocation)) => execute(request, &invocation, fake, &mut out, &mut err),
         Err(text) => {
             err.extend_from_slice(text.as_bytes());
             ExitCode::from(2)
@@ -391,9 +414,11 @@ fn a_search_prints_its_hits_and_the_command_for_the_next_page() {
         .expect("a next page");
     let words: Vec<&str> = next.split(' ').collect();
     assert_eq!(
-        words[..9],
+        words[..11],
         [
             "taipe",
+            "--topic",
+            TOPIC,
             "search",
             "-e",
             "refused",
@@ -404,18 +429,75 @@ fn a_search_prints_its_hits_and_the_command_for_the_next_page() {
             "--cursor"
         ]
     );
-    assert_eq!(words.len(), 10);
+    assert_eq!(words.len(), 12);
 
     let second = run(&mut fake, &words[1..]);
     assert_eq!(second.code, ExitCode::SUCCESS, "{}", second.err);
     assert!(!second.out.contains("-- next"));
     let read = fake.read();
-    let [Seen::Search(first), Seen::Search(second)] = &read[..] else {
+    let [Seen::Search(_, first), Seen::Search(_, second)] = &read[..] else {
         panic!("{read:?}");
     };
     assert_eq!(second.query.after, Some(cursor()));
     assert!(first.query.filter.time.is_some());
     assert_eq!(second.query.filter.time, None);
+}
+
+#[test]
+fn each_request_names_the_topic_given_and_each_command_printed_names_it_too() {
+    let given = "FFEEDDCCBBAA99887766554433221100";
+    let shown = Shown {
+        entries: vec![ShownEntry {
+            reference: Printed(reference(4)),
+            named: true,
+            redacted: false,
+            docs: Vec::new(),
+            more: None,
+        }],
+        more_before: false,
+        more_after: false,
+    };
+    let mut fake = Fake::new([
+        Script::Search(Ok(page(vec![hit(4, "refused")], Some(cursor())))),
+        Script::Show(Ok(shown)),
+    ]);
+    let searched = run(&mut fake, &["--topic", given, "search", "refused"]);
+    assert_eq!(searched.code, ExitCode::SUCCESS, "{}", searched.err);
+    let next = searched
+        .out
+        .lines()
+        .find_map(|line| line.strip_prefix("-- next: "))
+        .expect("a next page");
+    assert!(
+        next.starts_with("taipe --topic ffeeddccbbaa99887766554433221100 search "),
+        "{next}"
+    );
+    let shown = run(&mut fake, &["--topic", given, "show", &reference(4)]);
+    assert_eq!(shown.code, ExitCode::SUCCESS, "{}", shown.err);
+    let topic = TopicId([
+        0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
+        0x00,
+    ]);
+    let read = fake.read();
+    let [Seen::Search(searched, _), Seen::Show(shown, _)] = &read[..] else {
+        panic!("{read:?}");
+    };
+    assert_eq!((*searched, *shown), (topic, topic));
+}
+
+#[test]
+fn a_command_without_a_topic_or_with_one_that_is_no_topic_id_is_refused() {
+    let mut fake = Fake::new([]);
+    let missing = taipe::args::parse("taipe", &["search", "refused"]).unwrap_err();
+    assert!(missing.status.is_err());
+    assert!(missing.output.contains("--topic"), "{}", missing.output);
+    let short = run(&mut fake, &["--topic", "0011", "search", "refused"]);
+    assert_eq!(short.code, ExitCode::from(2));
+    assert!(
+        short.err.contains("`0011` is not a topic id"),
+        "{}",
+        short.err
+    );
 }
 
 #[test]
@@ -510,7 +592,7 @@ fn the_cli_waits_for_the_servers_end_after_sending_its_own() {
     let ran = run(&mut fake, &["search", "watched"]);
     assert_eq!(ran.code, ExitCode::SUCCESS, "{}", ran.err);
     assert!(
-        matches!(fake.read()[..], [Seen::Search(_), Seen::Waited(true)]),
+        matches!(fake.read()[..], [Seen::Search(_, _), Seen::Waited(true)]),
         "{:?}",
         fake.read()
     );
@@ -681,7 +763,7 @@ fn a_cursor_another_search_gave_is_sent_and_refused_by_the_server_as_stale() {
         ran.err
     );
     let read = fake.read();
-    let [Seen::Search(sent)] = &read[..] else {
+    let [Seen::Search(_, sent)] = &read[..] else {
         panic!("{read:?}");
     };
     assert_eq!(sent.query.after, Some(cursor()));
@@ -811,7 +893,7 @@ fn show_prints_the_named_entry_among_its_neighbours() {
     assert!(ran.out.contains(&format!("> {named}")), "{}", ran.out);
     assert!(ran.out.contains("        named"));
     let read = fake.read();
-    let [Seen::Show(show)] = &read[..] else {
+    let [Seen::Show(_, show)] = &read[..] else {
         panic!("{read:?}");
     };
     assert_eq!(
@@ -951,7 +1033,7 @@ fn a_refused_session_is_named_by_its_prefix_in_lower_case() {
             refused(Some(input), &words),
             format!(
                 "no session starts with `{named}`; an index being rebuilt may not hold it yet. \
-                 List sessions with: taipe sessions\n"
+                 List sessions with: taipe --topic 00112233445566778899aabbccddeeff sessions\n"
             )
         );
     }
@@ -972,9 +1054,13 @@ fn session_candidate(handle: &str, text: &str, len: u64, opens_cursor: bool) -> 
 
 /// Returns the words of `command`, a line the CLI printed, but its program
 /// and any note after it.
+/// Returns the words of `command` after the program and its topic, which
+/// is [`TOPIC`].
 fn words_of(command: &str) -> Vec<&str> {
     let command = command.split("  #").next().unwrap();
-    command.split(' ').skip(1).collect()
+    let words: Vec<&str> = command.split(' ').skip(1).collect();
+    assert_eq!(words[..2], ["--topic", TOPIC], "{command}");
+    words[2..].to_vec()
 }
 
 #[test]
@@ -1003,7 +1089,7 @@ fn an_ambiguous_session_offers_the_agents_command_with_each_session_in_its_place
     assert_eq!(ran.out, "");
     let command = |handle| {
         format!(
-            "taipe search -e refused --order relevance --session aa --not-session {handle} \
+            "taipe --topic 00112233445566778899aabbccddeeff search -e refused --order relevance --session aa --not-session {handle} \
              --limit 20 --since 7d"
         )
     };
@@ -1031,7 +1117,7 @@ fn an_ambiguous_session_offers_the_agents_command_with_each_session_in_its_place
     let mut fake = Fake::new([Script::Search(Ok(page(Vec::new(), None)))]);
     assert_eq!(run(&mut fake, &words_of(&first)).code, ExitCode::SUCCESS);
     let read = fake.read();
-    let [Seen::Search(sent)] = &read[..] else {
+    let [Seen::Search(_, sent)] = &read[..] else {
         panic!("{read:?}");
     };
     let filter = &sent.query.filter;
@@ -1051,7 +1137,9 @@ fn an_ambiguous_session_under_the_session_command_offers_that_command() {
     let ran = run(&mut fake, &["session", "0d", "--kind", "prompt"]);
     assert_eq!(
         ran.err.lines().nth(1),
-        Some("taipe session 0d54d8fc --kind prompt --limit 20"),
+        Some(
+            "taipe --topic 00112233445566778899aabbccddeeff session 0d54d8fc --kind prompt --limit 20"
+        ),
         "{}",
         ran.err
     );
@@ -1084,11 +1172,11 @@ fn on_a_later_page_only_the_session_the_cursor_opens_with_keeps_it() {
         commands,
         [
             format!(
-                "taipe search -e refused --order relevance --session 0d54d8fc --limit 20 \
+                "taipe --topic 00112233445566778899aabbccddeeff search -e refused --order relevance --session 0d54d8fc --limit 20 \
                  --cursor {token}"
             ),
             format!(
-                "taipe search -e refused --order relevance --session 0d54d8fd --limit 20{note}"
+                "taipe --topic 00112233445566778899aabbccddeeff search -e refused --order relevance --session 0d54d8fd --limit 20{note}"
             ),
         ]
     );
@@ -1099,7 +1187,7 @@ fn on_a_later_page_only_the_session_the_cursor_opens_with_keeps_it() {
         ExitCode::SUCCESS
     );
     let read = fake.read();
-    let [Seen::Search(sent)] = &read[..] else {
+    let [Seen::Search(_, sent)] = &read[..] else {
         panic!("{read:?}");
     };
     assert_eq!(sent.query.after, Some(cursor()));
@@ -1116,8 +1204,12 @@ fn on_a_later_page_only_the_session_the_cursor_opens_with_keeps_it() {
     assert_eq!(
         commands,
         [
-            format!("taipe session 0d54d8fc --limit 20 --cursor {token}"),
-            format!("taipe session 0d54d8fd --limit 20{note}"),
+            format!(
+                "taipe --topic 00112233445566778899aabbccddeeff session 0d54d8fc --limit 20 --cursor {token}"
+            ),
+            format!(
+                "taipe --topic 00112233445566778899aabbccddeeff session 0d54d8fd --limit 20{note}"
+            ),
         ]
     );
 }
@@ -1127,13 +1219,16 @@ fn a_stale_cursor_ends_with_its_first_page_and_the_note_on_its_time_range() {
     for (args, first) in [
         (
             &["session", "0D54", "--kind", "prompt", "--limit", "5"][..],
-            "taipe session 0D54 --kind prompt --limit 5",
+            "taipe --topic 00112233445566778899aabbccddeeff session 0D54 --kind prompt --limit 5",
         ),
         (
             &["search", "refused"],
-            "taipe search -e refused --order relevance --limit 20",
+            "taipe --topic 00112233445566778899aabbccddeeff search -e refused --order relevance --limit 20",
         ),
-        (&["sessions"], "taipe sessions --limit 20"),
+        (
+            &["sessions"],
+            "taipe --topic 00112233445566778899aabbccddeeff sessions --limit 20",
+        ),
     ] {
         let mut fake = Fake::new([
             Script::Search(Err(Failure::Stale(Some(Input::After)))),
@@ -1152,7 +1247,7 @@ fn a_stale_cursor_ends_with_its_first_page_and_the_note_on_its_time_range() {
         );
         assert_eq!(run(&mut fake, &words_of(first)).code, ExitCode::SUCCESS);
         let read = fake.read();
-        let [Seen::Search(stale), Seen::Search(fresh)] = &read[..] else {
+        let [Seen::Search(_, stale), Seen::Search(_, fresh)] = &read[..] else {
             panic!("{read:?}");
         };
         assert_eq!(
@@ -1199,19 +1294,22 @@ fn an_ambiguous_reference_offers_show_with_each_entry_and_its_context() {
     assert_eq!(
         ran.err,
         "`zyxwvuts` starts more than one entry; each command below has one in its place:\n\
-         taipe show zyxwvutsr -B 2 -A 1 -C 5\n\
+         taipe --topic 00112233445566778899aabbccddeeff show zyxwvutsr -B 2 -A 1 -C 5\n\
          \x20   tool_call Bash · 0d54d8fc · 2023-11-14 22:13Z\n\
          \x20       ls\n\
          \x20       \\u{1b}[31mred…\n\
-         taipe show zyxwvutsq -B 2 -A 1 -C 5\n\
+         taipe --topic 00112233445566778899aabbccddeeff show zyxwvutsq -B 2 -A 1 -C 5\n\
          \x20   tool_call · 0d54d8fc · 2023-11-14 22:13Z\n\
          \x20       ls\n\
          \x20       \\u{1b}[31mred…\n\
          more entries start with `zyxwvuts`; give a longer prefix\n"
     );
-    run(&mut fake, &words_of("taipe show zyxwvutsr -B 2 -A 1 -C 5"));
+    run(
+        &mut fake,
+        &words_of("taipe --topic 00112233445566778899aabbccddeeff show zyxwvutsr -B 2 -A 1 -C 5"),
+    );
     let read = fake.read();
-    let [_, Seen::Show(sent)] = &read[..] else {
+    let [_, Seen::Show(_, sent)] = &read[..] else {
         panic!("{read:?}");
     };
     assert_eq!(
@@ -1316,7 +1414,7 @@ fn under_json_a_stale_value_names_the_input_as_sent_and_commands_keep_json() {
             "refused": "stale",
             "input": "0d5",
             "message": "no session starts with `0d5`; an index being rebuilt may not hold it \
-                        yet. List sessions with: taipe sessions --json",
+                        yet. List sessions with: taipe --topic 00112233445566778899aabbccddeeff sessions --json",
         })
     );
 
@@ -1330,7 +1428,7 @@ fn under_json_a_stale_value_names_the_input_as_sent_and_commands_keep_json() {
     assert_eq!(value["input"], token);
     assert!(
         value["message"].as_str().unwrap().contains(
-            "taipe search -e refused --order relevance --limit 20 --json  # the first page's"
+            "taipe --topic 00112233445566778899aabbccddeeff search -e refused --order relevance --limit 20 --json  # the first page's"
         ),
         "{value}"
     );
@@ -1363,7 +1461,7 @@ fn under_json_an_ambiguous_session_gives_each_candidate_as_a_record_with_its_com
     let ran = run(&mut fake, &words);
     let command = |handle| {
         format!(
-            "taipe search -e refused --order relevance --not-session {handle} --limit 20 --json \
+            "taipe --topic 00112233445566778899aabbccddeeff search -e refused --order relevance --not-session {handle} --limit 20 --json \
              --since 7d"
         )
     };
@@ -1432,8 +1530,8 @@ fn under_json_an_ambiguous_value_on_a_later_page_offers_the_commands_text_offers
     assert_eq!(
         commands,
         [
-            format!("taipe session 0d54d8fc --limit 20 --json --cursor {token}"),
-            "taipe session 0d54d8fd --limit 20 --json  # the first page's --since and \
+            format!("taipe --topic 00112233445566778899aabbccddeeff session 0d54d8fc --limit 20 --json --cursor {token}"),
+            "taipe --topic 00112233445566778899aabbccddeeff session 0d54d8fd --limit 20 --json  # the first page's --since and \
              --until, if it had any, are not carried"
                 .to_owned(),
         ]
@@ -1466,7 +1564,7 @@ fn under_json_an_ambiguous_reference_gives_each_entry_as_a_hit_with_its_command(
             "tool": "Bash",
             "session": "0d54d8fc",
             "text": "ls",
-            "command": "taipe show zyxwvutsr -B 2 --json",
+            "command": "taipe --topic 00112233445566778899aabbccddeeff show zyxwvutsr -B 2 --json",
         }])
     );
 }
@@ -1479,22 +1577,22 @@ fn under_json_a_command_line_refused_stays_text_on_standard_error() {
     assert_eq!(ran.out, "");
     assert_eq!(
         ran.err,
-        "`0d54d8fc` is not an entry reference; to list it as a session: taipe session 0d54d8fc \
+        "`0d54d8fc` is not an entry reference; to list it as a session: taipe --topic 00112233445566778899aabbccddeeff session 0d54d8fc \
          --json"
     );
     for (value, said) in [
         (
             "zyxw",
-            "`zyxw` is not a session handle; to show it as an entry reference: taipe show zyxw \
+            "`zyxw` is not a session handle; to show it as an entry reference: taipe --topic 00112233445566778899aabbccddeeff show zyxw \
              --json",
         ),
         (
             "5f0e1c2a-8b3d",
-            "`5f0e1c2a-8b3d` is not a session handle; list sessions with: taipe sessions --json",
+            "`5f0e1c2a-8b3d` is not a session handle; list sessions with: taipe --topic 00112233445566778899aabbccddeeff sessions --json",
         ),
         (
             "",
-            "a session prefix cannot be empty; list sessions with: taipe sessions --json",
+            "a session prefix cannot be empty; list sessions with: taipe --topic 00112233445566778899aabbccddeeff sessions --json",
         ),
     ] {
         for flag in ["--session", "--not-session"] {

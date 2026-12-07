@@ -434,7 +434,22 @@ impl Collector {
 /// Connects as [`taipe::TcpDial`] does, but waits a second at most for each
 /// handshake: a hello from an identity the query ACL server has not loaded
 /// yet goes unanswered, and the next one is answered once it has.
-pub struct Polling(pub taipe::TcpDial);
+pub struct Polling {
+    pub dial: taipe::TcpDial,
+    /// The id of the topic its identity reads, which each command names.
+    pub topic: String,
+}
+
+impl Polling {
+    /// Returns a dial as `dial`, whose credential, as `identity issue`
+    /// printed it, is at `credential`.
+    pub fn new(dial: taipe::TcpDial, credential: &Path) -> Self {
+        let issued: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(credential).unwrap()).unwrap();
+        let topic = issued["identity"]["topic"].as_str().unwrap().to_owned();
+        Self { dial, topic }
+    }
+}
 
 impl taipe::Dial for Polling {
     type Stream = std::net::TcpStream;
@@ -443,8 +458,8 @@ impl taipe::Dial for Polling {
         &mut self,
         deadline: Instant,
     ) -> Result<taipe_client::Connection<std::net::TcpStream>, taipe_client::ConnectError> {
-        self.0
-            .dial(deadline.min(self.0.clock().now() + HANDSHAKE_WAIT))
+        self.dial
+            .dial(deadline.min(self.dial.clock().now() + HANDSHAKE_WAIT))
     }
 
     fn wait(&mut self, wait: std::time::Duration) {
@@ -452,24 +467,31 @@ impl taipe::Dial for Polling {
     }
 
     fn server(&self) -> &str {
-        self.0.server()
+        self.dial.server()
     }
 
     fn clock(&self) -> &dyn taipe_core::clock::Clock {
-        self.0.clock()
+        self.dial.clock()
     }
 }
 
-/// Runs the query CLI with `args` and returns whether it succeeded, with
-/// what it printed.
+/// Runs the query CLI with `args`, after `--topic` and the topic of
+/// `dial`'s identity unless they start with `--topic`, and returns whether
+/// it succeeded, with what it printed.
 pub fn query_cli(dial: &mut Polling, args: &[&str]) -> (bool, String, String) {
     let (mut out, mut err) = (Vec::new(), Vec::new());
+    let mut all = Vec::new();
+    if args.first() != Some(&"--topic") {
+        all.extend(["--topic", dial.topic.as_str()]);
+    }
+    all.extend(args);
+    let parsed = taipe::args::parse("taipe", &all).unwrap();
     let invocation = taipe::Invocation {
         program: "taipe".to_owned(),
         config: None,
+        topic: parsed.topic,
     };
-    let request = taipe::args::parse("taipe", args)
-        .unwrap()
+    let request = parsed
         .command
         .request(jiff::Timestamp::now(), &invocation)
         .unwrap();

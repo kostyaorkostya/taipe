@@ -26,6 +26,8 @@ use support::{
     CONNECTION, connection_keys, request_key, response_key, root, voucher_key, worker_keys,
 };
 
+const TOPIC: TopicId = TopicId([6; 16]);
+
 const LIMITS: Limits = Limits { max_in_flight: 4 };
 
 /// What answers one request as its worker does: its reply, and the id and
@@ -61,7 +63,7 @@ fn forwarded(sent: &Sent) -> Forwarded {
     let voucher = voucher_key().issue(Authorized {
         connection: CONNECTION,
         identity: IdentityId([5; 16]),
-        topic: TopicId([6; 16]),
+        topic: TOPIC,
         method: sent.method,
         id: sent.id,
         hash: sent.hash,
@@ -218,7 +220,7 @@ fn shown_doc(text: &str) -> ShownDoc {
 #[test]
 fn a_search_arrives_as_sent_and_its_page_comes_back() {
     let (mut client, mut server) = connected();
-    let id = client.search(&args(full_query())).unwrap();
+    let id = client.search(TOPIC, &args(full_query())).unwrap();
     let (mut requests, _) = pump(&mut client, &mut server);
     let request = requests.pop().unwrap();
     assert_eq!(
@@ -243,7 +245,7 @@ fn a_search_arrives_as_sent_and_its_page_comes_back() {
 #[test]
 fn a_cursor_passes_back_as_the_server_made_it() {
     let (mut client, mut server) = connected();
-    client.search(&args(Query::default())).unwrap();
+    client.search(TOPIC, &args(Query::default())).unwrap();
     let (mut requests, _) = pump(&mut client, &mut server);
     let request = requests.pop().unwrap();
     let answered = page(Vec::new());
@@ -257,12 +259,15 @@ fn a_cursor_passes_back_as_the_server_made_it() {
     };
 
     client
-        .search(&SearchArgs {
-            query: Query {
-                after: next,
-                ..Query::default()
+        .search(
+            TOPIC,
+            &SearchArgs {
+                query: Query {
+                    after: next,
+                    ..Query::default()
+                },
             },
-        })
+        )
         .unwrap();
     let (mut requests, _) = pump(&mut client, &mut server);
     assert_eq!(
@@ -282,7 +287,7 @@ fn unset_time_ends_read_as_unset() {
         },
         ..Query::default()
     };
-    client.search(&args(query.clone())).unwrap();
+    client.search(TOPIC, &args(query.clone())).unwrap();
     let (requests, _) = pump(&mut client, &mut server);
     let [request @ Request::Search { .. }] = &requests[..] else {
         panic!("no search");
@@ -299,7 +304,7 @@ fn a_show_arrives_as_sent_and_what_it_shows_comes_back() {
         after: 3,
         from: Some(TextPosition { doc: 1, offset: 6 }),
     };
-    let id = client.show(&args).unwrap();
+    let id = client.show(TOPIC, &args).unwrap();
     let (mut requests, _) = pump(&mut client, &mut server);
     let request = requests.pop().unwrap();
     assert_eq!(show_of(&request), args);
@@ -348,7 +353,7 @@ fn a_refusal_comes_back_with_the_input_it_names_and_its_candidates() {
         }),
     ] {
         let (mut client, mut server) = connected();
-        let id = client.search(&args(full_query())).unwrap();
+        let id = client.search(TOPIC, &args(full_query())).unwrap();
         let (mut requests, _) = pump(&mut client, &mut server);
         answering(requests.pop().unwrap()).give(&mut server, answer.clone());
         let failure = match answer {
@@ -369,14 +374,17 @@ fn a_refusal_comes_back_with_the_input_it_names_and_its_candidates() {
 #[test]
 fn answers_leave_in_the_order_of_their_requests() {
     let (mut client, mut server) = connected();
-    let first = client.search(&args(full_query())).unwrap();
+    let first = client.search(TOPIC, &args(full_query())).unwrap();
     let second = client
-        .show(&ShowArgs {
-            entry: "zyx".to_owned(),
-            before: 0,
-            after: 0,
-            from: None,
-        })
+        .show(
+            TOPIC,
+            &ShowArgs {
+                entry: "zyx".to_owned(),
+                before: 0,
+                after: 0,
+                from: None,
+            },
+        )
         .unwrap();
     let (mut requests, _) = pump(&mut client, &mut server);
     let Some(show @ Request::Show { .. }) = requests.pop() else {
@@ -406,7 +414,7 @@ fn answers_leave_in_the_order_of_their_requests() {
 fn raw_search(id: u64, edit: impl FnOnce(&mut v1::SearchRequest)) -> QueryClientMessage {
     let mut client = QueryClient::new(LIMITS, connection_keys());
     let mut search = {
-        client.search(&args(full_query())).unwrap();
+        client.search(TOPIC, &args(full_query())).unwrap();
         let mut bytes = Vec::new();
         client.drain_output(&mut bytes);
         let mut reader = MessageReader::new();
@@ -425,6 +433,7 @@ fn raw_search(id: u64, edit: impl FnOnce(&mut v1::SearchRequest)) -> QueryClient
     QueryClientMessage {
         body: Some(query_client_message::Body::Request(v1::QueryRequest {
             id,
+            topic: Bytes::copy_from_slice(&TOPIC.0),
             body: Some(query_request::Body::Search(search)),
         })),
     }
@@ -592,6 +601,7 @@ fn a_request_of_an_unknown_kind_is_unsupported_in_its_turn_after_its_mac() {
     let unknown = QueryClientMessage {
         body: Some(query_client_message::Body::Request(v1::QueryRequest {
             id: 0,
+            topic: Bytes::copy_from_slice(&TOPIC.0),
             body: None,
         })),
     };
@@ -666,6 +676,7 @@ fn a_show_without_an_entry_reaches_its_worker_with_an_empty_reference() {
     let no_entry = QueryClientMessage {
         body: Some(query_client_message::Body::Request(v1::QueryRequest {
             id: 0,
+            topic: Bytes::copy_from_slice(&TOPIC.0),
             body: Some(query_request::Body::Show(v1::ShowRequest::default())),
         })),
     };
@@ -703,7 +714,7 @@ fn the_server_reads_no_request_past_the_cap_until_it_answers_one() {
 #[test]
 fn a_finished_client_gets_its_answers_then_the_end() {
     let (mut client, mut server) = connected();
-    let id = client.search(&args(full_query())).unwrap();
+    let id = client.search(TOPIC, &args(full_query())).unwrap();
     client.finish();
     let (mut requests, _) = pump(&mut client, &mut server);
     let request = requests.pop().unwrap();
@@ -735,11 +746,11 @@ fn the_server_sends_nothing_before_the_first_request() {
 fn the_client_sends_no_more_requests_at_once_than_its_limits_allow() {
     let mut client = QueryClient::new(Limits { max_in_flight: 2 }, connection_keys());
     for _ in 0..2 {
-        client.search(&args(full_query())).unwrap();
+        client.search(TOPIC, &args(full_query())).unwrap();
     }
     assert!(!client.can_send());
     assert!(matches!(
-        client.search(&args(full_query())),
+        client.search(TOPIC, &args(full_query())),
         Err(SendError::NotReady)
     ));
 }
@@ -747,7 +758,7 @@ fn the_client_sends_no_more_requests_at_once_than_its_limits_allow() {
 #[test]
 fn an_answer_past_the_message_cap_is_not_authenticated() {
     let (mut client, mut server) = connected();
-    client.search(&args(full_query())).unwrap();
+    client.search(TOPIC, &args(full_query())).unwrap();
     let (mut requests, _) = pump(&mut client, &mut server);
     let huge = "x".repeat(MAX_MESSAGE);
     let answer = Answer::Search(page(vec![hit(&huge, "s", 0)]));
@@ -781,7 +792,7 @@ fn page_with_next(client: &mut QueryClient, next: &'static [u8]) -> Vec<u8> {
 #[test]
 fn the_client_keeps_a_cursor_it_cannot_read() {
     let (mut client, _) = connected();
-    client.search(&args(full_query())).unwrap();
+    client.search(TOPIC, &args(full_query())).unwrap();
     let page = page_with_next(&mut client, b"junk");
     client.push(&page);
     let Some(Event::Search {
@@ -796,7 +807,7 @@ fn the_client_keeps_a_cursor_it_cannot_read() {
 #[test]
 fn the_client_refuses_a_cursor_past_its_cap() {
     let (mut client, _) = connected();
-    client.search(&args(full_query())).unwrap();
+    client.search(TOPIC, &args(full_query())).unwrap();
     let page = page_with_next(&mut client, &[0; MAX_CURSOR + 1]);
     client.push(&page);
     assert!(matches!(
@@ -822,7 +833,7 @@ fn the_largest_query_and_page_each_fit_one_message() {
         ..full_query()
     };
     let (mut client, mut server) = connected();
-    client.search(&args(largest.clone())).unwrap();
+    client.search(TOPIC, &args(largest.clone())).unwrap();
     let (mut requests, _) = pump(&mut client, &mut server);
     let request = requests.pop().unwrap();
     assert_eq!(search_of(&request).query, largest);
@@ -838,7 +849,7 @@ fn the_largest_query_and_page_each_fit_one_message() {
     assert!(len <= MAX_MESSAGE, "{len}");
 
     let (mut client, mut server) = connected();
-    client.search(&args(largest)).unwrap();
+    client.search(TOPIC, &args(largest)).unwrap();
     let (mut requests, _) = pump(&mut client, &mut server);
     let candidate = Candidate {
         handle: Printed("k".repeat(RefPrefix::MAX_LETTERS)),
@@ -914,6 +925,7 @@ fn show_message() -> QueryClientMessage {
     QueryClientMessage {
         body: Some(query_client_message::Body::Request(v1::QueryRequest {
             id: 0,
+            topic: Bytes::copy_from_slice(&TOPIC.0),
             body: Some(query_request::Body::Show(v1::ShowRequest::default())),
         })),
     }
@@ -924,6 +936,7 @@ fn a_worker_rejects_bytes_that_are_not_one_request_it_knows() {
     let no_body = QueryClientMessage {
         body: Some(query_client_message::Body::Request(v1::QueryRequest {
             id: 0,
+            topic: Bytes::copy_from_slice(&TOPIC.0),
             body: None,
         })),
     };
@@ -951,9 +964,9 @@ fn a_worker_rejects_bytes_that_are_not_one_request_it_knows() {
 fn a_request_left_unanswered_ends_the_connection_after_those_before_it_unanswered_with_those_after()
 {
     let (mut client, mut server) = connected();
-    let first = client.search(&args(full_query())).unwrap();
-    client.show(&show_args_of(1)).unwrap();
-    client.search(&args(full_query())).unwrap();
+    let first = client.search(TOPIC, &args(full_query())).unwrap();
+    client.show(TOPIC, &show_args_of(1)).unwrap();
+    client.search(TOPIC, &args(full_query())).unwrap();
     let (requests, _) = pump(&mut client, &mut server);
     let [
         r1 @ Request::Search { .. },
@@ -978,7 +991,7 @@ fn a_request_left_unanswered_ends_the_connection_after_those_before_it_unanswere
         ]
     );
     let (mut client, mut server) = connected();
-    client.search(&args(full_query())).unwrap();
+    client.search(TOPIC, &args(full_query())).unwrap();
     let (mut requests, _) = pump(&mut client, &mut server);
     let Some(Request::Search { reply, .. }) = requests.pop() else {
         panic!("no search");
@@ -1004,8 +1017,8 @@ fn show_args_of(lsn: u64) -> ShowArgs {
 /// reads of each, the search first.
 fn search_and_show_in_flight() -> (QueryClient, Vec<Answering>) {
     let (mut client, mut server) = connected();
-    client.search(&args(full_query())).unwrap();
-    client.show(&show_args_of(1)).unwrap();
+    client.search(TOPIC, &args(full_query())).unwrap();
+    client.show(TOPIC, &show_args_of(1)).unwrap();
     let (requests, _) = pump(&mut client, &mut server);
     (client, requests.into_iter().map(answering).collect())
 }

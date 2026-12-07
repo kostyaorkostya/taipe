@@ -835,7 +835,7 @@ async fn query_searches_and_shows_from_sqlite() {
                     ..Query::default()
                 },
             };
-            client.search(&search).unwrap();
+            client.search(topic, &search).unwrap();
         });
         (Search { forwarded }, asked)
     };
@@ -854,7 +854,7 @@ async fn query_searches_and_shows_from_sqlite() {
             after: 1,
             from: None,
         };
-        client.show(&show).unwrap();
+        client.show(TOPIC, &show).unwrap();
     });
     let answered = client.call(Show { forwarded }).await.unwrap().unwrap();
     let QueryEvent::Show {
@@ -2074,7 +2074,7 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
         terms: vec!["alpha7".to_owned()],
         ..Query::default()
     };
-    client.search(&SearchArgs { query }).unwrap();
+    client.search(TOPIC, &SearchArgs { query }).unwrap();
     let Some(QueryEvent::Search {
         answer: Ok(page), ..
     }) = query_event(&mut client, &mut transport, &mut stream).await
@@ -2083,12 +2083,15 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
     };
     assert_eq!(page.hits.len(), 1);
     client
-        .show(&ShowArgs {
-            entry: page.hits[0].reference.0.clone(),
-            before: 1,
-            after: 1,
-            from: None,
-        })
+        .show(
+            TOPIC,
+            &ShowArgs {
+                entry: page.hits[0].reference.0.clone(),
+                before: 1,
+                after: 1,
+                from: None,
+            },
+        )
         .unwrap();
     let Some(QueryEvent::Show {
         answer: Ok(shown), ..

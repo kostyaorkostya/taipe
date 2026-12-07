@@ -1467,13 +1467,16 @@ async fn the_query_cli_searches_and_shows_what_a_collector_appended() {
     collector.finish().await;
 
     let address = server.address("query");
-    let mut dial = Polling(taipe::TcpDial {
-        server: address.to_string(),
-        addresses: vec![address],
-        credential: taipe_client::Credential::load(&credential).unwrap(),
-        random: std::sync::Arc::new(taipe_wire::OsRandom),
-        clock: std::rc::Rc::new(taipe_core::clock::SystemClock),
-    });
+    let mut dial = Polling::new(
+        taipe::TcpDial {
+            server: address.to_string(),
+            addresses: vec![address],
+            credential: taipe_client::Credential::load(&credential).unwrap(),
+            random: std::sync::Arc::new(taipe_wire::OsRandom),
+            clock: std::rc::Rc::new(taipe_core::clock::SystemClock),
+        },
+        &credential,
+    );
     let deadline = SystemClock.now() + WITHIN;
     loop {
         let (ok, out, err) = query_cli(&mut dial, &["search", "other port"]);
@@ -2040,13 +2043,16 @@ async fn a_cursor_pages_its_own_search_alone_and_not_past_a_restart() {
     }
     collector.finish().await;
     let address = server.address("query");
-    let mut dial = Polling(taipe::TcpDial {
-        server: address.to_string(),
-        addresses: vec![address],
-        credential: taipe_client::Credential::load(&credential).unwrap(),
-        random: std::sync::Arc::new(taipe_wire::OsRandom),
-        clock: std::rc::Rc::new(taipe_core::clock::SystemClock),
-    });
+    let mut dial = Polling::new(
+        taipe::TcpDial {
+            server: address.to_string(),
+            addresses: vec![address],
+            credential: taipe_client::Credential::load(&credential).unwrap(),
+            random: std::sync::Arc::new(taipe_wire::OsRandom),
+            clock: std::rc::Rc::new(taipe_core::clock::SystemClock),
+        },
+        &credential,
+    );
     let deadline = SystemClock.now() + WITHIN;
     while !query_cli(&mut dial, &["search", "three"])
         .1
@@ -2088,16 +2094,16 @@ async fn a_cursor_pages_its_own_search_alone_and_not_past_a_restart() {
         .into_iter()
         .chain(since)
         .collect();
-    let refused = taipe::args::parse("taipe", &with_since)
-        .unwrap()
-        .command
-        .request(
-            jiff::Timestamp::now(),
-            &taipe::Invocation {
-                program: "taipe".to_owned(),
-                config: None,
-            },
-        );
+    let with_since = [&["--topic", dial.topic.as_str()], &with_since[..]].concat();
+    let parsed = taipe::args::parse("taipe", &with_since).unwrap();
+    let refused = parsed.command.request(
+        jiff::Timestamp::now(),
+        &taipe::Invocation {
+            program: "taipe".to_owned(),
+            config: None,
+            topic: parsed.topic,
+        },
+    );
     assert!(refused.is_err(), "{refused:?}");
 
     let (ok, json, err) = query_cli(

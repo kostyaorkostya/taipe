@@ -743,13 +743,16 @@ async fn a_topic_archived_and_unarchived_twice_is_searched_and_written_again() {
     let credential = dir.path().join("agent.json");
     fs::write(&credential, &issued.stdout).unwrap();
     let address = server.address("query");
-    let mut dial = Polling(taipe::TcpDial {
-        server: address.to_string(),
-        addresses: vec![address],
-        credential: taipe_client::Credential::load(&credential).unwrap(),
-        random: std::sync::Arc::new(taipe_wire::OsRandom),
-        clock: std::rc::Rc::new(taipe_core::clock::SystemClock),
-    });
+    let mut dial = Polling::new(
+        taipe::TcpDial {
+            server: address.to_string(),
+            addresses: vec![address],
+            credential: taipe_client::Credential::load(&credential).unwrap(),
+            random: std::sync::Arc::new(taipe_wire::OsRandom),
+            clock: std::rc::Rc::new(taipe_core::clock::SystemClock),
+        },
+        &credential,
+    );
 
     let mut collector = Collector::connect_as(&server, &support::WRITER_KEY).await;
     let mut head = log::Head::empty(0);

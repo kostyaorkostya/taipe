@@ -17,20 +17,23 @@ use crate::Invocation;
 use crate::render::escape;
 use crate::shell;
 use crate::time::When;
-use crate::token::{Cursor, Position, Ref};
+use crate::token::{Cursor, Position, Ref, Topic};
 
 /// Hits per page unless given.
 pub const DEFAULT_LIMIT: u16 = 20;
 /// Entries `show` gives on each side of the named one unless given.
 pub const DEFAULT_CONTEXT: u32 = 3;
 
-/// Searches and reads the session logs kept in this identity's topic.
+/// Searches and reads the session logs kept in a topic.
 #[derive(FromArgs, Debug)]
 pub struct Args {
     /// the configuration file; $XDG_CONFIG_HOME/taipe/query.toml unless
     /// given
     #[argh(option)]
     pub config: Option<PathBuf>,
+    /// the id of the topic to read, as the admin CLI prints it
+    #[argh(option)]
+    pub topic: Topic,
     #[argh(subcommand)]
     pub command: Command,
 }
@@ -46,8 +49,8 @@ pub enum Command {
 }
 
 /// Finds docs that hold every term, ignoring case, as `grep -F -i` would:
-/// `taipe search "connection refused" zigbuild --not panic --since 7d`. A
-/// term that starts with a dash goes after -e, or after --.
+/// `taipe --topic ID search "connection refused" zigbuild --not panic
+/// --since 7d`. A term that starts with a dash goes after -e, or after --.
 #[derive(FromArgs, Clone, PartialEq, Debug)]
 #[argh(subcommand, name = "search", help_triggers("-h", "--help"))]
 pub struct Search {
@@ -626,9 +629,11 @@ impl Show {
 /// Returns what argh would: help to print, or an error.
 pub fn parse(program: &str, args: &[&str]) -> Result<Args, EarlyExit> {
     Args::from_args(&[program], args).map_err(|exit| {
-        let command = match args {
-            ["--config", _, rest @ ..] | rest => rest.first(),
-        };
+        let mut rest = args;
+        while let ["--config" | "--topic", _, after @ ..] = rest {
+            rest = after;
+        }
+        let command = rest.first();
         let unknown = exit
             .output
             .strip_prefix("Unrecognized argument: ")
@@ -660,15 +665,23 @@ mod tests {
         "2026-11-09T12:00:00Z".parse().unwrap()
     }
 
+    const TOPIC: &str = "00112233445566778899aabbccddeeff";
+
     fn invocation(config: Option<&str>) -> Invocation {
         Invocation {
             program: "taipe".to_owned(),
             config: config.map(str::to_owned),
+            topic: TOPIC.parse().unwrap(),
         }
     }
 
+    /// Parses `args` after `--topic` and [`TOPIC`].
+    fn parsed(args: &[&str]) -> Result<Args, EarlyExit> {
+        parse("taipe", &[&["--topic", TOPIC], args].concat())
+    }
+
     fn request(args: &[&str]) -> Result<Request, Usage> {
-        parse("taipe", args)
+        parsed(args)
             .unwrap()
             .command
             .request(now(), &invocation(None))
@@ -724,23 +737,23 @@ mod tests {
     fn help_is_a_term_like_any_other() {
         assert_eq!(query(&["search", "help"]).terms, ["help"]);
         assert_eq!(query(&["search", "error", "help"]).terms, ["error", "help"]);
-        assert!(parse("taipe", &["search", "--help"]).is_err());
+        assert!(parsed(&["search", "--help"]).is_err());
         assert_eq!(
             request(&["session", "help"]),
             Err(Usage(
-                "`help` is not a session handle; list sessions with: taipe sessions".to_owned()
+                "`help` is not a session handle; list sessions with: taipe --topic 00112233445566778899aabbccddeeff sessions".to_owned()
             ))
         );
     }
 
     #[test]
     fn a_dash_term_before_the_double_dash_is_explained() {
-        let exit = parse("taipe", &["search", "--no-verify"]).unwrap_err();
+        let exit = parsed(&["search", "--no-verify"]).unwrap_err();
         assert!(exit.status.is_err());
         assert!(exit.output.contains("-e --no-verify"), "{}", exit.output);
-        let exit = parse("taipe", &["--config", "c.toml", "search", "-rf"]).unwrap_err();
+        let exit = parsed(&["--config", "c.toml", "search", "-rf"]).unwrap_err();
         assert!(exit.output.contains("-e -rf"), "{}", exit.output);
-        let exit = parse("taipe", &["session", "x", "--no-verify"]).unwrap_err();
+        let exit = parsed(&["session", "x", "--no-verify"]).unwrap_err();
         assert!(!exit.output.contains("-e"), "{}", exit.output);
     }
 
@@ -790,7 +803,7 @@ mod tests {
             ("--not-text", "dGV4dA"),
             ("--budget", "3s"),
         ] {
-            let exit = parse("taipe", &["search", "error", flag, value]).unwrap_err();
+            let exit = parsed(&["search", "error", flag, value]).unwrap_err();
             assert!(
                 exit.output.contains(&format!("-e {flag}")),
                 "{flag}: {}",
@@ -912,7 +925,7 @@ mod tests {
     #[test]
     fn a_value_that_is_no_cursor_is_a_command_line_refused() {
         for value in ["not=base64", &"A".repeat(172)] {
-            let exit = parse("taipe", &["search", "error", "--cursor", value]).unwrap_err();
+            let exit = parsed(&["search", "error", "--cursor", value]).unwrap_err();
             assert!(
                 exit.output.contains("is not a cursor such as a page gives"),
                 "{}",
@@ -929,28 +942,28 @@ mod tests {
         let cases = [
             (
                 "",
-                "a session prefix cannot be empty; list sessions with: taipe sessions".to_owned(),
+                "a session prefix cannot be empty; list sessions with: taipe --topic 00112233445566778899aabbccddeeff sessions".to_owned(),
             ),
             (
                 uuid,
-                format!("`{uuid}` is not a session handle; list sessions with: taipe sessions"),
+                format!("`{uuid}` is not a session handle; list sessions with: taipe --topic 00112233445566778899aabbccddeeff sessions"),
             ),
             (
                 &reference,
                 format!(
-                    "`{reference}` is not a session handle; list sessions with: taipe sessions"
+                    "`{reference}` is not a session handle; list sessions with: taipe --topic 00112233445566778899aabbccddeeff sessions"
                 ),
             ),
             (
                 "0d5\u{1b}",
-                "`0d5\\u{1b}` is not a session handle; list sessions with: taipe sessions"
+                "`0d5\\u{1b}` is not a session handle; list sessions with: taipe --topic 00112233445566778899aabbccddeeff sessions"
                     .to_owned(),
             ),
             (
                 &long,
                 format!(
                     "`{long}` is longer than a session handle, 32 hex digits; list sessions \
-                     with: taipe sessions"
+                     with: taipe --topic 00112233445566778899aabbccddeeff sessions"
                 ),
             ),
         ];
@@ -978,7 +991,7 @@ mod tests {
                 request(&["show", value]),
                 Err(Usage(format!(
                     "`{value}` is not an entry reference; to list it as a session: \
-                     taipe session {value}"
+                     taipe --topic 00112233445566778899aabbccddeeff session {value}"
                 ))),
             );
         }
@@ -994,7 +1007,7 @@ mod tests {
     #[test]
     fn the_commands_a_refused_command_line_names_run_the_cli_as_it_ran() {
         let refused = |args: &[&str]| {
-            parse("taipe", args)
+            parsed(args)
                 .unwrap()
                 .command
                 .request(now(), &invocation(Some("/etc/my taipe.toml")))
@@ -1002,19 +1015,18 @@ mod tests {
                 .0
         };
         assert!(
-            refused(&["show", "0d54"])
-                .ends_with(": taipe --config '/etc/my taipe.toml' session 0d54"),
+            refused(&["show", "0d54"]).ends_with(&format!(
+                ": taipe --config '/etc/my taipe.toml' --topic {TOPIC} session 0d54"
+            )),
             "{}",
             refused(&["show", "0d54"])
         );
-        assert!(
-            refused(&["session", "zyx"])
-                .ends_with(": taipe --config '/etc/my taipe.toml' show zyx")
-        );
-        assert!(
-            refused(&["session", "x-y"])
-                .ends_with(": taipe --config '/etc/my taipe.toml' sessions")
-        );
+        assert!(refused(&["session", "zyx"]).ends_with(&format!(
+            ": taipe --config '/etc/my taipe.toml' --topic {TOPIC} show zyx"
+        )));
+        assert!(refused(&["session", "x-y"]).ends_with(&format!(
+            ": taipe --config '/etc/my taipe.toml' --topic {TOPIC} sessions"
+        )));
     }
 
     #[test]
@@ -1084,12 +1096,9 @@ mod tests {
 
     #[test]
     fn a_show_candidates_words_keep_its_context_and_format_but_not_from() {
-        let Command::Show(show) = parse(
-            "taipe",
-            &[
-                "show", "zyx", "-B", "1", "-A", "2", "-C", "3", "--from", "0:4", "--json",
-            ],
-        )
+        let Command::Show(show) = parsed(&[
+            "show", "zyx", "-B", "1", "-A", "2", "-C", "3", "--from", "0:4", "--json",
+        ])
         .unwrap()
         .command
         else {
@@ -1112,7 +1121,7 @@ mod tests {
                 request(words),
                 Err(Usage(
                     "`zyxwvuts` is not a session handle; to show it as an entry reference: \
-                     taipe show zyxwvuts"
+                     taipe --topic 00112233445566778899aabbccddeeff show zyxwvuts"
                         .to_owned()
                 )),
                 "{words:?}"

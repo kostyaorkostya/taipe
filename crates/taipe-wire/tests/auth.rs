@@ -18,6 +18,8 @@ use taipe_wire::noise::Hello;
 use taipe_wire::query::{self, Limits, QueryClient, QueryServer, Request, SearchArgs, ShowArgs};
 use zeroize::Zeroizing;
 
+const TOPIC: TopicId = TopicId([6; 16]);
+
 fn key(byte: u8) -> TicketKey {
     TicketKey::new(Zeroizing::new([byte; TicketKey::LEN]))
 }
@@ -241,7 +243,7 @@ fn authorized() -> Authorized {
     Authorized {
         connection: CONNECTION,
         identity: IdentityId([5; 16]),
-        topic: TopicId([6; 16]),
+        topic: TOPIC,
         method: Method::Search,
         id: 0x1112_1314_1516_1718,
         hash: [7; 32],
@@ -308,7 +310,7 @@ fn read(bytes: &[u8]) -> Request {
 /// Returns the search a client on `CONNECTION` sends, as its front reads it.
 fn sent_search() -> Sent {
     let mut client = QueryClient::new(Limits { max_in_flight: 1 }, root().keys(CONNECTION));
-    client.search(&search_args()).unwrap();
+    client.search(TOPIC, &search_args()).unwrap();
     let mut bytes = Vec::new();
     client.drain_output(&mut bytes);
     read(&bytes).sent().clone()
@@ -319,7 +321,7 @@ fn voucher_for(sent: &Sent) -> Voucher {
     voucher_key(8).issue(Authorized {
         connection: CONNECTION,
         identity: IdentityId([5; 16]),
-        topic: TopicId([6; 16]),
+        topic: TOPIC,
         method: sent.method,
         id: sent.id,
         hash: sent.hash,
@@ -425,7 +427,7 @@ fn altered_bytes_vouched_for_by_the_acl_server_fail_the_clients_mac() {
             response: root().response_key(CONNECTION),
         },
     );
-    client.search(&altered).unwrap();
+    client.search(TOPIC, &altered).unwrap();
     let mut bytes = Vec::new();
     client.drain_output(&mut bytes);
     let forged = Sent {
@@ -478,6 +480,7 @@ fn search_message(id: u64) -> QueryClientMessage {
     QueryClientMessage {
         body: Some(query_client_message::Body::Request(v1::QueryRequest {
             id,
+            topic: Bytes::copy_from_slice(&TOPIC.0),
             body: Some(query_request::Body::Search(v1::SearchRequest {
                 order: v1::Order::Relevance.into(),
                 limit: 10,
@@ -516,6 +519,56 @@ fn a_request_mac_d_and_vouched_for_under_another_id_is_rejected() {
     assert!(matches!(rejected(&forwarded), Rejection::Request));
 }
 
+/// Returns `message`, a request, naming `topic` as its topic field.
+fn naming(mut message: QueryClientMessage, topic: &[u8]) -> QueryClientMessage {
+    let Some(query_client_message::Body::Request(request)) = &mut message.body else {
+        panic!("not a request");
+    };
+    request.topic = Bytes::copy_from_slice(topic);
+    message
+}
+
+#[test]
+fn a_request_runs_only_under_a_voucher_for_the_topic_it_names() {
+    let other = TopicId([9; 16]);
+    let sent = sent_search();
+    let elsewhere = voucher_key(8).issue(Authorized {
+        topic: other,
+        ..voucher_for(&sent).authorized
+    });
+    assert!(matches!(
+        rejected(&Forwarded::new(elsewhere, sent)),
+        Rejection::Request
+    ));
+
+    let mut client = QueryClient::new(Limits { max_in_flight: 1 }, root().keys(CONNECTION));
+    client.show(other, &show_args()).unwrap();
+    let mut bytes = Vec::new();
+    client.drain_output(&mut bytes);
+    let sent = read(&bytes).sent().clone();
+    assert!(matches!(
+        query::open_show(&worker_keys(), &Forwarded::new(voucher_for(&sent), sent), 0),
+        Err(CheckError::Rejected(Rejection::Request))
+    ));
+
+    let named = read(&claimed(
+        &naming(search_message(0), &[6; 16]),
+        Method::Search,
+        0,
+    ));
+    assert_eq!(named.topic(), Some(TOPIC));
+    for len in [0, 15, 17] {
+        let read = read(&claimed(
+            &naming(search_message(0), &vec![6; len]),
+            Method::Search,
+            0,
+        ));
+        assert_eq!(read.topic(), None, "{len}");
+        let forwarded = Forwarded::new(voucher_for(read.sent()), read.sent().clone());
+        assert!(matches!(rejected(&forwarded), Rejection::Request), "{len}");
+    }
+}
+
 #[test]
 fn the_hash_covers_a_longer_prefix_than_needed_as_sent() {
     let message = search_message(0);
@@ -548,7 +601,7 @@ fn the_hash_covers_a_longer_prefix_than_needed_as_sent() {
 #[test]
 fn a_show_opens_to_what_its_client_asked() {
     let mut client = QueryClient::new(Limits { max_in_flight: 1 }, root().keys(CONNECTION));
-    client.show(&show_args()).unwrap();
+    client.show(TOPIC, &show_args()).unwrap();
     let mut bytes = Vec::new();
     client.drain_output(&mut bytes);
     let sent = read(&bytes).sent().clone();
@@ -790,7 +843,7 @@ fn a_denied_request_other_than_the_one_its_denial_voucher_names_is_rejected() {
 #[test]
 fn a_denied_show_and_a_denied_search_its_worker_would_refuse_as_invalid_open() {
     let mut client = QueryClient::new(Limits { max_in_flight: 1 }, root().keys(CONNECTION));
-    client.show(&show_args()).unwrap();
+    client.show(TOPIC, &show_args()).unwrap();
     let mut bytes = Vec::new();
     client.drain_output(&mut bytes);
     let sent = read(&bytes).sent().clone();
@@ -799,6 +852,7 @@ fn a_denied_show_and_a_denied_search_its_worker_would_refuse_as_invalid_open() {
     let unordered = QueryClientMessage {
         body: Some(query_client_message::Body::Request(v1::QueryRequest {
             id: 0,
+            topic: Bytes::copy_from_slice(&TOPIC.0),
             body: Some(query_request::Body::Search(v1::SearchRequest::default())),
         })),
     };

@@ -18,12 +18,14 @@ use taipe_core::clock::Instant;
 
 use taipe_client::{ConnectError, Connection, Credential, Stream};
 use taipe_core::clock::Clock;
+use taipe_core::log::TopicId;
 use taipe_core::search::{Candidate, Input, Page, Shown};
 use taipe_wire::Random;
 use taipe_wire::query::{Event, Failure, QueryClient, Reason, SearchArgs, SendError, ShowArgs};
 
 use crate::args::{Listing, Request, Show};
 use crate::render::{Entries, Object, Results};
+use crate::token::Topic;
 
 /// How long connecting and the handshake may take.
 const CONNECT_WAIT: Duration = Duration::from_secs(10);
@@ -100,19 +102,23 @@ impl Dial for TcpDial {
     }
 }
 
-/// How the CLI was run, so that the commands it prints run it the same way.
+/// How the CLI was run, so that the commands it prints run it the same way,
+/// on the same topic.
 pub struct Invocation {
     pub program: String,
     pub config: Option<String>,
+    pub topic: Topic,
 }
 
 impl Invocation {
     /// Returns the command line that runs the CLI with `words`.
     pub fn command<S: AsRef<str>>(&self, words: &[S]) -> String {
+        let topic = self.topic.to_string();
         let mut all = vec![self.program.as_str()];
         if let Some(config) = &self.config {
             all.extend(["--config", config]);
         }
+        all.extend(["--topic", &topic]);
         all.extend(words.iter().map(AsRef::as_ref));
         shell::command(&all)
     }
@@ -334,6 +340,7 @@ pub fn execute(
     let written = match request {
         Request::Search { args, listing } => {
             let searching = Searching {
+                topic: invocation.topic.0,
                 args: &args,
                 listing: &listing,
             };
@@ -360,6 +367,7 @@ pub fn execute(
         }
         Request::Show { args, show } => {
             let showing = Showing {
+                topic: invocation.topic.0,
                 args: &args,
                 show: &show,
             };
@@ -416,8 +424,9 @@ trait Ask {
     fn listing(&self) -> Option<&Listing>;
 }
 
-/// A search, and the command the agent gave for it.
+/// A search of `topic`, and the command the agent gave for it.
 struct Searching<'a> {
+    topic: TopicId,
     args: &'a SearchArgs,
     listing: &'a Listing,
 }
@@ -426,7 +435,7 @@ impl Ask for Searching<'_> {
     type Answer = Page;
 
     fn send(&self, client: &mut QueryClient) -> Result<u64, SendError> {
-        client.search(self.args)
+        client.search(self.topic, self.args)
     }
 
     fn take(event: Event) -> Result<Result<Self::Answer, Failure>, Event> {
@@ -470,8 +479,9 @@ impl Ask for Searching<'_> {
     }
 }
 
-/// A show, and the command the agent gave for it.
+/// A show in `topic`, and the command the agent gave for it.
 struct Showing<'a> {
+    topic: TopicId,
     args: &'a ShowArgs,
     show: &'a Show,
 }
@@ -480,7 +490,7 @@ impl Ask for Showing<'_> {
     type Answer = Shown;
 
     fn send(&self, client: &mut QueryClient) -> Result<u64, SendError> {
-        client.show(self.args)
+        client.show(self.topic, self.args)
     }
 
     fn take(event: Event) -> Result<Result<Self::Answer, Failure>, Event> {

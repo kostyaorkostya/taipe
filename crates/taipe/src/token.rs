@@ -1,16 +1,42 @@
-//! What the CLI prints as one word each for an agent to pass back: entry
-//! references, places in an entry's text and page cursors, the cursors in
-//! unpadded base64url (RFC 4648 §5).
+//! What the CLI prints as one word each for an agent to pass back: topic
+//! ids, entry references, places in an entry's text and page cursors, the
+//! cursors in unpadded base64url (RFC 4648 §5).
 
 use std::fmt;
 use std::str::FromStr;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use hex::FromHex;
 use taipe_core::index::{RefError, RefPrefix};
+use taipe_core::log::TopicId;
 use taipe_core::search::{SealedCursor, TextPosition};
 
 use crate::render::escape;
+
+/// A topic's id in hex, as the admin CLI prints it, upper case read as
+/// lower.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Topic(pub TopicId);
+
+impl fmt::Display for Topic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&hex::encode(self.0.0))
+    }
+}
+
+impl FromStr for Topic {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        TopicId::from_hex(text).map(Self).map_err(|_| {
+            format!(
+                "`{}` is not a topic id: 32 hex digits, as the admin CLI prints it",
+                escape(text, false)
+            )
+        })
+    }
+}
 
 /// An entry reference as a hit or a show printed it, or a prefix of it,
 /// which the CLI sends without decoding it.
@@ -105,6 +131,13 @@ mod tests {
 
     proptest! {
         #[test]
+        fn a_topic_reads_back_in_lower_case(digits in "[0-9a-fA-F]{32}") {
+            let topic: Topic = digits.parse().unwrap();
+            prop_assert_eq!(topic.to_string(), digits.to_ascii_lowercase());
+            prop_assert_eq!(topic.to_string().parse::<Topic>(), Ok(topic));
+        }
+
+        #[test]
         fn a_ref_reads_back_in_lower_case(letters in "[k-zK-Z]{1,64}") {
             let entry: Ref = letters.parse().unwrap();
             prop_assert_eq!(entry.to_string(), letters.to_ascii_lowercase());
@@ -117,6 +150,31 @@ mod tests {
         ) {
             let cursor = Cursor(SealedCursor::new(bytes.into()).unwrap());
             prop_assert_eq!(cursor.to_string().parse::<Cursor>(), Ok(cursor));
+        }
+    }
+
+    #[test]
+    fn a_value_that_is_no_topic_id_is_refused() {
+        let digits = "0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            digits.parse::<Topic>(),
+            Ok(Topic(TopicId(<[u8; 16]>::from_hex(digits).unwrap())))
+        );
+        for value in [
+            "",
+            &digits[1..],
+            &format!("{digits}0"),
+            "g".repeat(32).as_str(),
+            "\u{1b}",
+        ] {
+            assert_eq!(
+                value.parse::<Topic>(),
+                Err(format!(
+                    "`{}` is not a topic id: 32 hex digits, as the admin CLI prints it",
+                    escape(value, false)
+                )),
+                "{value}"
+            );
         }
     }
 

@@ -76,13 +76,21 @@ fn configure(dir: &Path, server: &str, server_key: [u8; 32]) {
     .unwrap();
 }
 
+/// The topic every command names.
+const TOPIC: &str = "00112233445566778899aabbccddeeff";
+
+/// Runs the CLI with `args` after `--topic` and [`TOPIC`].
 fn taipe(xdg: &Path, args: &[&str]) -> Output {
     let mut command = Command::new(BIN);
     command.env_clear().env("XDG_CONFIG_HOME", xdg);
     if let Some(profile) = env::var_os(PROFILE_VAR) {
         command.env(PROFILE_VAR, profile);
     }
-    command.args(args).output().unwrap()
+    command
+        .args(["--topic", TOPIC])
+        .args(args)
+        .output()
+        .unwrap()
 }
 
 #[test]
@@ -114,7 +122,7 @@ fn a_value_of_the_wrong_kind_exits_2_before_reading_any_configuration() {
     for (words, says) in [
         (
             &["session", "5f0e1c2a-8b3d-4e5f-9a6b-7c8d9e0f1a2b"][..],
-            "is not a session handle; list sessions with: taipe sessions\n",
+            "is not a session handle; list sessions with: taipe --topic 00112233445566778899aabbccddeeff sessions\n",
         ),
         (
             &["search", "refused", "--not-session", &"0".repeat(33)],
@@ -122,7 +130,7 @@ fn a_value_of_the_wrong_kind_exits_2_before_reading_any_configuration() {
         ),
         (
             &["show", "0d54d8fc"],
-            "to list it as a session: taipe session 0d54d8fc\n",
+            "to list it as a session: taipe --topic 00112233445566778899aabbccddeeff session 0d54d8fc\n",
         ),
     ] {
         let output = taipe(xdg.path(), words);

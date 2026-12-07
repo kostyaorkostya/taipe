@@ -490,6 +490,13 @@ mod tests {
 
     use super::*;
     use crate::args::Command;
+    use crate::token::Topic;
+
+    const TOPIC: Topic = Topic(taipe_core::log::TopicId([
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
+        0xff,
+    ]));
+
     fn reference(lsn: u64) -> String {
         Printed::reference(&Digest::of(&lsn.to_le_bytes()), []).0
     }
@@ -538,7 +545,9 @@ mod tests {
     }
 
     fn listing(args: &[&str]) -> Listing {
-        match crate::args::parse("taipe", args).unwrap().command {
+        let topic = TOPIC.to_string();
+        let args = [&["--topic", topic.as_str()], args].concat();
+        match crate::args::parse("taipe", &args).unwrap().command {
             Command::Search(search) => Listing::Search(search),
             Command::Session(session) => Listing::Session(session),
             Command::Sessions(sessions) => Listing::Sessions(sessions),
@@ -717,6 +726,7 @@ mod tests {
                 invocation: &Invocation {
                     program: "taipe".to_owned(),
                     config: Some("/etc/taipe/q.toml".to_owned()),
+                    topic: TOPIC,
                 },
             }
             .text(out)
@@ -772,12 +782,12 @@ mod tests {
                  > {r4}\n\
                  \x20   prompt\n\
                  \x20       …named…\n\
-                 \x20   -- continues: taipe --config /etc/taipe/q.toml show {r4} --from 0:8\n\
+                 \x20   -- continues: taipe --config /etc/taipe/q.toml --topic 00112233445566778899aabbccddeeff show {r4} --from 0:8\n\
                  \x20 {r5}\n\
                  \x20   prompt\n\
                  \x20       after\n\
-                 -- earlier: taipe --config /etc/taipe/q.toml show {r3} -B 10\n\
-                 -- later: taipe --config /etc/taipe/q.toml show {r5} -A 10\n",
+                 -- earlier: taipe --config /etc/taipe/q.toml --topic 00112233445566778899aabbccddeeff show {r3} -B 10\n\
+                 -- later: taipe --config /etc/taipe/q.toml --topic 00112233445566778899aabbccddeeff show {r5} -A 10\n",
                 r3 = reference(3),
                 r4 = reference(4),
                 r5 = reference(5),
@@ -990,6 +1000,7 @@ mod tests {
                 invocation: &Invocation {
                     program: "taipe".to_owned(),
                     config: Some("/etc/taipe/q.toml".to_owned()),
+                    topic: TOPIC,
                 },
             }
             .json(out)
@@ -1064,12 +1075,12 @@ mod tests {
                     "excerpt": true,
                     "named": true,
                     "continues": format!(
-                        "taipe --config /etc/taipe/q.toml show {r4} --from 1:8 --json"
+                        "taipe --config /etc/taipe/q.toml --topic 00112233445566778899aabbccddeeff show {r4} --from 1:8 --json"
                     ),
                 }),
                 json!({
-                    "earlier": format!("taipe --config /etc/taipe/q.toml show {r3} -B 10 --json"),
-                    "later": format!("taipe --config /etc/taipe/q.toml show {r4} -A 10 --json"),
+                    "earlier": format!("taipe --config /etc/taipe/q.toml --topic 00112233445566778899aabbccddeeff show {r3} -B 10 --json"),
+                    "later": format!("taipe --config /etc/taipe/q.toml --topic 00112233445566778899aabbccddeeff show {r4} -A 10 --json"),
                 }),
             ]
         );
@@ -1089,11 +1100,11 @@ mod tests {
         assert_eq!(shown_json(&shown(false, false)).len(), 1);
         assert_eq!(
             shown_json(&shown(false, true))[1],
-            json!({"later": format!("taipe --config /etc/taipe/q.toml show {r4} -A 10 --json")})
+            json!({"later": format!("taipe --config /etc/taipe/q.toml --topic 00112233445566778899aabbccddeeff show {r4} -A 10 --json")})
         );
         assert_eq!(
             shown_json(&shown(true, false))[1],
-            json!({"earlier": format!("taipe --config /etc/taipe/q.toml show {r4} -B 10 --json")})
+            json!({"earlier": format!("taipe --config /etc/taipe/q.toml --topic 00112233445566778899aabbccddeeff show {r4} -B 10 --json")})
         );
     }
 }
