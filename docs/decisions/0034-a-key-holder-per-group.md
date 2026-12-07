@@ -320,16 +320,24 @@ can therefore vouch for a query only on the topic its client named,
 even one the identity is not allowed, and for an ingest request, a head
 or an append, still on any topic.
 
-A denial voucher names the topic the front named, or none, under its
+A denial voucher names the topic the front named, if any, under its
 tag, and the worker answers a query `DENIED` under it only if the topic
-it decodes is that one. A search or a show whose topic id is not 16
-bytes is named to the ACL server as naming no topic, and the worker
-answers it `INVALID` under a denial voucher naming none. The invariant
-that a worker MACs only `DENIED` under a denial voucher therefore now
-reads: under a denial voucher, a worker MACs `DENIED` to a search or a
-show whose topic id is the one the denial voucher names and to a head or
-an append under one naming no topic, and `INVALID` to a search or a show
-whose topic id is not 16 bytes under one naming no topic.
+it decodes is that one. A search or a show whose topic field is not 16
+bytes is named to the ACL server as naming no topic. The ACL server
+reads the registry for it as for every request, so it fails as
+unavailable while the registry cannot be read, and otherwise answers a
+denial voucher naming no topic, under which the worker answers it
+`INVALID`. ADR 0040 refuses such a request as invalid, and a client acts
+on `INVALID` only under the worker's MAC, which the worker gives only
+under a voucher or a denial voucher. Answering it `DENIED`, or having the
+front end the connection with `PROTOCOL`, would break that rule; a
+voucher kind of its own would cost another structure and domain string
+for the same answer. The invariant that a worker MACs only `DENIED`
+under a denial voucher therefore now reads: under a denial voucher, a
+worker MACs `DENIED` to a search or a show that names the topic the
+denial voucher names and to a head or an append under one naming no
+topic, and `INVALID` to a search or a show whose topic field is not 16
+bytes under one naming no topic.
 
 The ACL server answers a list request with a list voucher that carries
 the page it builds from the registry; the worker checks it as any

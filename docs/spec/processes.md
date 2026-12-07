@@ -498,7 +498,7 @@ whose method it does not know it answers `UNSUPPORTED` itself
 ([wire.md](wire.md)). For any other request that it does not answer
 `BUSY`, it asks its ACL server with `Authorize`, naming the connection id, the
 method, the id, the request's hash and, for a search or a show, the topic
-id the request names if it is 16 bytes, and nothing else.
+the request names if its topic field is 16 bytes, and nothing else.
 
 ### Authorizing a request
 
@@ -513,22 +513,22 @@ The ACL server checks, in this order:
   whatever it then answers, so no id is vouched for twice.
 - It refuses, as above, a request whose method its listener does not
   serve.
-- It answers an `Authorize` for a search or a show that names no topic
-  with a denial voucher naming no topic, without reading the registry,
-  and the front has its worker answer `INVALID` (see Denials).
-- It reads the registry afresh, if the control database changed,
-  derives the access from the method and asks the registry about the
-  connection's identity and, for a search or a show, the topic named
-  ([registry.md](registry.md)). A registry denial is answered with a
-  denial voucher naming the topic named, or none for a head or an
-  append, whatever the denial's cause, so a denial does not tell whether
-  the topic exists; the front has its worker answer `DENIED` (see
-  Denials). A registry it cannot read, and a write to a topic being
-  archived, it answers as unavailable, and the front answers
+- It reads the registry afresh, if the control database changed, and
+  answers as unavailable if it cannot read it; the front answers
   `UNAVAILABLE` ([wire.md](wire.md)).
+- It answers an `Authorize` for a search or a show that names no topic
+  with a denial voucher naming no topic, and the front has its worker
+  answer `INVALID` (see Denials).
+- It derives the access from the method and asks the registry about the
+  connection's identity and, for a search or a show, the topic named
+  ([registry.md](registry.md)). A registry denial, whatever its cause, is
+  answered with a denial voucher naming the topic the front named, if
+  any, and the front has its worker answer `DENIED` (see Denials); a
+  write to a topic being archived as unavailable, and the front answers
+  `UNAVAILABLE`.
 - Otherwise it answers with a voucher for the request, naming the
   identity and the topic the registry authorized: the topic named for a
-  search or a show, the identity's topic for a head or an append.
+  search or a show, the identity's write topic for a head or an append.
 
 ### Vouchers
 
@@ -581,8 +581,8 @@ order:
 4. the hash of the bytes as decoded is the voucher's, and the client's
    `Mac` verifies under the connection's request key, over the voucher's
    method and id and that hash;
-5. the decoded request's method and id are the voucher's, and a search's
-   or a show's topic id is the voucher's topic;
+5. the decoded request's method and id are the voucher's, and a search
+   or a show names the voucher's topic;
 6. the request's messages decode as its listener's request, an append's
    lines fit the line ceiling, and no stub fits whole or breaks a cut or
    size rule of [log.md](log.md#stubs).
@@ -610,15 +610,15 @@ voucher in place of the voucher. The ingest front sends it outside its
 scheduler (see What a front keeps toward its worker); the
 query front queues it like any request, under the request's deadline,
 charged to the identity in a share of the worker all denials take
-together ([operations.md](../operations.md)). The worker answers, with
-its `Mac`, only a request that passes every check above but the expiry,
-check 5 comparing the request with the denial voucher:
+together ([operations.md](../operations.md)). The worker answers only a
+request that passes every check above but the expiry, check 5 comparing
+the request with the denial voucher, and answers with its `Mac`:
 
-- a search or a show whose topic id is the topic the denial voucher
-  names, and a head or an append under a denial voucher naming no topic,
-  it answers `DENIED`;
-- a search or a show whose topic id is not 16 bytes, under a denial
-  voucher naming no topic, it answers `INVALID`.
+- `DENIED` to a search or a show that names the topic the denial voucher
+  names, and to a head or an append under a denial voucher naming no
+  topic;
+- `INVALID` to a search or a show whose topic field is not 16 bytes,
+  under a denial voucher naming no topic.
 
 It runs no request under a denial voucher, rejects the request
 otherwise, and reports the failed check as it does a vouched request's.
