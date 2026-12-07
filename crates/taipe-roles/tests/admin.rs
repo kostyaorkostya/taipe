@@ -103,12 +103,12 @@ fn an_issued_credential_makes_its_identity_known_to_the_server() {
         Some(&issued.identity)
     );
     assert_eq!(
-        snapshot.authorize(issued.identity.id, Access::Write),
+        snapshot.authorize(issued.identity.id, Access::Write, None),
         Ok(topic)
     );
     assert!(
         snapshot
-            .authorize(issued.identity.id, Access::Read)
+            .authorize(issued.identity.id, Access::Read, Some(topic))
             .is_err()
     );
 
@@ -200,7 +200,7 @@ fn capabilities_change_and_a_revoked_identity_is_gone_by_name() {
         registry
             .registry()
             .unwrap()
-            .authorize(identity.id, Access::Write)
+            .authorize(identity.id, Access::Write, None)
             .is_ok()
     );
     let revoked = answer(
@@ -214,7 +214,7 @@ fn capabilities_change_and_a_revoked_identity_is_gone_by_name() {
         registry
             .registry()
             .unwrap()
-            .authorize(identity.id, Access::Write)
+            .authorize(identity.id, Access::Write, None)
             .is_err()
     );
     assert_eq!(

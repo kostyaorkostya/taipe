@@ -519,13 +519,19 @@ fn a_topic_not_indexed_yet_refuses_search_and_show() {
 }
 
 /// Returns `body` as a client on `CONNECTION` sends it, as request 0 of
-/// `method`, as its front reads it.
+/// `method` naming `TOPIC`, as its front reads it.
 fn raw_sent(body: query_request::Body, method: Method) -> Sent {
+    raw_sent_naming(body, method, &TOPIC.0)
+}
+
+/// Returns `body` as a client on `CONNECTION` sends it, as request 0 of
+/// `method` whose topic field is `topic`, as its front reads it.
+fn raw_sent_naming(body: query_request::Body, method: Method, topic: &[u8]) -> Sent {
     let mut bytes = Vec::new();
     let message = QueryClientMessage {
         body: Some(query_client_message::Body::Request(v1::QueryRequest {
             id: 0,
-            topic: Bytes::copy_from_slice(&TOPIC.0),
+            topic: Bytes::copy_from_slice(topic),
             body: Some(body),
         })),
     };
@@ -2072,6 +2078,7 @@ fn denied_search(terms: &[&str]) -> Deny {
     let authorized = forwarded.voucher.authorized;
     let voucher = voucher_key().deny(
         CONNECTION,
+        Some(authorized.topic),
         authorized.method,
         authorized.id,
         authorized.hash,
@@ -2130,6 +2137,87 @@ fn a_denial_whose_request_or_voucher_was_altered_gets_no_answer() {
             logged.contains("a forwarded request failed a check"),
             "{logged}"
         );
+    }
+}
+
+#[test]
+fn a_denial_for_another_topic_than_its_request_names_gets_no_answer_and_is_reported_as_an_error() {
+    let mut readers = readers(STREAMS, true);
+    let mut worker = Worker::new(
+        &mut readers,
+        &PlainSeal,
+        std::sync::Arc::new(taipe_core::clock::SystemClock),
+    );
+    let entry = hit(&mut worker, "alpha5");
+    let show = Show::from(show(entry, 0, 0)).forwarded;
+    let search = Search::from(search(&["alpha5"])).forwarded;
+    for (forwarded, topic) in [
+        (search.clone(), Some(OTHER)),
+        (search, None),
+        (show.clone(), Some(OTHER)),
+        (show, None),
+    ] {
+        let authorized = forwarded.voucher.authorized;
+        let voucher = voucher_key().deny(
+            CONNECTION,
+            topic,
+            authorized.method,
+            authorized.id,
+            authorized.hash,
+        );
+        let deny = Deny {
+            denied: Forwarded {
+                voucher,
+                bytes: forwarded.bytes,
+                mac: forwarded.mac,
+            },
+        };
+        let log = Log::start();
+        let answer = worker.serving(&KEYS).deny(deny);
+        let logged = log.take();
+        assert!(answer.is_none(), "{:?} {topic:?}", authorized.method);
+        failed_a_check_at(&logged, "ERROR");
+    }
+}
+
+#[test]
+fn a_request_whose_topic_field_is_not_16_bytes_is_answered_invalid_under_a_denial_naming_none() {
+    let mut readers = readers(STREAMS, true);
+    let mut worker = Worker::new(
+        &mut readers,
+        &PlainSeal,
+        std::sync::Arc::new(taipe_core::clock::SystemClock),
+    );
+    for (len, method) in [
+        (0, Method::Search),
+        (15, Method::Show),
+        (17, Method::Search),
+    ] {
+        let body = match method {
+            Method::Search => query_request::Body::Search(v1::SearchRequest::default()),
+            _ => query_request::Body::Show(v1::ShowRequest::default()),
+        };
+        let sent = raw_sent_naming(body, method, &vec![1; len]);
+        let hash = sent.hash;
+        let named = Deny {
+            denied: Forwarded::new(
+                voucher_key().deny(CONNECTION, Some(TOPIC), method, 0, hash),
+                sent.clone(),
+            ),
+        };
+        assert!(worker.serving(&KEYS).deny(named).is_none(), "{len}");
+        let unnamed = Deny {
+            denied: Forwarded::new(voucher_key().deny(CONNECTION, None, method, 0, hash), sent),
+        };
+        let answer = worker
+            .serving(&KEYS)
+            .deny(unnamed)
+            .expect("an invalid request is answered");
+        let invalid = wire::Answer::Invalid(format!("the topic id is {len} bytes, not 16"))
+            .authenticate(&connection_key_root().response_key(CONNECTION), 0, &hash)
+            .unwrap();
+        assert_eq!(answer.message(), invalid.message(), "{len}");
+        assert_eq!(answer.tag(), invalid.tag(), "{len}");
     }
 }
 

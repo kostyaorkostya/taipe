@@ -1655,6 +1655,7 @@ mod tests {
             method: taipe_wire::auth::Method::Append,
             id,
             hash: [7; 32],
+            topic: None,
         }
     }
 
@@ -1704,7 +1705,7 @@ mod tests {
     #[compio::test]
     async fn an_answer_other_than_a_refusal_waits_for_no_admit() {
         let key = VoucherKey::new(Zeroizing::new([8; VoucherKey::LEN]));
-        let denial = key.deny(OLDER, taipe_wire::auth::Method::Append, 1, [7; 32]);
+        let denial = key.deny(OLDER, None, taipe_wire::auth::Method::Append, 1, [7; 32]);
         let (fences, _asked, driver) = authorizing(Err(Unauthorized::Denied(denial))).await;
         driver.detach();
         let admit = fences.number();

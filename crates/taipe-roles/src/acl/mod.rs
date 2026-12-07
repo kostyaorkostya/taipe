@@ -4,7 +4,7 @@
 mod server;
 
 use serde::{Deserialize, Serialize};
-use taipe_core::log::IdentityId;
+use taipe_core::log::{IdentityId, TopicId};
 use taipe_ipc::{Method as Call, Protocol, Reply, Sent};
 use taipe_wire::auth::{
     ConnectionId, DenialVoucher, FenceVoucher, MAC_LEN, Method, Ticket, Voucher,
@@ -38,13 +38,16 @@ pub struct Admit {
 
 /// Asks for a voucher for the request of `method` and `id` on the
 /// connection `connection`, whose messages, as its client sent them, hash
-/// to `hash`.
+/// to `hash`, on `topic`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Authorize {
     pub connection: ConnectionId,
     pub method: Method,
     pub id: u64,
     pub hash: [u8; HASH_LEN],
+    /// The topic the request names; `None` for a head or an append, and for
+    /// a search or a show whose topic field is not 16 bytes.
+    pub topic: Option<TopicId>,
 }
 
 /// Tells the ACL server that the connection it recorded as `connection` is

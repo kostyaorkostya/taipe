@@ -338,7 +338,7 @@ impl std::str::FromStr for Capabilities {
     }
 }
 
-/// What a request does to its identity's topic.
+/// What a request does to a topic.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Access {
@@ -462,6 +462,8 @@ pub enum Denied {
     Revoked,
     #[error("the identity lacks {0:?} access")]
     Lacks(Access),
+    #[error("the identity may not use the topic named")]
+    OtherTopic,
     #[error("the identity's topic is deleted")]
     TopicDeleted,
     #[error("the identity's topic is being archived")]
@@ -570,14 +572,22 @@ impl Registry {
         self.keys.get(key).and_then(|id| self.identities.get(id))
     }
 
-    /// Returns the topic that `identity` may `access`.
+    /// Returns the topic that `identity` may `access`: for `Read` and
+    /// `Search`, `named`, the topic a request names; for `Write`, the
+    /// identity's topic, whatever `named` is.
     ///
     /// # Errors
     ///
     /// Returns [`Denied`] if the identity is unknown or revoked, lacks the
     /// capability, or its topic is deleted or archived, or is being archived
-    /// and `access` writes.
-    pub fn authorize(&self, identity: IdentityId, access: Access) -> Result<TopicId, Denied> {
+    /// and `access` writes, and for `Read` and `Search` if `named` is not
+    /// the identity's topic.
+    pub fn authorize(
+        &self,
+        identity: IdentityId,
+        access: Access,
+        named: Option<TopicId>,
+    ) -> Result<TopicId, Denied> {
         let identity = self.identity(identity).ok_or(Denied::UnknownIdentity)?;
         if identity.revoked {
             return Err(Denied::Revoked);
@@ -586,6 +596,9 @@ impl Registry {
             return Err(Denied::Lacks(access));
         }
         let topic = identity.topic;
+        if access != Access::Write && named != Some(topic) {
+            return Err(Denied::OtherTopic);
+        }
         match self.topic(topic).map(|topic| topic.state) {
             None | Some(TopicState::Deleted) => return Err(Denied::TopicDeleted),
             Some(TopicState::Archived(_)) => return Err(Denied::TopicArchived),

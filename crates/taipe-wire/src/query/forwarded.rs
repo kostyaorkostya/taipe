@@ -3,6 +3,7 @@
 //! bytes the voucher and the client's MAC cover, and MACs its answers for
 //! the client.
 
+use bytes::Bytes;
 use prost::Message;
 use taipe_core::log::TopicId;
 use taipe_core::search::{Ambiguous, Input, Page, Shown};
@@ -87,7 +88,7 @@ pub fn open_search(
     let authorized = &forwarded.voucher.authorized;
     let messages = keys.open(forwarded, now, &|_| 1)?;
     let (search, topic) = search(messages, authorized.method, authorized.id)?;
-    vouched(topic, authorized.topic)?;
+    vouched(&topic, authorized.topic)?;
     Ok(search)
 }
 
@@ -107,30 +108,49 @@ pub fn open_show(
     let authorized = &forwarded.voucher.authorized;
     let messages = keys.open(forwarded, now, &|_| 1)?;
     let (show, topic) = show(messages, authorized.method, authorized.id)?;
-    vouched(topic, authorized.topic)?;
+    vouched(&topic, authorized.topic)?;
     Ok(show)
 }
 
 /// Checks `denied` as [`WorkerKeys::open_denied`] does, and that it is the
-/// search or the show its denial voucher names. A search that breaks a
-/// rule its client is told about as invalid passes.
+/// search or the show its denial voucher names, and returns what the worker
+/// answers it: [`Answer::Denied`] if it names the topic the denial voucher
+/// names, and [`Answer::Invalid`] if its topic field is not 16 bytes and the
+/// denial voucher names no topic. A search that breaks another rule its
+/// client is told about as invalid is answered as denied.
 ///
 /// # Errors
 ///
-/// Returns the [`Rejection`] of the first check that fails.
-pub fn open_denied(keys: &WorkerKeys, denied: &Forwarded<DenialVoucher>) -> Result<(), Rejection> {
-    let DenialVoucher { method, id, .. } = denied.voucher;
+/// Returns the [`Rejection`] of the first check that fails, and
+/// [`Rejection::Request`] for a request on another topic than the denial
+/// voucher's, or on none.
+pub fn open_denied(
+    keys: &WorkerKeys,
+    denied: &Forwarded<DenialVoucher>,
+) -> Result<Answer, Rejection> {
+    let DenialVoucher {
+        topic, method, id, ..
+    } = denied.voucher;
     let messages = keys.open_denied(denied, &|_| 1)?;
-    match method {
-        Method::Search => search(messages, method, id).map(drop),
-        Method::Show => show(messages, method, id).map(drop),
-        Method::Head | Method::Append => Err(Rejection::Request),
+    let field = match method {
+        Method::Search => search(messages, method, id)?.1,
+        Method::Show => show(messages, method, id)?.1,
+        Method::Head | Method::Append => return Err(Rejection::Request),
+    };
+    match (named_topic(&field), topic) {
+        (Some(named), Some(topic)) if named == topic => Ok(Answer::Denied),
+        (None, None) => Ok(Answer::Invalid(format!(
+            "the topic id is {} bytes, not 16",
+            field.len()
+        ))),
+        _ => Err(Rejection::Request),
     }
 }
 
-/// Checks that the request names `topic`, the one its voucher names.
-fn vouched(named: Option<TopicId>, topic: TopicId) -> Result<(), Rejection> {
-    if named == Some(topic) {
+/// Checks that the request, whose topic field is `field`, names `topic`,
+/// the one its voucher names.
+fn vouched(field: &[u8], topic: TopicId) -> Result<(), Rejection> {
+    if named_topic(field) == Some(topic) {
         Ok(())
     } else {
         Err(Rejection::Request)
@@ -138,12 +158,12 @@ fn vouched(named: Option<TopicId>, topic: TopicId) -> Result<(), Rejection> {
 }
 
 /// Returns what the search `messages` hold asks, or why it cannot run as
-/// asked, and the topic it names, if it is the search of `method` and `id`.
+/// asked, and its topic field, if it is the search of `method` and `id`.
 fn search(
     messages: Vec<QueryClientMessage>,
     method: Method,
     id: u64,
-) -> Result<(Result<SearchArgs, String>, Option<TopicId>), Rejection> {
+) -> Result<(Result<SearchArgs, String>, Bytes), Rejection> {
     let Some((query_request::Body::Search(search), topic)) =
         request(messages, Method::Search, method, id)
     else {
@@ -152,13 +172,13 @@ fn search(
     Ok((SearchArgs::from_wire(search), topic))
 }
 
-/// Returns what the show `messages` hold asks, and the topic it names, if
-/// it is the show of `method` and `id`.
+/// Returns what the show `messages` hold asks, and its topic field, if it
+/// is the show of `method` and `id`.
 fn show(
     messages: Vec<QueryClientMessage>,
     method: Method,
     id: u64,
-) -> Result<(ShowArgs, Option<TopicId>), Rejection> {
+) -> Result<(ShowArgs, Bytes), Rejection> {
     let Some((query_request::Body::Show(show), topic)) =
         request(messages, Method::Show, method, id)
     else {
@@ -168,24 +188,23 @@ fn show(
 }
 
 /// Returns the body of the request in `messages`, which hold at most one
-/// message, and the topic it names, if it is a request of `asked` and the
-/// one of `method` and `id` that its voucher names.
+/// message, and its topic field, if it is a request of `asked` and the one
+/// of `method` and `id` that its voucher names.
 fn request(
     messages: Vec<QueryClientMessage>,
     asked: Method,
     method: Method,
     id: u64,
-) -> Option<(query_request::Body, Option<TopicId>)> {
+) -> Option<(query_request::Body, Bytes)> {
     let Some(query_client_message::Body::Request(request)) =
         messages.into_iter().next().and_then(|first| first.body)
     else {
         return None;
     };
-    let topic = named_topic(&request);
     let body = request.body?;
     let sent = match body {
         query_request::Body::Search(_) => Method::Search,
         query_request::Body::Show(_) => Method::Show,
     };
-    (sent == asked && method == asked && request.id == id).then_some((body, topic))
+    (sent == asked && method == asked && request.id == id).then_some((body, request.topic))
 }

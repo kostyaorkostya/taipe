@@ -328,9 +328,10 @@ impl Unvouched {
 
 impl Front {
     /// The topic the scheduler queues every denial under, beside the real
-    /// topics, as a denial voucher names none: denials share one topic's
-    /// part of the worker, and within it each identity its own. Topics are
-    /// drawn at random, so a real one is all zeros only by a 2⁻¹²⁸ chance.
+    /// topics, so that a client naming many topics it may not use opens no
+    /// queue for each: denials share one topic's part of the worker, and
+    /// within it each identity its own. Topics are drawn at random, so a
+    /// real one is all zeros only by a 2⁻¹²⁸ chance.
     const DENIALS: TopicId = TopicId([0; 16]);
 
     /// Serves hellos to the server's keys whose public keys are `keys`, the
@@ -435,13 +436,8 @@ impl Front {
                     match server.next_request() {
                         Ok(Some(request)) => {
                             active.set(self.gate.clock().now());
-                            let acl = Self::authorize(
-                                &self.gate,
-                                identity,
-                                id,
-                                lifetime_end,
-                                request.sent(),
-                            );
+                            let acl =
+                                Self::authorize(&self.gate, identity, id, lifetime_end, &request);
                             let _ =
                                 requests.unbounded_send((request, self.gate.clock().now(), acl));
                         }
@@ -565,22 +561,24 @@ impl Front {
             .unwrap_or(Some(Given::Unauthenticated(Unauthenticated::Unavailable)))
     }
 
-    /// Asks the ACL server of `gate` for a voucher for the request `sent` of
+    /// Asks the ACL server of `gate` for a voucher for `request` of
     /// `identity` on the connection `connection`, whose lifetime ends at
-    /// `lifetime_end`, before returning, so that it is asked in the order of
-    /// these calls.
+    /// `lifetime_end`, on the topic it names, before returning, so that it
+    /// is asked in the order of these calls.
     fn authorize(
         gate: &Gate,
         identity: IdentityId,
         connection: ConnectionId,
         lifetime_end: Instant,
-        sent: &Sent,
+        request: &Request,
     ) -> Authorizing {
+        let sent = request.sent();
         let call = gate.authorize(Authorize {
             connection,
             method: sent.method,
             id: sent.id,
             hash: sent.hash,
+            topic: request.topic(),
         });
         let clock = Rc::clone(gate.clock());
         Box::pin(async move {

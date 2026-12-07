@@ -262,6 +262,7 @@ fn authorize(bencher: Bencher) {
                 method: Method::Append,
                 id,
                 hash: [9; 32],
+                topic: None,
             }
         })
         .bench_local_values(|authorize| {

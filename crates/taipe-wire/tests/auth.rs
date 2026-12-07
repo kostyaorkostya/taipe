@@ -702,22 +702,39 @@ fn a_response_key_is_derived_from_the_root_and_the_connection_id_apart_from_its_
 }
 
 #[test]
-fn a_denial_voucher_is_keyed_blake3_over_its_fields_at_fixed_widths() {
+fn a_denial_voucher_is_keyed_blake3_over_its_fields_and_the_topic_it_names_if_any() {
     let id = 0x1112_1314_1516_1718_u64;
-    let mut input = b"taipe denial v1".to_vec();
-    input.extend_from_slice(&[1; 16]);
-    input.push(3);
-    input.extend_from_slice(&id.to_le_bytes());
-    input.extend_from_slice(&[7; 32]);
-    let voucher = voucher_key(8).deny(CONNECTION, Method::Search, id, [7; 32]);
-    assert_eq!(
-        (voucher.connection, voucher.method, voucher.id, voucher.hash),
-        (CONNECTION, Method::Search, id, [7; 32])
-    );
-    assert_eq!(
-        voucher.tag,
-        *blake3::keyed_hash(&[8; 32], &input).as_bytes()
-    );
+    let other = TopicId([9; 16]);
+    let mut tags = Vec::new();
+    for (topic, named) in [
+        (None, vec![0]),
+        (Some(TOPIC), [&[1][..], &[6; 16]].concat()),
+        (Some(other), [&[1][..], &[9; 16]].concat()),
+    ] {
+        let mut input = b"taipe denial v1".to_vec();
+        input.extend_from_slice(&[1; 16]);
+        input.extend_from_slice(&named);
+        input.push(3);
+        input.extend_from_slice(&id.to_le_bytes());
+        input.extend_from_slice(&[7; 32]);
+        let voucher = voucher_key(8).deny(CONNECTION, topic, Method::Search, id, [7; 32]);
+        assert_eq!(
+            (
+                voucher.connection,
+                voucher.topic,
+                voucher.method,
+                voucher.id,
+                voucher.hash
+            ),
+            (CONNECTION, topic, Method::Search, id, [7; 32])
+        );
+        assert_eq!(
+            voucher.tag,
+            *blake3::keyed_hash(&[8; 32], &input).as_bytes()
+        );
+        tags.push(voucher.tag);
+    }
+    assert!(tags[0] != tags[1] && tags[1] != tags[2] && tags[0] != tags[2]);
 }
 
 #[test]
@@ -735,9 +752,16 @@ fn a_fence_voucher_is_keyed_blake3_over_the_connection_and_the_hellos_timestamp(
 }
 
 /// Returns the denial voucher the ACL server issues for `sent` on
-/// `CONNECTION`.
+/// `CONNECTION`, a search or a show naming `TOPIC`.
 fn denial_for(sent: &Sent) -> DenialVoucher {
-    voucher_key(8).deny(CONNECTION, sent.method, sent.id, sent.hash)
+    let topic = matches!(sent.method, Method::Search | Method::Show).then_some(TOPIC);
+    denial_naming(sent, topic)
+}
+
+/// Returns the denial voucher the ACL server issues for `sent` on
+/// `CONNECTION`, naming `topic`.
+fn denial_naming(sent: &Sent, topic: Option<TopicId>) -> DenialVoucher {
+    voucher_key(8).deny(CONNECTION, topic, sent.method, sent.id, sent.hash)
 }
 
 fn genuine_denied() -> Forwarded<DenialVoucher> {
@@ -750,14 +774,50 @@ fn denial_rejected(denied: &Forwarded<DenialVoucher>) -> Rejection {
 }
 
 #[test]
-fn a_genuine_denied_request_opens() {
-    query::open_denied(&worker_keys(), &genuine_denied()).unwrap();
+fn a_genuine_denied_request_opens_to_a_denial() {
+    assert_eq!(
+        query::open_denied(&worker_keys(), &genuine_denied()).unwrap(),
+        query::Answer::Denied
+    );
+}
+
+#[test]
+fn a_denied_request_is_answered_only_under_a_denial_voucher_for_the_topic_it_names() {
+    let sent = sent_search();
+    for topic in [Some(TopicId([9; 16])), None] {
+        let denied = Forwarded::new(denial_naming(&sent, topic), sent.clone());
+        assert!(
+            matches!(denial_rejected(&denied), Rejection::Request),
+            "{topic:?}"
+        );
+    }
+    for len in [0, 15, 17] {
+        let malformed = read(&claimed(
+            &naming(search_message(0), &vec![6; len]),
+            Method::Search,
+            0,
+        ))
+        .sent()
+        .clone();
+        let denied = Forwarded::new(denial_naming(&malformed, Some(TOPIC)), malformed.clone());
+        assert!(
+            matches!(denial_rejected(&denied), Rejection::Request),
+            "{len}"
+        );
+        let denied = Forwarded::new(denial_naming(&malformed, None), malformed);
+        assert_eq!(
+            query::open_denied(&worker_keys(), &denied).unwrap(),
+            query::Answer::Invalid(format!("the topic id is {len} bytes, not 16")),
+        );
+    }
 }
 
 #[test]
 fn a_denial_voucher_with_any_field_altered_or_issued_under_another_key_is_rejected() {
     let alterations: Vec<fn(&mut DenialVoucher)> = vec![
         |voucher| voucher.connection = OTHER_CONNECTION,
+        |voucher| voucher.topic = None,
+        |voucher| voucher.topic = Some(TopicId([9; 16])),
         |voucher| voucher.method = Method::Show,
         |voucher| voucher.id += 1,
         |voucher| voucher.hash[31] ^= 1,
@@ -771,12 +831,13 @@ fn a_denial_voucher_with_any_field_altered_or_issued_under_another_key_is_reject
     let mut denied = genuine_denied();
     let DenialVoucher {
         connection,
+        topic,
         method,
         id,
         hash,
         ..
     } = denied.voucher;
-    denied.voucher = voucher_key(7).deny(connection, method, id, hash);
+    denied.voucher = voucher_key(7).deny(connection, topic, method, id, hash);
     assert!(matches!(denial_rejected(&denied), Rejection::Voucher));
 }
 
@@ -791,7 +852,7 @@ fn a_denial_voucher_for_altered_bytes_another_connection_or_another_id_is_reject
         ..
     } = denied.voucher;
     let reissued = |connection, method, id, hash: [u8; 32]| Forwarded {
-        voucher: voucher_key(8).deny(connection, method, id, hash),
+        voucher: voucher_key(8).deny(connection, Some(TOPIC), method, id, hash),
         ..denied.clone()
     };
     let mut altered_hash = hash;
@@ -919,6 +980,28 @@ fn a_denied_head_and_append_open_and_one_denied_as_the_other_is_rejected() {
         ingest::open_denied(&worker_keys(), &search_on_ingest, 1 << 20),
         Err(Rejection::Request)
     ));
+}
+
+#[test]
+fn a_denied_head_or_append_under_a_denial_voucher_naming_a_topic_is_rejected() {
+    let (head, append) = sent_head_and_append();
+    for sent in [head, append] {
+        let denied = Forwarded::new(denial_naming(&sent, Some(TOPIC)), sent.clone());
+        assert!(
+            matches!(
+                ingest::open_denied(&worker_keys(), &denied, 1 << 20),
+                Err(Rejection::Request)
+            ),
+            "{:?}",
+            sent.method
+        );
+        let mut forged = Forwarded::new(denial_naming(&sent, Some(TOPIC)), sent);
+        forged.mac[0] ^= 1;
+        assert!(matches!(
+            ingest::open_denied(&worker_keys(), &forged, 1 << 20),
+            Err(Rejection::Mac)
+        ));
+    }
 }
 
 #[test]

@@ -426,6 +426,7 @@ impl<'a> Server<'a> {
                 }
                 Unvouched::Denied(_) => Unauthorized::Denied(self.vouchers.key.deny(
                     request.connection,
+                    request.topic,
                     request.method,
                     request.id,
                     request.hash,
@@ -442,6 +443,7 @@ impl<'a> Server<'a> {
             method,
             id,
             hash,
+            topic: named,
         } = *request;
         let entry = self
             .table
@@ -459,7 +461,7 @@ impl<'a> Server<'a> {
         self.refresh().map_err(Unvouched::Storage)?;
         let topic = self
             .seen
-            .authorize(identity, method.access())
+            .authorize(identity, method.access(), named)
             .map_err(Unvouched::Denied)?;
         let expiry = self.vouchers.expiry(method, lifetime_end, now);
         Ok(self.vouchers.key.issue(Authorized {

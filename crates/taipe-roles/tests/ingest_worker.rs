@@ -1995,7 +1995,7 @@ fn denied_head(stream: &StreamId) -> Deny {
     let sent = sent(|client| {
         client.head(&stream.path).unwrap();
     });
-    let voucher = voucher_key().deny(CONNECTION, sent.method, sent.id, sent.hash);
+    let voucher = voucher_key().deny(CONNECTION, None, sent.method, sent.id, sent.hash);
     Deny {
         denied: Forwarded::new(voucher, sent),
     }
@@ -2018,7 +2018,7 @@ fn a_request_its_acl_server_denied_is_answered_denied_under_its_connections_resp
         bytes: append.forwarded.bytes,
         mac: append.forwarded.mac,
     };
-    let voucher = voucher_key().deny(CONNECTION, sent.method, sent.id, sent.hash);
+    let voucher = voucher_key().deny(CONNECTION, None, sent.method, sent.id, sent.hash);
     let hash = sent.hash;
     let denied = worker
         .checked()
@@ -2049,6 +2049,7 @@ fn a_denial_whose_request_or_voucher_was_altered_gets_no_answer() {
     let voucher = other_connection.denied.voucher;
     other_connection.denied.voucher = voucher_key().deny(
         ConnectionId([9; ConnectionId::LEN]),
+        None,
         voucher.method,
         voucher.id,
         voucher.hash,

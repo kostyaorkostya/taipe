@@ -1610,6 +1610,7 @@ async fn an_acl_server_answers_from_the_control_database_as_it_changes() {
         method: Method::Append,
         id,
         hash: [3; 32],
+        topic: None,
     };
     let voucher = client.call(write(0)).await.unwrap().unwrap();
     assert_eq!(

@@ -174,15 +174,18 @@ impl Service for Serving<'_, '_> {
 
     fn deny(&mut self, Deny { denied }: Deny) -> Option<Authenticated> {
         let voucher = denied.voucher;
-        if let Err(rejection) = wire::open_denied(self.keys, &denied) {
-            Unchecked::report(&rejection.into(), voucher.method);
-            return None;
-        }
+        let answer = match wire::open_denied(self.keys, &denied) {
+            Ok(answer) => answer,
+            Err(rejection) => {
+                Unchecked::report(&rejection.into(), voucher.method);
+                return None;
+            }
+        };
         let key = self.keys.response_key(voucher.connection);
-        let denied = Answer::Denied
+        let answered = answer
             .authenticate(&key, voucher.id, &voucher.hash)
             .expect("a denial fits a message");
-        Some(denied)
+        Some(answered)
     }
 }
 

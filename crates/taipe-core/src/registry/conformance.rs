@@ -43,6 +43,7 @@ macro_rules! registry_conformance {
             revoked_identity_keeps_its_row,
             revoked_identity_cannot_be_changed,
             authorize_returns_the_identitys_topic,
+            authorize_denies_a_topic_named_other_than_the_identitys,
             authorize_denies_missing_capability,
             authorize_denies_revoked_and_unknown_identities,
             refused_change_changes_nothing,
@@ -254,7 +255,7 @@ pub fn renamed_topic_keeps_its_id(registries: &mut dyn Registries) {
         Some(topic_id(1))
     );
     assert_eq!(
-        registry.authorize(identity_id(1), Access::Write),
+        registry.authorize(identity_id(1), Access::Write, None),
         Ok(topic_id(1))
     );
 }
@@ -365,7 +366,7 @@ pub fn deleted_topic_keeps_its_row_and_revokes_its_identities(registries: &mut d
     assert_eq!(revoked(1), Some(true));
     assert_eq!(revoked(2), Some(false));
     assert_eq!(
-        registry.authorize(identity_id(1), Access::Write),
+        registry.authorize(identity_id(1), Access::Write, None),
         Err(Denied::Revoked)
     );
 }
@@ -525,19 +526,19 @@ pub fn search_and_read_are_granted_apart(registries: &mut dyn Registries) {
     );
     let registry = registry(registries);
     assert_eq!(
-        registry.authorize(identity_id(1), Access::Read),
+        registry.authorize(identity_id(1), Access::Read, Some(topic_id(1))),
         Ok(topic_id(1))
     );
     assert_eq!(
-        registry.authorize(identity_id(1), Access::Search),
+        registry.authorize(identity_id(1), Access::Search, Some(topic_id(1))),
         Err(Denied::Lacks(Access::Search))
     );
     assert_eq!(
-        registry.authorize(identity_id(2), Access::Search),
+        registry.authorize(identity_id(2), Access::Search, Some(topic_id(1))),
         Ok(topic_id(1))
     );
     assert_eq!(
-        registry.authorize(identity_id(2), Access::Read),
+        registry.authorize(identity_id(2), Access::Read, Some(topic_id(1))),
         Err(Denied::Lacks(Access::Read))
     );
 }
@@ -558,11 +559,11 @@ pub fn capabilities_can_be_taken_away(registries: &mut dyn Registries) {
     );
     let registry = registry(registries);
     assert_eq!(
-        registry.authorize(identity_id(1), Access::Read),
+        registry.authorize(identity_id(1), Access::Read, Some(topic_id(1))),
         Ok(topic_id(1))
     );
     assert_eq!(
-        registry.authorize(identity_id(1), Access::Write),
+        registry.authorize(identity_id(1), Access::Write, None),
         Err(Denied::Lacks(Access::Write))
     );
     assert_eq!(
@@ -619,12 +620,42 @@ pub fn authorize_returns_the_identitys_topic(registries: &mut dyn Registries) {
     );
     let registry = registry(registries);
     assert_eq!(
-        registry.authorize(identity_id(1), Access::Write),
+        registry.authorize(identity_id(1), Access::Write, None),
         Ok(topic_id(1))
     );
     assert_eq!(
-        registry.authorize(identity_id(2), Access::Read),
+        registry.authorize(identity_id(2), Access::Read, Some(topic_id(2))),
         Ok(topic_id(2))
+    );
+}
+
+pub fn authorize_denies_a_topic_named_other_than_the_identitys(registries: &mut dyn Registries) {
+    topic_with_user(registries);
+    apply(registries, create_topic(2, "b"));
+    apply(registries, create_topic(3, "c"));
+    apply(registries, Change::DeleteTopic { id: topic_id(3) });
+    let registry = registry(registries);
+    for access in [Access::Read, Access::Search] {
+        assert_eq!(
+            registry.authorize(identity_id(1), access, Some(topic_id(1))),
+            Ok(topic_id(1))
+        );
+        for named in [
+            Some(topic_id(2)),
+            Some(topic_id(3)),
+            Some(topic_id(9)),
+            None,
+        ] {
+            assert_eq!(
+                registry.authorize(identity_id(1), access, named),
+                Err(Denied::OtherTopic),
+                "{access:?} {named:?}"
+            );
+        }
+    }
+    assert_eq!(
+        registry.authorize(identity_id(1), Access::Write, Some(topic_id(2))),
+        Ok(topic_id(1))
     );
 }
 
@@ -636,11 +667,11 @@ pub fn authorize_denies_missing_capability(registries: &mut dyn Registries) {
     );
     let registry = registry(registries);
     assert_eq!(
-        registry.authorize(identity_id(1), Access::Read),
+        registry.authorize(identity_id(1), Access::Read, Some(topic_id(1))),
         Err(Denied::Lacks(Access::Read))
     );
     assert_eq!(
-        registry.authorize(identity_id(2), Access::Write),
+        registry.authorize(identity_id(2), Access::Write, None),
         Err(Denied::Lacks(Access::Write))
     );
 }
@@ -650,11 +681,11 @@ pub fn authorize_denies_revoked_and_unknown_identities(registries: &mut dyn Regi
     apply(registries, Change::RevokeIdentity { id: identity_id(1) });
     let registry = registry(registries);
     assert_eq!(
-        registry.authorize(identity_id(1), Access::Write),
+        registry.authorize(identity_id(1), Access::Write, None),
         Err(Denied::Revoked)
     );
     assert_eq!(
-        registry.authorize(identity_id(2), Access::Write),
+        registry.authorize(identity_id(2), Access::Write, None),
         Err(Denied::UnknownIdentity)
     );
 }
@@ -749,7 +780,7 @@ pub fn reader_sees_each_change_once(registries: &mut dyn Registries) {
     apply(registries, Change::RevokeIdentity { id: identity_id(1) });
     let seen = read(registries).expect("changed");
     assert_eq!(
-        seen.authorize(identity_id(1), Access::Write),
+        seen.authorize(identity_id(1), Access::Write, None),
         Err(Denied::Revoked)
     );
     assert_eq!(read(registries), None);
@@ -1279,7 +1310,7 @@ fn topic_with_user(registries: &mut dyn Registries) {
 }
 
 fn authorized(registries: &mut dyn Registries, access: Access) -> Result<TopicId, Denied> {
-    registry(registries).authorize(identity_id(1), access)
+    registry(registries).authorize(identity_id(1), access, Some(topic_id(1)))
 }
 
 pub fn authorize_denies_writing_a_topic_being_archived(registries: &mut dyn Registries) {

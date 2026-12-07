@@ -21,10 +21,11 @@ pub use forwarded::{Answer, open_denied, open_search, open_show};
 pub use server::{QueryServer, Reply, Request};
 pub use taipe_core::search::{MAX_CURSOR, SealedCursor};
 
-/// Returns the topic `request` names: its topic field, if that is 16 bytes.
-/// The front and the worker both read it so, from the same bytes.
-pub(crate) fn named_topic(request: &v1::QueryRequest) -> Option<TopicId> {
-    <[u8; 16]>::try_from(&request.topic[..]).ok().map(TopicId)
+/// Returns the topic a request whose topic field is `field` names: the
+/// field, if it is 16 bytes. The front and the worker both read it so, from
+/// the same bytes.
+pub(crate) fn named_topic(field: &[u8]) -> Option<TopicId> {
+    <[u8; 16]>::try_from(field).ok().map(TopicId)
 }
 
 /// What the reply announces of a query connection.

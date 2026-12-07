@@ -469,14 +469,15 @@ pub struct Voucher {
     pub tag: [u8; MAC_LEN],
 }
 
-/// The ACL server's word to the worker that the registry denies the
-/// request of `method` and `id` on `connection`, whose messages hash to
-/// `hash`, carried by the front, which cannot forge it. It has no
-/// `PartialEq`, as [`Voucher`] has none.
+/// The ACL server's word to the worker that it denies the request of
+/// `method` and `id` on `connection`, whose messages hash to `hash`, on
+/// `topic`, the topic its front named, if any, carried by the front, which
+/// cannot forge it. It has no `PartialEq`, as [`Voucher`] has none.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DenialVoucher {
     pub connection: ConnectionId,
+    pub topic: Option<TopicId>,
     pub method: Method,
     pub id: u64,
     pub hash: [u8; HASH_LEN],
@@ -520,22 +521,27 @@ impl VoucherKey {
     }
 
     /// Returns the denial voucher for the request of `method` and `id` on
-    /// `connection` whose messages hash to `hash`.
+    /// `connection` whose messages hash to `hash`, on `topic`, the topic its
+    /// front named, if any.
     #[must_use]
     pub fn deny(
         &self,
         connection: ConnectionId,
+        topic: Option<TopicId>,
         method: Method,
         id: u64,
         hash: [u8; HASH_LEN],
     ) -> DenialVoucher {
-        DenialVoucher {
+        let mut voucher = DenialVoucher {
             connection,
+            topic,
             method,
             id,
             hash,
-            tag: *self.denial_tag(connection, method, id, &hash).as_bytes(),
-        }
+            tag: [0; MAC_LEN],
+        };
+        voucher.tag = *self.denial_tag(&voucher).as_bytes();
+        voucher
     }
 
     /// Returns the fence voucher for the connection `connection`, fenced by
@@ -562,19 +568,17 @@ impl VoucherKey {
             .finalize()
     }
 
-    fn denial_tag(
-        &self,
-        connection: ConnectionId,
-        method: Method,
-        id: u64,
-        hash: &[u8; HASH_LEN],
-    ) -> blake3::Hash {
-        blake3::Hasher::new_keyed(&self.0)
-            .update(Self::DENIAL)
-            .update(&connection.0)
-            .update(&[method as u8])
-            .update(&id.to_le_bytes())
-            .update(hash)
+    fn denial_tag(&self, voucher: &DenialVoucher) -> blake3::Hash {
+        let mut hasher = blake3::Hasher::new_keyed(&self.0);
+        hasher.update(Self::DENIAL).update(&voucher.connection.0);
+        match voucher.topic {
+            Some(topic) => hasher.update(&[1]).update(&topic.0),
+            None => hasher.update(&[0]),
+        };
+        hasher
+            .update(&[voucher.method as u8])
+            .update(&voucher.id.to_le_bytes())
+            .update(&voucher.hash)
             .finalize()
     }
 
@@ -595,12 +599,7 @@ impl VoucherKey {
     /// Returns whether `voucher` is one this key issued, comparing in
     /// constant time.
     fn verifies_denial(&self, voucher: &DenialVoucher) -> bool {
-        self.denial_tag(
-            voucher.connection,
-            voucher.method,
-            voucher.id,
-            &voucher.hash,
-        ) == blake3::Hash::from_bytes(voucher.tag)
+        self.denial_tag(voucher) == blake3::Hash::from_bytes(voucher.tag)
     }
 
     /// Returns whether `voucher` is one this key issued, comparing in

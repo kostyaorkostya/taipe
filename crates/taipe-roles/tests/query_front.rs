@@ -189,6 +189,7 @@ async fn acl_server_asking(
                     reply.answer(authorize, |authorize| {
                         Err(Unauthorized::Denied(keys::voucher_key().deny(
                             authorize.connection,
+                            authorize.topic,
                             authorize.method,
                             authorize.id,
                             authorize.hash,
@@ -671,6 +672,71 @@ async fn a_request_without_its_capability_is_denied_and_the_next_answered() {
         })
     ));
     assert!(cli.page("gamma").await.is_ok());
+}
+
+#[compio::test]
+async fn a_request_on_a_topic_not_its_identitys_is_denied_alike_and_the_next_answered() {
+    let elsewhere = TopicId([2; 16]);
+    let mut registry = registry();
+    apply(
+        &mut registry,
+        Change::CreateTopic {
+            id: elsewhere,
+            name: "elsewhere".into(),
+        },
+    );
+    let acl = acl_server(&registry, &config()).await;
+    let front = front_on(config(), 1, acl).await;
+    let mut cli = connect(&front, READER).await;
+    let page = cli.page("beta").await.unwrap();
+    let show = ShowArgs {
+        entry: page.hits[0].reference.0.clone(),
+        before: 0,
+        after: 0,
+        from: None,
+    };
+    let query = Query {
+        terms: vec!["beta".to_owned()],
+        ..Query::default()
+    };
+    for topic in [elsewhere, TopicId([3; 16])] {
+        cli.client
+            .search(
+                topic,
+                &SearchArgs {
+                    query: query.clone(),
+                },
+            )
+            .unwrap();
+        cli.client.show(topic, &show).unwrap();
+        cli.flush().await;
+        assert!(
+            matches!(
+                cli.event().await,
+                Some(Event::Search {
+                    answer: Err(Failure::Denied),
+                    ..
+                })
+            ),
+            "{topic:?}"
+        );
+        assert!(
+            matches!(
+                cli.event().await,
+                Some(Event::Show {
+                    answer: Err(Failure::Denied),
+                    ..
+                })
+            ),
+            "{topic:?}"
+        );
+    }
+    cli.client.show(TOPIC, &show).unwrap();
+    cli.flush().await;
+    assert!(matches!(
+        cli.event().await,
+        Some(Event::Show { answer: Ok(_), .. })
+    ));
 }
 
 #[compio::test]

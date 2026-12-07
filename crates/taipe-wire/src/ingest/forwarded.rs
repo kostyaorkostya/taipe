@@ -124,7 +124,8 @@ pub fn open_append(
 
 /// Checks `denied` as [`WorkerKeys::open_denied`] does, and that it is the
 /// head or the append its denial voucher names, whose lines must fit
-/// `ceiling`.
+/// `ceiling`, under a denial voucher naming no topic, as an ingest request
+/// names none.
 ///
 /// # Errors
 ///
@@ -135,12 +136,24 @@ pub fn open_denied(
     denied: &Forwarded<DenialVoucher>,
     ceiling: u64,
 ) -> Result<(), Rejection> {
-    let DenialVoucher { method, id, .. } = denied.voucher;
+    let DenialVoucher {
+        topic, method, id, ..
+    } = denied.voucher;
+    let unnamed = || match topic {
+        Some(_) => Err(Rejection::Request),
+        None => Ok(()),
+    };
     match method {
-        Method::Head => head(keys.open_denied(denied, &|_| 1)?, method, id).map(drop),
+        Method::Head => {
+            let messages = keys.open_denied(denied, &|_| 1)?;
+            unnamed()?;
+            head(messages, method, id).map(drop)
+        }
         Method::Append => {
             let most = |first: &IngestClientMessage| most(first, ceiling);
-            append(keys.open_denied(denied, &most)?, method, id, ceiling).map(drop)
+            let messages = keys.open_denied(denied, &most)?;
+            unnamed()?;
+            append(messages, method, id, ceiling).map(drop)
         }
         Method::Search | Method::Show => Err(Rejection::Request),
     }

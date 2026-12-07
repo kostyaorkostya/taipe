@@ -279,7 +279,7 @@ impl QueryServer {
         };
         self.awaiting = Some(Awaiting {
             id,
-            held: kind.map(|kind| (kind, bytes, named_topic(request))),
+            held: kind.map(|kind| (kind, bytes, named_topic(&request.topic))),
         });
         Ok(None)
     }

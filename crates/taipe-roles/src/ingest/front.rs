@@ -355,6 +355,7 @@ impl Front {
                         method: sent.method,
                         id: sent.id,
                         hash: sent.hash,
+                        topic: None,
                     });
                     let clock = Rc::clone(self.gate.clock());
                     let acl = Box::pin(async move {
