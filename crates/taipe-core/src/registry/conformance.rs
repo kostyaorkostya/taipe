@@ -92,6 +92,7 @@ macro_rules! registry_conformance {
             list_pages_the_allowed_topics_in_id_order,
             list_says_more_only_past_a_full_page,
             list_leaves_out_archived_and_deleted_topics,
+            list_keeps_a_topic_being_archived,
             list_depends_only_on_the_topics_the_identity_may_use,
             list_of_an_identity_holding_only_list_is_empty,
             list_denies_without_list_revoked_and_unknown_identities,
@@ -2068,6 +2069,21 @@ pub fn list_leaves_out_archived_and_deleted_topics(registries: &mut dyn Registri
     assert!(!first.more);
     apply(registries, unarchive_topic(3));
     assert_eq!(page(registries, None).topics.get(2), Some(&listed(3)));
+}
+
+pub fn list_keeps_a_topic_being_archived(registries: &mut dyn Registries) {
+    lister_of(registries, 3);
+    begin(
+        registries,
+        Operation::Archiving {
+            id: operation_id(1),
+            topic: topic_id(2),
+        },
+    );
+    assert_eq!(
+        page(registries, None).topics,
+        (1..=3).map(listed).collect::<Vec<_>>()
+    );
 }
 
 pub fn list_depends_only_on_the_topics_the_identity_may_use(registries: &mut dyn Registries) {
