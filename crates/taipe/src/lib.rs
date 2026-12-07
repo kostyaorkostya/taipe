@@ -599,8 +599,8 @@ fn connect_message(server: &str, error: &ConnectError) -> String {
         format!(
             "{server} did not answer the handshake. A taipe server answers only clients it \
              knows, so check that the credential's server_key is this server's, that the \
-             identity is not revoked and is allowed a topic or holds list, that this host's \
-             clock is right, and that {server} is the server's query listener"
+             identity is not revoked and is allowed a topic not deleted, or holds list, that \
+             this host's clock is right, and that {server} is the server's query listener"
         )
     } else {
         format!("cannot reach {server}: {error}; try again")
@@ -700,7 +700,7 @@ mod tests {
             for cause in [
                 "server_key is this server's",
                 "not revoked",
-                "allowed a topic or holds list",
+                "allowed a topic not deleted, or holds list",
                 "clock",
                 "query listener",
             ] {
