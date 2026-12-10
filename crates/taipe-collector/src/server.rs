@@ -1186,7 +1186,7 @@ mod tests {
         let front = async {
             let mut front = Front::accept(&listener, LIMITS).await;
             front.send(|_, _| {}).await;
-            assert!(front.receive().await, "the collector sent DONE");
+            assert!(front.receive().await, "the collector sent something");
             front.end(ending).await;
         };
         let finishing = async {
@@ -1205,7 +1205,8 @@ mod tests {
     }
 
     #[compio::test]
-    async fn an_end_with_done_after_the_collectors_done_starts_the_backoff_over_at_any_age() {
+    async fn an_end_with_done_after_the_collectors_done_starts_the_backoff_over_before_it_is_stable()
+     {
         let (finished, waits) = Box::pin(waits_after_finishing(Ending::End(Reason::Done))).await;
         finished.unwrap();
         let first = Dialer::BACKOFF_FIRST;
