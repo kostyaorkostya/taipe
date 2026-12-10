@@ -965,6 +965,48 @@ mod tests {
     }
 
     #[compio::test]
+    async fn a_reconnect_after_an_expired_end_waits_the_drawn_backoff() {
+        let (listener, address) = listener().await;
+        let expiring = async {
+            let mut front = Front::accept(&listener, LIMITS).await;
+            front.send(|_, _| {}).await;
+            assert!(front.receive().await, "the collector sent a head");
+            front.send(|server, _| server.close(Reason::Expired)).await;
+            front
+        };
+        let asking = async {
+            let mut server = connect(address).await;
+            server.head(b"/head").unwrap();
+            let error = server.answer().await.err().unwrap();
+            assert!(matches!(error, UploadError::Ended(_)), "{error}");
+            server
+        };
+        let (mut server, front) = Box::pin(futures_util::future::join(asking, expiring)).await;
+        let wait = Duration::from_millis(300);
+        server.dialer.backoff = Backoff::new(wait * 4, wait * 4);
+        server.dialer.random = Fixed::of(wait);
+        let accepted = RefCell::new(Vec::new());
+        let started = SystemClock.now();
+        let closing = async {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                drop(stream);
+                accepted.borrow_mut().push(SystemClock.now() - started);
+            }
+        };
+        let reconnecting = futures_util::future::join(server.reconnect(), closing);
+        assert!(timeout(Duration::from_secs(1), reconnecting).await.is_err());
+        let accepted = accepted.into_inner();
+        assert!(
+            accepted
+                .first()
+                .is_some_and(|&first| wait <= first && first < wait * 4),
+            "{accepted:?}"
+        );
+        drop(front);
+    }
+
+    #[compio::test]
     async fn the_last_start_is_the_margin_before_the_end_of_the_lifetime_its_reply_carried() {
         let (listener, address) = listener().await;
         let serving = compio::runtime::spawn(serve(listener, LIMITS, |_, _| {}));
