@@ -183,11 +183,7 @@ impl<'a> Ingestion<'a> {
                 continue;
             }
             if !self.in_flight.is_empty() {
-                let grace = self.stop_wait;
-                let stopped = async {
-                    (&mut stop).await;
-                    compio::time::sleep(grace).await;
-                };
+                let stopped = Self::stopped(&mut stop, self.stop_wait);
                 let answer = match select(pin!(self.upload.answer()), pin!(stopped)).await {
                     Either::Left((answer, _)) => answer,
                     Either::Right(((), _)) => {
@@ -219,13 +215,8 @@ impl<'a> Ingestion<'a> {
                 self.wake();
             }
             if spoken {
-                let grace = self.stop_wait;
-                let stopped = async {
-                    (&mut stop).await;
-                    compio::time::sleep(grace).await;
-                };
-                if let Either::Right(((), _)) = select(self.upload.take_end(), pin!(stopped)).await
-                {
+                let stopped = pin!(Self::stopped(&mut stop, self.stop_wait));
+                if let Either::Right(((), _)) = select(self.upload.take_end(), stopped).await {
                     warn!("no end in time to stop; dropping the connection");
                     return Ok(());
                 }
@@ -237,6 +228,12 @@ impl<'a> Ingestion<'a> {
             Err(_) => warn!("the destination did not end the connection in time"),
         }
         Ok(())
+    }
+
+    /// Resolves `grace` after `stop` does.
+    async fn stopped(stop: &mut Fuse<Waiting<'static, ()>>, grace: Duration) {
+        stop.await;
+        compio::time::sleep(grace).await;
     }
 
     #[cfg(test)]
