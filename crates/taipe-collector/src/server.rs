@@ -193,8 +193,8 @@ impl Dialer {
     const HANDSHAKE_MAX: Duration = Duration::from_secs(16);
     const BACKOFF_FIRST: Duration = Duration::from_secs(1);
     const BACKOFF_MAX: Duration = Duration::from_secs(60);
-    /// How long after a connection was made something must be read from it
-    /// for the next wait to start the backoff over.
+    /// How long after a connection was made something read from it starts
+    /// the backoff over for the next wait.
     const STABLE: Duration = Duration::from_secs(60);
 
     /// Connects, at once and then after each failed attempt's backoff, and
@@ -460,7 +460,12 @@ impl Upload for Server {
                     .await
                     .map_err(|_| UploadError::Ended("no end in time".into()))??;
                 match event {
-                    Event::End(Reason::Done) => return Ok(()),
+                    Event::End(Reason::Done) => {
+                        if !live.send_failed {
+                            self.dialer.backoff.reset();
+                        }
+                        return Ok(());
+                    }
                     Event::End(other) => return Err(self.ended(other)),
                     Event::Fenced { hello } => return Err(UploadError::Fenced { hello }),
                     Event::Head { .. } | Event::Append { .. } => {}
@@ -710,6 +715,15 @@ mod tests {
             self.transport.seal(&plain, &mut self.out).unwrap();
             let BufResult(written, _) = self.stream.write_all(std::mem::take(&mut self.out)).await;
             written.unwrap();
+        }
+
+        /// Ends the connection as `ending` says.
+        async fn end(mut self, ending: Ending) {
+            match ending {
+                Ending::End(reason) => self.send(|server, _| server.close(reason)).await,
+                Ending::Close => {}
+                Ending::Reset => self.stream.set_zero_linger().unwrap(),
+            }
         }
 
         /// Reads what the collector sent next into the ingest server, and
@@ -1158,6 +1172,107 @@ mod tests {
             "{error}"
         );
         assert_eq!(server.dialer.wait(), Dialer::BACKOFF_MAX);
+        drop(server);
+        serving.await.unwrap();
+    }
+
+    /// Returns how the collector's finish ended, and the waits before its
+    /// next dial and after that dial fails, when its ceiling was
+    /// [`CEILING_AFTER_TWO_DRAWS`] and a front ended its connection as
+    /// `ending` says once the collector sent `DONE`. The connection is far
+    /// younger than [`Dialer::STABLE`].
+    async fn waits_after_finishing(ending: Ending) -> (Result<(), UploadError>, [Duration; 2]) {
+        let (listener, address) = listener().await;
+        let front = async {
+            let mut front = Front::accept(&listener, LIMITS).await;
+            front.send(|_, _| {}).await;
+            assert!(front.receive().await, "the collector sent DONE");
+            front.end(ending).await;
+        };
+        let finishing = async {
+            let mut server = connect(address).await;
+            backed_off_twice(&mut server.dialer);
+            let finished = server.finish().await;
+            (server, finished)
+        };
+        let ((mut server, finished), ()) =
+            Box::pin(futures_util::future::join(finishing, front)).await;
+        let waits = [
+            next_wait(&mut server.dialer),
+            server.dialer.backoff.next(&Failing),
+        ];
+        (finished, waits)
+    }
+
+    #[compio::test]
+    async fn an_end_with_done_after_the_collectors_done_starts_the_backoff_over_at_any_age() {
+        let (finished, waits) = Box::pin(waits_after_finishing(Ending::End(Reason::Done))).await;
+        finished.unwrap();
+        let first = Dialer::BACKOFF_FIRST;
+        assert_eq!(waits, [first, first * 2]);
+    }
+
+    #[compio::test]
+    async fn an_end_with_expired_after_the_collectors_done_leaves_the_backoff_where_it_was() {
+        let (finished, waits) = Box::pin(waits_after_finishing(Ending::End(Reason::Expired))).await;
+        let error = finished.unwrap_err();
+        assert!(matches!(error, UploadError::Ended(_)), "{error}");
+        assert_eq!(
+            waits,
+            [CEILING_AFTER_TWO_DRAWS, CEILING_AFTER_TWO_DRAWS * 2]
+        );
+    }
+
+    #[compio::test]
+    async fn an_end_with_busy_after_the_collectors_done_waits_the_named_wait_then_the_backoff() {
+        let (finished, waits) = Box::pin(waits_after_finishing(Ending::End(Reason::Busy {
+            retry_after_ms: u32::MAX,
+        })))
+        .await;
+        let error = finished.unwrap_err();
+        assert!(
+            matches!(error, UploadError::Busy(named) if named == Dialer::BACKOFF_MAX),
+            "{error}"
+        );
+        assert_eq!(waits, [Dialer::BACKOFF_MAX, CEILING_AFTER_TWO_DRAWS]);
+    }
+
+    #[compio::test]
+    async fn a_close_after_the_collectors_done_leaves_the_backoff_where_it_was() {
+        let (finished, waits) = Box::pin(waits_after_finishing(Ending::Close)).await;
+        let error = finished.unwrap_err();
+        assert!(matches!(error, UploadError::Ended(_)), "{error}");
+        assert_eq!(
+            waits,
+            [CEILING_AFTER_TWO_DRAWS, CEILING_AFTER_TWO_DRAWS * 2]
+        );
+    }
+
+    #[compio::test]
+    async fn a_reset_after_the_collectors_done_leaves_the_backoff_where_it_was() {
+        let (finished, waits) = Box::pin(waits_after_finishing(Ending::Reset)).await;
+        let error = finished.unwrap_err();
+        assert!(matches!(error, UploadError::Io(_)), "{error}");
+        assert_eq!(
+            waits,
+            [CEILING_AFTER_TWO_DRAWS, CEILING_AFTER_TWO_DRAWS * 2]
+        );
+    }
+
+    #[compio::test]
+    async fn an_end_with_done_read_after_a_failed_send_leaves_the_backoff_where_it_was() {
+        let (listener, address) = listener().await;
+        let serving = compio::runtime::spawn(serve(listener, LIMITS, |server, _| {
+            server.close(Reason::Done);
+        }));
+        let mut server = connect(address).await;
+        backed_off_twice(&mut server.dialer);
+        let live = server.live.as_mut().unwrap();
+        compio::io::AsyncWrite::shutdown(&mut live.stream)
+            .await
+            .unwrap();
+        server.finish().await.unwrap();
+        assert_eq!(next_wait(&mut server.dialer), CEILING_AFTER_TWO_DRAWS);
         drop(server);
         serving.await.unwrap();
     }
@@ -1660,8 +1775,8 @@ mod tests {
 
     /// How a front ends a connection.
     enum Ending {
-        /// With an `End`, then the close of the stream.
-        End,
+        /// With an `End` with the reason, then the close of the stream.
+        End(Reason),
         /// With the close of the stream alone.
         Close,
         /// With a reset.
@@ -1681,12 +1796,7 @@ mod tests {
             front.send(|_, _| {}).await;
             compio::time::sleep(Duration::from_millis(50)).await;
             clock.set(connected + ended);
-            match ending {
-                Ending::End => front.send(|server, _| server.close(Reason::Shutdown)).await,
-                Ending::Close => {}
-                Ending::Reset => front.stream.set_zero_linger().unwrap(),
-            }
-            drop(front);
+            front.end(ending).await;
             compio::time::sleep(Duration::from_millis(100)).await;
             clock.set(connected + ended + Dialer::STABLE);
         };
@@ -1703,7 +1813,11 @@ mod tests {
     #[compio::test]
     async fn an_idle_connection_ended_before_it_is_stable_leaves_the_backoff_where_it_was() {
         assert_eq!(
-            Box::pin(ended_while_idle(Ending::End, Duration::from_secs(10))).await,
+            Box::pin(ended_while_idle(
+                Ending::End(Reason::Shutdown),
+                Duration::from_secs(10)
+            ))
+            .await,
             CEILING_AFTER_TWO_DRAWS
         );
     }
@@ -1711,7 +1825,11 @@ mod tests {
     #[compio::test]
     async fn an_idle_connection_ended_once_it_is_stable_starts_the_backoff_over() {
         assert_eq!(
-            Box::pin(ended_while_idle(Ending::End, Dialer::STABLE)).await,
+            Box::pin(ended_while_idle(
+                Ending::End(Reason::Shutdown),
+                Dialer::STABLE
+            ))
+            .await,
             Dialer::BACKOFF_FIRST
         );
     }
