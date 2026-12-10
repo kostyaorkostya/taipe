@@ -226,15 +226,15 @@ impl Live {
         Ok(())
     }
 
+    /// Returns the next event the server sent, taking first what was already
+    /// read: an `End` read with the handshake's reply comes back even when
+    /// the requests waiting to be sent no longer can be.
     async fn next_event(&mut self) -> Result<Event, UploadError> {
+        if let Some(event) = self.decode()? {
+            return Ok(event);
+        }
         self.flush().await?;
         loop {
-            self.plain.clear();
-            self.transport.open(&mut self.plain)?;
-            self.client.push(&self.plain);
-            if let Some(event) = self.client.next_event()? {
-                return Ok(event);
-            }
             let inbound = self.transport.inbound(Server::READ_CHUNK);
             let BufResult(read, inbound) = self.stream.append(inbound).await;
             self.transport.received(inbound);
@@ -245,7 +245,18 @@ impl Live {
                     "the server closed the connection".into(),
                 ));
             }
+            if let Some(event) = self.decode()? {
+                return Ok(event);
+            }
         }
+    }
+
+    /// Returns the next event in what was read, if one arrived whole.
+    fn decode(&mut self) -> Result<Option<Event>, UploadError> {
+        self.plain.clear();
+        self.transport.open(&mut self.plain)?;
+        self.client.push(&self.plain);
+        Ok(self.client.next_event()?)
     }
 }
 
@@ -891,6 +902,30 @@ mod tests {
         }));
         let mut server = connect(address).await;
         let error = server.finish().await.err().unwrap();
+        assert!(
+            matches!(error, UploadError::Busy(named) if named == Dialer::BACKOFF_MAX),
+            "{error}"
+        );
+        assert_eq!(server.dialer.wait(), Dialer::BACKOFF_MAX);
+        drop(server);
+        serving.await.unwrap();
+    }
+
+    #[compio::test]
+    async fn a_busy_end_read_with_the_reply_is_taken_though_no_request_can_be_sent() {
+        let (listener, address) = listener().await;
+        let serving = compio::runtime::spawn(serve(listener, LIMITS, |server, _| {
+            server.close(Reason::Busy {
+                retry_after_ms: u32::MAX,
+            });
+        }));
+        let mut server = connect(address).await;
+        let live = server.live.as_mut().unwrap();
+        compio::io::AsyncWrite::shutdown(&mut live.stream)
+            .await
+            .unwrap();
+        server.head(b"/head").unwrap();
+        let error = server.answer().await.err().unwrap();
         assert!(
             matches!(error, UploadError::Busy(named) if named == Dialer::BACKOFF_MAX),
             "{error}"
