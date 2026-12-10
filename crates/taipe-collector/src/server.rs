@@ -321,7 +321,8 @@ impl Live {
     /// Resolves once the server sent something: an event in what was
     /// already read, or an error, kept for [`Self::next_event`], or bytes or
     /// the close of the stream, left for it to read. Dropping it loses
-    /// nothing.
+    /// nothing the server sent, but once its peek has met an error, which
+    /// may be a reset, dropping it loses that error.
     async fn spoken(&mut self) {
         self.unread = self.decode().transpose();
         if self.unread.is_none() {
