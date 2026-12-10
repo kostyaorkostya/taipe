@@ -25,7 +25,8 @@ pub trait Upload {
 
     /// Resolves once the server sent something while no request is in
     /// flight, for [`Upload::take_end`] to take; never without a connection.
-    /// Dropping it before it is ready loses nothing.
+    /// Dropping it before it is ready loses nothing; once it is ready,
+    /// [`Upload::take_end`] comes before it is awaited again.
     fn spoken(&mut self) -> Waiting<'_, ()>;
 
     /// Takes what the server sent once [`Upload::spoken`] resolved, which

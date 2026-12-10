@@ -274,10 +274,11 @@ impl Live {
         Ok(())
     }
 
-    /// Returns the next event the server sent, once the requests made are
-    /// sent, and notes each read on `dialer`. If they cannot be sent, an
-    /// event the server sent before the connection broke, such as an `End`
-    /// read with the handshake's reply, comes back in place of that error.
+    /// Returns what [`Self::spoken`] kept, else the next event the server
+    /// sent, once the requests made are sent, noting each read on `dialer`
+    /// for the reset of its backoff. If they cannot be sent, an event the
+    /// server sent before the connection broke, such as an `End` read with
+    /// the handshake's reply, comes back in place of that error.
     async fn next_event(&mut self, dialer: &mut Dialer) -> Result<Event, UploadError> {
         if let Some(event) = self.unread.take() {
             return event;
