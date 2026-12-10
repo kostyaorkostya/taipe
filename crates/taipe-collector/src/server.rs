@@ -2096,4 +2096,61 @@ mod tests {
             .await;
         }
     }
+
+    #[compio::test]
+    async fn an_end_or_a_fence_leaves_the_unavailable_backoff_where_it_was() {
+        let ends = [
+            Event::End(Reason::Shutdown),
+            Event::Fenced {
+                hello: jiff::Timestamp::UNIX_EPOCH,
+            },
+        ];
+        for end in ends {
+            unavailable_with(|server, clock| {
+                let start = clock.now();
+                assert_eq!(unavailable_at(server, clock, start), Duration::from_secs(1));
+                assert!(server.answered(&end).is_err());
+                let passed = start + Duration::from_secs(1);
+                assert_eq!(
+                    unavailable_at(server, clock, passed),
+                    Duration::from_secs(2),
+                    "{end:?}"
+                );
+            })
+            .await;
+        }
+    }
+
+    #[compio::test]
+    async fn a_reconnect_leaves_the_unavailable_backoff_where_it_was() {
+        let (listener, address) = listener().await;
+        let serving = compio::runtime::spawn(async move {
+            let mut first = Front::accept(&listener, LIMITS).await;
+            first.send(|_, _| {}).await;
+            while first.receive().await {}
+            serve(listener, LIMITS, |_, _| {}).await;
+        });
+        let clock = At::new(SystemClock.now());
+        let mut server = connect_by(address, Box::new(clock.clone())).await;
+        server.dialer.random = Arc::new(Failing);
+        let short = Duration::from_millis(10);
+        server.dialer.backoff = Backoff::new(short, short);
+        let start = clock.now();
+        assert_eq!(
+            unavailable_at(&mut server, &clock, start),
+            Duration::from_secs(1)
+        );
+        server.dialer.random = Arc::new(OsRandom);
+        timeout(Duration::from_secs(10), server.reconnect())
+            .await
+            .expect("the collector connects again");
+        server.dialer.random = Arc::new(Failing);
+        let passed = start + Duration::from_secs(1);
+        assert_eq!(
+            unavailable_at(&mut server, &clock, passed),
+            Duration::from_secs(2)
+        );
+        drop(server);
+        serving.await.unwrap();
+    }
 }
