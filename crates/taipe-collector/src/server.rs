@@ -34,6 +34,8 @@ struct Dialer {
     addresses: Vec<SocketAddr>,
     credential: Credential,
     backoff: Backoff,
+    /// How long the server may take to answer the next hello.
+    handshake_wait: Duration,
     connected_at: Instant,
     /// When something, bytes or the close of the stream, was last read from
     /// the connection.
@@ -73,6 +75,7 @@ impl Server {
             addresses,
             credential,
             backoff: Backoff::new(Dialer::BACKOFF_FIRST, Dialer::BACKOFF_MAX),
+            handshake_wait: Dialer::HANDSHAKE_FIRST,
             connected_at: clock.now(),
             last_read: clock.now(),
             busy: None,
@@ -143,10 +146,15 @@ impl Server {
 
 impl Dialer {
     const CONNECT: Duration = Duration::from_secs(30);
-    /// How long the server may take to answer the hello: one it will not
-    /// answer, stale, unknown or not for its key, it never does, so the
-    /// collector tries again with a fresh one.
-    const HANDSHAKE: Duration = Duration::from_secs(2);
+    /// How long the server may take to answer the first hello, and the first
+    /// after a handshake that ends: one it will not answer, stale, unknown or
+    /// not for its key, it never does, so the collector tries again with a
+    /// fresh one.
+    const HANDSHAKE_FIRST: Duration = Duration::from_secs(2);
+    /// The longest the server may take to answer a hello, which doubles from
+    /// [`Self::HANDSHAKE_FIRST`] with each that it does not answer in time;
+    /// below the fronts' default `handshake_timeout_min`.
+    const HANDSHAKE_MAX: Duration = Duration::from_secs(16);
     const BACKOFF_FIRST: Duration = Duration::from_secs(1);
     const BACKOFF_MAX: Duration = Duration::from_secs(60);
     /// How long after a connection was made something must be read from it
@@ -178,9 +186,9 @@ impl Dialer {
         self.dial().await
     }
 
-    async fn connect_any(&self) -> Result<(Live, Limits, Instant), UploadError> {
+    async fn connect_any(&mut self) -> Result<(Live, Limits, Instant), UploadError> {
         let mut last = UploadError::Ended("no address to connect to".into());
-        for &address in &self.addresses {
+        for address in self.addresses.clone() {
             match self.connect_to(address).await {
                 Ok(connected) => return Ok(connected),
                 Err(error) => last = error,
@@ -190,7 +198,7 @@ impl Dialer {
     }
 
     async fn connect_to(
-        &self,
+        &mut self,
         address: SocketAddr,
     ) -> Result<(Live, Limits, Instant), UploadError> {
         let mut stream = timeout(Self::CONNECT, TcpStream::connect(address))
@@ -220,13 +228,15 @@ impl Dialer {
             }
         };
         let (transport, announced, keys, lifetime) =
-            timeout(Self::HANDSHAKE, shaken).await.map_err(|_| {
+            timeout(self.handshake_wait, shaken).await.map_err(|_| {
+                self.handshake_wait = Self::longer_handshake_wait(self.handshake_wait);
                 UploadError::Ended(
                     "the server did not answer the hello: is the credential's server key its key, \
                  and the identity known?"
                         .into(),
                 )
             })??;
+        self.handshake_wait = Self::HANDSHAKE_FIRST;
         let last_start = lifetime.last_start(self.clock.now());
         let in_flight = usize::try_from(announced.max_in_flight).unwrap_or(usize::MAX);
         let limits = Limits::new(announced.line_ceiling, in_flight)
@@ -257,6 +267,10 @@ impl Dialer {
 
     fn note_read(&mut self) {
         self.last_read = self.clock.now();
+    }
+
+    fn longer_handshake_wait(wait: Duration) -> Duration {
+        wait.saturating_mul(2).min(Self::HANDSHAKE_MAX)
     }
 
     fn named_wait(retry_after_ms: u32) -> Duration {
@@ -516,6 +530,7 @@ mod tests {
                 server_key: *server_key().public(),
             },
             backoff: Backoff::new(Dialer::BACKOFF_FIRST, Dialer::BACKOFF_MAX),
+            handshake_wait: Dialer::HANDSHAKE_FIRST,
             connected_at: SystemClock.now(),
             last_read: SystemClock.now(),
             busy: None,
@@ -1352,15 +1367,55 @@ mod tests {
     }
 
     #[compio::test]
-    async fn a_server_that_never_replies_fails_the_connection_after_the_handshake_wait() {
+    async fn an_unanswered_hello_fails_the_connection_and_doubles_the_handshake_wait() {
         let (listener, address) = listener().await;
-        let silent = compio::runtime::spawn(async move { hello(&listener, &LIMITS).await });
-        let error = dialer(address).connect_to(address).await.err().unwrap();
-        assert!(
-            error.to_string().contains("did not answer the hello"),
-            "{error}"
-        );
+        let silent = compio::runtime::spawn(async move {
+            [
+                hello(&listener, &LIMITS).await,
+                hello(&listener, &LIMITS).await,
+            ]
+        });
+        let mut dialer = dialer(address);
+        let first = Duration::from_millis(100);
+        dialer.handshake_wait = first;
+        for wait in [first, first * 2] {
+            let started = SystemClock.now();
+            let error = dialer.connect_to(address).await.err().unwrap();
+            let took = SystemClock.now() - started;
+            assert!(wait <= took && took < Dialer::HANDSHAKE_FIRST, "{took:?}");
+            assert!(
+                error.to_string().contains("did not answer the hello"),
+                "{error}"
+            );
+            assert_eq!(dialer.handshake_wait, wait * 2);
+        }
         drop(silent.await.unwrap());
+    }
+
+    #[test]
+    fn the_handshake_wait_doubles_up_to_its_maximum() {
+        let mut wait = Dialer::HANDSHAKE_FIRST;
+        let waits = [(); 4].map(|()| {
+            wait = Dialer::longer_handshake_wait(wait);
+            wait
+        });
+        assert_eq!(waits.map(|wait| wait.as_secs()), [4, 8, 16, 16]);
+    }
+
+    #[compio::test]
+    async fn a_handshake_that_ends_sets_the_handshake_wait_back_to_the_first() {
+        let (listener, address) = listener().await;
+        let serving = compio::runtime::spawn(async move {
+            let (mut stream, answered) = hello(&listener, &LIMITS).await;
+            let BufResult(written, _) = stream.write_all(answered.reply).await;
+            written.unwrap();
+            stream
+        });
+        let mut dialer = dialer(address);
+        dialer.handshake_wait = Dialer::HANDSHAKE_MAX;
+        dialer.connect_to(address).await.unwrap();
+        assert_eq!(dialer.handshake_wait, Dialer::HANDSHAKE_FIRST);
+        drop(serving.await.unwrap());
     }
 
     fn corrupt() -> Corrupt {
