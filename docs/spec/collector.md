@@ -127,12 +127,14 @@ After a `Failure` with `BUSY` the collector sends no request, and after an
 `retry_after_ms` has passed, held to at least 1 s and at most 60 s, without
 jitter ([wire.md](wire.md)).
 
-## Unavailable servers
+## Unavailable answers
 
 After a `Failure` with `UNAVAILABLE` the collector sends no request until
-a wait drawn up to a ceiling has passed. The ceiling starts at 1 s and
-doubles, up to 60 s, with each `UNAVAILABLE` answered in a row, and goes
-back to 1 s once a request is answered otherwise.
+a wait drawn up to its unavailable backoff's ceiling has passed. A
+`Failure` with `UNAVAILABLE` that arrives before that wait has passed
+draws no other. The backoff's ceiling starts at 1 s and doubles, up to
+60 s, with each wait drawn, and goes back to 1 s once a request is
+answered otherwise.
 
 ## Giving up
 
