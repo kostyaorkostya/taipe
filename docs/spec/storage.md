@@ -78,8 +78,14 @@ exactly one writing process
 - A reader with a read-only `-shm` can fail with
   `SQLITE_READONLY_RECOVERY` when it meets the writer updating the WAL
   index's header (`walIndexReadHdr` in SQLite's `wal.c`). Reading again
-  succeeds, so readers retry it, a bounded number of times: a WAL that a
-  crashed writer left for recovery keeps failing until a writer opens it.
+  succeeds, so readers retry it, a bounded number of times.
+- A writer killed while it writes that header leaves it torn. While any
+  process that read the database beside its writer keeps it open, every
+  reader then fails with `SQLITE_READONLY_RECOVERY` until a read-write
+  connection begins a transaction or a WAL checkpoint, which rebuilds the
+  index: the writer, once restarted. Opening the database is not enough.
+  With no such process left, a reader builds the index in its own memory
+  from the WAL and reads.
 - A process opens a given database either read-only or read-write, never
   both. SQLite keeps one `-shm` mapping per database file in a process,
   made by the first connection to open it, so a reader beside a writer
