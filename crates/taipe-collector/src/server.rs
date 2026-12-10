@@ -53,6 +53,9 @@ struct Live {
     /// What [`Live::spoken`] found: an event the server sent, or why the
     /// connection failed, for [`Live::next_event`] to return next.
     unread: Option<Result<Event, UploadError>>,
+    /// Whether sending failed: the error may have taken a reset, after which
+    /// a read returns the close of the stream though the server sent none.
+    send_failed: bool,
 }
 
 impl Server {
@@ -234,6 +237,7 @@ impl Dialer {
             client: IngestClient::new(announced, keys),
             plain: Vec::new(),
             unread: None,
+            send_failed: false,
         };
         Ok((live, limits, last_start))
     }
@@ -278,12 +282,14 @@ impl Live {
     /// sent, once the requests made are sent, noting each read on `dialer`
     /// for the reset of its backoff. If they cannot be sent, an event the
     /// server sent before the connection broke, such as an `End` read with
-    /// the handshake's reply, comes back in place of that error.
+    /// the handshake's reply, comes back in place of that error, and from
+    /// then on no read is noted.
     async fn next_event(&mut self, dialer: &mut Dialer) -> Result<Event, UploadError> {
         if let Some(event) = self.unread.take() {
             return event;
         }
         let flushed = self.flush().await;
+        self.send_failed |= flushed.is_err();
         self.read_event(dialer)
             .await
             .or_else(|error| flushed.and(Err(error)))
@@ -299,7 +305,9 @@ impl Live {
             let BufResult(read, inbound) = self.stream.append(inbound).await;
             self.transport.received(inbound);
             let read = read?;
-            dialer.note_read();
+            if !self.send_failed {
+                dialer.note_read();
+            }
             if read == 0 {
                 self.transport.end()?;
                 self.client.eof()?;
@@ -1589,6 +1597,26 @@ mod tests {
             Box::pin(ended_while_idle(Ending::Close, Dialer::STABLE)).await,
             Dialer::BACKOFF_FIRST
         );
+    }
+
+    #[compio::test]
+    async fn a_connection_reset_before_a_request_is_sent_leaves_the_backoff_where_it_was() {
+        let (listener, address) = listener().await;
+        let clock = At::new(SystemClock.now());
+        let connected = clock.now();
+        let resetting = async {
+            let mut front = Front::accept(&listener, LIMITS).await;
+            front.send(|_, _| {}).await;
+            clock.set(connected + Duration::from_secs(65));
+            front.stream.set_zero_linger().unwrap();
+        };
+        let connecting = connect_by(address, Box::new(clock.clone()));
+        let (mut server, ()) = Box::pin(futures_util::future::join(connecting, resetting)).await;
+        backed_off_twice(&mut server.dialer);
+        compio::time::sleep(Duration::from_millis(50)).await;
+        server.head(b"/head").unwrap();
+        assert!(server.answer().await.is_err());
+        assert_eq!(next_wait(&mut server.dialer), CEILING_AFTER_TWO_DRAWS);
     }
 
     #[compio::test]
