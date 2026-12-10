@@ -50,8 +50,8 @@ struct Live {
     transport: Transport,
     client: IngestClient,
     plain: Vec<u8>,
-    /// What the server sent that [`Live::spoken`] decoded, for
-    /// [`Live::next_event`] to return next.
+    /// What [`Live::spoken`] found: an event the server sent, or why the
+    /// connection failed, for [`Live::next_event`] to return next.
     unread: Option<Result<Event, UploadError>>,
 }
 
@@ -283,13 +283,16 @@ impl Live {
     }
 
     /// Resolves once the server sent something: an event in what was
-    /// already read, kept for [`Self::next_event`], or bytes, the close of
-    /// the stream or an error, left for it to read. Dropping it loses
+    /// already read, or an error, kept for [`Self::next_event`], or bytes or
+    /// the close of the stream, left for it to read. Dropping it loses
     /// nothing.
     async fn spoken(&mut self) {
         self.unread = self.decode().transpose();
         if self.unread.is_none() {
-            let BufResult(_, _) = self.stream.peek(Vec::with_capacity(1)).await;
+            let BufResult(peeked, _) = self.stream.peek(Vec::with_capacity(1)).await;
+            if let Err(error) = peeked {
+                self.unread = Some(Err(error.into()));
+            }
         }
     }
 
@@ -1503,11 +1506,19 @@ mod tests {
             .unwrap();
     }
 
+    /// How a front ends a connection.
+    enum Ending {
+        /// With an `End`, then the close of the stream.
+        End,
+        /// With a reset.
+        Reset,
+    }
+
     /// Returns the wait before the next dial of an idle collector whose
-    /// ceiling stood at [`STOOD`], after a front ended its connection, with
-    /// an `End` and the close of the stream, `ended` after the handshake,
-    /// and the collector next looked at it [`Dialer::STABLE`] later.
-    async fn ended_while_idle(ended: Duration) -> Duration {
+    /// ceiling stood at [`STOOD`], after a front ended its connection as
+    /// `ending` says, `ended` after the handshake, and the collector next
+    /// looked at it [`Dialer::STABLE`] later.
+    async fn ended_while_idle(ending: Ending, ended: Duration) -> Duration {
         let (listener, address) = listener().await;
         let clock = At::new(SystemClock.now());
         let connected = clock.now();
@@ -1516,7 +1527,10 @@ mod tests {
             front.send(|_, _| {}).await;
             compio::time::sleep(Duration::from_millis(50)).await;
             clock.set(connected + ended);
-            front.send(|server, _| server.close(Reason::Shutdown)).await;
+            match ending {
+                Ending::End => front.send(|server, _| server.close(Reason::Shutdown)).await,
+                Ending::Reset => front.stream.set_zero_linger().unwrap(),
+            }
             drop(front);
             compio::time::sleep(Duration::from_millis(100)).await;
             clock.set(connected + ended + Dialer::STABLE);
@@ -1534,7 +1548,7 @@ mod tests {
     #[compio::test]
     async fn an_idle_connection_ended_before_it_is_stable_leaves_the_backoff_where_it_was() {
         assert_eq!(
-            Box::pin(ended_while_idle(Duration::from_secs(10))).await,
+            Box::pin(ended_while_idle(Ending::End, Duration::from_secs(10))).await,
             STOOD
         );
     }
@@ -1542,8 +1556,16 @@ mod tests {
     #[compio::test]
     async fn an_idle_connection_ended_once_it_is_stable_starts_the_backoff_over() {
         assert_eq!(
-            Box::pin(ended_while_idle(Dialer::STABLE)).await,
+            Box::pin(ended_while_idle(Ending::End, Dialer::STABLE)).await,
             Dialer::BACKOFF_FIRST
+        );
+    }
+
+    #[compio::test]
+    async fn an_idle_connection_reset_once_it_is_stable_leaves_the_backoff_where_it_was() {
+        assert_eq!(
+            Box::pin(ended_while_idle(Ending::Reset, Duration::from_secs(65))).await,
+            STOOD
         );
     }
 
