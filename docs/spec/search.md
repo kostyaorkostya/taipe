@@ -484,7 +484,7 @@ What it promises beyond the help text:
   listener.
 - A request or connection refused as busy is sent again after the wait the
   server named, held to at least half a second, for up to 30 seconds in
-  all; one refused as unavailable once, after a second. Every other
+  all; one refused as unavailable once, after up to a second. Every other
   failure, which it does not send again, is reported by a message saying
   what happened and what to do next, on standard error, or under `--json`
   as a refusal on standard output (below). Where that is to run a command
