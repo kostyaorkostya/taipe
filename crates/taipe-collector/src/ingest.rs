@@ -205,10 +205,10 @@ impl<'a> Ingestion<'a> {
             let wake = self.next_wake().map_or(last_start, |at| at.min(last_start));
             let wait = wake.saturating_duration_since(self.clock.now());
             let woken = pin!(async move { timeout(wait, listener).await.is_err() });
-            let idle = select(woken, self.upload.spoken());
+            let idle = select(self.upload.spoken(), woken);
             let (timed_out, spoken) = match select(idle, &mut stop).await {
-                Either::Left((Either::Left((timed_out, _)), _)) => (timed_out, false),
-                Either::Left((Either::Right(((), _)), _)) => (false, true),
+                Either::Left((Either::Left(((), _)), _)) => (false, true),
+                Either::Left((Either::Right((timed_out, _)), _)) => (timed_out, false),
                 Either::Right(((), _)) => (false, false),
             };
             if timed_out {
@@ -902,6 +902,32 @@ mod tests {
         .await;
         assert!(matches!(ran, Ok(Ok(()))), "{ran:?}");
         assert_eq!(upload.finished, 0, "the connection is dropped");
+    }
+
+    #[compio::test]
+    async fn what_the_destination_says_while_idle_comes_before_a_wake_due_at_once() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(dir.path().join("s.jsonl"), "b\0\n").unwrap();
+        let mut upload = MemoryUpload::new(limits());
+        upload.speaks_without_ending = true;
+        let mut ingestion = Ingestion::new(&mut upload, &taipe_core::clock::SystemClock);
+        ingestion.nul_wait = Duration::ZERO;
+        ingestion.stop_wait = Duration::from_millis(100);
+        ingestion.offer(lines(dir.path(), "s.jsonl"));
+        let ran = compio::time::timeout(
+            Duration::from_secs(2),
+            ingestion.run(
+                Box::new(crate::Changes::default()),
+                stop_after(Duration::from_millis(100)),
+            ),
+        )
+        .await;
+        assert!(matches!(ran, Ok(Ok(()))), "{ran:?}");
+        assert_eq!(
+            stored(&upload),
+            [],
+            "the line held at its NUL is not read again"
+        );
     }
 
     #[compio::test]
