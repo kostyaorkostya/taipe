@@ -603,8 +603,9 @@ mod tests {
 
     /// Dials for `period` a server that closes every connection before
     /// answering its hello, with `dial` given a dialer whose every backoff
-    /// wait is `wait`, and returns the dialer and how long after the start
-    /// the server took each connection.
+    /// wait is `wait`, drawn under a ceiling four times as long, and returns
+    /// the dialer and how long after the start the server took each
+    /// connection.
     async fn dial_closing(
         wait: Duration,
         period: Duration,
@@ -612,7 +613,7 @@ mod tests {
     ) -> (Dialer, Vec<Duration>) {
         let (listener, address) = listener().await;
         let mut dialer = dialer(address);
-        dialer.backoff = Backoff::new(wait, wait);
+        dialer.backoff = Backoff::new(wait * 4, wait * 4);
         dialer.random = Fixed::of(wait);
         let accepted = RefCell::new(Vec::new());
         let started = SystemClock.now();
