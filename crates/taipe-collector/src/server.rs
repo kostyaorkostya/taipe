@@ -10,9 +10,9 @@ use compio::time::timeout;
 use taipe_client::Credential;
 use taipe_core::clock::Clock;
 use taipe_core::log::Append;
-use taipe_wire::Random;
 use taipe_wire::ingest::{self, AppendFailure, Event, Failure, IngestClient, Reason, SendError};
 use taipe_wire::noise::{ClientHandshake, HandshakeError, Transport, TransportError};
+use taipe_wire::{Backoff, Random};
 use tracing::{info, warn};
 
 use crate::{Answer, Limits, Upload, UploadError, Waiting};
@@ -30,7 +30,8 @@ pub struct Server {
 struct Dialer {
     addresses: Vec<SocketAddr>,
     credential: Credential,
-    backoff: Duration,
+    backoff: Backoff,
+    connected: Instant,
     /// The wait a busy server named, slept instead of the backoff before the
     /// next dial.
     busy: Option<Duration>,
@@ -59,7 +60,8 @@ impl Server {
         let mut dialer = Dialer {
             addresses,
             credential,
-            backoff: Duration::ZERO,
+            backoff: Backoff::new(Dialer::BACKOFF_FIRST, Dialer::BACKOFF_MAX),
+            connected: clock.now(),
             busy: None,
             random,
             clock,
@@ -99,27 +101,31 @@ impl Dialer {
     const HANDSHAKE: Duration = Duration::from_secs(2);
     const BACKOFF_FIRST: Duration = Duration::from_secs(1);
     const BACKOFF_MAX: Duration = Duration::from_secs(60);
+    /// How long a connection lives before the backoff starts over.
+    const STABLE: Duration = Duration::from_secs(60);
 
-    /// Connects, waiting between attempts, and returns the connection with
-    /// its limits and the time past which it starts no request on it.
+    /// Connects, at once and then after each failed attempt's backoff, and
+    /// returns the connection with its limits and the time past which it
+    /// starts no request on it.
     async fn dial(&mut self) -> (Live, Limits, Instant) {
         loop {
-            let wait = self.wait();
-            if !wait.is_zero() {
-                compio::time::sleep(wait).await;
-            }
             match self.connect_any().await {
                 Ok((live, limits, last_start)) => {
                     info!(?limits, "connected");
-                    self.backoff = Self::BACKOFF_FIRST;
+                    self.connected = self.clock.now();
                     return (live, limits, last_start);
                 }
-                Err(error) => {
-                    warn!(%error, "cannot connect");
-                    self.backoff = (self.backoff * 2).clamp(Self::BACKOFF_FIRST, Self::BACKOFF_MAX);
-                }
+                Err(error) => warn!(%error, "cannot connect"),
             }
+            compio::time::sleep(self.backoff.next(&*self.random)).await;
         }
+    }
+
+    /// Connects again after the connection ended, once [`Self::wait`] has
+    /// passed.
+    async fn redial(&mut self) -> (Live, Limits, Instant) {
+        compio::time::sleep(self.wait()).await;
+        self.dial().await
     }
 
     async fn connect_any(&self) -> Result<(Live, Limits, Instant), UploadError> {
@@ -184,24 +190,20 @@ impl Dialer {
         Ok((live, limits, last_start))
     }
 
-    /// Returns how long to wait before the next attempt, taking the wait a
-    /// busy server named if there is one.
+    /// Returns how long to wait before dialing after the connection ended:
+    /// the wait a busy server named if there is one, else the next backoff,
+    /// which starts over if the connection lived [`Self::STABLE`].
     fn wait(&mut self) -> Duration {
+        if self.clock.now().saturating_duration_since(self.connected) >= Self::STABLE {
+            self.backoff.reset();
+        }
         self.busy
             .take()
-            .unwrap_or_else(|| self.jittered(self.backoff))
+            .unwrap_or_else(|| self.backoff.next(&*self.random))
     }
 
     fn named_wait(retry_after_ms: u32) -> Duration {
         Duration::from_millis(retry_after_ms.into()).clamp(Self::BACKOFF_FIRST, Self::BACKOFF_MAX)
-    }
-
-    /// Returns the next backoff, about `wait` and jittered by half either
-    /// way, so that collectors refused together do not return together.
-    fn jittered(&self, wait: Duration) -> Duration {
-        let mut byte = [0];
-        let _ = self.random.fill(&mut byte);
-        wait.mul_f64(0.5 + f64::from(byte[0]) / 255.0)
     }
 }
 
@@ -287,7 +289,7 @@ impl Upload for Server {
     fn reconnect(&mut self) -> Waiting<'_, ()> {
         Box::pin(async move {
             self.live = None;
-            let (live, limits, last_start) = self.dialer.dial().await;
+            let (live, limits, last_start) = self.dialer.redial().await;
             self.live = Some(live);
             self.limits = limits;
             self.last_start = last_start;
@@ -379,12 +381,12 @@ mod tests {
     use taipe_proto::ingest::v1::{
         self, IngestServerMessage, ingest_response, ingest_server_message,
     };
-    use taipe_wire::OsRandom;
     use taipe_wire::auth::Sent;
     use taipe_wire::auth::{Authenticated, ConnectionKeys, RequestKey, ResponseKey};
     use taipe_wire::ingest::{Budget, IngestServer, Reply, Request};
     use taipe_wire::message::{write_encoded, write_message};
     use taipe_wire::noise::{self, HelloReader, ServerKey, ServerKeys};
+    use taipe_wire::{OsRandom, RandomError};
 
     use super::*;
     use crate::service::{Exit, RunError};
@@ -408,10 +410,55 @@ mod tests {
                 private_key: [7; 32].into(),
                 server_key: *server_key().public(),
             },
-            backoff: Duration::ZERO,
+            backoff: Backoff::new(Dialer::BACKOFF_FIRST, Dialer::BACKOFF_MAX),
+            connected: SystemClock.now(),
             busy: None,
             random: Arc::new(OsRandom),
             clock: Box::new(SystemClock),
+        }
+    }
+
+    /// Fills every draw with the bytes of a `u128`, little-endian, over and
+    /// over: a backoff draws that many nanoseconds, modulo its ceiling and
+    /// one.
+    struct Fixed(u128);
+
+    impl Fixed {
+        fn of(wait: Duration) -> Arc<Self> {
+            Arc::new(Self(wait.as_nanos()))
+        }
+    }
+
+    impl Random for Fixed {
+        fn fill(&self, bytes: &mut [u8]) -> Result<(), RandomError> {
+            for (byte, from) in bytes
+                .iter_mut()
+                .zip(self.0.to_le_bytes().into_iter().cycle())
+            {
+                *byte = from;
+            }
+            Ok(())
+        }
+    }
+
+    struct Failing;
+
+    impl Random for Failing {
+        fn fill(&self, _: &mut [u8]) -> Result<(), RandomError> {
+            Err(RandomError("no entropy".to_owned()))
+        }
+    }
+
+    /// A clock that stays at one time.
+    struct At(Instant);
+
+    impl Clock for At {
+        fn now(&self) -> Instant {
+            self.0
+        }
+
+        fn wall(&self) -> jiff::Timestamp {
+            SystemClock.wall()
         }
     }
 
@@ -541,28 +588,28 @@ mod tests {
             serve(listener, LIMITS, |_, _| {}).await;
         });
         let mut dialer = dialer(address);
-        dialer.backoff = Duration::from_millis(600);
+        let short = Duration::from_millis(100);
+        dialer.backoff = Backoff::new(short, short);
         let (_, limits, _) = timeout(Duration::from_secs(10), dialer.dial())
             .await
             .expect("the collector connects");
         assert_eq!(limits, Limits::new(LIMITS.line_ceiling, 4).unwrap());
-        assert_eq!(dialer.backoff, Dialer::BACKOFF_FIRST);
         serving.await.unwrap();
     }
 
-    /// Dials for `period`, from `backoff` and with `busy` named, a server
-    /// that closes every connection before answering its hello, and returns
-    /// the dialer and how long after the start the server took each
-    /// connection.
+    /// Dials for `period` a server that closes every connection before
+    /// answering its hello, with `dial` given a dialer whose backoff draws
+    /// its wait, and returns the dialer and how long after the start the
+    /// server took each connection.
     async fn dial_closing(
-        backoff: Duration,
-        busy: Duration,
+        wait: Duration,
         period: Duration,
+        dial: impl AsyncFnOnce(&mut Dialer),
     ) -> (Dialer, Vec<Duration>) {
         let (listener, address) = listener().await;
         let mut dialer = dialer(address);
-        dialer.backoff = backoff;
-        dialer.busy = Some(busy);
+        dialer.backoff = Backoff::new(wait, wait);
+        dialer.random = Fixed::of(wait);
         let accepted = RefCell::new(Vec::new());
         let started = SystemClock.now();
         let closing = async {
@@ -572,28 +619,103 @@ mod tests {
                 accepted.borrow_mut().push(SystemClock.now() - started);
             }
         };
-        let dialing = futures_util::future::join(dialer.dial(), closing);
+        let dialing = futures_util::future::join(dial(&mut dialer), closing);
         assert!(timeout(period, dialing).await.is_err());
         (dialer, accepted.into_inner())
     }
 
     #[compio::test]
-    async fn a_dial_waits_the_named_wait_once_instead_of_the_backoff() {
+    async fn the_first_dial_is_at_once_and_each_after_a_failure_waits_the_drawn_backoff() {
+        let wait = Duration::from_millis(300);
+        let (_, accepted) = dial_closing(wait, Duration::from_secs(1), async |dialer| {
+            dialer.dial().await;
+        })
+        .await;
+        assert!(accepted.len() >= 2, "{accepted:?}");
+        assert!(accepted[0] < wait, "{accepted:?}");
+        for pair in accepted.windows(2) {
+            assert!(pair[0] + wait <= pair[1], "{accepted:?}");
+        }
+    }
+
+    #[compio::test]
+    async fn a_redial_waits_the_named_wait_once_instead_of_the_backoff() {
         let named = Duration::from_millis(100);
-        let (dialer, accepted) =
-            dial_closing(Dialer::BACKOFF_MAX, named, Duration::from_secs(1)).await;
+        let (dialer, accepted) = dial_closing(
+            Dialer::BACKOFF_MAX,
+            Duration::from_secs(1),
+            async |dialer| {
+                dialer.busy = Some(named);
+                dialer.redial().await;
+            },
+        )
+        .await;
         assert_eq!(accepted.len(), 1);
         assert!(accepted[0] >= named, "{accepted:?}");
         assert_eq!(dialer.busy, None);
     }
 
+    #[test]
+    fn a_named_wait_draws_nothing_from_the_backoff() {
+        let mut dialer = dialer(SocketAddr::from(([127, 0, 0, 1], 0)));
+        dialer.random = Fixed::of(Dialer::BACKOFF_FIRST * 2);
+        dialer.busy = Some(Dialer::BACKOFF_MAX);
+        assert_eq!(dialer.wait(), Dialer::BACKOFF_MAX);
+        assert_eq!(dialer.wait(), Duration::from_nanos(999_999_999));
+        assert_eq!(dialer.wait(), Dialer::BACKOFF_FIRST * 2);
+    }
+
+    /// Returns the waits a dialer whose connection lived `lived` takes
+    /// before its next dial and after that dial fails, when it backed off
+    /// twice before that connection. Without randomness each wait is the
+    /// whole ceiling.
+    fn waits_after_living(lived: Duration) -> [Duration; 2] {
+        let mut dialer = dialer(SocketAddr::from(([127, 0, 0, 1], 0)));
+        dialer.random = Arc::new(Failing);
+        dialer.backoff.next(&*dialer.random);
+        dialer.backoff.next(&*dialer.random);
+        dialer.clock = Box::new(At(dialer.connected + lived));
+        [dialer.wait(), dialer.backoff.next(&*dialer.random)]
+    }
+
+    #[test]
+    fn a_connection_that_ends_before_it_is_stable_leaves_the_backoff_where_it_was() {
+        let ceiling = Dialer::BACKOFF_FIRST * 4;
+        assert_eq!(
+            waits_after_living(Dialer::STABLE.checked_sub(Duration::from_nanos(1)).unwrap()),
+            [ceiling, ceiling * 2]
+        );
+    }
+
+    #[test]
+    fn a_connection_that_lives_until_it_is_stable_starts_the_backoff_over() {
+        let first = Dialer::BACKOFF_FIRST;
+        assert_eq!(waits_after_living(Dialer::STABLE), [first, first * 2]);
+    }
+
     #[compio::test]
-    async fn a_failed_dial_after_a_named_wait_doubles_the_backoff_not_the_wait() {
-        let named = Duration::from_millis(100);
-        let (dialer, accepted) =
-            dial_closing(Dialer::BACKOFF_FIRST, named, Duration::from_millis(900)).await;
-        assert_eq!(accepted.len(), 1);
-        assert_eq!(dialer.backoff, Dialer::BACKOFF_FIRST * 2);
+    async fn a_connection_lives_from_the_dial_that_made_it() {
+        let (listener, address) = listener().await;
+        let serving = compio::runtime::spawn(serve(listener, LIMITS, |_, _| {}));
+        let mut dialer = dialer(address);
+        dialer.backoff.next(&*dialer.random);
+        dialer.clock = Box::new(At(dialer.connected + Dialer::STABLE));
+        let (live, _, _) = timeout(Duration::from_secs(10), dialer.dial())
+            .await
+            .expect("the collector connects");
+        dialer.random = Arc::new(Failing);
+        assert_eq!(dialer.wait(), Dialer::BACKOFF_FIRST * 2);
+        drop(live);
+        serving.await.unwrap();
+    }
+
+    #[test]
+    fn a_wait_is_drawn_from_the_dialers_random() {
+        let mut dialer = dialer(SocketAddr::from(([127, 0, 0, 1], 0)));
+        for drawn in [Duration::ZERO, Duration::from_millis(400)] {
+            dialer.random = Fixed::of(drawn);
+            assert_eq!(dialer.wait(), drawn);
+        }
     }
 
     #[test]
@@ -695,11 +817,8 @@ mod tests {
         let error = server.answer().await.err().unwrap();
         assert!(matches!(error, UploadError::Ended(_)), "{error}");
         assert_eq!(server.dialer.busy, None);
-        let wait = server.dialer.wait();
-        assert!(
-            (Dialer::BACKOFF_FIRST / 2..=Dialer::BACKOFF_FIRST * 3 / 2).contains(&wait),
-            "{wait:?}"
-        );
+        server.dialer.random = Fixed::of(Dialer::BACKOFF_FIRST);
+        assert_eq!(server.dialer.wait(), Dialer::BACKOFF_FIRST);
         drop(server);
         serving.await.unwrap();
     }
@@ -739,7 +858,7 @@ mod tests {
         });
         let mut server = connect(address).await;
         let first = server.last_start();
-        server.dialer.backoff = Duration::ZERO;
+        server.dialer.backoff = Backoff::new(Duration::ZERO, Duration::ZERO);
         let before = SystemClock.now();
         server.reconnect().await;
         let after = SystemClock.now();
