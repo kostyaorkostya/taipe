@@ -1621,6 +1621,52 @@ mod tests {
     }
 
     #[compio::test]
+    async fn a_read_after_an_answer_that_outran_a_failed_send_is_not_noted() {
+        let (listener, address) = listener().await;
+        let clock = At::new(SystemClock.now());
+        let connected = clock.now();
+        let answering = async {
+            let mut front = Front::accept(&listener, LIMITS).await;
+            front.send(|_, _| {}).await;
+            let mut replies = Vec::new();
+            while replies.len() < 2 {
+                assert!(front.receive().await, "the collector sent two heads");
+                while let Some(request) = front.server.next_request(SystemClock.now()).unwrap() {
+                    let Request::Head { reply, .. } = request else {
+                        panic!("the collector sent only heads");
+                    };
+                    replies.push(reply);
+                }
+            }
+            front
+                .send(|server, _| {
+                    for reply in replies {
+                        server.unavailable(reply);
+                    }
+                })
+                .await;
+            front
+        };
+        let asking = async {
+            let mut server = connect_by(address, Box::new(clock.clone())).await;
+            backed_off_twice(&mut server.dialer);
+            server.head(b"/a").unwrap();
+            server.head(b"/b").unwrap();
+            server.answer().await.unwrap();
+            server
+        };
+        let (mut server, front) = Box::pin(futures_util::future::join(asking, answering)).await;
+        front.stream.set_zero_linger().unwrap();
+        drop(front);
+        compio::time::sleep(Duration::from_millis(50)).await;
+        clock.set(connected + Duration::from_secs(65));
+        server.head(b"/c").unwrap();
+        server.answer().await.unwrap();
+        assert!(server.answer().await.is_err());
+        assert_eq!(next_wait(&mut server.dialer), CEILING_AFTER_TWO_DRAWS);
+    }
+
+    #[compio::test]
     async fn a_connection_reset_under_a_request_once_it_is_stable_leaves_the_backoff_where_it_was()
     {
         let (listener, address) = listener().await;
