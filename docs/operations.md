@@ -525,6 +525,22 @@ chaos reports that it cannot slow down or squeeze.
   server's is refused for as long as it is behind
   ([ADR 0019](decisions/0019-hello-replay-refused-by-a-recorded-window.md)).
 
+## Known issues
+
+- A writer killed while it commits, a chaos `kill` included, can leave its
+  database's WAL index torn: about once in 30 000 kills of a writer under
+  load. Every read of that database then fails until its writer restarts,
+  and for up to a second after
+  ([spec/storage.md](spec/storage.md#one-writer-per-tree)): a search or a
+  show of the topic fails as unavailable, and the indexer, the verifier
+  and the backup server fail their reads of it. The error reads "attempt
+  to write a readonly database". It clears without action.
+- A read can fail with SQLite's `SQLITE_READONLY_CANTINIT` while the
+  database's writer commits, from a race in SQLite 3.54
+  ([check-in 30a301835b](https://sqlite.org/src/info/30a301835b588f9d)), more
+  often under load; a search fails as unavailable for it. SQLite 3.55.0
+  fixes it, and taipe takes the fix when rusqlite bundles it.
+
 ## Running the collector
 
 `taipe-collector --config <file>` runs it. The file is TOML, and unknown
