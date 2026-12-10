@@ -28,6 +28,9 @@ pub struct Server {
     /// Why the connection ended while nothing was in flight, for the next
     /// request or [`Upload::finish`] to fail with.
     gone: Option<UploadError>,
+    unavailable: Backoff,
+    /// Until when the last wait drawn after an `UNAVAILABLE` answer holds.
+    unavailable_until: Instant,
 }
 
 struct Dialer {
@@ -62,7 +65,8 @@ struct Live {
 impl Server {
     const READ_CHUNK: usize = 64 << 10;
     const ANSWER: Duration = Duration::from_secs(120);
-    const UNAVAILABLE: Duration = Duration::from_secs(5);
+    const UNAVAILABLE_FIRST: Duration = Duration::from_secs(1);
+    const UNAVAILABLE_MAX: Duration = Duration::from_secs(60);
 
     pub async fn connect(
         addresses: Vec<SocketAddr>,
@@ -82,6 +86,7 @@ impl Server {
             clock,
         };
         let (live, limits, last_start) = dialer.dial().await;
+        let unavailable_until = dialer.clock.now();
         Self {
             dialer,
             live: Some(live),
@@ -89,6 +94,8 @@ impl Server {
             last_start,
             answer_wait: Self::ANSWER,
             gone: None,
+            unavailable: Backoff::new(Self::UNAVAILABLE_FIRST, Self::UNAVAILABLE_MAX),
+            unavailable_until,
         }
     }
 
@@ -115,21 +122,52 @@ impl Server {
             .map_err(|_| UploadError::Ended(format!("no {awaited} in time")))?
     }
 
-    /// Returns the answer `event` gives, or the error it stands for.
+    /// Returns the answer `event` gives, or the error it stands for. An
+    /// answer other than `UNAVAILABLE` starts the unavailable backoff over.
     fn answered(&mut self, event: &Event) -> Result<Answer, UploadError> {
-        match *event {
-            Event::Head { answer, .. } => match answer {
-                Ok(head) => Ok(Answer::Head(head)),
-                Err(failure) => failure.try_into(),
-            },
+        let answer = match *event {
+            Event::Head { answer, .. } => answer.map(Answer::Head),
             Event::Append { answer, .. } => match answer {
                 Ok(appended) => Ok(Answer::Appended(appended)),
                 Err(AppendFailure::Corrupt(_)) => Ok(Answer::Corrupt),
-                Err(AppendFailure::Failure(failure)) => failure.try_into(),
+                Err(AppendFailure::Failure(failure)) => Err(failure),
             },
-            Event::End(reason) => Err(self.ended(reason)),
-            Event::Fenced { hello } => Err(UploadError::Fenced { hello }),
+            Event::End(reason) => return Err(self.ended(reason)),
+            Event::Fenced { hello } => return Err(UploadError::Fenced { hello }),
+        };
+        let answer = match answer {
+            Ok(answer) => Ok(answer),
+            Err(Failure::Unavailable) => {
+                return Ok(Answer::Busy {
+                    retry_after: self.unavailable_wait(),
+                });
+            }
+            Err(Failure::Busy { retry_after_ms }) => Ok(Answer::Busy {
+                retry_after: Dialer::named_wait(retry_after_ms),
+            }),
+            Err(Failure::Denied) => Err(UploadError::Denied),
+            Err(Failure::Unsupported) => Err(UploadError::Ended(
+                "the server does not support a request".into(),
+            )),
+            Err(Failure::Unspecified) => {
+                Err(UploadError::Ended("the server failed a request".into()))
+            }
+        };
+        self.unavailable.reset();
+        answer
+    }
+
+    /// Returns how long to hold sending after an `UNAVAILABLE` answer: what
+    /// is left of the last wait drawn, or, once it has passed, a new draw.
+    fn unavailable_wait(&mut self) -> Duration {
+        let now = self.dialer.clock.now();
+        let left = self.unavailable_until.saturating_duration_since(now);
+        if !left.is_zero() {
+            return left;
         }
+        let wait = self.unavailable.next(&*self.dialer.random);
+        self.unavailable_until = now + wait;
+        wait
     }
 
     /// Returns the error an `End` with `reason` stands for, and keeps the
@@ -428,26 +466,6 @@ impl Upload for Server {
                 }
             }
         })
-    }
-}
-
-impl TryFrom<Failure> for Answer {
-    type Error = UploadError;
-
-    fn try_from(failure: Failure) -> Result<Self, UploadError> {
-        match failure {
-            Failure::Busy { retry_after_ms } => Ok(Self::Busy {
-                retry_after: Dialer::named_wait(retry_after_ms),
-            }),
-            Failure::Unavailable => Ok(Self::Busy {
-                retry_after: Server::UNAVAILABLE,
-            }),
-            Failure::Denied => Err(UploadError::Denied),
-            Failure::Unsupported => Err(UploadError::Ended(
-                "the server does not support a request".into(),
-            )),
-            Failure::Unspecified => Err(UploadError::Ended("the server failed a request".into())),
-        }
     }
 }
 
@@ -1286,6 +1304,7 @@ mod tests {
             }
         }));
         let mut server = connect(address).await;
+        server.dialer.random = Arc::new(Failing);
         let append = Append::continuing(
             Head::empty(0),
             "claude-code".into(),
@@ -1297,7 +1316,7 @@ mod tests {
         assert_eq!(
             server.answer().await.unwrap(),
             Answer::Busy {
-                retry_after: Server::UNAVAILABLE
+                retry_after: Server::UNAVAILABLE_FIRST
             }
         );
         assert_eq!(server.answer().await.unwrap(), Answer::Corrupt);
@@ -1636,7 +1655,7 @@ mod tests {
             run_for(&mut server, Changes::default(), Duration::from_millis(300)).await;
             server
         };
-        let (mut server, ()) = futures_util::future::join(collector, front).await;
+        let (mut server, ()) = Box::pin(futures_util::future::join(collector, front)).await;
         next_wait(&mut server.dialer)
     }
 
@@ -1947,16 +1966,133 @@ mod tests {
             }
         }));
         let mut server = connect(address).await;
+        server.dialer.random = Arc::new(Failing);
         let watched = timeout(Duration::from_millis(50), server.spoken()).await;
         assert!(watched.is_err());
         server.head(b"/head").unwrap();
         assert_eq!(
             server.answer().await.unwrap(),
             Answer::Busy {
-                retry_after: Server::UNAVAILABLE
+                retry_after: Server::UNAVAILABLE_FIRST
             }
         );
         drop(server);
         serving.await.unwrap();
+    }
+
+    /// Returns the wait the collector holds sending for after an
+    /// `UNAVAILABLE` answer at `at`, set on `clock`.
+    fn unavailable_at(server: &mut Server, clock: &At, at: Instant) -> Duration {
+        clock.set(at);
+        let event = Event::Head {
+            id: 1,
+            answer: Err(Failure::Unavailable),
+        };
+        let Ok(Answer::Busy { retry_after }) = server.answered(&event) else {
+            panic!("an unavailable answer holds sending");
+        };
+        retry_after
+    }
+
+    /// Connects to a server that answers nothing, telling the time by a
+    /// clock that stands still and drawing every wait as its backoff's whole
+    /// ceiling, and runs `check` on the collector and its clock.
+    async fn unavailable_with(check: impl FnOnce(&mut Server, &At)) {
+        let (listener, address) = listener().await;
+        let serving = compio::runtime::spawn(serve(listener, LIMITS, |_, _| {}));
+        let clock = At::new(SystemClock.now());
+        let mut server = connect_by(address, Box::new(clock.clone())).await;
+        server.dialer.random = Arc::new(Failing);
+        check(&mut server, &clock);
+        drop(server);
+        serving.await.unwrap();
+    }
+
+    #[compio::test]
+    async fn an_unavailable_wait_is_drawn_from_the_collectors_random() {
+        unavailable_with(|server, clock| {
+            server.dialer.random = Fixed::of(Duration::from_millis(300));
+            let start = clock.now();
+            assert_eq!(
+                unavailable_at(server, clock, start),
+                Duration::from_millis(300)
+            );
+        })
+        .await;
+    }
+
+    #[compio::test]
+    async fn each_unavailable_wait_drawn_doubles_the_ceiling_up_to_a_minute() {
+        unavailable_with(|server, clock| {
+            let mut at = clock.now();
+            let mut waits = Vec::new();
+            for _ in 0..8 {
+                let wait = unavailable_at(server, clock, at);
+                waits.push(wait.as_secs());
+                at += wait;
+            }
+            assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60, 60]);
+        })
+        .await;
+    }
+
+    #[compio::test]
+    async fn an_unavailable_answer_during_the_wait_draws_none() {
+        unavailable_with(|server, clock| {
+            let start = clock.now();
+            assert_eq!(unavailable_at(server, clock, start), Duration::from_secs(1));
+            let during = start + Duration::from_millis(400);
+            assert_eq!(
+                unavailable_at(server, clock, during),
+                Duration::from_millis(600)
+            );
+            let passed = start + Duration::from_secs(1);
+            assert_eq!(
+                unavailable_at(server, clock, passed),
+                Duration::from_secs(2)
+            );
+        })
+        .await;
+    }
+
+    #[compio::test]
+    async fn any_other_answer_starts_the_unavailable_backoff_over() {
+        let others = [
+            Event::Head {
+                id: 2,
+                answer: Ok(None),
+            },
+            Event::Head {
+                id: 2,
+                answer: Err(Failure::Busy { retry_after_ms: 0 }),
+            },
+            Event::Append {
+                id: 2,
+                answer: Err(AppendFailure::Corrupt(corrupt())),
+            },
+            Event::Head {
+                id: 2,
+                answer: Err(Failure::Unspecified),
+            },
+        ];
+        for other in others {
+            unavailable_with(|server, clock| {
+                let start = clock.now();
+                assert_eq!(unavailable_at(server, clock, start), Duration::from_secs(1));
+                let passed = start + Duration::from_secs(1);
+                assert_eq!(
+                    unavailable_at(server, clock, passed),
+                    Duration::from_secs(2)
+                );
+                let _ = server.answered(&other);
+                let later = passed + Duration::from_secs(2);
+                assert_eq!(
+                    unavailable_at(server, clock, later),
+                    Duration::from_secs(1),
+                    "{other:?}"
+                );
+            })
+            .await;
+        }
     }
 }
