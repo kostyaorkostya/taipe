@@ -584,7 +584,7 @@ fields are refused.
   server's `End`; a connection that is reset, falls silent or fails a
   send counts only what was read before then. It also goes back to 1 s
   when the collector replaces a connection before its lifetime ends and
-  the server's `End` says `DONE`, whatever the connection's age
+  it reads an `End` with `DONE`, whatever the connection's age
   ([spec/collector.md](spec/collector.md#reconnecting-before-the-lifetime-ends)).
   It gives up only when the server's worker, in an answer MAC'd under the
   connection's response key, says its identity is denied or fenced.
