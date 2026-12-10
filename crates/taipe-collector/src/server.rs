@@ -100,6 +100,33 @@ impl Server {
         }
     }
 
+    /// Returns the next event the server sent, or, past `answer_wait`, that
+    /// the `awaited` did not come in time.
+    async fn next_event(&mut self, awaited: &str) -> Result<Event, UploadError> {
+        let wait = self.answer_wait;
+        let (live, dialer) = self.live()?;
+        timeout(wait, live.next_event(dialer))
+            .await
+            .map_err(|_| UploadError::Ended(format!("no {awaited} in time")))?
+    }
+
+    /// Returns the answer `event` gives, or the error it stands for.
+    fn answered(&mut self, event: &Event) -> Result<Answer, UploadError> {
+        match *event {
+            Event::Head { answer, .. } => match answer {
+                Ok(head) => Ok(Answer::Head(head)),
+                Err(failure) => failure.try_into(),
+            },
+            Event::Append { answer, .. } => match answer {
+                Ok(appended) => Ok(Answer::Appended(appended)),
+                Err(AppendFailure::Corrupt(_)) => Ok(Answer::Corrupt),
+                Err(AppendFailure::Failure(failure)) => failure.try_into(),
+            },
+            Event::End(reason) => Err(self.ended(reason)),
+            Event::Fenced { hello } => Err(UploadError::Fenced { hello }),
+        }
+    }
+
     /// Returns the error an `End` with `reason` stands for, and keeps the
     /// wait a busy server named for the next dial.
     fn ended(&mut self, reason: Reason) -> UploadError {
@@ -326,24 +353,8 @@ impl Upload for Server {
 
     fn answer(&mut self) -> Waiting<'_, Result<Answer, UploadError>> {
         Box::pin(async move {
-            let wait = self.answer_wait;
-            let (live, dialer) = self.live()?;
-            let event = timeout(wait, live.next_event(dialer))
-                .await
-                .map_err(|_| UploadError::Ended("no answer in time".into()))??;
-            match event {
-                Event::Head { answer, .. } => match answer {
-                    Ok(head) => Ok(Answer::Head(head)),
-                    Err(failure) => failure.try_into(),
-                },
-                Event::Append { answer, .. } => match answer {
-                    Ok(appended) => Ok(Answer::Appended(appended)),
-                    Err(AppendFailure::Corrupt(_)) => Ok(Answer::Corrupt),
-                    Err(AppendFailure::Failure(failure)) => failure.try_into(),
-                },
-                Event::End(reason) => Err(self.ended(reason)),
-                Event::Fenced { hello } => Err(UploadError::Fenced { hello }),
-            }
+            let event = self.next_event("answer").await?;
+            self.answered(&event)
         })
     }
 
@@ -359,8 +370,9 @@ impl Upload for Server {
     fn take_end(&mut self) -> Waiting<'_, ()> {
         Box::pin(async move {
             let gone = self
-                .answer()
+                .next_event("end")
                 .await
+                .and_then(|event| self.answered(&event))
                 .expect_err("a server answers nothing while nothing is in flight");
             self.live = None;
             self.gone = Some(gone);
@@ -1722,6 +1734,26 @@ mod tests {
     #[compio::test]
     async fn a_busy_end_after_the_reply_leaves_the_backoff_where_it_was_however_late_the_redial() {
         assert_busy_at_admission(false).await;
+    }
+
+    #[compio::test]
+    async fn an_end_that_does_not_arrive_whole_while_idle_is_lost_as_no_end_in_time() {
+        let (listener, address) = listener().await;
+        let serving = compio::runtime::spawn(async move {
+            let mut front = Front::accept(&listener, LIMITS).await;
+            front.send(|_, _| {}).await;
+            let BufResult(written, _) = front.stream.write_all(vec![0]).await;
+            written.unwrap();
+            while front.receive().await {}
+        });
+        let mut server = connect(address).await;
+        server.answer_wait = Duration::from_millis(100);
+        spoken(&mut server).await;
+        server.take_end().await;
+        let error = server.head(b"/head").unwrap_err();
+        assert!(error.to_string().contains("no end in time"), "{error}");
+        drop(server);
+        serving.await.unwrap();
     }
 
     #[compio::test]
