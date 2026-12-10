@@ -1309,6 +1309,17 @@ mod tests {
     /// Returns the limits a collector takes from a server whose reply
     /// announces `limits`, or why it does not connect.
     async fn dial_announcing(limits: ingest::Limits) -> Result<Limits, UploadError> {
+        dial_announcing_given(limits, Dialer::HANDSHAKE_FIRST)
+            .await
+            .0
+    }
+
+    /// Dials as [`dial_announcing`] does, giving the server `handshake_wait`
+    /// to answer the hello, and returns as well the wait left for the next.
+    async fn dial_announcing_given(
+        limits: ingest::Limits,
+        handshake_wait: Duration,
+    ) -> (Result<Limits, UploadError>, Duration) {
         let (listener, address) = listener().await;
         let serving = compio::runtime::spawn(async move {
             let (mut stream, answered) = hello(&listener, &limits).await;
@@ -1321,12 +1332,11 @@ mod tests {
                 }
             }
         });
-        let connected = dialer(address)
-            .connect_to(address)
-            .await
-            .map(|(_, taken, _)| taken);
+        let mut dialer = dialer(address);
+        dialer.handshake_wait = handshake_wait;
+        let connected = dialer.connect_to(address).await.map(|(_, taken, _)| taken);
         serving.await.unwrap();
-        connected
+        (connected, dialer.handshake_wait)
     }
 
     #[compio::test]
@@ -1354,13 +1364,15 @@ mod tests {
     }
 
     #[compio::test]
-    async fn a_reply_announcing_a_zero_cap_fails_the_connection() {
+    async fn a_reply_announcing_a_zero_cap_fails_the_connection_and_keeps_the_handshake_wait() {
         let zero = ingest::Limits {
             max_in_flight: 0,
             ..LIMITS
         };
-        let error = dial_announcing(zero).await.err().unwrap();
+        let (connected, handshake_wait) = dial_announcing_given(zero, Dialer::HANDSHAKE_MAX).await;
+        let error = connected.err().unwrap();
         assert!(error.to_string().contains("malformed"), "{error}");
+        assert_eq!(handshake_wait, Dialer::HANDSHAKE_MAX);
     }
 
     #[compio::test]
