@@ -829,14 +829,14 @@ mod tests {
     }
 
     /// Draws two waits from `dialer`'s backoff, which leaves its ceiling at
-    /// [`STOOD`].
+    /// [`CEILING_AFTER_TWO_DRAWS`].
     fn backed_off_twice(dialer: &mut Dialer) {
         dialer.backoff.next(&Failing);
         dialer.backoff.next(&Failing);
     }
 
     /// The ceiling of a backoff that drew twice since it started over.
-    const STOOD: Duration = Duration::from_secs(4);
+    const CEILING_AFTER_TWO_DRAWS: Duration = Duration::from_secs(4);
 
     /// Returns the wait before `dialer`'s next dial, drawn without
     /// randomness: a backoff's whole ceiling.
@@ -852,7 +852,7 @@ mod tests {
                 Dialer::STABLE.checked_sub(Duration::from_nanos(1)).unwrap(),
                 None
             ),
-            [STOOD, STOOD * 2]
+            [CEILING_AFTER_TWO_DRAWS, CEILING_AFTER_TWO_DRAWS * 2]
         );
     }
 
@@ -1530,9 +1530,9 @@ mod tests {
     }
 
     /// Returns the wait before the next dial of an idle collector whose
-    /// ceiling stood at [`STOOD`], after a front ended its connection as
-    /// `ending` says, `ended` after the handshake, and the collector next
-    /// looked at it [`Dialer::STABLE`] later.
+    /// ceiling was [`CEILING_AFTER_TWO_DRAWS`], after a front ended its
+    /// connection as `ending` says, `ended` after the handshake, and the
+    /// collector next looked at it [`Dialer::STABLE`] later.
     async fn ended_while_idle(ending: Ending, ended: Duration) -> Duration {
         let (listener, address) = listener().await;
         let clock = At::new(SystemClock.now());
@@ -1565,7 +1565,7 @@ mod tests {
     async fn an_idle_connection_ended_before_it_is_stable_leaves_the_backoff_where_it_was() {
         assert_eq!(
             Box::pin(ended_while_idle(Ending::End, Duration::from_secs(10))).await,
-            STOOD
+            CEILING_AFTER_TWO_DRAWS
         );
     }
 
@@ -1607,14 +1607,14 @@ mod tests {
             server
         };
         let (mut server, ()) = Box::pin(futures_util::future::join(asking, resetting)).await;
-        assert_eq!(next_wait(&mut server.dialer), STOOD);
+        assert_eq!(next_wait(&mut server.dialer), CEILING_AFTER_TWO_DRAWS);
     }
 
     #[compio::test]
     async fn an_idle_connection_reset_once_it_is_stable_leaves_the_backoff_where_it_was() {
         assert_eq!(
             Box::pin(ended_while_idle(Ending::Reset, Duration::from_secs(65))).await,
-            STOOD
+            CEILING_AFTER_TWO_DRAWS
         );
     }
 
@@ -1665,7 +1665,7 @@ mod tests {
             server
         };
         let (mut server, ()) = Box::pin(futures_util::future::join(collector, front)).await;
-        assert_eq!(next_wait(&mut server.dialer), STOOD);
+        assert_eq!(next_wait(&mut server.dialer), CEILING_AFTER_TWO_DRAWS);
     }
 
     /// Waits for [`Upload::spoken`] on `server`, failing the test if the
@@ -1676,11 +1676,12 @@ mod tests {
             .expect("the server's end shows");
     }
 
-    /// Returns what a collector whose ceiling stood at [`STOOD`] takes from
-    /// a front that ends its connection as busy for 2 s right after the
-    /// handshake, in the reply's write if `with_reply`: the error its next
-    /// request fails with, and its waits before the next dial, taken 65 s
-    /// after it connected, and after that dial fails.
+    /// Returns what a collector whose ceiling was
+    /// [`CEILING_AFTER_TWO_DRAWS`] takes from a front that ends its
+    /// connection as busy for 2 s right after the handshake, in the reply's
+    /// write if `with_reply`: the error its next request fails with, and its
+    /// waits before the next dial, taken 65 s after it connected, and after
+    /// that dial fails.
     async fn busy_at_admission(with_reply: bool) -> (UploadError, [Duration; 2]) {
         let (listener, address) = listener().await;
         let clock = At::new(SystemClock.now());
@@ -1724,7 +1725,7 @@ mod tests {
             matches!(error, UploadError::Busy(wait) if wait == named),
             "{error}"
         );
-        assert_eq!(waits, [named, STOOD]);
+        assert_eq!(waits, [named, CEILING_AFTER_TWO_DRAWS]);
     }
 
     #[compio::test]
@@ -1771,7 +1772,7 @@ mod tests {
     }
 
     #[compio::test]
-    async fn an_end_the_watch_decoded_is_taken_by_the_next_finish() {
+    async fn an_end_spoken_decoded_is_taken_by_the_next_finish() {
         let (listener, address) = listener().await;
         let serving = compio::runtime::spawn(serve(listener, LIMITS, |server, _| {
             server.close(Reason::Busy {
@@ -1790,7 +1791,7 @@ mod tests {
     }
 
     #[compio::test]
-    async fn a_watch_dropped_before_the_server_speaks_loses_no_answer() {
+    async fn a_spoken_dropped_before_the_server_speaks_loses_no_answer() {
         let (listener, address) = listener().await;
         let serving = compio::runtime::spawn(serve(listener, LIMITS, |server, _| {
             while let Some(request) = server.next_request(SystemClock.now()).unwrap() {
