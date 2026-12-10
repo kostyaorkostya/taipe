@@ -34,9 +34,9 @@ use taipe_roles::Mode;
 use taipe_roles::indexer::Suspect;
 use taipe_sqlite::{Trees, is_restoring, mark_restoring};
 use taipe_sys::{InheritError, Inherited, JoinCgroup, SharedTable, SignalFd};
-use taipe_wire::Random;
 use taipe_wire::auth::{ConnectionKeyRoot, TicketKey, VoucherKey};
 use taipe_wire::noise::ServerKey;
+use taipe_wire::{Backoff, Random};
 use tracing::{debug, error, info, warn};
 use zeroize::Zeroizing;
 
@@ -259,7 +259,7 @@ struct Group {
     kind: Kind,
     members: Vec<Member>,
     started: Instant,
-    backoff: Duration,
+    backoff: Backoff,
     restart_at: Option<Instant>,
     injected: bool,
 }
@@ -970,7 +970,7 @@ impl Starter {
         let group = &mut self.groups[g];
         group.kill_rest();
         if group.is_down() {
-            group.schedule_restart(self.clock.now());
+            group.schedule_restart(self.clock.now(), &*self.random);
         }
         Ok(())
     }
@@ -998,7 +998,7 @@ impl Starter {
                 Err(error) => {
                     let group = &mut self.groups[g];
                     error!(group = group.kind.name(), %error, "cannot start");
-                    group.schedule_restart(now);
+                    group.schedule_restart(now, &*self.random);
                 }
             }
         }
@@ -1354,8 +1354,9 @@ impl Starter {
 }
 
 impl Group {
-    /// Wait before restarting a group that failed, doubled on each failure
-    /// that follows quickly, up to [`Self::RESTART_MAX`].
+    /// Ceiling of the wait drawn before restarting a group that failed,
+    /// doubled on each failure that follows quickly, up to
+    /// [`Self::RESTART_MAX`].
     const RESTART_FIRST: Duration = Duration::from_secs(1);
     const RESTART_MAX: Duration = Duration::from_secs(30);
     /// How long a group runs before a failure counts as its first again.
@@ -1366,20 +1367,19 @@ impl Group {
             kind,
             members: Vec::new(),
             started: now,
-            backoff: Self::RESTART_FIRST,
+            backoff: Backoff::new(Self::RESTART_FIRST, Self::RESTART_MAX),
             restart_at,
             injected: false,
         }
     }
 
-    /// Restarts the group after its backoff, from the first if it ran for a
-    /// while, and doubles the backoff for the next failure.
-    fn schedule_restart(&mut self, now: Instant) {
+    /// Restarts the group after a wait drawn from its backoff, which starts
+    /// over if the group ran for a while.
+    fn schedule_restart(&mut self, now: Instant, random: &dyn Random) {
         if now.saturating_duration_since(self.started) >= Self::STABLE {
-            self.backoff = Self::RESTART_FIRST;
+            self.backoff.reset();
         }
-        let wait = self.backoff;
-        self.backoff = (wait * 2).min(Self::RESTART_MAX);
+        let wait = self.backoff.next(random);
         let group = self.kind.name();
         if self.injected {
             info!(group, after = ?wait, injected = true, "restarting");
@@ -1684,21 +1684,61 @@ mod tests {
         assert_eq!(Member::resident(u32::MAX), None);
     }
 
-    #[test]
-    fn a_group_failing_fast_waits_longer_each_time_and_a_stable_one_starts_over() {
-        let mut group = Group::new(Kind::Indexer, None, SystemClock.now());
-        let mut waits = Vec::new();
-        for _ in 0..7 {
-            let failed = group.started + Duration::from_secs(1);
-            group.schedule_restart(failed);
-            let at = group.restart_at.unwrap();
-            waits.push((at - failed).as_secs());
-            group.started = at;
+    struct Fixed(u128);
+
+    impl Random for Fixed {
+        fn fill(&self, bytes: &mut [u8]) -> Result<(), taipe_wire::RandomError> {
+            bytes.copy_from_slice(&self.0.to_le_bytes());
+            Ok(())
         }
-        assert_eq!(waits, [1, 2, 4, 8, 16, 30, 30]);
-        let failed = group.started + Group::STABLE;
-        group.schedule_restart(failed);
-        assert_eq!(group.restart_at.unwrap() - failed, Group::RESTART_FIRST);
+    }
+
+    const SECOND: u128 = 1_000_000_000;
+
+    fn restart_after(group: &mut Group, ran: Duration, draw: u128) -> Duration {
+        let failed = group.started + ran;
+        group.schedule_restart(failed, &Fixed(draw));
+        let at = group.restart_at.take().unwrap();
+        group.started = at;
+        at - failed
+    }
+
+    #[test]
+    fn a_group_restarts_after_a_wait_drawn_from_the_random_it_is_given() {
+        let mut group = Group::new(Kind::Indexer, None, SystemClock.now());
+        let fast = Duration::from_secs(1);
+        assert_eq!(
+            restart_after(&mut group, fast, SECOND * 3 / 10),
+            Duration::from_millis(300)
+        );
+        assert_eq!(
+            restart_after(&mut group, fast, SECOND * 15 / 10),
+            Duration::from_millis(1500)
+        );
+    }
+
+    #[test]
+    fn a_group_failing_fast_draws_under_a_doubling_ceiling_and_a_stable_one_starts_over() {
+        let mut group = Group::new(Kind::Indexer, None, SystemClock.now());
+        let fast = Duration::from_secs(1);
+        for secs in [1, 2, 4, 8, 16, 30, 30] {
+            assert_eq!(
+                restart_after(&mut group, fast, u128::from(secs) * SECOND),
+                Duration::from_secs(secs)
+            );
+        }
+        assert_eq!(
+            restart_after(&mut group, fast, 30 * SECOND + 1),
+            Duration::ZERO
+        );
+        assert_eq!(
+            restart_after(&mut group, Group::STABLE, SECOND + 1),
+            Duration::ZERO
+        );
+        assert_eq!(
+            restart_after(&mut group, fast, 2 * SECOND),
+            Duration::from_secs(2)
+        );
     }
 
     #[test]

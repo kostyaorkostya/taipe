@@ -514,8 +514,8 @@ chaos reports that it cannot slow down or squeeze.
 - A restart of the ingest group interrupts the backup, archiving,
   unarchiving or restore in progress ([spec/backup.md](spec/backup.md)
   states what each leaves).
-- A group restarts after 1 s, doubled for each failure that follows within
-  a minute of a start, up to 30 s.
+- A group restarts after a wait drawn up to 1 s, its ceiling doubled for
+  each failure that follows within a minute of a start, up to 30 s.
 - Collectors and query CLIs reconnect. A collector resends what was not
   answered, which loses and duplicates nothing.
 - A restart of the query group, a chaos `kill` of one of its processes
