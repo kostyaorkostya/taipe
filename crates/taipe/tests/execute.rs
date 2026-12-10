@@ -30,6 +30,7 @@ use taipe_wire::noise::{ServerKey, Transport};
 use taipe_wire::query::{
     self as wire, Failure, Limits, ListArgs, QueryServer, Reason, SearchArgs, ShowArgs,
 };
+use taipe_wire::{Random, RandomError};
 use zeroize::Zeroizing;
 
 const SERVER: [u8; 32] = [42; 32];
@@ -77,6 +78,17 @@ struct Fake {
     silent: bool,
     /// Whether connecting fails before the handshake.
     refused: bool,
+    random: Fixed,
+}
+
+#[derive(Default)]
+struct Fixed(u128);
+
+impl Random for Fixed {
+    fn fill(&self, bytes: &mut [u8]) -> Result<(), RandomError> {
+        bytes.copy_from_slice(&self.0.to_le_bytes());
+        Ok(())
+    }
 }
 
 impl Fake {
@@ -130,6 +142,10 @@ impl Dial for Fake {
 
     fn clock(&self) -> &dyn taipe_core::clock::Clock {
         &taipe_core::clock::SystemClock
+    }
+
+    fn random(&self) -> &dyn Random {
+        &self.random
     }
 }
 
@@ -698,6 +714,30 @@ fn an_unavailable_server_is_asked_again_once() {
     let ran = run(&mut fake, &["search", "refused"]);
     assert_eq!(ran.code, ExitCode::FAILURE);
     assert!(ran.err.contains("try again"), "{}", ran.err);
+}
+
+#[test]
+fn an_unavailable_server_is_asked_again_after_a_wait_drawn_up_to_a_second() {
+    let mut fake = Fake {
+        random: Fixed(300_000_000),
+        ..Fake::new([
+            Script::Search(Err(Failure::Unavailable)),
+            Script::Search(Ok(page(Vec::new(), None))),
+        ])
+    };
+    let ran = run(&mut fake, &["search", "refused"]);
+    assert_eq!(ran.code, ExitCode::SUCCESS, "{}", ran.err);
+    assert_eq!(fake.waited, [Duration::from_millis(300)]);
+
+    let mut fake = Fake {
+        random: Fixed(1_000_000_001),
+        ..Fake::new([
+            Script::Search(Err(Failure::Unavailable)),
+            Script::Search(Ok(page(Vec::new(), None))),
+        ])
+    };
+    run(&mut fake, &["search", "refused"]);
+    assert_eq!(fake.waited, [Duration::ZERO]);
 }
 
 #[test]

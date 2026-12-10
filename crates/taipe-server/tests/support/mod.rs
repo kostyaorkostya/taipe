@@ -475,6 +475,10 @@ impl taipe::Dial for Polling {
     fn clock(&self) -> &dyn taipe_core::clock::Clock {
         self.dial.clock()
     }
+
+    fn random(&self) -> &dyn taipe_wire::Random {
+        self.dial.random()
+    }
 }
 
 /// Runs the query CLI with `args`, after `--topic` and the topic of

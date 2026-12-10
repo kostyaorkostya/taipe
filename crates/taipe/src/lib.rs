@@ -22,10 +22,10 @@ use taipe_core::clock::Clock;
 use taipe_core::log::TopicId;
 use taipe_core::registry::TopicPage;
 use taipe_core::search::{Candidate, Input, Page, Shown};
-use taipe_wire::Random;
 use taipe_wire::query::{
     Event, Failure, ListArgs, QueryClient, Reason, SearchArgs, SendError, ShowArgs,
 };
+use taipe_wire::{Backoff, Random};
 
 use crate::args::{Listing, Request, Show, Topics};
 use crate::render::{Entries, Listed, Object, Results};
@@ -45,7 +45,8 @@ const MOST_RETRY_WAIT: Duration = Duration::from_secs(30);
 /// it names: the least a server draws from the shortest
 /// `query.front.retry_after` it accepts.
 const LEAST_RETRY_WAIT: Duration = Duration::from_millis(500);
-/// How long the CLI waits before asking an unavailable server again, once.
+/// The most the CLI waits before asking an unavailable server again, once:
+/// the wait is drawn from zero up to it.
 const UNAVAILABLE_WAIT: Duration = Duration::from_secs(1);
 
 /// Where the CLI's connections come from.
@@ -68,13 +69,16 @@ pub trait Dial {
     /// Returns the clock the CLI tells its deadlines by.
     fn clock(&self) -> &dyn Clock;
 
+    /// Returns the source the CLI draws its waits from.
+    fn random(&self) -> &dyn Random;
+
     /// Names the server in messages.
     fn server(&self) -> &str;
 }
 
 /// Connects over TCP to the first of the server's addresses that accepts,
-/// drawing what each session needs from `random` and telling the time by
-/// `clock`.
+/// drawing what each session needs and the CLI's waits from `random`, and
+/// telling the time by `clock`.
 pub struct TcpDial {
     pub server: String,
     pub addresses: Vec<SocketAddr>,
@@ -102,6 +106,10 @@ impl Dial for TcpDial {
 
     fn clock(&self) -> &dyn Clock {
         &*self.clock
+    }
+
+    fn random(&self) -> &dyn Random {
+        &*self.random
     }
 }
 
@@ -647,7 +655,7 @@ fn ask<A: Ask>(
             }
             Outcome::Refused(Failure::Unavailable) if !unavailable => {
                 unavailable = true;
-                UNAVAILABLE_WAIT
+                Backoff::new(UNAVAILABLE_WAIT, UNAVAILABLE_WAIT).next(dial.random())
             }
             Outcome::Refused(failure) => {
                 return Err(Failed::of(&failure, request, invocation));
