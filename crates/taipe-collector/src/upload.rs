@@ -39,7 +39,7 @@ pub trait Upload {
 
     /// Ends the connection before the collector stops or reconnects: the
     /// destination answers what it was sent, and those answers are dropped.
-    /// An end with `DONE`, read before any send failed, starts the reconnect
+    /// An `End` with `DONE`, read before any send failed, starts the reconnect
     /// backoff over. Requests made after it fail until [`Upload::reconnect`].
     fn finish(&mut self) -> Waiting<'_, Result<(), UploadError>>;
 }
