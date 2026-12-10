@@ -1655,6 +1655,14 @@ mod tests {
         assert_eq!(next_wait(&mut server.dialer), STOOD);
     }
 
+    /// Waits for [`Upload::spoken`] on `server`, failing the test if the
+    /// server's end does not show in time.
+    async fn spoken(server: &mut Server) {
+        timeout(Duration::from_secs(10), server.spoken())
+            .await
+            .expect("the server's end shows");
+    }
+
     /// Returns what a collector whose ceiling stood at [`STOOD`] takes from
     /// a front that ends its connection as busy for 2 s right after the
     /// handshake, in the reply's write if `with_reply`: the error its next
@@ -1682,7 +1690,7 @@ mod tests {
         let connecting = connect_by(address, Box::new(clock.clone()));
         let (mut server, front) = futures_util::future::join(connecting, front).await;
         backed_off_twice(&mut server.dialer);
-        server.spoken().await;
+        spoken(&mut server).await;
         server.take_end().await;
         let error = server.head(b"/head").unwrap_err();
         clock.set(connected + Duration::from_secs(65));
@@ -1721,7 +1729,7 @@ mod tests {
         let (listener, address) = listener().await;
         let serving = compio::runtime::spawn(fencing(listener));
         let mut server = connect(address).await;
-        server.spoken().await;
+        spoken(&mut server).await;
         server.take_end().await;
         assert_fenced(server.finish().await.unwrap_err());
         drop(server);
@@ -1737,7 +1745,7 @@ mod tests {
             });
         }));
         let mut server = connect(address).await;
-        server.spoken().await;
+        spoken(&mut server).await;
         let error = server.finish().await.unwrap_err();
         assert!(
             matches!(error, UploadError::Busy(named) if named == Dialer::BACKOFF_MAX),
