@@ -573,8 +573,8 @@ fields are refused.
 - It narrows itself as the server's processes do and reports `sandboxed`
   with how fully the kernel enforces Landlock.
 - It gives the server 2 s to answer its hello, twice as long after each
-  hello left unanswered in time, up to 16 s, and 2 s again once one is
-  answered.
+  hello left unanswered in time, up to 16 s, and 2 s again once a
+  handshake succeeds.
 - It reconnects after the wait a busy server named, held to between 1 s
   and 60 s ([spec/collector.md](spec/collector.md)), or else after a wait
   drawn up to its backoff's ceiling. The ceiling starts at 1 s and
