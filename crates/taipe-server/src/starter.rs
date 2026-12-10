@@ -1354,9 +1354,7 @@ impl Starter {
 }
 
 impl Group {
-    /// Ceiling of the wait drawn before restarting a group that failed,
-    /// doubled on each failure that follows quickly, up to
-    /// [`Self::RESTART_MAX`].
+    /// First ceiling of the group's restart backoff.
     const RESTART_FIRST: Duration = Duration::from_secs(1);
     const RESTART_MAX: Duration = Duration::from_secs(30);
     /// How long a group runs before a failure counts as its first again.
