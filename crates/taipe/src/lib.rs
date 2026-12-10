@@ -45,8 +45,7 @@ const MOST_RETRY_WAIT: Duration = Duration::from_secs(30);
 /// it names: the least a server draws from the shortest
 /// `query.front.retry_after` it accepts.
 const LEAST_RETRY_WAIT: Duration = Duration::from_millis(500);
-/// The most the CLI waits before asking an unavailable server again, once:
-/// the wait is drawn from zero up to it.
+/// The most the CLI waits before asking an unavailable server again, once.
 const UNAVAILABLE_WAIT: Duration = Duration::from_secs(1);
 
 /// Where the CLI's connections come from.
@@ -69,7 +68,8 @@ pub trait Dial {
     /// Returns the clock the CLI tells its deadlines by.
     fn clock(&self) -> &dyn Clock;
 
-    /// Returns the source the CLI draws its waits from.
+    /// Returns the source the CLI draws its wait before an unavailable retry
+    /// from.
     fn random(&self) -> &dyn Random;
 
     /// Names the server in messages.
@@ -77,8 +77,8 @@ pub trait Dial {
 }
 
 /// Connects over TCP to the first of the server's addresses that accepts,
-/// drawing what each session needs and the CLI's waits from `random`, and
-/// telling the time by `clock`.
+/// drawing what each session needs and the CLI's wait before an unavailable
+/// retry from `random`, and telling the time by `clock`.
 pub struct TcpDial {
     pub server: String,
     pub addresses: Vec<SocketAddr>,
