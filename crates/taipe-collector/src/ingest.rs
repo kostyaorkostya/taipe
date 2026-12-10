@@ -153,7 +153,8 @@ impl<'a> Ingestion<'a> {
     /// connection. Discovery runs on a task of its own and leaves what it
     /// finds, the newest per stream, for ingestion to take between answers:
     /// ingestion then waits only for an answer, or with none in flight for
-    /// discovery, and never drops an answer half read to take a change.
+    /// discovery or the destination's end, and never drops an answer or an
+    /// end half read to take a change.
     /// Past [`Upload::last_start`] it sends no request, and once the answers
     /// in flight are in it finishes the connection and connects again. A
     /// stop waits a while for the answer awaited, if any, and for the
@@ -207,9 +208,27 @@ impl<'a> Ingestion<'a> {
             let last_start = self.upload.last_start();
             let wake = self.next_wake().map_or(last_start, |at| at.min(last_start));
             let wait = wake.saturating_duration_since(self.clock.now());
-            let woken = async move { timeout(wait, listener).await.is_err() };
-            if let Either::Left((true, _)) = select(pin!(woken), &mut stop).await {
+            let woken = pin!(async move { timeout(wait, listener).await.is_err() });
+            let idle = select(woken, self.upload.spoken());
+            let (timed_out, spoken) = match select(idle, &mut stop).await {
+                Either::Left((Either::Left((timed_out, _)), _)) => (timed_out, false),
+                Either::Left((Either::Right(((), _)), _)) => (false, true),
+                Either::Right(((), _)) => (false, false),
+            };
+            if timed_out {
                 self.wake();
+            }
+            if spoken {
+                let grace = self.stop_wait;
+                let stopped = async {
+                    (&mut stop).await;
+                    compio::time::sleep(grace).await;
+                };
+                if let Either::Right(((), _)) = select(self.upload.take_end(), pin!(stopped)).await
+                {
+                    warn!("no end in time to stop; dropping the connection");
+                    return Ok(());
+                }
             }
         }
         match timeout(self.stop_wait, self.upload.finish()).await {
@@ -868,6 +887,24 @@ mod tests {
         )
         .await;
         assert!(matches!(ran, Ok(Ok(()))), "{ran:?}");
+    }
+
+    #[compio::test]
+    async fn a_stop_does_not_wait_long_for_the_end_of_an_idle_connection() {
+        let mut upload = MemoryUpload::new(limits());
+        upload.speaks_without_ending = true;
+        let mut ingestion = Ingestion::new(&mut upload, &taipe_core::clock::SystemClock);
+        ingestion.stop_wait = Duration::from_millis(100);
+        let ran = compio::time::timeout(
+            Duration::from_secs(2),
+            ingestion.run(
+                Box::new(crate::Changes::default()),
+                stop_after(Duration::from_millis(100)),
+            ),
+        )
+        .await;
+        assert!(matches!(ran, Ok(Ok(()))), "{ran:?}");
+        assert_eq!(upload.finished, 0, "the connection is dropped");
     }
 
     #[compio::test]

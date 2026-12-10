@@ -572,12 +572,16 @@ fields are refused.
   deletion: the server keeps what it was sent.
 - It narrows itself as the server's processes do and reports `sandboxed`
   with how fully the kernel enforces Landlock.
-- It reconnects after a wait drawn up to its backoff's ceiling, which
-  starts at 1 s, doubles with each wait drawn up to 60 s, and goes back to
-  1 s once a connection has lived 60 s; or after the wait a busy server
-  named, held to between 1 s and 60 s ([spec/collector.md](spec/collector.md)). It gives up only when the
-  server's worker, in an answer MAC'd under the connection's response
-  key, says its identity is denied or fenced.
+- It reconnects after the wait a busy server named, held to between 1 s
+  and 60 s ([spec/collector.md](spec/collector.md)), or else after a wait
+  drawn up to its backoff's ceiling. The ceiling starts at 1 s and
+  doubles, up to 60 s, with each wait drawn. It goes back to 1 s after a
+  connection from which the collector read something, bytes or the close
+  of the stream, 60 s or more after connecting and no later than the
+  server's `End`; a connection that is reset or falls silent counts up to
+  the last bytes read. It gives up only when the server's worker, in an
+  answer MAC'd under the connection's response key, says its identity is
+  denied or fenced.
 - SIGTERM or SIGINT stops it: it waits up to 10 s for the answer it is
   awaiting, says it is done, waits up to 10 s more for the server to end
   the connection, and exits. Past either wait it drops the connection,

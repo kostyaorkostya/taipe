@@ -38,6 +38,9 @@ pub struct MemoryUpload {
     pub fenced: bool,
     /// Whether finishing leaves the destination out of reach.
     pub vanish_on_finish: bool,
+    /// Whether the destination, with nothing in flight, says something but
+    /// never its end.
+    pub speaks_without_ending: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -84,6 +87,7 @@ impl MemoryUpload {
             past_last_start: 0,
             fenced: false,
             vanish_on_finish: false,
+            speaks_without_ending: false,
         }
     }
 
@@ -197,6 +201,18 @@ impl Upload for MemoryUpload {
             None => return Box::pin(std::future::pending()),
         };
         Box::pin(async move { answer })
+    }
+
+    fn spoken(&mut self) -> Waiting<'_, ()> {
+        if self.speaks_without_ending {
+            Box::pin(async {})
+        } else {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    fn take_end(&mut self) -> Waiting<'_, ()> {
+        Box::pin(std::future::pending())
     }
 
     fn reconnect(&mut self) -> Waiting<'_, ()> {

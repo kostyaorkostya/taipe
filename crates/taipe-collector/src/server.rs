@@ -25,6 +25,9 @@ pub struct Server {
     /// How long the server may take with the next answer, or with its `End`
     /// once the collector finished.
     answer_wait: Duration,
+    /// Why the connection ended while nothing was in flight, for the next
+    /// request or [`Upload::finish`] to fail with.
+    gone: Option<UploadError>,
 }
 
 struct Dialer {
@@ -32,6 +35,9 @@ struct Dialer {
     credential: Credential,
     backoff: Backoff,
     connected_at: Instant,
+    /// When something, bytes or the close of the stream, was last read from
+    /// the connection.
+    last_read: Instant,
     /// The wait a busy server named, slept instead of the backoff before the
     /// next dial.
     busy: Option<Duration>,
@@ -44,6 +50,9 @@ struct Live {
     transport: Transport,
     client: IngestClient,
     plain: Vec<u8>,
+    /// What the server sent that [`Live::spoken`] decoded, for
+    /// [`Live::next_event`] to return next.
+    unread: Option<Result<Event, UploadError>>,
 }
 
 impl Server {
@@ -62,6 +71,7 @@ impl Server {
             credential,
             backoff: Backoff::new(Dialer::BACKOFF_FIRST, Dialer::BACKOFF_MAX),
             connected_at: clock.now(),
+            last_read: clock.now(),
             busy: None,
             random,
             clock,
@@ -73,13 +83,21 @@ impl Server {
             limits,
             last_start,
             answer_wait: Self::ANSWER,
+            gone: None,
         }
     }
 
-    fn live(&mut self) -> Result<&mut Live, UploadError> {
-        self.live
-            .as_mut()
-            .ok_or_else(|| UploadError::Ended("not connected".into()))
+    /// Returns the connection and the dialer that made it, or why there is
+    /// no connection: how it ended while nothing was in flight, once, and
+    /// else that it is not connected.
+    fn live(&mut self) -> Result<(&mut Live, &mut Dialer), UploadError> {
+        match &mut self.live {
+            Some(live) => Ok((live, &mut self.dialer)),
+            None => Err(self
+                .gone
+                .take()
+                .unwrap_or_else(|| UploadError::Ended("not connected".into()))),
+        }
     }
 
     /// Returns the error an `End` with `reason` stands for, and keeps the
@@ -101,7 +119,8 @@ impl Dialer {
     const HANDSHAKE: Duration = Duration::from_secs(2);
     const BACKOFF_FIRST: Duration = Duration::from_secs(1);
     const BACKOFF_MAX: Duration = Duration::from_secs(60);
-    /// How long a connection lives before the backoff starts over.
+    /// How long after a connection was made something must be read from it
+    /// for the next wait to start the backoff over.
     const STABLE: Duration = Duration::from_secs(60);
 
     /// Connects, at once and then after each failed attempt's backoff, and
@@ -113,6 +132,7 @@ impl Dialer {
                 Ok((live, limits, last_start)) => {
                     info!(?limits, "connected");
                     self.connected_at = self.clock.now();
+                    self.last_read = self.connected_at;
                     return (live, limits, last_start);
                 }
                 Err(error) => warn!(%error, "cannot connect"),
@@ -186,25 +206,26 @@ impl Dialer {
             transport,
             client: IngestClient::new(announced, keys),
             plain: Vec::new(),
+            unread: None,
         };
         Ok((live, limits, last_start))
     }
 
     /// Returns how long to wait before dialing after the connection ended:
     /// the wait a busy server named if there is one, else the next backoff,
-    /// which starts over if the connection lived [`Self::STABLE`].
+    /// which starts over if something was read from the connection
+    /// [`Self::STABLE`] or more after it was made.
     fn wait(&mut self) -> Duration {
-        if self
-            .clock
-            .now()
-            .saturating_duration_since(self.connected_at)
-            >= Self::STABLE
-        {
+        if self.last_read.saturating_duration_since(self.connected_at) >= Self::STABLE {
             self.backoff.reset();
         }
         self.busy
             .take()
             .unwrap_or_else(|| self.backoff.next(&*self.random))
+    }
+
+    fn note_read(&mut self) {
+        self.last_read = self.clock.now();
     }
 
     fn named_wait(retry_after_ms: u32) -> Duration {
@@ -229,16 +250,18 @@ impl Live {
     /// Returns the next event the server sent, taking first what was already
     /// read: an `End` read with the handshake's reply comes back even when
     /// the requests waiting to be sent no longer can be.
-    async fn next_event(&mut self) -> Result<Event, UploadError> {
-        if let Some(event) = self.decode()? {
-            return Ok(event);
+    async fn next_event(&mut self, dialer: &mut Dialer) -> Result<Event, UploadError> {
+        if let Some(event) = self.unread.take().or_else(|| self.decode().transpose()) {
+            return event;
         }
         self.flush().await?;
         loop {
             let inbound = self.transport.inbound(Server::READ_CHUNK);
             let BufResult(read, inbound) = self.stream.append(inbound).await;
             self.transport.received(inbound);
-            if read? == 0 {
+            let read = read?;
+            dialer.note_read();
+            if read == 0 {
                 self.transport.end()?;
                 self.client.eof()?;
                 return Err(UploadError::Ended(
@@ -248,6 +271,17 @@ impl Live {
             if let Some(event) = self.decode()? {
                 return Ok(event);
             }
+        }
+    }
+
+    /// Resolves once the server sent something: an event in what was
+    /// already read, kept for [`Self::next_event`], or bytes, the close of
+    /// the stream or an error, left for it to read. Dropping it loses
+    /// nothing.
+    async fn spoken(&mut self) {
+        self.unread = self.decode().transpose();
+        if self.unread.is_none() {
+            let BufResult(_, _) = self.stream.peek(Vec::with_capacity(1)).await;
         }
     }
 
@@ -270,20 +304,20 @@ impl Upload for Server {
     }
 
     fn head(&mut self, stream: &[u8]) -> Result<(), UploadError> {
-        self.live()?.client.head(stream)?;
+        self.live()?.0.client.head(stream)?;
         Ok(())
     }
 
     fn append(&mut self, stream: &[u8], append: &Append) -> Result<(), UploadError> {
-        self.live()?.client.append(stream, append)?;
+        self.live()?.0.client.append(stream, append)?;
         Ok(())
     }
 
     fn answer(&mut self) -> Waiting<'_, Result<Answer, UploadError>> {
         Box::pin(async move {
             let wait = self.answer_wait;
-            let live = self.live()?;
-            let event = timeout(wait, live.next_event())
+            let (live, dialer) = self.live()?;
+            let event = timeout(wait, live.next_event(dialer))
                 .await
                 .map_err(|_| UploadError::Ended("no answer in time".into()))??;
             match event {
@@ -302,6 +336,26 @@ impl Upload for Server {
         })
     }
 
+    fn spoken(&mut self) -> Waiting<'_, ()> {
+        Box::pin(async move {
+            match &mut self.live {
+                Some(live) => live.spoken().await,
+                None => std::future::pending().await,
+            }
+        })
+    }
+
+    fn take_end(&mut self) -> Waiting<'_, ()> {
+        Box::pin(async move {
+            let gone = self
+                .answer()
+                .await
+                .expect_err("a server answers nothing while nothing is in flight");
+            self.live = None;
+            self.gone = Some(gone);
+        })
+    }
+
     fn reconnect(&mut self) -> Waiting<'_, ()> {
         Box::pin(async move {
             self.live = None;
@@ -315,11 +369,11 @@ impl Upload for Server {
     fn finish(&mut self) -> Waiting<'_, Result<(), UploadError>> {
         Box::pin(async move {
             let Some(mut live) = self.live.take() else {
-                return Ok(());
+                return self.gone.take().map_or(Ok(()), Err);
             };
             live.client.finish();
             loop {
-                let event = timeout(self.answer_wait, live.next_event())
+                let event = timeout(self.answer_wait, live.next_event(&mut self.dialer))
                     .await
                     .map_err(|_| UploadError::Ended("no end in time".into()))??;
                 match event {
@@ -388,7 +442,8 @@ impl From<ingest::Error> for UploadError {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
+    use std::fs::File;
     use std::rc::Rc;
 
     use compio::net::TcpListener;
@@ -406,6 +461,7 @@ mod tests {
 
     use super::*;
     use crate::service::{Exit, RunError};
+    use crate::{Changed, Changes, FileId, FileKind, Harness, Ingestion};
 
     const SERVER: [u8; 32] = [42; 32];
     /// The lifetime, in nanoseconds, every connection's reply announces.
@@ -428,6 +484,7 @@ mod tests {
             },
             backoff: Backoff::new(Dialer::BACKOFF_FIRST, Dialer::BACKOFF_MAX),
             connected_at: SystemClock.now(),
+            last_read: SystemClock.now(),
             busy: None,
             random: Arc::new(OsRandom),
             clock: Box::new(SystemClock),
@@ -464,12 +521,23 @@ mod tests {
         }
     }
 
-    /// A clock that stays at one time.
-    struct At(Instant);
+    /// A clock that stays at the time it was last set to.
+    #[derive(Clone)]
+    struct At(Rc<Cell<Instant>>);
+
+    impl At {
+        fn new(at: Instant) -> Self {
+            Self(Rc::new(Cell::new(at)))
+        }
+
+        fn set(&self, at: Instant) {
+            self.0.set(at);
+        }
+    }
 
     impl Clock for At {
         fn now(&self) -> Instant {
-            self.0
+            self.0.get()
         }
 
         fn wall(&self) -> jiff::Timestamp {
@@ -542,6 +610,59 @@ mod tests {
         write_message(out, &IngestServerMessage { body }).unwrap();
     }
 
+    /// The server's end of one connection: a front and its ingest server.
+    struct Front {
+        stream: TcpStream,
+        transport: Transport,
+        /// What the next [`Front::send`] sends first: at the start, the reply.
+        out: Vec<u8>,
+        server: IngestServer,
+    }
+
+    impl Front {
+        /// Takes one connection from `listener` and answers its hello with a
+        /// reply announcing `limits`, which goes with what is sent first.
+        async fn accept(listener: &TcpListener, limits: ingest::Limits) -> Self {
+            let (stream, answered) = hello(listener, &limits).await;
+            let (transport, out) = answered.into_parts(Rc::new(OsRandom));
+            let server = IngestServer::new(
+                limits,
+                Budget::new(1 << 30, Duration::from_secs(1), Rc::new(OsRandom)),
+            );
+            Self {
+                stream,
+                transport,
+                out,
+                server,
+            }
+        }
+
+        /// Sends what `step` writes, then the ingest server's own output, in
+        /// one write.
+        async fn send(&mut self, step: impl FnOnce(&mut IngestServer, &mut Vec<u8>)) {
+            let mut plain = Vec::new();
+            step(&mut self.server, &mut plain);
+            self.server.drain_output(&mut plain);
+            self.transport.seal(&plain, &mut self.out).unwrap();
+            let BufResult(written, _) = self.stream.write_all(std::mem::take(&mut self.out)).await;
+            written.unwrap();
+        }
+
+        /// Reads what the collector sent next into the ingest server, and
+        /// returns whether the collector is still there.
+        async fn receive(&mut self) -> bool {
+            let BufResult(read, chunk) = self.stream.read(Vec::with_capacity(1 << 16)).await;
+            if read.unwrap() == 0 {
+                return false;
+            }
+            self.transport.push(&chunk);
+            let mut data = Vec::new();
+            self.transport.open(&mut data).unwrap();
+            self.server.push(&data);
+            true
+        }
+    }
+
     /// Serves one connection from `listener` with a reply announcing
     /// `limits`, then as an ingest server that `step` drives before each
     /// read, until the collector leaves. What `step` writes to its second
@@ -551,28 +672,12 @@ mod tests {
         limits: ingest::Limits,
         mut step: impl FnMut(&mut IngestServer, &mut Vec<u8>),
     ) {
-        let (mut stream, answered) = hello(&listener, &limits).await;
-        let (mut transport, mut out) = answered.into_parts(Rc::new(OsRandom));
-        let mut server = IngestServer::new(
-            limits,
-            Budget::new(1 << 30, Duration::from_secs(1), Rc::new(OsRandom)),
-        );
+        let mut front = Front::accept(&listener, limits).await;
         loop {
-            let mut plain = Vec::new();
-            step(&mut server, &mut plain);
-            server.drain_output(&mut plain);
-            transport.seal(&plain, &mut out).unwrap();
-            let BufResult(written, _) = stream.write_all(out).await;
-            written.unwrap();
-            out = Vec::new();
-            let BufResult(read, chunk) = stream.read(Vec::with_capacity(1 << 16)).await;
-            if read.unwrap() == 0 {
+            front.send(&mut step).await;
+            if !front.receive().await {
                 return;
             }
-            transport.push(&chunk);
-            let mut data = Vec::new();
-            transport.open(&mut data).unwrap();
-            server.push(&data);
         }
     }
 
@@ -580,12 +685,17 @@ mod tests {
     /// failing the test if it does not connect in time, and gives the server
     /// as long to answer.
     async fn connect(address: SocketAddr) -> Server {
+        connect_by(address, Box::new(SystemClock)).await
+    }
+
+    /// Connects as [`connect`] does, telling the time by `clock`.
+    async fn connect_by(address: SocketAddr, clock: Box<dyn Clock>) -> Server {
         let wait = Duration::from_secs(10);
         let connecting = Server::connect(
             vec![address],
             dialer(address).credential,
             Arc::new(OsRandom),
-            Box::new(taipe_core::clock::SystemClock),
+            clock,
         );
         let mut server = timeout(wait, connecting)
             .await
@@ -681,25 +791,39 @@ mod tests {
         assert_eq!(dialer.wait(), Dialer::BACKOFF_FIRST * 2);
     }
 
-    /// Returns the waits a dialer whose connection lived `lived` takes
-    /// before its next dial and after that dial fails, when it backed off
-    /// twice before that connection. Without randomness each wait is the
-    /// whole ceiling.
+    /// Returns the waits a dialer takes before its next dial and after that
+    /// dial fails, when something was last read from its connection `lived`
+    /// after it was made and it backed off twice before that connection.
+    /// Without randomness each wait is the whole ceiling.
     fn waits_after_living(lived: Duration) -> [Duration; 2] {
         let mut dialer = dialer(SocketAddr::from(([127, 0, 0, 1], 0)));
+        backed_off_twice(&mut dialer);
+        dialer.last_read = dialer.connected_at + lived;
+        [next_wait(&mut dialer), dialer.backoff.next(&*dialer.random)]
+    }
+
+    /// Draws two waits from `dialer`'s backoff, which leaves its ceiling at
+    /// [`STOOD`].
+    fn backed_off_twice(dialer: &mut Dialer) {
+        dialer.backoff.next(&Failing);
+        dialer.backoff.next(&Failing);
+    }
+
+    /// The ceiling of a backoff that drew twice since it started over.
+    const STOOD: Duration = Duration::from_secs(4);
+
+    /// Returns the wait before `dialer`'s next dial, drawn without
+    /// randomness: a backoff's whole ceiling.
+    fn next_wait(dialer: &mut Dialer) -> Duration {
         dialer.random = Arc::new(Failing);
-        dialer.backoff.next(&*dialer.random);
-        dialer.backoff.next(&*dialer.random);
-        dialer.clock = Box::new(At(dialer.connected_at + lived));
-        [dialer.wait(), dialer.backoff.next(&*dialer.random)]
+        dialer.wait()
     }
 
     #[test]
     fn a_connection_that_ends_before_it_is_stable_leaves_the_backoff_where_it_was() {
-        let ceiling = Dialer::BACKOFF_FIRST * 4;
         assert_eq!(
             waits_after_living(Dialer::STABLE.checked_sub(Duration::from_nanos(1)).unwrap()),
-            [ceiling, ceiling * 2]
+            [STOOD, STOOD * 2]
         );
     }
 
@@ -715,7 +839,8 @@ mod tests {
         let serving = compio::runtime::spawn(serve(listener, LIMITS, |_, _| {}));
         let mut dialer = dialer(address);
         dialer.backoff.next(&*dialer.random);
-        dialer.clock = Box::new(At(dialer.connected_at + Dialer::STABLE));
+        dialer.clock = Box::new(At::new(dialer.connected_at + Dialer::STABLE));
+        dialer.last_read = dialer.connected_at + Dialer::STABLE * 2;
         let (live, _, _) = timeout(Duration::from_secs(10), dialer.dial())
             .await
             .expect("the collector connects");
@@ -1240,6 +1365,225 @@ mod tests {
         let serving = compio::runtime::spawn(fencing(listener));
         let mut server = connect(address).await;
         assert_fenced(server.finish().await.unwrap_err());
+        drop(server);
+        serving.await.unwrap();
+    }
+
+    /// Runs ingestion of what `changes` holds over `server` for `period`.
+    async fn run_for(server: &mut Server, changes: Changes, period: Duration) {
+        Ingestion::new(server, &SystemClock)
+            .run(Box::new(changes), Box::pin(compio::time::sleep(period)))
+            .await
+            .unwrap();
+    }
+
+    /// Returns the wait before the next dial of an idle collector whose
+    /// ceiling stood at [`STOOD`], after a front ended its connection, with
+    /// an `End` and the close of the stream, `ended` after the handshake,
+    /// and the collector next looked at it [`Dialer::STABLE`] later.
+    async fn ended_while_idle(ended: Duration) -> Duration {
+        let (listener, address) = listener().await;
+        let clock = At::new(SystemClock.now());
+        let connected = clock.now();
+        let front = async {
+            let mut front = Front::accept(&listener, LIMITS).await;
+            front.send(|_, _| {}).await;
+            compio::time::sleep(Duration::from_millis(50)).await;
+            clock.set(connected + ended);
+            front.send(|server, _| server.close(Reason::Shutdown)).await;
+            drop(front);
+            compio::time::sleep(Duration::from_millis(100)).await;
+            clock.set(connected + ended + Dialer::STABLE);
+        };
+        let collector = async {
+            let mut server = connect_by(address, Box::new(clock.clone())).await;
+            backed_off_twice(&mut server.dialer);
+            run_for(&mut server, Changes::default(), Duration::from_millis(300)).await;
+            server
+        };
+        let (mut server, ()) = futures_util::future::join(collector, front).await;
+        next_wait(&mut server.dialer)
+    }
+
+    #[compio::test]
+    async fn an_idle_connection_ended_before_it_is_stable_leaves_the_backoff_where_it_was() {
+        assert_eq!(
+            Box::pin(ended_while_idle(Duration::from_secs(10))).await,
+            STOOD
+        );
+    }
+
+    #[compio::test]
+    async fn an_idle_connection_ended_once_it_is_stable_starts_the_backoff_over() {
+        assert_eq!(
+            Box::pin(ended_while_idle(Dialer::STABLE)).await,
+            Dialer::BACKOFF_FIRST
+        );
+    }
+
+    #[compio::test]
+    async fn an_end_read_with_the_last_answer_dates_the_connection_however_late_its_close() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("s.jsonl");
+        std::fs::write(&path, "a\n").unwrap();
+        let file = File::open(&path).unwrap();
+        let mut changes = Changes::default();
+        changes.push(vec![Changed {
+            stream: "claude/s.jsonl".into(),
+            harness: Harness::ClaudeCode,
+            kind: FileKind::Lines,
+            id: FileId::of(&file).unwrap(),
+            file,
+        }]);
+        let (listener, address) = listener().await;
+        let clock = At::new(SystemClock.now());
+        let connected = clock.now();
+        let front = async {
+            let mut front = Front::accept(&listener, LIMITS).await;
+            front.send(|_, _| {}).await;
+            let request = loop {
+                assert!(front.receive().await, "the collector sent a head");
+                if let Some(request) = front.server.next_request(SystemClock.now()).unwrap() {
+                    break request;
+                }
+            };
+            let Request::Head { reply, .. } = request else {
+                panic!("the collector sent a head first");
+            };
+            clock.set(connected + Duration::from_secs(20));
+            front
+                .send(|server, _| {
+                    server.unavailable(reply);
+                    server.close(Reason::Shutdown);
+                })
+                .await;
+            compio::time::sleep(Duration::from_millis(100)).await;
+            clock.set(connected + Duration::from_secs(65));
+            drop(front);
+        };
+        let collector = async {
+            let mut server = connect_by(address, Box::new(clock.clone())).await;
+            backed_off_twice(&mut server.dialer);
+            run_for(&mut server, changes, Duration::from_millis(300)).await;
+            server
+        };
+        let (mut server, ()) = Box::pin(futures_util::future::join(collector, front)).await;
+        assert_eq!(next_wait(&mut server.dialer), STOOD);
+    }
+
+    /// Returns what a collector whose ceiling stood at [`STOOD`] takes from
+    /// a front that ends its connection as busy for 2 s right after the
+    /// handshake, in the reply's write if `with_reply`: the error its next
+    /// request fails with, and its waits before the next dial, taken 65 s
+    /// after it connected, and after that dial fails.
+    async fn busy_at_admission(with_reply: bool) -> (UploadError, [Duration; 2]) {
+        let (listener, address) = listener().await;
+        let clock = At::new(SystemClock.now());
+        let connected = clock.now();
+        let front = async {
+            let mut front = Front::accept(&listener, LIMITS).await;
+            if !with_reply {
+                front.send(|_, _| {}).await;
+                compio::time::sleep(Duration::from_millis(50)).await;
+            }
+            front
+                .send(|server, _| {
+                    server.close(Reason::Busy {
+                        retry_after_ms: 2_000,
+                    });
+                })
+                .await;
+            front
+        };
+        let connecting = connect_by(address, Box::new(clock.clone()));
+        let (mut server, front) = futures_util::future::join(connecting, front).await;
+        backed_off_twice(&mut server.dialer);
+        server.spoken().await;
+        server.take_end().await;
+        let error = server.head(b"/head").unwrap_err();
+        clock.set(connected + Duration::from_secs(65));
+        let waits = [
+            next_wait(&mut server.dialer),
+            server.dialer.backoff.next(&Failing),
+        ];
+        drop(front);
+        (error, waits)
+    }
+
+    /// Asserts what [`busy_at_admission`] returns: the named wait, then the
+    /// ceiling as it stood.
+    async fn assert_busy_at_admission(with_reply: bool) {
+        let (error, waits) = Box::pin(busy_at_admission(with_reply)).await;
+        let named = Duration::from_secs(2);
+        assert!(
+            matches!(error, UploadError::Busy(wait) if wait == named),
+            "{error}"
+        );
+        assert_eq!(waits, [named, STOOD]);
+    }
+
+    #[compio::test]
+    async fn a_busy_end_with_the_reply_leaves_the_backoff_where_it_was_however_late_the_redial() {
+        assert_busy_at_admission(true).await;
+    }
+
+    #[compio::test]
+    async fn a_busy_end_after_the_reply_leaves_the_backoff_where_it_was_however_late_the_redial() {
+        assert_busy_at_admission(false).await;
+    }
+
+    #[compio::test]
+    async fn a_fence_taken_while_idle_ends_the_collector_when_it_finishes() {
+        let (listener, address) = listener().await;
+        let serving = compio::runtime::spawn(fencing(listener));
+        let mut server = connect(address).await;
+        server.spoken().await;
+        server.take_end().await;
+        assert_fenced(server.finish().await.unwrap_err());
+        drop(server);
+        serving.await.unwrap();
+    }
+
+    #[compio::test]
+    async fn an_end_the_watch_decoded_is_taken_by_the_next_finish() {
+        let (listener, address) = listener().await;
+        let serving = compio::runtime::spawn(serve(listener, LIMITS, |server, _| {
+            server.close(Reason::Busy {
+                retry_after_ms: u32::MAX,
+            });
+        }));
+        let mut server = connect(address).await;
+        server.spoken().await;
+        let error = server.finish().await.unwrap_err();
+        assert!(
+            matches!(error, UploadError::Busy(named) if named == Dialer::BACKOFF_MAX),
+            "{error}"
+        );
+        drop(server);
+        serving.await.unwrap();
+    }
+
+    #[compio::test]
+    async fn a_watch_dropped_before_the_server_speaks_loses_no_answer() {
+        let (listener, address) = listener().await;
+        let serving = compio::runtime::spawn(serve(listener, LIMITS, |server, _| {
+            while let Some(request) = server.next_request(SystemClock.now()).unwrap() {
+                let Request::Head { reply, .. } = request else {
+                    panic!("the collector sent only a head");
+                };
+                server.unavailable(reply);
+            }
+        }));
+        let mut server = connect(address).await;
+        let watched = timeout(Duration::from_millis(50), server.spoken()).await;
+        assert!(watched.is_err());
+        server.head(b"/head").unwrap();
+        assert_eq!(
+            server.answer().await.unwrap(),
+            Answer::Busy {
+                retry_after: Server::UNAVAILABLE
+            }
+        );
         drop(server);
         serving.await.unwrap();
     }

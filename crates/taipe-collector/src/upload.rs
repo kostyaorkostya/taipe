@@ -23,6 +23,16 @@ pub trait Upload {
     /// ready: an answer read meanwhile would be lost.
     fn answer(&mut self) -> Waiting<'_, Result<Answer, UploadError>>;
 
+    /// Resolves once the server sent something while no request is in
+    /// flight, for [`Upload::take_end`] to take; never without a connection.
+    /// Dropping it before it is ready loses nothing.
+    fn spoken(&mut self) -> Waiting<'_, ()>;
+
+    /// Takes what the server sent once [`Upload::spoken`] resolved, which
+    /// ends the connection: the next request or [`Upload::finish`] fails
+    /// with why. Not to be dropped before it is ready.
+    fn take_end(&mut self) -> Waiting<'_, ()>;
+
     fn reconnect(&mut self) -> Waiting<'_, ()>;
 
     /// Ends the connection as the collector stops: the destination answers
