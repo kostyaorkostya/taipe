@@ -1824,6 +1824,7 @@ mod tests {
         };
         let collector = async {
             let mut server = connect_by(address, Box::new(clock.clone())).await;
+            server.dialer.random = Arc::new(Failing);
             backed_off_twice(&mut server.dialer);
             run_for(&mut server, changes, Duration::from_millis(300)).await;
             server
