@@ -22,7 +22,8 @@ impl Backoff {
     }
 
     /// Returns a wait drawn uniformly from zero up to the ceiling, then
-    /// doubles the ceiling. Without randomness the wait is the ceiling.
+    /// doubles the ceiling. Without randomness the wait is the whole ceiling,
+    /// before it doubles.
     pub fn next(&mut self, random: &dyn Random) -> Duration {
         let mut bytes = [0; 16];
         let ceiling = self.ceiling.as_nanos();
@@ -33,7 +34,7 @@ impl Backoff {
         Duration::from_nanos_u128(wait)
     }
 
-    /// Sets the ceiling back to the first one.
+    /// Sets the ceiling back to `first`.
     pub fn reset(&mut self) {
         self.ceiling = self.first;
     }
