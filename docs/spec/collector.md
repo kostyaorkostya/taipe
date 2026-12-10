@@ -115,9 +115,10 @@ its head, which the server commits in the same transaction as the entries
 
 Once it may start no more requests on a connection
 ([wire.md](wire.md#lifetime)), the collector waits for the answers to
-those in flight, sends `DONE`, reads on until the server's `End` and
-connects again, as after any connection that ended. After an `End` with
-`EXPIRED` it reconnects after its ordinary backoff
+those in flight, sends `DONE` and reads on until the server's `End`. If
+that `End` has `DONE`, it connects again with its backoff started over.
+Otherwise it connects again as after any connection that ended: after an
+`End` with `EXPIRED`, after its ordinary backoff
 ([operations.md](../operations.md#running-the-collector)).
 
 ## Busy servers

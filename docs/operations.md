@@ -582,9 +582,12 @@ fields are refused.
   connection from which the collector read something, bytes or the close
   of the stream, 60 s or more after connecting and no later than the
   server's `End`; a connection that is reset, falls silent or fails a
-  send counts only what was read before then. It gives up only when the
-  server's worker, in an answer MAC'd under the connection's response
-  key, says its identity is denied or fenced.
+  send counts only what was read before then. It also goes back to 1 s
+  when the collector replaces a connection before its lifetime ends and
+  the server's `End` says `DONE`, whatever the connection's age
+  ([spec/collector.md](spec/collector.md#reconnecting-before-the-lifetime-ends)).
+  It gives up only when the server's worker, in an answer MAC'd under the
+  connection's response key, says its identity is denied or fenced.
 - SIGTERM or SIGINT stops it: it waits up to 10 s for the answer it is
   awaiting, says it is done, waits up to 10 s more for the server to end
   the connection, and exits. Past either wait it drops the connection,
