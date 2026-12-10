@@ -424,8 +424,7 @@ mod tests {
     }
 
     /// Fills every draw with the bytes of a `u128`, little-endian, over and
-    /// over: a backoff draws that many nanoseconds, modulo its ceiling and
-    /// one.
+    /// over.
     struct Fixed(u128);
 
     impl Fixed {
