@@ -793,12 +793,14 @@ mod tests {
 
     /// Returns the waits a dialer takes before its next dial and after that
     /// dial fails, when something was last read from its connection `lived`
-    /// after it was made and it backed off twice before that connection.
-    /// Without randomness each wait is the whole ceiling.
-    fn waits_after_living(lived: Duration) -> [Duration; 2] {
+    /// after it was made, the server named the wait `busy`, if any, and the
+    /// dialer backed off twice before that connection. Without randomness
+    /// each drawn wait is the whole ceiling.
+    fn waits_after_living(lived: Duration, busy: Option<Duration>) -> [Duration; 2] {
         let mut dialer = dialer(SocketAddr::from(([127, 0, 0, 1], 0)));
         backed_off_twice(&mut dialer);
         dialer.last_read = dialer.connected_at + lived;
+        dialer.busy = busy;
         [next_wait(&mut dialer), dialer.backoff.next(&*dialer.random)]
     }
 
@@ -822,7 +824,10 @@ mod tests {
     #[test]
     fn a_connection_that_ends_before_it_is_stable_leaves_the_backoff_where_it_was() {
         assert_eq!(
-            waits_after_living(Dialer::STABLE.checked_sub(Duration::from_nanos(1)).unwrap()),
+            waits_after_living(
+                Dialer::STABLE.checked_sub(Duration::from_nanos(1)).unwrap(),
+                None
+            ),
             [STOOD, STOOD * 2]
         );
     }
@@ -830,7 +835,16 @@ mod tests {
     #[test]
     fn a_connection_that_lives_until_it_is_stable_starts_the_backoff_over() {
         let first = Dialer::BACKOFF_FIRST;
-        assert_eq!(waits_after_living(Dialer::STABLE), [first, first * 2]);
+        assert_eq!(waits_after_living(Dialer::STABLE, None), [first, first * 2]);
+    }
+
+    #[test]
+    fn a_stable_connection_that_ends_busy_starts_the_backoff_over_behind_the_named_wait() {
+        let named = Duration::from_secs(30);
+        assert_eq!(
+            waits_after_living(Dialer::STABLE, Some(named)),
+            [named, Dialer::BACKOFF_FIRST]
+        );
     }
 
     #[compio::test]
