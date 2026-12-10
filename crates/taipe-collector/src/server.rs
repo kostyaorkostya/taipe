@@ -1388,10 +1388,11 @@ mod tests {
             max_in_flight: 0,
             ..LIMITS
         };
-        let (connected, handshake_wait) = dial_announcing_given(zero, Dialer::HANDSHAKE_MAX).await;
+        let longer = Dialer::HANDSHAKE_FIRST * 2;
+        let (connected, handshake_wait) = dial_announcing_given(zero, longer).await;
         let error = connected.err().unwrap();
         assert!(error.to_string().contains("malformed"), "{error}");
-        assert_eq!(handshake_wait, Dialer::HANDSHAKE_MAX);
+        assert_eq!(handshake_wait, longer);
     }
 
     #[compio::test]
