@@ -247,15 +247,26 @@ impl Live {
         Ok(())
     }
 
-    /// Returns the next event the server sent, taking first what was already
-    /// read: an `End` read with the handshake's reply comes back even when
-    /// the requests waiting to be sent no longer can be.
+    /// Returns the next event the server sent, once the requests made are
+    /// sent, and notes each read on `dialer`. If they cannot be sent, an
+    /// event the server sent before the connection broke, such as an `End`
+    /// read with the handshake's reply, comes back in place of that error.
     async fn next_event(&mut self, dialer: &mut Dialer) -> Result<Event, UploadError> {
-        if let Some(event) = self.unread.take().or_else(|| self.decode().transpose()) {
+        if let Some(event) = self.unread.take() {
             return event;
         }
-        self.flush().await?;
+        let flushed = self.flush().await;
+        self.read_event(dialer)
+            .await
+            .or_else(|error| flushed.and(Err(error)))
+    }
+
+    /// Returns the next event in what was read, reading for it as needed.
+    async fn read_event(&mut self, dialer: &mut Dialer) -> Result<Event, UploadError> {
         loop {
+            if let Some(event) = self.decode()? {
+                return Ok(event);
+            }
             let inbound = self.transport.inbound(Server::READ_CHUNK);
             let BufResult(read, inbound) = self.stream.append(inbound).await;
             self.transport.received(inbound);
@@ -267,9 +278,6 @@ impl Live {
                 return Err(UploadError::Ended(
                     "the server closed the connection".into(),
                 ));
-            }
-            if let Some(event) = self.decode()? {
-                return Ok(event);
             }
         }
     }
@@ -1114,6 +1122,68 @@ mod tests {
         assert_eq!(server.dialer.wait(), Dialer::BACKOFF_MAX);
         drop(server);
         serving.await.unwrap();
+    }
+
+    #[compio::test]
+    async fn a_request_made_before_a_busy_failure_is_taken_is_sent_before_it() {
+        let (listener, address) = listener().await;
+        let refusing = async {
+            let mut front = Front::accept(&listener, LIMITS).await;
+            front.send(|_, _| {}).await;
+            let mut sent = Vec::new();
+            while sent.len() < 2 {
+                assert!(front.receive().await, "the collector sent two heads");
+                while let Some(request) = front.server.next_request(SystemClock.now()).unwrap() {
+                    let Request::Head { sent: head, .. } = request else {
+                        panic!("the collector sent only heads");
+                    };
+                    sent.push(head);
+                }
+            }
+            front
+                .send(|_, out| {
+                    let head = ingest::Answer::Head(None).authenticate(
+                        &response_key(),
+                        sent[0].id,
+                        &sent[0].hash,
+                    );
+                    write_encoded(out, head.message()).unwrap();
+                    let mac = v1::Mac {
+                        tag: bytes::Bytes::copy_from_slice(head.tag()),
+                    };
+                    let body = Some(ingest_server_message::Body::Mac(mac));
+                    write_message(out, &IngestServerMessage { body }).unwrap();
+                    failed(
+                        out,
+                        sent[1].id,
+                        Failure::Busy {
+                            retry_after_ms: 1_000,
+                        },
+                    );
+                })
+                .await;
+            front
+        };
+        let asking = async {
+            let mut server = connect(address).await;
+            server.head(b"/a").unwrap();
+            server.head(b"/b").unwrap();
+            assert_eq!(server.answer().await.unwrap(), Answer::Head(None));
+            server
+        };
+        let (mut server, front) = Box::pin(futures_util::future::join(asking, refusing)).await;
+        server.head(b"/c").unwrap();
+        assert_eq!(
+            server.answer().await.unwrap(),
+            Answer::Busy {
+                retry_after: Dialer::BACKOFF_FIRST
+            }
+        );
+        let mut unsent = Vec::new();
+        let live = server.live.as_mut().unwrap();
+        live.client.drain_output(&mut unsent);
+        assert_eq!(unsent, Vec::<u8>::new());
+        drop(front);
     }
 
     #[compio::test]
