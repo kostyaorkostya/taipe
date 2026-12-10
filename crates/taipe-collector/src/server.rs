@@ -31,7 +31,7 @@ struct Dialer {
     addresses: Vec<SocketAddr>,
     credential: Credential,
     backoff: Backoff,
-    connected: Instant,
+    connected_at: Instant,
     /// The wait a busy server named, slept instead of the backoff before the
     /// next dial.
     busy: Option<Duration>,
@@ -61,7 +61,7 @@ impl Server {
             addresses,
             credential,
             backoff: Backoff::new(Dialer::BACKOFF_FIRST, Dialer::BACKOFF_MAX),
-            connected: clock.now(),
+            connected_at: clock.now(),
             busy: None,
             random,
             clock,
@@ -112,7 +112,7 @@ impl Dialer {
             match self.connect_any().await {
                 Ok((live, limits, last_start)) => {
                     info!(?limits, "connected");
-                    self.connected = self.clock.now();
+                    self.connected_at = self.clock.now();
                     return (live, limits, last_start);
                 }
                 Err(error) => warn!(%error, "cannot connect"),
@@ -194,7 +194,12 @@ impl Dialer {
     /// the wait a busy server named if there is one, else the next backoff,
     /// which starts over if the connection lived [`Self::STABLE`].
     fn wait(&mut self) -> Duration {
-        if self.clock.now().saturating_duration_since(self.connected) >= Self::STABLE {
+        if self
+            .clock
+            .now()
+            .saturating_duration_since(self.connected_at)
+            >= Self::STABLE
+        {
             self.backoff.reset();
         }
         self.busy
@@ -411,7 +416,7 @@ mod tests {
                 server_key: *server_key().public(),
             },
             backoff: Backoff::new(Dialer::BACKOFF_FIRST, Dialer::BACKOFF_MAX),
-            connected: SystemClock.now(),
+            connected_at: SystemClock.now(),
             busy: None,
             random: Arc::new(OsRandom),
             clock: Box::new(SystemClock),
@@ -674,7 +679,7 @@ mod tests {
         dialer.random = Arc::new(Failing);
         dialer.backoff.next(&*dialer.random);
         dialer.backoff.next(&*dialer.random);
-        dialer.clock = Box::new(At(dialer.connected + lived));
+        dialer.clock = Box::new(At(dialer.connected_at + lived));
         [dialer.wait(), dialer.backoff.next(&*dialer.random)]
     }
 
@@ -699,7 +704,7 @@ mod tests {
         let serving = compio::runtime::spawn(serve(listener, LIMITS, |_, _| {}));
         let mut dialer = dialer(address);
         dialer.backoff.next(&*dialer.random);
-        dialer.clock = Box::new(At(dialer.connected + Dialer::STABLE));
+        dialer.clock = Box::new(At(dialer.connected_at + Dialer::STABLE));
         let (live, _, _) = timeout(Duration::from_secs(10), dialer.dial())
             .await
             .expect("the collector connects");
