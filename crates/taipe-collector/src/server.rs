@@ -23,7 +23,7 @@ pub struct Server {
     limits: Limits,
     last_start: Instant,
     /// How long the server may take with the next answer, or with its `End`
-    /// once the collector finished.
+    /// once it has begun to send one or the collector finished.
     answer_wait: Duration,
     /// Why the connection ended while nothing was in flight, for the next
     /// request or [`Upload::finish`] to fail with.
@@ -40,7 +40,7 @@ struct Dialer {
     handshake_wait: Duration,
     connected_at: Instant,
     /// When something, bytes or the close of the stream, was last read from
-    /// the connection.
+    /// the connection before any send on it failed.
     last_read: Instant,
     /// The wait a busy server named, slept instead of the backoff before the
     /// next dial.
@@ -184,9 +184,10 @@ impl Server {
 impl Dialer {
     const CONNECT: Duration = Duration::from_secs(30);
     /// How long the server may take to answer the first hello, and the first
-    /// after a handshake that succeeds: one it will not answer, stale, unknown
-    /// or not for its key, it never does, so the collector tries again with a
-    /// fresh one.
+    /// after a handshake that succeeds.
+    ///
+    /// A server never answers a hello that is stale, unknown or not for its
+    /// key, so the collector gives up on it and tries again with a fresh one.
     const HANDSHAKE_FIRST: Duration = Duration::from_secs(2);
     /// Below the fronts' default `handshake_timeout_min`.
     const HANDSHAKE_MAX: Duration = Duration::from_secs(16);
@@ -287,10 +288,10 @@ impl Dialer {
         Ok((live, limits, last_start))
     }
 
-    /// Returns how long to wait before dialing after the connection ended:
-    /// the wait a busy server named if there is one, else the next backoff,
-    /// which starts over if something was read from the connection
-    /// [`Self::STABLE`] or more after it was made.
+    /// Starts the backoff over if something was read from the connection
+    /// [`Self::STABLE`] or more after it was made, then returns how long to
+    /// wait before dialing after it ended: the wait a busy server named if
+    /// there is one, else the next backoff.
     fn wait(&mut self) -> Duration {
         if self.last_read.saturating_duration_since(self.connected_at) >= Self::STABLE {
             self.backoff.reset();
