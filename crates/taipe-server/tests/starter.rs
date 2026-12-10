@@ -32,7 +32,7 @@ mod support;
 
 use support::{
     BIN, Collector, Polling, Server, TOPIC, WITHIN, WRITER_KEY, prompt, query_cli, ran, register,
-    succeeded, write_key,
+    succeeded, wait_for, write_key,
 };
 
 fn signal(pid: i32, signal: Signal) {
@@ -2138,19 +2138,70 @@ fn in_restore_mode_the_ingest_worker_ends_with_the_backup_servers_channel() {
 
 #[test]
 fn a_stop_while_the_ingest_group_waits_to_restart_ends_at_once() {
+    const KILLS: usize = 16;
+    const LONG: Duration = Duration::from_secs(10);
     let dir = TempDir::new().unwrap();
     std::fs::create_dir(dir.path().join("data")).unwrap();
     let server = Server::start_with_backup(dir.path(), "");
     server.reported("spawned", 12);
-    signal(server.pid_of("ingest-front"), Signal::KILL);
-    server.reported("restarting", 1);
+    let fronts = || {
+        server
+            .lines
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| spawned_as(line, "ingest-front"))
+            .count()
+    };
+    let mut shorter = Vec::new();
+    let after = loop {
+        assert!(
+            shorter.len() < KILLS,
+            "no restart wait of {LONG:?} or more in {KILLS} kills: {shorter:?}"
+        );
+        let spawned = fronts();
+        signal(server.pid_of("ingest-front"), Signal::KILL);
+        let restarting = server.reported("restarting", shorter.len() + 1);
+        let after = drawn_wait(restarting.last().unwrap());
+        if after >= LONG {
+            break after;
+        }
+        shorter.push(after);
+        wait_for(|| fronts() > spawned, "respawned ingest front");
+    };
     let began = SystemClock.now();
-    stop_and_wait(server);
+    let lines = stop_and_wait(server);
+    let took = SystemClock.now() - began;
     assert!(
-        (SystemClock.now() - began) < Duration::from_secs(5),
-        "{:?}",
-        (SystemClock.now() - began)
+        took + Duration::from_secs(5) < after,
+        "stopped in {took:?} with a restart due after {after:?}"
     );
+    let restarting = lines
+        .iter()
+        .rposition(|line| line["fields"]["message"] == "restarting")
+        .unwrap();
+    assert!(
+        !lines[restarting..]
+            .iter()
+            .any(|line| spawned_as(line, "ingest-front")),
+        "{:#?}",
+        &lines[restarting..]
+    );
+}
+
+fn spawned_as(line: &serde_json::Value, role: &str) -> bool {
+    line["fields"]["message"] == "spawned" && line["fields"]["role"] == role
+}
+
+/// Returns the wait a "restarting" report names in `after`, as `Duration`'s
+/// `Debug` writes it.
+fn drawn_wait(restarting: &serde_json::Value) -> Duration {
+    let after = restarting["fields"]["after"].as_str().unwrap();
+    let (number, unit) = [("ns", 1e-9), ("µs", 1e-6), ("ms", 1e-3), ("s", 1.0)]
+        .into_iter()
+        .find_map(|(suffix, unit)| after.strip_suffix(suffix).map(|number| (number, unit)))
+        .unwrap_or_else(|| panic!("no unit in {after:?}"));
+    Duration::from_secs_f64(number.parse::<f64>().unwrap() * unit)
 }
 
 /// Returns the cursor of the next-page command `out` ends with, and that
