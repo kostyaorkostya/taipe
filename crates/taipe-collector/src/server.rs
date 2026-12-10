@@ -758,8 +758,26 @@ mod tests {
     ) -> (Dialer, Vec<Duration>) {
         let (listener, address) = listener().await;
         let mut dialer = dialer(address);
+        draw_each(&mut dialer, wait);
+        let accepted = Box::pin(closing_for(&listener, period, dial(&mut dialer))).await;
+        (dialer, accepted)
+    }
+
+    /// Has `dialer` draw every backoff wait as `wait`, under a ceiling four
+    /// times as long.
+    fn draw_each(dialer: &mut Dialer, wait: Duration) {
         dialer.backoff = Backoff::new(wait * 4, wait * 4);
         dialer.random = Fixed::of(wait);
+    }
+
+    /// Runs `dialing` for `period` against a server on `listener` that
+    /// closes every connection before answering its hello, and returns how
+    /// long after the start the server took each connection.
+    async fn closing_for(
+        listener: &TcpListener,
+        period: Duration,
+        dialing: impl Future<Output = ()>,
+    ) -> Vec<Duration> {
         let accepted = RefCell::new(Vec::new());
         let started = SystemClock.now();
         let closing = async {
@@ -769,9 +787,9 @@ mod tests {
                 accepted.borrow_mut().push(SystemClock.now() - started);
             }
         };
-        let dialing = futures_util::future::join(dial(&mut dialer), closing);
-        assert!(timeout(period, dialing).await.is_err());
-        (dialer, accepted.into_inner())
+        let both = futures_util::future::join(dialing, closing);
+        assert!(timeout(period, both).await.is_err());
+        accepted.into_inner()
     }
 
     #[compio::test]
@@ -1021,20 +1039,8 @@ mod tests {
         };
         let (mut server, front) = Box::pin(futures_util::future::join(asking, expiring)).await;
         let wait = Duration::from_millis(300);
-        server.dialer.backoff = Backoff::new(wait * 4, wait * 4);
-        server.dialer.random = Fixed::of(wait);
-        let accepted = RefCell::new(Vec::new());
-        let started = SystemClock.now();
-        let closing = async {
-            loop {
-                let (stream, _) = listener.accept().await.unwrap();
-                drop(stream);
-                accepted.borrow_mut().push(SystemClock.now() - started);
-            }
-        };
-        let reconnecting = futures_util::future::join(server.reconnect(), closing);
-        assert!(timeout(Duration::from_secs(1), reconnecting).await.is_err());
-        let accepted = accepted.into_inner();
+        draw_each(&mut server.dialer, wait);
+        let accepted = closing_for(&listener, Duration::from_secs(1), server.reconnect()).await;
         assert!(
             accepted
                 .first()
