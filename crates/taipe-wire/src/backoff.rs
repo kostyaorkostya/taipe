@@ -78,12 +78,13 @@ mod tests {
     #[test]
     fn the_ceiling_doubles_after_each_wait_up_to_the_maximum() {
         let mut backoff = backoff();
-        for secs in [1, 2, 4, 5, 5] {
+        for secs in [1, 2, 4, 5] {
             assert_eq!(
                 backoff.next(&Fixed(u128::from(secs) * SECOND)),
                 Duration::from_secs(secs)
             );
         }
+        assert_eq!(backoff.next(&Fixed(5 * SECOND + 1)), Duration::ZERO);
     }
 
     #[test]
