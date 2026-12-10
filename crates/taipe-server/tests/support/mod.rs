@@ -225,13 +225,26 @@ impl Server {
             .to_owned()
     }
 
-    /// Returns the environment of the latest process spawned as `role`.
+    /// Returns the environment of the latest process spawned as `role`,
+    /// once it shows the `TAIPE_FDS` the starter hands it.
+    ///
+    /// The starter reports a process spawned while its exec may still be
+    /// running, and until the exec has set up the new stack the process's
+    /// `/proc/<pid>/environ` shows the starter's environment or none.
     pub fn environment(&self, role: &str) -> Vec<String> {
-        let environ = std::fs::read(format!("/proc/{}/environ", self.pid_of(role))).unwrap();
-        environ
-            .split(|&byte| byte == 0)
-            .map(|var| String::from_utf8_lossy(var).into_owned())
-            .collect()
+        let deadline = SystemClock.now() + WITHIN;
+        loop {
+            let environ = std::fs::read(format!("/proc/{}/environ", self.pid_of(role))).unwrap();
+            let environment: Vec<String> = environ
+                .split(|&byte| byte == 0)
+                .map(|var| String::from_utf8_lossy(var).into_owned())
+                .collect();
+            if environment.iter().any(|var| var.starts_with("TAIPE_FDS=")) {
+                return environment;
+            }
+            assert!(SystemClock.now() < deadline, "{role} shows no environment");
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// Returns the pid of the latest process spawned as `role`.

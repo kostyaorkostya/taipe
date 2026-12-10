@@ -1881,18 +1881,11 @@ fn a_front_is_handed_the_public_keys_and_only_a_key_holder_the_private_ones() {
 /// Returns the names of the descriptors the starter handed the latest
 /// process spawned as `role`, from its `TAIPE_FDS`.
 fn handed(server: &Server, role: &str) -> BTreeSet<String> {
-    let deadline = SystemClock.now() + WITHIN;
-    let fds = loop {
-        let fds = server
-            .environment(role)
-            .into_iter()
-            .find_map(|var| var.strip_prefix("TAIPE_FDS=").map(str::to_owned));
-        if let Some(fds) = fds {
-            break fds;
-        }
-        assert!(SystemClock.now() < deadline, "{role} shows no environment");
-        thread::sleep(Duration::from_millis(10));
-    };
+    let fds = server
+        .environment(role)
+        .into_iter()
+        .find_map(|var| var.strip_prefix("TAIPE_FDS=").map(str::to_owned))
+        .unwrap();
     fds.split(',')
         .map(|named| named.split_once(':').unwrap().0.to_owned())
         .collect()
