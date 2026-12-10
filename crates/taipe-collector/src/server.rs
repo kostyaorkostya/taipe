@@ -602,9 +602,9 @@ mod tests {
     }
 
     /// Dials for `period` a server that closes every connection before
-    /// answering its hello, with `dial` given a dialer whose backoff draws
-    /// its wait, and returns the dialer and how long after the start the
-    /// server took each connection.
+    /// answering its hello, with `dial` given a dialer whose every backoff
+    /// wait is `wait`, and returns the dialer and how long after the start
+    /// the server took each connection.
     async fn dial_closing(
         wait: Duration,
         period: Duration,
