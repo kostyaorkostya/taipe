@@ -1510,6 +1510,8 @@ mod tests {
     enum Ending {
         /// With an `End`, then the close of the stream.
         End,
+        /// With the close of the stream alone.
+        Close,
         /// With a reset.
         Reset,
     }
@@ -1529,6 +1531,7 @@ mod tests {
             clock.set(connected + ended);
             match ending {
                 Ending::End => front.send(|server, _| server.close(Reason::Shutdown)).await,
+                Ending::Close => {}
                 Ending::Reset => front.stream.set_zero_linger().unwrap(),
             }
             drop(front);
@@ -1559,6 +1562,39 @@ mod tests {
             Box::pin(ended_while_idle(Ending::End, Dialer::STABLE)).await,
             Dialer::BACKOFF_FIRST
         );
+    }
+
+    #[compio::test]
+    async fn an_idle_connection_closed_once_it_is_stable_starts_the_backoff_over() {
+        assert_eq!(
+            Box::pin(ended_while_idle(Ending::Close, Dialer::STABLE)).await,
+            Dialer::BACKOFF_FIRST
+        );
+    }
+
+    #[compio::test]
+    async fn a_connection_reset_under_a_request_once_it_is_stable_leaves_the_backoff_where_it_was()
+    {
+        let (listener, address) = listener().await;
+        let clock = At::new(SystemClock.now());
+        let connected = clock.now();
+        let resetting = async {
+            let mut front = Front::accept(&listener, LIMITS).await;
+            front.send(|_, _| {}).await;
+            assert!(front.receive().await, "the collector sent a head");
+            clock.set(connected + Duration::from_secs(65));
+            front.stream.set_zero_linger().unwrap();
+        };
+        let asking = async {
+            let mut server = connect_by(address, Box::new(clock.clone())).await;
+            backed_off_twice(&mut server.dialer);
+            server.head(b"/head").unwrap();
+            let error = server.answer().await.unwrap_err();
+            assert!(matches!(error, UploadError::Io(_)), "{error}");
+            server
+        };
+        let (mut server, ()) = Box::pin(futures_util::future::join(asking, resetting)).await;
+        assert_eq!(next_wait(&mut server.dialer), STOOD);
     }
 
     #[compio::test]
