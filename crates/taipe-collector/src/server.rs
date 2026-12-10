@@ -1420,6 +1420,45 @@ mod tests {
         drop(silent.await.unwrap());
     }
 
+    #[compio::test]
+    async fn consecutive_unanswered_hellos_double_the_handshake_wait_between_dials() {
+        let (listener, address) = listener().await;
+        let mut dialer = dialer(address);
+        let first = Duration::from_millis(100);
+        let backoff = Duration::from_millis(10);
+        dialer.handshake_wait = first;
+        draw_each(&mut dialer, backoff);
+        let accepted = RefCell::new(Vec::new());
+        let started = SystemClock.now();
+        let silent = async {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                accepted
+                    .borrow_mut()
+                    .push((SystemClock.now() - started, stream));
+            }
+        };
+        let both = futures_util::future::join(dialer.dial(), silent);
+        assert!(timeout(Duration::from_secs(1), both).await.is_err());
+        let accepted: Vec<_> = accepted
+            .into_inner()
+            .into_iter()
+            .map(|(at, _)| at)
+            .collect();
+        assert!(accepted.len() >= 3, "{accepted:?}");
+        for (doublings, pair) in (0..).zip(accepted.windows(2)) {
+            assert!(
+                pair[0] + first * 2u32.pow(doublings) + backoff <= pair[1],
+                "{accepted:?}"
+            );
+        }
+        let timeouts = u32::try_from(accepted.len()).unwrap() - 1;
+        assert!(
+            dialer.handshake_wait >= first * 2u32.pow(timeouts),
+            "{accepted:?}"
+        );
+    }
+
     #[test]
     fn the_handshake_wait_doubles_up_to_its_maximum() {
         let mut wait = Dialer::HANDSHAKE_FIRST;
