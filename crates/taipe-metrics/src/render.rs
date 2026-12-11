@@ -161,6 +161,32 @@ mod tests {
     }
 
     #[test]
+    fn a_metric_is_taken_only_from_the_pages_of_its_owners() {
+        let worker = MemoryMetrics::new();
+        let mut out = Vec::new();
+        TABLE.render(
+            &[
+                ("indexer", &Full),
+                ("ingest-worker", &worker),
+                ("query-front", &Full),
+            ],
+            &mut out,
+        );
+        let out = String::from_utf8(out).unwrap();
+        let series = |name: &str| -> Vec<&str> {
+            out.lines()
+                .filter(|line| line.starts_with(&format!("{name}{{")))
+                .collect()
+        };
+        assert_eq!(
+            series("taipe_ingest_appends_total"),
+            ["taipe_ingest_appends_total{process=\"ingest-worker\"} 0"]
+        );
+        assert_eq!(series("taipe_starter_process_starts_total"), [""; 0]);
+        assert_eq!(series("taipe_query_run_duration_seconds_sum"), [""; 0]);
+    }
+
+    #[test]
     fn counts_past_u64_saturate() {
         assert_eq!(
             samples(&Full, "ingest-worker", "taipe_ingest"),
