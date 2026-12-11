@@ -135,6 +135,12 @@ pub enum CgroupMode {
 }
 
 impl StarterSection {
+    /// The longest `build_label`, in bytes: the longest label value
+    /// `VictoriaMetrics` keeps by default (`maxLabelValueLen` in its
+    /// `lib/timeserieslimits`), so that every scraper in mind reads
+    /// `taipe_build_info` alike.
+    pub const MAX_BUILD_LABEL: usize = 4096;
+
     fn default_suspect_timeout() -> Duration {
         Duration::from_secs(30)
     }
@@ -270,6 +276,12 @@ pub enum ConfigError {
         "starter.suspect_timeout must be longer than zero and at most starter.heartbeat_timeout"
     )]
     SuspectTimeout,
+    #[error(
+        "starter.build_label must be at most {} bytes, the longest label value VictoriaMetrics \
+         keeps by default",
+        StarterSection::MAX_BUILD_LABEL
+    )]
+    LongBuildLabel,
     #[error(transparent)]
     Resources(#[from] ResourcesError),
     #[error(transparent)]
@@ -359,6 +371,9 @@ impl ServerConfig {
         if starter.suspect_timeout.is_zero() || starter.suspect_timeout > starter.heartbeat_timeout
         {
             return Err(ConfigError::SuspectTimeout);
+        }
+        if starter.build_label.len() > StarterSection::MAX_BUILD_LABEL {
+            return Err(ConfigError::LongBuildLabel);
         }
         RedactionRules::new(self.ingest.worker.rules.iter().cloned())?;
         self.validate_resources()?;
@@ -775,6 +790,23 @@ mod tests {
         let past = most.cast_unsigned() + 1;
         let config = ServerConfig::for_test(&format!("[temp]\nspill = {past}\n"));
         assert!(matches!(config.validate(), Err(ConfigError::SpillPastInt)));
+    }
+
+    #[test]
+    fn a_build_label_past_4096_bytes_is_refused() {
+        let validated = |label: String| {
+            ServerConfig::for_test(&format!("[starter]\nbuild_label = \"{label}\"\n")).validate()
+        };
+        assert!(validated("r".repeat(4096)).is_ok());
+        assert!(matches!(
+            validated("r".repeat(4097)),
+            Err(ConfigError::LongBuildLabel)
+        ));
+        assert!(validated("é".repeat(2048)).is_ok());
+        assert!(matches!(
+            validated("é".repeat(2049)),
+            Err(ConfigError::LongBuildLabel)
+        ));
     }
 
     #[test]
