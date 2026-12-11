@@ -52,8 +52,9 @@ impl Limits {
 ///
 /// # Errors
 ///
-/// Returns the error of waiting on `listener` or `stop`, or of accepting a
-/// connection other than one that passes, such as a client that gave up.
+/// Returns the error of waiting on `listener` or `stop`, or of an accept
+/// that fails other than with `WouldBlock`, `Interrupted` or
+/// `ConnectionAborted`.
 pub fn serve_metrics(
     listener: &UnixListener,
     served: &Served<'_>,
