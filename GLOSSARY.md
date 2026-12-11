@@ -524,6 +524,11 @@ _Avoid_: watchdog for the starter as a whole
 The indexer's signal that it is alive, naming the entry it is about to
 parse, the training it is about to run, or nothing.
 
+**Metrics page**:
+Memory in which a process records its metrics, as numbers alone, which the
+starter makes and keeps across the process's restarts. Which metric each
+number is, is fixed by the build.
+
 **Service**:
 `ingest` or `query`: a front, a worker, an ACL server and a key holder
 that together answer one listener.

@@ -1,0 +1,63 @@
+//! What taipe's processes count and time: one static table of metrics, the
+//! traits that record and read them, a reference in memory and a metrics
+//! page, and the Prometheus text that renders them.
+
+#[cfg(any(test, feature = "conformance"))]
+pub mod conformance;
+mod memory;
+mod page;
+mod render;
+pub mod table;
+
+use std::time::Duration;
+
+pub use memory::MemoryMetrics;
+pub use page::MetricsPage;
+pub use table::{Buckets, Counter, Gauge, Histogram, Kind, Label, Labels, Metric, Table, Unit};
+
+/// Records metrics, each through the identifier its table gives it.
+pub trait MetricsWrite {
+    /// Adds `n` to `counter`, wrapping past `u64::MAX`.
+    fn add(&self, counter: Counter, n: u64);
+
+    fn set(&self, gauge: Gauge, value: u64);
+
+    /// Counts `value`, in the histogram's unit, in the first bucket whose
+    /// bound is at least `value`, and adds it to the sum, which wraps past
+    /// `u64::MAX`.
+    fn observe(&self, histogram: Histogram, value: u64);
+
+    /// Observes `duration` in whole microseconds.
+    fn time(&self, histogram: Histogram, duration: Duration) {
+        self.observe(histogram, Unit::micros(duration));
+    }
+}
+
+/// Reads back what [`MetricsWrite`] recorded.
+pub trait MetricsRead {
+    fn counter(&self, counter: Counter) -> u64;
+
+    fn gauge(&self, gauge: Gauge) -> u64;
+
+    fn histogram(&self, histogram: Histogram) -> Observed;
+}
+
+/// What a histogram counted, bucket by bucket rather than cumulatively.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Observed {
+    /// The values counted under each bound, lowest bound first.
+    pub buckets: Vec<u64>,
+    /// The values above the last bound.
+    pub above: u64,
+    pub sum: u64,
+}
+
+impl Observed {
+    fn empty(buckets: Buckets) -> Self {
+        Self {
+            buckets: vec![0; buckets.bounds()],
+            above: 0,
+            sum: 0,
+        }
+    }
+}
