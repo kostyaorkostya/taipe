@@ -73,12 +73,12 @@ impl Label for Reason {
 }
 
 #[derive(Clone, Copy)]
-pub enum Peer {
+pub enum Process {
     IngestFront,
     Indexer,
 }
 
-impl Label for Peer {
+impl Label for Process {
     const NAME: &'static str = "process";
     const VALUES: &'static [&'static str] = &["ingest-front", "indexer"];
 
@@ -109,7 +109,7 @@ crate::table! {
     pub DOC_SIZE: histogram(Buckets::bytes(62, 63))
         "taipe_index_doc_text_bytes" ["indexer"]
         "Doc text bytes of an entry.";
-    pub STARTS: counter<Peer> "taipe_starter_process_starts_total" ["starter"]
+    pub STARTS: counter<Process> "taipe_starter_process_starts_total" ["starter"]
         "Times the starter started each process.";
 }
 
@@ -264,7 +264,7 @@ pub fn rendered_counters_carry_the_process_and_their_labels(
 ) {
     metrics.add(APPENDS, 12);
     metrics.add(FAILED.at((Method::Read, Reason::Budget)), 2);
-    metrics.add(STARTS.at(Peer::Indexer), 3);
+    metrics.add(STARTS.at(Process::Indexer), 3);
     assert_eq!(
         samples(metrics, "ingest-worker", "taipe_ingest_appends_total"),
         ["taipe_ingest_appends_total{process=\"ingest-worker\"} 12"]
