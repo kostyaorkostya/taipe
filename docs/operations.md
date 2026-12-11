@@ -577,6 +577,10 @@ could read their state. Ids are in lowercase hex.
   topic or that topic's log fields are null.
 - A topic whose log or index cannot be read is reported in its record and
   does not stop the others.
+- Its output is for the operator who ran it: besides the ids and names of
+  topics and identities, it names the metrics socket's path, and its
+  error texts may name the configuration file and the data directory's
+  files.
 - The `process` records are what the metrics socket serves of the
   starter's metrics, `taipe_starter_*`, which only the starter's page
   holds ([Metrics](#metrics)): one for each process the starter can run,
