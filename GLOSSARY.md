@@ -77,7 +77,9 @@ The agent's own unit inside a line, usually one JSON object with an id.
 [spec/backup.md](docs/spec/backup.md) gives the word a sense of its own,
 which holds only within the backup file format, and
 [spec/search.md](docs/spec/search.md#terms-of-the-json-output) another,
-which holds only within the query CLI's JSON output.
+which holds only within the query CLI's JSON output, and
+[operations.md](docs/operations.md#terms-of-the-output-of-status) a
+third, which holds only within the output of status.
 _Avoid_: entry, line
 
 **LSN**:

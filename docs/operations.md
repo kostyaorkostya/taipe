@@ -606,6 +606,12 @@ could read their state. Ids are in lowercase hex.
   topic's log or index could not be read; else 0, whether or not the
   state of the processes could be read.
 
+### Terms of the output of status
+
+This term holds only within the output of `status`:
+
+- **Record**: one JSON line `status` prints, named by its `kind`.
+
 ## Restarts
 
 - A process that exits is restarted with its group: a front with its
