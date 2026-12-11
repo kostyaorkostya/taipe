@@ -380,11 +380,13 @@ per process, named as the process is: `ingest-front`, `ingest-worker`,
 ### Running out of memory
 
 - A process over its own limit is killed alone; its group restarts.
-- When the server or the host runs out, the kernel kills in this order:
-  the verifier first, then the metrics server, the indexer, the query
-  worker, the query front, the ingest front, the ACL servers, the key
-  holders, the admin server and the backup server, and the ingest worker
-  last, each before the starter. The starter ranks the processes in the range above its own
+- When the server or the host runs out, the kernel kills by a rank the
+  starter gives each process, in this order: the verifier first, then the
+  metrics server, the indexer, the query worker, the query front, the
+  ingest front, the ACL servers, the key holders, the admin server and the
+  backup server, and the ingest worker last, each before the starter. The
+  kernel weighs each rank against the process's size, so a much larger
+  process can go before a smaller one ranked above it. The starter ranks the processes in the range above its own
   `oom_score_adj`, which the unit's `OOMScoreAdjust=` sets. Unprivileged,
   it cannot rank a process below its own value, and at 1000 the ranks
   meet.

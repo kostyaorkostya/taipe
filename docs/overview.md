@@ -286,9 +286,10 @@ Processes and storage:
   ingest front with the backup server too; the admin server, the indexer,
   the verifier and the metrics server restart alone. Clients reconnect
   ([spec/processes.md](spec/processes.md)).
-- Under memory pressure the verifier goes first, then the metrics server
-  and the indexer, and the backup server just before the ingest worker,
-  which goes last
+- Under memory pressure the verifier ranks first to go, then the metrics
+  server, then the indexer, and the backup server just before the ingest
+  worker, which ranks last; the kernel weighs each rank against the
+  process's size
   ([operations.md](operations.md)).
 - Reports carry topics, LSNs, heads, paths and error text, never an
   entry's text or a query's terms, since session logs hold secrets that
