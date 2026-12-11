@@ -487,6 +487,10 @@ The Unix socket on the server host through which the admin CLI reaches
 the backup server, to read and write topics' logs for backups, restores,
 archiving and unarchiving.
 
+**Metrics socket**:
+The Unix socket on the server host through which a scraper reads the
+server's metrics.
+
 **Fencing**:
 An ingest connection of an identity ending the identity's connections
 whose hello is older than its own.
@@ -525,10 +529,8 @@ The indexer's signal that it is alive, naming the entry it is about to
 parse, the training it is about to run, or nothing.
 
 **Metrics page**:
-Memory in which a process records its metrics, as numbers alone. The
-starter makes one for each process it runs and one for itself, and keeps
-each, so a process's counters outlive its restarts. Which metric each
-number is, is fixed by the build.
+Memory in which a process records its metrics, as numbers alone. Which
+metric each number is, is fixed by the build.
 
 **Service**:
 `ingest` or `query`: a front, a worker, an ACL server and a key holder
@@ -574,6 +576,10 @@ database.
 The process that serves the backup socket: it reads the logs and the
 control database, and hands what a restore or an unarchive stores to the
 ingest worker over its channel.
+
+**Metrics server**:
+The process, `metrics`, that serves the metrics of every process on the
+metrics socket.
 
 **Indexer**:
 The process that folds each topic's log into its index.
