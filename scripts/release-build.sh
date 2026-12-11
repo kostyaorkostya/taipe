@@ -2,10 +2,15 @@
 set -euo pipefail
 
 usage() {
-	echo "usage: ${0##*/} [TARGET...]" >&2
+	echo "usage: ${0##*/} [--keep-symbols] [TARGET...]" >&2
 	exit 2
 }
 
+keep_symbols=false
+if [[ ${1-} == --keep-symbols ]]; then
+	keep_symbols=true
+	shift
+fi
 [[ ${1-} != -* ]] || usage
 
 declare -A profiles=(
@@ -31,6 +36,7 @@ find_llvm_tool() {
 }
 
 llvm_readelf=$(find_llvm_tool llvm-readelf)
+llvm_objcopy=$(find_llvm_tool llvm-objcopy)
 for tool in cargo-zigbuild zig jq; do
 	command -v "$tool" >/dev/null || {
 		echo "${0##*/}: $tool not on PATH" >&2
@@ -75,6 +81,11 @@ rustflags=(
 for remap in "${remaps[@]}"; do
 	rustflags+=("--remap-path-prefix=$remap")
 done
+# zig cc drops the symbol table too when asked to strip debug info, so a
+# build that keeps symbols strips nothing here and its debug info below.
+if $keep_symbols; then
+	rustflags+=(-Cstrip=none)
+fi
 unset RUSTFLAGS CARGO_BUILD_RUSTFLAGS
 CARGO_ENCODED_RUSTFLAGS=$(
 	IFS=$'\x1f'
@@ -104,7 +115,11 @@ mkdir -p "$dist"
 for target in "${targets[@]}"; do
 	for bin in "${!profiles[@]}"; do
 		out=$dist/$bin-$target
-		cp "$target_dir/$target/${profiles[$bin]}/$bin" "$out"
+		if $keep_symbols; then
+			"$llvm_objcopy" --strip-debug "$target_dir/$target/${profiles[$bin]}/$bin" "$out"
+		else
+			cp "$target_dir/$target/${profiles[$bin]}/$bin" "$out"
+		fi
 		headers=$("$llvm_readelf" --file-header --program-headers "$out")
 		if ! grep -qE '^ *Type: +DYN' <<<"$headers" || grep -q INTERP <<<"$headers"; then
 			echo "${0##*/}: $out is not a static PIE" >&2
