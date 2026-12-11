@@ -1,17 +1,14 @@
 # Metrics are pages the starter keeps, served by a process of their own
 
-Performance work needs counts and timings from every process, but the
-starter accepts no connection and every other process is narrowed and
-reachable, if at all, by its own peers alone. So each process records its
-metrics into a metrics page: a sealed memfd of 64-bit atomic slots that
-the starter makes and keeps, as it does the heartbeat page, and hands to
-the process. The starter writes a page of its own with the state of its
-processes. A process of its own, `metrics`, holds every page read-only and
-serves them in Prometheus's text format, over HTTP on a Unix socket.
+Performance work needs counts and timings from every process, and the
+starter accepts no connection. So each process records its metrics into a
+metrics page, a sealed memfd of 64-bit atomic slots that the starter makes
+and keeps as it does the heartbeat page, and the starter records the state
+of its processes into a page of its own. A process of its own, `metrics`,
+serves every page in Prometheus's text format, over HTTP on a Unix socket.
 
 [spec/processes.md](../spec/processes.md) states who makes, keeps, writes
-and reads a page, and the table in `crates/taipe-metrics/src/table.rs`
-which metrics there are.
+and reads a page.
 
 ## Considered options
 
@@ -21,16 +18,13 @@ which metrics there are.
   operation on memory the process already maps, with no system call and
   no lock, and the process reads nothing from it.
 - A layout written into the page, with names and offsets. Every process of
-  an incarnation runs one build ([ADR 0026](0026-starter-reexecs-itself-with-named-descriptors.md)),
-  so one static table in the build lays out every page, and a page holds
-  numbers alone. A layout per process was rejected too: it needs a lookup
-  from metric and process to a slot on every recording.
-- The starter zeroing a process's gauges when it hands the page over, as
-  it clears the heartbeat. The process zeroes them itself as it takes its
-  page, so the starter never maps a process's page writable.
-- The starter answering for the state of its processes. It would accept
-  a connection; instead that state leaves it through its own page, and
-  the `status` command learns it from the metrics socket.
+  an incarnation runs one build
+  ([ADR 0026](0026-starter-reexecs-itself-with-named-descriptors.md)), so
+  one static table in the build lays out every page, and a page holds
+  numbers alone.
+- The starter answering for the state of its processes. It would accept a
+  connection; instead that state leaves it through its own page, and the
+  `status` command learns it from the metrics socket.
 - HTTP, which [ADR 0021](0021-protobuf-over-noise-without-grpc-or-http.md)
   keeps off the wire. The metrics socket is not the wire: it is a Unix
   socket on the server's host, which no client of a listener reaches, and
@@ -53,23 +47,49 @@ which metrics there are.
   which a scraper reads as a counter reset.
 - A scrape reads each slot atomically, and nothing more: a histogram's
   count and sum, or two counters, may be a few events apart.
-- A process can make its own page say anything, and no other page. The
-  starter acts on nothing a process's page holds, unlike the heartbeat.
-- The metrics socket reveals counts and timings of the whole server, the
-  volume patterns [ADR 0020](0020-unobservable-wire.md) leaves
-  unaddressed on the wire, to whoever its file permissions admit, as the
-  admin socket's do ([ADR 0022](0022-admin-is-a-unix-socket.md)).
+- A process can make the metrics it owns say anything, and a reader takes
+  nothing else from its page. Their values reach every reader of the
+  metrics socket, so a compromised process can send whatever it holds, log
+  text for the indexer and the workers, to whoever reads the metrics, in
+  at most 8 bytes per slot of those metrics per scrape. The verifier owns
+  no metric and records into none of its own. Counters a process forged
+  outlive its restarts until the incarnation ends.
+- Every process, the verifier included, can still choose when and how it
+  exits, and so what the starter's rows about it say: a few bits per
+  restart of its group, to every reader of the metrics socket.
+- Where the kernel lacks Landlock, a process allowed to open files can
+  reopen any page through `/proc/<pid>/fd`, the starter's included, and so
+  make the state the starter records of every process say anything, as
+  [threat-model.md](../threat-model.md) states for every memfd.
+- The starter counts the faults chaos injects on its own page, so whoever
+  reads the metrics learns of each. No process can tell the starter of one
+  ([ADR 0028](0028-chaos-is-injected-by-the-starter.md)).
+- The metrics socket reveals counts and timings of the whole server and
+  the state of its processes, the volume patterns
+  [ADR 0020](0020-unobservable-wire.md) leaves unaddressed on the wire, to
+  whoever its file permissions admit, as the admin socket's do
+  ([ADR 0022](0022-admin-is-a-unix-socket.md)).
+- The starter acts on nothing a process's page holds, unlike the
+  heartbeat.
 - Without a metrics socket the pages are still made and written.
 
 ## Invariants
 
 - A page holds numbers alone, laid out by the build's table.
-- Each page has one writer: its process, or the starter for its own. No
-  other process maps it writable. The metrics server holds each page
-  through a descriptor reopened read-only, and its narrowing lets it open
-  nothing, so it cannot reopen one for writing.
-- Every label value is listed in the table, so no metric names a topic, an
-  identity, a path, an entry's text or a query's terms.
+- Each page is handed writable to its own process alone, and the starter
+  maps and writes only its own. The metrics server records into its own
+  page as every process does, and holds every other page through a
+  descriptor reopened read-only; its narrowing lets it open nothing, so it
+  cannot reopen one for writing.
+- A reader takes a metric only from the pages of the processes the table
+  names as its owners.
+- A process only stores into its page and adds to it, using no value an
+  addition returns; the starter reads no process's page; the metrics
+  server only renders what it reads.
+- Every label value of a page's metric is listed in the table, so no such
+  metric names a topic, an identity, a path, an entry's text or a query's
+  terms. `taipe_build_info` is no page's metric: its label values are the
+  executable's SHA-256 and the operator's `starter.build_label`.
 - Recording makes no system call and takes no lock.
 
 ## References
