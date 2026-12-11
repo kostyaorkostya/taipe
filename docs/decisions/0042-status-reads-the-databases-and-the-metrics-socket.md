@@ -27,8 +27,7 @@ the readers.
 
 - `status` needs read access to the data directory, so it runs as the
   server's user or as root. It prints the ids and names of topics and
-  identities, which no metric and no report of the server carries, to
-  the operator who ran it.
+  identities, which no metric carries, to the operator who ran it.
 - It opens a database beside its writer as every reader does, so the
   rules of [spec/storage.md](../spec/storage.md#one-writer-per-tree) hold
   for it: it retries `SQLITE_READONLY_RECOVERY` a bounded number of
