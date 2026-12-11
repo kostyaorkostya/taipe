@@ -94,6 +94,8 @@ impl MetricsRead for MetricsPage {
 mod tests {
     use std::io;
 
+    use taipe_sys::SharedTable;
+
     use super::MetricsPage;
     use crate::conformance::{
         APPENDS, BEHIND, CHECKPOINT_SIZE, COMMIT_DURATION, IN_FLIGHT, Method, TABLE,
@@ -130,12 +132,13 @@ mod tests {
 
     #[test]
     fn a_page_of_another_table_is_refused() {
-        let fd = MetricsPage::create(&TABLE).unwrap();
-        let empty = MetricsPage::create(&crate::table::TABLE).unwrap();
+        let larger = SharedTable::create(TABLE.slots() + 1).unwrap();
+        let empty = SharedTable::create(0).unwrap();
         for refused in [
-            MetricsPage::start(&fd, &crate::table::TABLE).err().unwrap(),
-            MetricsPage::map(&fd, &crate::table::TABLE).err().unwrap(),
+            MetricsPage::start(&larger, &TABLE).err().unwrap(),
+            MetricsPage::map(&larger, &TABLE).err().unwrap(),
             MetricsPage::start(&empty, &TABLE).err().unwrap(),
+            MetricsPage::map(&empty, &TABLE).err().unwrap(),
         ] {
             assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
         }

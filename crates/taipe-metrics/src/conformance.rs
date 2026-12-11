@@ -22,6 +22,7 @@ macro_rules! metrics_conformance {
             a_histogram_counts_each_value_under_the_least_bound_above_it,
             a_value_on_a_bound_counts_under_that_bound,
             a_histogram_reaches_the_top_of_u64,
+            a_histogram_of_one_bound_counts_under_and_above_it,
             time_observes_whole_microseconds,
             labelled_series_are_apart,
             rendered_counters_carry_the_process_and_their_labels,
@@ -111,6 +112,8 @@ crate::table! {
         "Doc text bytes of an entry.";
     pub STARTS: counter<Process> "taipe_starter_process_starts_total" ["starter"]
         "Times the starter started each process.";
+    pub BLOCK_SIZE: histogram(Buckets::bytes(5, 5)) "taipe_storage_block_bytes" ["indexer"]
+        "The bytes of a block the indexer wrote.";
 }
 
 fn observed(buckets: &[u64], above: u64, sum: u64) -> Observed {
@@ -190,6 +193,14 @@ pub fn a_histogram_reaches_the_top_of_u64(metrics: &(impl MetricsWrite + Metrics
         metrics.histogram(DOC_SIZE),
         observed(&[1, 2], 2, (1 << 63) + 1)
     );
+}
+
+pub fn a_histogram_of_one_bound_counts_under_and_above_it(
+    metrics: &(impl MetricsWrite + MetricsRead),
+) {
+    metrics.observe(BLOCK_SIZE, 32);
+    metrics.observe(BLOCK_SIZE, 33);
+    assert_eq!(metrics.histogram(BLOCK_SIZE), observed(&[1], 1, 65));
 }
 
 pub fn time_observes_whole_microseconds(metrics: &(impl MetricsWrite + MetricsRead)) {
@@ -396,6 +407,8 @@ taipe_storage_checkpoint_bytes_count{process=\"ingest-worker\"} 0
 # TYPE taipe_index_doc_text_bytes histogram
 # HELP taipe_starter_process_starts_total Times the starter started each process.
 # TYPE taipe_starter_process_starts_total counter
+# HELP taipe_storage_block_bytes The bytes of a block the indexer wrote.
+# TYPE taipe_storage_block_bytes histogram
 ";
     assert_eq!(rendered(metrics, "ingest-worker"), expected);
 }

@@ -536,8 +536,8 @@ mod tests {
             .iter()
             .map(super::Metric::width)
             .collect();
-        assert_eq!(widths, [1, 6, 1, 2, 5, 2 * 4, 5, 4, 2]);
-        assert_eq!(conformance::TABLE.slots(), 34);
+        assert_eq!(widths, [1, 6, 1, 2, 5, 2 * 4, 5, 4, 2, 3]);
+        assert_eq!(conformance::TABLE.slots(), 37);
     }
 
     #[test]
