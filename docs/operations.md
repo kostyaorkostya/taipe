@@ -536,7 +536,9 @@ records in its metrics page
 - `taipe_build_info{sha256="…",label="…"} 1` names the build: the SHA-256
   of the server's executable, which the starter also reports in `build`,
   and `starter.build_label`.
-- Every series is there from the start, at zero. Counters and histograms
+- Every series of the starter and of each process the server runs is
+  there from the start, at zero; a process the server does not run has
+  no series but the starter's rows about it. Counters and histograms
   carry on across a process's restarts and start again from zero with
   the server, which a scraper reads as a counter reset.
 - A scrape that fails while the metrics server restarts, after a chaos
