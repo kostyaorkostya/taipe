@@ -10,6 +10,7 @@ mod chaos;
 pub mod child;
 mod config;
 mod control;
+mod metrics;
 mod pressure;
 mod print;
 mod resources;

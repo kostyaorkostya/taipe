@@ -44,6 +44,7 @@ use crate::cgroup::{CgroupError, Cgroups, Controller};
 use crate::chaos::{Chaos, ChaosMode, Fault, Injection};
 use crate::child::{INCARNATION_VAR, RESTORE_VAR, SERVER_KEY_VAR, STARTER_VAR, fds};
 use crate::control::Control;
+use crate::metrics::Pages;
 use crate::pressure::Pressure;
 use crate::resources::{Limits, ResourcesError};
 use crate::temp::TempDirs;
@@ -291,6 +292,7 @@ struct Starter {
     /// Outlives each verifier, so that the next passes over the entry one
     /// failed on.
     progress: (OwnedFd, Page),
+    pages: Pages,
     cgroups: Option<Cgroups>,
     pressure: Option<Pressure>,
     limits: Limits,
@@ -389,17 +391,10 @@ impl Starter {
             temp,
             mode,
         };
-        let has_admin = shared.admin.is_some();
-        let has_query = shared.query.is_some();
-        let verifies = shared.config.verifier.enabled;
+        let pages = Pages::create(shared.processes())?;
         let groups = std::array::from_fn(|at| {
             let kind = Kind::VARIANTS[at];
-            let runs = match kind {
-                Kind::Admin => has_admin,
-                Kind::Verifier => verifies,
-                Kind::Query => has_query,
-                Kind::Ingest | Kind::Indexer => true,
-            };
+            let runs = shared.processes().any(|process| Kind::of(process) == kind);
             Group::new(kind, runs.then(|| clock.now()), clock.now())
         });
         Ok(Self {
@@ -414,6 +409,7 @@ impl Starter {
                 let page = Page::map(&fd)?;
                 (fd, page)
             },
+            pages,
             cgroups,
             pressure,
             limits,
@@ -1191,6 +1187,7 @@ impl Starter {
         let mut all: Vec<(&str, BorrowedFd<'_>)> = vec![
             (fds::CONTROL, theirs.as_fd()),
             (fds::CONFIG, self.shared.config_fd.as_fd()),
+            (fds::METRICS, self.pages.of(role)),
         ];
         all.extend_from_slice(named);
         let listed = all
@@ -1456,6 +1453,30 @@ impl Starter {
 }
 
 impl Shared {
+    /// Returns the processes this incarnation runs.
+    fn processes(&self) -> impl Iterator<Item = Process> {
+        Process::VARIANTS
+            .iter()
+            .copied()
+            .filter(|&process| self.runs(process))
+    }
+
+    fn runs(&self, process: Process) -> bool {
+        match process {
+            Process::IngestWorker | Process::Indexer => true,
+            Process::IngestFront | Process::IngestAcl | Process::IngestKeyHolder => {
+                self.ingest.is_some()
+            }
+            Process::QueryFront
+            | Process::QueryWorker
+            | Process::QueryAcl
+            | Process::QueryKeyHolder => self.query.is_some(),
+            Process::Verifier => self.config.verifier.enabled,
+            Process::Admin => self.admin.is_some(),
+            Process::Backup => self.backup.is_some(),
+        }
+    }
+
     /// Returns the names of the descriptors of the previous keys.
     fn previous_key_names(&self) -> Vec<String> {
         Vec::from_fn(self.key.len() - 1, |at| fds::lane(fds::PREVIOUS_KEY, at))

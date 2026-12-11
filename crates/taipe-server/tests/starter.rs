@@ -20,6 +20,8 @@ use rustix::process::{Pid, Signal, kill_process};
 use strum::VariantArray;
 use taipe_core::log::{self, Kept, LogRead, Lsn, ReadLimit};
 use taipe_core::registry::{PublicKey, RegistryWrite};
+use taipe_metrics::table::{self, TABLE};
+use taipe_metrics::{MetricsPage, MetricsRead, MetricsWrite, ReadOnlyPage};
 use taipe_server::Process;
 use taipe_sqlite::{SqliteReader, SqliteRegistry, log_path, restoring_marker};
 use taipe_wire::admin::{
@@ -1880,17 +1882,40 @@ fn a_front_is_handed_the_public_keys_and_only_a_key_holder_the_private_ones() {
     }
 }
 
-/// Returns the names of the descriptors the starter handed the latest
-/// process spawned as `role`, from its `TAIPE_FDS`.
-fn handed(server: &Server, role: &str) -> BTreeSet<String> {
+/// Returns the descriptors the starter handed the latest process spawned as
+/// `role`, by name and number, from its `TAIPE_FDS`. A number is also the
+/// starter's own descriptor's.
+fn handed_fds(server: &Server, role: &str) -> Vec<(String, i32)> {
     let fds = server
         .environment(role)
         .into_iter()
         .find_map(|var| var.strip_prefix("TAIPE_FDS=").map(str::to_owned))
         .unwrap();
     fds.split(',')
-        .map(|named| named.split_once(':').unwrap().0.to_owned())
+        .map(|named| {
+            let (name, number) = named.split_once(':').unwrap();
+            (name.to_owned(), number.parse().unwrap())
+        })
         .collect()
+}
+
+/// Returns the names of the descriptors the starter handed the latest
+/// process spawned as `role`.
+fn handed(server: &Server, role: &str) -> BTreeSet<String> {
+    handed_fds(server, role)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// Returns the path through which the starter's descriptor of the metrics
+/// page it handed the latest process spawned as `role` opens.
+fn page_of(server: &Server, role: &str) -> String {
+    let (_, number) = handed_fds(server, role)
+        .into_iter()
+        .find(|(name, _)| name == "metrics")
+        .unwrap();
+    format!("/proc/{}/fd/{number}", server.starter.id())
 }
 
 fn names<const N: usize>(names: [&str; N]) -> BTreeSet<String> {
@@ -1949,8 +1974,8 @@ const HANDED: [(&str, &[&str]); 12] = [
 ];
 
 /// Asserts that the roles `server` spawned are those of `expected`, and
-/// that each was handed its control channel, its configuration and exactly
-/// the descriptors `expected` names for it.
+/// that each was handed its control channel, its configuration, its
+/// metrics page and exactly the descriptors `expected` names for it.
 fn each_was_handed(server: &Server, expected: &[(&str, &[&str])]) {
     let spawned: BTreeSet<String> = server
         .reported("spawned", expected.len())
@@ -1963,7 +1988,7 @@ fn each_was_handed(server: &Server, expected: &[(&str, &[&str])]) {
         .collect();
     assert_eq!(spawned, roles);
     for (role, named) in expected {
-        let mut all = names(["control", "config"]);
+        let mut all = names(["control", "config", "metrics"]);
         all.extend(named.iter().map(|&name| name.to_owned()));
         assert_eq!(handed(server, role), all, "{role}");
     }
@@ -1978,6 +2003,51 @@ fn each_process_is_handed_exactly_its_named_descriptors() {
     succeeded(&ran(support::admin(dir.path())
         .arg("backup")
         .arg(dir.path().join("backup"))));
+}
+
+/// Waits until processes spawned as `role` reported themselves sandboxed
+/// `count` times, each having taken its metrics page first.
+fn sandboxed(server: &Server, role: &str, count: usize) {
+    support::wait_for(
+        || {
+            server
+                .lines
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|line| line["role"] == role && line["fields"]["message"] == "sandboxed")
+                .count()
+                >= count
+        },
+        "sandboxed processes",
+    );
+}
+
+#[test]
+fn a_process_keeps_its_page_across_restarts_and_zeroes_its_gauges_as_it_takes_it() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    let server = Server::start(dir.path(), "");
+    sandboxed(&server, "indexer", 1);
+    let page = page_of(&server, "indexer");
+    let writer = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&page)
+        .unwrap();
+    let writer = MetricsPage::map(&writer, &TABLE).unwrap();
+    let reader = ReadOnlyPage::map(std::fs::File::open(&page).unwrap(), &TABLE).unwrap();
+    let (counter, gauge) = (
+        table::EXITS.at(table::Process::Indexer),
+        table::RUNNING.at(table::Process::Indexer),
+    );
+    writer.add(counter, 5);
+    writer.set(gauge, 7);
+    assert_eq!((reader.counter(counter), reader.gauge(gauge)), (5, 7));
+
+    signal(server.pid_of("indexer"), Signal::KILL);
+    sandboxed(&server, "indexer", 2);
+    assert_eq!((reader.counter(counter), reader.gauge(gauge)), (5, 0));
 }
 
 #[test]
@@ -2022,7 +2092,7 @@ fn a_backup_socket_handed_over_puts_the_backup_server_in_the_ingest_group() {
     assert!(handed(&server, "ingest-worker").contains("backup"));
     assert_eq!(
         handed(&server, "backup"),
-        names(["control", "config", "listener", "worker"])
+        names(["control", "config", "metrics", "listener", "worker"])
     );
     signal(server.pid_of("backup"), Signal::KILL);
     let restarting = server.reported("restarting", 1);

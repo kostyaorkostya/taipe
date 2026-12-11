@@ -22,6 +22,8 @@ use taipe_core::clock::SystemClock;
 use taipe_core::log::StorageError;
 use taipe_ipc::{CANCEL_SLOTS, Cancels, IncarnationId, PollClient, Stream};
 use taipe_log::report_failure;
+use taipe_metrics::MetricsPage;
+use taipe_metrics::table::TABLE;
 use taipe_roles::Mode;
 use taipe_roles::indexer::Suspect;
 use taipe_roles::ingest::{self, backup::Backup};
@@ -66,6 +68,7 @@ pub(crate) mod fds {
     pub const FRONT: &str = "front";
     pub const CANCELS: &str = "cancels";
     pub const HEARTBEAT: &str = "heartbeat";
+    pub const METRICS: &str = "metrics";
     pub const BACKUP: &str = "backup";
 
     /// Names one of a query channel's lanes, such as `worker-0`, or one of
@@ -133,6 +136,8 @@ pub fn run(process: Process, inherited: Result<Inherited, InheritError>) -> Exit
 struct Child {
     process: Process,
     fds: Inherited,
+    #[expect(dead_code, reason = "no process records a metric of its own yet")]
+    metrics: MetricsPage,
     config: ServerConfig,
     incarnation: IncarnationId,
     control: UnixStream,
@@ -141,7 +146,8 @@ struct Child {
 
 impl Child {
     /// Ties this process to the starter, reads the configuration from
-    /// `fds`, what it handed over, and starts reporting.
+    /// `fds`, what it handed over, starts reporting and takes its metrics
+    /// page, zeroing its gauges.
     fn start(process: Process, mut fds: Inherited) -> Result<Self, ChildError> {
         set_parent_process_death_signal(Some(Signal::KILL)).map_err(io::Error::from)?;
         let starter = env::var(STARTER_VAR)
@@ -166,6 +172,7 @@ impl Child {
             taipe_sqlite::spill_statement_journals_past(config.temp.spill)
                 .map_err(ChildError::Sqlite)?;
         }
+        let metrics = MetricsPage::start(fds.take_file(fds::METRICS)?, &TABLE)?;
         let temp = TempDirs::of(config.temp(), incarnation).of_process(process);
         let landlock = process.sandbox(&config.data, &temp, sink).apply()?;
         tracing::info!(landlock = landlock.name(), "sandboxed");
@@ -173,6 +180,7 @@ impl Child {
         Ok(Self {
             process,
             fds,
+            metrics,
             config,
             incarnation,
             control,

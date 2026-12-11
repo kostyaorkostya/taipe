@@ -24,6 +24,7 @@ taipe-backup.workspace = true
 taipe-core.workspace = true
 taipe-ipc.workspace = true
 taipe-log.workspace = true
+taipe-metrics.workspace = true
 taipe-parsers.workspace = true
 taipe-proto.workspace = true
 taipe-redact.workspace = true

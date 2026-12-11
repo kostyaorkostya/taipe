@@ -15,6 +15,8 @@ use std::sync::Mutex;
 
 use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
 use rustix::io::{FdFlags, fcntl_setfd};
+use taipe_metrics::MetricsPage;
+use taipe_metrics::table::TABLE;
 use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_taipe-server");
@@ -40,11 +42,26 @@ fn memfd(bytes: &[u8], seals: SealFlags) -> OwnedFd {
 }
 
 /// Runs `role` as the starter does, handing it a configuration of its own,
-/// its control channel and the descriptors `named`, with
+/// its control channel, a metrics page and the descriptors `named`, with
 /// `TAIPE_SERVER_KEY` unless `server_key` is false; starts it, and returns
 /// what it wrote to standard error by the time it exited, which it must do
 /// with a failure.
 fn run_child(role: &str, named: Vec<(&str, OwnedFd)>, server_key: bool) -> String {
+    run_child_with_page(
+        role,
+        MetricsPage::create(&TABLE).unwrap(),
+        named,
+        server_key,
+    )
+}
+
+/// Runs `role` as [`run_child`] does, handing it `page` as its metrics page.
+fn run_child_with_page(
+    role: &str,
+    page: OwnedFd,
+    named: Vec<(&str, OwnedFd)>,
+    server_key: bool,
+) -> String {
     let dir = TempDir::new().unwrap();
     let data = dir.path().join("data");
     taipe_sqlite::Trees::of(&data).create().unwrap();
@@ -66,6 +83,7 @@ fn run_child(role: &str, named: Vec<(&str, OwnedFd)>, server_key: bool) -> Strin
             "config",
             OwnedFd::from(std::fs::File::open(&config).unwrap()),
         ),
+        ("metrics", page),
     ];
     handed.extend(named);
     let mut command = Command::new(BIN);
@@ -164,6 +182,22 @@ fn each_process_handed_a_group_key_not_as_the_starter_makes_it_stops() {
                 "{role} {name} {sealed:?}: {reported}"
             );
         }
+    }
+}
+
+#[test]
+fn a_process_handed_a_metrics_page_not_as_the_starter_makes_it_stops() {
+    let unsealed = memfd(&vec![0; TABLE.slots() * 8], SealFlags::empty());
+    let smaller = memfd(&vec![0; TABLE.slots() * 8 - 8], ALL_SEALS);
+    for (page, error) in [
+        (unsealed, "the table is not sealed against resizing"),
+        (smaller, "the table does not hold the slots asked for"),
+    ] {
+        let reported = run_child_with_page("admin", page, Vec::new(), true);
+        assert!(
+            reported.contains("the process did not start") && reported.contains(error),
+            "{reported}"
+        );
     }
 }
 

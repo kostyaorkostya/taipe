@@ -2663,6 +2663,7 @@ dependencies = [
  "taipe-core",
  "taipe-ipc",
  "taipe-log",
+ "taipe-metrics",
  "taipe-parsers",
  "taipe-proto",
  "taipe-redact",
