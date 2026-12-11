@@ -475,7 +475,7 @@ _Avoid_: source for a file or a harness
 
 **Listener**:
 A socket the server accepts connections on: `ingest`, `query`, the admin
-socket or the backup socket.
+socket, the backup socket or the metrics socket.
 _Avoid_: service, front
 
 **Admin socket**:
