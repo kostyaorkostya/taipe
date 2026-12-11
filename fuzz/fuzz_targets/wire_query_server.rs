@@ -3,7 +3,8 @@
 use std::sync::LazyLock;
 
 use libfuzzer_sys::fuzz_target;
-use taipe_core::log::{IdentityId, TopicId};
+use taipe_core::log::IdentityId;
+use taipe_core::registry::TopicPage;
 use taipe_core::search::{Page, Shown};
 use taipe_proto::query::v1::{QueryServerMessage, query_server_message};
 use taipe_wire::auth::{
@@ -12,7 +13,8 @@ use taipe_wire::auth::{
 use taipe_wire::message::MessageReader;
 use taipe_wire::noise::HASH_LEN;
 use taipe_wire::query::{
-    Answer, Limits, QueryServer, Reason, Request, Unauthenticated, open_search, open_show,
+    Answer, Limits, QueryServer, Reason, Request, Unauthenticated, open_denied, open_list,
+    open_search, open_show,
 };
 use zeroize::Zeroizing;
 
@@ -31,29 +33,31 @@ fn voucher_key() -> VoucherKey {
 static KEYS: LazyLock<WorkerKeys> = LazyLock::new(|| WorkerKeys::new(voucher_key(), root()));
 
 /// Checks that the worker reads a request the server hands out, once its
-/// MAC is genuine and its voucher issued for it, as the request it is,
-/// refusing none, and accepts a search's time range only if it does not run
-/// backwards.
+/// MAC is genuine and its ACL server answered it, as the request it is,
+/// refusing none: a search or a show under a voucher for the topic it names,
+/// or as invalid under a denial voucher if it names none, and a list as the
+/// page of its list voucher. Checks too that the worker accepts a search's
+/// time range only if it does not run backwards.
 fn check(request: &Request) {
     let sent = request.sent();
-    let voucher = voucher_key().issue(Authorized {
-        connection: CONNECTION,
-        identity: IdentityId([4; 16]),
-        topic: TopicId([5; 16]),
-        method: sent.method,
-        id: sent.id,
-        hash: sent.hash,
-        expiry: u64::MAX,
-    });
-    let forwarded = Forwarded {
-        voucher,
+    let mac = root()
+        .request_key(CONNECTION)
+        .mac(sent.method, sent.id, &sent.hash);
+    let forwarded = |topic| Forwarded {
+        voucher: voucher_key().issue(Authorized {
+            connection: CONNECTION,
+            identity: IdentityId([4; 16]),
+            topic,
+            method: sent.method,
+            id: sent.id,
+            hash: sent.hash,
+            expiry: u64::MAX,
+        }),
         bytes: sent.bytes.clone(),
-        mac: root()
-            .request_key(CONNECTION)
-            .mac(sent.method, sent.id, &sent.hash),
+        mac,
     };
-    let refused = match request {
-        Request::Search { .. } => match open_search(&KEYS, &forwarded, 0) {
+    let refused = match (request, request.topic()) {
+        (Request::Search { .. }, Some(topic)) => match open_search(&KEYS, &forwarded(topic), 0) {
             Ok(Ok(search)) => {
                 if let Some(time) = &search.query.filter.time {
                     assert!(time.start <= time.end, "an inverted time range is refused");
@@ -61,9 +65,37 @@ fn check(request: &Request) {
                 None
             }
             Ok(Err(_)) => None,
-            Err(error) => Some(error),
+            Err(error) => Some(format!("{error:?}")),
         },
-        Request::Show { .. } => open_show(&KEYS, &forwarded, 0).err(),
+        (Request::Show { .. }, Some(topic)) => open_show(&KEYS, &forwarded(topic), 0)
+            .err()
+            .map(|error| format!("{error:?}")),
+        (Request::Search { .. } | Request::Show { .. }, None) => {
+            let denied = Forwarded {
+                voucher: voucher_key().deny(CONNECTION, None, sent.method, sent.id, sent.hash),
+                bytes: sent.bytes.clone(),
+                mac,
+            };
+            match open_denied(&KEYS, &denied) {
+                Ok(Answer::Invalid(_)) => None,
+                answered => Some(format!("{answered:?}")),
+            }
+        }
+        (Request::List { .. }, _) => {
+            let page = TopicPage::default();
+            let listed = Forwarded {
+                voucher: voucher_key().list(CONNECTION, sent.id, sent.hash, u64::MAX, page.clone()),
+                bytes: sent.bytes.clone(),
+                mac,
+            };
+            match open_list(&KEYS, &listed, 0) {
+                Ok(read) => {
+                    assert_eq!(read, page);
+                    None
+                }
+                Err(error) => Some(format!("{error:?}")),
+            }
+        }
     };
     assert!(refused.is_none(), "{refused:?}");
 }
@@ -84,6 +116,7 @@ impl Reply {
                 hits: Vec::new(),
                 next: None,
             }),
+            Method::List => Answer::List(TopicPage::default()),
             _ => Answer::Show(Shown {
                 entries: Vec::new(),
                 more_before: false,
@@ -125,8 +158,9 @@ impl Answering<'_> {
             match server.next_request() {
                 Ok(Some(request)) => {
                     check(&request);
-                    let (Request::Search { sent, reply, .. } | Request::Show { sent, reply }) =
-                        request;
+                    let (Request::Search { sent, reply, .. }
+                    | Request::Show { sent, reply, .. }
+                    | Request::List { sent, reply }) = request;
                     self.pending.push(Reply {
                         reply,
                         method: sent.method,

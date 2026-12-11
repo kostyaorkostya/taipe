@@ -1,9 +1,12 @@
 #![no_main]
 
-use std::sync::LazyLock;
+use std::rc::Rc;
+use std::sync::{Arc, LazyLock};
 
 use libfuzzer_sys::fuzz_target;
 use snow::Builder;
+use taipe_fuzz::Repeating;
+use taipe_wire::Random;
 use taipe_wire::auth::{ConnectionKeys, RequestKey, ResponseKey};
 use taipe_wire::ingest;
 use taipe_wire::noise::{ClientHandshake, HelloReader, KEY_LEN, ServerKey, ServerKeys, Transport};
@@ -39,11 +42,13 @@ static PUBLICS: LazyLock<[[u8; KEY_LEN]; 2]> = LazyLock::new(|| [SERVER.public, 
 /// A genuine hello to each of the server's keys, built once: making one
 /// draws ML-KEM and Elligator2 keys, which would dominate every run.
 static HELLOS: LazyLock<[Vec<u8>; 2]> = LazyLock::new(|| {
+    let random = Arc::new(Repeating::default());
     [&*SERVER, &*PREVIOUS].map(|server| {
         ClientHandshake::<ingest::Limits>::start(
             &CLIENT.private,
             &server.public,
             jiff::Timestamp::now(),
+            random.clone(),
         )
         .unwrap()
         .1
@@ -142,10 +147,12 @@ fn mutated_frames(input: &[u8], piece: usize) {
 
 /// Returns a client's and a server's ends of a fresh ingest session.
 fn session() -> (Transport, Transport) {
+    let random: Arc<dyn Random + Send + Sync> = Arc::new(Repeating::default());
     let (mut client, hello) = ClientHandshake::<ingest::Limits>::start(
         &CLIENT.private,
         &SERVER.public,
         jiff::Timestamp::now(),
+        Arc::clone(&random),
     )
     .unwrap();
     let reached = HelloReader::new(&[SERVER.public]).push(&hello).unwrap();
@@ -159,10 +166,11 @@ fn session() -> (Transport, Transport) {
                 response: ResponseKey::new(Zeroizing::new([4; ResponseKey::LEN])),
             },
             60_000_000_000,
+            &random,
         )
         .unwrap()
         .unwrap();
-    let (server, reply) = answered.answer.into_parts();
+    let (server, reply) = answered.answer.into_parts(Rc::new(random));
     client.push(&reply);
     let (client, ..) = client.finish().unwrap().unwrap();
     (client, server)

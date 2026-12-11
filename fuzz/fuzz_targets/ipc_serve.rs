@@ -1,18 +1,20 @@
 #![no_main]
 
-use std::cell::Cell;
 use std::io::{self, Read, Write};
-use std::sync::LazyLock;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use libfuzzer_sys::fuzz_target;
 use serde::{Deserialize, Serialize};
+use taipe_core::clock::{Clock, Instant};
 use taipe_core::log::{self, IdentityId, TopicId};
+use taipe_core::registry::TopicPage;
 use taipe_core::search::Interrupt;
+use taipe_fuzz::Repeating;
 use taipe_ipc::frame::{FrameReader, write_frame};
 use taipe_ipc::{
-    ChannelId, Channels, Clock, Error, Handler, IncarnationId, Method, Protocol, Reply, Sent,
-    Share, serve,
+    ChannelId, Channels, Error, Handler, IncarnationId, Method, Protocol, Reply, Sent, Share, serve,
 };
 use taipe_roles::Unchecked;
 use taipe_roles::acl::{self, Acl};
@@ -21,7 +23,8 @@ use taipe_roles::ingest::{self, Ingest};
 use taipe_roles::key_holder::{self, KeyHolder};
 use taipe_roles::query::{self, Queries};
 use taipe_wire::auth::{
-    Authenticated, Authorized, ConnectionKeyRoot, TicketKey, Voucher, VoucherKey, WorkerKeys,
+    Authenticated, Authorized, ConnectionKeyRoot, ListVoucher, TicketKey, Voucher, VoucherKey,
+    WorkerKeys,
 };
 use taipe_wire::ingest as wire;
 use taipe_wire::noise::ServerKey;
@@ -43,6 +46,7 @@ static KEY_HOLDER: LazyLock<key_holder::Server<wire::Limits>> = LazyLock::new(||
             max_in_flight: 8,
         },
         Duration::from_secs(1800),
+        Arc::new(Repeating::default()),
     )
 });
 
@@ -157,6 +161,15 @@ impl query::Service for Refuse {
         Err(Unchecked::Rejected)
     }
 
+    fn list(&mut self, list: query::List) -> Result<query::Answered, Unchecked> {
+        let opened = query_wire::open_list(&WORKER_KEYS, &list.listed, 0);
+        assert!(
+            opened.is_err(),
+            "no request a fuzzer makes passes the checks"
+        );
+        Err(Unchecked::Rejected)
+    }
+
     fn deny(&mut self, deny: query::Deny) -> Option<Authenticated> {
         let opened = query_wire::open_denied(&WORKER_KEYS, &deny.denied);
         assert!(
@@ -189,9 +202,37 @@ impl acl::Service for Refuse {
             })),
             1 => Err(acl::Unauthorized::Denied(voucher_key().deny(
                 authorize.connection,
+                authorize.topic,
                 authorize.method,
                 authorize.id,
                 authorize.hash,
+            ))),
+            2 => Err(acl::Unauthorized::Unavailable),
+            _ => Err(acl::Unauthorized::Refused),
+        }
+    }
+
+    fn authorize_list(
+        &mut self,
+        authorize: acl::AuthorizeList,
+    ) -> Result<ListVoucher, acl::Unauthorized> {
+        let Some((id, hash, _)) = query_wire::ListArgs::read(&authorize.request) else {
+            return Err(acl::Unauthorized::Refused);
+        };
+        match id % 4 {
+            0 => Ok(voucher_key().list(
+                authorize.connection,
+                id,
+                hash,
+                u64::MAX,
+                TopicPage::default(),
+            )),
+            1 => Err(acl::Unauthorized::Denied(voucher_key().deny(
+                authorize.connection,
+                None,
+                taipe_wire::auth::Method::List,
+                id,
+                hash,
             ))),
             2 => Err(acl::Unauthorized::Unavailable),
             _ => Err(acl::Unauthorized::Refused),
@@ -228,11 +269,16 @@ impl Write for Stream {
 }
 
 /// A clock that the requests [`Counted`] handles advance.
-struct FuzzClock(Cell<Instant>);
+#[derive(Default)]
+struct FuzzClock(AtomicU64);
 
 impl Clock for FuzzClock {
     fn now(&self) -> Instant {
-        self.0.get()
+        Instant::from_nanos(self.0.load(Ordering::Relaxed))
+    }
+
+    fn wall(&self) -> jiff::Timestamp {
+        jiff::Timestamp::UNIX_EPOCH
     }
 }
 
@@ -246,7 +292,7 @@ struct Counted<'c> {
 
 impl Counted<'_> {
     fn advance(&self) {
-        self.clock.0.set(self.clock.0.get() + Duration::from_nanos(1));
+        self.clock.0.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -311,7 +357,7 @@ impl Fed {
 /// then that many bytes. Checks that no protocol's handler runs more
 /// requests than whole frames reached its channel.
 fn serve_two(rest: &[u8]) {
-    let clock = FuzzClock(Cell::new(Instant::now()));
+    let clock = FuzzClock::default();
     let mut counted = Counted {
         clock: &clock,
         fuzz: 0,
@@ -393,12 +439,14 @@ fuzz_target!(|data: &[u8]| {
     let Some((&control, rest)) = data.split_first() else {
         return;
     };
+    let clock: Arc<dyn Clock + Send + Sync> = Arc::new(FuzzClock::default());
     let _ = match control & 7 {
         0 => serve::<Ingest>(
             &mut stream::<Ingest>(control, rest),
             None,
             INCARNATION,
             MAX,
+            &*clock,
             |request, reply| ingest::dispatch(&mut Refuse, request, reply),
         ),
         1 => serve::<Queries>(
@@ -406,21 +454,29 @@ fuzz_target!(|data: &[u8]| {
             None,
             INCARNATION,
             MAX,
-            |request, reply| query::dispatch(&mut Refuse, request, reply),
+            &*clock,
+            |request, reply| query::dispatch(&mut Refuse, request, reply, &clock),
         ),
         2 => serve::<Acl>(
             &mut stream::<Acl>(control, rest),
             None,
             INCARNATION,
             MAX,
+            &*clock,
             |request, reply| acl::dispatch(&mut Refuse, request, reply),
         ),
-        3 => KEY_HOLDER.serve(&mut stream::<KeyHolder>(control, rest), INCARNATION, MAX),
+        3 => KEY_HOLDER.serve(
+            &mut stream::<KeyHolder>(control, rest),
+            INCARNATION,
+            MAX,
+            &*clock,
+        ),
         4 => serve::<Backup>(
             &mut stream::<Backup>(control, rest),
             None,
             INCARNATION,
             MAX,
+            &*clock,
             |request, reply| backup::dispatch(&mut Refuse, request, reply),
         ),
         7 => {
@@ -432,6 +488,7 @@ fuzz_target!(|data: &[u8]| {
             None,
             INCARNATION,
             MAX,
+            &*clock,
             |request, reply| reply.answer(request, |request| request),
         ),
     };

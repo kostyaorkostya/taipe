@@ -2025,6 +2025,8 @@ dependencies = [
  "bytes",
  "curve25519-dalek",
  "hex",
+ "jiff",
+ "rustix",
  "serde",
  "strum",
  "thiserror",
@@ -2034,6 +2036,7 @@ dependencies = [
 name = "taipe-fuzz"
 version = "0.0.0"
 dependencies = [
+ "blake3",
  "bytes",
  "jiff",
  "libfuzzer-sys",
@@ -2058,10 +2061,12 @@ dependencies = [
  "futures-channel",
  "futures-util",
  "hex",
+ "jiff",
  "local-event",
  "postcard",
  "rustix",
  "serde",
+ "taipe-core",
  "thiserror",
  "tracing",
  "zeroize",
@@ -2104,10 +2109,10 @@ dependencies = [
 name = "taipe-roles"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "compio",
  "futures-channel",
  "futures-util",
- "getrandom 0.4.3",
  "hex",
  "jiff",
  "local-event",

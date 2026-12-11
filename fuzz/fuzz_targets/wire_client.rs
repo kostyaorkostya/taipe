@@ -1,16 +1,20 @@
 #![no_main]
 
-use std::path::Path;
-use std::time::{Duration, Instant};
+use std::rc::Rc;
+use std::time::Duration;
 
 use libfuzzer_sys::fuzz_target;
+use taipe_core::clock::Instant;
+use taipe_core::log::TopicId;
 use taipe_core::search::Query;
+use taipe_fuzz::Repeating;
 use taipe_wire::auth::{ConnectionId, ConnectionKeyRoot, ResponseKey, Sent};
 use taipe_wire::ingest::{self, AppendFailure, IngestClient, IngestServer};
-use taipe_wire::query::{self, QueryClient, QueryServer, SearchArgs, Unauthenticated};
+use taipe_wire::query::{self, ListArgs, QueryClient, QueryServer, SearchArgs, Unauthenticated};
 use zeroize::Zeroizing;
 
 const CONNECTION: ConnectionId = ConnectionId([1; ConnectionId::LEN]);
+const TOPIC: TopicId = TopicId([3; 16]);
 const IN_FLIGHT: u32 = 4;
 
 fn root() -> ConnectionKeyRoot {
@@ -106,8 +110,12 @@ fn query_authenticated(event: &query::Event) -> bool {
         | query::Event::Show {
             answer: Err(failure),
             ..
+        }
+        | query::Event::List {
+            answer: Err(failure),
+            ..
         } => !plain(failure),
-        query::Event::Search { .. } | query::Event::Show { .. } => true,
+        query::Event::Search { .. } | query::Event::Show { .. } | query::Event::List { .. } => true,
         query::Event::End(_) => false,
     }
 }
@@ -122,17 +130,21 @@ fn ingest(requests: u8, steps: &[Step<'_>]) {
     };
     let mut client = IngestClient::new(limits, root().keys(CONNECTION));
     for _ in 0..requests {
-        client.head(Path::new("/a")).unwrap();
+        client.head(b"/a").unwrap();
     }
     let mut sent = Vec::new();
     client.drain_output(&mut sent);
     let mut server = IngestServer::new(
         limits,
-        ingest::Budget::new(u64::MAX, Duration::from_secs(1)),
+        ingest::Budget::new(
+            u64::MAX,
+            Duration::from_secs(1),
+            Rc::new(Repeating::default()),
+        ),
     );
     server.push(&sent);
     let mut pending = Vec::new();
-    while let Ok(Some(request)) = server.next_request(Instant::now()) {
+    while let Ok(Some(request)) = server.next_request(Instant::from_nanos(0)) {
         let (ingest::Request::Head { sent, reply, .. }
         | ingest::Request::Append { sent, reply, .. }) = request;
         pending.push((sent, reply));
@@ -186,9 +198,10 @@ fn ingest(requests: u8, steps: &[Step<'_>]) {
     let _ = client.eof();
 }
 
-/// Sends `requests` searches from a query CLI, then gives it what `steps`
-/// say, as [`ingest`] does.
-fn query(requests: u8, steps: &[Step<'_>]) {
+/// Sends `requests` requests from a query CLI, each a list if its bit of
+/// `lists` is set and a search otherwise, then gives it what `steps` say,
+/// as [`ingest`] does.
+fn query(requests: u8, lists: u8, steps: &[Step<'_>]) {
     let limits = query::Limits {
         max_in_flight: IN_FLIGHT,
     };
@@ -199,8 +212,12 @@ fn query(requests: u8, steps: &[Step<'_>]) {
             ..Query::default()
         },
     };
-    for _ in 0..requests {
-        client.search(&search).unwrap();
+    for request in 0..requests {
+        if lists >> request & 1 == 0 {
+            client.search(TOPIC, &search).unwrap();
+        } else {
+            client.list(ListArgs { after: None }).unwrap();
+        }
     }
     let mut sent = Vec::new();
     client.drain_output(&mut sent);
@@ -208,8 +225,9 @@ fn query(requests: u8, steps: &[Step<'_>]) {
     server.push(&sent);
     let mut pending = Vec::new();
     while let Ok(Some(request)) = server.next_request() {
-        let (query::Request::Search { sent, reply, .. } | query::Request::Show { sent, reply }) =
-            request;
+        let (query::Request::Search { sent, reply, .. }
+        | query::Request::Show { sent, reply, .. }
+        | query::Request::List { sent, reply }) = request;
         pending.push((sent, reply));
     }
     pending.reverse();
@@ -256,7 +274,8 @@ fn query(requests: u8, steps: &[Step<'_>]) {
 }
 
 // The first byte picks the protocol in its low bit and how many requests
-// are in flight in the next two; the rest are the steps.
+// are in flight in the next two, and says in a bit for each above them
+// whether a query CLI's is a list; the rest are the steps.
 fuzz_target!(|data: &[u8]| {
     let Some((&control, rest)) = data.split_first() else {
         return;
@@ -266,6 +285,6 @@ fuzz_target!(|data: &[u8]| {
     if control & 1 == 0 {
         ingest(requests, &steps);
     } else {
-        query(requests, &steps);
+        query(requests, control >> 3, &steps);
     }
 });

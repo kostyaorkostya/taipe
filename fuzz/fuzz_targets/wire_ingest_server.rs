@@ -1,11 +1,13 @@
 #![no_main]
 
-use std::os::unix::ffi::OsStrExt;
+use std::rc::Rc;
 use std::sync::LazyLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use libfuzzer_sys::fuzz_target;
+use taipe_core::clock::Instant;
 use taipe_core::log::{Appended, Head, IdentityId, Line, TopicId};
+use taipe_fuzz::Repeating;
 use taipe_proto::ingest::v1::{IngestServerMessage, end, ingest_server_message};
 use taipe_wire::auth::{
     Authorized, ConnectionId, ConnectionKeyRoot, Forwarded, Method, VoucherKey, WorkerKeys,
@@ -76,7 +78,7 @@ impl Answering<'_> {
     /// closes as the next choices say, as the front would between reads.
     fn step(&mut self, server: &mut IngestServer) {
         loop {
-            match server.next_request(Instant::now()) {
+            match server.next_request(Instant::from_nanos(0)) {
                 Ok(Some(request)) => {
                     check(&request);
                     let (Request::Head { sent, reply, .. } | Request::Append { sent, reply, .. }) =
@@ -155,12 +157,12 @@ fn check(request: &Request) {
     match request {
         Request::Head { path, .. } => {
             let read = open_head(&KEYS, &forwarded, 0).expect("the worker reads a head handed out");
-            assert_eq!(read.as_os_str().as_bytes(), path);
+            assert_eq!(read, *path);
         }
         Request::Append { path, .. } => {
             let (read, append) = open_append(&KEYS, &forwarded, 0, LIMITS.line_ceiling)
                 .expect("the worker reads an append handed out");
-            assert_eq!(read.as_os_str().as_bytes(), path);
+            assert_eq!(read, *path);
             check_lines(&append.lines);
         }
     }
@@ -247,7 +249,14 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let (choices, stream) = rest.split_at(usize::from(*choices).min(rest.len()));
-    let mut server = IngestServer::new(LIMITS, Budget::new(1 << 14, Duration::from_secs(1)));
+    let mut server = IngestServer::new(
+        LIMITS,
+        Budget::new(
+            1 << 14,
+            Duration::from_secs(1),
+            Rc::new(Repeating::default()),
+        ),
+    );
     let mut answering = Answering {
         pending: Vec::new(),
         choices: choices.iter(),

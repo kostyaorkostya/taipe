@@ -1,10 +1,12 @@
 #![no_main]
 
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use libfuzzer_sys::fuzz_target;
 use snow::Builder;
 use taipe_core::registry::PublicKey;
+use taipe_fuzz::Repeating;
+use taipe_wire::Random;
 use taipe_wire::auth::{ConnectionKeys, RequestKey, ResponseKey};
 use taipe_wire::noise::{ClientHandshake, HelloReader, KEY_LEN, Limits, ServerKey, ServerKeys};
 use taipe_wire::{ingest, query};
@@ -49,11 +51,13 @@ static KEYS: LazyLock<ServerKeys> = LazyLock::new(|| {
 /// built once: making one draws ML-KEM and Elligator2 keys, which would
 /// dominate every run.
 static HELLOS: LazyLock<[Vec<u8>; 2]> = LazyLock::new(|| {
+    let random = Arc::new(Repeating::default());
     [&*SERVER, &*PREVIOUS].map(|server| {
         let hello = ClientHandshake::<ingest::Limits>::start(
             &CLIENT.private,
             &server.public,
             jiff::Timestamp::now(),
+            random.clone(),
         )
         .unwrap()
         .1;
@@ -80,6 +84,10 @@ fn mutate(bytes: &mut Vec<u8>, ops: &[u8]) {
             _ => {}
         }
     }
+}
+
+fn random() -> Arc<dyn Random + Send + Sync> {
+    Arc::new(Repeating::default())
 }
 
 /// Returns the candidates `byte` names: in its low two bits how many, up to
@@ -109,7 +117,14 @@ fuzz_target!(|data: &[u8]| {
 
 fn raw_hello(bytes: &[u8], candidates: &[u32]) {
     let answered = KEYS
-        .answer(bytes, candidates, &INGEST, &CONNECTION_KEYS, LIFETIME)
+        .answer(
+            bytes,
+            candidates,
+            &INGEST,
+            &CONNECTION_KEYS,
+            LIFETIME,
+            &random(),
+        )
         .unwrap();
     assert!(answered.is_none(), "only a genuine hello is answered");
 }
@@ -125,7 +140,14 @@ fn mutated_hello(input: &[u8], candidates: &[u32]) {
     let mut hello = genuine.clone();
     mutate(&mut hello, ops);
     let Some(answered) = KEYS
-        .answer(&hello, candidates, &INGEST, &CONNECTION_KEYS, LIFETIME)
+        .answer(
+            &hello,
+            candidates,
+            &INGEST,
+            &CONNECTION_KEYS,
+            LIFETIME,
+            &random(),
+        )
         .unwrap()
     else {
         return;
@@ -139,9 +161,13 @@ fn mutated_hello(input: &[u8], candidates: &[u32]) {
 }
 
 fn raw_reply<L: Limits>(bytes: &[u8]) {
-    let (mut client, _) =
-        ClientHandshake::<L>::start(&CLIENT.private, &SERVER.public, jiff::Timestamp::now())
-            .unwrap();
+    let (mut client, _) = ClientHandshake::<L>::start(
+        &CLIENT.private,
+        &SERVER.public,
+        jiff::Timestamp::now(),
+        random(),
+    )
+    .unwrap();
     client.push(bytes);
     assert!(
         !matches!(client.finish(), Ok(Some(_))),
