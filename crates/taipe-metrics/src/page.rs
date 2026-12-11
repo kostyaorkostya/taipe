@@ -2,7 +2,7 @@ use std::io;
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::atomic::Ordering::Relaxed;
 
-use taipe_sys::SharedTable;
+use taipe_sys::{ReadOnlyTable, SharedTable};
 
 use crate::{Counter, Gauge, Histogram, Kind, MetricsRead, MetricsWrite, Observed, Table};
 
@@ -76,16 +76,48 @@ impl MetricsRead for MetricsPage {
     }
 
     fn histogram(&self, histogram: Histogram) -> Observed {
+        Observed::load(histogram, |at| self.0[at].load(Relaxed))
+    }
+}
+
+/// A metrics page mapped read-only, for a reader that holds the page's
+/// memfd open for reading alone.
+pub struct ReadOnlyPage(ReadOnlyTable);
+
+impl ReadOnlyPage {
+    /// Maps the page of `table` in `fd` read-only.
+    ///
+    /// # Errors
+    ///
+    /// Returns what [`ReadOnlyTable::map`] returns.
+    pub fn map(fd: impl AsFd, table: &Table) -> io::Result<Self> {
+        ReadOnlyTable::map(fd, table.slots()).map(Self)
+    }
+}
+
+impl MetricsRead for ReadOnlyPage {
+    fn counter(&self, counter: Counter) -> u64 {
+        self.0.load(counter.first())
+    }
+
+    fn gauge(&self, gauge: Gauge) -> u64 {
+        self.0.load(gauge.first())
+    }
+
+    fn histogram(&self, histogram: Histogram) -> Observed {
+        Observed::load(histogram, |at| self.0.load(at))
+    }
+}
+
+impl Observed {
+    /// Reads `histogram` from a page whose slot `at` `load` loads.
+    fn load(histogram: Histogram, load: impl Fn(usize) -> u64) -> Self {
         let first = histogram.first();
         let bounds = histogram.buckets().bounds();
-        let slots = &self.0[first..first + bounds + 2];
-        Observed {
-            buckets: slots[..bounds]
-                .iter()
-                .map(|slot| slot.load(Relaxed))
-                .collect(),
-            above: slots[bounds].load(Relaxed),
-            sum: slots[bounds + 1].load(Relaxed),
+        Self {
+            buckets: (first..first + bounds).map(&load).collect(),
+            above: load(first + bounds),
+            sum: load(first + bounds + 1),
         }
     }
 }
@@ -93,12 +125,13 @@ impl MetricsRead for MetricsPage {
 #[cfg(test)]
 mod tests {
     use std::io;
+    use std::os::fd::OwnedFd;
 
     use taipe_sys::SharedTable;
 
-    use super::MetricsPage;
+    use super::{MetricsPage, ReadOnlyPage};
     use crate::conformance::{
-        APPENDS, BEHIND, CHECKPOINT_SIZE, COMMIT_DURATION, IN_FLIGHT, Method, TABLE,
+        APPENDS, BEHIND, CHECKPOINT_SIZE, COMMIT_DURATION, IN_FLIGHT, Method, TABLE, rendered,
     };
     use crate::{MetricsRead, MetricsWrite, Observed};
 
@@ -168,6 +201,48 @@ mod tests {
         assert_eq!(after.counter(APPENDS), 2);
         assert_eq!(after.histogram(COMMIT_DURATION), kept);
         assert_eq!(after.histogram(CHECKPOINT_SIZE), kept_size);
+    }
+
+    fn reopened_read_only(fd: &OwnedFd) -> OwnedFd {
+        let path = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(fd));
+        OwnedFd::from(std::fs::File::open(path).unwrap())
+    }
+
+    #[test]
+    fn a_read_only_page_reads_what_its_process_recorded() {
+        let fd = MetricsPage::create(&TABLE).unwrap();
+        let page = MetricsPage::start(&fd, &TABLE).unwrap();
+        let reader = ReadOnlyPage::map(reopened_read_only(&fd), &TABLE).unwrap();
+        page.add(APPENDS, 2);
+        page.set(IN_FLIGHT.at(Method::Read), 5);
+        page.observe(COMMIT_DURATION, 3);
+        page.observe(COMMIT_DURATION, 100);
+        page.observe(CHECKPOINT_SIZE, 1000);
+        assert_eq!(reader.counter(APPENDS), 2);
+        assert_eq!(reader.gauge(IN_FLIGHT.at(Method::Read)), 5);
+        assert_eq!(reader.gauge(IN_FLIGHT.at(Method::Search)), 0);
+        assert_eq!(
+            reader.histogram(COMMIT_DURATION),
+            Observed {
+                buckets: vec![0, 0, 1],
+                above: 1,
+                sum: 103
+            }
+        );
+        assert_eq!(
+            reader.histogram(CHECKPOINT_SIZE),
+            page.histogram(CHECKPOINT_SIZE)
+        );
+        for process in ["ingest-worker", "query-front", "indexer"] {
+            assert_eq!(rendered(&reader, process), rendered(&page, process));
+        }
+    }
+
+    #[test]
+    fn a_read_only_page_of_another_table_is_refused() {
+        let larger = SharedTable::create(TABLE.slots() + 1).unwrap();
+        let refused = ReadOnlyPage::map(&larger, &TABLE).err().unwrap();
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]

@@ -12,7 +12,7 @@ pub mod table;
 use std::time::Duration;
 
 pub use memory::MemoryMetrics;
-pub use page::MetricsPage;
+pub use page::{MetricsPage, ReadOnlyPage};
 pub use table::{Buckets, Counter, Gauge, Histogram, Kind, Label, Labels, Metric, Table, Unit};
 
 /// Records metrics, each through the identifier its table gives it.

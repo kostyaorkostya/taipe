@@ -15,10 +15,9 @@ pub use signal::SignalFd;
 
 use std::io;
 use std::ops::Deref;
-use std::os::fd::AsFd;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::ptr::{self, NonNull};
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rustix::fs::{
     MemfdFlags, SealFlags, fcntl_add_seals, fcntl_get_seals, fstat, ftruncate, memfd_create,
@@ -63,30 +62,83 @@ impl SharedTable {
     /// Returns [`io::ErrorKind::InvalidData`] if `fd` is not sealed against
     /// resizing or does not hold `len` slots, and the error of mapping it.
     pub fn map(fd: impl AsFd, len: usize) -> io::Result<Self> {
-        let fd = fd.as_fd();
-        if !fcntl_get_seals(fd)?.contains(SEALS) {
-            return Err(invalid("the table is not sealed against resizing"));
-        }
-        let size = size(len)?;
-        if u64::try_from(fstat(fd)?.st_size).ok() != Some(size) || len == 0 {
-            return Err(invalid("the table does not hold the slots asked for"));
-        }
-        let bytes = usize::try_from(size).map_err(|_| invalid("the table is too large"))?;
-        // SAFETY: a new shared mapping of the whole file, at an address the
-        // kernel picks, so it aliases no Rust allocation.
-        let mapped = unsafe {
-            mmap(
-                ptr::null_mut(),
-                bytes,
-                ProtFlags::READ | ProtFlags::WRITE,
-                MapFlags::SHARED,
-                fd,
-                0,
-            )?
-        };
-        let slots = NonNull::new(mapped.cast()).ok_or_else(|| invalid("mapped at null"))?;
+        let slots = map_sealed(fd.as_fd(), len, ProtFlags::READ | ProtFlags::WRITE)?;
         Ok(Self { slots, len })
     }
+}
+
+/// A [`SharedTable`] mapped read-only, as a reader that may hold the memfd
+/// only open for reading maps it. A reader trusts no value it loads.
+///
+/// A slot is read with a `Relaxed` load, the one atomic access defined on
+/// read-only memory for a `u64` (`core::sync::atomic`, "Atomic accesses to
+/// read-only memory"); no `&AtomicU64` into the mapping leaves this type,
+/// since a store through one would be undefined behaviour.
+pub struct ReadOnlyTable {
+    slots: NonNull<AtomicU64>,
+    len: usize,
+}
+
+impl ReadOnlyTable {
+    /// Maps the table of `len` slots in `fd` read-only.
+    ///
+    /// # Errors
+    ///
+    /// As [`SharedTable::map`].
+    pub fn map(fd: impl AsFd, len: usize) -> io::Result<Self> {
+        let slots = map_sealed(fd.as_fd(), len, ProtFlags::READ)?;
+        Ok(Self { slots, len })
+    }
+
+    /// Loads slot `at`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the table holds no slot `at`.
+    pub fn load(&self, at: usize) -> u64 {
+        assert!(at < self.len, "slot {at} of {}", self.len);
+        // SAFETY: `at` is within the mapping, which lasts until `self` drops
+        // and whose seals keep the file from shrinking under it; it is
+        // page-aligned, so aligned for `AtomicU64`. The reference is used for
+        // one `Relaxed` load alone, which is defined on read-only memory.
+        let slot = unsafe { AtomicU64::from_ptr(self.slots.as_ptr().add(at).cast()) };
+        slot.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for ReadOnlyTable {
+    fn drop(&mut self) {
+        // SAFETY: the mapping is this table's own, and no reference into it
+        // outlives a call to `load`.
+        let _ = unsafe { munmap(self.slots.as_ptr().cast(), self.len * 8) };
+    }
+}
+
+// SAFETY: the table is reached only through `Relaxed` loads of
+// `AtomicU64`s, which any thread may make.
+unsafe impl Send for ReadOnlyTable {}
+// SAFETY: as for `Send`.
+unsafe impl Sync for ReadOnlyTable {}
+
+/// Maps the `len` slots in `fd` with `protection`, once `fd` is sealed
+/// against resizing and holds exactly them.
+fn map_sealed(
+    fd: BorrowedFd<'_>,
+    len: usize,
+    protection: ProtFlags,
+) -> io::Result<NonNull<AtomicU64>> {
+    if !fcntl_get_seals(fd)?.contains(SEALS) {
+        return Err(invalid("the table is not sealed against resizing"));
+    }
+    let size = size(len)?;
+    if u64::try_from(fstat(fd)?.st_size).ok() != Some(size) || len == 0 {
+        return Err(invalid("the table does not hold the slots asked for"));
+    }
+    let bytes = usize::try_from(size).map_err(|_| invalid("the table is too large"))?;
+    // SAFETY: a new shared mapping of the whole file, at an address the
+    // kernel picks, so it aliases no Rust allocation.
+    let mapped = unsafe { mmap(ptr::null_mut(), bytes, protection, MapFlags::SHARED, fd, 0)? };
+    NonNull::new(mapped.cast()).ok_or_else(|| invalid("mapped at null"))
 }
 
 impl Deref for SharedTable {
@@ -158,6 +210,53 @@ mod tests {
         ftruncate(&fd, 128).unwrap();
         let refused = SharedTable::map(&fd, 16).err().unwrap();
         assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
+    }
+
+    fn reopened_read_only(fd: &OwnedFd) -> OwnedFd {
+        let path = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(fd));
+        OwnedFd::from(std::fs::File::open(path).unwrap())
+    }
+
+    #[test]
+    fn a_read_only_map_sees_the_writers_stores() {
+        let fd = SharedTable::create(16).unwrap();
+        let writer = SharedTable::map(&fd, 16).unwrap();
+        let reader = ReadOnlyTable::map(reopened_read_only(&fd), 16).unwrap();
+        assert_eq!(reader.load(15), 0);
+        writer[3].store(42, Ordering::Relaxed);
+        writer[15].store(u64::MAX, Ordering::Relaxed);
+        assert_eq!(reader.load(3), 42);
+        assert_eq!(reader.load(15), u64::MAX);
+    }
+
+    #[test]
+    fn a_descriptor_open_for_reading_maps_only_read_only() {
+        let fd = SharedTable::create(16).unwrap();
+        let read_only = reopened_read_only(&fd);
+        let refused = SharedTable::map(&read_only, 16).err().unwrap();
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+        assert!(ReadOnlyTable::map(&read_only, 16).is_ok());
+    }
+
+    #[test]
+    fn a_read_only_map_refuses_what_a_writable_one_refuses() {
+        let unsealed = memfd_create("unsealed", MemfdFlags::CLOEXEC).unwrap();
+        ftruncate(&unsealed, 128).unwrap();
+        let fd = SharedTable::create(16).unwrap();
+        for refused in [
+            ReadOnlyTable::map(&unsealed, 16).err().unwrap(),
+            ReadOnlyTable::map(&fd, 0).err().unwrap(),
+            ReadOnlyTable::map(&fd, 17).err().unwrap(),
+        ] {
+            assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[test]
+    #[should_panic = "slot 16 of 16"]
+    fn a_load_past_the_table_panics() {
+        let fd = SharedTable::create(16).unwrap();
+        let _ = ReadOnlyTable::map(&fd, 16).unwrap().load(16);
     }
 
     #[test]
