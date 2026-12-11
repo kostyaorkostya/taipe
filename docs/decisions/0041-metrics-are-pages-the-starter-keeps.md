@@ -55,8 +55,9 @@ and reads a page.
   no metric and records into none of its own. Counters a process forged
   outlive its restarts until the incarnation ends.
 - Every process, the verifier included, can still choose when and how it
-  exits, and so what the starter's rows about it say: a few bits per
-  restart of its group, to every reader of the metrics socket.
+  exits, and so what the starter's rows say about it and about the
+  processes its exits and its memory move: a few bits per restart of its
+  group, to every reader of the metrics socket.
 - Where the kernel lacks Landlock, a process allowed to open files can
   reopen any page through `/proc/<pid>/fd`, the starter's included, and so
   make the state the starter records of every process say anything, as
