@@ -205,7 +205,7 @@ mod tests {
     }
 
     #[test]
-    fn a_head_that_fills_the_bound_is_too_large() {
+    fn a_head_not_whole_within_the_bound_is_too_large() {
         let line = b"GET /metrics HTTP/1.1\r\nX: ";
         let mut fits = line.to_vec();
         fits.resize(Scrape::MAX_HEAD - 4, b'a');
