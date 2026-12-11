@@ -970,8 +970,8 @@ or not this incarnation runs it:
 
 - how many times the starter spawned it, and the wall-clock time of the
   last spawn, in whole seconds since the Unix epoch;
-- whether it runs: from its spawn until the starter collects its exit;
-- how many of its exits the starter collected, how many of those failed
+- whether it runs: from its spawn until the starter reaps it;
+- how many of its exits the starter reaped, how many of those failed
   for each reason: exited with a nonzero code, killed for a system call
   outside its filter, killed by the out-of-memory killer, or killed by
   another signal; and the reason its last exit failed with, or none if it
@@ -980,9 +980,9 @@ or not this incarnation runs it:
   many faults of each kind it injected into it. A draw `leashed` only
   reports is not counted.
 
-The starter collects an exit when it reaps a process, and when it kills
-and waits on a process it spawned for a group start that failed. Each
-exit it collects counts once.
+The starter reaps a process by waiting on its exit: once a process it
+runs exits, and once it has killed a process it spawned for a group start
+that failed. Each exit it reaps counts once.
 
 ## Restarts
 
