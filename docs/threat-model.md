@@ -398,7 +398,8 @@ process's metrics, the starter's included, and so make `status` print
 any state of any process; `status`, which runs as the server's user or as
 root, reads a bounded answer within a deadline
 ([operations.md](operations.md#status)), so the metrics server cannot
-make it hold more memory or wait longer. Its filter lets it open
+make it hold more than 4 MiB of its answer or wait more than 60 s. Its
+filter lets it open
 nothing and send or receive no descriptor, so it cannot reopen a page for
 writing, hand a page, its listener or any other descriptor to a peer of
 the metrics socket, nor reach a database, a log or a key, and it writes
