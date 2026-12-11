@@ -202,6 +202,8 @@ async fn chaos_stops_a_process_for_a_while_and_continues_it() {
     stopped(worker, true);
     let ended = server.reported("ending a fault", 1);
     assert_eq!(ended[0]["fields"]["role"], "ingest-worker");
+    let stops = table::INJECTIONS.at((table::Process::IngestWorker, table::Fault::Stop));
+    assert!(starter_page(&server).counter(stops) >= 1);
     stopped(worker, false);
     assert_eq!(server.pid_of("ingest-worker"), worker);
 
@@ -307,6 +309,19 @@ fn leashed_chaos_reports_what_it_would_inject_and_kills_nothing() {
 
     let would = server.reported("would inject a fault", 3);
     assert_eq!(would[0]["fields"]["number"], 1);
+    let mut rendered = Vec::new();
+    TABLE.render(&[("starter", &starter_page(&server))], &mut rendered);
+    let injections: Vec<String> = String::from_utf8(rendered)
+        .unwrap()
+        .lines()
+        .filter(|line| line.starts_with("taipe_starter_chaos_injections_total{"))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(injections.len(), 12 * 4);
+    assert!(
+        injections.iter().all(|line| line.ends_with(" 0")),
+        "{injections:?}"
+    );
     assert_eq!(server.pid_of("ingest-worker"), worker);
     assert_eq!(server.pid_of("indexer"), indexer);
     let lines = Arc::clone(&server.lines);
@@ -2051,10 +2066,15 @@ fn a_process_keeps_its_page_across_restarts_and_zeroes_its_gauges_as_it_takes_it
     assert_eq!((reader.counter(counter), reader.gauge(gauge)), (5, 0));
 }
 
-/// Returns the path through which the starter's descriptor of its own
-/// metrics page opens, once it has spawned `roles`: of the starter's memfds
-/// of a page's size, the one it handed none of them.
-fn starter_page(server: &Server, roles: &[&str]) -> String {
+/// Maps read-only the starter's own metrics page, once a server started
+/// without a backup socket has spawned each of its processes: of the
+/// starter's memfds of a page's size, the one it handed none of them.
+fn starter_page(server: &Server) -> ReadOnlyPage {
+    let roles: Vec<&str> = HANDED
+        .iter()
+        .map(|&(role, _)| role)
+        .filter(|&role| role != "backup")
+        .collect();
     server.reported("spawned", roles.len());
     let handed: BTreeSet<String> = roles.iter().map(|role| page_of(server, role)).collect();
     let fds = format!("/proc/{}/fd", server.starter.id());
@@ -2071,7 +2091,7 @@ fn starter_page(server: &Server, roles: &[&str]) -> String {
         .filter(|path| !handed.contains(path))
         .collect();
     assert_eq!(pages.len(), 1, "{pages:?}");
-    pages[0].clone()
+    ReadOnlyPage::map(std::fs::File::open(&pages[0]).unwrap(), &TABLE).unwrap()
 }
 
 #[test]
@@ -2080,16 +2100,7 @@ fn the_starters_page_shows_each_start_and_exit_of_a_process() {
     std::fs::create_dir(dir.path().join("data")).unwrap();
     let before = jiff::Timestamp::now().as_second();
     let server = Server::start(dir.path(), "");
-    let roles: Vec<&str> = HANDED
-        .iter()
-        .map(|&(role, _)| role)
-        .filter(|&role| role != "backup")
-        .collect();
-    let page = ReadOnlyPage::map(
-        std::fs::File::open(starter_page(&server, &roles)).unwrap(),
-        &TABLE,
-    )
-    .unwrap();
+    let page = starter_page(&server);
     sandboxed(&server, "indexer", 1);
     signal(server.pid_of("indexer"), Signal::KILL);
     sandboxed(&server, "indexer", 2);
