@@ -65,7 +65,7 @@ and reads a page.
   reads the metrics learns of each. No process can tell the starter of one
   ([ADR 0028](0028-chaos-is-injected-by-the-starter.md)).
 - The metrics socket reveals counts and timings of the whole server and
-  the state of its processes, the volume patterns
+  the state of its processes, more than the volume patterns
   [ADR 0020](0020-unobservable-wire.md) leaves unaddressed on the wire, to
   whoever its file permissions admit, as the admin socket's do
   ([ADR 0022](0022-admin-is-a-unix-socket.md)).
