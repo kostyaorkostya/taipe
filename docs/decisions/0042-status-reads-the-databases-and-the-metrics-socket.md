@@ -40,7 +40,9 @@ the readers.
 - What it prints of the processes is what the metrics socket serves, the
   starter's rows: whatever a process can make them say by how it exits
   ([ADR 0041](0041-metrics-are-pages-the-starter-keeps.md)), and whatever
-  a compromised metrics server serves. Without a metrics socket, or with
+  a compromised metrics server serves. So it reads a bounded answer within
+  a deadline, and such a server cannot make it hold more memory or wait
+  longer than those allow. Without a metrics socket, or with
   one that does not answer, it prints the topics and identities and says
   that the state of the processes is unknown, and why.
 - Its numbers are read one database at a time, so a topic's log end and

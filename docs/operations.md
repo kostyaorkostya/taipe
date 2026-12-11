@@ -583,8 +583,9 @@ could read their state. Ids are in lowercase hex.
   whether or not this incarnation runs it. They are read in one scrape
   after the databases, so they and the other records are of slightly
   different moments.
-- It waits at most 60 s for the metrics server's answer, then reports the
-  scrape as `failed`.
+- It reads at most 4 MiB of the metrics server's answer, and has the whole
+  answer within 60 s of beginning to connect. An answer longer than that,
+  or later, is a `failed` scrape.
 - It exits 1 when it cannot read the configuration or the control
   database, printing nothing, and after printing every record when a
   topic's log or index could not be read; else 0, whether or not the

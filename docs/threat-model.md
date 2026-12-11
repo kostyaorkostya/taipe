@@ -394,7 +394,11 @@ the server's paths and settings and holds no key, the incarnation id and
 the server's public key, and, handed to it alone, the SHA-256 of the
 server's executable ([spec/processes.md](spec/processes.md#starting-a-process)). It can serve
 any of these to every reader of the metrics socket, and anything as any
-process's metrics, the starter's included. Its filter lets it open
+process's metrics, the starter's included, and so make `status` print
+any state of any process; `status`, which runs as the server's user or as
+root, reads a bounded answer within a deadline
+([operations.md](operations.md#status)), so the metrics server cannot
+make it hold more memory or wait longer. Its filter lets it open
 nothing and send or receive no descriptor, so it cannot reopen a page for
 writing, hand a page, its listener or any other descriptor to a peer of
 the metrics socket, nor reach a database, a log or a key, and it writes
