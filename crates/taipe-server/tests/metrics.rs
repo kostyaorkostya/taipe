@@ -1,0 +1,310 @@
+//! The metrics server as it runs under the binary's starter, reached on the
+//! metrics socket as a scraper reaches it.
+
+use std::collections::BTreeSet;
+use std::io::{Read as _, Write as _};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use rustix::process::{Pid, Signal, kill_process};
+use sha2::{Digest as _, Sha256};
+use strum::VariantArray;
+use taipe_server::Process;
+use tempfile::TempDir;
+
+mod support;
+
+use support::{BIN, Server, WITHIN};
+
+const GET: &[u8] = b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n";
+
+fn socket(dir: &Path) -> PathBuf {
+    dir.join("metrics.sock")
+}
+
+fn data(dir: &TempDir) {
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+}
+
+/// Starts a server with a metrics socket under `dir`, configured with
+/// `extra` besides, once the starter has bound the socket: it reports
+/// `starting` after it took every listener.
+fn started(dir: &Path, extra: &str) -> Server {
+    let server = Server::start_with_metrics(dir, extra);
+    server.reported("starting", 1);
+    server
+}
+
+/// Reads all `stream` is sent until the server ends the connection.
+fn read_to_end(stream: &mut UnixStream) -> String {
+    stream.set_read_timeout(Some(WITHIN)).unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    answer
+}
+
+/// Scrapes the metrics socket under `dir` and returns the body of the
+/// answer, which must be a 200.
+fn scrape(dir: &Path) -> String {
+    let mut stream = UnixStream::connect(socket(dir)).unwrap();
+    stream.write_all(GET).unwrap();
+    let answer = read_to_end(&mut stream);
+    let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+    body.to_owned()
+}
+
+fn has(body: &str, line: &str) -> bool {
+    body.lines().any(|sample| sample == line)
+}
+
+/// Waits until processes spawned as `role` reported themselves sandboxed
+/// `count` times.
+fn sandboxed(server: &Server, role: &str, count: usize) {
+    support::wait_for(
+        || {
+            server
+                .lines
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|line| line["role"] == role && line["fields"]["message"] == "sandboxed")
+                .count()
+                >= count
+        },
+        "sandboxed processes",
+    );
+}
+
+fn stop_and_wait(server: Server) -> Vec<serde_json::Value> {
+    let starter = i32::try_from(server.starter.id()).unwrap();
+    kill_process(Pid::from_raw(starter).unwrap(), Signal::TERM).unwrap();
+    let lines = Arc::clone(&server.lines);
+    assert!(server.wait().success());
+    lines.lock().unwrap().clone()
+}
+
+#[test]
+fn a_scrape_returns_the_starters_metrics_and_the_build() {
+    let dir = TempDir::new().unwrap();
+    data(&dir);
+    let server = started(
+        dir.path(),
+        "[starter]\nbuild_label = \"r1 \\\"rc\\\"\\\\x\"\n",
+    );
+    let body = scrape(dir.path());
+    let digest = hex::encode(Sha256::digest(std::fs::read(BIN).unwrap()));
+    assert!(
+        has(
+            &body,
+            &format!("taipe_build_info{{sha256=\"{digest}\",label=\"r1 \\\"rc\\\"\\\\x\"}} 1")
+        ),
+        "{body}"
+    );
+    for line in [
+        "taipe_starter_process_starts_total{process=\"indexer\"} 1",
+        "taipe_starter_process_running{process=\"metrics\"} 1",
+        "taipe_starter_process_starts_total{process=\"backup\"} 0",
+    ] {
+        assert!(has(&body, line), "{line} in {body}");
+    }
+    assert!(
+        body.lines()
+            .any(|line| line.starts_with("# TYPE taipe_starter_chaos_injections_total counter")),
+        "{body}"
+    );
+    let lines = stop_and_wait(server);
+    assert!(!socket(dir.path()).exists());
+    assert!(
+        lines
+            .iter()
+            .any(|line| line["fields"]["message"] == "asked to stop"
+                && line["fields"]["role"] == "metrics")
+    );
+}
+
+#[test]
+fn without_a_metrics_socket_no_metrics_server_runs() {
+    let dir = TempDir::new().unwrap();
+    data(&dir);
+    let server = Server::start(dir.path(), "");
+    let starting = server.reported("starting", 1);
+    assert_eq!(starting[0]["fields"]["metrics"], false);
+    let spawned = server.reported("spawned", 11);
+    let lines = stop_and_wait(server);
+    let roles: BTreeSet<&str> = lines
+        .iter()
+        .filter(|line| line["fields"]["message"] == "spawned")
+        .map(|line| line["fields"]["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(roles.len(), spawned.len(), "{roles:?}");
+    assert!(!roles.contains("metrics"), "{roles:?}");
+    assert!(!socket(dir.path()).exists());
+}
+
+#[test]
+fn the_metrics_server_is_restarted_alone_after_a_kill_and_serves_again() {
+    let dir = TempDir::new().unwrap();
+    data(&dir);
+    let server = started(dir.path(), "");
+    scrape(dir.path());
+    let indexer = server.pid_of("indexer");
+    let killed = server.pid_of("metrics");
+    kill_process(Pid::from_raw(killed).unwrap(), Signal::KILL).unwrap();
+    sandboxed(&server, "metrics", 2);
+    assert_ne!(server.pid_of("metrics"), killed);
+    let body = scrape(dir.path());
+    for line in [
+        "taipe_starter_process_starts_total{process=\"metrics\"} 2",
+        "taipe_starter_process_exits_failed_total{process=\"metrics\",reason=\"signal\"} 1",
+        "taipe_starter_process_running{process=\"metrics\"} 1",
+        "taipe_starter_process_starts_total{process=\"indexer\"} 1",
+    ] {
+        assert!(has(&body, line), "{line} in {body}");
+    }
+    assert_eq!(server.pid_of("indexer"), indexer);
+    let restarting = server.reported("restarting", 1);
+    assert_eq!(restarting[0]["fields"]["group"], "metrics");
+}
+
+#[test]
+fn a_stalled_client_is_dropped_and_does_not_stop_the_next() {
+    let dir = TempDir::new().unwrap();
+    data(&dir);
+    let _server = started(dir.path(), "");
+    let mut stalled = UnixStream::connect(socket(dir.path())).unwrap();
+    stalled.write_all(b"GET /metr").unwrap();
+    let body = scrape(dir.path());
+    assert!(body.contains("taipe_build_info"), "{body}");
+    assert_eq!(read_to_end(&mut stalled), "");
+}
+
+#[test]
+fn chaos_kills_the_metrics_server_by_its_weight() {
+    let dir = TempDir::new().unwrap();
+    data(&dir);
+    let server = started(
+        dir.path(),
+        "[chaos]\nmode = \"on\"\ninterval = \"200ms\"\nsettle = \"1s\"\nseed = 7\n\
+         [chaos.kill]\nmetrics = 1\n",
+    );
+    let injected = server.reported("injecting a fault", 1);
+    assert_eq!(injected[0]["fields"]["role"], "metrics");
+    assert_eq!(injected[0]["fields"]["fault"], "kill");
+    sandboxed(&server, "metrics", 2);
+    let body = scrape(dir.path());
+    assert!(
+        body.lines().any(|line| line.starts_with(
+            "taipe_starter_chaos_injections_total{process=\"metrics\",fault=\"kill\"}"
+        ) && !line.ends_with(" 0")),
+        "{body}"
+    );
+}
+
+#[test]
+fn chaos_accepts_a_weight_under_each_fault_for_the_metrics_server() {
+    let dir = TempDir::new().unwrap();
+    data(&dir);
+    let server = started(
+        dir.path(),
+        "[chaos]\nmode = \"leashed\"\ninterval = \"50ms\"\nsettle = \"0s\"\nseed = 7\n\
+         [chaos.kill]\nmetrics = 1\n[chaos.stop]\nmetrics = 1\n\
+         [chaos.slow]\nmetrics = 1\n[chaos.squeeze]\nmetrics = 1\n",
+    );
+    let drawn = server.reported("would inject a fault", 1);
+    assert_eq!(drawn[0]["fields"]["role"], "metrics");
+}
+
+#[test]
+fn the_metrics_server_holds_no_pages_descriptor_once_narrowed() {
+    let dir = TempDir::new().unwrap();
+    data(&dir);
+    let server = started(dir.path(), "");
+    sandboxed(&server, "metrics", 1);
+    let fds = format!("/proc/{}/fd", server.pid_of("metrics"));
+    let pages: Vec<PathBuf> = std::fs::read_dir(&fds)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            std::fs::read_link(path)
+                .is_ok_and(|target| target.to_string_lossy().starts_with("/memfd:taipe-table"))
+        })
+        .collect();
+    assert!(pages.is_empty(), "{pages:?}");
+    let body = scrape(dir.path());
+    assert!(
+        has(
+            &body,
+            "taipe_starter_process_running{process=\"indexer\"} 1"
+        ),
+        "{body}"
+    );
+}
+
+#[test]
+fn the_metrics_server_is_handed_the_socket_and_every_other_page_read_only() {
+    let dir = TempDir::new().unwrap();
+    data(&dir);
+    let server = started(dir.path(), "");
+    sandboxed(&server, "metrics", 1);
+    let environ = std::fs::read(format!("/proc/{}/environ", server.pid_of("metrics"))).unwrap();
+    let fds = environ
+        .split(|&byte| byte == 0)
+        .map(|var| String::from_utf8_lossy(var).into_owned())
+        .find_map(|var| var.strip_prefix("TAIPE_FDS=").map(str::to_owned))
+        .unwrap();
+    let handed: BTreeSet<&str> = fds
+        .split(',')
+        .map(|named| named.split_once(':').unwrap().0)
+        .collect();
+    let mut expected: BTreeSet<String> = ["control", "config", "metrics", "listener"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    expected.insert("metrics-starter".to_owned());
+    for process in Process::VARIANTS {
+        if !matches!(process, Process::Metrics | Process::Backup) {
+            expected.insert(format!("metrics-{}", process.name()));
+        }
+    }
+    let expected: BTreeSet<&str> = expected.iter().map(String::as_str).collect();
+    assert_eq!(handed, expected);
+}
+
+#[test]
+fn a_build_label_of_4096_bytes_is_served_whole() {
+    let dir = TempDir::new().unwrap();
+    data(&dir);
+    let label = "é".repeat(2048);
+    let _server = started(
+        dir.path(),
+        &format!("[starter]\nbuild_label = \"{label}\"\n"),
+    );
+    let body = scrape(dir.path());
+    assert!(
+        body.lines()
+            .any(|line| line.starts_with("taipe_build_info{")
+                && line.contains(&format!("label=\"{label}\"}}"))),
+        "{body}"
+    );
+}
+
+#[test]
+fn in_restore_mode_the_metrics_server_runs_with_its_socket() {
+    let dir = TempDir::new().unwrap();
+    let listening = format!(
+        "backup = \"{}\"\nmetrics = \"{}\"\n",
+        dir.path().join("backup.sock").display(),
+        socket(dir.path()).display()
+    );
+    let server = Server::start_restoring_listening(dir.path(), &listening, "");
+    server.reported("starting", 1);
+    let body = scrape(dir.path());
+    for line in [
+        "taipe_starter_process_running{process=\"metrics\"} 1",
+        "taipe_starter_process_starts_total{process=\"ingest-front\"} 0",
+    ] {
+        assert!(has(&body, line), "{line} in {body}");
+    }
+}

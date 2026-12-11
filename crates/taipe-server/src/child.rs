@@ -22,8 +22,8 @@ use taipe_core::clock::SystemClock;
 use taipe_core::log::StorageError;
 use taipe_ipc::{CANCEL_SLOTS, Cancels, IncarnationId, PollClient, Stream};
 use taipe_log::report_failure;
-use taipe_metrics::MetricsPage;
 use taipe_metrics::table::TABLE;
+use taipe_metrics::{BuildInfo, MetricsPage, MetricsRead, ReadOnlyPage};
 use taipe_roles::Mode;
 use taipe_roles::indexer::Suspect;
 use taipe_roles::ingest::{self, backup::Backup};
@@ -50,6 +50,9 @@ pub(crate) const INCARNATION_VAR: &str = "TAIPE_INCARNATION";
 pub(crate) const SERVER_KEY_VAR: &str = "TAIPE_SERVER_KEY";
 /// Set when the server runs in restore mode.
 pub(crate) const RESTORE_VAR: &str = "TAIPE_RESTORE";
+/// Holds the SHA-256 of the server's executable, in hex, for the metrics
+/// server.
+pub(crate) const BUILD_VAR: &str = "TAIPE_BUILD_SHA256";
 
 /// Names of the descriptors the starter hands its processes.
 pub(crate) mod fds {
@@ -75,6 +78,18 @@ pub(crate) mod fds {
     /// the previous keys, such as `previous-key-0`.
     pub fn lane(name: &str, lane: usize) -> String {
         format!("{name}-{lane}")
+    }
+
+    /// Names the page of `process` handed to the metrics server read-only,
+    /// such as `metrics-indexer`.
+    pub fn page(process: &str) -> String {
+        format!("{METRICS}-{process}")
+    }
+
+    /// Returns the process whose page a descriptor named `name` holds, if
+    /// [`page`] named it.
+    pub fn page_of(name: &str) -> Option<&str> {
+        name.strip_prefix(METRICS)?.strip_prefix('-')
     }
 }
 
@@ -136,8 +151,10 @@ pub fn run(process: Process, inherited: Result<Inherited, InheritError>) -> Exit
 struct Child {
     process: Process,
     fds: Inherited,
-    #[expect(dead_code, reason = "no process records a metric of its own yet")]
     metrics: MetricsPage,
+    /// The metrics server's other pages, each with the process it was made
+    /// for.
+    pages: Vec<(String, ReadOnlyPage)>,
     config: ServerConfig,
     incarnation: IncarnationId,
     control: UnixStream,
@@ -173,6 +190,7 @@ impl Child {
                 .map_err(ChildError::Sqlite)?;
         }
         let metrics = MetricsPage::start(fds.take_file(fds::METRICS)?, &TABLE)?;
+        let pages = Self::map_pages(&mut fds)?;
         let temp = TempDirs::of(config.temp(), incarnation).of_process(process);
         let landlock = process.sandbox(&config.data, &temp, sink).apply()?;
         tracing::info!(landlock = landlock.name(), "sandboxed");
@@ -181,6 +199,7 @@ impl Child {
             process,
             fds,
             metrics,
+            pages,
             config,
             incarnation,
             control,
@@ -190,6 +209,24 @@ impl Child {
                 Mode::Serving
             },
         })
+    }
+
+    /// Maps read-only every page `fds` holds beside the process's own, and
+    /// closes each descriptor: only the metrics server is handed any, and it
+    /// must hold none once it narrows.
+    fn map_pages(fds: &mut Inherited) -> Result<Vec<(String, ReadOnlyPage)>, ChildError> {
+        let names: Vec<String> = fds
+            .names()
+            .filter_map(fds::page_of)
+            .map(str::to_owned)
+            .collect();
+        names
+            .into_iter()
+            .map(|process| {
+                let page = ReadOnlyPage::map(fds.take_file(&fds::page(&process))?, &TABLE)?;
+                Ok((process, page))
+            })
+            .collect()
     }
 
     /// Waits for the starter's start, then runs the role.
@@ -272,7 +309,32 @@ impl Child {
                 Ok(())
             }
             Process::Backup => self.run_backup(),
+            Process::Metrics => self.run_metrics(),
         }
+    }
+
+    fn run_metrics(mut self) -> Result<(), ChildError> {
+        let listener = self.fds.take_unix_listener(fds::LISTENER)?;
+        let sha256 = env::var(BUILD_VAR)
+            .ok()
+            .and_then(|hex| <[u8; 32]>::from_hex(hex).ok())
+            .ok_or(ChildError::Environment(BUILD_VAR))?;
+        let mut pages: Vec<(&str, &dyn MetricsRead)> =
+            vec![(self.process.name(), &self.metrics as &dyn MetricsRead)];
+        pages.extend(
+            self.pages
+                .iter()
+                .map(|(process, page)| (process.as_str(), page as &dyn MetricsRead)),
+        );
+        let served = crate::Served {
+            pages,
+            build: BuildInfo {
+                sha256,
+                label: &self.config.starter.build_label,
+            },
+        };
+        crate::serve_metrics(&listener, &served, &self.control, &SystemClock)?;
+        Ok(())
     }
 
     fn run_ingest_worker(mut self) -> Result<(), ChildError> {

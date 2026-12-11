@@ -91,6 +91,7 @@ pub enum Process {
     Verifier,
     Admin,
     Backup,
+    Metrics,
 }
 
 impl Label for Process {
@@ -108,6 +109,7 @@ impl Label for Process {
         "verifier",
         "admin",
         "backup",
+        "metrics",
     ];
 
     fn index(self) -> usize {
@@ -631,7 +633,7 @@ mod tests {
         );
         let out = String::from_utf8(out).unwrap();
         let samples: Vec<&str> = out.lines().filter(|line| !line.starts_with('#')).collect();
-        assert_eq!(samples.len(), 12 * (5 + 4 + 4 + 4));
+        assert_eq!(samples.len(), 13 * (5 + 4 + 4 + 4));
         assert!(samples.iter().all(|line| line.ends_with(" 0")));
         for line in [
             "taipe_starter_process_starts_total{process=\"ingest-front\"} 0",
@@ -642,6 +644,7 @@ mod tests {
             "taipe_starter_process_last_exit_failed{process=\"admin\",reason=\"signal\"} 0",
             "taipe_starter_memory_pressure_kills_total{process=\"query-key-holder\"} 0",
             "taipe_starter_chaos_injections_total{process=\"ingest-acl\",fault=\"squeeze\"} 0",
+            "taipe_starter_process_starts_total{process=\"metrics\"} 0",
         ] {
             assert!(samples.contains(&line), "{line}");
         }

@@ -173,6 +173,9 @@ pub struct Listen {
     /// The path of the backup socket, made as the admin socket is; unset
     /// for no backup server.
     pub backup: Option<PathBuf>,
+    /// The path of the metrics socket, made as the admin socket is; unset
+    /// for no metrics server.
+    pub metrics: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]

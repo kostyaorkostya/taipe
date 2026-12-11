@@ -3,6 +3,7 @@
 //! page, the Prometheus text that renders them, and the HTTP request a
 //! scraper asks for that text with.
 
+mod build;
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance;
 mod http;
@@ -13,6 +14,7 @@ pub mod table;
 
 use std::time::Duration;
 
+pub use build::BuildInfo;
 pub use http::{Asked, Scrape};
 pub use memory::MemoryMetrics;
 pub use page::{MetricsPage, ReadOnlyPage};

@@ -2,8 +2,9 @@
 //! records the state of its processes, and one for each process it runs.
 
 use std::collections::HashMap;
+use std::fs::File;
 use std::io;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 
 use taipe_metrics::table::{
     self, EXITS, EXITS_FAILED, INJECTIONS, LAST_EXIT_FAILED, PRESSURE_KILLS, RUNNING,
@@ -12,28 +13,58 @@ use taipe_metrics::table::{
 use taipe_metrics::{MetricsPage, MetricsWrite};
 
 use crate::chaos::Fault;
+use crate::child::fds;
 use crate::starter::Exit;
 use crate::{Process, Role};
 
 pub struct Pages {
     held: HashMap<Role, OwnedFd>,
+    /// Every page but the metrics server's own, reopened read-only for it,
+    /// when it runs.
+    read_only: Vec<(Role, OwnedFd)>,
     starter: MetricsPage,
 }
 
 impl Pages {
     /// Makes the starter's page, which it maps, and one for each of
-    /// `processes`.
+    /// `processes`, and when they include the metrics server, reopens every
+    /// other page read-only for it.
     ///
     /// # Errors
     ///
-    /// Returns the error of making a page or mapping the starter's.
+    /// Returns the error of making, reopening or mapping a page.
     pub fn create(processes: impl IntoIterator<Item = Process>) -> io::Result<Self> {
         let held: HashMap<Role, OwnedFd> = std::iter::once(Role::Starter)
             .chain(processes.into_iter().map(Role::Process))
             .map(|role| Ok((role, MetricsPage::create(&TABLE)?)))
             .collect::<io::Result<_>>()?;
+        let metrics = Role::Process(Process::Metrics);
+        let mut read_only = Vec::new();
+        if held.contains_key(&metrics) {
+            for (&role, fd) in &held {
+                if role != metrics {
+                    let path = format!("/proc/self/fd/{}", fd.as_raw_fd());
+                    read_only.push((role, OwnedFd::from(File::open(path)?)));
+                }
+            }
+            read_only.sort_by_key(|&(role, _)| role.name());
+        }
         let starter = MetricsPage::start(&held[&Role::Starter], &TABLE)?;
-        Ok(Self { held, starter })
+        Ok(Self {
+            held,
+            read_only,
+            starter,
+        })
+    }
+
+    /// Returns the pages the metrics server is handed read-only, each under
+    /// the name of the descriptor that tells it which process the page was
+    /// made for.
+    pub fn read_only(&self) -> Vec<(String, BorrowedFd<'_>)> {
+        self.read_only
+            .iter()
+            .map(|(role, fd)| (fds::page(role.name()), fd.as_fd()))
+            .collect()
     }
 
     /// Returns the page of `process`, one of those the pages were made for.
@@ -92,6 +123,7 @@ impl From<Process> for table::Process {
             Process::Verifier => Self::Verifier,
             Process::Admin => Self::Admin,
             Process::Backup => Self::Backup,
+            Process::Metrics => Self::Metrics,
         }
     }
 }
@@ -111,7 +143,7 @@ impl From<Fault> for table::Fault {
 mod tests {
     use strum::VariantArray;
     use taipe_metrics::table::ExitReason;
-    use taipe_metrics::{Label, MetricsRead};
+    use taipe_metrics::{Label, MetricsRead, ReadOnlyPage};
 
     use super::*;
 
@@ -144,6 +176,29 @@ mod tests {
         let roles: Vec<Role> = pages.held.keys().copied().collect();
         assert_eq!(roles.len(), 3);
         assert!(roles.contains(&Role::Starter));
+    }
+
+    #[test]
+    fn the_metrics_server_is_handed_every_other_page_read_only() {
+        let pages = Pages::create([Process::Indexer, Process::Metrics]).unwrap();
+        pages.spawned(Process::Indexer, jiff::Timestamp::UNIX_EPOCH);
+        let indexer = MetricsPage::start(pages.of(Process::Indexer), &TABLE).unwrap();
+        indexer.add(EXITS.at(table::Process::Verifier), 4);
+        let handed = pages.read_only();
+        let names: Vec<&str> = handed.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["metrics-indexer", "metrics-starter"]);
+        for (_, fd) in &handed {
+            assert!(MetricsPage::map(fd, &TABLE).is_err());
+        }
+        let read = |at: usize| ReadOnlyPage::map(handed[at].1, &TABLE).unwrap();
+        assert_eq!(read(0).counter(EXITS.at(table::Process::Verifier)), 4);
+        assert_eq!(read(1).counter(STARTS.at(table::Process::Indexer)), 1);
+        assert!(
+            Pages::create([Process::Indexer])
+                .unwrap()
+                .read_only()
+                .is_empty()
+        );
     }
 
     #[test]

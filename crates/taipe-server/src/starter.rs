@@ -44,7 +44,7 @@ use zeroize::Zeroizing;
 
 use crate::cgroup::{CgroupError, Cgroups, Controller};
 use crate::chaos::{Chaos, ChaosMode, Fault, Injection};
-use crate::child::{INCARNATION_VAR, RESTORE_VAR, SERVER_KEY_VAR, STARTER_VAR, fds};
+use crate::child::{BUILD_VAR, INCARNATION_VAR, RESTORE_VAR, SERVER_KEY_VAR, STARTER_VAR, fds};
 use crate::control::Control;
 use crate::metrics::Pages;
 use crate::pressure::Pressure;
@@ -57,9 +57,10 @@ const INGEST: &str = "ingest";
 const QUERY: &str = "query";
 const ADMIN: &str = "admin";
 const BACKUP: &str = "backup";
+const METRICS: &str = "metrics";
 /// Names of the sockets socket activation hands the starter, in the order
 /// systemfd passes them when it names none.
-pub const ACTIVATED: &[&str] = &[INGEST, QUERY, ADMIN, BACKUP];
+pub const ACTIVATED: &[&str] = &[INGEST, QUERY, ADMIN, BACKUP, METRICS];
 
 /// Time the processes get to stop beyond the fronts' drain timeout, before
 /// the starter kills those left.
@@ -187,6 +188,10 @@ struct Shared {
     admin: Option<(UnixListener, Option<PathBuf>)>,
     /// The backup socket, and its path if the starter bound it.
     backup: Option<(UnixListener, Option<PathBuf>)>,
+    /// The metrics socket, and its path if the starter bound it.
+    metrics: Option<(UnixListener, Option<PathBuf>)>,
+    /// The SHA-256 of the server's executable, for the metrics server.
+    executable: [u8; 32],
     incarnation: IncarnationId,
     /// The incarnation's temporary directories, to remove when it stops.
     temp: TempDirs,
@@ -210,9 +215,11 @@ enum Asked {
 impl Asked {
     fn of(process: Process) -> Self {
         match process {
-            Process::IngestFront | Process::QueryFront | Process::Admin | Process::Verifier => {
-                Self::AtOnce
-            }
+            Process::IngestFront
+            | Process::QueryFront
+            | Process::Admin
+            | Process::Verifier
+            | Process::Metrics => Self::AtOnce,
             Process::Backup => Self::AfterIngestFront,
             Process::Indexer => Self::Last,
             Process::IngestWorker
@@ -235,6 +242,7 @@ enum Kind {
     Indexer,
     Verifier,
     Admin,
+    Metrics,
 }
 
 impl Kind {
@@ -256,6 +264,7 @@ impl Kind {
             Process::Indexer => Self::Indexer,
             Process::Verifier => Self::Verifier,
             Process::Admin => Self::Admin,
+            Process::Metrics => Self::Metrics,
         }
     }
 }
@@ -348,7 +357,7 @@ impl Starter {
             warn!(%error, "cannot keep the processes off transparent huge pages");
         }
         config.validate()?;
-        Self::report_build(&config.starter.build_label)?;
+        let executable = Self::report_build(&config.starter.build_label)?;
         Self::check_mode(&config.data, mode)?;
         Trees::of(&config.data).create()?;
         if restore {
@@ -368,6 +377,7 @@ impl Starter {
         };
         let admin = unix_listener(&mut activated, ADMIN, config.listen.admin.as_deref())?;
         let backup = unix_listener(&mut activated, BACKUP, config.listen.backup.as_deref())?;
+        let metrics = unix_listener(&mut activated, METRICS, config.listen.metrics.as_deref())?;
         if restore {
             for (name, socket) in [(ADMIN, &admin), (BACKUP, &backup)] {
                 if socket.is_none() {
@@ -392,6 +402,8 @@ impl Starter {
             query,
             admin,
             backup,
+            metrics,
+            executable,
             incarnation,
             temp,
             mode,
@@ -429,12 +441,12 @@ impl Starter {
     }
 
     /// Reports the SHA-256 of the server's executable and the operator's
-    /// `label` as `build`.
-    fn report_build(label: &str) -> Result<(), StartError> {
+    /// `label` as `build`, and returns the SHA-256.
+    fn report_build(label: &str) -> Result<[u8; 32], StartError> {
         let executable =
             Self::digest(Path::new("/proc/self/exe")).map_err(StartError::Executable)?;
         info!(sha256 = hex::encode(executable), label, "build");
-        Ok(())
+        Ok(executable)
     }
 
     /// Returns the SHA-256 of the file at `path`.
@@ -641,10 +653,16 @@ impl Starter {
             restore = self.shared.mode == Mode::Restore,
             admin = self.shared.admin.is_some(),
             backup = self.shared.backup.is_some(),
+            metrics = self.shared.metrics.is_some(),
             "starting"
         );
         let ended = self.supervise();
-        for (name, socket) in [(ADMIN, &self.shared.admin), (BACKUP, &self.shared.backup)] {
+        let sockets = [
+            (ADMIN, &self.shared.admin),
+            (BACKUP, &self.shared.backup),
+            (METRICS, &self.shared.metrics),
+        ];
+        for (name, socket) in sockets {
             if let Some((_, Some(path))) = socket
                 && let Err(error) = fs::remove_file(path)
             {
@@ -1056,6 +1074,14 @@ impl Starter {
                             .push(self.spawn(Process::Admin, &[(fds::LISTENER, admin.as_fd())])?);
                     }
                 }
+                Kind::Metrics => {
+                    if let Some((metrics, _)) = &shared.metrics {
+                        let pages = self.pages.read_only();
+                        let mut named = vec![(fds::LISTENER, metrics.as_fd())];
+                        named.extend(pages.iter().map(|(name, fd)| (name.as_str(), *fd)));
+                        members.push(self.spawn(Process::Metrics, &named)?);
+                    }
+                }
             }
             Ok(())
         })();
@@ -1239,6 +1265,11 @@ impl Starter {
             command.env(SQLITE_TMPDIR_VAR, self.shared.temp.of_process(role));
         } else {
             command.env_remove(SQLITE_TMPDIR_VAR);
+        }
+        if role == Process::Metrics {
+            command.env(BUILD_VAR, hex::encode(self.shared.executable));
+        } else {
+            command.env_remove(BUILD_VAR);
         }
         if self.shared.mode == Mode::Restore {
             command.env(RESTORE_VAR, "1");
@@ -1554,6 +1585,7 @@ impl Shared {
             Process::Verifier => self.config.verifier.enabled,
             Process::Admin => self.admin.is_some(),
             Process::Backup => self.backup.is_some(),
+            Process::Metrics => self.metrics.is_some(),
         }
     }
 
@@ -1652,7 +1684,7 @@ fn address(listener: Option<&TcpListener>) -> String {
     }
 }
 
-/// Returns the Unix socket `name`, the admin or the backup socket: the one
+/// Returns the Unix socket `name`, the admin, backup or metrics socket: the one
 /// socket activation handed over, or else one bound at `configured`, and then
 /// its path, to remove once the server stops; `None` if neither gives one.
 fn unix_listener(
@@ -1968,6 +2000,7 @@ mod tests {
                 Kind::Verifier,
                 Kind::Admin,
                 Kind::Ingest,
+                Kind::Metrics,
             ]
         );
     }
@@ -1993,6 +2026,7 @@ mod tests {
                 (Process::Verifier, Asked::AtOnce),
                 (Process::Admin, Asked::AtOnce),
                 (Process::Backup, Asked::AfterIngestFront),
+                (Process::Metrics, Asked::AtOnce),
             ]
         );
     }

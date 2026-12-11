@@ -317,7 +317,7 @@ fn leashed_chaos_reports_what_it_would_inject_and_kills_nothing() {
         .filter(|line| line.starts_with("taipe_starter_chaos_injections_total{"))
         .map(str::to_owned)
         .collect();
-    assert_eq!(injections.len(), 12 * 4);
+    assert_eq!(injections.len(), Process::VARIANTS.len() * 4);
     assert!(
         injections.iter().all(|line| line.ends_with(" 0")),
         "{injections:?}"
@@ -1515,7 +1515,10 @@ fn no_process_dumps_core_or_can_raise_its_core_limit() {
     };
     server.reported("starting", 1);
     check("starter", server.starter.id());
-    for process in Process::VARIANTS.iter().filter(|&&p| p != Process::Backup) {
+    for process in Process::VARIANTS
+        .iter()
+        .filter(|&&p| !matches!(p, Process::Backup | Process::Metrics))
+    {
         let name = process.name();
         check(name, server.pid_of(name).cast_unsigned());
     }

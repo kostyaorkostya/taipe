@@ -85,6 +85,13 @@ impl Server {
         Self::launch_listening(data, "", &listen, extra, None, false)
     }
 
+    /// Starts the server as [`Self::start`] does, with a metrics server on
+    /// `metrics.sock` beside the admin socket.
+    pub fn start_with_metrics(data: &Path, extra: &str) -> Self {
+        let listen = format!("metrics = \"{}\"\n", data.join("metrics.sock").display());
+        Self::launch_listening(data, "", &listen, extra, None, false)
+    }
+
     /// Starts the server as [`Self::start_with_backup`] does, in restore
     /// mode.
     pub fn start_restoring(data: &Path, extra: &str) -> Self {

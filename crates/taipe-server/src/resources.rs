@@ -234,7 +234,8 @@ impl Process {
             | Self::QueryAcl
             | Self::IngestKeyHolder
             | Self::QueryKeyHolder
-            | Self::Admin => 0,
+            | Self::Admin
+            | Self::Metrics => 0,
         };
         let margin = (held / 10).max(Self::MIN_MARGIN);
         Self::IDLE_MEMORY
@@ -353,6 +354,7 @@ mod tests {
         assert_eq!(floor(Process::Indexer), floor_of(8 * MIB + MIB));
         assert_eq!(floor(Process::QueryWorker), floor_of(16 * MIB));
         assert_eq!(floor(Process::Admin), 32 * MIB);
+        assert_eq!(floor(Process::Metrics), 32 * MIB);
         assert_eq!(floor(Process::IngestKeyHolder), 32 * MIB);
         assert_eq!(floor(Process::QueryKeyHolder), 32 * MIB);
         let small = self::config("[ingest.front]\nmemory_budget = 4194304\nmax_connections = 16\n");
