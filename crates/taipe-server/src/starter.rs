@@ -1293,12 +1293,23 @@ impl Starter {
         })
     }
 
-    /// Kills `child`, a `process` spawned for a start that failed, waits for
-    /// it and records its exit.
+    /// Kills `child`, a `process` spawned for a start that failed, reaps it
+    /// and records its exit.
     fn end(&self, process: Process, child: &mut Child, oom_kills_at_spawn: u64) {
-        self.pages.end(process, child, || {
-            self.oom_kills(process) > oom_kills_at_spawn
-        });
+        if let Some(exit) =
+            Self::kill_and_reap(child, || self.oom_kills(process) > oom_kills_at_spawn)
+        {
+            self.pages.reaped(process, exit);
+        }
+    }
+
+    /// Kills `child`, which the starter spawned and has not reaped, and
+    /// returns how it ended once reaped, `oom_killed` telling whether the
+    /// out-of-memory killer killed it; `None` if it cannot be waited on.
+    fn kill_and_reap(child: &mut Child, oom_killed: impl FnOnce() -> bool) -> Option<Exit> {
+        let _ = child.kill();
+        let status = child.wait().ok()?;
+        Some(Exit::of(status, oom_killed))
     }
 
     fn confine(&self, role: Process, child: &Child) -> io::Result<()> {
@@ -2069,6 +2080,19 @@ mod tests {
             ));
         }
         assert!(matches!(open("b", &["missing"]), Err(StartError::Key(_))));
+    }
+
+    #[test]
+    fn a_child_killed_and_reaped_ended_by_its_signal_or_the_out_of_memory_killer() {
+        for (oom_killed, reason) in [(false, ExitReason::Signal), (true, ExitReason::Oom)] {
+            let mut child = Command::new("sleep").arg("600").spawn().unwrap();
+            let exit = Starter::kill_and_reap(&mut child, || oom_killed);
+            assert_eq!(exit, Some(Exit::Failed(reason)));
+            assert_eq!(
+                child.try_wait().unwrap().unwrap().signal(),
+                Some(Signal::KILL.as_raw())
+            );
+        }
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::process::ExitStatusExt;
-use std::process::{Child, ExitStatus};
+use std::process::ExitStatus;
 
 use rustix::process::Signal;
 use taipe_metrics::table::{
@@ -65,16 +65,6 @@ impl Pages {
                 .set(LAST_EXIT_FAILED.at((process, reason)), last);
         }
         self.starter.set(RUNNING.at(process), 0);
-    }
-
-    /// Kills `child`, a `process` the starter spawned and has not reaped,
-    /// waits for it and records its exit, `oom_killed` telling whether the
-    /// out-of-memory killer killed it.
-    pub fn end(&self, process: Process, child: &mut Child, oom_killed: impl FnOnce() -> bool) {
-        let _ = child.kill();
-        if let Ok(status) = child.wait() {
-            self.reaped(process, Exit::of(status, oom_killed));
-        }
     }
 
     /// Records that the starter killed `process` to relieve memory pressure.
@@ -151,7 +141,6 @@ impl From<Fault> for table::Fault {
 
 #[cfg(test)]
 mod tests {
-    use std::process::Command;
 
     use strum::VariantArray;
     use taipe_metrics::{Label, MetricsRead};
@@ -292,24 +281,6 @@ mod tests {
             (3, [1, 0, 1, 0], [0; 4], 0)
         );
         assert_eq!(exits(&pages, Process::Indexer), (0, [0; 4], [0; 4], 0));
-    }
-
-    #[test]
-    fn ending_a_spawned_child_kills_it_and_counts_its_exit() {
-        let pages = Pages::create([]).unwrap();
-        for (oom_killed, reason) in [(false, ExitReason::Signal), (true, ExitReason::Oom)] {
-            let mut child = Command::new("sleep").arg("600").spawn().unwrap();
-            pages.spawned(Process::Backup, jiff::Timestamp::UNIX_EPOCH);
-            pages.end(Process::Backup, &mut child, || oom_killed);
-            assert_eq!(
-                child.try_wait().unwrap().unwrap().signal(),
-                Some(Signal::KILL.as_raw())
-            );
-            let (_, _, last, running) = exits(&pages, Process::Backup);
-            assert_eq!(running, 0);
-            assert_eq!(last, Exit::REASONS.map(|each| u64::from(each == reason)));
-        }
-        assert_eq!(exits(&pages, Process::Backup).0, 2);
     }
 
     #[test]
