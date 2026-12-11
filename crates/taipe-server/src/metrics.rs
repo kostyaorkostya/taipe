@@ -4,17 +4,15 @@
 use std::collections::HashMap;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::os::unix::process::ExitStatusExt;
-use std::process::ExitStatus;
 
-use rustix::process::Signal;
 use taipe_metrics::table::{
-    self, EXITS, EXITS_FAILED, ExitReason, INJECTIONS, LAST_EXIT_FAILED, PRESSURE_KILLS, RUNNING,
+    self, EXITS, EXITS_FAILED, INJECTIONS, LAST_EXIT_FAILED, PRESSURE_KILLS, RUNNING,
     START_TIMESTAMP, STARTS, TABLE,
 };
 use taipe_metrics::{MetricsPage, MetricsWrite};
 
 use crate::chaos::Fault;
+use crate::starter::Exit;
 use crate::{Process, Role};
 
 pub struct Pages {
@@ -79,36 +77,6 @@ impl Pages {
     }
 }
 
-/// How a process the starter reaped ended.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Exit {
-    Success,
-    Failed(ExitReason),
-}
-
-impl Exit {
-    const REASONS: [ExitReason; 4] = [
-        ExitReason::Code,
-        ExitReason::Sandbox,
-        ExitReason::Oom,
-        ExitReason::Signal,
-    ];
-
-    /// Returns how a process that ended with `status` ended, `oom_killed`
-    /// telling, for a `SIGKILL`, whether the out-of-memory killer killed it.
-    pub fn of(status: ExitStatus, oom_killed: impl FnOnce() -> bool) -> Self {
-        if status.success() {
-            return Self::Success;
-        }
-        Self::Failed(match status.signal() {
-            None => ExitReason::Code,
-            Some(signal) if signal == Signal::SYS.as_raw() => ExitReason::Sandbox,
-            Some(signal) if signal == Signal::KILL.as_raw() && oom_killed() => ExitReason::Oom,
-            Some(_) => ExitReason::Signal,
-        })
-    }
-}
-
 impl From<Process> for table::Process {
     fn from(process: Process) -> Self {
         match process {
@@ -141,23 +109,11 @@ impl From<Fault> for table::Fault {
 
 #[cfg(test)]
 mod tests {
-
     use strum::VariantArray;
+    use taipe_metrics::table::ExitReason;
     use taipe_metrics::{Label, MetricsRead};
 
     use super::*;
-
-    fn status(raw: i32) -> ExitStatus {
-        ExitStatus::from_raw(raw)
-    }
-
-    fn code(code: i32) -> ExitStatus {
-        status(code << 8)
-    }
-
-    fn killed_by(signal: Signal) -> ExitStatus {
-        status(signal.as_raw())
-    }
 
     /// Returns the counts of exits, each reason's failed exits, each reason's
     /// last exit gauge and the running gauge the starter's page holds for
@@ -210,29 +166,6 @@ mod tests {
                 assert!(roles.contains(owner), "{}: {owner}", metric.name);
             }
         }
-    }
-
-    #[test]
-    fn an_exit_fails_by_its_code_or_its_signal() {
-        let unasked = || panic!("asked about the out-of-memory killer");
-        assert_eq!(Exit::of(code(0), unasked), Exit::Success);
-        assert_eq!(Exit::of(code(1), unasked), Exit::Failed(ExitReason::Code));
-        assert_eq!(
-            Exit::of(killed_by(Signal::SYS), unasked),
-            Exit::Failed(ExitReason::Sandbox)
-        );
-        assert_eq!(
-            Exit::of(killed_by(Signal::SEGV), unasked),
-            Exit::Failed(ExitReason::Signal)
-        );
-        assert_eq!(
-            Exit::of(killed_by(Signal::KILL), || true),
-            Exit::Failed(ExitReason::Oom)
-        );
-        assert_eq!(
-            Exit::of(killed_by(Signal::KILL), || false),
-            Exit::Failed(ExitReason::Signal)
-        );
     }
 
     #[test]

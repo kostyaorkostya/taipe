@@ -46,7 +46,7 @@ use crate::cgroup::{CgroupError, Cgroups, Controller};
 use crate::chaos::{Chaos, ChaosMode, Fault, Injection};
 use crate::child::{INCARNATION_VAR, RESTORE_VAR, SERVER_KEY_VAR, STARTER_VAR, fds};
 use crate::control::Control;
-use crate::metrics::{Exit, Pages};
+use crate::metrics::Pages;
 use crate::pressure::Pressure;
 use crate::resources::{Limits, ResourcesError};
 use crate::temp::TempDirs;
@@ -1400,6 +1400,36 @@ impl Starter {
     }
 }
 
+/// How a process the starter reaped ended.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Exit {
+    Success,
+    Failed(ExitReason),
+}
+
+impl Exit {
+    pub(crate) const REASONS: [ExitReason; 4] = [
+        ExitReason::Code,
+        ExitReason::Sandbox,
+        ExitReason::Oom,
+        ExitReason::Signal,
+    ];
+
+    /// Returns how a process that ended with `status` ended, `oom_killed`
+    /// telling, for a `SIGKILL`, whether the out-of-memory killer killed it.
+    fn of(status: ExitStatus, oom_killed: impl FnOnce() -> bool) -> Self {
+        if status.success() {
+            return Self::Success;
+        }
+        Self::Failed(match status.signal() {
+            None => ExitReason::Code,
+            Some(signal) if signal == Signal::SYS.as_raw() => ExitReason::Sandbox,
+            Some(signal) if signal == Signal::KILL.as_raw() && oom_killed() => ExitReason::Oom,
+            Some(_) => ExitReason::Signal,
+        })
+    }
+}
+
 impl Group {
     /// First ceiling of the group's restart backoff.
     const RESTART_FIRST: Duration = Duration::from_secs(1);
@@ -2080,6 +2110,41 @@ mod tests {
             ));
         }
         assert!(matches!(open("b", &["missing"]), Err(StartError::Key(_))));
+    }
+
+    fn status(raw: i32) -> ExitStatus {
+        ExitStatus::from_raw(raw)
+    }
+
+    fn code(code: i32) -> ExitStatus {
+        status(code << 8)
+    }
+
+    fn killed_by(signal: Signal) -> ExitStatus {
+        status(signal.as_raw())
+    }
+
+    #[test]
+    fn an_exit_fails_by_its_code_or_its_signal() {
+        let unasked = || panic!("asked about the out-of-memory killer");
+        assert_eq!(Exit::of(code(0), unasked), Exit::Success);
+        assert_eq!(Exit::of(code(1), unasked), Exit::Failed(ExitReason::Code));
+        assert_eq!(
+            Exit::of(killed_by(Signal::SYS), unasked),
+            Exit::Failed(ExitReason::Sandbox)
+        );
+        assert_eq!(
+            Exit::of(killed_by(Signal::SEGV), unasked),
+            Exit::Failed(ExitReason::Signal)
+        );
+        assert_eq!(
+            Exit::of(killed_by(Signal::KILL), || true),
+            Exit::Failed(ExitReason::Oom)
+        );
+        assert_eq!(
+            Exit::of(killed_by(Signal::KILL), || false),
+            Exit::Failed(ExitReason::Signal)
+        );
     }
 
     #[test]
