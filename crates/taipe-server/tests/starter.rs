@@ -2050,6 +2050,74 @@ fn a_process_keeps_its_page_across_restarts_and_zeroes_its_gauges_as_it_takes_it
     assert_eq!((reader.counter(counter), reader.gauge(gauge)), (5, 0));
 }
 
+/// Returns the path through which the starter's descriptor of its own
+/// metrics page opens, once it has spawned `roles`: of the starter's memfds
+/// of a page's size, the one it handed none of them.
+fn starter_page(server: &Server, roles: &[&str]) -> String {
+    server.reported("spawned", roles.len());
+    let handed: BTreeSet<String> = roles.iter().map(|role| page_of(server, role)).collect();
+    let fds = format!("/proc/{}/fd", server.starter.id());
+    let pages: Vec<String> = std::fs::read_dir(&fds)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            std::fs::read_link(path)
+                .is_ok_and(|target| target.to_string_lossy().starts_with("/memfd:taipe-table"))
+                && std::fs::metadata(path)
+                    .is_ok_and(|page| page.len() == (TABLE.slots() * 8) as u64)
+        })
+        .map(|path| path.display().to_string())
+        .filter(|path| !handed.contains(path))
+        .collect();
+    assert_eq!(pages.len(), 1, "{pages:?}");
+    pages[0].clone()
+}
+
+#[test]
+fn the_starters_page_shows_each_start_and_exit_of_a_process() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    let before = jiff::Timestamp::now().as_second();
+    let server = Server::start(dir.path(), "");
+    let roles: Vec<&str> = HANDED
+        .iter()
+        .map(|&(role, _)| role)
+        .filter(|&role| role != "backup")
+        .collect();
+    let page = ReadOnlyPage::map(
+        std::fs::File::open(starter_page(&server, &roles)).unwrap(),
+        &TABLE,
+    )
+    .unwrap();
+    sandboxed(&server, "indexer", 1);
+    signal(server.pid_of("indexer"), Signal::KILL);
+    sandboxed(&server, "indexer", 2);
+    let after = jiff::Timestamp::now().as_second();
+
+    let indexer = table::Process::Indexer;
+    assert_eq!(page.counter(table::STARTS.at(indexer)), 2);
+    assert_eq!(page.gauge(table::RUNNING.at(indexer)), 1);
+    let started = page.gauge(table::START_TIMESTAMP.at(indexer));
+    assert!((before..=after).contains(&i64::try_from(started).unwrap()));
+    assert_eq!(page.counter(table::EXITS.at(indexer)), 1);
+    let reasons = [
+        table::ExitReason::Code,
+        table::ExitReason::Sandbox,
+        table::ExitReason::Oom,
+        table::ExitReason::Signal,
+    ];
+    let failed = reasons.map(|reason| page.counter(table::EXITS_FAILED.at((indexer, reason))));
+    let last = reasons.map(|reason| page.gauge(table::LAST_EXIT_FAILED.at((indexer, reason))));
+    assert_eq!((failed, last), ([0, 0, 0, 1], [0, 0, 0, 1]));
+
+    let admin = table::Process::Admin;
+    assert_eq!(page.counter(table::STARTS.at(admin)), 1);
+    assert_eq!(page.gauge(table::RUNNING.at(admin)), 1);
+    assert_eq!(page.counter(table::EXITS.at(admin)), 0);
+    let backup = table::Process::Backup;
+    assert_eq!(page.counter(table::STARTS.at(backup)), 0);
+}
+
 #[test]
 fn without_a_backup_socket_the_ingest_worker_has_no_backup_channel() {
     let dir = TempDir::new().unwrap();

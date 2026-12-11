@@ -30,6 +30,7 @@ use taipe_core::clock::Clock;
 use taipe_core::log::StorageError;
 use taipe_ipc::{CANCEL_SLOTS, IncarnationId};
 use taipe_log::report_failure;
+use taipe_metrics::table::ExitReason;
 use taipe_roles::Mode;
 use taipe_roles::indexer::Suspect;
 use taipe_sqlite::{Trees, is_restoring, mark_restoring};
@@ -44,7 +45,7 @@ use crate::cgroup::{CgroupError, Cgroups, Controller};
 use crate::chaos::{Chaos, ChaosMode, Fault, Injection};
 use crate::child::{INCARNATION_VAR, RESTORE_VAR, SERVER_KEY_VAR, STARTER_VAR, fds};
 use crate::control::Control;
-use crate::metrics::Pages;
+use crate::metrics::{Exit, Pages};
 use crate::pressure::Pressure;
 use crate::resources::{Limits, ResourcesError};
 use crate::temp::TempDirs;
@@ -602,6 +603,7 @@ impl Starter {
             }
         }
         if killed {
+            self.pages.pressed(process);
             self.pressed_at = Some(self.clock.now());
         }
     }
@@ -794,6 +796,7 @@ impl Starter {
             warn!(role, fault = fault.name(), %error, "cannot inject the fault");
             return;
         }
+        self.pages.injected(process, fault);
         if process == Process::Indexer {
             self.watchdog.injected();
         }
@@ -903,25 +906,28 @@ impl Starter {
         let pid = member.child.id();
         let (process, at_spawn) = (member.role, member.oom_kills_at_spawn);
         let injected = self.groups[g].injected;
-        if status.success() {
-            info!(role, pid, "exited");
-        } else if status.signal() == Some(Signal::SYS.as_raw()) {
-            error!(
+        let exit = Exit::of(status, || self.oom_kills(process) > at_spawn);
+        self.pages.reaped(process, exit);
+        match exit {
+            Exit::Success => info!(role, pid, "exited"),
+            Exit::Failed(ExitReason::Sandbox) => error!(
                 role,
                 pid, "killed for a system call its sandbox does not allow; the kernel log names it"
-            );
-        } else if status.signal() == Some(Signal::KILL.as_raw())
-            && self.oom_kills(process) > at_spawn
-        {
-            error!(role, pid, "killed by the out-of-memory killer");
-        } else if let Some(signal) = status.signal() {
-            if injected && signal == Signal::KILL.as_raw() {
-                info!(role, pid, signal, injected, "killed by a signal");
-            } else {
-                warn!(role, pid, signal, "killed by a signal");
+            ),
+            Exit::Failed(ExitReason::Oom) => {
+                error!(role, pid, "killed by the out-of-memory killer");
             }
-        } else {
-            warn!(role, pid, code = status.code(), "exited with a failure");
+            Exit::Failed(ExitReason::Signal) => {
+                let signal = status.signal();
+                if injected && signal == Some(Signal::KILL.as_raw()) {
+                    info!(role, pid, signal, injected, "killed by a signal");
+                } else {
+                    warn!(role, pid, signal, "killed by a signal");
+                }
+            }
+            Exit::Failed(ExitReason::Code) => {
+                warn!(role, pid, code = status.code(), "exited with a failure");
+            }
         }
         if self.stopping {
             self.stop_those_waiting();
@@ -1029,8 +1035,7 @@ impl Starter {
         })();
         if let Err(error) = started {
             for member in &mut members {
-                member.kill();
-                let _ = member.child.wait();
+                self.end(member.role, &mut member.child, member.oom_kills_at_spawn);
             }
             return Err(error);
         }
@@ -1238,14 +1243,14 @@ impl Starter {
             }
         }
         let mut child = spawned?;
+        self.pages.spawned(role, self.clock.wall());
         let pidfd = restored
             .and_then(|()| Ok(pidfd_open(Pid::from_child(&child), PidfdFlags::empty())?))
             .and_then(|pidfd| self.confine(role, &child).map(|()| pidfd));
         let pidfd = match pidfd {
             Ok(pidfd) => pidfd,
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                self.end(role, &mut child, oom_kills_at_spawn);
                 return Err(error);
             }
         };
@@ -1260,6 +1265,14 @@ impl Starter {
             asked: false,
             oom_kills_at_spawn,
         })
+    }
+
+    /// Kills `child`, a `process` spawned for a start that failed, waits for
+    /// it and records its exit.
+    fn end(&self, process: Process, child: &mut Child, oom_kills_at_spawn: u64) {
+        self.pages.end(process, child, || {
+            self.oom_kills(process) > oom_kills_at_spawn
+        });
     }
 
     fn confine(&self, role: Process, child: &Child) -> io::Result<()> {
