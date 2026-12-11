@@ -955,8 +955,8 @@ metrics into a metrics page
 - A reader takes a metric only from the pages of the processes the table
   names as its owners, and knows each page by the process the starter
   made it for. So a process's page changes only the values of the metrics
-  it owns, and the page of one that owns none, as the verifier, changes
-  nothing a reader takes.
+  it owns, and the page of one that owns none, as the verifier today,
+  changes nothing a reader takes.
 - Where Landlock holds a process, it can write no page but its own. Where
   the kernel lacks it, a process allowed to open files can reopen any
   page writable through `/proc/<pid>/fd`, the starter's included

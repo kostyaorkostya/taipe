@@ -51,8 +51,9 @@ and reads a page.
   nothing else from its page. Their values reach every reader of the
   metrics socket, so a compromised process can send whatever it holds, log
   text for the indexer and the workers, to whoever reads the metrics, in
-  at most 8 bytes per slot of those metrics per scrape. The verifier owns
-  no metric and records into none of its own. Counters a process forged
+  at most 8 bytes per slot of those metrics per scrape. A process that
+  owns no metric, as the verifier does today, has a page but sends
+  nothing through it. Counters a process forged
   outlive its restarts until the incarnation ends.
 - Every process, the verifier included, can still choose when and how it
   exits, and so what the starter's rows say about it and about the
