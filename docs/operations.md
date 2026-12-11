@@ -416,7 +416,8 @@ text or a query's terms. Keeping reports off the disk is the journal's
 configuration (`Storage=volatile`, or a `LogNamespace=` of its own).
 
 The starter reports `build` as it starts, with the SHA-256 of the
-server's executable and `starter.build_label`.
+server's executable and `starter.build_label`, and does not start if it
+cannot read its executable.
 
 Events an operator acts on:
 
