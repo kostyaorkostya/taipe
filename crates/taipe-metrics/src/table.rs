@@ -56,6 +56,101 @@ macro_rules! table {
 
 table! {
     pub static TABLE;
+    pub STARTS: counter<Process> "taipe_starter_process_starts_total" ["starter"]
+        "Times the starter spawned the process.";
+    pub START_TIMESTAMP: gauge<Process> "taipe_starter_process_start_timestamp_seconds" ["starter"]
+        "Wall-clock time of the process's last spawn, in whole seconds since the Unix epoch.";
+    pub RUNNING: gauge<Process> "taipe_starter_process_running" ["starter"]
+        "1 from the process's spawn until the starter reaps it, else 0.";
+    pub EXITS: counter<Process> "taipe_starter_process_exits_total" ["starter"]
+        "Exits of the process the starter reaped.";
+    pub EXITS_FAILED: counter<(Process, ExitReason)>
+        "taipe_starter_process_exits_failed_total" ["starter"]
+        "Exits of the process the starter reaped that failed, by reason.";
+    pub LAST_EXIT_FAILED: gauge<(Process, ExitReason)>
+        "taipe_starter_process_last_exit_failed" ["starter"]
+        "1 for the reason the process's last reaped exit failed with; 0 for every reason if it succeeded or none was reaped.";
+    pub PRESSURE_KILLS: counter<Process> "taipe_starter_memory_pressure_kills_total" ["starter"]
+        "Times the starter killed the process to relieve memory pressure.";
+    pub INJECTIONS: counter<(Process, Fault)> "taipe_starter_chaos_injections_total" ["starter"]
+        "Faults the starter injected into the process, by fault; not those chaos only reports when leashed.";
+}
+
+/// A process the starter runs, as the starter's metrics label it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Process {
+    IngestFront,
+    IngestWorker,
+    IngestAcl,
+    QueryFront,
+    QueryWorker,
+    QueryAcl,
+    IngestKeyHolder,
+    QueryKeyHolder,
+    Indexer,
+    Verifier,
+    Admin,
+    Backup,
+}
+
+impl Label for Process {
+    const NAME: &'static str = "process";
+    const VALUES: &'static [&'static str] = &[
+        "ingest-front",
+        "ingest-worker",
+        "ingest-acl",
+        "query-front",
+        "query-worker",
+        "query-acl",
+        "ingest-key-holder",
+        "query-key-holder",
+        "indexer",
+        "verifier",
+        "admin",
+        "backup",
+    ];
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// Why an exit failed: it exited with a nonzero code, or was killed for a
+/// system call outside its filter, by the out-of-memory killer, or by
+/// another signal.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ExitReason {
+    Code,
+    Sandbox,
+    Oom,
+    Signal,
+}
+
+impl Label for ExitReason {
+    const NAME: &'static str = "reason";
+    const VALUES: &'static [&'static str] = &["code", "sandbox", "oom", "signal"];
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// A fault chaos injects.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Fault {
+    Kill,
+    Stop,
+    Slow,
+    Squeeze,
+}
+
+impl Label for Fault {
+    const NAME: &'static str = "fault";
+    const VALUES: &'static [&'static str] = &["kill", "stop", "slow", "squeeze"];
+
+    fn index(self) -> usize {
+        self as usize
+    }
 }
 
 /// Every metric of a build, each with the slots it takes in a metrics page.
@@ -522,6 +617,34 @@ mod tests {
     #[test]
     fn the_server_table_holds() {
         check(&TABLE);
+    }
+
+    #[test]
+    fn the_starters_page_renders_every_process_at_zero_and_no_other_page_its_rows() {
+        let mut out = Vec::new();
+        TABLE.render(
+            &[
+                ("starter", &crate::MemoryMetrics::new()),
+                ("indexer", &crate::MemoryMetrics::new()),
+            ],
+            &mut out,
+        );
+        let out = String::from_utf8(out).unwrap();
+        let samples: Vec<&str> = out.lines().filter(|line| !line.starts_with('#')).collect();
+        assert_eq!(samples.len(), 12 * (5 + 4 + 4 + 4));
+        assert!(samples.iter().all(|line| line.ends_with(" 0")));
+        for line in [
+            "taipe_starter_process_starts_total{process=\"ingest-front\"} 0",
+            "taipe_starter_process_start_timestamp_seconds{process=\"backup\"} 0",
+            "taipe_starter_process_running{process=\"indexer\"} 0",
+            "taipe_starter_process_exits_total{process=\"verifier\"} 0",
+            "taipe_starter_process_exits_failed_total{process=\"query-worker\",reason=\"oom\"} 0",
+            "taipe_starter_process_last_exit_failed{process=\"admin\",reason=\"signal\"} 0",
+            "taipe_starter_memory_pressure_kills_total{process=\"query-key-holder\"} 0",
+            "taipe_starter_chaos_injections_total{process=\"ingest-acl\",fault=\"squeeze\"} 0",
+        ] {
+            assert!(samples.contains(&line), "{line}");
+        }
     }
 
     #[test]
