@@ -50,7 +50,17 @@ fuzz_target!(|data: &[u8]| {
     );
     match asked {
         None => assert!(stream.len() < Scrape::MAX_HEAD),
-        Some(Asked::Metrics) => check_response(&Scrape::metrics(stream)),
-        Some(Asked::Refused(refused)) => check_response(refused.response()),
+        Some(asked) => {
+            let mut rendered = false;
+            check_response(&asked.response(|out| {
+                rendered = true;
+                out.extend_from_slice(stream);
+            }));
+            assert_eq!(
+                rendered,
+                asked == Asked::Metrics,
+                "only the metrics are rendered"
+            );
+        }
     }
 });

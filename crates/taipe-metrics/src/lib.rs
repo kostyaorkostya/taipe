@@ -13,7 +13,7 @@ pub mod table;
 
 use std::time::Duration;
 
-pub use http::{Asked, Refused, Scrape};
+pub use http::{Asked, Scrape};
 pub use memory::MemoryMetrics;
 pub use page::{MetricsPage, ReadOnlyPage};
 pub use table::{Buckets, Counter, Gauge, Histogram, Kind, Label, Labels, Metric, Table, Unit};

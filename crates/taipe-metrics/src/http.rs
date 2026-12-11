@@ -5,19 +5,17 @@ pub struct Scrape {
     head: Vec<u8>,
 }
 
-/// What a scrape asked for, once its head is read or refused.
+/// What a scrape's request comes to once its head is whole, or can be read
+/// no further.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Asked {
-    /// `GET /metrics`, answered by [`Scrape::metrics`].
+    /// `GET /metrics`.
     Metrics,
-    Refused(Refused),
-}
-
-/// A request answered with an error.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Refused {
+    /// A path other than `/metrics`.
     NotFound,
+    /// A method other than `GET` on `/metrics`.
     MethodNotAllowed,
+    /// A head httparse refuses.
     Malformed,
     /// A head longer than [`Scrape::MAX_HEAD`], or with more than
     /// [`Scrape::MAX_HEADERS`] header fields, that httparse has not refused
@@ -30,7 +28,7 @@ impl Scrape {
     pub const MAX_HEADERS: usize = 32;
     const PATH: &str = "/metrics";
 
-    /// Reads the next bytes of the request, and returns what it asked for
+    /// Reads the next bytes of the request, and returns what it comes to
     /// once its head is whole, too long or malformed. Bytes past the head are
     /// ignored, and so is a push after an answer, which returns it again.
     pub fn push(&mut self, bytes: &[u8]) -> Option<Asked> {
@@ -38,47 +36,44 @@ impl Scrape {
         self.head.extend_from_slice(&bytes[..bytes.len().min(room)]);
         let mut headers = [httparse::EMPTY_HEADER; Self::MAX_HEADERS];
         let mut request = httparse::Request::new(&mut headers);
-        let refused = match request.parse(&self.head) {
-            Ok(httparse::Status::Complete(_)) => {
-                return Some(if request.path != Some(Self::PATH) {
-                    Asked::Refused(Refused::NotFound)
-                } else if request.method != Some("GET") {
-                    Asked::Refused(Refused::MethodNotAllowed)
-                } else {
-                    Asked::Metrics
-                });
-            }
-            Ok(httparse::Status::Partial) if self.head.len() < Self::MAX_HEAD => return None,
+        match request.parse(&self.head) {
+            Ok(httparse::Status::Complete(_)) => Some(if request.path != Some(Self::PATH) {
+                Asked::NotFound
+            } else if request.method != Some("GET") {
+                Asked::MethodNotAllowed
+            } else {
+                Asked::Metrics
+            }),
+            Ok(httparse::Status::Partial) if self.head.len() < Self::MAX_HEAD => None,
             Ok(httparse::Status::Partial) | Err(httparse::Error::TooManyHeaders) => {
-                Refused::TooLarge
+                Some(Asked::TooLarge)
             }
-            Err(_) => Refused::Malformed,
-        };
-        Some(Asked::Refused(refused))
-    }
-
-    /// Returns the answer to `GET /metrics` whose body is `text`, the
-    /// metrics rendered in the Prometheus text format.
-    #[must_use]
-    pub fn metrics(text: &[u8]) -> Vec<u8> {
-        let mut out = format!(
-            "HTTP/1.1 200 OK\r\n\
-             Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n\
-             Content-Length: {}\r\n\
-             Connection: close\r\n\r\n",
-            text.len()
-        )
-        .into_bytes();
-        out.extend_from_slice(text);
-        out
+            Err(_) => Some(Asked::Malformed),
+        }
     }
 }
 
-impl Refused {
-    /// Returns the whole answer to send.
+impl Asked {
+    /// Returns the whole response, whose body for [`Asked::Metrics`] is what
+    /// `render` appends: the metrics in the Prometheus text format. `render`
+    /// runs for no other answer.
     #[must_use]
-    pub fn response(self) -> &'static [u8] {
-        match self {
+    pub fn response(self, render: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+        let fixed: &[u8] = match self {
+            Self::Metrics => {
+                let mut text = Vec::new();
+                render(&mut text);
+                let mut out = format!(
+                    "HTTP/1.1 200 OK\r\n\
+                     Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n\
+                     Content-Length: {}\r\n\
+                     Connection: close\r\n\r\n",
+                    text.len()
+                )
+                .into_bytes();
+                out.append(&mut text);
+                return out;
+            }
             Self::NotFound => {
                 b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             }
@@ -91,15 +86,20 @@ impl Refused {
             Self::TooLarge => {
                 b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             }
-        }
+        };
+        fixed.to_vec()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Asked, Refused, Scrape};
+    use super::{Asked, Scrape};
 
     const GOOD: &[u8] = b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nUser-Agent: vmagent\r\nAccept: text/plain;version=0.0.4\r\n\r\n";
+
+    fn fixed_response(asked: Asked) -> Vec<u8> {
+        asked.response(|_| panic!("only the metrics are rendered"))
+    }
 
     fn asked(request: &[u8]) -> Option<Asked> {
         Scrape::default().push(request)
@@ -117,7 +117,7 @@ mod tests {
     #[test]
     fn the_metrics_answer_carries_the_text_whole() {
         assert_eq!(
-            Scrape::metrics(b"a 1\n"),
+            Asked::Metrics.response(|out| out.extend_from_slice(b"a 1\n")),
             b"HTTP/1.1 200 OK\r\n\
               Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n\
               Content-Length: 4\r\n\
@@ -156,12 +156,12 @@ mod tests {
             let request = format!("{method} /metrics HTTP/1.1\r\n\r\n");
             assert_eq!(
                 asked(request.as_bytes()),
-                Some(Asked::Refused(Refused::MethodNotAllowed)),
+                Some(Asked::MethodNotAllowed),
                 "{method}"
             );
         }
         assert_eq!(
-            Refused::MethodNotAllowed.response(),
+            fixed_response(Asked::MethodNotAllowed),
             b"HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         );
     }
@@ -177,12 +177,12 @@ mod tests {
         ] {
             assert_eq!(
                 asked(request.as_bytes()),
-                Some(Asked::Refused(Refused::NotFound)),
+                Some(Asked::NotFound),
                 "{request:?}"
             );
         }
         assert_eq!(
-            Refused::NotFound.response(),
+            fixed_response(Asked::NotFound),
             b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         );
     }
@@ -196,14 +196,10 @@ mod tests {
             b"GET /metrics HTTP/1.1\r\nHost localhost\r\n\r\n",
             b"\x00\x01\x02",
         ] {
-            assert_eq!(
-                asked(request),
-                Some(Asked::Refused(Refused::Malformed)),
-                "{request:?}"
-            );
+            assert_eq!(asked(request), Some(Asked::Malformed), "{request:?}");
         }
         assert_eq!(
-            Refused::Malformed.response(),
+            fixed_response(Asked::Malformed),
             b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         );
     }
@@ -221,13 +217,10 @@ mod tests {
         let mut long = line.to_vec();
         long.resize(Scrape::MAX_HEAD - 1, b'a');
         assert_eq!(scrape.push(&long), None);
-        assert_eq!(
-            scrape.push(b"a\r\n\r\n"),
-            Some(Asked::Refused(Refused::TooLarge))
-        );
+        assert_eq!(scrape.push(b"a\r\n\r\n"), Some(Asked::TooLarge));
         assert_eq!(scrape.head.len(), Scrape::MAX_HEAD);
         assert_eq!(
-            Refused::TooLarge.response(),
+            fixed_response(Asked::TooLarge),
             b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         );
     }
@@ -243,9 +236,6 @@ mod tests {
             asked(&request)
         };
         assert_eq!(fields(Scrape::MAX_HEADERS), Some(Asked::Metrics));
-        assert_eq!(
-            fields(Scrape::MAX_HEADERS + 1),
-            Some(Asked::Refused(Refused::TooLarge))
-        );
+        assert_eq!(fields(Scrape::MAX_HEADERS + 1), Some(Asked::TooLarge));
     }
 }
