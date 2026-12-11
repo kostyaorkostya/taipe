@@ -2655,6 +2655,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "sha2",
  "strum",
  "taipe",
  "taipe-backup",

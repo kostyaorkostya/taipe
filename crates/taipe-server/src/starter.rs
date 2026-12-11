@@ -3,7 +3,7 @@
 
 use std::env;
 use std::fs::{self, File};
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::iter;
 use std::net::TcpListener;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -25,6 +25,7 @@ use rustix::process::{
 };
 use rustix::system::sysinfo;
 use rustix::thread::disable_transparent_huge_pages;
+use sha2::{Digest as _, Sha256};
 use strum::{IntoStaticStr, VariantArray};
 use taipe_core::clock::Clock;
 use taipe_core::log::StorageError;
@@ -124,6 +125,8 @@ pub enum StartError {
     Resources(#[from] ResourcesError),
     #[error(transparent)]
     Storage(#[from] StorageError),
+    #[error("cannot read the server's executable: {0}")]
+    Executable(io::Error),
     #[error(transparent)]
     Io(#[from] io::Error),
 }
@@ -345,6 +348,7 @@ impl Starter {
             warn!(%error, "cannot keep the processes off transparent huge pages");
         }
         config.validate()?;
+        Self::report_build(&config.starter.build_label)?;
         Self::check_mode(&config.data, mode)?;
         Trees::of(&config.data).create()?;
         if restore {
@@ -422,6 +426,28 @@ impl Starter {
             random,
             clock,
         })
+    }
+
+    /// Reports the SHA-256 of the executable the starter runs, and every
+    /// process with it, beside the operator's `label`.
+    fn report_build(label: &str) -> Result<(), StartError> {
+        let executable =
+            Self::digest(Path::new("/proc/self/exe")).map_err(StartError::Executable)?;
+        info!(sha256 = hex::encode(executable), label, "build");
+        Ok(())
+    }
+
+    /// Returns the SHA-256 of the file at `path`.
+    fn digest(path: &Path) -> io::Result<[u8; 32]> {
+        let mut file = File::open(path)?;
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0; 1 << 16];
+        loop {
+            match file.read(&mut buffer)? {
+                0 => return Ok(hasher.finalize().into()),
+                read => hasher.update(&buffer[..read]),
+            }
+        }
     }
 
     /// Refuses restore mode unless `data` is missing or empty, and any other
@@ -2043,6 +2069,24 @@ mod tests {
             ));
         }
         assert!(matches!(open("b", &["missing"]), Err(StartError::Key(_))));
+    }
+
+    #[test]
+    fn a_files_digest_is_its_sha256() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("executable");
+        fs::write(&path, b"abc").unwrap();
+        assert_eq!(
+            hex::encode(Starter::digest(&path).unwrap()),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        fs::write(&path, vec![7; 200_000]).unwrap();
+        assert_eq!(
+            Starter::digest(&path).unwrap(),
+            <[u8; 32]>::from(Sha256::digest(vec![7; 200_000]))
+        );
+        assert!(Starter::digest(&dir.path().join("missing")).is_err());
+        assert_eq!(ServerConfig::for_test("").starter.build_label, "");
     }
 
     #[test]

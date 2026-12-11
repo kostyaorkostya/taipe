@@ -92,7 +92,7 @@ impl Default for TempSection {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StarterSection {
     /// How long the indexer may work on what its heartbeat names, parsing
@@ -114,6 +114,10 @@ pub struct StarterSection {
     pub heartbeat_timeout: Duration,
     #[serde(default)]
     pub cgroups: CgroupMode,
+    /// What the operator names the running build by, such as a revision; the
+    /// server gives it no meaning.
+    #[serde(default)]
+    pub build_label: String,
 }
 
 /// Whether the starter runs its processes in cgroups.
@@ -146,6 +150,7 @@ impl Default for StarterSection {
             suspect_timeout: Self::default_suspect_timeout(),
             heartbeat_timeout: Self::default_heartbeat_timeout(),
             cgroups: CgroupMode::default(),
+            build_label: String::new(),
         }
     }
 }
@@ -345,7 +350,7 @@ impl ServerConfig {
         if self.ingest.worker.sync.is_zero() {
             return Err(ConfigError::ZeroSync);
         }
-        let starter = self.starter;
+        let starter = &self.starter;
         if starter.heartbeat_timeout.is_zero()
             || starter.heartbeat_timeout < self.indexer.poll.saturating_mul(2)
         {

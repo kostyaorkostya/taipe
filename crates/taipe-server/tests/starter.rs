@@ -17,6 +17,7 @@ use taipe_core::clock::{Clock as _, SystemClock};
 use hex::FromHex;
 use rustix::io::fcntl_dupfd_cloexec;
 use rustix::process::{Pid, Signal, kill_process};
+use sha2::{Digest as _, Sha256};
 use strum::VariantArray;
 use taipe_core::log::{self, Kept, LogRead, Lsn, ReadLimit};
 use taipe_core::registry::{PublicKey, RegistryWrite};
@@ -2116,6 +2117,18 @@ fn the_starters_page_shows_each_start_and_exit_of_a_process() {
     assert_eq!(page.counter(table::EXITS.at(admin)), 0);
     let backup = table::Process::Backup;
     assert_eq!(page.counter(table::STARTS.at(backup)), 0);
+}
+
+#[test]
+fn the_starter_reports_its_executables_digest_and_the_build_label() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    let server = Server::start(dir.path(), "[starter]\nbuild_label = \"r1 \\\"rc\\\"\"\n");
+    let build = server.reported("build", 1);
+    let expected = Sha256::digest(std::fs::read(support::BIN).unwrap());
+    assert_eq!(build[0]["fields"]["sha256"], hex::encode(expected));
+    assert_eq!(build[0]["fields"]["label"], "r1 \"rc\"");
+    assert_eq!(build[0]["role"], "starter");
 }
 
 #[test]
