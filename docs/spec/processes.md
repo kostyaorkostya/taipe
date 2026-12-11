@@ -938,8 +938,8 @@ metrics into a metrics page
 - Before it starts any process, the starter makes a page for itself and
   one for each process this incarnation runs. It keeps each for as long
   as it runs, and hands the same page, named `metrics`, to every start of
-  that process and to no other process writable. It maps and writes its
-  own page alone. A process checks the page's seals and size before it
+  that process and to no other process writable. It maps and writes no
+  page but its own. A process checks the page's seals and size before it
   maps it.
 - A process takes its page as it starts: it maps it and sets every gauge
   in it to zero, keeping every counter and histogram. So a process's
