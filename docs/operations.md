@@ -74,7 +74,7 @@ and how to turn each on.
 | `starter.suspect_timeout` | How long the indexer may work on what its heartbeat names, parsing one entry or running one training, before it is killed and that suspect blamed. | `30s` |
 | `starter.heartbeat_timeout` | How long the indexer may go without a heartbeat while its heartbeat names nothing. At least twice `indexer.poll` and at least `starter.suspect_timeout`. | `10m` |
 | `starter.cgroups` | `auto`, `require` or `off`. See Resource limits. | `auto` |
-| `starter.build_label` | Text the operator names the running build by, such as a revision or a release; the server gives it no meaning. At most 4096 bytes, the longest label value VictoriaMetrics keeps by default; Prometheus keeps any. Reported beside the SHA-256 of the server's executable, and served beside it in `taipe_build_info` ([Metrics](#metrics)). | empty |
+| `starter.build_label` | Text the operator names the running build by, such as a revision or a release; the server gives it no meaning. At most 4096 bytes, the longest label value VictoriaMetrics keeps by default; Prometheus keeps any by default. Reported beside the SHA-256 of the server's executable, and served beside it in `taipe_build_info` ([Metrics](#metrics)). | empty |
 | `verifier.enabled` | Whether the verifier checks every log and index while the server runs ([spec/processes.md](spec/processes.md)). | true |
 | `verifier.every` | Time from the start of one pass over every topic to the start of the next, above zero. | `1h` |
 | `resources.*` | See Resource limits. | unset |
