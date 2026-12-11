@@ -377,15 +377,33 @@ already make and no cursor it does not already seal.
 
 ### Compromised metrics server
 
-Holds the metrics socket, its own metrics page and every other page
-read-only. It can serve anything as any process's metrics, the starter's
-included, and serve nothing. It reads numbers alone: a page holds no
-text, and the build's label is the operator's. Its filter lets it open
-nothing, so it cannot reopen a page for writing, nor reach a database, a
-log or a key, and it writes no page but its own; Landlock grants it no
-path, and it has no channel but its control channel, so it reaches no
-other process. The starter acts on nothing a page holds
+Holds the metrics socket, its own metrics page, and every other page as
+a read-only mapping, with no descriptor for any page. Besides the pages
+it holds what every process is handed: the configuration, which names
+the server's paths and settings and holds no key, the incarnation id and
+the server's public key, and the SHA-256 of the server's executable
+([spec/processes.md](spec/processes.md#starting-a-process)). It can serve
+any of these to every reader of the metrics socket, and anything as any
+process's metrics, the starter's included. Its filter lets it open
+nothing and send or receive no descriptor, so it cannot reopen a page for
+writing, hand a page, its listener or any other descriptor to a peer of
+the metrics socket, nor reach a database, a log or a key, and it writes
+no page but its own; Landlock grants it no path but the journal's socket
+when it reports there, and it has no channel but its control channel, so
+it reaches no other process. What it serves ends with its restart, but
+for the counters of its own page and its exits, as for every process.
+The starter acts on nothing a page holds
 ([spec/processes.md](spec/processes.md#metrics-pages)).
+
+It can also make the metrics socket serve nothing past its own restarts,
+forging nothing. It shares the listening socket with the starter, and
+shutting it down makes every later connection refused: until the
+server's next start when the starter bound it at `listen.metrics`, and
+until its socket unit restarts when it was handed over. Under socket
+activation the shutdown can also make systemd start the service again
+after every stop, or fail the socket unit, until the socket unit is
+stopped or reaches its trigger limit. Changing the shared listener's
+flags, such as making it non-blocking, is of the same kind.
 
 ### Hostile content in session logs
 
