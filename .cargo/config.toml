@@ -13,3 +13,9 @@ LIBSQLITE3_FLAGS = "SQLITE_DEFAULT_MEMSTATUS=0 SQLITE_DQS=0 SQLITE_OMIT_SHARED_C
 # wasm-bindgen-test-runner matching Cargo.lock's wasm-bindgen.
 [target.wasm32-unknown-unknown]
 runner = "wasm-bindgen-test-runner"
+
+# Frame pointers, so that a profiler unwinds without unwind tables. Under
+# every target rather than [build], which cargo ignores once any [target]
+# table sets rustflags, as a user's configuration may.
+[target.'cfg(all())']
+rustflags = ["-Cforce-frame-pointers=yes"]

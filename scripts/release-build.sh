@@ -69,6 +69,7 @@ remaps+=(
 rustflags=(
 	-Clink-arg=-pie
 	-Cforce-unwind-tables=no
+	-Cforce-frame-pointers=yes
 	--remap-path-scope=all
 )
 for remap in "${remaps[@]}"; do
