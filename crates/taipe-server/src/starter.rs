@@ -428,8 +428,8 @@ impl Starter {
         })
     }
 
-    /// Reports the SHA-256 of the executable the starter runs, and every
-    /// process with it, beside the operator's `label`.
+    /// Reports the SHA-256 of the server's executable and the operator's
+    /// `label` as `build`.
     fn report_build(label: &str) -> Result<(), StartError> {
         let executable =
             Self::digest(Path::new("/proc/self/exe")).map_err(StartError::Executable)?;

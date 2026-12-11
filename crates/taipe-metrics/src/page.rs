@@ -110,7 +110,7 @@ impl MetricsRead for ReadOnlyPage {
 }
 
 impl Observed {
-    /// Reads `histogram` from a page whose slot `at` `load` loads.
+    /// Reads `histogram` through `load`, which returns the slot at an index.
     fn load(histogram: Histogram, load: impl Fn(usize) -> u64) -> Self {
         let first = histogram.first();
         let bounds = histogram.buckets().bounds();
