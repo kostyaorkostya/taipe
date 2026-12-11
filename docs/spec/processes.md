@@ -32,6 +32,8 @@ The server is a starter and the processes it runs. A service, `ingest` or
 | indexer | the logs read-only, the indexes read-write, the heartbeat page | the starter alone |
 | verifier | the logs and the indexes, read-only, a page like the heartbeat | the starter alone |
 
+Every process also holds its own metrics page.
+
 Processes are named `ingest-front`, `ingest-worker`, `ingest-acl`,
 `ingest-key-holder`, `query-front`, `query-worker`, `query-acl`,
 `query-key-holder`, `indexer`, `verifier`, `admin` and `backup` on the
@@ -155,8 +157,8 @@ of a run is the starter's own build, with a fresh address space
 
 A process starts in this order: it adopts its descriptors, reads its
 configuration, sets up its reporting, takes its metrics page, narrows
-itself, and then waits for its start signal. It reads nothing from a peer before it has narrowed
-itself.
+itself, and then waits for its start signal. It reads nothing from a
+peer before it has narrowed itself.
 
 ## Narrowing
 
@@ -931,43 +933,56 @@ metrics into a metrics page
 
 - A page is a table of 64-bit atomic slots in a memfd, sealed against
   resizing as the heartbeat page is. It holds numbers alone: which metric
-  each slot is, and which process records it, is fixed by the table the
+  each slot is, and which processes own it, is fixed by the table the
   build holds, and every page of an incarnation has the same slots.
 - Before it starts any process, the starter makes a page for itself and
-  one for each process it runs. It keeps each for as long as it runs, and
-  hands the same page, named `metrics`, to every start of that process.
-  A process checks the page's seals and size before it maps it.
+  one for each process this incarnation runs. It keeps each for as long
+  as it runs, and hands the same page, named `metrics`, to every start of
+  that process and to no other process writable. It maps and writes its
+  own page alone. A process checks the page's seals and size before it
+  maps it.
 - A process takes its page as it starts: it maps it and sets every gauge
   in it to zero, keeping every counter and histogram. So a process's
   counters and histograms carry on across its restarts, and its gauges
   hold what its predecessor last set until it takes the page. Every page
   starts at zero with the incarnation.
+- A process only stores into its page and adds to it, and uses no value
+  an addition returns, so nothing its predecessor wrote there reaches it.
+  The starter reads no process's page.
 - Each slot is written and read with one atomic operation. Nothing orders
   one slot against another, so a reader may see two related slots a few
   recordings apart.
-- A page is written by its process alone, the starter's by the starter.
-  No other process maps it writable, and the starter acts on nothing a
-  process's page holds.
-- A label's values are fixed by the table, so no metric names a topic, an
-  identity, a path, an entry's text or a query's terms.
+- A reader takes a metric only from the pages of the processes the table
+  names as its owners, and knows each page by the process the starter
+  made it for. So a process's page changes only the values of the metrics
+  it owns, and the page of one that owns none, as the verifier, changes
+  nothing a reader takes.
+- Where Landlock holds a process, it can write no page but its own. Where
+  the kernel lacks it, a process allowed to open files can reopen any
+  page writable through `/proc/<pid>/fd`, the starter's included
+  ([threat-model.md](../threat-model.md#accepted-costs)).
+- Every label value of a page's metric is listed in the table, so no such
+  metric names a topic, an identity, a path, an entry's text or a query's
+  terms.
 
-The starter's page holds, for each process it can run:
+The starter's page holds, for each process the starter can run, whether
+or not this incarnation runs it:
 
-- how many times the starter started it, and the time of day of its last
-  start, in whole seconds since the Unix epoch;
-- how many of its exits ended each way, and which way its last exit
-  ended: with success, with a failure, killed for a system call outside
-  its filter, killed by the out-of-memory killer, or killed by another
-  signal, as the starter reports the exit;
-- whether it runs: from its start until the starter reaps it;
-- how many times the starter killed it under memory pressure, and how many
-  times it injected each fault into it; a fault chaos only reports, when
-  `leashed`, is not counted.
+- how many times the starter spawned it, and the wall-clock time of the
+  last spawn, in whole seconds since the Unix epoch;
+- whether it runs: from its spawn until the starter collects its exit;
+- how many of its exits the starter collected, how many of those failed
+  for each reason: exited with a nonzero code, killed for a system call
+  outside its filter, killed by the out-of-memory killer, or killed by
+  another signal; and the reason its last exit failed with, or none if it
+  succeeded;
+- how many times the starter killed it under memory pressure, and how
+  many faults of each kind it injected into it. A draw `leashed` only
+  reports is not counted.
 
-As it starts, the starter computes the SHA-256 of its executable, read
-through `/proc/self/exe`, once, and reports it with
-`starter.build_label` ([operations.md](../operations.md)). Neither is
-page data.
+The starter collects an exit when it reaps a process, and when it kills
+and waits on a process it spawned for a group start that failed. Each
+exit it collects counts once.
 
 ## Restarts
 
@@ -988,7 +1003,10 @@ The starter can inject faults into the processes it runs, at random, when
 the `chaos` section turns it on
 ([ADR 0028](../decisions/0028-chaos-is-injected-by-the-starter.md);
 `crates/taipe-server/src/chaos.rs`). No other process injects a fault or
-learns that one was injected.
+can tell the starter that one was injected. How many faults the starter
+injected into each process is on its own page
+([Metrics pages](#metrics-pages)), which the starter writes and never
+reads.
 
 - A fault is one of four, each injected into a process chosen by the
   weights its section gives each process:
