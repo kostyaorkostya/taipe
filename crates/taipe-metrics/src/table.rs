@@ -442,7 +442,9 @@ mod tests {
     use std::time::Duration;
 
     use super::{Buckets, Kind, TABLE, Table, Unit};
-    use crate::conformance::{self, FAILED, Method, RUN_DURATION, Reason};
+    use crate::conformance::{
+        self, APPENDS, BEHIND, COMMIT_DURATION, FAILED, Method, RUN_DURATION, Reason,
+    };
 
     const SUBSYSTEMS: [&str; 5] = ["ingest", "index", "query", "storage", "starter"];
 
@@ -540,6 +542,9 @@ mod tests {
 
     #[test]
     fn a_series_is_at_its_labels_place() {
+        assert_eq!(APPENDS.at(()).first(), APPENDS.first());
+        assert_eq!(BEHIND.at(()).first(), BEHIND.first());
+        assert_eq!(COMMIT_DURATION.at(()).first(), COMMIT_DURATION.first());
         let first = conformance::TABLE.metrics()[1].first();
         assert_eq!(FAILED.at((Method::Search, Reason::Busy)).first(), first);
         assert_eq!(

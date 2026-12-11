@@ -132,7 +132,7 @@ mod tests {
     }
 
     #[test]
-    fn a_process_that_owns_no_metric_renders_only_their_help() {
+    fn a_process_that_owns_no_metric_renders_only_help_and_type_lines() {
         let mut out = Vec::new();
         TABLE.render(&[("admin", &MemoryMetrics::new())], &mut out);
         let out = String::from_utf8(out).unwrap();
@@ -173,6 +173,10 @@ mod tests {
                 "taipe_ingest_commit_duration_seconds_sum{process=\"ingest-worker\"} 18446744073709.551615",
                 "taipe_ingest_commit_duration_seconds_count{process=\"ingest-worker\"} 18446744073709551615",
             ]
+        );
+        assert_eq!(
+            samples(&Full, "indexer", "taipe_index_entries_behind"),
+            ["taipe_index_entries_behind{process=\"indexer\"} 18446744073709551615"]
         );
     }
 }

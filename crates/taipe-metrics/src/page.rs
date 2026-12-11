@@ -92,6 +92,8 @@ impl MetricsRead for MetricsPage {
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+
     use super::MetricsPage;
     use crate::conformance::{
         APPENDS, BEHIND, CHECKPOINT_SIZE, COMMIT_DURATION, IN_FLIGHT, Method, TABLE,
@@ -105,21 +107,38 @@ mod tests {
     #[test]
     fn two_maps_of_one_page_see_each_others_recordings() {
         let fd = MetricsPage::create(&TABLE).unwrap();
-        let writer = MetricsPage::start(&fd, &TABLE).unwrap();
-        let reader = MetricsPage::map(&fd, &TABLE).unwrap();
-        writer.add(APPENDS, 2);
-        writer.set(BEHIND, 9);
-        writer.observe(COMMIT_DURATION, 3);
-        assert_eq!(reader.counter(APPENDS), 2);
-        assert_eq!(reader.gauge(BEHIND), 9);
+        let started = MetricsPage::start(&fd, &TABLE).unwrap();
+        let mapped = MetricsPage::map(&fd, &TABLE).unwrap();
+        for (writer, reader) in [(&started, &mapped), (&mapped, &started)] {
+            writer.add(APPENDS, 2);
+            writer.set(BEHIND, 9);
+            writer.observe(COMMIT_DURATION, 3);
+            assert_eq!(reader.gauge(BEHIND), 9);
+            writer.set(BEHIND, 0);
+        }
+        assert_eq!(mapped.counter(APPENDS), 4);
+        assert_eq!(started.gauge(BEHIND), 0);
         assert_eq!(
-            reader.histogram(COMMIT_DURATION),
+            started.histogram(COMMIT_DURATION),
             Observed {
-                buckets: vec![0, 0, 1],
+                buckets: vec![0, 0, 2],
                 above: 0,
-                sum: 3
+                sum: 6
             }
         );
+    }
+
+    #[test]
+    fn a_page_of_another_table_is_refused() {
+        let fd = MetricsPage::create(&TABLE).unwrap();
+        let empty = MetricsPage::create(&crate::table::TABLE).unwrap();
+        for refused in [
+            MetricsPage::start(&fd, &crate::table::TABLE).err().unwrap(),
+            MetricsPage::map(&fd, &crate::table::TABLE).err().unwrap(),
+            MetricsPage::start(&empty, &TABLE).err().unwrap(),
+        ] {
+            assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
+        }
     }
 
     #[test]
