@@ -55,6 +55,20 @@ fn scrape(dir: &Path) -> String {
     body.to_owned()
 }
 
+/// Scrapes the metrics socket under `dir` as [`scrape`] does, and returns
+/// the body, or `None` if the connection failed or the answer is not a
+/// 200, as when the metrics server was killed during the scrape.
+fn tried_scrape(dir: &Path) -> Option<String> {
+    let mut stream = UnixStream::connect(socket(dir)).ok()?;
+    stream.write_all(GET).ok()?;
+    stream.set_read_timeout(Some(WITHIN)).ok()?;
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).ok()?;
+    let (head, body) = answer.split_once("\r\n\r\n")?;
+    head.starts_with("HTTP/1.1 200 OK\r\n")
+        .then(|| body.to_owned())
+}
+
 fn has(body: &str, line: &str) -> bool {
     body.lines().any(|sample| sample == line)
 }
@@ -197,12 +211,16 @@ fn chaos_kills_the_metrics_server_by_its_weight() {
     assert_eq!(injected[0]["fields"]["role"], "metrics");
     assert_eq!(injected[0]["fields"]["fault"], "kill");
     sandboxed(&server, "metrics", 2);
-    let body = scrape(dir.path());
-    assert!(
-        body.lines().any(|line| line.starts_with(
-            "taipe_starter_chaos_injections_total{process=\"metrics\",fault=\"kill\"}"
-        ) && !line.ends_with(" 0")),
-        "{body}"
+    let counted = |body: &str| {
+        body.lines().any(|line| {
+            line.starts_with(
+                "taipe_starter_chaos_injections_total{process=\"metrics\",fault=\"kill\"}",
+            ) && !line.ends_with(" 0")
+        })
+    };
+    support::wait_for(
+        || tried_scrape(dir.path()).is_some_and(|body| counted(&body)),
+        "a scrape that counts the kills chaos injected into the metrics server",
     );
 }
 
