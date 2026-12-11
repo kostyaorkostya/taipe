@@ -1,9 +1,11 @@
 //! What taipe's processes count and time: one static table of metrics, the
 //! traits that record and read them, a reference in memory and a metrics
-//! page, and the Prometheus text that renders them.
+//! page, the Prometheus text that renders them, and the HTTP request a
+//! scraper asks for that text with.
 
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance;
+mod http;
 mod memory;
 mod page;
 mod render;
@@ -11,6 +13,7 @@ pub mod table;
 
 use std::time::Duration;
 
+pub use http::{Asked, Refused, Scrape};
 pub use memory::MemoryMetrics;
 pub use page::{MetricsPage, ReadOnlyPage};
 pub use table::{Buckets, Counter, Gauge, Histogram, Kind, Label, Labels, Metric, Table, Unit};

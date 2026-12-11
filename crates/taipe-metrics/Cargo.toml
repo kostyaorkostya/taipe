@@ -10,6 +10,7 @@ publish.workspace = true
 conformance = []
 
 [dependencies]
+httparse.workspace = true
 taipe-sys.workspace = true
 
 [lints]

@@ -27,6 +27,7 @@ futures-channel = "0.3.34"
 futures-util = { version = "0.3.34", default-features = false }
 getrandom = "0.4.3"
 hex = "0.4.3"
+httparse = "1.10.1"
 jiff = { version = "1.0.3", default-features = false, features = ["std"] }
 landlock = "0.4.8"
 local-event = "0.1.3"
