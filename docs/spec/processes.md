@@ -1004,9 +1004,8 @@ the `chaos` section turns it on
 ([ADR 0028](../decisions/0028-chaos-is-injected-by-the-starter.md);
 `crates/taipe-server/src/chaos.rs`). No other process injects a fault or
 can tell the starter that one was injected. How many faults the starter
-injected into each process is on its own page
-([Metrics pages](#metrics-pages)), which the starter writes and never
-reads.
+injected into each process is on the starter's own page
+([Metrics pages](#metrics-pages)), which it writes and never reads.
 
 - A fault is one of four, each injected into a process chosen by the
   weights its section gives each process:
