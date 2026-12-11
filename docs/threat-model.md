@@ -161,28 +161,36 @@ of the whole server: what each process records, the state of each process
 (its starts and when it last started, its exits and why each last one
 failed, whether it runs), the kills under memory pressure, each fault
 chaos injected, and the build's SHA-256 and `starter.build_label`. Every
-label value of a metric in a page is listed in the build's table, so it
-learns no topic, identity, path, entry text or query term
-([ADR 0041](decisions/0041-metrics-are-pages-the-starter-keeps.md)).
+label value of a metric in a page is listed in the build's table, so no
+metric carries a topic, an identity, a path, an entry's text or a query's
+terms ([ADR 0041](decisions/0041-metrics-are-pages-the-starter-keeps.md)).
+Not defended: a reader that scrapes between two requests learns what each
+moved, such as one append's sizes or one search's counts, which depend
+on the entries' text and the query's terms, as the volume patterns on the
+wire do. This bounds a reader of another user. One that runs as the
+server's user, or as root, is the server host, which is trusted, and
+reaches every page and key through `/proc` without the metrics socket.
 
 It reaches the metrics server alone, which bounds a request's head, how
 many connections it serves at once and how long each lasts
 ([spec/processes.md](spec/processes.md#scrapes)), so a malformed,
-oversized or stalled request crashes nothing and costs bounded memory. Not defended: a reader
-that keeps every connection the metrics server serves open keeps other
-scrapers waiting.
+oversized or stalled request crashes nothing and costs bounded memory.
+Not defended: a reader that keeps every connection the metrics server
+serves open keeps other scrapers waiting.
 
 Any compromised process of the server can make the metrics it owns say
 anything, and a reader of the metrics socket takes nothing else from its
 page. So it can send what it holds, log text for the indexer and the
-workers, to every reader of the metrics socket and whatever store a
-scraper keeps: per scrape, at most 8 bytes per slot of the metrics it
-owns. A process that owns no metric, as the verifier today, sends
-nothing through its page. Counters it forged outlive its restarts until
-the server restarts. Every process, the verifier included, also chooses
-when and how it exits, and so what the starter's metrics say about it
-and about the processes its exits restart: a few bits per restart of its
-group, at the pace the restart backoff allows
+workers, and every request it reads for a front, to every reader of the
+metrics socket and whatever store a scraper keeps: per scrape, at most 8
+bytes per slot of the metrics it owns. A process that owns no metric, as
+the verifier today, sends nothing through its page. Counters it forged
+outlive its restarts until the incarnation ends. Every process, the
+verifier included, also chooses when and how it exits, and how much
+memory it takes, and so what the starter's metrics say about it and
+about the processes its exits and its memory move: a few bits per
+restart of its group, at the pace the restart backoff allows, and per
+kill under memory pressure, at the pace the starter's relief allows
 ([ADR 0041](decisions/0041-metrics-are-pages-the-starter-keeps.md)).
 
 ### Hostile or misconfigured tree on the agent host
