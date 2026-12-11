@@ -526,22 +526,14 @@ records in its metrics page
 ([spec/processes.md](spec/processes.md#metrics-pages)), over HTTP:
 `curl --unix-socket <socket> http://localhost/metrics` reads it.
 
-- `GET /metrics` is answered `200` with the metrics in the Prometheus text
-  format, version 0.0.4 (`text/plain; version=0.0.4`). Histograms are
-  cumulative `le` buckets.
-- Another method on `/metrics` is answered `405` with `Allow: GET`, and
-  any other path `404`. A request head that does not parse as HTTP/1.0 or
-  1.1 within its first 4096 bytes is answered `400`, and one still
-  incomplete at 4096 bytes or with more than 32 header fields `431`.
-  Every answer closes the connection, and what follows the head is
-  ignored.
-- The metrics server serves 4 connections at once; another waits on the
-  socket until one ends. It closes a connection 10 s after accepting it,
-  answered or not.
+- `GET /metrics` is answered with the metrics in the Prometheus text
+  format, version 0.0.4, whose histograms are cumulative `le` buckets.
+  [spec/processes.md](spec/processes.md#scrapes) states every answer, and
+  the bounds on a request, on the connections served at once and on how
+  long one lasts.
 - `taipe_build_info{sha256="…",label="…"} 1` names the build: the SHA-256
   of the server's executable, which the starter also reports in `build`,
-  and `starter.build_label`, with `\`, `"` and a line feed escaped as
-  `\\`, `\"` and `\n`.
+  and `starter.build_label`.
 - Every series is there from the start, at zero. Counters and histograms
   carry on across a process's restarts and start again from zero with
   the server, which a scraper reads as a counter reset.

@@ -165,10 +165,10 @@ label value of a metric in a page is listed in the build's table, so it
 learns no topic, identity, path, entry text or query term
 ([ADR 0041](decisions/0041-metrics-are-pages-the-starter-keeps.md)).
 
-It reaches the metrics server alone, which reads at most 4096 bytes of a
-request's head, closes each connection a fixed time after accepting it
-and serves a fixed number at once, so a malformed, oversized or stalled
-request crashes nothing and costs bounded memory. Not defended: a reader
+It reaches the metrics server alone, which bounds a request's head, how
+many connections it serves at once and how long each lasts
+([spec/processes.md](spec/processes.md#scrapes)), so a malformed,
+oversized or stalled request crashes nothing and costs bounded memory. Not defended: a reader
 that keeps every connection the metrics server serves open keeps other
 scrapers waiting.
 

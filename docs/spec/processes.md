@@ -1010,13 +1010,30 @@ The starter reaps a process by waiting on its exit: once a process it
 runs exits, and once it has killed a process it spawned for a group start
 that failed. Each exit it reaps counts once.
 
-The metrics server answers a scrape with `taipe_build_info`, then every
-metric of the table, each from the pages of its owners
-([operations.md](../operations.md#metrics) states the answers).
-`taipe_build_info` is no page's metric: its label values are the SHA-256
-the starter handed the metrics server, in lowercase hex, and
-`starter.build_label`, the one text a scrape carries that the build does
-not fix, escaped as the text format requires.
+### Scrapes
+
+The metrics server answers on the metrics socket over HTTP/1.0 or 1.1
+(`Scrape` in `crates/taipe-metrics/src/http.rs`):
+
+- `GET /metrics` is answered `200` with `taipe_build_info`, then every
+  metric of the table, each from the pages of its owners, in the
+  Prometheus text format, version 0.0.4, with the content type
+  `text/plain; version=0.0.4; charset=utf-8`.
+- Another method on `/metrics` is answered `405` with `Allow: GET`, and
+  any other path `404`. A head httparse refuses within its first 4096
+  bytes is answered `400`; one still incomplete at 4096 bytes, or with
+  more than 32 header fields, `431`. What the fields mean is not checked.
+- Every answer carries `Content-Length` and `Connection: close`, and the
+  connection ends with it. What follows the head is ignored.
+- The metrics server serves 4 connections at once and accepts no other
+  meanwhile, so another waits on the socket, as far as its listen backlog
+  allows, until one ends; past the backlog a connection is refused.
+- It closes a connection 10 s after it accepted it, answered or not.
+- `taipe_build_info` is no page's metric: its label values are the
+  SHA-256 the starter handed the metrics server, in lowercase hex, and
+  `starter.build_label`, the one text a scrape carries that the build
+  does not fix, with `\`, `"` and a line feed escaped as `\\`, `\"` and
+  `\n`, as the text format requires.
 
 ## Restarts
 
