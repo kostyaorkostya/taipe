@@ -551,9 +551,9 @@ running or a stopped server, as JSON lines, each one record whose `kind`
 says what it is
 ([ADR 0042](decisions/0042-status-reads-the-databases-and-the-metrics-socket.md)).
 It reads the configuration's `data` and needs read access to it, so it
-runs as the server's user or as root. It opens the control database and
-then each topic's log and index read-only, one topic at a time, and reads
-no entry and no doc. It learns the state of the processes from the
+runs as the server's user or as root. It reads the control database, then
+each live topic's index and log, read-only, one topic at a time
+([spec/storage.md](spec/storage.md#one-writer-per-tree)). It learns the state of the processes from the
 metrics socket alone: `--metrics-socket <path>` if given, else
 `listen.metrics`. A socket handed over by activation is reached only
 through `--metrics-socket`.
@@ -565,16 +565,19 @@ could read their state. Ids are in lowercase hex.
 
 | Record | Fields |
 |---|---|
-| `topic` | `id`, `name`, `state` (`live`, `archived` or `deleted`), and for an archived topic `end`, as `admin topic list` prints them. `log_end`: the LSN of the log's last entry, 0 for an empty log. `streams`: how many streams the log holds. `index_position`: the index's position. `entries_behind`: `log_end` less `index_position`, counting an index not yet made or begun as at 0, and 0 while the index is ahead of a log a power loss rolled back. `log_error`, `index_error`: why the log or the index could not be read, else null. |
+| `topic` | `id`, `name`, `state` (`live`, `archived` or `deleted`), and for an archived topic `end`, as `admin topic list` prints them. `log_end`: the LSN of the log's last entry, 0 for an empty log. `streams`: how many streams the log holds. `index_position`: the index's position, 0 for an index that has no header yet ([spec/index.md](spec/index.md#header-and-recovery)). It is read before the log end, so it is past the log end only after a power loss rolled the log back. `entries_behind`: `log_end` less `index_position`, counting a topic with no index yet as at 0, and 0 while the index is past the log end. `log_error`, `index_error`: why the log or the index could not be read, else null. |
 | `identity` | `id`, `name`, `write_topic`, and `streams`: how many streams of the identity its write topic's log holds. |
 | `server` | `processes`: whether the `process` records follow. If not, `reason`: `no_socket` when neither `--metrics-socket` nor `listen.metrics` names one, `unreachable` when connecting to it failed, as on a stopped server, or `failed` when the scrape failed or did not answer with the starter's metrics; and `error`, what failed, for the last two. `socket`: the path it scraped, or null. |
 | `process` | `name`, as the starter's metrics label it. `running`: whether the starter has spawned it and not yet reaped it. `starts`: how many times the starter spawned it. `last_start`: when it last did, in RFC 3339, or null if never. `last_exit`: null if the starter has reaped no exit of it, `success`, or the reason the last one failed: `code`, `sandbox`, `oom` or `signal`. |
 
-- A field it could not read is null: a topic's log fields when the topic
-  is not live, has no log yet or its log could not be read, its
-  `index_position` when it has no index yet, its index has not begun or
-  could not be read, and an identity's `streams` when it has no write
-  topic or that topic's log fields are null.
+- A field it could not read is null: a topic's `log_end` and `streams`
+  when the topic is not live, no log is in place (before the ingest
+  worker's sync, or for a stranded topic) or its log could not be read;
+  its `index_position` when it has no index yet or its index could not be
+  read; its `entries_behind` when its `log_end` is null or its index could
+  not be read; and an identity's `streams` when it has no write topic or
+  that topic's `log_end` is null. A topic with no log in place has a null
+  `log_error`.
 - A topic whose log or index cannot be read is reported in its record and
   does not stop the others.
 - Its output is for the operator who ran it: besides the ids and names of
