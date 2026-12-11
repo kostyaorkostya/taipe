@@ -31,14 +31,15 @@ The server is a starter and the processes it runs. A service, `ingest` or
 | backup server | the backup socket, the logs and the control database read-only | admin CLIs, the ingest worker |
 | indexer | the logs read-only, the indexes read-write, the heartbeat page | the starter alone |
 | verifier | the logs and the indexes, read-only, a page like the heartbeat | the starter alone |
+| metrics server | the metrics socket, every other metrics page read-only | scrapers |
 
 Every process also holds its own metrics page.
 
 Processes are named `ingest-front`, `ingest-worker`, `ingest-acl`,
 `ingest-key-holder`, `query-front`, `query-worker`, `query-acl`,
-`query-key-holder`, `indexer`, `verifier`, `admin` and `backup` on the
-command line, in the `resources` section and in reports (`Process` in
-`crates/taipe-server/src/role.rs`).
+`query-key-holder`, `indexer`, `verifier`, `admin`, `backup` and
+`metrics` on the command line, in the `resources` section and in reports
+(`Process` in `crates/taipe-server/src/role.rs`).
 
 - The starter makes every listener and channel, runs each process and
   restarts it when it exits. It parses its configuration and nothing a
@@ -61,6 +62,10 @@ command line, in the `resources` section and in reports (`Process` in
 - The backup server serves the backup socket. It has no channel but its
   control channel and the one to the ingest worker, which serves it
   beside its front's. Without a backup socket, no backup server runs.
+- The metrics server serves the metrics socket
+  ([Metrics pages](#metrics-pages)). It has no channel but its control
+  channel and opens no file. Without a metrics socket, no metrics server
+  runs, and the pages are still made and written.
 - One indexer serves every topic. It has no network and no channel to any
   process but its control channel.
 - The query worker has one or more lanes, each a thread with a channel, a
@@ -85,12 +90,13 @@ the files.
 | admin server | none | none | read, write, create, truncate, remove |
 | backup server | read | none | read |
 | fronts | none | none | none |
+| metrics server | none | none | none |
 
 - The starter makes the three trees before it starts any process.
-- Every process but the fronts and the key holders has a temporary
-  directory of its own, `<incarnation id>/<process>` under the server's
-  temporary directory ([operations.md](../operations.md)), where SQLite
-  puts what it spills. It reads, writes, creates and removes there, and
+- Every process but the fronts, the key holders and the metrics server has
+  a temporary directory of its own, `<incarnation id>/<process>` under the
+  server's temporary directory ([operations.md](../operations.md)), where
+  SQLite puts what it spills. It reads, writes, creates and removes there, and
   `SQLITE_TMPDIR` names it. The starter makes an incarnation's temporary
   directories before it starts any process and removes them as it stops.
   As it starts, it removes every directory in the server's temporary
@@ -141,6 +147,8 @@ of a run is the starter's own build, with a fresh address space
   path; the fronts the public keys, primary first, in one sealed memfd;
   and every process the primary key's public key. Of the processes the
   starter runs, only the key holders hold a private key.
+- It hands the metrics server the SHA-256 of the server's executable,
+  which it reads once as it starts.
 - Each time a group starts, the starter draws three keys of 32 random
   bytes each and hands each, in a sealed memfd, to two of the group's
   processes and to no other process it runs: the ticket key to the key
@@ -176,17 +184,17 @@ Each process narrows itself with Landlock and seccomp
   grants each process the trees in the table above and its temporary
   directory, and nothing else of the file system, plus the journal's
   socket to a process that reports there. Rules attach to the trees, so
-  they cover topics created later. A front and a key holder are granted
-  no path.
+  they cover topics created later. A front, a key holder and the metrics
+  server are granted no path.
 - Rights the running kernel lacks go unenforced and do not fail the start.
   A process reports `sandboxed` with how fully the kernel enforces its
   Landlock ruleset.
 - The seccomp filter allows what every process needs (memory, threads,
   signals, clocks, and reading and writing what it holds) and, by process:
   opening and changing files for the workers, the ACL servers, the
-  indexer, the verifier, the admin server and the backup server; accepting connections
-  for the fronts, the admin server and the backup server; waiting on many
-  descriptors for the fronts.
+  indexer, the verifier, the admin server and the backup server; accepting
+  connections for the fronts, the admin server, the backup server and the
+  metrics server; waiting on many descriptors for the fronts.
 - A system call outside the filter kills the process. The starter reports
   the kill.
 - `clone` is allowed only to make a thread, and no process of the server
@@ -771,7 +779,8 @@ The starter runs the server in restore mode when told to
 
 - It refuses to start without an admin socket and a backup socket.
 - It runs the admin server, the backup server, the ingest worker, the
-  indexer and the verifier. It runs no query service, and none of the
+  indexer, the verifier, and the metrics server when it has a metrics
+  socket. It runs no query service, and none of the
   ingest front, its ACL server and its key holder, so no collector writes
   while the logs are restored.
 - The ingest group is the ingest worker and the backup server. The
@@ -957,6 +966,15 @@ metrics into a metrics page
   made it for. So a process's page changes only the values of the metrics
   it owns, and the page of one that owns none, as the verifier today,
   changes nothing a reader takes.
+- The metrics server is the reader. Besides its own page, the starter
+  hands it the starter's page and the page of every other process this
+  incarnation runs, each through a descriptor the starter reopened
+  read-only, named `metrics-<process>`, `metrics-starter` for the
+  starter's: the name tells it which process the page was made for. Such
+  a descriptor refuses a write and a writable mapping, and the metrics
+  server's filter lets it open nothing, so it cannot reopen one for
+  writing. It maps each read-only, renders what it reads and acts on no
+  value.
 - Where Landlock holds a process, it can write no page but its own. Where
   the kernel lacks it, a process allowed to open files can reopen any
   page writable through `/proc/<pid>/fd`, the starter's included
@@ -984,6 +1002,14 @@ The starter reaps a process by waiting on its exit: once a process it
 runs exits, and once it has killed a process it spawned for a group start
 that failed. Each exit it reaps counts once.
 
+The metrics server answers a scrape with `taipe_build_info`, then every
+metric of the table, each from the pages of its owners
+([operations.md](../operations.md#metrics) states the answers).
+`taipe_build_info` is no page's metric: its label values are the SHA-256
+the starter handed the metrics server, in lowercase hex, and
+`starter.build_label`, the one text a scrape carries that the build does
+not fix, escaped as the text format requires.
+
 ## Restarts
 
 - A process that exits is restarted, after a backoff, together with its
@@ -992,7 +1018,7 @@ that failed. Each exit it reaps counts once.
   holder are a group, and the backup server is in the ingest group, as it
   holds a channel to the ingest worker. In restore mode the ingest group
   is the ingest worker and the backup server. The admin server, the
-  indexer and the verifier are each alone.
+  indexer, the verifier and the metrics server are each alone.
 - The starter kills the rest of a failed group and restarts it once all of
   it is down.
 - No group's restart causes another's.
@@ -1046,9 +1072,10 @@ injected into each process is on the starter's own page
 
 - A stop signal acts on the starter alone: the processes keep SIGTERM and
   SIGINT blocked.
-- The starter tells the fronts, the admin server and the verifier to
-  stop, and the backup server once the ingest front is down, at once in
-  restore mode, which has no ingest front. A front stops
+- The starter tells the fronts, the admin server, the metrics server and
+  the verifier to stop, and the backup server once the ingest front is
+  down, at once in restore mode, which has no ingest front. The metrics
+  server drops the scrapes in progress. A front stops
   accepting, ends its connections as [wire.md](wire.md) states, and then
   closes its channels. The backup server ends its backup socket's
   connection and closes its channel. The workers, the ACL servers and the

@@ -688,7 +688,8 @@ _Avoid_: ingestion for the ingest service
   one **Key holder**, which form a **Group**; the ingest group also holds
   the **Backup server**.
 - A **Front** answers one **Listener**; the **Admin server** answers the
-  **Admin socket**, and the **Backup server** the **Backup socket**.
+  **Admin socket**, the **Backup server** the **Backup socket**, and the
+  **Metrics server** the **Metrics socket**.
 - An **Operation** begins and ends on the **Admin socket**; the **Backup
   socket** serves only requests of the operation in progress.
 - A **Backup** holds the **Registry** and the **Log** of every **Live
