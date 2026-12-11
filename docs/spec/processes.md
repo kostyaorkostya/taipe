@@ -64,8 +64,9 @@ Processes are named `ingest-front`, `ingest-worker`, `ingest-acl`,
   beside its front's. Without a backup socket, no backup server runs.
 - The metrics server serves the metrics socket
   ([Metrics pages](#metrics-pages)). It has no channel but its control
-  channel and opens no file. Without a metrics socket, no metrics server
-  runs, and the pages are still made and written.
+  channel, opens no file, and sends and receives no descriptor over a
+  socket. Without a metrics socket, no metrics server runs, and the pages
+  are still made and written.
 - One indexer serves every topic. It has no network and no channel to any
   process but its control channel.
 - The query worker has one or more lanes, each a thread with a channel, a
@@ -194,7 +195,10 @@ Each process narrows itself with Landlock and seccomp
   opening and changing files for the workers, the ACL servers, the
   indexer, the verifier, the admin server and the backup server; accepting
   connections for the fronts, the admin server, the backup server and the
-  metrics server; waiting on many descriptors for the fronts.
+  metrics server; waiting on many descriptors for the fronts; and sending
+  and receiving messages that can carry descriptors (`sendmsg`,
+  `recvmsg`) for every process but the metrics server, whose socket's
+  peer is outside the server and not trusted.
 - A system call outside the filter kills the process. The starter reports
   the kill.
 - `clone` is allowed only to make a thread, and no process of the server
