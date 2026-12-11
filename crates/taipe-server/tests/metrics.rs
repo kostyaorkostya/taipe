@@ -292,6 +292,19 @@ fn the_metrics_server_is_handed_the_socket_and_every_other_page_read_only() {
     }
     let expected: BTreeSet<&str> = expected.iter().map(String::as_str).collect();
     assert_eq!(handed, expected);
+    let starter = server.starter.id();
+    for (name, number) in fds.split(',').map(|named| named.split_once(':').unwrap()) {
+        if name.starts_with("metrics") {
+            let info = std::fs::read_to_string(format!("/proc/{starter}/fdinfo/{number}")).unwrap();
+            let flags = info
+                .lines()
+                .find_map(|line| line.strip_prefix("flags:"))
+                .unwrap();
+            let access = u32::from_str_radix(flags.trim(), 8).unwrap() & 0o3;
+            let opened = if name == "metrics" { 0o2 } else { 0o0 };
+            assert_eq!(access, opened, "{name}");
+        }
+    }
 }
 
 #[test]
