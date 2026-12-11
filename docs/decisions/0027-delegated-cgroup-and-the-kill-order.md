@@ -103,9 +103,10 @@ memory pressure.
 
 ## Update, 2026-12-11
 
-The metrics server
-([ADR 0041](0041-metrics-are-pages-the-starter-keeps.md)) ranks just
-after the verifier and before the indexer, and the starter kills it under
-memory pressure in that place. It holds no data and restarts alone, and
-the pages it serves outlive it, so killing it loses nothing; a scrape
-that fails meanwhile is the scraper's to retry.
+The order now begins with the verifier, then the metrics server
+([ADR 0041](0041-metrics-are-pages-the-starter-keeps.md)), then the
+indexer; the rest is as above. The starter, under memory pressure, kills
+the metrics server in that place once it holds more than its floor. It
+holds no data and restarts alone, and the pages it serves outlive it, so
+killing it loses nothing; a scrape that fails meanwhile is the scraper's
+to retry.
