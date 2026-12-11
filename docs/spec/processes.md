@@ -18,7 +18,7 @@ The server is a starter and the processes it runs. A service, `ingest` or
 
 | Process | Holds | Talks to |
 |---|---|---|
-| starter | the cgroups, every channel, the heartbeat page, the verifier's page | each process, over its control channel |
+| starter | the cgroups, every channel, the heartbeat page, the verifier's page, every metrics page | each process, over its control channel |
 | ingest front | the ingest listener, the server's public keys | collectors, the ingest worker, the ingest ACL server, the ingest key holder |
 | ingest worker | the logs read-write, the control database read-only, the ingest voucher key and connection-key root | the ingest front, the backup server |
 | ingest ACL server | the control database read-only, the ingest ticket key and voucher key | the ingest front |
@@ -154,8 +154,8 @@ of a run is the starter's own build, with a fresh address space
   (`crates/taipe-server/src/control.rs`).
 
 A process starts in this order: it adopts its descriptors, reads its
-configuration, sets up its reporting, narrows itself, and then waits for
-its start signal. It reads nothing from a peer before it has narrowed
+configuration, sets up its reporting, takes its metrics page, narrows
+itself, and then waits for its start signal. It reads nothing from a peer before it has narrowed
 itself.
 
 ## Narrowing
@@ -920,6 +920,54 @@ reading them and writing nothing
   otherwise. A verifier that starts with an entry named there reports that
   the verifier before it failed parsing that entry, and passes over it
   once.
+
+## Metrics pages
+
+Every process the starter runs, and the starter itself, records its
+metrics into a metrics page
+([ADR 0041](../decisions/0041-metrics-are-pages-the-starter-keeps.md);
+`MetricsPage` in `crates/taipe-metrics/src/page.rs`, the table in
+`crates/taipe-metrics/src/table.rs`).
+
+- A page is a table of 64-bit atomic slots in a memfd, sealed against
+  resizing as the heartbeat page is. It holds numbers alone: which metric
+  each slot is, and which process records it, is fixed by the table the
+  build holds, and every page of an incarnation has the same slots.
+- Before it starts any process, the starter makes a page for itself and
+  one for each process it runs. It keeps each for as long as it runs, and
+  hands the same page, named `metrics`, to every start of that process.
+  A process checks the page's seals and size before it maps it.
+- A process takes its page as it starts: it maps it and sets every gauge
+  in it to zero, keeping every counter and histogram. So a process's
+  counters and histograms carry on across its restarts, and its gauges
+  hold what its predecessor last set until it takes the page. Every page
+  starts at zero with the incarnation.
+- Each slot is written and read with one atomic operation. Nothing orders
+  one slot against another, so a reader may see two related slots a few
+  recordings apart.
+- A page is written by its process alone, the starter's by the starter.
+  No other process maps it writable, and the starter acts on nothing a
+  process's page holds.
+- A label's values are fixed by the table, so no metric names a topic, an
+  identity, a path, an entry's text or a query's terms.
+
+The starter's page holds, for each process it can run:
+
+- how many times the starter started it, and the time of day of its last
+  start, in whole seconds since the Unix epoch;
+- how many of its exits ended each way, and which way its last exit
+  ended: with success, with a failure, killed for a system call outside
+  its filter, killed by the out-of-memory killer, or killed by another
+  signal, as the starter reports the exit;
+- whether it runs: from its start until the starter reaps it;
+- how many times the starter killed it under memory pressure, and how many
+  times it injected each fault into it; a fault chaos only reports, when
+  `leashed`, is not counted.
+
+As it starts, the starter computes the SHA-256 of its executable, read
+through `/proc/self/exe`, once, and reports it with
+`starter.build_label` ([operations.md](../operations.md)). Neither is
+page data.
 
 ## Restarts
 
