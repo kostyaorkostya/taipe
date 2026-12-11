@@ -67,13 +67,14 @@ impl SharedTable {
     }
 }
 
-/// A [`SharedTable`] mapped read-only, as a reader that may hold the memfd
-/// only open for reading maps it. A reader trusts no value it loads.
+/// A [`SharedTable`] mapped read-only, for a reader that holds the memfd
+/// open for reading alone. A reader trusts no value it loads.
 ///
-/// A slot is read with a `Relaxed` load, the one atomic access defined on
-/// read-only memory for a `u64` (`core::sync::atomic`, "Atomic accesses to
-/// read-only memory"); no `&AtomicU64` into the mapping leaves this type,
-/// since a store through one would be undefined behaviour.
+/// A slot is read with a `Relaxed` load, which `core::sync::atomic` ("Atomic
+/// accesses to read-only memory") defines on read-only memory for up to 8
+/// bytes on `x86_64` and `aarch64`, though `AtomicU64::from_ptr`'s contract
+/// asks for a pointer valid for writes. No `&AtomicU64` into the mapping
+/// leaves this type, since a store through one would be undefined behaviour.
 pub struct ReadOnlyTable {
     slots: NonNull<AtomicU64>,
     len: usize,
@@ -100,7 +101,11 @@ impl ReadOnlyTable {
         // SAFETY: `at` is within the mapping, which lasts until `self` drops
         // and whose seals keep the file from shrinking under it; it is
         // page-aligned, so aligned for `AtomicU64`. The reference is used for
-        // one `Relaxed` load alone, which is defined on read-only memory.
+        // one `Relaxed` load alone, which `core::sync::atomic` ("Atomic
+        // accesses to read-only memory") defines on read-only memory for up to
+        // 8 bytes on x86_64 and aarch64, where such a load is a plain load.
+        // `AtomicU64::from_ptr`'s own contract still asks for a pointer valid
+        // for writes, which this one is not.
         let slot = unsafe { AtomicU64::from_ptr(self.slots.as_ptr().add(at).cast()) };
         slot.load(Ordering::Relaxed)
     }
