@@ -1,7 +1,7 @@
 # `status` reads the databases, and process state from the metrics socket
 
-The operator, and the perf harness at the end of a run, need each topic's
-log end and index position and each process's state. `taipe-server
+The operator needs each topic's log end and index position and each
+process's state. `taipe-server
 status` is a command, not a request to the server: it opens the control
 database and each topic's log and index read-only, as a reader of each
 tree, and learns the state of the processes from the metrics socket
