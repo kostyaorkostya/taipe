@@ -11,6 +11,7 @@ cargo-fuzz = true
 [dependencies]
 blake3 = "1.8.9"
 bytes = "1.12.2"
+httparse = "1.10.1"
 jiff = "1.0.3"
 libfuzzer-sys = "0.4.13"
 prost = "0.14.6"
@@ -19,6 +20,7 @@ snow = { version = "0.10.3", default-features = false, features = ["std", "hfs",
 taipe-backup = { path = "../crates/taipe-backup" }
 taipe-core = { path = "../crates/taipe-core" }
 taipe-ipc = { path = "../crates/taipe-ipc" }
+taipe-metrics = { path = "../crates/taipe-metrics" }
 taipe-parsers = { path = "../crates/taipe-parsers" }
 taipe-proto = { path = "../crates/taipe-proto" }
 taipe-roles = { path = "../crates/taipe-roles" }
@@ -107,6 +109,13 @@ bench = false
 [[bin]]
 name = "stub_proof"
 path = "fuzz_targets/stub_proof.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "metrics_scrape"
+path = "fuzz_targets/metrics_scrape.rs"
 test = false
 doc = false
 bench = false
