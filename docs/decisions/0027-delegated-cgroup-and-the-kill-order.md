@@ -100,3 +100,12 @@ The backup server is in the ingest group
 so killing it restarts the ingest group. It ranks after the admin server,
 just before the ingest worker, and the starter never kills it under
 memory pressure.
+
+## Update, 2026-12-11
+
+The metrics server
+([ADR 0041](0041-metrics-are-pages-the-starter-keeps.md)) ranks just
+after the verifier and before the indexer, and the starter kills it under
+memory pressure in that place. It holds no data and restarts alone, and
+the pages it serves outlive it, so killing it loses nothing; a scrape
+that fails meanwhile is the scraper's to retry.

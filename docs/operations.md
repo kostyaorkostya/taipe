@@ -39,6 +39,7 @@ and how to turn each on.
 | `listen.ingest`, `listen.query` | Addresses to listen on when the sockets are not handed over. | unset |
 | `listen.admin` | Path of the admin socket when it is not handed over. Unset and not handed over: no admin server runs, and restore mode refuses to start. | unset |
 | `listen.backup` | Path of the backup socket when it is not handed over. Unset and not handed over: nothing serves backups, restores or archiving, and restore mode refuses to start. | unset |
+| `listen.metrics` | Path of the metrics socket when it is not handed over. Unset and not handed over: no metrics server runs, and the processes still record their metrics. | unset |
 | `backup.batch_bytes` | Bytes of an encoded store call within which the backup server ends a batch of a restore or an unarchiving. A call passes it only when it holds a single entry that, with the call's envelope, does, which an entry near the line ceiling can; the ingest worker holds one batch in memory. At most 4 GiB less one byte, the longest frame of the backup server's channel. | 1 MiB |
 | `backup.in_flight_bytes` | Bytes of encoded calls the backup server lets wait for the ingest worker on its channel, in memory; the calls number at most this over `backup.batch_bytes`, rounded down, plus one ([spec/backup.md](spec/backup.md)). At least twice `backup.batch_bytes`, so that one call waits while the worker runs another; at twice, that holds only while each call fits `backup.batch_bytes`. Keep this over `backup.batch_bytes` below about 270: the ingest worker writes its answers blocking, and that many small answers must fit its socket's buffer, which charges each about 768 bytes, so about 270 fit the default 208 KiB. | 4 MiB |
 | `log.format` | `auto`, `journald` or `json`. | `auto` |
@@ -73,7 +74,7 @@ and how to turn each on.
 | `starter.suspect_timeout` | How long the indexer may work on what its heartbeat names, parsing one entry or running one training, before it is killed and that suspect blamed. | `30s` |
 | `starter.heartbeat_timeout` | How long the indexer may go without a heartbeat while its heartbeat names nothing. At least twice `indexer.poll` and at least `starter.suspect_timeout`. | `10m` |
 | `starter.cgroups` | `auto`, `require` or `off`. See Resource limits. | `auto` |
-| `starter.build_label` | Text the operator names the running build by, such as a revision or a release; the server gives it no meaning. Reported beside the SHA-256 of the server's executable. | empty |
+| `starter.build_label` | Text the operator names the running build by, such as a revision or a release; the server gives it no meaning. Reported beside the SHA-256 of the server's executable, and served beside it in `taipe_build_info` ([Metrics](#metrics)). | empty |
 | `verifier.enabled` | Whether the verifier checks every log and index while the server runs ([spec/processes.md](spec/processes.md)). | true |
 | `verifier.every` | Time from the start of one pass over every topic to the start of the next, above zero. | `1h` |
 | `resources.*` | See Resource limits. | unset |
@@ -81,7 +82,7 @@ and how to turn each on.
 | `chaos.interval` | Mean time between injections, above zero and at most 100 years. | `1h` |
 | `chaos.settle` | How long a group runs, and the server goes without a kill under memory pressure, before a fault is injected into it. | `10m` |
 | `chaos.seed` | Seed of the draws, so that a run can be replayed. Unset, the starter draws one and reports it. | unset |
-| `chaos.kill.<process>`, `chaos.stop.<process>`, `chaos.slow.<process>`, `chaos.squeeze.<process>` | Weight of the process in the choice of the one to kill, stop, slow down or squeeze. A mode other than `off` needs one above 0, and none on the verifier when `verifier.enabled` is false. | 0 |
+| `chaos.kill.<process>`, `chaos.stop.<process>`, `chaos.slow.<process>`, `chaos.squeeze.<process>` | Weight of the process in the choice of the one to kill, stop, slow down or squeeze. A mode other than `off` needs one above 0, and none on the verifier when `verifier.enabled` is false. A process the server does not run, such as `metrics` without a metrics socket, is never chosen. | 0 |
 | `chaos.stop.duration`, `chaos.slow.duration`, `chaos.squeeze.duration` | How long a stop, a slowdown or a squeeze lasts, above zero and at most 100 years for a fault with a weight. | `10s` |
 | `chaos.slow.cpus` | CPUs a slowed process gets, above 0 and at most 65536. | 0.1 |
 
@@ -177,8 +178,8 @@ issued again.
 starter.
 
 - Sockets. The starter takes its listening sockets by socket activation,
-  named `ingest`, `query`, `admin` and `backup` (`LISTEN_FDNAMES`), or
-  unnamed in that order, as systemfd passes them. Each name takes one socket; one
+  named `ingest`, `query`, `admin`, `backup` and `metrics`
+  (`LISTEN_FDNAMES`), or unnamed in that order, as systemfd passes them. Each name takes one socket; one
   listening on `[::]` takes IPv4 too unless `BindIPv6Only=ipv6-only`. A
   socket of another name is reported. Without activation the starter binds
   the `listen` addresses.
@@ -197,12 +198,19 @@ starter.
   so a backup needs both. A socket the starter binds at `listen.backup`
   is kept as the
   one at `listen.admin` is.
+- The metrics socket. Whoever can open it reads every metric
+  ([Metrics](#metrics)), so its file permissions are the access control.
+  A socket the starter binds at `listen.metrics` is kept as the one at
+  `listen.admin` is, so a scraper running as another user needs the
+  socket handed over with a mode or group that admits it (`SocketMode=`,
+  `SocketGroup=`).
 - Signals. SIGTERM or SIGINT to the starter stops the server. The other
   processes keep both blocked, so a terminal's interrupt or a stray
   SIGTERM acts on the starter alone. The unit sets `KillMode=mixed`,
   which sends the stop signal to the starter alone.
 - Stopping. The fronts stop accepting and drain for up to their
-  `drain_timeout`, and the admin server stops with them; the workers,
+  `drain_timeout`, and the admin server and the metrics server stop with
+  them; the workers,
   the ACL servers and the key holders follow, the backup server once the
   ingest front is down, and the indexer once every other process but the
   verifier is down. In restore mode the backup server stops at once and
@@ -239,7 +247,8 @@ starter.
   every entry, and the secrets redaction missed.
 - A restore needs the server in restore mode, `taipe-server run --config
   <file> --restore`, on a missing or empty data directory. The server then
-  serves the admin socket and the backup socket and no network listener.
+  serves the admin socket, the backup socket and, if it has one, the
+  metrics socket, and no network listener.
   A data directory takes one restore: another `admin restore` is refused
   until the data directory is emptied. A restore cut short leaves
   `logs/.restoring`, and the server starts in no other mode until the
@@ -305,7 +314,7 @@ itself, and `server`, which holds the whole server's limits and a cgroup
 per process, named as the process is: `ingest-front`, `ingest-worker`,
 `ingest-acl`, `ingest-key-holder`, `query-front`, `query-worker`,
 `query-acl`, `query-key-holder`, `indexer`, `verifier`, `admin`,
-`backup`. It kills what a crashed starter left in those cgroups.
+`backup`, `metrics`. It kills what a crashed starter left in those cgroups.
 
 ### Memory
 
@@ -331,7 +340,8 @@ per process, named as the process is: `ingest-front`, `ingest-worker`,
   each; its connections' buffers for the query front; a batch and a line
   for the indexer and the verifier; 8 MiB a lane for the query worker; and
   the backup server's below. The ingest worker, the ACL servers, the key
-  holders and the admin server count nothing but idle and the margin.
+  holders, the admin server and the metrics server count nothing but idle
+  and the margin.
 - The indexer's estimate leaves out a training of an index's dictionary:
   the sample it reads and the memory the trainer works in.
 - The verifier's, the ACL servers' and the admin server's estimates leave
@@ -371,10 +381,10 @@ per process, named as the process is: `ingest-front`, `ingest-worker`,
 
 - A process over its own limit is killed alone; its group restarts.
 - When the server or the host runs out, the kernel kills in this order:
-  the verifier first, then the indexer, the query worker, the query
-  front, the ingest front, the ACL servers, the key holders, the admin
-  server and the backup server, and the ingest worker last, each before
-  the starter. The starter ranks the processes in the range above its own
+  the verifier first, then the metrics server, the indexer, the query
+  worker, the query front, the ingest front, the ACL servers, the key
+  holders, the admin server and the backup server, and the ingest worker
+  last, each before the starter. The starter ranks the processes in the range above its own
   `oom_score_adj`, which the unit's `OOMScoreAdjust=` sets. Unprivileged,
   it cannot rank a process below its own value, and at 1000 the ranks
   meet.
@@ -509,13 +519,42 @@ of its group and the group's restart are reported at `info` with
 pressure while a squeeze lasts. Without the cpu or the memory controller,
 chaos reports that it cannot slow down or squeeze.
 
+## Metrics
+
+The metrics server serves on the metrics socket what every process
+records in its metrics page
+([spec/processes.md](spec/processes.md#metrics-pages)), over HTTP:
+`curl --unix-socket <socket> http://localhost/metrics` reads it.
+
+- `GET /metrics` is answered `200` with the metrics in the Prometheus text
+  format, version 0.0.4 (`text/plain; version=0.0.4`). Histograms are
+  cumulative `le` buckets.
+- Another method on `/metrics` is answered `405` with `Allow: GET`, and
+  any other path `404`. A request head that does not parse as HTTP/1.0 or
+  1.1 within its first 4096 bytes is answered `400`, and one still
+  incomplete at 4096 bytes or with more than 32 header fields `431`.
+  Every answer closes the connection, and what follows the head is
+  ignored.
+- The metrics server serves 4 connections at once; another waits on the
+  socket until one ends. It closes a connection 10 s after accepting it,
+  answered or not.
+- `taipe_build_info{sha256="…",label="…"} 1` names the build: the SHA-256
+  of the server's executable, which the starter also reports in `build`,
+  and `starter.build_label`, with `\`, `"` and a line feed escaped as
+  `\\`, `\"` and `\n`.
+- Every series is there from the start, at zero. Counters and histograms
+  carry on across a process's restarts and start again from zero with
+  the server, which a scraper reads as a counter reset.
+- A scrape that fails while the metrics server restarts, after a chaos
+  fault for instance, is the scraper's to retry: the pages lose nothing.
+
 ## Restarts
 
 - A process that exits is restarted with its group: a front with its
   worker, its ACL server and its key holder, and the ingest front's group
   also holds the backup server, when one runs. In restore mode the ingest
   worker and the backup server restart together. The admin server, the
-  indexer and the verifier restart alone.
+  indexer, the verifier and the metrics server restart alone.
 - A restart of the ingest group interrupts the backup, archiving,
   unarchiving or restore in progress ([spec/backup.md](spec/backup.md)
   states what each leaves).
