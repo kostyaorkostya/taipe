@@ -74,15 +74,24 @@ keeps, writes and reads a page.
 - The starter acts on nothing a process's page holds, unlike the
   heartbeat.
 - Without a metrics socket the pages are still made and written.
+- The metrics socket is the one Unix socket of the server whose peer is
+  outside the server and not trusted, and a Unix socket carries
+  descriptors, so the metrics server alone may neither send nor receive a
+  message that can carry one: a page it passed on could be reopened
+  writable, and a listener it passed on would accept beside it after its
+  restart.
 
 ## Invariants
 
 - A page holds numbers alone, laid out by the build's table.
 - Each page is handed writable to its own process alone, and the starter
   maps and writes only its own. The metrics server records into its own
-  page as every process does, and holds every other page through a
-  descriptor reopened read-only; its narrowing lets it open nothing, so it
-  cannot reopen one for writing.
+  page as every process does, and maps every other page read-only from a
+  descriptor the starter reopened read-only, which it closes before it
+  narrows itself; its narrowing lets it open nothing and send or receive
+  no descriptor, so neither it nor a peer of the metrics socket can reopen
+  a page for writing. A peer that runs as the server's user, or as root,
+  is the server host, which reaches every page through `/proc` anyway.
 - A reader takes a metric only from the pages of the processes the table
   names as its owners.
 - A process only stores into its page and adds to it, using no value an

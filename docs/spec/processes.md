@@ -975,10 +975,14 @@ metrics into a metrics page
   incarnation runs, each through a descriptor the starter reopened
   read-only, named `metrics-<process>`, `metrics-starter` for the
   starter's: the name tells it which process the page was made for. Such
-  a descriptor refuses a write and a writable mapping, and the metrics
-  server's filter lets it open nothing, so it cannot reopen one for
-  writing. It maps each read-only, renders what it reads and acts on no
-  value.
+  a descriptor refuses a write and a shared writable mapping. The metrics
+  server maps each page read-only and closes its descriptor before it
+  narrows itself, as every process does with its own page, so it holds no
+  page's descriptor. Its filter lets it open nothing and send or receive
+  no descriptor, so neither it nor a peer of the metrics socket can
+  reopen a page for writing, unless that peer runs as the server's user
+  or as root, which can reach every page through `/proc` anyway. It
+  renders what it reads and acts on no value.
 - Where Landlock holds a process, it can write no page but its own. Where
   the kernel lacks it, a process allowed to open files can reopen any
   page writable through `/proc/<pid>/fd`, the starter's included
