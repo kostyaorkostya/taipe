@@ -598,8 +598,11 @@ could read their state. Ids are in lowercase hex.
 - It reads at most 4 MiB of the metrics server's answer, and has the whole
   answer within 60 s of beginning to connect. An answer longer than that,
   or later, is a `failed` scrape.
-- It exits 1 when it cannot read the configuration or the control
-  database, printing nothing, and after printing every record when a
+- A data directory without a control database, as before the server
+  first ran with an admin socket, reads as an empty registry: no `topic`
+  and no `identity` record.
+- It exits 1 when it cannot read the configuration, or a control database
+  that is there, printing nothing, and after printing every record when a
   topic's log or index could not be read; else 0, whether or not the
   state of the processes could be read.
 
