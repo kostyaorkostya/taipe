@@ -531,12 +531,14 @@ async fn a_key_holder_killed_restarts_its_group_and_no_other() {
     collector.finish().await;
 }
 
-#[test]
-fn a_key_holder_whose_key_is_no_longer_32_bytes_stops_before_it_serves() {
+#[compio::test]
+async fn a_key_holder_whose_key_is_no_longer_32_bytes_stops_before_it_serves() {
     for (name, len) in [("server.key", 31), ("old.key", 33)] {
         let dir = TempDir::new().unwrap();
         std::fs::create_dir(dir.path().join("data")).unwrap();
+        register(dir.path());
         let server = Server::start_with_previous_keys(dir.path(), &["old.key"]);
+        Collector::connect(&server).await;
         let holder = server.pid_of("ingest-key-holder");
         std::fs::OpenOptions::new()
             .write(true)
