@@ -1010,7 +1010,7 @@ The starter reaps a process by waiting on its exit: once a process it
 runs exits, and once it has killed a process it spawned for a group start
 that failed. Each exit it reaps counts once.
 
-### Scrapes
+## Scrapes
 
 The metrics server answers on the metrics socket over HTTP/1.0 or 1.1
 (`Scrape` in `crates/taipe-metrics/src/http.rs`):
@@ -1020,9 +1020,10 @@ The metrics server answers on the metrics socket over HTTP/1.0 or 1.1
   Prometheus text format, version 0.0.4, with the content type
   `text/plain; version=0.0.4; charset=utf-8`.
 - Another method on `/metrics` is answered `405` with `Allow: GET`, and
-  any other path `404`. A head httparse refuses within its first 4096
-  bytes is answered `400`; one still incomplete at 4096 bytes, or with
-  more than 32 header fields, `431`. What the fields mean is not checked.
+  any other path `404`. A head that is not an HTTP/1.0 or 1.1 request
+  head within its first 4096 bytes, as httparse reads it in `Scrape`, is
+  answered `400`; one still incomplete at 4096 bytes, or with more than
+  32 header fields, `431`. What the fields mean is not checked.
 - Every answer carries `Content-Length` and `Connection: close`, and the
   connection ends with it. What follows the head is ignored.
 - The metrics server serves 4 connections at once and accepts no other
