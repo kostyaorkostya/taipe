@@ -546,17 +546,22 @@ records in its metrics page
 
 ## Status
 
-`taipe-server status --config <file>` prints what the server holds, on a
-running or a stopped server, as JSON lines, each one record whose `kind`
-says what it is
+`taipe-server status --config <file>` prints what the data directory and
+the metrics socket the file names hold, on a running or a stopped server,
+as JSON lines, each one record whose `kind` says what it is
 ([ADR 0042](decisions/0042-status-reads-the-databases-and-the-metrics-socket.md)).
-It reads the configuration's `data` and needs read access to it, so it
-runs as the server's user or as root. It reads the control database, then
-each live topic's index and log, read-only, one topic at a time
-([spec/storage.md](spec/storage.md#one-writer-per-tree)). It learns the state of the processes from the
-metrics socket alone: `--metrics-socket <path>` if given, else
-`listen.metrics`. A socket handed over by activation is reached only
-through `--metrics-socket`.
+It reads the file as it is now, which a running server may not have
+started with. It reads the configuration's `data` and needs read access
+to it, so it runs as the server's user or as root. It reads the control
+database, then each live topic's index and log, read-only, one topic at a
+time ([spec/storage.md](spec/storage.md#one-writer-per-tree)).
+
+It learns the state of the processes from the metrics socket alone:
+`--metrics-socket <path>` if given, else `listen.metrics`, which, when
+relative, it takes from its own working directory. A socket handed over by
+activation is not at `listen.metrics`, even when that is set, so
+`--metrics-socket` names it. Such a socket accepts while the server is
+stopped: scraping it starts the service, or fails after 60 s.
 
 It prints a `topic` record for each topic the registry holds, deleted and
 archived ones included, then an `identity` record for each identity, then
@@ -567,7 +572,7 @@ could read their state. Ids are in lowercase hex.
 |---|---|
 | `topic` | `id`, `name`, `state` (`live`, `archived` or `deleted`), and for an archived topic `end`, as `admin topic list` prints them. `log_end`: the LSN of the log's last entry, 0 for an empty log. `streams`: how many streams the log holds. `index_position`: the index's position, 0 for an index that has no header yet ([spec/index.md](spec/index.md#header-and-recovery)). It is read before the log end, so it is past the log end only after a power loss rolled the log back. `entries_behind`: `log_end` less `index_position`, counting a topic with no index yet as at 0, and 0 while the index is past the log end. `log_error`, `index_error`: why the log or the index could not be read, else null. |
 | `identity` | `id`, `name`, `write_topic`, and `streams`: how many streams of the identity its write topic's log holds. |
-| `server` | `processes`: whether the `process` records follow. If not, `reason`: `no_socket` when neither `--metrics-socket` nor `listen.metrics` names one, `unreachable` when connecting to it failed, as on a stopped server, or `failed` when the scrape failed or did not answer with the starter's metrics; and `error`, what failed, for the last two. `socket`: the path it scraped, or null. |
+| `server` | `processes`: whether the `process` records follow. If not, `reason`: `no_socket` when neither `--metrics-socket` nor `listen.metrics` names one, `unreachable` when connecting to it failed, as on a stopped server that bound its own socket, or `failed` when the scrape failed or did not answer with the starter's metrics; and `error`, what failed, for the last two. `socket`: the path it scraped, or null. |
 | `process` | `name`, as the starter's metrics label it. `running`: whether the starter has spawned it and not yet reaped it. `starts`: how many times the starter spawned it. `last_start`: when it last did, in RFC 3339, or null if never. `last_exit`: null if the starter has reaped no exit of it, `success`, or the reason the last one failed: `code`, `sandbox`, `oom` or `signal`. |
 
 - A field it could not read is null: a topic's `log_end` and `streams`
