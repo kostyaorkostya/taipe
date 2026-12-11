@@ -41,7 +41,8 @@ The operator's tool for topics and identities, used on the server host.
 **Status**:
 The operator's command, `taipe-server status`, that prints each topic's
 log end and index position, each identity's streams, and the state of each
-process as the metrics socket serves it.
+process.
+_Avoid_: status alone for a process's exit status
 
 ### Log
 
