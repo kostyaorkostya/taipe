@@ -391,8 +391,8 @@ Holds the metrics socket, its own metrics page, and every other page as
 a read-only mapping, with no descriptor for any page. Besides the pages
 it holds what every process is handed: the configuration, which names
 the server's paths and settings and holds no key, the incarnation id and
-the server's public key, and the SHA-256 of the server's executable
-([spec/processes.md](spec/processes.md#starting-a-process)). It can serve
+the server's public key, and, handed to it alone, the SHA-256 of the
+server's executable ([spec/processes.md](spec/processes.md#starting-a-process)). It can serve
 any of these to every reader of the metrics socket, and anything as any
 process's metrics, the starter's included. Its filter lets it open
 nothing and send or receive no descriptor, so it cannot reopen a page for
