@@ -153,6 +153,38 @@ regardless gets the registers of the process's threads but none of its
 memory ([spec/processes.md](spec/processes.md)). Not defended: key
 material those registers held at the crash.
 
+### Reader of the metrics socket
+
+Whoever the metrics socket's file permissions admit
+([operations.md](operations.md#metrics)). It learns counts and timings
+of the whole server: what each process records, the state of each process
+(its starts and when it last started, its exits and why each last one
+failed, whether it runs), the kills under memory pressure, each fault
+chaos injected, and the build's SHA-256 and `starter.build_label`. Every
+label value of a metric in a page is listed in the build's table, so it
+learns no topic, identity, path, entry text or query term
+([ADR 0041](decisions/0041-metrics-are-pages-the-starter-keeps.md)).
+
+It reaches the metrics server alone, which reads at most 4096 bytes of a
+request's head, closes each connection a fixed time after accepting it
+and serves a fixed number at once, so a malformed, oversized or stalled
+request crashes nothing and costs bounded memory. Not defended: a reader
+that keeps every connection the metrics server serves open keeps other
+scrapers waiting.
+
+Any compromised process of the server can make the metrics it owns say
+anything, and a reader of the metrics socket takes nothing else from its
+page. So it can send what it holds, log text for the indexer and the
+workers, to every reader of the metrics socket and whatever store a
+scraper keeps: per scrape, at most 8 bytes per slot of the metrics it
+owns. A process that owns no metric, as the verifier today, sends
+nothing through its page. Counters it forged outlive its restarts until
+the server restarts. Every process, the verifier included, also chooses
+when and how it exits, and so what the starter's metrics say about it
+and about the processes its exits restart: a few bits per restart of its
+group, at the pace the restart backoff allows
+([ADR 0041](decisions/0041-metrics-are-pages-the-starter-keeps.md)).
+
 ### Hostile or misconfigured tree on the agent host
 
 An agent can write anything beneath the collector's roots. The collector
@@ -343,6 +375,18 @@ key and connection-key root, and the query worker its cursor key, which
 give it no request it does not already run, no answer it does not
 already make and no cursor it does not already seal.
 
+### Compromised metrics server
+
+Holds the metrics socket, its own metrics page and every other page
+read-only. It can serve anything as any process's metrics, the starter's
+included, and serve nothing. It reads numbers alone: a page holds no
+text, and the build's label is the operator's. Its filter lets it open
+nothing, so it cannot reopen a page for writing, nor reach a database, a
+log or a key, and it writes no page but its own; Landlock grants it no
+path, and it has no channel but its control channel, so it reaches no
+other process. The starter acts on nothing a page holds
+([spec/processes.md](spec/processes.md#metrics-pages)).
+
 ### Hostile content in session logs
 
 Session logs carry text from web pages and tool output, and an agent can
@@ -426,7 +470,9 @@ collide with one whose streams the logs still hold
   process is held by seccomp and the unit's sandbox alone, and reports so
   ([raspberry-pi.md](raspberry-pi.md)). A server process allowed to open
   files can then reopen another's memfd through `/proc/<pid>/fd`, which
-  exposes the group keys, and, unless Yama's `ptrace_scope` is 1 or more,
+  exposes the group keys and lets it write any metrics page, the
+  starter's included, so that the metrics socket serves whatever it
+  chooses as any process's metrics and state, and, unless Yama's `ptrace_scope` is 1 or more,
   read and write another's memory through `/proc/<pid>/mem`, which gives
   it whatever that process holds, the backup server's channel to the
   ingest worker included
