@@ -537,9 +537,9 @@ records in its metrics page
   and `starter.build_label`.
 - Every series of the starter and of each process the server runs is
   there from the start, at zero; a process the server does not run has
-  no series but the starter's rows about it. Counters and histograms
-  carry on across a process's restarts and start again from zero with
-  the server, which a scraper reads as a counter reset.
+  no series but those the starter's page holds about it. Counters and
+  histograms carry on across a process's restarts and start again from
+  zero with the server, which a scraper reads as a counter reset.
 - A scrape that fails while the metrics server is down or stopped, after
   a chaos fault for instance, is the scraper's to retry: the pages lose
   nothing.
