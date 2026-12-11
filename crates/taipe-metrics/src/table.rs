@@ -455,6 +455,7 @@ mod tests {
 
     fn check(table: &Table) {
         let mut names = HashSet::new();
+        let mut samples = Vec::new();
         let mut next = 0;
         for metric in table.metrics() {
             let name = metric.name;
@@ -478,6 +479,7 @@ mod tests {
                     Unit::Bytes => "_bytes",
                 };
                 assert!(name.ends_with(suffix), "{name}");
+                samples.extend(["_bucket", "_sum", "_count"].map(|part| format!("{name}{part}")));
             }
             assert!(!metric.help.is_empty(), "{name}");
             assert!(!metric.help.contains(['\\', '\n']), "{name}");
@@ -485,6 +487,10 @@ mod tests {
             let mut labels = HashSet::new();
             for &(label, values) in metric.labels {
                 assert!(is_word(label, "_") && label != "le", "{name}: {label}");
+                assert!(
+                    label.starts_with(|c: char| c.is_ascii_lowercase()),
+                    "{name}: {label}"
+                );
                 assert!(labels.insert(label), "{name}: {label} twice");
                 assert!(!values.is_empty(), "{name}: {label}");
                 for value in values {
@@ -503,6 +509,12 @@ mod tests {
             next += metric.width();
         }
         assert_eq!(table.slots(), next);
+        for sample in samples {
+            assert!(
+                !names.contains(sample.as_str()),
+                "{sample} is a histogram's"
+            );
+        }
     }
 
     #[test]
