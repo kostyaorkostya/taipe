@@ -20,7 +20,8 @@ pub enum Refused {
     MethodNotAllowed,
     Malformed,
     /// A head longer than [`Scrape::MAX_HEAD`], or with more than
-    /// [`Scrape::MAX_HEADERS`] header fields.
+    /// [`Scrape::MAX_HEADERS`] header fields, that httparse has not refused
+    /// within those bounds.
     TooLarge,
 }
 
