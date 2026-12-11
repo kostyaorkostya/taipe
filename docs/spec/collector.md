@@ -171,8 +171,8 @@ processes do, while it has one thread and before its runtime exists
 - Seccomp leaves it what every process needs, opening and listing files
   and directories, inotify, waiting on many descriptors, sending and
   receiving messages that can carry descriptors (`sendmsg`, `recvmsg`),
-  and making TCP sockets and connecting them. `io_uring_setup` fails in it as in the
-  fronts.
+  and making TCP sockets and connecting them. `io_uring_setup` fails in it
+  as in the fronts.
 - It can create, change or remove no file and make no process.
 - It reports `sandboxed` with how fully the kernel enforces Landlock.
   Without Landlock it runs under seccomp alone.

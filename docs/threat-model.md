@@ -496,11 +496,11 @@ collide with one whose streams the logs still hold
   process is held by seccomp and the unit's sandbox alone, and reports so
   ([raspberry-pi.md](raspberry-pi.md)). A server process allowed to open
   files can then reopen another's memfd through `/proc/<pid>/fd`, which
-  exposes the group keys and lets it write any metrics page, the
-  starter's included, so that the metrics socket serves whatever it
-  chooses as any process's metrics and state, and, unless Yama's `ptrace_scope` is 1 or more,
-  read and write another's memory through `/proc/<pid>/mem`, which gives
-  it whatever that process holds, the backup server's channel to the
+  exposes the group keys and lets it write any metrics page, the starter's
+  included, so that the metrics socket serves whatever it chooses as any
+  process's metrics and state, and, unless Yama's `ptrace_scope` is 1 or
+  more, read and write another's memory through `/proc/<pid>/mem`, which
+  gives it whatever that process holds, the backup server's channel to the
   ingest worker included
   ([ADR 0035](decisions/0035-the-backup-servers-channel-carries-no-key.md)).
 

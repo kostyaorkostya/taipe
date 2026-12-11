@@ -21,8 +21,8 @@ Terms are those of [GLOSSARY.md](../GLOSSARY.md).
   worker, an ACL server and a key holder. The admin server keeps the
   registry of topics and identities. The backup server reads every log
   for backups and archiving, and hands what a restore or an unarchive
-  stores to the ingest worker. The metrics server serves the counts and
-  timings every process records to a scraper, on the metrics socket.
+  stores to the ingest worker. The metrics server serves a scraper, on the
+  metrics socket, the counts and timings every process records.
 - Query CLI: the agent's tool. It lists, searches and reads the topics
   its identity is allowed, one topic a search or show, read-only.
 - Admin CLI: the operator's tool for topics and identities, over the admin

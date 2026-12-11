@@ -179,10 +179,10 @@ starter.
 
 - Sockets. The starter takes its listening sockets by socket activation,
   named `ingest`, `query`, `admin`, `backup` and `metrics`
-  (`LISTEN_FDNAMES`), or unnamed in that order, as systemfd passes them. Each name takes one socket; one
-  listening on `[::]` takes IPv4 too unless `BindIPv6Only=ipv6-only`. A
-  socket of another name is reported. Without activation the starter binds
-  the `listen` addresses.
+  (`LISTEN_FDNAMES`), or unnamed in that order, as systemfd passes them.
+  Each name takes one socket; one listening on `[::]` takes IPv4 too
+  unless `BindIPv6Only=ipv6-only`. A socket of another name is reported.
+  Without activation the starter binds the `listen` addresses.
 - The admin socket. Whoever can open it holds every capability over topics
   and identities, so its file permissions are the access control. The
   admin server serves one connection at a time, and refuses a second
@@ -210,13 +210,12 @@ starter.
   which sends the stop signal to the starter alone.
 - Stopping. The fronts stop accepting and drain for up to their
   `drain_timeout`, and the admin server and the metrics server stop with
-  them; the workers,
-  the ACL servers and the key holders follow, the backup server once the
-  ingest front is down, and the indexer once every other process but the
-  verifier is down. In restore mode the backup server stops at once and
-  the ingest worker follows it. The starter kills what remains
-  10 s past the longer drain timeout, and at once on a second stop
-  signal. systemd kills what remains after `TimeoutStopSec=`.
+  them; the workers, the ACL servers and the key holders follow, the
+  backup server once the ingest front is down, and the indexer once every
+  other process but the verifier is down. In restore mode the backup
+  server stops at once and the ingest worker follows it. The starter kills
+  what remains 10 s past the longer drain timeout, and at once on a second
+  stop signal. systemd kills what remains after `TimeoutStopSec=`.
 - Data. The starter creates `logs/`, `indexes/` and `control/` under
   `data`. The databases need one host and a local file system.
 
@@ -313,8 +312,8 @@ Below its cgroup the starter makes `supervisor`, which holds the starter
 itself, and `server`, which holds the whole server's limits and a cgroup
 per process, named as the process is: `ingest-front`, `ingest-worker`,
 `ingest-acl`, `ingest-key-holder`, `query-front`, `query-worker`,
-`query-acl`, `query-key-holder`, `indexer`, `verifier`, `admin`,
-`backup`, `metrics`. It kills what a crashed starter left in those cgroups.
+`query-acl`, `query-key-holder`, `indexer`, `verifier`, `admin`, `backup`,
+`metrics`. It kills what a crashed starter left in those cgroups.
 
 ### Memory
 
@@ -386,10 +385,10 @@ per process, named as the process is: `ingest-front`, `ingest-worker`,
   ingest front, the ACL servers, the key holders, the admin server and the
   backup server, and the ingest worker last, each before the starter. The
   kernel weighs each rank against the process's size, so a much larger
-  process can go before a smaller one ranked above it. The starter ranks the processes in the range above its own
-  `oom_score_adj`, which the unit's `OOMScoreAdjust=` sets. Unprivileged,
-  it cannot rank a process below its own value, and at 1000 the ranks
-  meet.
+  process can go before a smaller one ranked above it. The starter ranks
+  the processes in the range above its own `oom_score_adj`, which the
+  unit's `OOMScoreAdjust=` sets. Unprivileged, it cannot rank a process
+  below its own value, and at 1000 the ranks meet.
 - Where the kernel has pressure stall information, the starter acts before
   the out-of-memory killer: when the server stalls on memory it kills the
   first process in that order that holds more than its floor, never the
@@ -541,8 +540,9 @@ records in its metrics page
   no series but the starter's rows about it. Counters and histograms
   carry on across a process's restarts and start again from zero with
   the server, which a scraper reads as a counter reset.
-- A scrape that fails while the metrics server restarts, after a chaos
-  fault for instance, is the scraper's to retry: the pages lose nothing.
+- A scrape that fails while the metrics server is down or stopped, after
+  a chaos fault for instance, is the scraper's to retry: the pages lose
+  nothing.
 
 ## Restarts
 

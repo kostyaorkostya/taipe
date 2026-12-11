@@ -97,11 +97,11 @@ the files.
 - Every process but the fronts, the key holders and the metrics server has
   a temporary directory of its own, `<incarnation id>/<process>` under the
   server's temporary directory ([operations.md](../operations.md)), where
-  SQLite puts what it spills. It reads, writes, creates and removes there, and
-  `SQLITE_TMPDIR` names it. The starter makes an incarnation's temporary
-  directories before it starts any process and removes them as it stops.
-  As it starts, it removes every directory in the server's temporary
-  directory named as an incarnation id, and nothing else there.
+  SQLite puts what it spills. It reads, writes, creates and removes there,
+  and `SQLITE_TMPDIR` names it. The starter makes an incarnation's
+  temporary directories before it starts any process and removes them as
+  it stops. As it starts, it removes every directory in the server's
+  temporary directory named as an incarnation id, and nothing else there.
 - The process that writes a tree checkpoints its databases.
 - The ingest worker makes the logs follow the registry, and the indexer
   makes the indexes follow the logs ([registry.md](registry.md)).
@@ -149,7 +149,7 @@ of a run is the starter's own build, with a fresh address space
   and every process the primary key's public key. Of the processes the
   starter runs, only the key holders hold a private key.
 - It hands the metrics server the SHA-256 of the server's executable,
-  which it reads once as it starts.
+  which the starter computes once, from the file it runs, as it starts.
 - Each time a group starts, the starter draws three keys of 32 random
   bytes each and hands each, in a sealed memfd, to two of the group's
   processes and to no other process it runs: the ticket key to the key
@@ -784,9 +784,9 @@ The starter runs the server in restore mode when told to
 - It refuses to start without an admin socket and a backup socket.
 - It runs the admin server, the backup server, the ingest worker, the
   indexer, the verifier, and the metrics server when it has a metrics
-  socket. It runs no query service, and none of the
-  ingest front, its ACL server and its key holder, so no collector writes
-  while the logs are restored.
+  socket. It runs no query service, and none of the ingest front, its ACL
+  server and its key holder, so no collector writes while the logs are
+  restored.
 - The ingest group is the ingest worker and the backup server. The
   worker has neither a voucher key nor a connection-key root, serves the
   backup server's channel alone, and between requests reads the registry
@@ -1100,14 +1100,14 @@ injected into each process is on the starter's own page
 - The starter tells the fronts, the admin server, the metrics server and
   the verifier to stop, and the backup server once the ingest front is
   down, at once in restore mode, which has no ingest front. The metrics
-  server drops the scrapes in progress. A front stops
-  accepting, ends its connections as [wire.md](wire.md) states, and then
-  closes its channels. The backup server ends its backup socket's
-  connection and closes its channel. The workers, the ACL servers and the
-  key holders end as their fronts close the channels, and in restore mode
-  the ingest worker as the backup server closes its channel. The starter
-  tells the indexer to stop once every other process but the verifier is
-  down; the verifier only reads.
+  server drops the scrapes in progress. A front stops accepting, ends its
+  connections as [wire.md](wire.md) states, and then closes its channels.
+  The backup server ends its backup socket's connection and closes its
+  channel. The workers, the ACL servers and the key holders end as their
+  fronts close the channels, and in restore mode the ingest worker as the
+  backup server closes its channel. The starter tells the indexer to stop
+  once every other process but the verifier is down; the verifier only
+  reads.
 - A stopping front drops the connections still open after its drain
   timeout, so it ends on its own.
 - The starter kills what remains a margin past the fronts' drain timeout,
