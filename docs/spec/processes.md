@@ -1027,7 +1027,8 @@ The metrics server answers on the metrics socket over HTTP/1.0 or 1.1
   connection ends with it. What follows the head is ignored.
 - The metrics server serves 4 connections at once and accepts no other
   meanwhile, so another waits on the socket, as far as its listen backlog
-  allows, until one ends; past the backlog a connection is refused.
+  allows, until one ends; past the backlog a blocking connect waits on,
+  and a non-blocking one fails with `EAGAIN`.
 - It closes a connection 10 s after it accepted it, answered or not.
 - `taipe_build_info` is no page's metric: its label values are the
   SHA-256 the starter handed the metrics server, in lowercase hex, and
