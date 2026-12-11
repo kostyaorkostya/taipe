@@ -177,6 +177,10 @@ fn a_stalled_client_is_dropped_and_does_not_stop_the_next() {
     stalled.write_all(b"GET /metr").unwrap();
     let body = scrape(dir.path());
     assert!(body.contains("taipe_build_info"), "{body}");
+    stalled.set_nonblocking(true).unwrap();
+    let still_open = stalled.read(&mut [0]).unwrap_err();
+    assert_eq!(still_open.kind(), std::io::ErrorKind::WouldBlock);
+    stalled.set_nonblocking(false).unwrap();
     assert_eq!(read_to_end(&mut stalled), "");
 }
 
