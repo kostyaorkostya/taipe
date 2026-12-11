@@ -5,7 +5,8 @@ process's state. `taipe-server status` is a command, not a request to the
 server: it opens the control database and each topic's log and index
 read-only, as a reader of each tree, and learns the state of the processes
 from the metrics socket alone, so that it works on a stopped server and
-reaches no process of a running one but the metrics server.
+reaches no process of a running one but the metrics server. Under socket
+activation, a scrape of the metrics socket starts a stopped service.
 [operations.md](../operations.md#status) states what it prints, and
 [spec/storage.md](../spec/storage.md#one-writer-per-tree) its place among
 the readers.

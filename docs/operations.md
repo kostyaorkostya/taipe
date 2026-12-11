@@ -546,8 +546,8 @@ records in its metrics page
 
 ## Status
 
-`taipe-server status --config <file>` prints what the data directory and
-the metrics socket the file names hold, on a running or a stopped server,
+`taipe-server status --config <file>` prints what the data directory the
+file names holds and what the metrics socket it scrapes serves, on a running or a stopped server,
 as JSON lines, each one record whose `kind` says what it is
 ([ADR 0042](decisions/0042-status-reads-the-databases-and-the-metrics-socket.md)).
 It reads the file as it is now, which a running server may not have
@@ -559,9 +559,10 @@ time ([spec/storage.md](spec/storage.md#one-writer-per-tree)).
 It learns the state of the processes from the metrics socket alone:
 `--metrics-socket <path>` if given, else `listen.metrics`, which, when
 relative, it takes from its own working directory. A socket handed over by
-activation is not at `listen.metrics`, even when that is set, so
-`--metrics-socket` names it. Such a socket accepts while the server is
-stopped: scraping it starts the service, or fails after 60 s.
+activation need not be at `listen.metrics`, even when that is set, and
+`--metrics-socket` then names it. Such a socket accepts while its socket
+unit listens, the server stopped or not: scraping it starts a stopped
+service, or fails after 60 s.
 
 It prints a `topic` record for each topic the registry holds, deleted and
 archived ones included, then an `identity` record for each identity, then
