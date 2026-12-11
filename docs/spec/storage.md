@@ -54,12 +54,18 @@ exactly one writing process
 
 | Tree | Writer | Readers |
 |---|---|---|
-| `logs/` | ingest worker | indexer, query worker, verifier, backup server |
-| `indexes/` | indexer | query worker |
-| `control/` | admin server | ACL servers, ingest worker, backup server |
+| `logs/` | ingest worker | indexer, query worker, verifier, backup server, `status` |
+| `indexes/` | indexer | query worker, `status` |
+| `control/` | admin server | ACL servers, ingest worker, backup server, `status` |
 
 - Every other access is read-only. A reader needs no write access to the
   directory a database lives in.
+- `status` is no process of the server: the operator runs it, on a running
+  or a stopped server
+  ([ADR 0042](../decisions/0042-status-reads-the-databases-and-the-metrics-socket.md)).
+  It opens one topic's log and index at a time, after the control
+  database, and reads no entry and no doc
+  ([operations.md](../operations.md#status)).
 - A restore and an unarchive write through these writers, and no other
   process: the admin server replays the audit log, and the ingest worker
   stores the logs ([backup.md](backup.md)).
