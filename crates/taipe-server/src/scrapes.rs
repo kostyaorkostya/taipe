@@ -284,6 +284,18 @@ mod tests {
     /// than a socket's send buffer.
     const COPIES: usize = 100;
 
+    fn header(answer: &str, name: &str) -> usize {
+        answer
+            .split_once("\r\n\r\n")
+            .unwrap()
+            .0
+            .lines()
+            .find_map(|line| line.strip_prefix(name))
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
     /// Whether `stream` is still open with nothing yet to read.
     fn waits(stream: &mut UnixStream) -> bool {
         stream.set_nonblocking(true).unwrap();
@@ -388,6 +400,20 @@ mod tests {
             "{}",
             &answer[..64]
         );
+        running.stop();
+    }
+
+    #[test]
+    fn an_answer_past_the_send_buffer_is_written_whole_as_the_peer_takes_it() {
+        let running = Running::start(LONG, COPIES);
+        let mut unread = running.connect();
+        unread.write_all(GET).unwrap();
+        let other = asked(&running, GET);
+        let answer = read_to_end(&mut unread);
+        assert!(answer.len() > 1 << 20, "{}", answer.len());
+        assert_eq!(answer, other);
+        let body = answer.split_once("\r\n\r\n").unwrap().1;
+        assert_eq!(body.len(), header(&answer, "Content-Length: "));
         running.stop();
     }
 }
