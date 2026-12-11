@@ -201,9 +201,9 @@ starter.
 - The metrics socket. Whoever can open it reads every metric
   ([Metrics](#metrics)), so its file permissions are the access control.
   A socket the starter binds at `listen.metrics` is kept as the one at
-  `listen.admin` is, so a scraper running as another user needs the
-  socket handed over with a mode or group that admits it (`SocketMode=`,
-  `SocketGroup=`).
+  `listen.admin` is, so a scraper running as another unprivileged user
+  needs the socket handed over with a mode or group that admits it
+  (`SocketMode=`, `SocketGroup=`).
 - Signals. SIGTERM or SIGINT to the starter stops the server. The other
   processes keep both blocked, so a terminal's interrupt or a stray
   SIGTERM acts on the starter alone. The unit sets `KillMode=mixed`,
