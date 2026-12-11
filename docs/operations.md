@@ -575,14 +575,16 @@ could read their state. Ids are in lowercase hex.
 | `server` | `processes`: whether the `process` records follow. If not, `reason`: `no_socket` when neither `--metrics-socket` nor `listen.metrics` names one, `unreachable` when connecting to it failed, as on a stopped server that bound its own socket, or `failed` when the scrape failed or did not answer with the starter's metrics; and `error`, what failed, for the last two. `socket`: the path it scraped, or null. |
 | `process` | `name`, as the starter's metrics label it. `running`: whether the starter has spawned it and not yet reaped it. `starts`: how many times the starter spawned it. `last_start`: when it last did, in RFC 3339, or null if never. `last_exit`: null if the starter has reaped no exit of it, `success`, or the reason the last one failed: `code`, `sandbox`, `oom` or `signal`. |
 
-- A field it could not read is null: a topic's `log_end` and `streams`
-  when the topic is not live, no log is in place (before the ingest
-  worker's sync, or for a stranded topic) or its log could not be read;
+- A field it could not read is null. Every field read from a database is
+  null for a topic that is not live, whose databases it does not open,
+  `log_error` and `index_error` included. For a live topic: its `log_end`
+  and `streams` when no log is in place (before the ingest worker's sync,
+  or for a stranded topic) or its log could not be read;
   its `index_position` when it has no index yet or its index could not be
   read; its `entries_behind` when its `log_end` is null or its index could
-  not be read; and an identity's `streams` when it has no write topic or
-  that topic's `log_end` is null. A topic with no log in place has a null
-  `log_error`.
+  not be read. A topic with no log in place has a null `log_error`. An
+  identity's `streams` is null when it has no write topic or that topic's
+  `log_end` is null.
 - A topic whose log or index cannot be read is reported in its record and
   does not stop the others.
 - Its output is for the operator who ran it: besides the ids and names of
