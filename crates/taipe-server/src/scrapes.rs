@@ -135,7 +135,6 @@ fn serve(
     }
 }
 
-/// Whether a connection stays open after a turn.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Turn {
     Open,

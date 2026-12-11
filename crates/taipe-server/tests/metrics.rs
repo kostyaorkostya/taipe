@@ -239,7 +239,7 @@ fn chaos_accepts_a_weight_under_each_fault_for_the_metrics_server() {
 }
 
 #[test]
-fn the_metrics_server_holds_no_pages_descriptor_once_narrowed() {
+fn the_metrics_server_holds_no_page_descriptor_once_narrowed() {
     let dir = TempDir::new().unwrap();
     data(&dir);
     let server = started(dir.path(), "");
