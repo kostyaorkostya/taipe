@@ -538,7 +538,7 @@ async fn a_key_holder_whose_key_is_no_longer_32_bytes_stops_before_it_serves() {
         std::fs::create_dir(dir.path().join("data")).unwrap();
         register(dir.path());
         let server = Server::start_with_previous_keys(dir.path(), &["old.key"]);
-        Collector::connect(&server).await;
+        let _holder_took_its_keys = Collector::connect(&server).await;
         let holder = server.pid_of("ingest-key-holder");
         std::fs::OpenOptions::new()
             .write(true)
