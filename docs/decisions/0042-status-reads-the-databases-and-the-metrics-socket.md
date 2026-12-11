@@ -17,9 +17,6 @@ the readers.
   listed in the build's table, so no metric names a topic
   ([ADR 0041](0041-metrics-are-pages-the-starter-keeps.md)); the metrics
   carry aggregates over every topic, and `status` carries each topic's.
-- Reading the starter's metrics page directly. A page is an anonymous
-  memfd that only the starter and the processes it was handed to hold, so
-  no command can reach it; the metrics socket serves it.
 - The starter answering for its processes. It accepts no connection
   ([ADR 0041](0041-metrics-are-pages-the-starter-keeps.md)).
 
