@@ -544,6 +544,52 @@ records in its metrics page
   a chaos fault for instance, is the scraper's to retry: the pages lose
   nothing.
 
+## Status
+
+`taipe-server status --config <file>` prints what the server holds, on a
+running or a stopped server, as JSON lines, each one record whose `kind`
+says what it is
+([ADR 0042](decisions/0042-status-reads-the-databases-and-the-metrics-socket.md)).
+It reads the configuration's `data` and needs read access to it, so it
+runs as the server's user or as root. It opens the control database and
+then each topic's log and index read-only, one topic at a time, and reads
+no entry and no doc. It learns the state of the processes from the
+metrics socket alone: `--metrics-socket <path>` if given, else
+`listen.metrics`. A socket handed over by activation is reached only
+through `--metrics-socket`.
+
+It prints a `topic` record for each topic the registry holds, deleted and
+archived ones included, then an `identity` record for each identity, then
+one `server` record, then a `process` record for each process, if it
+could read their state. Ids are in lowercase hex.
+
+| Record | Fields |
+|---|---|
+| `topic` | `id`, `name`, `state` (`live`, `archived` or `deleted`), and for an archived topic `end`, as `admin topic list` prints them. `log_end`: the LSN of the log's last entry, 0 for an empty log. `streams`: how many streams the log holds. `index_position`: the index's position. `entries_behind`: `log_end` less `index_position`, counting an index not yet made or begun as at 0, and 0 while the index is ahead of a log a power loss rolled back. `log_error`, `index_error`: why the log or the index could not be read, else null. |
+| `identity` | `id`, `name`, `write_topic`, and `streams`: how many streams of the identity its write topic's log holds. |
+| `server` | `processes`: whether the `process` records follow. If not, `reason`: `no_socket` when neither `--metrics-socket` nor `listen.metrics` names one, `unreachable` when connecting to it failed, as on a stopped server, or `failed` when the scrape failed or did not answer with the starter's metrics; and `error`, what failed, for the last two. `socket`: the path it scraped, or null. |
+| `process` | `name`, as the starter's metrics label it. `running`: whether the starter has spawned it and not yet reaped it. `starts`: how many times the starter spawned it. `last_start`: when it last did, in RFC 3339, or null if never. `last_exit`: null if the starter has reaped no exit of it, `success`, or the reason the last one failed: `code`, `sandbox`, `oom` or `signal`. |
+
+- A field it could not read is null: a topic's log fields when the topic
+  is not live, has no log yet or its log could not be read, its
+  `index_position` when it has no index yet, its index has not begun or
+  could not be read, and an identity's `streams` when it has no write
+  topic or that topic's log fields are null.
+- A topic whose log or index cannot be read is reported in its record and
+  does not stop the others.
+- The `process` records are what the metrics socket serves of the
+  starter's metrics, `taipe_starter_*`, which only the starter's page
+  holds ([Metrics](#metrics)): one for each process the starter can run,
+  whether or not this incarnation runs it. They are read in one scrape
+  after the databases, so they and the other records are of slightly
+  different moments.
+- It waits at most 60 s for the metrics server's answer, then reports the
+  scrape as `failed`.
+- It exits 1 when it cannot read the configuration or the control
+  database, printing nothing, and after printing every record when a
+  topic's log or index could not be read; else 0, whether or not the
+  state of the processes could be read.
+
 ## Restarts
 
 - A process that exits is restarted with its group: a front with its
