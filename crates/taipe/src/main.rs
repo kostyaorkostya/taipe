@@ -11,7 +11,7 @@ use taipe::config::Config;
 use taipe::{Invocation, TcpDial, execute};
 use taipe_client::Credential;
 use taipe_core::clock::{Clock, SystemClock};
-use taipe_sys::{Enforced, Sandbox};
+use taipe_sys::{Enforced, Sandbox, Syscalls};
 use taipe_wire::OsRandom;
 
 #[global_allocator]
@@ -94,6 +94,7 @@ fn prepare(config: Option<PathBuf>) -> Result<TcpDial, String> {
     };
     let enforced = Sandbox::new()
         .connect(port)
+        .allow(Syscalls::Ancillary)
         .apply()
         .map_err(|error| format!("cannot sandbox the CLI: {error}"))?;
     if enforced == Enforced::Not {

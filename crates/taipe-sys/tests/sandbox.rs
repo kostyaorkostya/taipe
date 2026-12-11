@@ -5,13 +5,20 @@
 
 use std::env;
 use std::fs;
-use std::io;
+use std::io::{self, IoSlice, IoSliceMut};
+use std::mem::MaybeUninit;
 use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Command, ExitCode, ExitStatus};
 use std::thread;
 
+use rustix::net::{
+    RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
+    SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
+};
 use taipe_sys::{Enforced, Sandbox, SandboxError, Syscalls, Tree};
 
 const CASE_VAR: &str = "TAIPE_SANDBOX_CASE";
@@ -77,6 +84,21 @@ const CASES: &[(&str, Case, Outcome)] = &[
     (
         "the_clock_is_read_after_narrowing",
         monotonic_clock,
+        Outcome::Exits,
+    ),
+    (
+        "a_descriptor_sent_without_ancillary_kills",
+        send_rights_without_ancillary,
+        Outcome::KilledBySigsys,
+    ),
+    (
+        "a_message_received_without_ancillary_kills",
+        receive_without_ancillary,
+        Outcome::KilledBySigsys,
+    ),
+    (
+        "a_descriptor_passes_under_ancillary",
+        rights_under_ancillary,
         Outcome::Exits,
     ),
 ];
@@ -370,4 +392,58 @@ fn monotonic_clock(_: &Path) {
     Sandbox::new().apply().unwrap();
     let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
     assert!(now.tv_sec > 0 || now.tv_nsec > 0);
+}
+
+/// Sends one byte on `socket`, with `fd` in an `SCM_RIGHTS` message.
+fn send_rights(socket: &UnixStream, fd: BorrowedFd<'_>) -> io::Result<usize> {
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut control = SendAncillaryBuffer::new(&mut space);
+    let fds = [fd];
+    assert!(control.push(SendAncillaryMessage::ScmRights(&fds)));
+    Ok(sendmsg(
+        socket,
+        &[IoSlice::new(b"x")],
+        &mut control,
+        SendFlags::empty(),
+    )?)
+}
+
+/// Receives one byte on `socket`, returning the descriptors it carried.
+fn receive_rights(socket: &UnixStream) -> io::Result<Vec<OwnedFd>> {
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut control = RecvAncillaryBuffer::new(&mut space);
+    let mut byte = [0];
+    recvmsg(
+        socket,
+        &mut [IoSliceMut::new(&mut byte)],
+        &mut control,
+        RecvFlags::empty(),
+    )?;
+    Ok(control
+        .drain()
+        .flat_map(|message| match message {
+            RecvAncillaryMessage::ScmRights(fds) => fds.collect(),
+            _ => Vec::new(),
+        })
+        .collect())
+}
+
+fn send_rights_without_ancillary(_: &Path) {
+    let (ours, _theirs) = UnixStream::pair().unwrap();
+    Sandbox::new().apply().unwrap();
+    let _ = send_rights(&ours, ours.as_fd());
+}
+
+fn receive_without_ancillary(_: &Path) {
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    send_rights(&theirs, theirs.as_fd()).unwrap();
+    Sandbox::new().apply().unwrap();
+    let _ = receive_rights(&ours);
+}
+
+fn rights_under_ancillary(_: &Path) {
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    Sandbox::new().allow(Syscalls::Ancillary).apply().unwrap();
+    assert_eq!(send_rights(&theirs, theirs.as_fd()).unwrap(), 1);
+    assert_eq!(receive_rights(&ours).unwrap().len(), 1);
 }

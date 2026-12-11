@@ -39,6 +39,10 @@ pub enum Syscalls {
     /// `io_uring_setup` fails with `ENOSYS`, so compio falls back to it: a
     /// filter cannot see the operations a ring carries.
     Poll,
+    /// Sending and receiving messages with `sendmsg` and `recvmsg`, which can
+    /// pass descriptors to a peer (`SCM_RIGHTS`). compio's vectored socket
+    /// operations and the journal's large reports use them.
+    Ancillary,
 }
 
 /// How much of its Landlock ruleset the kernel enforces.
@@ -276,6 +280,7 @@ impl Syscalls {
                 libc::SYS_timerfd_create,
                 libc::SYS_timerfd_settime,
             ],
+            Self::Ancillary => vec![libc::SYS_sendmsg, libc::SYS_recvmsg],
         };
         if self == Self::Files {
             allowed.extend(Self::ACCESS);
@@ -291,7 +296,7 @@ impl Syscalls {
                 libc::SYS_readlink,
             ][..],
             Self::ReadFiles => &[libc::SYS_open],
-            Self::Watch | Self::Accept => &[],
+            Self::Watch | Self::Accept | Self::Ancillary => &[],
             Self::Poll => &[libc::SYS_epoll_wait],
         });
         allowed
@@ -301,7 +306,7 @@ impl Syscalls {
     fn unsupported(self) -> &'static [i64] {
         match self {
             Self::Poll => &[libc::SYS_io_uring_setup],
-            Self::Files | Self::ReadFiles | Self::Watch | Self::Accept => &[],
+            Self::Files | Self::ReadFiles | Self::Watch | Self::Accept | Self::Ancillary => &[],
         }
     }
 }
@@ -413,9 +418,7 @@ impl Allowed {
             libc::SYS_fcntl,
             libc::SYS_ppoll,
             libc::SYS_recvfrom,
-            libc::SYS_recvmsg,
             libc::SYS_sendto,
-            libc::SYS_sendmsg,
             libc::SYS_getsockopt,
             libc::SYS_setsockopt,
             libc::SYS_memfd_create,

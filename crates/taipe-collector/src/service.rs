@@ -154,7 +154,8 @@ impl Service {
             .fold(sandbox, Sandbox::connect)
             .allow(Syscalls::ReadFiles)
             .allow(Syscalls::Watch)
-            .allow(Syscalls::Poll);
+            .allow(Syscalls::Poll)
+            .allow(Syscalls::Ancillary);
         match self.sink.socket() {
             Some(socket) => sandbox.socket(socket),
             None => sandbox,

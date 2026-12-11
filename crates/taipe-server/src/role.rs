@@ -151,6 +151,7 @@ impl Process {
         if self.opens_files() {
             sandbox = sandbox.tree(temp, Tree::Write).allow(Syscalls::Files);
         }
+        sandbox = sandbox.allow(Syscalls::Ancillary);
         match sink.socket() {
             Some(socket) => sandbox.socket(socket),
             None => sandbox,
@@ -203,7 +204,7 @@ mod tests {
     #[test]
     fn a_key_holder_keeps_nothing_beyond_what_every_process_keeps() {
         for process in [Process::IngestKeyHolder, Process::QueryKeyHolder] {
-            assert_eq!(sandbox(process), Sandbox::new());
+            assert_eq!(sandbox(process), Sandbox::new().allow(Syscalls::Ancillary));
         }
     }
 
@@ -212,7 +213,10 @@ mod tests {
         for process in [Process::IngestFront, Process::QueryFront] {
             assert_eq!(
                 sandbox(process),
-                Sandbox::new().allow(Syscalls::Accept).allow(Syscalls::Poll)
+                Sandbox::new()
+                    .allow(Syscalls::Accept)
+                    .allow(Syscalls::Poll)
+                    .allow(Syscalls::Ancillary)
             );
         }
     }
@@ -226,6 +230,7 @@ mod tests {
                 .allow(Syscalls::Accept)
                 .tree(TEMP, Tree::Write)
                 .allow(Syscalls::Files)
+                .allow(Syscalls::Ancillary)
         );
     }
 
@@ -239,6 +244,7 @@ mod tests {
                 .tree(trees.control, Tree::Read)
                 .tree(TEMP, Tree::Write)
                 .allow(Syscalls::Files)
+                .allow(Syscalls::Ancillary)
         );
     }
 
@@ -252,6 +258,7 @@ mod tests {
                 .tree(trees.indexes, Tree::Write)
                 .tree(TEMP, Tree::Write)
                 .allow(Syscalls::Files)
+                .allow(Syscalls::Ancillary)
         );
     }
 
@@ -266,6 +273,7 @@ mod tests {
                 .allow(Syscalls::Accept)
                 .tree(TEMP, Tree::Write)
                 .allow(Syscalls::Files)
+                .allow(Syscalls::Ancillary)
         );
     }
 
