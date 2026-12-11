@@ -21,7 +21,8 @@ Terms are those of [GLOSSARY.md](../GLOSSARY.md).
   worker, an ACL server and a key holder. The admin server keeps the
   registry of topics and identities. The backup server reads every log
   for backups and archiving, and hands what a restore or an unarchive
-  stores to the ingest worker.
+  stores to the ingest worker. The metrics server serves the counts and
+  timings every process records to a scraper, on the metrics socket.
 - Query CLI: the agent's tool. It lists, searches and reads the topics
   its identity is allowed, one topic a search or show, read-only.
 - Admin CLI: the operator's tool for topics and identities, over the admin
@@ -33,6 +34,7 @@ agent ---writes--> session logs <--reads-- collector -(write identity)-> server
 agent ---runs----> query CLI -------------------------(read identity)--> server
 operator --------> admin CLI -------------(admin socket, server host)--> server
 operator --------> admin CLI ------------(backup socket, server host)--> server
+scraper --------------------------------(metrics socket, server host)--> server
 ```
 
 taipe provides tools of the right shape. Wiring them into hosts and
@@ -94,6 +96,11 @@ In the order an attacker reaches them ([threat-model.md](threat-model.md)):
   file permissions are its access control, and through its channel to
   the ingest worker, which carries no key
   ([ADR 0035](decisions/0035-the-backup-servers-channel-carries-no-key.md)).
+- The metrics server: reads every metrics page and writes none but its
+  own, opens no file, has no channel but its control channel, and is
+  reached only through the metrics socket on the server host, whose file
+  permissions are its access control
+  ([ADR 0041](decisions/0041-metrics-are-pages-the-starter-keeps.md)).
 - Content: session logs hold untrusted text, so every hit says what
   produced it.
 
@@ -276,11 +283,12 @@ Processes and storage:
 - In the collector, filesystem notifications give latency and a periodic
   rescan gives correctness ([spec/collector.md](spec/collector.md)).
 - A front restarts with its worker, ACL server and key holder, and the
-  ingest front with the backup server too; the admin server, the indexer
-  and the verifier restart alone. Clients reconnect
+  ingest front with the backup server too; the admin server, the indexer,
+  the verifier and the metrics server restart alone. Clients reconnect
   ([spec/processes.md](spec/processes.md)).
-- Under memory pressure the verifier goes first, then the indexer, and
-  the backup server just before the ingest worker, which goes last
+- Under memory pressure the verifier goes first, then the metrics server
+  and the indexer, and the backup server just before the ingest worker,
+  which goes last
   ([operations.md](operations.md)).
 - Reports carry topics, LSNs, heads, paths and error text, never an
   entry's text or a query's terms, since session logs hold secrets that
