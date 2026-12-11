@@ -189,8 +189,10 @@ outlive its restarts until the incarnation ends. Every process, the
 verifier included, also chooses when and how it exits, and how much
 memory it takes, and so what the starter's metrics say about it and
 about the processes its exits and its memory move: a few bits per
-restart of its group, at the pace the restart backoff allows, and per
-kill under memory pressure, at the pace the starter's relief allows
+restart of its group, at the pace the restart backoff allows, per kill
+under memory pressure, at the pace the starter's relief allows, and per
+kill by the kernel's out-of-memory killer, at the pace of the killed
+process's restarts
 ([ADR 0041](decisions/0041-metrics-are-pages-the-starter-keeps.md)).
 
 ### Hostile or misconfigured tree on the agent host
