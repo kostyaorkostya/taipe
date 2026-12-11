@@ -3,8 +3,6 @@
 use libfuzzer_sys::fuzz_target;
 use taipe_metrics::{Asked, Scrape};
 
-/// Checks that `response` is one whole HTTP response that closes the
-/// connection, with as many body bytes as it says.
 fn check_response(response: &[u8]) {
     let mut headers = [httparse::EMPTY_HEADER; 8];
     let mut parsed = httparse::Response::new(&mut headers);
