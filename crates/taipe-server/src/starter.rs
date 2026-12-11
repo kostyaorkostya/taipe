@@ -191,7 +191,7 @@ struct Shared {
     /// The metrics socket, and its path if the starter bound it.
     metrics: Option<(UnixListener, Option<PathBuf>)>,
     /// The SHA-256 of the server's executable, for the metrics server.
-    executable: [u8; 32],
+    sha256: [u8; 32],
     incarnation: IncarnationId,
     /// The incarnation's temporary directories, to remove when it stops.
     temp: TempDirs,
@@ -357,7 +357,7 @@ impl Starter {
             warn!(%error, "cannot keep the processes off transparent huge pages");
         }
         config.validate()?;
-        let executable = Self::report_build(&config.starter.build_label)?;
+        let sha256 = Self::report_build(&config.starter.build_label)?;
         Self::check_mode(&config.data, mode)?;
         Trees::of(&config.data).create()?;
         if restore {
@@ -403,7 +403,7 @@ impl Starter {
             admin,
             backup,
             metrics,
-            executable,
+            sha256,
             incarnation,
             temp,
             mode,
@@ -1267,7 +1267,7 @@ impl Starter {
             command.env_remove(SQLITE_TMPDIR_VAR);
         }
         if role == Process::Metrics {
-            command.env(BUILD_VAR, hex::encode(self.shared.executable));
+            command.env(BUILD_VAR, hex::encode(self.shared.sha256));
         } else {
             command.env_remove(BUILD_VAR);
         }
