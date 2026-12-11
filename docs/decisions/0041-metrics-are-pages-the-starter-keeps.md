@@ -53,8 +53,8 @@ and reads a page.
   text for the indexer and the workers, to whoever reads the metrics, in
   at most 8 bytes per slot of those metrics per scrape. A process that
   owns no metric, as the verifier does today, has a page but sends
-  nothing through it. Counters a process forged
-  outlive its restarts until the incarnation ends.
+  nothing through it. Counters a process forged outlive its restarts
+  until the incarnation ends.
 - Every process, the verifier included, can still choose when and how it
   exits, and so what the starter's rows say about it and about the
   processes its exits and its memory move: a few bits per restart of its
