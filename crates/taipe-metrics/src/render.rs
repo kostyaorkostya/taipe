@@ -4,9 +4,11 @@ use std::io::Write as _;
 use crate::{Counter, Gauge, Histogram, Kind, Metric, MetricsRead, Table, Unit};
 
 impl Table {
-    /// Appends to `out` every metric of the table in the Prometheus text
-    /// format, version 0.0.4: for each process and its page in `pages`, every
-    /// series of each metric the process owns, labelled with the process.
+    /// Appends to `out` the table in the Prometheus text format, version
+    /// 0.0.4: for every metric, its `# HELP` and `# TYPE`, then, for each
+    /// process in `pages` that owns it, every series of it, labelled first
+    /// with `process`: the process's name, or the metric's own `process` value
+    /// where it has that label.
     pub fn render(&self, pages: &[(&str, &dyn MetricsRead)], out: &mut Vec<u8>) {
         for metric in self.metrics() {
             let _ = writeln!(out, "# HELP {} {}", metric.name, metric.help);

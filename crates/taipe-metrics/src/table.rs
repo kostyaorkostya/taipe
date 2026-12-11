@@ -190,6 +190,8 @@ pub struct Buckets {
 }
 
 impl Buckets {
+    /// Returns buckets bounded by `2^least` to `2^most` microseconds.
+    ///
     /// # Panics
     ///
     /// Panics unless `least <= most <= 63`.
@@ -198,6 +200,8 @@ impl Buckets {
         Self::new(Unit::Micros, least, most)
     }
 
+    /// Returns buckets bounded by `2^least` to `2^most` bytes.
+    ///
     /// # Panics
     ///
     /// Panics unless `least <= most <= 63`.
