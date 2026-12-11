@@ -7,8 +7,8 @@ and keeps as it does the heartbeat page, and the starter records the state
 of its processes into a page of its own. A process of its own, `metrics`,
 serves every page in Prometheus's text format, over HTTP on a Unix socket.
 
-[spec/processes.md](../spec/processes.md) states who makes, keeps, writes
-and reads a page.
+[spec/processes.md](../spec/processes.md) states the rules for who makes,
+keeps, writes and reads a page.
 
 ## Considered options
 
