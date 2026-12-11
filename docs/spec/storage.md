@@ -63,8 +63,9 @@ exactly one writing process
 - `status` is no process of the server: the operator runs it, on a running
   or a stopped server
   ([ADR 0042](../decisions/0042-status-reads-the-databases-and-the-metrics-socket.md)).
-  It opens one topic's log and index at a time, after the control
-  database, and reads no entry and no doc
+  It reads the control database, then holds one live topic's index and
+  log open at a time, and reads no entry and no doc, so its memory does
+  not grow with the size of a log
   ([operations.md](../operations.md#status)).
 - A restore and an unarchive write through these writers, and no other
   process: the admin server replays the audit log, and the ingest worker

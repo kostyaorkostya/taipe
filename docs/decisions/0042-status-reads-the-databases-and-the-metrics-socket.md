@@ -24,13 +24,12 @@ the readers.
   identities, which no metric carries, to the operator who ran it.
 - It reads a database beside its writer, so the rules
   [spec/storage.md](../spec/storage.md#one-writer-per-tree) sets for a
-  reader hold for it, a torn WAL index among them.
-- It holds one topic's databases open at a time and reads no entry and no
-  doc, so its memory does not grow with the size of a log.
+  reader hold for it, a torn WAL index among them. That spec also bounds
+  what it holds open, so that its memory does not grow with the size of a
+  log.
 - What it prints of the processes is what the metrics socket serves of the
   starter's metrics: whatever a process can make them say by how it exits
   ([ADR 0041](0041-metrics-are-pages-the-starter-keeps.md)), and whatever
   a compromised metrics server serves
-  ([threat-model.md](../threat-model.md#compromised-metrics-server)). So
-  it reads a bounded answer within a deadline, and such a server cannot
-  make it hold more memory or wait longer than those allow.
+  ([threat-model.md](../threat-model.md#compromised-metrics-server)),
+  which also states what bounds such a server's hold on `status`.
