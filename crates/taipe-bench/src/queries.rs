@@ -594,9 +594,32 @@ impl Drawing<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{HashMap, HashSet};
+    use std::num::NonZeroU64;
+
     use taipe_core::search::{Order, Query};
 
-    use super::Drawing;
+    use super::{Draw, Drawing, Survey};
+    use crate::Xorshift;
+
+    fn survey(texts: &[&str]) -> Survey {
+        Survey {
+            texts: texts.iter().map(|&text| text.to_owned()).collect(),
+            keys: Vec::new(),
+            trigrams: HashMap::new(),
+        }
+    }
+
+    fn drawing(survey: &Survey, seed: u64) -> Drawing<'_> {
+        Drawing {
+            survey,
+            random: Xorshift::new(NonZeroU64::new(seed).unwrap()),
+            per_cell: 1,
+            fill: [[0; 4]; 3],
+            seen: HashSet::new(),
+            queries: Vec::new(),
+        }
+    }
 
     fn query(terms: &[&str], exclude: &[&str], order: Order) -> Query {
         Query {
@@ -621,5 +644,24 @@ mod tests {
         ] {
             assert_ne!(Drawing::key(&other), key, "{other:?}");
         }
+    }
+
+    #[test]
+    fn a_near_miss_is_two_halves_of_a_doc_drawn_apart() {
+        let text = "abcdefghijklmnopqrstuvwxyz0123456789";
+        let survey = survey(&[text]);
+        let halves = |term: &str| {
+            let (first, second) = term.split_at(term.len() / 2);
+            text.contains(first) && text.contains(second)
+        };
+        let mut apart = 0;
+        for seed in 1..=20 {
+            let (term, how) = drawing(&survey, seed).term(Draw::NearMiss, 8).unwrap();
+            assert_eq!(how, ["near-miss"]);
+            assert_eq!(term.len(), 8, "{term}");
+            assert!(halves(&term), "{term}");
+            apart += usize::from(!text.contains(&term));
+        }
+        assert_ne!(apart, 0);
     }
 }
