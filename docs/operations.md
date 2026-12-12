@@ -570,7 +570,7 @@ prints, for a live topic whose log it reads, a `stream` record for each
 stream of that log, then the topic's `topic` record. Then it prints an `identity` record for each
 identity, then one `server` record, then a `process` record for each
 process, if it could read their state. Ids are in lowercase hex, and times
-in RFC 3339.
+in UTC as RFC 3339 to the millisecond (`2026-11-29T09:00:00.000Z`).
 
 | Record | Fields |
 |---|---|
@@ -578,7 +578,7 @@ in RFC 3339.
 | `stream` | `topic`, `identity`, `path`, and `last_append`: the stream's append time. `path` is a string when it is UTF-8, and otherwise in base64 under `path_base64`, as `print` prints a path ([spec/backup.md](spec/backup.md#printing)). |
 | `identity` | `id`, `name`, `write_topic`, `streams`: how many streams of the identity its write topic's log holds, and `last_append`: the newest append time of those streams. |
 | `server` | `processes`: whether the `process` records follow. If not, `reason`: `no_socket` when neither `--metrics-socket` nor `listen.metrics` names one, `unreachable` when connecting to it failed, as on a stopped server that bound its own socket, or `failed` when the scrape failed, a connect that waits past the deadline included, or did not answer with the starter's metrics; and `error`, what failed, for the last two. `socket`: the path it scraped, or null. |
-| `process` | `name`, as the starter's metrics label it. `running`: whether the starter has spawned it and not yet reaped it. `starts`: how many times the starter spawned it. `last_start`: when it last did, in RFC 3339, or null if never. `last_exit`: null if the starter has reaped no exit of it, `success`, or the reason the last one failed: `code`, `sandbox`, `oom` or `signal`. |
+| `process` | `name`, as the starter's metrics label it. `running`: whether the starter has spawned it and not yet reaped it. `starts`: how many times the starter spawned it. `last_start`: when it last did, or null if never. `last_exit`: null if the starter has reaped no exit of it, `success`, or the reason the last one failed: `code`, `sandbox`, `oom` or `signal`. |
 
 - A field it could not read is null. Every field read from a database is
   null for a topic that is not live, whose databases it does not open,
