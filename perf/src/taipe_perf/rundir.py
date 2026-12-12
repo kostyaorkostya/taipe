@@ -98,4 +98,4 @@ class RunDirectory:
         partial.replace(self.file(name))
 
     def write_state(self, state: State, **details: Any) -> None:
-        self.write_json(self.STATE, {"state": state.value, "marker": None, **details})
+        self.write_json(self.STATE, {"state": state.value, **details})

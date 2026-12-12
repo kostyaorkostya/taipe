@@ -114,7 +114,6 @@ def test_a_run_starts_the_server_in_its_cgroup_and_stops_it_cleanly(
     assert code == Exit.VALID, said
     assert json.loads((run_dir / "state.json").read_text()) == {
         "state": "completed",
-        "marker": None,
     }
     manifest = json.loads((run_dir / "manifest.json").read_text())
     for name in ("taipe-server", "taipe-collector", "taipe-bench"):

@@ -95,7 +95,6 @@ def test_a_run_directory_is_made_once_and_written_whole(tmp_path: Path) -> None:
     run_dir.write_state(State.FAILED, error="why")
     assert json.loads(run_dir.file("state.json").read_text()) == {
         "state": "failed",
-        "marker": None,
         "error": "why",
     }
     assert sorted(path.name for path in run_dir.path.iterdir()) == ["state.json"]
