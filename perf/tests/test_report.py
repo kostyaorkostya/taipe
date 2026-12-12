@@ -371,6 +371,9 @@ def test_a_peak_not_reset_at_an_intervals_start_is_told_as_such(tmp_path: Path) 
     assert second["server"]["peak_within_interval"] is False
     text = (run_dir / "report.txt").read_text()
     assert text.count("(since before the interval: the peak was not reset)") == 1
+    summary = (run_dir / "summary.md").read_text()
+    assert summary.count(" (not reset) |") == 1
+    assert "| 7.0 MB (not reset) |" in summary
 
 
 def test_a_first_interval_that_starts_without_a_marker_has_a_peak_not_reset(

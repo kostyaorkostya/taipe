@@ -996,10 +996,11 @@ class Summary:
             for interval in report["intervals"]:
                 server = interval["server"]
                 partial = " (partial)" if interval["partial"] else ""
+                peak = "" if server["peak_within_interval"] else " (not reset)"
                 lines.append(
                     f"| {Show.bound(interval['from'])} to {Show.bound(interval['to'])}{partial} "
                     f"| {Show.number(interval['seconds'])} | {Show.number(server['cores'])} "
-                    f"| {Show.number(server['peak_memory_bytes'])} "
+                    f"| {Show.number(server['peak_memory_bytes'])}{peak} "
                     f"| {cls.rate(server['ingest'])} | {cls.rate(server['index'])} "
                     f"| {Show.number(server['device_bytes_written'])} "
                     f"| {Show.number(server['write_amplification'])} "
