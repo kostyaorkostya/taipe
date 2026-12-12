@@ -751,6 +751,32 @@ fn a_server_turning_away_a_connection_as_busy_is_recorded_and_not_asked_again() 
     assert_eq!(reports(&reported, turned_away).len(), 2);
 }
 
+#[test]
+fn pooled_requests_after_the_servers_idle_timeout_are_all_answered() {
+    let (serving, _ready) = Serving::start("[query.front]\nidle_timeout = \"1s\"\n");
+    let driver = serving.driver(2, Arc::new(SystemClock));
+    let plan = [
+        planned(0.0, 1, Mode::Pooled),
+        planned(0.0, 4, Mode::Pooled),
+        planned(3.0, 5, Mode::Pooled),
+        planned(3.0, 2, Mode::Pooled),
+    ];
+    let searches = searches();
+    let records = drive(&driver, &plan, &searches);
+    assert_eq!(records.len(), plan.len(), "{records:#?}");
+    for record in &records {
+        let line = usize::try_from(record["line"].as_u64().unwrap()).unwrap();
+        let planned = &plan[line - 1];
+        assert_eq!(record["outcome"], "answered", "{record}");
+        assert_eq!(
+            record["hits"],
+            json!(serving.direct(&searches[&planned.query])),
+            "{record}"
+        );
+    }
+    serving.server.stop();
+}
+
 /// Serves a query listener on `listener` while `drive` runs, each
 /// connection on a thread of its own as `serve` does, and returns what
 /// `drive` returned with how many connections were made.
@@ -989,8 +1015,80 @@ fn a_fresh_requests_record_is_written_before_its_connection_ends() {
     assert_eq!(*open_when_recorded.lock().unwrap(), Some(true));
 }
 
+/// Answers the first search of a connection with an empty page, counting
+/// it in `served`, then ends the connection for `ending` and reads what the
+/// client sends until it leaves.
+fn answer_once_then_end(mut stream: TcpStream, served: &AtomicUsize, ending: Reason) {
+    let answer = testing::hello(&mut stream, &fake_key()).unwrap();
+    let mut front = testing::Server::accept(stream, answer);
+    let Some(Request::Search { reply, .. }) = front.request() else {
+        panic!("no search");
+    };
+    served.fetch_add(1, Ordering::SeqCst);
+    let page = Page {
+        hits: Vec::new(),
+        next: None,
+    };
+    reply.search(&mut front.queries, Ok(page));
+    front.queries.close(ending);
+    front.flush().unwrap();
+    front.drain();
+}
+
 #[test]
-fn a_pooled_connection_near_the_end_of_its_lifetime_is_replaced() {
+fn a_pooled_request_on_a_connection_ended_idle_or_shutting_down_goes_out_on_a_new_one() {
+    for reason in [Reason::Idle, Reason::Shutdown] {
+        for pool in [1, 3] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let driver = fake_driver(listener.local_addr().unwrap(), pool, Arc::new(SystemClock));
+            let served = AtomicUsize::new(0);
+            let plan = [0; 6].map(|_| planned(0.0, 4, Mode::Pooled));
+            let (records, connections) = while_serving(
+                &listener,
+                |stream| answer_once_then_end(stream, &served, reason),
+                || drive(&driver, &plan, &fake_searches()),
+            );
+            let context = format!("{reason:?}, pool {pool}: {records:#?}");
+            assert_eq!(served.load(Ordering::SeqCst), plan.len(), "{context}");
+            assert_eq!(connections, plan.len(), "{context}");
+            assert_eq!(records.len(), plan.len(), "{context}");
+            for record in &records {
+                assert_eq!(record["outcome"], "answered", "{context}");
+                assert!(record["connected"].is_f64(), "{context}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_pooled_request_on_a_connection_ended_as_expired_is_not_sent_again() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let driver = fake_driver(listener.local_addr().unwrap(), 1, Arc::new(SystemClock));
+    let served = AtomicUsize::new(0);
+    let plan = [planned(0.0, 4, Mode::Pooled), planned(0.0, 4, Mode::Pooled)];
+    let (records, connections) = while_serving(
+        &listener,
+        |stream| answer_once_then_end(stream, &served, Reason::Expired),
+        || drive(&driver, &plan, &fake_searches()),
+    );
+    assert_eq!(served.load(Ordering::SeqCst), 1);
+    assert_eq!(connections, 1);
+    let records = by_sent(records);
+    assert_eq!(records.len(), 2, "{records:#?}");
+    assert_eq!(records[0]["outcome"], "answered", "{records:#?}");
+    assert_eq!(records[1]["outcome"], "ended", "{records:#?}");
+    assert_eq!(
+        records[1]["error"], "the server ended the connection: Expired",
+        "{records:#?}"
+    );
+    assert_eq!(records[1]["connected"], Value::Null, "{records:#?}");
+}
+
+/// The connection the first request opens holds back its end until the
+/// second request, on the connection that replaced it, is read; the
+/// driver must not have closed the first by then.
+#[test]
+fn a_pooled_connection_near_the_end_of_its_lifetime_is_replaced_without_waiting_for_its_end() {
     struct Shifted {
         by: AtomicU64,
     }
@@ -1015,7 +1113,6 @@ fn a_pooled_connection_near_the_end_of_its_lifetime_is_replaced() {
         Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>,
     );
     let lifetime = Duration::from_nanos(testing::LIFETIME);
-    let served = AtomicUsize::new(0);
     let past_lifetime = |written| {
         if written == 1 {
             clock.by.store(
@@ -1024,14 +1121,42 @@ fn a_pooled_connection_near_the_end_of_its_lifetime_is_replaced() {
             );
         }
     };
+    let accepted = AtomicUsize::new(0);
+    let (replaced, replacing) = mpsc::channel();
+    let replacing = Mutex::new(replacing);
+    let replaced = Mutex::new(replaced);
+    let open_when_replaced = Mutex::new(None);
+    let page = || Page {
+        hits: Vec::new(),
+        next: None,
+    };
+    let serve = |stream: TcpStream| {
+        if accepted.fetch_add(1, Ordering::SeqCst) == 0 {
+            let answer = testing::hello(&mut &stream, &fake_key()).unwrap();
+            let mut server = testing::Server::accept(&stream, answer);
+            let Some(Request::Search { reply, .. }) = server.request() else {
+                panic!("no search");
+            };
+            reply.search(&mut server.queries, Ok(page()));
+            server.flush().unwrap();
+            replacing.lock().unwrap().recv_timeout(WITHIN).unwrap();
+            *open_when_replaced.lock().unwrap() = Some(still_open(&stream));
+        } else {
+            testing::serve(stream, &fake_key(), |request, queries| {
+                let Request::Search { reply, .. } = request else {
+                    panic!("not a search");
+                };
+                replaced.lock().unwrap().send(()).unwrap();
+                reply.search(queries, Ok(page()));
+            });
+        }
+    };
     let plan = [planned(0.0, 4, Mode::Pooled), planned(1.0, 4, Mode::Pooled)];
-    let (records, connections) = while_serving(
-        &listener,
-        |stream| answer_by_term(stream, &served),
-        || drive_watched(&driver, &plan, &fake_searches(), past_lifetime),
-    );
+    let (records, connections) = while_serving(&listener, serve, || {
+        drive_watched(&driver, &plan, &fake_searches(), past_lifetime)
+    });
     assert_eq!(connections, 2);
-    assert_eq!(served.load(Ordering::SeqCst), 2);
+    assert_eq!(*open_when_replaced.lock().unwrap(), Some(true));
     let records = by_sent(records);
     assert_eq!(records.len(), 2, "{records:#?}");
     for record in &records {

@@ -105,12 +105,15 @@ pub struct Record {
     pub line: usize,
     #[serde(flatten)]
     pub planned: Planned,
-    /// When the driver began the request: began to connect, or for a
-    /// pooled request on an open connection, began to send it.
+    /// When the driver began the request on the connection that carried
+    /// it: began to connect, or on an open pooled connection began to send.
+    /// A pooled request whose open connection the server had ended without
+    /// reading it is carried by a new connection, and sent when the driver
+    /// began to connect that one.
     pub sent: f64,
-    /// When the handshake of the connection the request opened was done;
-    /// `None` for a request on an open connection, or whose handshake was
-    /// not done.
+    /// When the handshake of the connection the request opened was done,
+    /// after which its search was sent; `None` for a request sent on an
+    /// open connection, or whose handshake was not done.
     pub connected: Option<f64>,
     /// When the server's answer, refusal or end arrived.
     pub answered: Option<f64>,
@@ -169,18 +172,31 @@ fn order_named<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Order, D::E
         .map_err(serde::de::Error::custom)
 }
 
+/// What came of a search on a connection, for the connection.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Searched {
+    /// An answer or a refusal; the connection stays open.
+    Open,
+    /// The connection ended or failed, the request perhaps read.
+    Ended,
+    /// The server ended the connection as idle or shutting down before an
+    /// answer: it runs no request of the connection then.
+    Unread,
+}
+
 /// Carries out a query plan against a server's query listener, as the
 /// identity of a credential, searching one topic.
 ///
 /// Each request is sent at its planned time, or as soon after as the
-/// driver can, and sent once: nothing is sent again, whatever came of it.
-/// A search asks for a first page and takes the answer as the query CLI
-/// does.
+/// driver can, and the server gets it once: nothing the server may have
+/// read is sent again, whatever came of it. A search asks for a first page
+/// and takes the answer as the query CLI does.
 pub struct Driver {
     pub addresses: Vec<SocketAddr>,
     pub credential: Credential,
     pub topic: TopicId,
-    /// The connections the plan's pooled requests share.
+    /// The connections the plan's pooled requests share, each carrying one
+    /// request at a time.
     pub pool: NonZeroUsize,
     pub clock: Arc<dyn Clock + Send + Sync>,
     pub random: Arc<dyn Random + Send + Sync>,
@@ -337,16 +353,19 @@ impl Driver {
             connected: Some(self.since(start)),
             ..record
         };
-        let open = self.search(&mut connection, request.query, start, &mut record);
+        let searched = self.search(&mut connection, request.query, start, &mut record);
         let _ = records.send(record);
-        if open {
+        if searched == Searched::Open {
             self.close(connection);
         }
     }
 
     /// Carries out the pooled requests `queue` hands out, one at a time on
-    /// one connection, opened when a request needs it and again once the
-    /// server ended it or its lifetime leaves no room for a request.
+    /// one connection. A request opens a connection when none is open, and a
+    /// new one when it finds the open one ended by the server as idle or
+    /// shutting down, which then runs no request of it. A connection whose
+    /// lifetime leaves no room for a request is ended, and the server's end
+    /// is awaited only after the request that replaced it.
     fn serve_pool(
         &self,
         start: Instant,
@@ -357,29 +376,37 @@ impl Driver {
         loop {
             let next = queue.lock().expect("no pool thread panics").recv();
             let Ok(request) = next else { break };
-            if let Some(stale) =
-                held.take_if(|connection| self.clock.now() >= connection.last_start())
-            {
-                self.close(stale);
+            let retiring = held
+                .take_if(|connection| self.clock.now() >= connection.last_start())
+                .map(|connection| self.retire(connection));
+            let mut record = None;
+            if let Some(mut connection) = held.take() {
+                let mut on_open = Record::sent(request, self.since(start));
+                match self.search(&mut connection, request.query, start, &mut on_open) {
+                    Searched::Open => (held, record) = (Some(connection), Some(on_open)),
+                    Searched::Ended => record = Some(on_open),
+                    Searched::Unread => {}
+                }
             }
-            let mut record = Record::sent(request, self.since(start));
-            let mut connection = match held.take() {
-                Some(connection) => connection,
-                None => match self.connect() {
-                    Ok(connection) => {
+            let record = record.unwrap_or_else(|| {
+                let mut record = Record::sent(request, self.since(start));
+                match self.connect() {
+                    Ok(mut connection) => {
                         record.connected = Some(self.since(start));
-                        connection
+                        let searched =
+                            self.search(&mut connection, request.query, start, &mut record);
+                        if searched == Searched::Open {
+                            held = Some(connection);
+                        }
+                        record
                     }
-                    Err(error) => {
-                        let _ = records.send(record.unconnected(&error));
-                        continue;
-                    }
-                },
-            };
-            if self.search(&mut connection, request.query, start, &mut record) {
-                held = Some(connection);
-            }
+                    Err(error) => record.unconnected(&error),
+                }
+            });
             let _ = records.send(record);
+            if let Some(connection) = retiring {
+                self.await_end(connection);
+            }
         }
         if let Some(connection) = held {
             self.close(connection);
@@ -398,15 +425,14 @@ impl Driver {
     }
 
     /// Searches for `query` on `connection`, which has nothing in flight,
-    /// and fills in `record` with what came of it; returns whether the
-    /// connection is still open.
+    /// and fills in `record` with what came of it.
     fn search(
         &self,
         connection: &mut Connection<TcpStream>,
         query: &Query,
         start: Instant,
         record: &mut Record,
-    ) -> bool {
+    ) -> Searched {
         let search = SearchArgs {
             query: query.clone(),
         };
@@ -418,7 +444,7 @@ impl Driver {
             Ok(event) => event.expect("a connection's stream ends only after the server's `End`"),
             Err(error) => {
                 record.error = Some(error.to_string());
-                return false;
+                return Searched::Ended;
             }
         };
         record.answered = Some(self.since(start));
@@ -428,23 +454,27 @@ impl Driver {
             } => {
                 record.outcome = Outcome::Answered;
                 record.hits = Some(page.hits.len());
-                true
+                Searched::Open
             }
             Event::Search {
                 answer: Err(failure),
                 ..
             } => {
                 record.outcome = Outcome::Refused(failure.name());
-                true
+                Searched::Open
             }
             Event::End(Reason::Busy { .. }) => {
                 record.outcome = Outcome::TurnedAway;
-                false
+                Searched::Ended
             }
             Event::End(reason) => {
                 record.outcome = Outcome::Ended;
                 record.error = Some(format!("the server ended the connection: {reason:?}"));
-                false
+                if matches!(reason, Reason::Idle | Reason::Shutdown) {
+                    Searched::Unread
+                } else {
+                    Searched::Ended
+                }
             }
             other => unreachable!("the driver sends searches alone: {other:?}"),
         }
@@ -452,8 +482,21 @@ impl Driver {
 
     /// Ends `connection` as the query CLI does: sends its end and waits a
     /// while for the server's.
-    fn close(&self, mut connection: Connection<TcpStream>) {
+    fn close(&self, connection: Connection<TcpStream>) {
+        let retired = self.retire(connection);
+        self.await_end(retired);
+    }
+
+    /// Sends the driver's end on `connection`, waiting on nothing the server
+    /// does.
+    fn retire(&self, mut connection: Connection<TcpStream>) -> Connection<TcpStream> {
         connection.client().finish();
+        let _ = connection.flush(self.clock.now() + Self::END_WAIT);
+        connection
+    }
+
+    /// Waits a while for the server's end on a retired `connection`.
+    fn await_end(&self, mut connection: Connection<TcpStream>) {
         let _ = connection.next_event(self.clock.now() + Self::END_WAIT);
     }
 
