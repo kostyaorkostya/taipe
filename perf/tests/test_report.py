@@ -458,6 +458,47 @@ def test_a_restarted_or_killed_process_fails_the_validity(
     assert RunReport.exit(report) == Exit.INVALID
 
 
+@pytest.mark.parametrize(
+    ("fields", "detail"),
+    [
+        (
+            {"message": "killed by a signal", "role": "indexer", "signal": 9},
+            "indexer killed by a signal",
+        ),
+        (
+            {"message": "exited with a failure", "role": "query-worker", "code": 1},
+            "query-worker exited with a failure",
+        ),
+        (
+            {"message": "killing the processes still running past the stop timeout"},
+            "starter killing the processes still running past the stop timeout",
+        ),
+    ],
+)
+def test_a_process_killed_or_failed_as_the_server_stops_fails_the_validity(
+    tmp_path: Path, fields: dict[str, Any], detail: str
+) -> None:
+    run_dir = fixture(tmp_path, "complete")
+    exited = {"role": "starter", "level": "INFO", "fields": {"message": "exited", "role": "admin"}}
+    stopping = {"role": "starter", "level": "WARN", "fields": fields}
+    rewrite(run_dir / "server.jsonl", lambda events: [*events[:4], exited, stopping, events[4]])
+    report = report_of(run_dir)
+    [failed] = [c for c in report["validity"]["checks"] if c["status"] == "failed"]
+    assert (failed["name"], failed["detail"]) == ("restarts", f"the starter reported: {detail}")
+    assert RunReport.exit(report) == Exit.INVALID
+
+
+def test_a_kill_the_starter_reported_is_checked_without_a_scrape(tmp_path: Path) -> None:
+    run_dir = fixture(tmp_path, "complete")
+    rewrite(
+        run_dir / "metrics.jsonl",
+        lambda scrapes: [{k: v for k, v in s.items() if k != "metrics"} for s in scrapes],
+    )
+    killed = {"level": "WARN", "fields": {"message": "killing under memory pressure"}}
+    rewrite(run_dir / "server.jsonl", lambda events: [*events, killed])
+    assert checks(report_of(run_dir))["restarts"] == "failed"
+
+
 @pytest.mark.parametrize("series", ["server.jsonl", "collector.jsonl"])
 def test_a_report_at_error_level_fails_the_validity(tmp_path: Path, series: str) -> None:
     run_dir = fixture(tmp_path, "complete")

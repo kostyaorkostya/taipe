@@ -291,7 +291,7 @@ made is listed as not made, which does not make the run invalid.
 | `run` | the run failed (`state.json`) | |
 | `ingest` | the entries stored, the log ends of `status`, differ from those the corpus gives, or a log could not be read | the run backfills nothing, it stopped before ingest complete, or `status` was not read |
 | `index` | an index position differs from its log's end, or a log or an index could not be read | the run does not stop at index complete and did not reach it, it stopped before index complete, or `status` was not read |
-| `restarts` | the last scrape counts more than one start of a process, a kill under memory pressure or a failed exit, or a process's `oom_kill` events grew | no scrape held the starter's metrics |
+| `restarts` | the last scrape counts more than one start of a process, a kill under memory pressure or a failed exit; a process's `oom_kill` events grew; or the starter reported a process killed, killed under memory pressure or for a system call, exited with a failure, or killed at the stop timeout, at any time, while the server stopped included | no scrape held the starter's metrics and the starter reported none of these |
 | `skipped` | the server reported skipping an entry that failed the indexer twice | the server wrote no reports |
 | `errors` | the server or the collector reported at error level; the report names only the messages | |
 

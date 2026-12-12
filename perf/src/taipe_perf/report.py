@@ -397,6 +397,19 @@ class Validity:
     """The checks a run must pass to have measured anything, and what it states beside them."""
 
     SKIPPED = "skipping the entry, which failed the indexer twice"
+    STARTS = "taipe_starter_process_starts_total"
+    KILLS = frozenset(
+        {
+            "killed by a signal",
+            "exited with a failure",
+            "killed by the out-of-memory killer",
+            "killed for a system call its sandbox does not allow; the kernel log names it",
+            "killing under memory pressure",
+            "the indexer stopped beating, killing it",
+            "killing the processes still running past the stop timeout",
+            "asked again to stop, killing the processes",
+        }
+    )
     COLLECTOR_PACE = 0.9
     ERROR = "ERROR"
 
@@ -505,13 +518,22 @@ class Validity:
         return self.check("index", Check.PASSED, detail, **numbers)
 
     def restarts(self) -> Record:
-        metrics = self.recorded.last_scrape()
-        if metrics is None or "taipe_starter_process_starts_total" not in metrics:
+        """Fails a run whose last scrape counts a restart, a kill under memory pressure or a
+        failed exit, whose processes' `oom_kill` events grew, or whose starter reported a kill or
+        a failed exit at any time, those while the server stopped, after the last scrape,
+        included."""
+        metrics = self.recorded.last_scrape() or {}
+        reported = sorted(
+            {
+                f"{event.get('fields', {}).get('role', 'starter')} {self.message(event)}"
+                for event in self.recorded.server_reports or []
+                if self.message(event) in self.KILLS
+            }
+        )
+        if self.STARTS not in metrics and not reported:
             return self.check("restarts", Check.NOT_MADE, "no scrape held the starter's metrics")
         restarted = {
-            labels["process"]
-            for labels, starts in metrics["taipe_starter_process_starts_total"]
-            if starts > 1
+            labels["process"] for labels, starts in metrics.get(self.STARTS, []) if starts > 1
         }
         killed = {
             labels["process"]
@@ -525,16 +547,17 @@ class Validity:
         samples = self.recorded.samples
         killed |= {
             name
-            for name, reading in samples[-1]["processes"].items()
+            for name, reading in (samples[-1]["processes"].items() if samples else ())
             if Cgroups.events(reading).get("oom_kill", 0)
             > Cgroups.events(samples[0]["processes"].get(name)).get("oom_kill", 0)
         }
-        if restarted or killed:
+        if restarted or killed or reported:
             detail = "; ".join(
                 part
                 for part in (
                     f"restarted: {', '.join(sorted(restarted))}" if restarted else "",
                     f"killed or failed: {', '.join(sorted(killed))}" if killed else "",
+                    f"the starter reported: {', '.join(reported)}" if reported else "",
                 )
                 if part
             )
