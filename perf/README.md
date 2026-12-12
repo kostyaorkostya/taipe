@@ -394,7 +394,8 @@ the requests the whole plan holds, whether or not the run reached them,
 and those the driver recorded, the rate asked and the rate the sends
 achieved, from the first send to the last, how late requests were sent,
 which is the gap between latency and service time, as percentiles, and the
-driver's cores, a large gap meaning that the driver, not the server, set the
-pace; and, over the whole
-run, the server's CPU throttling and the memory events of the server,
-which count those of its processes, and of each process.
+driver's cores; with `fresh` connections a large gap means that the driver,
+not the server, set the pace, while with `pooled` ones the gap also holds
+the wait for one of the pool's connections, which a slow server makes long;
+and, over the whole run, the server's CPU throttling and the memory events
+of the server, which count those of its processes, and of each process.

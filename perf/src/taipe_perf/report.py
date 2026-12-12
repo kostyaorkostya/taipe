@@ -714,10 +714,11 @@ class Validity:
 
     def query_load(self) -> list[Record]:
         """States, for the queries task, the requests of the whole plan, whether or not the run
-        reached them, and those the driver recorded, the rate asked and the
-        rate the sends achieved, the gap between latency and service time, which is how late a
-        request was sent, and the driver's CPU use: a large gap means the driver, not the server,
-        set the pace."""
+        reached them, and those the driver recorded, the rate asked and the rate the sends
+        achieved, the gap between latency and service time, which is how late a request was
+        sent, and the driver's CPU use. For fresh connections a large gap means the driver, not
+        the server, set the pace; for pooled ones the gap also holds the wait for one of the
+        pool's connections, which a slow server makes long."""
         requests = self.intervals.requests
         ticks = self.intervals.samples
         if requests is None or not ticks:
