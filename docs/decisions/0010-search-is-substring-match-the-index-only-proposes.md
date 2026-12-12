@@ -4,7 +4,7 @@ Agents search for partial identifiers, the middle of camelCase names, paths
 and phrases with spaces, so a term matches as `grep -F -i` does: a
 case-insensitive substring of a doc's text. The SQLite index is one FTS5
 `trigram` table with `detail=none`, used only to propose candidates; Rust
-checks each candidate it takes that passes the filters for the terms
+takes candidates and checks each that passes the filters for the terms
 themselves, ranks and cuts snippets.
 The index then costs a fifth of a positional one, and the SQLite
 implementation returns exactly the pages the index-free reference,

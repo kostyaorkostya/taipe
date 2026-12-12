@@ -46,9 +46,9 @@ Matching is `grep -F -i` per term
   codepoint they cover.
 - An index only proposes candidates: a candidate is a doc that contains
   every trigram of every folded term, and each candidate a search takes
-  that passes its filters is then checked for the terms themselves. Every
-  doc the check accepts must be a candidate the index proposes, which is
-  why `fold` equals the tokenizer's fold.
+  that passes its filters is then checked for the terms themselves, if its
+  text reads back. Every doc the check accepts must be a candidate the
+  index proposes, which is why `fold` equals the tokenizer's fold.
 - A term never reaches FTS5 as query syntax. Each term is split into its
   trigrams, each trigram quoted with embedded quotes doubled, and all
   joined with `AND` (`match_expression` in
@@ -316,8 +316,8 @@ A search adds to the `Counts` it is given
 (`crates/taipe-core/src/search/mod.rs`) as it runs, whether it then returns
 a page or fails, an interrupted search included. Both implementations feed
 docs to one `Plan` (`crates/taipe-core/src/search/plan.rs`): newest `DocId`
-first under `Relevance`, in the page's order under a time order. The `Plan`
-counts:
+first under `Relevance`, in the page's order under a time order, apart
+from the walk back below. The `Plan` counts:
 
 - `candidates`: each doc fed to it by a search with terms. A search without
   terms adds none.
@@ -332,14 +332,13 @@ What each implementation feeds:
 - Neither feeds a doc past the page's position, and each stops once the
   page is full and another hit follows, or `RELEVANCE_CAP` docs matched.
 - The SQLite search, with terms, feeds only candidates its index proposes,
-  so `candidates` counts the candidates it took. In a time order it feeds
-  none before the cursor and, with exactly one session kept, none of
-  another session. On a page that collapses by session after a cursor, it
-  also feeds, for each session with a doc after the cursor that passes the
-  query, once it reaches the first such doc, that session's docs from the
-  cursor back, with terms only its candidates, until one passes. It steps
-  the stored bytes of every doc it feeds, and reads back only those the
-  `Plan` asks for.
+  so `candidates` counts the candidates it took. In a time order its main
+  walk feeds none before the cursor and, with exactly one session kept,
+  none of another session. On a page that collapses by session after a
+  cursor, it also walks back: for each session with a doc after the cursor
+  that passes the query, once it reaches the first such doc, it feeds that
+  session's docs from the cursor back, with terms only its candidates,
+  until one passes. It reads back only the texts the `Plan` asks for.
 - `GrepSearch` has no index: it feeds every doc from the start of the
   page's order, whatever the cursor or the sessions kept, so with terms
   `candidates` also counts docs that hold none of their trigrams.
