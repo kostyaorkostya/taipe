@@ -426,7 +426,7 @@ impl ProcessState {
             {
                 continue;
             }
-            let sample = Self::quoted(&line[name.len()..]);
+            let sample = Self::excerpt(&line[name.len()..]);
             let malformed = || format!("a malformed sample of {name}: {sample}");
             let (process, reason) = Self::labels(labels).ok_or_else(malformed)?;
             let value: u64 = value.parse().map_err(|_| malformed())?;
@@ -462,9 +462,7 @@ impl ProcessState {
             .collect()
     }
 
-    /// Returns the start of `text`, a sample the peer sent, short enough to
-    /// quote in an error.
-    fn quoted(text: &str) -> String {
+    fn excerpt(text: &str) -> String {
         const SHOWN: usize = 32;
         if text.len() <= SHOWN {
             return text.to_owned();
