@@ -8,7 +8,7 @@ use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 use taipe_collector::{FileKind, Harness};
 
-use crate::Generator;
+use crate::{Generator, at};
 
 /// What a corpus directory holds: the files under a Claude Code root that a
 /// collector reads, and the entries the server is expected to store from
@@ -212,8 +212,4 @@ impl CorpusFile {
             sha256: hex::encode(hasher.finalize()),
         })
     }
-}
-
-pub(crate) fn at(path: &Path) -> impl FnOnce(io::Error) -> io::Error {
-    move |error| io::Error::new(error.kind(), format!("{}: {error}", path.display()))
 }

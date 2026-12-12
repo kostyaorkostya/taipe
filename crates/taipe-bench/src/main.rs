@@ -16,7 +16,7 @@ struct Args {
 #[argh(subcommand)]
 enum Command {
     Corpus(CorpusArgs),
-    Queries(Queries),
+    Queries(QueriesArgs),
 }
 
 /// Makes a corpus directory: a corpus and its manifest, or the manifest of
@@ -69,7 +69,7 @@ struct Describe {
 /// hits by length that holds fewer than `--per-cell` queries.
 #[derive(FromArgs)]
 #[argh(subcommand, name = "queries")]
-struct Queries {
+struct QueriesArgs {
     /// the index database to read
     #[argh(positional)]
     index: PathBuf,

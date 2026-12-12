@@ -12,8 +12,7 @@ use taipe_core::log::StorageError;
 use taipe_core::search::{MAX_LIMIT, Order, Query, RELEVANCE_CAP, TimeKey, fold};
 use taipe_sqlite::SqliteIndexReader;
 
-use crate::Xorshift;
-use crate::manifest::at;
+use crate::{Xorshift, at};
 
 /// An index read once: each doc's text with its case folded, its place in
 /// the time orders, and the docs that hold each trigram.
@@ -79,8 +78,8 @@ impl Survey {
     pub fn measure(&self, query: &Query) -> Measured {
         let candidates = self.candidates(&query.terms);
         let matched: Vec<bool> = {
-            let terms = folded(&query.terms);
-            let exclude = folded(&query.exclude);
+            let terms = Survey::folded(&query.terms);
+            let exclude = Survey::folded(&query.exclude);
             candidates
                 .iter()
                 .map(|&doc| {
@@ -134,7 +133,7 @@ impl Survey {
     /// index's order.
     fn candidates(&self, terms: &[String]) -> Vec<u32> {
         let mut postings = Vec::new();
-        for term in folded(terms) {
+        for term in Survey::folded(terms) {
             let chars: Vec<char> = term.chars().collect();
             for w in chars.windows(3) {
                 let Some(docs) = self.trigrams.get(&[w[0], w[1], w[2]]) else {
@@ -154,9 +153,16 @@ impl Survey {
             .collect()
     }
 
+    fn folded(terms: &[String]) -> Vec<String> {
+        terms
+            .iter()
+            .map(|term| term.chars().map(fold).collect())
+            .collect()
+    }
+
     /// Returns the docs that hold every one of `terms`.
     fn holding(&self, terms: &[String]) -> Vec<u32> {
-        let folded = folded(terms);
+        let folded = Survey::folded(terms);
         self.candidates(terms)
             .into_iter()
             .filter(|&doc| {
@@ -165,13 +171,6 @@ impl Survey {
             })
             .collect()
     }
-}
-
-fn folded(terms: &[String]) -> Vec<String> {
-    terms
-        .iter()
-        .map(|term| term.chars().map(fold).collect())
-        .collect()
 }
 
 /// A query set: queries drawn from an index with a seed, the same for the
@@ -252,6 +251,8 @@ enum Draw {
     NearMiss,
     Absent,
 }
+
+const _: () = assert!(MAX_LIMIT == 40, "the hits: tags name it");
 
 impl QuerySet {
     /// The `hits:` tags, by the hits they hold.
@@ -464,7 +465,7 @@ impl Drawing<'_> {
     /// order, the same excluded terms and the same order was added before.
     fn add(&mut self, query: Query, measured: Measured, tags: Vec<&'static str>) -> bool {
         let sorted = |terms: &[String]| {
-            let mut terms = folded(terms);
+            let mut terms = Survey::folded(terms);
             terms.sort_unstable();
             terms
         };

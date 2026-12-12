@@ -208,6 +208,10 @@ pub fn index_all(parsers: &Parsers, log: &SqliteReader, index: &mut SqliteIndex)
     }
 }
 
+fn at(path: &Path) -> impl FnOnce(io::Error) -> io::Error {
+    move |error| io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+}
+
 /// A xorshift generator: the same numbers for the same seed.
 pub(crate) struct Xorshift {
     state: u64,
@@ -354,19 +358,11 @@ impl Generator {
         self.at += SignedDuration::from_millis(millis);
     }
 
-    fn next(&mut self) -> u64 {
-        self.random.next()
-    }
-
-    fn below(&mut self, n: u64) -> u64 {
-        self.random.below(n)
-    }
-
     /// Returns a size between `low` and `high`, most of them near `low`.
     fn size(&mut self, low: u64, high: u64) -> usize {
         let spread = high.saturating_sub(low).max(1);
-        let a = self.below(spread);
-        let b = self.below(spread);
+        let a = self.random.below(spread);
+        let b = self.random.below(spread);
         (low + a.min(b) * a.min(b) / spread) as usize
     }
 
@@ -379,9 +375,9 @@ impl Generator {
             "io", "ne", "me", "ve", "ma", "ce", "pa", "lo", "fi", "ex", "un", "ion", "ent", "ing",
             "con", "pro", "der", "ter", "per", "dex", "log", "str", "fn", "mut", "ptr", "buf",
         ];
-        let len = 1 + self.below(4);
+        let len = 1 + self.random.below(4);
         (0..len)
-            .map(|_| SYLLABLES[self.below(SYLLABLES.len() as u64) as usize])
+            .map(|_| SYLLABLES[self.random.below(SYLLABLES.len() as u64) as usize])
             .collect()
     }
 
@@ -389,7 +385,11 @@ impl Generator {
     /// the last, as in natural text.
     fn pick(&mut self) -> &str {
         let len = self.words.len() as u64;
-        let (a, b, c) = (self.below(len), self.below(len), self.below(len));
+        let (a, b, c) = (
+            self.random.below(len),
+            self.random.below(len),
+            self.random.below(len),
+        );
         &self.words[(a * b / len * c / len) as usize]
     }
 
@@ -397,12 +397,16 @@ impl Generator {
         let mut text = String::new();
         for i in 0..words {
             if i > 0 {
-                text.push(if self.below(14) == 0 { '\n' } else { ' ' });
+                text.push(if self.random.below(14) == 0 {
+                    '\n'
+                } else {
+                    ' '
+                });
             }
             let word = self.pick().to_owned();
             text.push_str(&word);
-            if self.below(10) == 0 {
-                text.push_str(if self.below(2) == 0 { "." } else { "," });
+            if self.random.below(10) == 0 {
+                text.push_str(if self.random.below(2) == 0 { "." } else { "," });
             }
         }
         text
@@ -411,8 +415,8 @@ impl Generator {
     fn output(&mut self, lines: usize) -> String {
         Vec::from_fn(lines, |_| {
             let file = self.pick().to_owned();
-            let line = self.below(900);
-            let words = 3 + self.below(10) as usize;
+            let line = self.random.below(900);
+            let words = 3 + self.random.below(10) as usize;
             format!(
                 "src/{file}.rs:{line}: {}",
                 self.prose(words).replace('\n', " ")
@@ -422,8 +426,8 @@ impl Generator {
     }
 
     fn uuid(&mut self) -> String {
-        let a = self.next();
-        let b = self.next();
+        let a = self.random.next();
+        let b = self.random.next();
         format!(
             "{:08x}-{:04x}-4{:03x}-{:04x}-{:012x}",
             a >> 32,
@@ -437,7 +441,7 @@ impl Generator {
     fn base64(&mut self, len: usize) -> String {
         const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         (0..len)
-            .map(|_| char::from(ALPHABET[self.below(64) as usize]))
+            .map(|_| char::from(ALPHABET[self.random.below(64) as usize]))
             .collect()
     }
 
@@ -461,7 +465,7 @@ impl Generator {
 
     /// Returns one record, drawn in about the proportions of real sessions.
     fn record(&mut self, session: &str) -> Value {
-        match self.below(100) {
+        match self.random.below(100) {
             0..18 => {
                 let signature = self.base64(3600);
                 self.message(
@@ -482,7 +486,7 @@ impl Generator {
             }
             25..45 => {
                 let id = format!("toolu_{}", self.base64(24));
-                let input = if self.below(3) == 0 {
+                let input = if self.random.below(3) == 0 {
                     let (old_lines, new_lines) = (self.size(1, 30), self.size(1, 30));
                     let old = self.output(old_lines);
                     let new = self.output(new_lines);

@@ -26,7 +26,7 @@ use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_taipe-bench");
 const TOPIC: TopicId = TopicId([1; 16]);
-const CEILING: u64 = 1 << 20;
+const LINE_CEILING: u64 = 1 << 20;
 
 fn seed(seed: u64) -> NonZeroU64 {
     NonZeroU64::new(seed).unwrap()
@@ -44,8 +44,8 @@ fn indexed(dir: &Path, corpus: &Corpus) -> PathBuf {
     let index = dir.join("topic.index.sqlite");
     corpus.load(&mut SqliteLog::create(&log, TOPIC).unwrap());
     let reader = SqliteReader::open(&log).unwrap();
-    let mut writer = SqliteIndex::open(&index, CEILING).unwrap();
-    let parsers = taipe_parsers::parsers(CEILING);
+    let mut writer = SqliteIndex::open(&index, LINE_CEILING).unwrap();
+    let parsers = taipe_parsers::parsers(LINE_CEILING);
     taipe_bench::reset(&parsers, &reader, &mut writer);
     taipe_bench::index_all(&parsers, &reader, &mut writer);
     index
@@ -62,15 +62,15 @@ fn lines(dir: &Path, lines: &[String]) -> PathBuf {
         push(&mut writer, &stream(1, "a"), "lines", &chunk);
     }
     let reader = SqliteReader::open(&log).unwrap();
-    let mut writer = SqliteIndex::open(&index, CEILING).unwrap();
-    let parsers = Parsers::new(1, CEILING).with(Harness::from("lines"), Box::new(Lines));
+    let mut writer = SqliteIndex::open(&index, LINE_CEILING).unwrap();
+    let parsers = Parsers::new(1, LINE_CEILING).with(Harness::from("lines"), Box::new(Lines));
     taipe_bench::reset(&parsers, &reader, &mut writer);
     taipe_bench::index_all(&parsers, &reader, &mut writer);
     index
 }
 
 fn reader(index: &Path) -> SqliteIndexReader {
-    SqliteIndexReader::open(index, CEILING).unwrap()
+    SqliteIndexReader::open(index, LINE_CEILING).unwrap()
 }
 
 fn draw(index: &Path, seed: NonZeroU64, per_cell: usize) -> QuerySet {
