@@ -4,6 +4,7 @@ use std::cell::Cell;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read, Write};
+use std::num::NonZeroU64;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -18,6 +19,10 @@ use taipe_bench::{Corpus, CorpusFile, Generator, Manifest, Source};
 use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_taipe-bench");
+
+fn seed(seed: u64) -> NonZeroU64 {
+    NonZeroU64::new(seed).unwrap()
+}
 
 /// Returns every file under `dir` with its content, by path.
 fn tree(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
@@ -44,15 +49,15 @@ fn one_seed_and_size_give_the_same_corpus() {
     let dir = TempDir::new().unwrap();
     let (a, b) = (dir.path().join("a"), dir.path().join("b"));
 
-    let manifest = Manifest::generate(&a, 7, 300_000).unwrap();
-    assert_eq!(Manifest::generate(&b, 7, 300_000).unwrap(), manifest);
+    let manifest = Manifest::generate(&a, seed(7), 300_000).unwrap();
+    assert_eq!(Manifest::generate(&b, seed(7), 300_000).unwrap(), manifest);
 
     assert_eq!(tree(&a), tree(&b));
     assert_eq!(manifest.root, Path::new("projects"));
     assert_eq!(
         manifest.source,
         Source::Synthetic {
-            seed: 7,
+            seed: seed(7),
             bytes: 300_000
         }
     );
@@ -64,8 +69,8 @@ fn one_seed_and_size_give_the_same_corpus() {
 #[test]
 fn two_seeds_give_different_corpora() {
     let dir = TempDir::new().unwrap();
-    let a = Manifest::generate(&dir.path().join("a"), 7, 100_000).unwrap();
-    let b = Manifest::generate(&dir.path().join("b"), 8, 100_000).unwrap();
+    let a = Manifest::generate(&dir.path().join("a"), seed(7), 100_000).unwrap();
+    let b = Manifest::generate(&dir.path().join("b"), seed(8), 100_000).unwrap();
 
     assert_ne!(a.sha256, b.sha256);
     for file in &a.files {
@@ -80,9 +85,9 @@ fn two_seeds_give_different_corpora() {
 #[test]
 fn the_synthetic_corpus_in_memory_is_the_one_on_disk() {
     let dir = TempDir::new().unwrap();
-    let corpus = Corpus::synthetic(1500, 9);
+    let corpus = Corpus::synthetic(1500, seed(9));
 
-    Manifest::generate(&dir.path().join("c"), 9, corpus.bytes() as u64).unwrap();
+    Manifest::generate(&dir.path().join("c"), seed(9), corpus.bytes() as u64).unwrap();
 
     assert_eq!(corpus.lines(), 1500);
     assert!(corpus.streams.len() > 1, "{}", corpus.streams.len());
@@ -100,7 +105,7 @@ fn the_synthetic_corpus_in_memory_is_the_one_on_disk() {
 
 #[test]
 fn timestamps_advance_and_sessions_vary_in_length() {
-    let mut generator = Generator::new(3);
+    let mut generator = Generator::new(seed(3));
     let mut lengths = Vec::new();
     let mut last = Timestamp::MIN;
     let mut timed = 0;
@@ -167,7 +172,7 @@ fn a_corpus_is_handed_over_a_line_at_a_time() {
     let written = &Cell::new(0);
     let sessions = &Cell::new(0);
 
-    let error = Generator::new(5)
+    let error = Generator::new(seed(5))
         .write(u64::MAX, move |_| {
             sessions.set(sessions.get() + 1);
             Ok(OneLineAtATime { written })
@@ -363,4 +368,24 @@ fn the_binary_refuses_a_directory_that_exists() {
         "{stderr}"
     );
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn the_binary_refuses_seed_zero() {
+    let dir = TempDir::new().unwrap();
+    let corpus = dir.path().join("corpus");
+
+    let (status, stderr) = run(&[
+        "corpus".as_ref(),
+        "generate".as_ref(),
+        corpus.as_ref(),
+        "--seed".as_ref(),
+        "0".as_ref(),
+        "--bytes".as_ref(),
+        "1".as_ref(),
+    ]);
+
+    assert_eq!(status.code(), Some(1));
+    assert!(stderr.contains("--seed"), "{stderr}");
+    assert!(!corpus.exists());
 }

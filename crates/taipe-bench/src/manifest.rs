@@ -1,5 +1,6 @@
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -33,7 +34,7 @@ pub struct Manifest {
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum Source {
     /// Written by the [`Generator`] from `seed`, `bytes` long or just past.
-    Synthetic { seed: u64, bytes: u64 },
+    Synthetic { seed: NonZeroU64, bytes: u64 },
     /// Transcripts already on disk, read where they are.
     Transcripts,
 }
@@ -62,7 +63,7 @@ impl Manifest {
     ///
     /// Returns the error of making `dir`, which must not exist, or of writing
     /// or reading the corpus.
-    pub fn generate(dir: &Path, seed: u64, bytes: u64) -> io::Result<Self> {
+    pub fn generate(dir: &Path, seed: NonZeroU64, bytes: u64) -> io::Result<Self> {
         fs::create_dir(dir).map_err(at(dir))?;
         let root = dir.join(Self::SYNTHETIC_ROOT);
         Generator::new(seed).write(bytes, |path| {

@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, reason = "a test")]
 
+use std::num::NonZeroU64;
 use std::path::Path;
 
 use taipe_bench::Corpus;
@@ -17,7 +18,7 @@ fn an_index_built_as_the_indexer_builds_it_trains_whenever_due() {
     let dir = TempDir::new().unwrap();
     let log = dir.path().join("topic.sqlite");
     let index = dir.path().join("topic.index.sqlite");
-    Corpus::synthetic(3000, 1).load(&mut SqliteLog::create(&log, TOPIC).unwrap());
+    Corpus::synthetic(3000, NonZeroU64::MIN).load(&mut SqliteLog::create(&log, TOPIC).unwrap());
     let reader = SqliteReader::open(&log).unwrap();
     let mut writer = SqliteIndex::open(&index, 1 << 20).unwrap();
     let parsers = taipe_parsers::parsers(1 << 20);

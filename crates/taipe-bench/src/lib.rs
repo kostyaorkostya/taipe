@@ -15,6 +15,7 @@ mod manifest;
 
 use std::fs;
 use std::io::{self, Write};
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 use jiff::{SignedDuration, Timestamp};
@@ -44,8 +45,10 @@ impl Corpus {
     /// lines.
     #[must_use]
     pub fn from_env_or_synthetic(lines: usize) -> Self {
-        std::env::var("TAIPE_CORPUS")
-            .map_or_else(|_| Self::synthetic(lines, 1), |dirs| Self::from_dirs(&dirs))
+        std::env::var("TAIPE_CORPUS").map_or_else(
+            |_| Self::synthetic(lines, NonZeroU64::MIN),
+            |dirs| Self::from_dirs(&dirs),
+        )
     }
 
     #[must_use]
@@ -72,7 +75,7 @@ impl Corpus {
     /// Returns `lines` lines of Claude Code sessions, the same for the same
     /// `seed`.
     #[must_use]
-    pub fn synthetic(lines: usize, seed: u64) -> Self {
+    pub fn synthetic(lines: usize, seed: NonZeroU64) -> Self {
         let mut generator = Generator::new(seed);
         let mut streams = Vec::new();
         let mut left = lines;
@@ -232,9 +235,9 @@ impl Generator {
     pub const SESSION_LINES: u64 = 2000;
 
     #[must_use]
-    pub fn new(seed: u64) -> Self {
+    pub fn new(seed: NonZeroU64) -> Self {
         let mut generator = Self {
-            state: seed.max(1),
+            state: seed.get(),
             words: Vec::new(),
             at: "2026-10-06T06:03:34.806Z".parse().unwrap(),
         };

@@ -1,3 +1,4 @@
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -43,7 +44,7 @@ struct Generate {
     dir: PathBuf,
     /// the seed
     #[argh(option)]
-    seed: u64,
+    seed: NonZeroU64,
     /// the bytes to write; the last line may go past them
     #[argh(option)]
     bytes: u64,

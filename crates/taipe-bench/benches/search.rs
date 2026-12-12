@@ -17,6 +17,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
@@ -55,7 +56,7 @@ struct Terms {
 static INDEXED: LazyLock<Indexed> = LazyLock::new(|| {
     let corpus = std::env::var("TAIPE_SYNTHETIC_LINES").map_or_else(
         |_| Corpus::from_env_or_synthetic(SYNTHETIC_LINES),
-        |lines| Corpus::synthetic(lines.parse().unwrap(), 1),
+        |lines| Corpus::synthetic(lines.parse().unwrap(), NonZeroU64::MIN),
     );
     let dir = TempDir::new().unwrap();
     let log = dir.path().join("topic.sqlite");

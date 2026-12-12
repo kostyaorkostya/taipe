@@ -11,6 +11,7 @@
 )]
 
 use std::collections::HashSet;
+use std::num::NonZeroU64;
 
 use taipe_bench::Corpus;
 use taipe_core::index::{Bump, trigrams};
@@ -43,7 +44,7 @@ fn report(name: &str, corpus: &Corpus) {
 
 #[test]
 fn compare_corpora() {
-    report("synthetic", &Corpus::synthetic(6000, 1));
+    report("synthetic", &Corpus::synthetic(6000, NonZeroU64::MIN));
     if let Ok(dirs) = std::env::var("TAIPE_CORPUS") {
         report("TAIPE_CORPUS", &Corpus::from_dirs(&dirs));
     }
