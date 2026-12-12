@@ -1,4 +1,5 @@
 import json
+import os
 import signal
 import tomllib
 from collections.abc import Callable, Iterator
@@ -45,16 +46,20 @@ class Clock:
 
 
 class Sampler:
-    """Returns the progress it is given for each tick in turn, the last one from then on."""
+    """Returns the progress it is given for each tick in turn, the last one from then on, and
+    sends the perf harness SIGINT as it samples `interrupt_at`."""
 
-    def __init__(self, *progress: Progress | None) -> None:
+    def __init__(self, *progress: Progress | None, interrupt_at: int | None = None) -> None:
         self.progress = list(progress)
+        self.interrupt_at = interrupt_at
         self.taken: list[tuple[int, float, list[str]]] = []
         self.resets: list[int] = []
         self.stopped: list[int] = []
 
     def take(self, tick: int, now: float, tasks: list[str]) -> Progress | None:
         self.taken.append((tick, now, tasks))
+        if tick == self.interrupt_at:
+            os.kill(os.getpid(), signal.SIGINT)
         return self.progress.pop(0) if len(self.progress) > 1 else self.progress[0]
 
     def reset_peak(self) -> bool:
@@ -217,5 +222,39 @@ def test_an_interrupt_is_marked_with_the_tasks_it_ends(tmp_path: Path) -> None:
     ]
     assert sampler.taken[-1] == (2, 1.0, ["backfill"])
     assert run.collector is not None
+    run.stop_tasks()
+    run.after_stop()
+    assert sampler.stopped == [3]
+    run.close()
+
+
+def test_the_completions_an_interrupts_scrape_reads_are_marked_before_it(tmp_path: Path) -> None:
+    sampler = Sampler(Progress(0, 0, 0), Progress(2, 208, 0))
+    run, run_dir, _ = live(tmp_path, sampler, Clock(interrupt_at=1))
+    with pytest.raises(Interrupted):
+        run.carry_out(STARTED)
+    assert markers(run_dir.path) == [
+        (0, "task-start", "backfill", 0, 0.0),
+        (1, "ingest-complete", None, 1, 0.0),
+        (2, "interrupt", None, 1, 0.0),
+        (3, "task-end", "backfill", 1, 0.0),
+    ]
+    run.stop_tasks()
+    run.close()
+
+
+def test_an_interrupt_taken_in_the_tick_the_run_ends_is_marked(tmp_path: Path) -> None:
+    sampler = Sampler(Progress(0, 0, 0), Progress(2, 208, 2), interrupt_at=1)
+    with Interrupted.held():
+        run, run_dir, _ = live(tmp_path, sampler, Clock())
+        with pytest.raises(Interrupted):
+            run.carry_out(STARTED)
+    assert [m[1:4] for m in markers(run_dir.path)] == [
+        ("task-start", "backfill", 0),
+        ("ingest-complete", None, 1),
+        ("index-complete", None, 1),
+        ("task-end", "backfill", 1),
+        ("interrupt", None, 2),
+    ]
     run.stop_tasks()
     run.close()

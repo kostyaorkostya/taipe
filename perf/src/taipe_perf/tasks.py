@@ -122,18 +122,7 @@ class Schedule:
     def step(self, now: float, progress: Progress | None) -> list[Event]:
         """Returns what happened by `now`, `progress` being what the latest scrape read, or
         `None` when it read nothing."""
-        events: list[Event] = []
-        if progress is not None and progress != self.progress:
-            self.progress = progress
-            self.progressed_at = now
-        for completion, count, marker in (
-            (Completion.INGEST, self.progress.ingested_entries, Marker.INGEST),
-            (Completion.INDEX, self.progress.indexed_entries, Marker.INDEX),
-        ):
-            if completion not in self.reached and count >= self.expected:
-                self.reached.add(completion)
-                events.append(Event(marker))
-                self.done |= self.stop_after == completion
+        events = self.complete(now, progress)
         if Completion.INGEST in self.reached:
             for task in [task for task in self.running if task.kind is Kind.COLLECTOR]:
                 events.append(self.end(task))
@@ -159,10 +148,31 @@ class Schedule:
             events.extend(self.end(task) for task in list(self.running))
         return events
 
-    def interrupt(self) -> list[Event]:
-        """Ends the run on an interrupt, and every task running."""
+    def complete(self, now: float, progress: Progress | None) -> list[Event]:
+        """Returns the completions `progress` reaches."""
+        events: list[Event] = []
+        if progress is not None and progress != self.progress:
+            self.progress = progress
+            self.progressed_at = now
+        for completion, count, marker in (
+            (Completion.INGEST, self.progress.ingested_entries, Marker.INGEST),
+            (Completion.INDEX, self.progress.indexed_entries, Marker.INDEX),
+        ):
+            if completion not in self.reached and count >= self.expected:
+                self.reached.add(completion)
+                events.append(Event(marker))
+                self.done |= self.stop_after == completion
+        return events
+
+    def interrupt(self, now: float, progress: Progress | None) -> list[Event]:
+        """Ends the run on an interrupt, and every task running, after the completions the
+        interrupt's scrape reaches."""
+        return [*self.complete(now, progress), Event(Marker.INTERRUPT), *self.abandon()]
+
+    def abandon(self) -> list[Event]:
+        """Ends the run and every task running."""
         self.done = True
-        return [Event(Marker.INTERRUPT), *(self.end(task) for task in list(self.running))]
+        return [self.end(task) for task in list(self.running)]
 
     def end(self, task: Task) -> Event:
         self.running.remove(task)

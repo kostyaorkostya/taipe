@@ -162,9 +162,22 @@ def test_no_progress_is_counted_only_once_the_backfill_has_started() -> None:
     assert schedule.step(105.0, at(0, 0))[0] == Event(Marker.NO_PROGRESS)
 
 
+def test_an_interrupt_is_marked_after_the_completions_its_scrape_reaches() -> None:
+    schedule = Schedule((BACKFILL,), 10, "index", 60.0)
+    schedule.step(0.0, at(0, 0))
+    assert schedule.interrupt(1.0, at(10, 3)) == [
+        Event(Marker.INGEST),
+        Event(Marker.INTERRUPT),
+        Event(Marker.TASK_END, BACKFILL),
+    ]
+
+
 def test_an_interrupt_ends_the_run_and_every_task_running() -> None:
     schedule = Schedule((BACKFILL,), 10, "index", 60.0)
     schedule.step(0.0, at(0, 0))
-    assert schedule.interrupt() == [Event(Marker.INTERRUPT), Event(Marker.TASK_END, BACKFILL)]
+    assert schedule.interrupt(1.0, None) == [
+        Event(Marker.INTERRUPT),
+        Event(Marker.TASK_END, BACKFILL),
+    ]
     assert schedule.done
     assert schedule.active() == []

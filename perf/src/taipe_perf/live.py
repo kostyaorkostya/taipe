@@ -11,7 +11,7 @@ from taipe_perf.rundir import RunDirectory, State
 from taipe_perf.sample import Sampler
 from taipe_perf.scenario import Scenario
 from taipe_perf.server import Report
-from taipe_perf.tasks import Completion, Event, Kind, Marker, Schedule, Task
+from taipe_perf.tasks import Completion, Event, Kind, Marker, Progress, Schedule, Task
 
 
 class Live:
@@ -72,34 +72,39 @@ class Live:
         self.say("running the tasks")
         due = self.clock.monotonic()
         while True:
-            now = self.now()
-            progress = self.sampler.take(self.tick, now, self.schedule.active())
+            tick, now, progress = self.sample()
             if self.collector and (code := self.collector.exited()) is not None:
                 raise RunFailed(
                     f"the collector exited with {code} before ingest completed"
                     + self.collector.said()
                 )
-            self.record(self.schedule.step(now, progress), now)
+            self.record(self.schedule.step(now, progress), tick, now)
             if self.schedule.stalled:
                 waited = "index" if Completion.INGEST in self.schedule.reached else "ingest"
                 raise RunFailed(
                     f"no progress toward {waited} complete in {self.scenario.no_progress:g} s"
                 )
-            if self.schedule.done:
-                return
-            self.tick += 1
             due += self.EVERY
             try:
                 with Interrupted.waiting():
+                    if self.schedule.done:
+                        return
                     self.clock.sleep(max(due - self.clock.monotonic(), 0.0))
             except Interrupted:
-                now = self.now()
-                self.sampler.take(self.tick, now, self.schedule.active())
-                self.record(self.schedule.interrupt(), now)
+                tick, now, progress = self.sample()
+                self.record(self.schedule.interrupt(now, progress), tick, now)
                 raise
 
-    def record(self, events: list[Event], now: float) -> None:
-        """Records a marker for each event, at this tick, and starts its task, or stops it unless
+    def sample(self) -> tuple[int, float, Progress | None]:
+        """Samples the run at the next tick, and returns the tick, its time and the progress its
+        scrape read."""
+        tick, now = self.tick, self.now()
+        progress = self.sampler.take(tick, now, self.schedule.active())
+        self.tick += 1
+        return tick, now, progress
+
+    def record(self, events: list[Event], tick: int, now: float) -> None:
+        """Records a marker for each event, at `tick`, and starts its task, or stops it unless
         the run has ended: `stop_tasks` then stops the tasks, as the run stops."""
         if not events:
             return
@@ -110,7 +115,7 @@ class Live:
                 "seq": self.recorded,
                 "marker": event.marker.value,
                 "task": event.task.name if event.task else None,
-                "tick": self.tick,
+                "tick": tick,
                 "time": now,
                 "wall": wall,
                 "peak_reset": reset,
@@ -157,7 +162,7 @@ class Live:
             collector.stop()
 
     def after_stop(self) -> None:
-        self.sampler.after_stop(self.tick + 1, self.now())
+        self.sampler.after_stop(self.tick, self.now())
 
     def close(self) -> None:
         self.markers.close()
