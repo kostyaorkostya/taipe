@@ -1,13 +1,11 @@
 # The append time is kept with the head and out of backups
 
-The operator wants to see when each stream, and so each identity and
-topic, was last written to. A log keeps, with each stream's head, the
-time of the latest store into the stream, as the ingest worker's wall
-clock reads it, written in the store's transaction. It is in no digest
-or chain and no backup or archive file holds it: a restore or an
-unarchive stamps the time it stores, as an append does. A section thus
-stays a function of its entries, so a backup of what a backup restored
-is still the same bytes, and a restored log shows when it was restored.
+The operator wants to see when each stream, identity and topic was last
+written to, so a log keeps the time of the latest store into each stream
+with its head. No backup or archive file holds it, and a restore or an
+unarchive stamps the time it stores, so a backup of what a backup
+restored is still the same bytes, and a restored log shows when it was
+restored.
 [spec/log.md](../spec/log.md#streams-and-generations) states the rule,
 [spec/backup.md](../spec/backup.md#what-a-backup-holds) what a backup
 holds, and [operations.md](../operations.md#status) what `status` prints.
