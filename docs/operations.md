@@ -597,7 +597,10 @@ in RFC 3339.
   topic's or its identity's, and on a running server a stream created
   while they are read may have no record, or one that the topic's and
   its identity's `streams` do not count. If the log fails while they are read, the
-  `stream` records printed stay, and the `topic` record says why. An
+  `stream` records printed stay, the `topic` record's `log_error` says
+  why, and its fields from the log, and the `streams` and `last_append`
+  of the identities whose write topic it is, are null as for a log that
+  could not be read. An
   append time is when the server last stored an entry of
   the stream, by its wall clock, so a restored or unarchived log shows
   when it was restored or unarchived until appends follow
