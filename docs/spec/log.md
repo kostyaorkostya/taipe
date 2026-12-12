@@ -81,7 +81,9 @@ has the reasoning.
 - The append time is in no digest and no chain, no append is decided on
   it, and neither a result nor a head the collector reads carries it.
   What stores nothing leaves it as it was: a `Duplicate`, a `Conflict`,
-  an append without lines, a store that is refused or fails.
+  an append without lines, a store that is refused or fails before it
+  commits. A restore's call refused after its entries were stored has
+  set it.
   [ADR 0043](../decisions/0043-the-append-time-is-kept-with-the-head-and-out-of-backups.md)
   has the reasoning.
 
