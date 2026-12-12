@@ -1487,6 +1487,8 @@ fn a_request_past_the_budget_is_refused_until_its_wait_has_passed() {
     bytes.extend(signed(&[head_request(2), mac()]));
     server.push(&bytes);
     assert!(server.next_request(start).unwrap().is_none());
+    assert_eq!((server.take_refused(), server.take_refused()), (2, 0));
+    assert_eq!(other.take_refused(), 0);
     other.unavailable(reply);
     assert_eq!(budget.used(), 0);
     let answers = sent(&mut server);
@@ -1503,6 +1505,7 @@ fn a_request_past_the_budget_is_refused_until_its_wait_has_passed() {
     let within = start + Duration::from_millis(u64::from(waits[0]) - 1);
     assert!(server.next_request(within).unwrap().is_none());
     assert_eq!(sent(&mut server).iter().filter_map(busy_ms).count(), 1);
+    assert_eq!(server.take_refused(), 1);
 
     server.push(&signed(&[head_request(4), mac()]));
     let after = start + Duration::from_millis(u64::from(waits[0]));
@@ -1510,6 +1513,7 @@ fn a_request_past_the_budget_is_refused_until_its_wait_has_passed() {
         server.next_request(after).unwrap(),
         Some(Request::Head { .. })
     ));
+    assert_eq!(server.take_refused(), 0);
 }
 
 const CEILING: u64 = 8 << 10;

@@ -47,6 +47,8 @@ pub struct IngestServer {
     /// While refusing requests, the wait suggested to the collector and when
     /// it ends.
     busy: Option<(u32, Instant)>,
+    /// Requests answered busy since [`Self::take_refused`] last took them.
+    refused: u64,
     reader: MessageReader,
     out: Vec<u8>,
     last_id: Option<u64>,
@@ -168,6 +170,7 @@ impl IngestServer {
             limits,
             share: Share::new(budget),
             busy: None,
+            refused: 0,
             reader: MessageReader::new(),
             out: Vec::new(),
             last_id: None,
@@ -230,6 +233,12 @@ impl IngestServer {
             }
         }
         Ok(None)
+    }
+
+    /// Returns how many requests the server answered busy since the last
+    /// call, and counts again from zero.
+    pub fn take_refused(&mut self) -> u64 {
+        std::mem::take(&mut self.refused)
     }
 
     /// Reads the end of the collector's stream.
@@ -531,6 +540,7 @@ impl IngestServer {
             None => self.share.take(cost),
         };
         if lease.is_none() {
+            self.refused += 1;
             let (retry_after_ms, _) = *self.busy.get_or_insert_with(|| {
                 let retry_after_ms = self.share.budget().retry_after_ms();
                 (
