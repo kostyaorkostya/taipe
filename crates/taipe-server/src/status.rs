@@ -406,7 +406,7 @@ impl ProcessState {
         let body = std::str::from_utf8(&answer[head..])
             .map_err(|error| format!("the answer is not UTF-8: {error}"))?;
         let processes = <taipe_metrics::table::Process as Label>::VALUES;
-        let mut named: Vec<StarterSamples> = processes
+        let mut by_process: Vec<StarterSamples> = processes
             .iter()
             .map(|_| StarterSamples::default())
             .collect();
@@ -436,15 +436,15 @@ impl ProcessState {
                 .iter()
                 .position(|known| *known == process)
                 .ok_or_else(|| format!("a sample of {name} of another process: {sample}"))?;
-            let series = &mut named[at];
+            let samples = &mut by_process[at];
             if name == STARTS.name() {
-                series.starts = Some(value);
+                samples.starts = Some(value);
             } else if name == RUNNING.name() {
-                series.running = Some(value);
+                samples.running = Some(value);
             } else if name == START_TIMESTAMP.name() {
-                series.last_start = Some(value);
+                samples.last_start = Some(value);
             } else if name == EXITS.name() {
-                series.exits = Some(value);
+                samples.exits = Some(value);
             } else {
                 let reason = reason
                     .ok_or_else(|| format!("a sample of {name} without its reason: {sample}"))?;
@@ -452,13 +452,13 @@ impl ProcessState {
                     .iter()
                     .position(|known| *known == reason)
                     .ok_or_else(|| format!("a sample of {name} of another reason: {sample}"))?;
-                series.last_exit_failed[at] = Some(value);
+                samples.last_exit_failed[at] = Some(value);
             }
         }
         processes
             .iter()
-            .zip(&named)
-            .map(|(&name, series)| Self::of(name, series))
+            .zip(&by_process)
+            .map(|(&name, samples)| Self::of(name, samples))
             .collect()
     }
 
@@ -502,18 +502,18 @@ impl ProcessState {
         Some((process, reason))
     }
 
-    fn of(name: &'static str, series: &StarterSamples) -> Result<Self, String> {
+    fn of(name: &'static str, samples: &StarterSamples) -> Result<Self, String> {
         let missing = || format!("the starter's metrics of {name} are not all there");
         let (Some(starts), Some(running), Some(last_start), Some(exits)) = (
-            series.starts,
-            series.running,
-            series.last_start,
-            series.exits,
+            samples.starts,
+            samples.running,
+            samples.last_start,
+            samples.exits,
         ) else {
             return Err(missing());
         };
         let mut failed = None;
-        for (&reason, last) in ExitReason::VALUES.iter().zip(series.last_exit_failed) {
+        for (&reason, last) in ExitReason::VALUES.iter().zip(samples.last_exit_failed) {
             match last {
                 None => return Err(missing()),
                 Some(0) => {}
