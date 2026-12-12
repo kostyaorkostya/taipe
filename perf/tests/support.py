@@ -55,7 +55,7 @@ def hold(step):
     if fifos and os.path.exists(f"{fifos}/{step}.reached"):
         go = os.open(f"{fifos}/{step}.go", os.O_RDWR)
         with open(f"{fifos}/{step}.reached", "w") as reached:
-            reached.write(step)
+            reached.write(str(os.getpid()))
         os.read(go, 1)
 
 
@@ -99,12 +99,14 @@ class Fifos:
             os.mkfifo(directory / f"{step}.reached")
             os.mkfifo(directory / f"{step}.go")
 
-    def reached(self, step: str, wait: float = 60) -> None:
+    def reached(self, step: str, wait: float = 60) -> int:
+        """Returns the pid of the fake server holding at `step`, once one does."""
         fd = os.open(self.directory / f"{step}.reached", os.O_RDONLY | os.O_NONBLOCK)
         try:
             poller = select.poll()
             poller.register(fd, select.POLLIN)
             assert poller.poll(wait * 1000), f"the fake server never reached {step}"
+            return int(os.read(fd, 32))
         finally:
             os.close(fd)
 

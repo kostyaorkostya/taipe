@@ -151,10 +151,11 @@ def argv(scratch: Path, run: dict[str, Path]) -> list[str]:
 def test_a_run_whose_perf_harness_was_killed_reads_as_cut_off(scratch: Path, cgroup: Path) -> None:
     fifos = Fifos(scratch / "fifos", "admin")
     harness = Harness(scratch, given(scratch, cgroup), env={"FAKE_FIFOS": str(fifos.directory)})
-    fifos.reached("admin")
+    admin = fifos.reached("admin")
     assert RunDirectory.state_of(harness.run_dir)["state"] == "running"
     harness.process.kill()
     harness.finish()
+    os.kill(admin, signal.SIGKILL)
     assert RunDirectory.state_of(harness.run_dir)["state"] == "cut_off"
     Cgroup(cgroup).remove_children()
 
