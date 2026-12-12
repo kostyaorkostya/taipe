@@ -238,10 +238,14 @@ impl LogWrite for MemoryLog {
                     lsns: Vec::new(),
                     appended: at,
                 });
+            } else {
+                generations
+                    .last_mut()
+                    .expect("a current generation")
+                    .appended = at;
             }
             let generation = generations.last_mut().expect("generation pushed above");
             generation.lsns.push(entry.lsn);
-            generation.appended = at;
             generation.head.push(leaf.len, leaf.digest);
             self.trainable.bytes += entry.kept.trainable();
             self.entries.0.push(entry.to_entry());
