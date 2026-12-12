@@ -983,6 +983,45 @@ mod tests {
         assert_eq!((counts.candidates(), counts.checked()), (3, 3));
     }
 
+    /// The second page walks back from its cursor through `a`'s docs, past
+    /// one that is no candidate, to the doc of `a` the first page showed.
+    #[test]
+    fn a_collapsed_later_page_counts_only_the_candidates_it_walks_back_through() {
+        let mut index = SqliteIndex::open_in_memory(1 << 20).unwrap();
+        index.reset(HEADER).unwrap();
+        let docs: Vec<Parsed> = [
+            (1, "b", "needle b"),
+            (2, "a", "needle a2"),
+            (3, "c", "needle c"),
+            (4, "a", "plain a4"),
+            (5, "a", "needle a5"),
+        ]
+        .into_iter()
+        .map(|(lsn, session, text)| Parsed {
+            ts: Some(Timestamp(i64::try_from(lsn).unwrap() * 10)),
+            session: Some(session.to_owned()),
+            ..doc(lsn, 0, &format!("r{lsn}"), text)
+        })
+        .collect();
+        apply(&mut index, 5, docs);
+        let collapsed = Query {
+            collapse: Some(Collapse::Session),
+            ..needle(Order::Newest, 2)
+        };
+        let first = search(&index, &collapsed).unwrap();
+        assert_eq!(first.hits.len(), 2);
+        let counts = Counts::default();
+        let later = Query {
+            after: first.next,
+            ..collapsed
+        };
+        let page = index
+            .search(&later, &PlainSeal, &Interrupt::NEVER, &counts)
+            .unwrap();
+        assert_eq!(page.hits.len(), 1);
+        assert_eq!((counts.candidates(), counts.checked()), (3, 3));
+    }
+
     /// The plan alone checks the interrupt four times for this page: once
     /// as it starts, for each of the two docs it is fed, and for the hit.
     #[test]
