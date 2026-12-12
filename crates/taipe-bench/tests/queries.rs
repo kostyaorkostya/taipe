@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, reason = "a test")]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Read;
@@ -234,6 +234,34 @@ fn a_query_of_the_grid_carries_its_cell_and_a_variant_its_variant_alone() {
             1,
             "{query:?}"
         );
+    }
+}
+
+#[test]
+fn no_two_queries_search_the_same_and_no_variant_repeats_its_term() {
+    let dir = TempDir::new().unwrap();
+    let index = synthetic(dir.path(), 400);
+    for n in 1..=4 {
+        let set = draw(&index, seed(n), 3);
+        let mut seen = HashSet::new();
+        for query in &set.queries {
+            let sorted = |terms: &[String]| {
+                let mut terms: Vec<String> = terms
+                    .iter()
+                    .map(|term| term.chars().map(fold).collect())
+                    .collect();
+                terms.sort_unstable();
+                terms
+            };
+            let key = (sorted(&query.terms), sorted(&query.exclude), query.order);
+            assert!(seen.insert(key), "{query:?}");
+            if let [first, second] = &query.terms[..] {
+                assert_ne!(first, second, "{query:?}");
+            }
+            if let [excluded] = &query.exclude[..] {
+                assert_ne!(excluded, &query.terms[0], "{query:?}");
+            }
+        }
     }
 }
 

@@ -434,7 +434,10 @@ impl Drawing<'_> {
             for variant in ["two-terms", "exclude"] {
                 let doc = holding[self.pick(holding.len())];
                 let chars = self.within(length);
-                let Some(other) = self.span(doc, chars, true) else {
+                let Some(other) = self
+                    .span(doc, chars, true)
+                    .filter(|other| *other != terms[0])
+                else {
                     continue;
                 };
                 let query = if variant == "two-terms" {
@@ -455,10 +458,15 @@ impl Drawing<'_> {
         }
     }
 
-    /// Adds `query` with `tags`, unless a query that searches the same was
-    /// added before.
+    /// Adds `query` with `tags`, unless a query with the same terms in any
+    /// order, the same excluded terms and the same order was added before.
     fn add(&mut self, query: Query, measured: Measured, tags: Vec<&'static str>) -> bool {
-        let key = (folded(&query.terms), folded(&query.exclude), query.order);
+        let sorted = |terms: &[String]| {
+            let mut terms = folded(terms);
+            terms.sort_unstable();
+            terms
+        };
+        let key = (sorted(&query.terms), sorted(&query.exclude), query.order);
         if !self.seen.insert(key) {
             return false;
         }
