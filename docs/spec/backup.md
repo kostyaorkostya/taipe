@@ -61,12 +61,11 @@ operation, and the server runs one at a time
   over the entries, and dictionaries and an index are made from its log.
   A backup holds no dictionary, no index, no entry the watchdog skips,
   no archived topic's entries, no orphan, no operation and no key.
-- A backup holds no append time either: the time a log keeps with each
-  stream's head ([log.md](log.md#streams-and-generations)), the one thing
-  kept with a head that is not a fold over the entries. A restore or an
-  unarchive stores each entry with the time of its own store, as an
-  append does, so a restored or unarchived log shows when it was stored
-  ([ADR 0043](../decisions/0043-the-append-time-is-kept-with-the-head-and-out-of-backups.md)).
+- A backup holds no append time either: the one time a log keeps with
+  each stream's head, the one thing kept with a head that is not a fold
+  over the entries. A restore or an unarchive sets it as any store does
+  ([log.md](log.md#streams-and-generations),
+  [ADR 0043](../decisions/0043-the-append-time-is-kept-with-the-head-and-out-of-backups.md)).
 
 An archive file holds one topic's section, in the same format.
 

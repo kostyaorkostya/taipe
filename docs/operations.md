@@ -600,11 +600,9 @@ in UTC as RFC 3339 to the millisecond (`2026-11-29T09:00:00.000Z`).
   `stream` records printed stay, the `topic` record's `log_error` says
   why, and its fields from the log, and the `streams` and `last_append`
   of the identities whose write topic it is, are null as for a log that
-  could not be read. An
-  append time is when the server last stored an entry of
-  the stream, by its wall clock, so a restored or unarchived log shows
-  when it was restored or unarchived until appends follow
-  ([spec/backup.md](spec/backup.md#what-a-backup-holds)).
+  could not be read. A
+  restore or an unarchive sets the append times of what it stores
+  ([spec/log.md](spec/log.md#streams-and-generations)).
 - A topic whose log or index cannot be read is reported in its record and
   does not stop the others.
 - Its output is for the operator who ran it: besides the ids and names of
