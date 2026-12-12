@@ -74,6 +74,7 @@ class Live:
         while True:
             tick, now, progress = self.sample()
             if self.collector and (code := self.collector.exited()) is not None:
+                self.record(self.schedule.abandon(), tick, now)
                 raise RunFailed(
                     f"the collector exited with {code} before ingest completed"
                     + self.collector.said()

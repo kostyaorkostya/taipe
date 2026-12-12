@@ -214,9 +214,15 @@ def test_a_collector_that_exits_before_ingest_completes_fails_the_run(
 ) -> None:
     monkeypatch.setenv("FAKE_COLLECTOR_EXIT", "3")
     clock = Clock(meanwhile=lambda: run.collector and run.collector.process.wait(60))
-    run, _, _ = live(tmp_path, Sampler(Progress(0, 0, 0)), clock)
+    run, run_dir, _ = live(tmp_path, Sampler(Progress(0, 0, 0)), clock)
     with pytest.raises(RunFailed, match="the collector exited with 3 before ingest completed"):
         run.carry_out(STARTED)
+    assert [m[1:3] for m in markers(run_dir.path)] == [
+        ("task-start", "backfill"),
+        ("task-end", "backfill"),
+    ]
+    with pytest.raises(RunFailed, match="the collector stopped with 3"):
+        run.stop_tasks()
     run.close()
 
 
