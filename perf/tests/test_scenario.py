@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 
 from taipe_perf.exit import UsageError
-from taipe_perf.scenario import Scenario, duration, size
+from taipe_perf.scenario import Scenario
 from taipe_perf.tasks import After, AtRun, Completion, Elapsed, Ingested, Kind, Task
 
 
@@ -154,13 +154,13 @@ def test_a_scenario_that_is_not_toml_or_missing_is_refused(tmp_path: Path) -> No
     ],
 )
 def test_a_size_is_read_in_bytes(value: object, bytes_: int) -> None:
-    assert size(value, "k") == bytes_
+    assert Scenario.size(value, "k") == bytes_
 
 
 @pytest.mark.parametrize("value", [0, -1, True, 1.5, "", "0MB", "1 GiBs", "MB", "0.1B", "1e3"])
 def test_a_size_that_names_no_bytes_is_refused(value: object) -> None:
     with pytest.raises(UsageError, match="k is a size above zero"):
-        size(value, "k")
+        Scenario.size(value, "k")
 
 
 def test_a_scenario_reads_its_tasks_and_when_the_run_stops(tmp_path: Path) -> None:
@@ -258,4 +258,4 @@ def test_when_a_run_stops_is_refused_when_wrong(tmp_path: Path, run: str, error:
     ("value", "seconds"), [("250ms", 0.25), ("30s", 30.0), ("2m", 120.0), ("1h", 3600.0)]
 )
 def test_a_duration_is_read_in_seconds(value: str, seconds: float) -> None:
-    assert duration(value, "d") == seconds
+    assert Scenario.duration(value, "d") == seconds

@@ -3,7 +3,7 @@ import re
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Self
+from typing import Any, ClassVar, Self
 
 from taipe_perf.config import ServerConfig, Settings, Table
 from taipe_perf.exit import UsageError
@@ -94,7 +94,7 @@ class Scenario:
             stop_after=stop_after,
             no_progress=cls.NO_PROGRESS
             if no_progress is None
-            else duration(no_progress, "run.no_progress"),
+            else cls.duration(no_progress, "run.no_progress"),
         )
 
     @classmethod
@@ -137,9 +137,9 @@ class Scenario:
             if name == "after" and given in Completion:
                 return After(Completion(given))
             if name == "ingested":
-                return Ingested(size(given, key))
+                return Ingested(Scenario.size(given, key))
             if name == "elapsed":
-                return Elapsed(duration(given, key))
+                return Elapsed(Scenario.duration(given, key))
         raise UsageError(
             f'task {task!r}: start is "run", {{ after = "ingest" }}, {{ after = "index" }}, '
             "{ ingested = <size> } or { elapsed = <duration> }"
@@ -177,10 +177,10 @@ class Scenario:
         converted: Table = {}
         for key, value in table.items():
             if key == "memory":
-                converted[key] = size(value, "server.resources.memory")
+                converted[key] = Scenario.size(value, "server.resources.memory")
             elif isinstance(value, dict):
                 converted[key] = {
-                    name: size(limit, f"server.resources.{key}.memory")
+                    name: Scenario.size(limit, f"server.resources.{key}.memory")
                     if name == "memory"
                     else limit
                     for name, limit in value.items()
@@ -189,45 +189,42 @@ class Scenario:
                 converted[key] = value
         return converted
 
+    UNITS: ClassVar[dict[str, int]] = {
+        "": 1,
+        "B": 1,
+        "kB": 1000,
+        "MB": 1000**2,
+        "GB": 1000**3,
+        "TB": 1000**4,
+        "KiB": 1 << 10,
+        "MiB": 1 << 20,
+        "GiB": 1 << 30,
+        "TiB": 1 << 40,
+    }
+    SIZE = re.compile(r"(\d+(?:\.\d+)?)\s*([A-Za-z]*)")
+    DURATION_UNITS: ClassVar[dict[str, float]] = {"ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0}
+    DURATION = re.compile(r"(\d+(?:\.\d+)?)(ms|s|m|h)")
 
-UNITS = {
-    "": 1,
-    "B": 1,
-    "kB": 1000,
-    "MB": 1000**2,
-    "GB": 1000**3,
-    "TB": 1000**4,
-    "KiB": 1 << 10,
-    "MiB": 1 << 20,
-    "GiB": 1 << 30,
-    "TiB": 1 << 40,
-}
-SIZE = re.compile(r"(\d+(?:\.\d+)?)\s*([A-Za-z]*)")
+    @classmethod
+    def size(cls, value: Any, key: str) -> int:
+        """Returns the bytes a size names: an integer, or a string such as `1GiB` or `200MB`."""
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return value
+        if isinstance(value, str) and (match := cls.SIZE.fullmatch(value.strip())):
+            number, unit = match.groups()
+            if unit in cls.UNITS and (bytes_ := int(float(number) * cls.UNITS[unit])) > 0:
+                return bytes_
+        raise UsageError(
+            f"{key} is a size above zero: bytes, or a number with one of the units "
+            + ", ".join(unit for unit in cls.UNITS if unit)
+        )
 
-
-def size(value: Any, key: str) -> int:
-    """Returns the bytes a size names: an integer, or a string such as `1GiB` or `200MB`."""
-    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
-        return value
-    if isinstance(value, str) and (match := SIZE.fullmatch(value.strip())):
-        number, unit = match.groups()
-        if unit in UNITS and (bytes_ := int(float(number) * UNITS[unit])) > 0:
-            return bytes_
-    raise UsageError(
-        f"{key} is a size above zero: bytes, or a number with one of the units "
-        + ", ".join(unit for unit in UNITS if unit)
-    )
-
-
-DURATION_UNITS = {"ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0}
-DURATION = re.compile(r"(\d+(?:\.\d+)?)(ms|s|m|h)")
-
-
-def duration(value: Any, key: str) -> float:
-    """Returns the seconds a duration names, written as the server's are: `30s`, `250ms`, `2m`,
-    `1h`."""
-    if isinstance(value, str) and (match := DURATION.fullmatch(value.strip())):
-        number, unit = match.groups()
-        if (seconds := float(number) * DURATION_UNITS[unit]) > 0:
-            return seconds
-    raise UsageError(f"{key} is a duration above zero, such as 30s, 250ms, 2m or 1h")
+    @classmethod
+    def duration(cls, value: Any, key: str) -> float:
+        """Returns the seconds a duration names, written as the server's are: `30s`, `250ms`,
+        `2m`, `1h`."""
+        if isinstance(value, str) and (match := cls.DURATION.fullmatch(value.strip())):
+            number, unit = match.groups()
+            if (seconds := float(number) * cls.DURATION_UNITS[unit]) > 0:
+                return seconds
+        raise UsageError(f"{key} is a duration above zero, such as 30s, 250ms, 2m or 1h")
