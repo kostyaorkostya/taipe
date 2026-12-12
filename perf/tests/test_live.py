@@ -21,7 +21,10 @@ STARTED = {"fields": {"message": "starting", "ingest": "127.0.0.1:7420"}}
 
 class Clock:
     """Advances only as the run waits; `interrupt_at` makes that wait raise as a stop signal
-    would, and `meanwhile` is what happens while the run waits."""
+    would, and `meanwhile` is what happens while the run waits. A run that waits more than
+    `BOUND` times fails the test."""
+
+    BOUND = 1000
 
     def __init__(
         self, interrupt_at: int | None = None, meanwhile: Callable[[], object] = lambda: None
@@ -39,6 +42,7 @@ class Clock:
 
     def sleep(self, seconds: float) -> None:
         self.waits += 1
+        assert self.waits <= self.BOUND, f"the run did not end within {self.BOUND} waits"
         if self.waits == self.interrupt_at:
             raise Interrupted
         self.meanwhile()
@@ -73,11 +77,16 @@ class Sampler:
         pass
 
 
+MADE: list[Live] = []
+
+
 @pytest.fixture(autouse=True)
-def term_blocked() -> Iterator[None]:
-    mask = signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGTERM,))
+def collectors_killed() -> Iterator[None]:
     yield
-    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+    while MADE:
+        if collector := MADE.pop().collector:
+            collector.process.kill()
+            collector.process.wait(60)
 
 
 def live(
@@ -107,6 +116,7 @@ def live(
         clock,
         said.append,
     )
+    MADE.append(made)
     return made, run_dir, said
 
 
