@@ -12,8 +12,10 @@
 )]
 
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
 use taipe_core::index::{Batch, Bump, IndexRead, IndexWrite, Indexer, Parsers};
 use taipe_core::log::conformance::{push, stream};
@@ -71,15 +73,11 @@ impl Corpus {
         let mut streams = Vec::new();
         let mut left = lines;
         while left > 0 {
-            let session = generator.uuid();
-            let count = left.min(300);
-            let records = Vec::from_fn(count, |_| {
-                let mut line = serde_json::to_vec(&generator.record(&session)).unwrap();
-                line.push(b'\n');
-                line
-            });
+            let session = generator.session();
+            let count = left.min(session.lines);
+            let records = Vec::from_fn(count, |_| generator.line(&session));
             streams.push((
-                format!("/home/a/.claude/projects/p/{session}.jsonl"),
+                format!("/home/a/.claude/projects/{}", session.path()),
                 records,
             ));
             left -= count;
@@ -201,17 +199,40 @@ pub fn index_all(parsers: &Parsers, log: &SqliteReader, index: &mut SqliteIndex)
     }
 }
 
-/// Makes Claude Code records from a seeded xorshift generator.
-struct Generator {
+/// A Claude Code session the [`Generator`] has started.
+pub struct Session {
+    id: String,
+    /// How many lines the session has.
+    pub lines: usize,
+}
+
+impl Session {
+    /// Returns the path of the session's transcript under a Claude Code root.
+    #[must_use]
+    pub fn path(&self) -> String {
+        format!("p/{}.jsonl", self.id)
+    }
+}
+
+/// Makes Claude Code sessions from a seeded xorshift generator, the same for
+/// the same seed: one session after another, each line timed after the one
+/// before it.
+pub struct Generator {
     state: u64,
     words: Vec<String>,
+    at: Timestamp,
 }
 
 impl Generator {
-    fn new(seed: u64) -> Self {
+    /// The most lines a session has.
+    pub const SESSION_LINES: u64 = 2000;
+
+    #[must_use]
+    pub fn new(seed: u64) -> Self {
         let mut generator = Self {
             state: seed.max(1),
             words: Vec::new(),
+            at: "2026-10-06T06:03:34.806Z".parse().unwrap(),
         };
         generator.words = Vec::from_fn(1500, |_| generator.word());
         generator.words.extend(
@@ -247,6 +268,59 @@ impl Generator {
             .map(str::to_owned),
         );
         generator
+    }
+
+    /// Starts the next session, up to an hour after the last line of the one
+    /// before.
+    pub fn session(&mut self) -> Session {
+        self.advance(1_000, 3_600_000);
+        Session {
+            id: self.uuid(),
+            lines: self.size(1, Self::SESSION_LINES),
+        }
+    }
+
+    /// Returns the next line of `session`, ending in a newline, timed up to
+    /// two minutes after the line before it.
+    pub fn line(&mut self, session: &Session) -> Vec<u8> {
+        self.advance(100, 120_000);
+        let mut line = serde_json::to_vec(&self.record(&session.id)).unwrap();
+        line.push(b'\n');
+        line
+    }
+
+    /// Writes sessions until `bytes` are written, or just past it, each line
+    /// as it is made to the writer `create` returns for its session's path.
+    /// The session written last ends where the bytes do.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error of `create` or of a writer.
+    pub fn write<W: Write>(
+        &mut self,
+        bytes: u64,
+        mut create: impl FnMut(&str) -> io::Result<W>,
+    ) -> io::Result<()> {
+        let mut written = 0;
+        while written < bytes {
+            let session = self.session();
+            let mut file = create(&session.path())?;
+            for _ in 0..session.lines {
+                if written >= bytes {
+                    break;
+                }
+                let line = self.line(&session);
+                file.write_all(&line)?;
+                written += line.len() as u64;
+            }
+            file.flush()?;
+        }
+        Ok(())
+    }
+
+    fn advance(&mut self, low: u64, high: u64) {
+        let millis = i64::try_from(self.size(low, high)).unwrap();
+        self.at += SignedDuration::from_millis(millis);
     }
 
     fn next(&mut self) -> u64 {
@@ -340,6 +414,7 @@ impl Generator {
     }
 
     fn message(&mut self, session: &str, kind: &str, message: Value) -> Value {
+        let timestamp = self.at.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
         let mut record = json!({
             "parentUuid": self.uuid(),
             "isSidechain": false,
@@ -350,7 +425,7 @@ impl Generator {
             "gitBranch": "HEAD",
             "type": kind,
             "uuid": self.uuid(),
-            "timestamp": "2026-10-06T06:03:34.806Z",
+            "timestamp": timestamp,
         });
         record["message"] = message;
         record
