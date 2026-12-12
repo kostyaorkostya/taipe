@@ -547,8 +547,9 @@ records in its metrics page
 ## Status
 
 `taipe-server status --config <file>` prints what the data directory the
-file names holds and what the metrics socket it scrapes serves, on a running or a stopped server,
-as JSON lines, each one record whose `kind` says what it is
+file names holds and what the metrics socket it scrapes serves, on a
+running or a stopped server, as JSON lines, each one record whose `kind`
+says what it is
 ([ADR 0042](decisions/0042-status-reads-the-databases-and-the-metrics-socket.md)).
 It reads the file as it is now, which a running server may not have
 started with. It reads the configuration's `data` and needs read access
