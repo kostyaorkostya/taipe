@@ -21,6 +21,13 @@ class Cgroup:
     CHILDREN = (SERVER, COLLECTOR, DRIVER)
     DELEGATED = "user.delegate"
     KILL_WAIT = 10.0
+    ENTER = 'echo 0 > "$1/cgroup.procs" && shift && exec "$@"'
+
+    @classmethod
+    def entering(cls, cgroup: Path, command: list[str | Path]) -> list[str | Path]:
+        """Returns `command` run through `sh`, which moves itself into `cgroup` and then becomes
+        the command, so that the command's process is the first the cgroup holds."""
+        return ["/bin/sh", "-c", cls.ENTER, "sh", cgroup, *command]
 
     @classmethod
     def given(cls, path: Path) -> Self:
