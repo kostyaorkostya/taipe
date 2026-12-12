@@ -675,7 +675,7 @@ _Avoid_: harness alone
 
 **Scenario**:
 What one run of the perf harness does: the server's configuration and
-limits, and the corpus.
+limits, the corpus, the tasks, and when the run stops.
 
 **Corpus**:
 Session logs a run of the perf harness backfills, with a manifest of their
@@ -683,12 +683,12 @@ files and of the entries the server is expected to store from them.
 
 **Task**:
 A workload of a scenario, such as a backfill of the corpus through the
-collector, that a run starts when its start condition holds.
+collector, that a run starts when its trigger fires.
 
 **Marker**:
-A moment a run of the perf harness records: a task's start or end, ingest
-or indexing complete, or an interrupt. The intervals between markers are
-what a run's numbers are compared over.
+A moment a run of the perf harness records, such as a task's start or end,
+ingest or indexing complete, an interrupt, or the run making no progress.
+The intervals between markers are what a run's numbers are compared over.
 
 ## Relationships
 
