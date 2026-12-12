@@ -134,7 +134,7 @@ fn timestamps_advance_and_sessions_vary_in_length() {
     assert!(
         lengths
             .iter()
-            .all(|&length| (1..=Generator::SESSION_LINES).contains(&(length as u64))),
+            .all(|&length| (1..Generator::SESSION_LINES).contains(&length)),
         "{lengths:?}"
     );
 }

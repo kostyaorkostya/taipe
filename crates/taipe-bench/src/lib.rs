@@ -231,8 +231,8 @@ pub struct Generator {
 }
 
 impl Generator {
-    /// The most lines a session has.
-    pub const SESSION_LINES: u64 = 2000;
+    /// Sessions have fewer lines than this.
+    pub const SESSION_LINES: usize = 2000;
 
     #[must_use]
     pub fn new(seed: NonZeroU64) -> Self {
@@ -283,7 +283,7 @@ impl Generator {
         self.advance(1_000, 3_600_000);
         Session {
             id: self.uuid(),
-            lines: self.size(1, Self::SESSION_LINES),
+            lines: self.size(1, Self::SESSION_LINES as u64),
         }
     }
 
