@@ -686,6 +686,10 @@ The searches a task of a scenario may send, drawn with a seed from an
 index of the corpus, each with tags that say what kind of search it is
 and the hits it finds.
 
+**Query plan**:
+How a task asks its query set: which query it sends when, and over a
+connection of its own or one of a pool, fixed before the run starts.
+
 **Task**:
 A workload of a scenario, such as a backfill of the corpus through the
 collector, that a run starts when its trigger fires.
