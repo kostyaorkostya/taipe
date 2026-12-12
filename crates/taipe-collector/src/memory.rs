@@ -190,7 +190,7 @@ impl Upload for MemoryUpload {
         let append = append.clone();
         let at = Timestamp(SystemClock.wall().as_millisecond());
         self.request(|log| match log.append(&stream, append, &Unredacted, at) {
-            Ok(appended) => Ok(Answer::Appended(appended)),
+            Ok((appended, _)) => Ok(Answer::Appended(appended)),
             Err(AppendError::Corrupt(_)) => Ok(Answer::Corrupt),
             Err(_) => Err(UploadError::Unavailable),
         })

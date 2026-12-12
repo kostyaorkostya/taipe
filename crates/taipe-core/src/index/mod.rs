@@ -16,7 +16,7 @@ pub use bumpalo::Bump;
 pub use handle::{
     HandlePrefix, PrefixError, Printed, RefError, RefPrefix, SessionHandle, SubagentHandle,
 };
-pub use indexer::{IndexError, Indexer, Recovery, Step};
+pub use indexer::{IndexError, Indexed, Indexer, Recovery, Step};
 pub use indexes::{Indexes, Indexing, MemoryIndexes};
 pub use memory::MemoryIndex;
 pub use strum::VariantArray;

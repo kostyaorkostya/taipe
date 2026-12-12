@@ -17,7 +17,7 @@ use super::backend::{Commit, Verified};
 use super::section;
 use super::stub::{Cuts, ProofError, Stub};
 use super::{
-    Append, AppendError, Appended, Corrupt, Digest, End, Entry, EntryMeta, Harness, Head,
+    Added, Append, AppendError, Appended, Corrupt, Digest, End, Entry, EntryMeta, Harness, Head,
     IdentityId, IdentityStreams, Kept, Line, LogRead, LogWrite, Logs, Lsn, MemoryLog, PLACEHOLDER,
     ProblemKind, ReadLimit, Redact, Report, Scrub, Stopped, StorageError, Stored, StreamId,
     TopicId, TrainError, Trainable,
@@ -33,6 +33,7 @@ macro_rules! log_conformance {
             first_append_creates_stream,
             append_at_head_commits,
             empty_append_at_head_commits_nothing,
+            an_append_reports_its_entries_and_line_bytes_and_a_resend_none,
             resend_is_duplicate,
             resend_of_middle_is_duplicate,
             changed_resend_conflicts,
@@ -230,6 +231,7 @@ fn push_after(
             at,
         )
         .expect("append")
+        .0
     {
         Appended::Committed(head) => head,
         other => panic!("expected Committed, got {other:?}"),
@@ -310,6 +312,7 @@ fn entries_of(
 fn apply(log: &mut dyn Log, stream: &StreamId, append: Append) -> Appended {
     log.append(stream, append, &RedactSecret, APPENDED)
         .expect("append")
+        .0
 }
 
 fn commit(log: &mut dyn Log, stream: &StreamId, append: Append) -> Head {
@@ -389,6 +392,38 @@ pub fn empty_append_at_head_commits_nothing(log: &mut dyn Log) {
     let head = seed(log, &s, A);
     assert_eq!(commit(log, &s, after(head, &[])), head);
     assert_eq!(all(log).len(), A.len());
+}
+
+pub fn an_append_reports_its_entries_and_line_bytes_and_a_resend_none(log: &mut dyn Log) {
+    let s = stream(1, "a");
+    let (appended, added) = log
+        .append(
+            &s,
+            append(0, 0, Digest::EMPTY_CHAIN, A),
+            &RedactSecret,
+            APPENDED,
+        )
+        .expect("append");
+    let Appended::Committed(head) = appended else {
+        panic!("expected Committed, got {appended:?}");
+    };
+    assert_eq!((added.entries, added.line_bytes), (3, len(A)));
+    assert!(added.stored_bytes > 0);
+
+    let (_, added) = log
+        .append(&s, after(head, B), &RedactSecret, APPENDED)
+        .expect("append");
+    assert_eq!((added.entries, added.line_bytes), (2, len(B)));
+    for again in [
+        append(0, 0, Digest::EMPTY_CHAIN, A),
+        after(Head::empty(0), B),
+    ] {
+        let (appended, added) = log
+            .append(&s, again, &RedactSecret, APPENDED)
+            .expect("append");
+        assert!(!matches!(appended, Appended::Committed(_)), "{appended:?}");
+        assert_eq!(added, Added::default());
+    }
 }
 
 pub fn resend_is_duplicate(log: &mut dyn Log) {
@@ -721,6 +756,7 @@ fn streams_of(log: &dyn Log) -> Vec<(StreamId, Timestamp)> {
 fn append_at(log: &mut dyn Log, stream: &StreamId, append: Append, at: Timestamp) -> Appended {
     log.append(stream, append, &RedactSecret, at)
         .expect("append")
+        .0
 }
 
 pub fn an_append_sets_its_stream_s_append_time(log: &mut dyn Log) {
@@ -1357,7 +1393,7 @@ pub fn a_commit_of_several_streams_stores_as_their_appends(log: &mut dyn Log) {
     }
     let stored = store(log, &laid);
 
-    assert_eq!(stored, Stored::Committed(laid.end()));
+    assert!(matches!(stored, Stored::Committed { end, .. } if end == laid.end()));
     assert_eq!(end_of(log), laid.end());
     let expected: Vec<Entry> = all(&reference).into_iter().map(unchained).collect();
     let entries: Vec<Entry> = all(log).into_iter().map(unchained).collect();
@@ -1714,7 +1750,7 @@ pub fn a_redacted_stub_that_keeps_more_than_its_line_is_restored(log: &mut dyn L
             APPENDED,
         )
         .expect("append");
-    assert!(matches!(appended, Appended::Committed(_)));
+    assert!(matches!(appended.0, Appended::Committed(_)));
     let section = section_of(&source);
     assert!(section[0].redacted && section[0].kept.len() > section[0].len);
     let end = end_of(log);

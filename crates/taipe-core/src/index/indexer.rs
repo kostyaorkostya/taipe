@@ -28,8 +28,19 @@ pub enum Recovery {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Step {
-    Indexed(Lsn),
+    Indexed(Indexed),
     CaughtUp(Lsn),
+}
+
+/// A batch [`Indexer::step`] applied: the LSN it indexed up to, its entries,
+/// the docs they yielded, skipped docs included, and those docs' doc text
+/// bytes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Indexed {
+    pub lsn: Lsn,
+    pub entries: u64,
+    pub docs: u64,
+    pub text_bytes: u64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -160,8 +171,14 @@ impl Indexer {
         if chains.is_empty() {
             return Ok(Step::CaughtUp(position.lsn));
         }
+        let indexed = Indexed {
+            lsn: upto.lsn,
+            entries: chains.len() as u64,
+            docs: docs.len() as u64,
+            text_bytes: docs.iter().map(|doc| doc.text.len() as u64).sum(),
+        };
         index.apply(Batch { docs, chains })?;
-        Ok(Step::Indexed(upto.lsn))
+        Ok(Step::Indexed(indexed))
     }
 }
 
@@ -212,6 +229,15 @@ mod tests {
         }
     }
 
+    fn indexed(lsn: u64, entries: u64, texts: &[&str]) -> Step {
+        Step::Indexed(Indexed {
+            lsn: Lsn(lsn),
+            entries,
+            docs: texts.len() as u64,
+            text_bytes: texts.iter().map(|text| text.len() as u64).sum(),
+        })
+    }
+
     fn docs(index: &MemoryIndex) -> Vec<Doc> {
         index.scan(None, Lsn::MAX, usize::MAX).unwrap()
     }
@@ -244,15 +270,15 @@ mod tests {
 
         assert_eq!(
             indexer.step(&log, &mut index, Watch::NONE).unwrap(),
-            Step::Indexed(Lsn(2))
+            indexed(2, 2, &["one", "two"])
         );
         assert_eq!(
             indexer.step(&log, &mut index, Watch::NONE).unwrap(),
-            Step::Indexed(Lsn(4))
+            indexed(4, 2, &["three", "four"])
         );
         assert_eq!(
             indexer.step(&log, &mut index, Watch::NONE).unwrap(),
-            Step::Indexed(Lsn(5))
+            indexed(5, 1, &["five"])
         );
         assert_eq!(
             indexer.step(&log, &mut index, Watch::NONE).unwrap(),
@@ -281,15 +307,15 @@ mod tests {
 
         assert_eq!(
             indexer.step(&log, &mut index, Watch::NONE).unwrap(),
-            Step::Indexed(Lsn(2))
+            indexed(2, 2, &["one", "two"])
         );
         assert_eq!(
             indexer.step(&log, &mut index, Watch::NONE).unwrap(),
-            Step::Indexed(Lsn(4))
+            indexed(4, 2, &["three", "four"])
         );
         assert_eq!(
             indexer.step(&log, &mut index, Watch::NONE).unwrap(),
-            Step::Indexed(Lsn(5))
+            indexed(5, 1, &["five"])
         );
     }
 
@@ -670,7 +696,7 @@ mod tests {
 
         assert_eq!(
             indexer.step(&log, &mut index, watch).unwrap(),
-            Step::Indexed(Lsn(5))
+            indexed(5, 5, &["one", "two", "[SKPPD]", "four", "five"])
         );
         let skipped = &docs(&index)[2];
         assert_eq!(skipped.id, DocId { lsn: Lsn(3), n: 0 });
@@ -693,7 +719,7 @@ mod tests {
 
         assert_eq!(
             indexer.step(&log, &mut index, watch).unwrap(),
-            Step::Indexed(Lsn(5))
+            indexed(5, 5, &["one", "two", "[SKPPD]", "four", "five"])
         );
         let entry = log.read(Lsn(3), ReadLimit::entries(1)).unwrap().remove(0);
         assert!(entry.kept.is_lost());

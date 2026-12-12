@@ -841,7 +841,7 @@ impl Worker<'_> {
             .log(topic)
             .map_err(AppendError::Log)
             .and_then(|log| {
-                let appended = log.append(stream, append, &self.rules, at)?;
+                let (appended, _) = log.append(stream, append, &self.rules, at)?;
                 let trainable = log
                     .trainable()
                     .inspect_err(

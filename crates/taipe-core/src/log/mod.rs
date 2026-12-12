@@ -76,8 +76,9 @@ pub trait LogWrite {
     fn stopped(&self) -> Result<Option<Stopped>, StorageError>;
 
     /// Appends `append` to `stream` if it continues the stream's current
-    /// generation or starts the next one, at `at`. Each line is redacted with
-    /// `redact` before it is stored.
+    /// generation or starts the next one, at `at`, and returns the outcome
+    /// with what it added to the log. Each line is redacted with `redact`
+    /// before it is stored.
     ///
     /// # Errors
     ///
@@ -93,7 +94,7 @@ pub trait LogWrite {
         append: Append,
         redact: &dyn Redact,
         at: Timestamp,
-    ) -> Result<Appended, AppendError> {
+    ) -> Result<(Appended, Added), AppendError> {
         let verified = append.verify(redact)?;
         if let Some(stopped) = self.stopped()? {
             return Err(AppendError::Stopped(stopped));
@@ -105,12 +106,19 @@ pub trait LogWrite {
         })?;
         let base = match verdict {
             backend::Verdict::Commit { base } => base,
-            backend::Verdict::Duplicate(head) => return Ok(Appended::Duplicate(head)),
-            backend::Verdict::Conflict(head) => return Ok(Appended::Conflict(head)),
+            backend::Verdict::Duplicate(head) => {
+                return Ok((Appended::Duplicate(head), Added::default()));
+            }
+            backend::Verdict::Conflict(head) => {
+                return Ok((Appended::Conflict(head), Added::default()));
+            }
         };
-        self.store(&verified.commit(stream, head, end), at)?
-            .committed(end)?;
-        Ok(Appended::Committed(verified.end(base)))
+        let commit = verified.commit(stream, head, end);
+        let (_, stored_bytes) = self.store(&commit, at)?.committed(end)?;
+        Ok((
+            Appended::Committed(verified.end(base)),
+            commit.added(stored_bytes),
+        ))
     }
 
     /// Stores `entries`, the next of a section after `after`, as the section
@@ -141,7 +149,7 @@ pub trait LogWrite {
         for entry in entries {
             fold.push(&entry, |stream| self.head(stream))?;
         }
-        Ok(self.store(&fold.take(), at)?.committed(after)?)
+        Ok(self.store(&fold.take(), at)?.committed(after)?.0)
     }
 
     fn trainable(&self) -> Result<Trainable, StorageError>;
@@ -305,7 +313,12 @@ pub struct Stopped {
 /// or why nothing was stored.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Stored {
-    Committed(End),
+    /// The log's rows hold `stored_bytes` of the commit's lines, after
+    /// redaction and compression.
+    Committed {
+        end: End,
+        stored_bytes: u64,
+    },
     /// The log ends elsewhere.
     Moved(End),
     /// A stream is at another head than the commit continues.
@@ -315,15 +328,16 @@ pub enum Stored {
 
 impl Stored {
     /// Returns where the log ends after a commit laid out by its only writer,
-    /// which read it to end at `read` and not stopped.
+    /// which read it to end at `read` and not stopped, and the stored bytes
+    /// of the commit's lines.
     ///
     /// # Errors
     ///
     /// Returns [`StorageError`] if nothing was stored, which only another
     /// writer could have caused.
-    pub fn committed(self, read: End) -> Result<End, StorageError> {
+    pub fn committed(self, read: End) -> Result<(End, u64), StorageError> {
         match self {
-            Self::Committed(end) => Ok(end),
+            Self::Committed { end, stored_bytes } => Ok((end, stored_bytes)),
             Self::Moved(moved) => Err(StorageError::new(format!(
                 "the log moved under its only writer: read at LSN {}, it ends at LSN {}",
                 read.lsn.0, moved.lsn.0
@@ -650,6 +664,16 @@ pub enum Appended {
     Committed(Head),
     Duplicate(Head),
     Conflict(Head),
+}
+
+/// What an append added to its log: its entries, their line bytes, and the
+/// bytes the log's rows hold of those lines after redaction and compression.
+/// A duplicate or a conflict adds none.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Added {
+    pub entries: u64,
+    pub line_bytes: u64,
+    pub stored_bytes: u64,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]

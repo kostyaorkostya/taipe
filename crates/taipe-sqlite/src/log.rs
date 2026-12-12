@@ -123,7 +123,7 @@ impl SqliteLog {
     fn store_commit(&mut self, commit: &Commit, at: Timestamp) -> Result<Stored> {
         let writer = Writer::begin(&mut self.db)?;
         let stored = writer.store(&mut self.encoder, commit, at)?;
-        if let Stored::Committed(_) = stored {
+        if let Stored::Committed { .. } = stored {
             writer.commit()?;
         }
         Ok(stored)
@@ -438,7 +438,76 @@ impl<'c> Writer<'c> {
                 streams.insert(stream, row);
             }
         }
+        self.store_heads(commit, &mut streams, at)?;
 
+        let mut harnesses = HashMap::new();
+        let mut insert = self.tx.prepare_cached(
+            "INSERT INTO entries
+                 (lsn, stream, generation, seq, offset, harness, digest, codec, dictionary,
+                  bytes, suffix_len, redacted_len, chaining_values, len, stored_digest,
+                  topic_chain)
+             VALUES (:lsn, :stream, :generation, :seq, :offset, :harness, :digest, :codec,
+                     :dictionary, :bytes, :suffix_len, :redacted_len, :chaining_values, :len,
+                     :stored_digest, :topic_chain)",
+        )?;
+        let mut trainable = 0;
+        let mut stored_bytes = 0;
+        for entry in commit.entries() {
+            let leaf = entry.leaf;
+            let harness = if let Some(&row) = harnesses.get(leaf.harness) {
+                row
+            } else {
+                let row = self.harness_row(leaf.harness)?;
+                harnesses.insert(leaf.harness, row);
+                row
+            };
+            trainable += entry.kept.trainable();
+            let (kept, suffix_len, chaining_values) = Self::columns(entry.kept);
+            let stored = kept
+                .as_deref()
+                .map(|kept| encoder.encode(kept))
+                .transpose()?;
+            let codec = stored.as_ref().map(|stored| stored.codec);
+            stored_bytes += stored
+                .as_ref()
+                .map_or(0, |stored| stored.bytes.len() as u64);
+            insert.execute(named_params! {
+                ":lsn": entry.lsn.0,
+                ":topic_chain": entry.topic_chain.as_bytes(),
+                ":stream": streams[leaf.stream],
+                ":generation": leaf.generation,
+                ":seq": leaf.seq,
+                ":offset": leaf.offset,
+                ":harness": harness,
+                ":digest": leaf.digest.as_bytes(),
+                ":codec": codec,
+                ":dictionary": codec.and_then(Codec::dictionary),
+                ":bytes": stored.as_ref().map(|stored| stored.bytes.as_ref()),
+                ":suffix_len": suffix_len,
+                ":redacted_len": leaf.redacted.then(|| entry.kept.len()),
+                ":chaining_values": chaining_values,
+                ":len": leaf.len,
+                ":stored_digest": (leaf.stored_digest != leaf.digest)
+                    .then_some(leaf.stored_digest.as_bytes()),
+            })?;
+        }
+        self.tx
+            .prepare_cached("UPDATE topic SET trainable = trainable + :trainable")?
+            .execute(named_params! { ":trainable": trainable })?;
+        Ok(Stored::Committed {
+            end: commit.end(),
+            stored_bytes,
+        })
+    }
+
+    /// Writes the head of each generation `commit` leaves, appended at `at`,
+    /// adding to `streams` the row of each stream it inserts or finds.
+    fn store_heads<'m>(
+        &self,
+        commit: &'m Commit,
+        streams: &mut HashMap<&'m StreamId, i64>,
+        at: Timestamp,
+    ) -> Result<()> {
         for (stream, head) in commit.heads() {
             let row = if let Some(&row) = streams.get(stream) {
                 row
@@ -467,58 +536,7 @@ impl<'c> Writer<'c> {
                     ":appended": at.0,
                 })?;
         }
-
-        let mut harnesses = HashMap::new();
-        let mut insert = self.tx.prepare_cached(
-            "INSERT INTO entries
-                 (lsn, stream, generation, seq, offset, harness, digest, codec, dictionary,
-                  bytes, suffix_len, redacted_len, chaining_values, len, stored_digest,
-                  topic_chain)
-             VALUES (:lsn, :stream, :generation, :seq, :offset, :harness, :digest, :codec,
-                     :dictionary, :bytes, :suffix_len, :redacted_len, :chaining_values, :len,
-                     :stored_digest, :topic_chain)",
-        )?;
-        let mut trainable = 0;
-        for entry in commit.entries() {
-            let leaf = entry.leaf;
-            let harness = if let Some(&row) = harnesses.get(leaf.harness) {
-                row
-            } else {
-                let row = self.harness_row(leaf.harness)?;
-                harnesses.insert(leaf.harness, row);
-                row
-            };
-            trainable += entry.kept.trainable();
-            let (kept, suffix_len, chaining_values) = Self::columns(entry.kept);
-            let stored = kept
-                .as_deref()
-                .map(|kept| encoder.encode(kept))
-                .transpose()?;
-            let codec = stored.as_ref().map(|stored| stored.codec);
-            insert.execute(named_params! {
-                ":lsn": entry.lsn.0,
-                ":topic_chain": entry.topic_chain.as_bytes(),
-                ":stream": streams[leaf.stream],
-                ":generation": leaf.generation,
-                ":seq": leaf.seq,
-                ":offset": leaf.offset,
-                ":harness": harness,
-                ":digest": leaf.digest.as_bytes(),
-                ":codec": codec,
-                ":dictionary": codec.and_then(Codec::dictionary),
-                ":bytes": stored.as_ref().map(|stored| stored.bytes.as_ref()),
-                ":suffix_len": suffix_len,
-                ":redacted_len": leaf.redacted.then(|| entry.kept.len()),
-                ":chaining_values": chaining_values,
-                ":len": leaf.len,
-                ":stored_digest": (leaf.stored_digest != leaf.digest)
-                    .then_some(leaf.stored_digest.as_bytes()),
-            })?;
-        }
-        self.tx
-            .prepare_cached("UPDATE topic SET trainable = trainable + :trainable")?
-            .execute(named_params! { ":trainable": trainable })?;
-        Ok(Stored::Committed(commit.end()))
+        Ok(())
     }
 
     /// Returns what an entry's `bytes`, `suffix_len` and `chaining_values`
@@ -569,10 +587,13 @@ mod tests {
     use bytes::Bytes;
     use rusqlite::Connection;
     use taipe_core::log::{
-        Digest, Kept, LogRead, LogWrite, Lsn, PLACEHOLDER, ReadLimit, Scrub, TopicId,
+        Append, Digest, Harness, Kept, Line, LogRead, LogWrite, Lsn, PLACEHOLDER, ReadLimit, Scrub,
+        TopicId,
     };
 
-    use taipe_core::log::conformance::{MIB, SECRET, push, records, stream};
+    use taipe_core::log::conformance::{
+        APPENDED, MIB, RedactSecret, SECRET, push, records, stream,
+    };
 
     use super::SqliteLog;
     use crate::SqliteReader;
@@ -749,6 +770,24 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap()
+    }
+
+    #[test]
+    fn an_append_reports_the_bytes_its_rows_hold_once_compressed() {
+        let stream = stream(1, "a");
+        let mut log = in_memory();
+        let head = push(&mut log, &stream, "claude-code", &records(0, 400));
+        log.train(0, MIB).unwrap().expect("trained");
+        let lines = records(400, 100)
+            .into_iter()
+            .map(|line| Line::Whole(Bytes::from(line)))
+            .collect();
+        let append = Append::continuing(head, Harness::from("claude-code"), lines);
+        let (_, added) = log
+            .append(&stream, append, &RedactSecret, APPENDED)
+            .unwrap();
+        assert_eq!(added.stored_bytes, stored_bytes(&log, 400));
+        assert!(added.stored_bytes < added.line_bytes);
     }
 
     #[test]

@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use bytes::Bytes;
 
 use super::{
-    Append, AppendError, Corrupt, Digest, End, Entry, Harness, Head, Kept, Leaf, Lsn, Redact,
-    StorageError, StreamId,
+    Added, Append, AppendError, Corrupt, Digest, End, Entry, Harness, Head, Kept, Leaf, Lsn,
+    Redact, StorageError, StreamId,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -352,6 +352,17 @@ impl Commit {
     #[must_use]
     pub fn end(&self) -> End {
         self.end
+    }
+
+    /// Returns what the commit adds to its log, whose rows hold
+    /// `stored_bytes` of its lines.
+    #[must_use]
+    pub fn added(&self, stored_bytes: u64) -> Added {
+        Added {
+            entries: self.entries.len() as u64,
+            line_bytes: self.entries.iter().map(|laid| laid.line.len).sum(),
+            stored_bytes,
+        }
     }
 
     /// Returns each stream of the commit with the head it must be at for the

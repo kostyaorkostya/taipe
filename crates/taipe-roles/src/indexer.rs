@@ -387,8 +387,8 @@ fn turn(
         skips: watchdog.skips(topic),
     };
     match indexer.step(log, index, watch) {
-        Ok(Step::Indexed(lsn)) => {
-            debug!(?topic, ?lsn, "indexed");
+        Ok(Step::Indexed(batch)) => {
+            debug!(?topic, lsn = ?batch.lsn, "indexed");
             state.caught_up = false;
             state.due = state.due_at(topic, index).is_some();
             Ok(true)

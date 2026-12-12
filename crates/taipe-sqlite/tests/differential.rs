@@ -15,7 +15,7 @@ use taipe_core::log::conformance::{APPENDED, RedactSecret};
 use taipe_core::log::section::{self, RestoreError};
 use taipe_core::log::stub::Stub;
 use taipe_core::log::{
-    Append, AppendError, Digest, End, Entry, Harness, Head, IdentityId, Kept, Line, LogRead,
+    Added, Append, AppendError, Digest, End, Entry, Harness, Head, IdentityId, Kept, Line, LogRead,
     LogWrite, Lsn, MemoryLog, ReadLimit, Scrub, StreamId, TopicId,
 };
 use taipe_sqlite::{SqliteIndex, SqliteLog};
@@ -325,9 +325,9 @@ fn resolve(log: &MemoryLog, op: &LogOp, originals: &HashMap<Digest, Line>) -> (S
     }
 }
 
-fn outcome(result: Result<taipe_core::log::Appended, AppendError>) -> String {
+fn outcome(result: Result<(taipe_core::log::Appended, Added), AppendError>) -> String {
     match result {
-        Ok(appended) => format!("{appended:?}"),
+        Ok((appended, added)) => format!("{appended:?} {} {}", added.entries, added.line_bytes),
         Err(AppendError::Storage(error)) => panic!("storage failed: {error}"),
         Err(error) => format!("{error:?}"),
     }

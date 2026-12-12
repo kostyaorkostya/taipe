@@ -853,7 +853,7 @@ fn written(dir: &Path, path: &str, harness: &str, lines: Vec<log::Line>, at: Tim
         let next = head.extended(&append);
         let append = log::Append::continuing(head, log::Harness::from(harness), append);
         let appended = log::LogWrite::append(&mut log, &stream, append, &log::Unredacted, at);
-        assert_eq!(appended.unwrap(), log::Appended::Committed(next));
+        assert_eq!(appended.unwrap().0, log::Appended::Committed(next));
         head = next;
     }
 }

@@ -48,7 +48,9 @@ pub fn push_stub(log: &mut dyn LogWrite, stream: &StreamId, head: Head) {
     let next = head.extended(&lines);
     let append = Append::continuing(head, Harness::from("claude-code"), lines);
     assert_eq!(
-        log.append(stream, append, &RedactSecret, APPENDED).unwrap(),
+        log.append(stream, append, &RedactSecret, APPENDED)
+            .unwrap()
+            .0,
         Appended::Committed(next)
     );
 }

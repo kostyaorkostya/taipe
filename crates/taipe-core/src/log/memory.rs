@@ -226,7 +226,9 @@ impl LogWrite for MemoryLog {
         {
             return Ok(Stored::HeadMoved);
         }
+        let mut stored_bytes = 0;
         for entry in commit.entries() {
+            stored_bytes += entry.kept.len();
             let leaf = entry.leaf;
             let generations = self.streams.entry(leaf.stream.clone()).or_default();
             if generations
@@ -250,7 +252,10 @@ impl LogWrite for MemoryLog {
             self.trainable.bytes += entry.kept.trainable();
             self.entries.0.push(entry.to_entry());
         }
-        Ok(Stored::Committed(self.current_end()))
+        Ok(Stored::Committed {
+            end: self.current_end(),
+            stored_bytes,
+        })
     }
 
     fn stop(&mut self, operation: OperationId) -> Result<Stopped, StorageError> {
@@ -430,12 +435,12 @@ mod tests {
     use super::MemoryLog;
     use crate::index::Timestamp;
     use crate::log::backend::Commit;
-    use crate::log::conformance::{APPENDED, section_of, source, stream};
+    use crate::log::conformance::{APPENDED, RedactSecret, section_of, source, stream};
     use crate::log::section::RestoreError;
     use crate::log::{
-        Append, AppendError, Digest, End, Harness, Head, Line, LogRead, LogWrite, Lsn, ReadLimit,
-        Stopped, StorageError, Stored, StreamId, TopicId, TrainError, Trainable, Trained,
-        Unredacted,
+        Added, Append, AppendError, Digest, End, Harness, Head, Line, LogRead, LogWrite, Lsn,
+        ReadLimit, Stopped, StorageError, Stored, StreamId, TopicId, TrainError, Trainable,
+        Trained, Unredacted,
     };
     use crate::registry::OperationId;
 
@@ -444,6 +449,26 @@ mod tests {
     }
 
     crate::log_conformance!(memory_log);
+
+    #[test]
+    fn an_append_stores_the_bytes_each_line_keeps_after_redaction() {
+        let mut log = memory_log();
+        let lines = ["a s3cr3t here\n", "plain\n"]
+            .map(|line| Line::Whole(Bytes::from_static(line.as_bytes())))
+            .to_vec();
+        let append = Append::continuing(Head::empty(0), Harness::from("test"), lines);
+        let (_, added) = log
+            .append(&stream(1, "a"), append, &RedactSecret, APPENDED)
+            .unwrap();
+        assert_eq!(
+            added,
+            Added {
+                entries: 2,
+                line_bytes: 14 + 6,
+                stored_bytes: 15 + 6,
+            }
+        );
+    }
 
     mod logs {
         crate::logs_conformance!(crate::log::MemoryLogs::default);
