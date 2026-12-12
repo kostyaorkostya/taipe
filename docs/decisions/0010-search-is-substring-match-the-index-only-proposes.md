@@ -4,7 +4,8 @@ Agents search for partial identifiers, the middle of camelCase names, paths
 and phrases with spaces, so a term matches as `grep -F -i` does: a
 case-insensitive substring of a doc's text. The SQLite index is one FTS5
 `trigram` table with `detail=none`, used only to propose candidates; Rust
-checks each candidate for the terms themselves, ranks and cuts snippets.
+checks each candidate it takes that passes the filters for the terms
+themselves, ranks and cuts snippets.
 The index then costs a fifth of a positional one, and the SQLite
 implementation returns exactly the pages the index-free reference,
 `GrepSearch`, does. [spec/search.md](../spec/search.md) states the rules.
@@ -41,7 +42,8 @@ implementation returns exactly the pages the index-free reference,
 - A term under three characters cannot use the index. It only narrows what
   longer terms found, and a query whose terms are all that short is
   refused.
-- Every candidate's text is read and checked. On the local transcripts the
+- Every candidate a search takes that passes its filters has its text
+  read, and checked if it reads back. On the local transcripts the
   candidates for `error` were 774 docs, of which 773 matched, so checking
   costs about as much as the result.
 - A doc's text is not capped beyond the line ceiling: the index costs

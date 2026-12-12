@@ -45,10 +45,10 @@ Matching is `grep -F -i` per term
   `crates/taipe-sqlite/tests/fold.rs` compares the two over every
   codepoint they cover.
 - An index only proposes candidates: a candidate is a doc that contains
-  every trigram of every folded term, and each candidate's text is then
-  checked for the terms themselves. Every doc the check accepts must be a
-  candidate the index proposes, which is why `fold` equals the tokenizer's
-  fold.
+  every trigram of every folded term, and each candidate a search takes
+  that passes its filters is then checked for the terms themselves. Every
+  doc the check accepts must be a candidate the index proposes, which is
+  why `fold` equals the tokenizer's fold.
 - A term never reaches FTS5 as query syntax. Each term is split into its
   trigrams, each trigram quoted with embedded quotes doubled, and all
   joined with `AND` (`match_expression` in
@@ -76,7 +76,7 @@ Matching is `grep -F -i` per term
 - `Newest` and `Oldest` sort by when the event happened, not by arrival,
   with the doc's id as tie-break. A doc without a time sorts as the
   earliest.
-- `Relevance` ranks by BM25, computed over the checked docs and not by the
+- `Relevance` ranks by BM25, computed over the matching docs and not by the
   index: a doc's term frequencies are the non-overlapping occurrences in
   its folded text, its length is in characters, and since every matching
   doc holds every term, IDF is the same for all and drops out.
@@ -312,24 +312,45 @@ agree too; the ranking itself is tested separately.
 
 ## Counts
 
-A search adds to the `Counts` it is given (`crates/taipe-core/src/search/mod.rs`)
-the candidates it took from its index and, of those, the docs whose text it
-read and checked for the terms, whether it returns a page or fails, an
-interrupted search included. The query worker exports them
-([operations.md](../operations.md#list-of-metrics)); no answer carries them.
+A search adds to the `Counts` it is given
+(`crates/taipe-core/src/search/mod.rs`) as it runs, whether it then returns
+a page or fails, an interrupted search included. Both implementations feed
+docs to one `Plan` (`crates/taipe-core/src/search/plan.rs`): newest `DocId`
+first under `Relevance`, in the page's order under a time order. The `Plan`
+counts:
 
-- A search takes candidates in the order its index yields them until its
-  page is decided, so it takes fewer than the index proposes once the page
-  is full or `RELEVANCE_CAP` docs matched. Without terms, every doc is a
-  candidate. `GrepSearch` has no index and takes every doc up to the page's
-  position as one.
-- A candidate's text is read and checked only if the candidate passes the
-  filters and the query has terms or excluded terms. A text that does not
-  read back is not checked.
-- So every doc checked was taken as a candidate, and every hit of a query
-  with terms or excluded terms was checked.
-- The counts are each implementation's own: the two return the same pages,
-  not the same counts.
+- `candidates`: each doc fed to it by a search with terms. A search without
+  terms adds none.
+- `checked`: each doc whose text it reads back and matches against the
+  terms and excluded terms. It reads a doc's text to check it only if the
+  doc passes the filters and the query has terms or excluded terms; a text
+  that does not read back is not checked. It reads each hit's text again to
+  make the page, which is not counted.
+
+What each implementation feeds:
+
+- Neither feeds a doc past the page's position, and each stops once the
+  page is full and another hit follows, or `RELEVANCE_CAP` docs matched.
+- The SQLite search, with terms, feeds only candidates its index proposes,
+  so `candidates` counts the candidates it took. In a time order it feeds
+  none before the cursor and, with exactly one session kept, none of
+  another session. On a page that collapses by session after a cursor, it
+  also feeds, for each session with a doc after the cursor that passes the
+  query, once it reaches the first such doc, that session's docs from the
+  cursor back, with terms only its candidates, until one passes. It steps
+  the stored bytes of every doc it feeds, and reads back only those the
+  `Plan` asks for.
+- `GrepSearch` has no index: it feeds every doc from the start of the
+  page's order, whatever the cursor or the sessions kept, so with terms
+  `candidates` also counts docs that hold none of their trigrams.
+
+So with terms every doc checked was counted in `candidates`, and every hit
+of a query with terms or excluded terms was checked. The two
+implementations count alike on a first page that keeps no single session,
+without terms or when every doc is a candidate; otherwise only their pages
+must agree. The query worker exports both counts and the hits of the pages
+it returns ([operations.md](../operations.md#list-of-metrics)); no answer
+carries them.
 
 ## Query CLI
 
