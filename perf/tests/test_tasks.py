@@ -51,6 +51,16 @@ def test_ingest_and_indexing_that_complete_in_one_scrape_are_marked_in_order() -
     assert schedule.done
 
 
+def test_counters_past_the_expected_entries_complete_too() -> None:
+    schedule = Schedule((BACKFILL,), 10, "index", 60.0)
+    schedule.step(0.0, at(0, 0))
+    assert schedule.step(1.0, at(12, 11)) == [
+        Event(Marker.INGEST),
+        Event(Marker.INDEX),
+        Event(Marker.TASK_END, BACKFILL),
+    ]
+
+
 def test_a_run_stopped_after_ingest_ends_with_its_completion() -> None:
     schedule = Schedule((BACKFILL,), 10, "ingest", 60.0)
     schedule.step(0.0, at(0, 0))

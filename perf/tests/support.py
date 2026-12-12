@@ -200,15 +200,20 @@ if fifos and os.path.exists(f"{fifos}/collect.reached"):
         reached.write(str(os.getpid()))
 if "FAKE_COLLECTOR_EXIT" in os.environ:
     sys.exit(int(os.environ["FAKE_COLLECTOR_EXIT"]))
+if os.environ.get("FAKE_COLLECTOR_STOP") == "never":
+    while True:
+        signal.pause()
 signal.sigwait((signal.SIGTERM,))
 print(json.dumps({"fields": {"message": "stopping"}}), file=sys.stderr, flush=True)
+sys.exit(int(os.environ.get("FAKE_COLLECTOR_STOP", "0")))
 """
 
 
 def fake_collector(path: Path) -> Path:
     """Writes a stand-in for the collector: it answers `--help`, and otherwise reports
     `connected` and exits with the status in `FAKE_COLLECTOR_EXIT`, or sends nothing until
-    SIGTERM, then reports `stopping` and exits 0. It takes SIGTERM as the collector does, from
+    SIGTERM, then reports `stopping` and exits with the status in `FAKE_COLLECTOR_STOP`, 0 by
+    default, or never stops for `never`. It takes SIGTERM as the collector does, from
     the mask it is started with, which must block it. With a `Fifos` holding `collect`, it tells
     it has started there, without holding."""
     path.write_text(f"#!{sys.executable}\n{FAKE_COLLECTOR}")

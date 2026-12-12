@@ -9,6 +9,7 @@ import pytest
 from support import corpus, fake_collector
 
 from taipe_perf.cgroup import Cgroup
+from taipe_perf.collector import Collector
 from taipe_perf.corpus import Corpus
 from taipe_perf.exit import Interrupted, RunFailed
 from taipe_perf.live import Live
@@ -295,4 +296,42 @@ def test_a_tick_that_overruns_is_followed_by_one_tick_at_once_and_then_one_a_sec
         run.carry_out(STARTED)
     assert [now for _, now, _ in sampler.taken] == [0.0, 1.0, 6.0, 7.0, 7.0]
     run.stop_tasks()
+    run.close()
+
+
+def test_times_count_from_before_the_server_starts(tmp_path: Path) -> None:
+    clock = Clock()
+    sampler = Sampler(Progress(0, 0, 0), Progress(2, 208, 2))
+    run, run_dir, _ = live(tmp_path, sampler, clock)
+    clock.now += 7.0
+    run.carry_out(STARTED)
+    assert [now for _, now, _ in sampler.taken] == [7.0, 8.0]
+    assert markers(run_dir.path)[0][4] == 7.0
+    run.close()
+
+
+def test_a_collector_that_stops_with_a_failure_fails_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_COLLECTOR_STOP", "4")
+    run, _, _ = live(tmp_path, Sampler(Progress(0, 0, 0), Progress(2, 208, 0)), Clock())
+    with pytest.raises(RunFailed, match="the collector stopped with 4"):
+        run.carry_out(STARTED)
+    run.close()
+
+
+def test_a_collector_that_does_not_stop_in_time_fails_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_COLLECTOR_STOP", "never")
+    monkeypatch.setattr(Collector, "STOP_WAIT", 0.2)
+    started: list[Collector] = []
+    clock = Clock(meanwhile=lambda: run.collector and started.append(run.collector))
+    run, _, _ = live(tmp_path, Sampler(Progress(0, 0, 0), Progress(2, 208, 0)), clock)
+    try:
+        with pytest.raises(RunFailed, match="the collector did not stop in time"):
+            run.carry_out(STARTED)
+    finally:
+        started[0].process.kill()
+        started[0].process.wait(60)
     run.close()
