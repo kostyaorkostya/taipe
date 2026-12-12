@@ -7,10 +7,10 @@ from taipe_perf.collector import Collector
 from taipe_perf.config import ServerConfig
 from taipe_perf.corpus import Corpus
 from taipe_perf.exit import Interrupted, RunFailed
+from taipe_perf.reports import Report
 from taipe_perf.rundir import RunDirectory, State
 from taipe_perf.sample import Sampler
 from taipe_perf.scenario import Scenario
-from taipe_perf.server import Report
 from taipe_perf.tasks import Completion, Event, Kind, Marker, Progress, Schedule, Task
 
 

@@ -3,10 +3,11 @@ import subprocess
 from pathlib import Path
 from typing import Self
 
+from taipe_perf.cgroup import Cgroup
 from taipe_perf.config import Table
 from taipe_perf.corpus import Corpus
 from taipe_perf.exit import RunFailed
-from taipe_perf.server import Reports
+from taipe_perf.reports import Reports
 
 
 class Collector:
@@ -45,7 +46,7 @@ class Collector:
         Raises `RunFailed` when it cannot be started.
         """
         try:
-            process = Reports.start([binary, "--config", config], cgroup)
+            process = Cgroup.start(cgroup, [binary, "--config", config])
         except OSError as error:
             raise RunFailed(f"cannot start the collector: {error}") from error
         return cls(process, reports)

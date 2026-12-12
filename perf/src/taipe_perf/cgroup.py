@@ -1,11 +1,12 @@
 import os
 import select
+import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Self
 
-from taipe_perf.exit import RunFailed, Unusable
+from taipe_perf.exit import Interrupted, RunFailed, Unusable
 
 
 @dataclass(frozen=True)
@@ -51,6 +52,26 @@ class Cgroup:
             if (path / name).exists():
                 raise Unusable(f"the cgroup {path} already holds {name}")
         return cls(path)
+
+    @classmethod
+    def start(cls, cgroup: Path, command: list[str | Path]) -> subprocess.Popen[bytes]:
+        """Starts `command` in `cgroup` and in a session of its own, its standard error piped,
+        without the descriptors or the journal a service manager may have handed the perf
+        harness."""
+        environment = {
+            name: value
+            for name, value in os.environ.items()
+            if not name.startswith("LISTEN_") and name != "JOURNAL_STREAM"
+        }
+        with Interrupted.spawning():
+            return subprocess.Popen(
+                cls.entering(cgroup, command),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                env=environment,
+                start_new_session=True,
+            )
 
     def child(self, name: str) -> Path:
         return self.path / name
