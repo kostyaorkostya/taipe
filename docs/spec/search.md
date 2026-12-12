@@ -310,6 +310,27 @@ their cursors included under the suites' deterministic seal.
 Both rank one capped set with the same function, so `Relevance` orders
 agree too; the ranking itself is tested separately.
 
+## Counts
+
+A search adds to the `Counts` it is given (`crates/taipe-core/src/search/mod.rs`)
+the candidates it took from its index and, of those, the docs whose text it
+read and checked for the terms, whether it returns a page or fails, an
+interrupted search included. The query worker exports them
+([operations.md](../operations.md#list-of-metrics)); no answer carries them.
+
+- A search takes candidates in the order its index yields them until its
+  page is decided, so it takes fewer than the index proposes once the page
+  is full or `RELEVANCE_CAP` docs matched. Without terms, every doc is a
+  candidate. `GrepSearch` has no index and takes every doc up to the page's
+  position as one.
+- A candidate's text is read and checked only if the candidate passes the
+  filters and the query has terms or excluded terms. A text that does not
+  read back is not checked.
+- So every doc checked was taken as a candidate, and every hit of a query
+  with terms or excluded terms was checked.
+- The counts are each implementation's own: the two return the same pages,
+  not the same counts.
+
 ## Query CLI
 
 The query CLI (`crates/taipe`) turns a command line into a structured
