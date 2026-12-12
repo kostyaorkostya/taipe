@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use taipe_core::index::Timestamp;
 use taipe_core::index::conformance::Lines;
 use taipe_core::index::{Indexer, Parsers, Step, Watch};
-use taipe_core::log::conformance::push;
+use taipe_core::log::conformance::{APPENDED, push_at};
 use taipe_core::log::{Harness, IdentityId, ReadLimit, StreamId, TopicId};
 use taipe_core::registry::{Change, PublicKey, RegistryWrite};
 use taipe_sqlite::{SqliteLogs, SqliteReader, SqliteRegistry, create_index, index_path, log_path};
@@ -98,13 +98,38 @@ fn stream(identity: u8, path: &str) -> StreamId {
 }
 
 /// Makes the log of `topic` under `data`, holding `lines` on each of
-/// `streams`.
+/// `streams`, appended at [`APPENDED`].
 fn log(data: &Path, topic: TopicId, streams: &[StreamId], lines: &[&str]) {
+    let streams: Vec<_> = streams
+        .iter()
+        .map(|stream| (stream.clone(), APPENDED))
+        .collect();
+    log_at(data, topic, &streams, lines);
+}
+
+/// Makes the log of `topic` under `data`, holding `lines` on each of
+/// `streams`, appended at the time beside it.
+fn log_at(data: &Path, topic: TopicId, streams: &[(StreamId, Timestamp)], lines: &[&str]) {
     let mut logs = SqliteLogs::new(data);
     let log = logs.create(topic).unwrap();
-    for stream in streams {
-        push(log, stream, "lines", lines);
+    for (stream, at) in streams {
+        push_at(log, stream, "lines", lines, *at);
     }
+}
+
+/// [`APPENDED`] as `status` prints it.
+const PRINTED: &str = "2023-11-14T22:13:20.000Z";
+
+/// Returns the `stream` record status prints of `stream` in `topic`,
+/// appended at `printed`.
+fn stream_record(topic: TopicId, stream: &StreamId, printed: &str) -> Value {
+    json!({
+        "kind": "stream",
+        "topic": hex::encode(topic.0),
+        "identity": hex::encode(stream.identity.0),
+        "path": std::str::from_utf8(&stream.path).unwrap(),
+        "last_append": printed,
+    })
 }
 
 /// Makes the index of `topic` under `data` and indexes its log, `entries`
@@ -143,13 +168,20 @@ fn topic(topic: TopicId, name: &str, read: &Value) -> Value {
     record
 }
 
-fn identity(byte: u8, name: &str, write_topic: Option<TopicId>, streams: &Value) -> Value {
+fn identity(
+    byte: u8,
+    name: &str,
+    write_topic: Option<TopicId>,
+    streams: &Value,
+    last_append: &Value,
+) -> Value {
     json!({
         "kind": "identity",
         "id": hex::encode([byte; 16]),
         "name": name,
         "write_topic": write_topic.map(|topic| hex::encode(topic.0)),
         "streams": streams,
+        "last_append": last_append,
     })
 }
 
@@ -168,17 +200,18 @@ fn a_topic_behind_its_log_is_told_from_one_indexed_whole() {
     let dir = TempDir::new().unwrap();
     let data = dir.path().join("data");
     registry(&data);
-    log(
+    let at = |ms| Timestamp(APPENDED.0 + ms);
+    log_at(
         &data,
         ALPHA,
-        &[stream(7, "a"), stream(7, "b")],
+        &[(stream(7, "b"), at(250)), (stream(7, "a"), at(0))],
         &["1\n", "2\n"],
     );
     index(&data, ALPHA, 16, 1);
-    log(
+    log_at(
         &data,
         BETA,
-        &[stream(8, "x"), stream(7, "z")],
+        &[(stream(8, "x"), at(1_000)), (stream(7, "z"), at(2_500))],
         &["1\n", "2\n", "3\n"],
     );
     index(&data, BETA, 1, 1);
@@ -190,15 +223,31 @@ fn a_topic_behind_its_log_is_told_from_one_indexed_whole() {
     assert_eq!(
         records,
         [
+            stream_record(ALPHA, &stream(7, "a"), PRINTED),
+            stream_record(ALPHA, &stream(7, "b"), "2023-11-14T22:13:20.250Z"),
             topic(
                 ALPHA,
                 "alpha",
-                &json!({ "log_end": 4, "streams": 2, "index_position": 4, "entries_behind": 0 })
+                &json!({
+                    "log_end": 4,
+                    "streams": 2,
+                    "index_position": 4,
+                    "entries_behind": 0,
+                    "last_append": "2023-11-14T22:13:20.250Z",
+                })
             ),
+            stream_record(BETA, &stream(7, "z"), "2023-11-14T22:13:22.500Z"),
+            stream_record(BETA, &stream(8, "x"), "2023-11-14T22:13:21.000Z"),
             topic(
                 BETA,
                 "beta",
-                &json!({ "log_end": 6, "streams": 2, "index_position": 1, "entries_behind": 5 })
+                &json!({
+                    "log_end": 6,
+                    "streams": 2,
+                    "index_position": 1,
+                    "entries_behind": 5,
+                    "last_append": "2023-11-14T22:13:22.500Z",
+                })
             ),
             json!({
                 "kind": "topic",
@@ -209,12 +258,25 @@ fn a_topic_behind_its_log_is_told_from_one_indexed_whole() {
                 "streams": null,
                 "index_position": null,
                 "entries_behind": null,
+                "last_append": null,
                 "log_error": null,
                 "index_error": null,
             }),
-            identity(7, "alpha-writer", Some(ALPHA), &json!(2)),
-            identity(8, "beta-writer", Some(BETA), &json!(1)),
-            identity(9, "reader", None, &Value::Null),
+            identity(
+                7,
+                "alpha-writer",
+                Some(ALPHA),
+                &json!(2),
+                &json!("2023-11-14T22:13:20.250Z")
+            ),
+            identity(
+                8,
+                "beta-writer",
+                Some(BETA),
+                &json!(1),
+                &json!("2023-11-14T22:13:21.000Z")
+            ),
+            identity(9, "reader", None, &Value::Null, &Value::Null),
             no_socket(),
         ]
     );
@@ -239,7 +301,13 @@ fn a_topic_with_no_index_yet_is_behind_by_its_whole_log() {
         topic(
             ALPHA,
             "alpha",
-            &json!({ "log_end": 2, "streams": 1, "index_position": null, "entries_behind": 2 })
+            &json!({
+                "log_end": 2,
+                "streams": 1,
+                "index_position": null,
+                "entries_behind": 2,
+                "last_append": PRINTED,
+            })
         )
     );
     assert_eq!(
@@ -247,12 +315,18 @@ fn a_topic_with_no_index_yet_is_behind_by_its_whole_log() {
         topic(
             BETA,
             "beta",
-            &json!({ "log_end": null, "streams": null, "index_position": 0, "entries_behind": null })
+            &json!({
+                "log_end": null,
+                "streams": null,
+                "index_position": 0,
+                "entries_behind": null,
+                "last_append": null,
+            })
         )
     );
     assert_eq!(
         of(&records, "identity")[1],
-        identity(8, "beta-writer", Some(BETA), &Value::Null)
+        identity(8, "beta-writer", Some(BETA), &Value::Null, &Value::Null)
     );
 }
 
@@ -293,13 +367,25 @@ fn a_topic_whose_database_is_broken_is_reported_and_the_others_still_are() {
         topic(
             ALPHA,
             "alpha",
-            &json!({ "log_end": 1, "streams": 1, "index_position": 1, "entries_behind": 0 })
+            &json!({
+                "log_end": 1,
+                "streams": 1,
+                "index_position": 1,
+                "entries_behind": 0,
+                "last_append": PRINTED,
+            })
         )
     );
     assert_eq!(topics[1]["name"], "beta");
     assert!(topics[1]["log_error"].is_string(), "{}", topics[1]);
     assert_eq!(topics[1]["index_error"], Value::Null);
-    for field in ["log_end", "streams", "index_position", "entries_behind"] {
+    for field in [
+        "log_end",
+        "streams",
+        "index_position",
+        "entries_behind",
+        "last_append",
+    ] {
         assert_eq!(topics[1][field], Value::Null, "{field}");
     }
     assert_eq!(topics[2]["name"], "gamma");
@@ -311,14 +397,66 @@ fn a_topic_whose_database_is_broken_is_reported_and_the_others_still_are() {
         topic(
             TopicId([4; 16]),
             "delta",
-            &json!({ "log_end": null, "streams": null, "index_position": null, "entries_behind": null })
+            &json!({
+                "log_end": null,
+                "streams": null,
+                "index_position": null,
+                "entries_behind": null,
+                "last_append": null,
+            })
         )
     );
     assert_eq!(
         of(&records, "identity")[1],
-        identity(8, "beta-writer", Some(BETA), &Value::Null)
+        identity(8, "beta-writer", Some(BETA), &Value::Null, &Value::Null)
     );
     assert_eq!(of(&records, "server"), [no_socket()]);
+}
+
+#[test]
+fn every_stream_is_printed_past_a_batch_and_a_path_not_utf8_in_base64() {
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    registry(&data);
+    let mut streams: Vec<StreamId> = (0..1_000).map(|n| stream(7, &format!("{n:04}"))).collect();
+    streams.push(StreamId::new(IdentityId([7; 16]), vec![b'z', 0xff]));
+    log(&data, ALPHA, &streams, &["1\n"]);
+    configure(dir.path());
+
+    let (code, records) = status(dir.path());
+
+    assert_eq!(code, 0);
+    let printed = of(&records, "stream");
+    assert_eq!(printed.len(), 1_001);
+    assert_eq!(
+        printed[..1_000],
+        streams[..1_000]
+            .iter()
+            .map(|stream| stream_record(ALPHA, stream, PRINTED))
+            .collect::<Vec<_>>()[..]
+    );
+    assert_eq!(
+        printed[1_000],
+        json!({
+            "kind": "stream",
+            "topic": hex::encode(ALPHA.0),
+            "identity": hex::encode([7; 16]),
+            "path_base64": "ev8=",
+            "last_append": PRINTED,
+        })
+    );
+    assert_eq!(records[1_001]["kind"], "topic");
+    assert_eq!(records[1_001]["streams"], 1_001);
+    assert_eq!(
+        of(&records, "identity")[0],
+        identity(
+            7,
+            "alpha-writer",
+            Some(ALPHA),
+            &json!(1_001),
+            &json!(PRINTED)
+        )
+    );
 }
 
 #[test]
@@ -401,6 +539,7 @@ fn a_server_is_read_with_its_processes_and_once_stopped_without() {
         "streams": 1,
         "index_position": 2,
         "entries_behind": 0,
+        "last_append": PRINTED,
     });
     let mut running = Vec::new();
     wait_for(

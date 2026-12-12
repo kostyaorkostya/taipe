@@ -12,10 +12,10 @@ use std::time::Duration;
 use argh::FromArgs;
 use rustix::net::sockopt::{Timeout, set_socket_timeout};
 use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use taipe_core::clock::Clock;
-use taipe_core::index::IndexRead;
-use taipe_core::log::{IdentityId, LogRead, Lsn, StorageError, TopicId};
+use taipe_core::index::{IndexRead, Timestamp};
+use taipe_core::log::{IdentityStreams, LogRead, Lsn, StorageError, StreamId, TopicId};
 use taipe_core::registry::{RegistryRead, Topic};
 use taipe_core::search::started;
 use taipe_metrics::Label;
@@ -24,10 +24,11 @@ use taipe_sqlite::{SqliteIndexReader, SqliteReader, SqliteRegistryReader, index_
 
 use crate::ServerConfig;
 use crate::admin_cli::topic_json;
+use crate::print::PrintArgs;
 
-/// Prints each topic's log end and index position, each identity's streams,
-/// and the state of each process as the metrics socket serves it, as JSON
-/// lines.
+/// Prints each topic's log end and index position, each stream's append
+/// time, each identity's streams, and the state of each process as the
+/// metrics socket serves it, as JSON lines.
 #[derive(FromArgs)]
 #[argh(subcommand, name = "status")]
 pub struct StatusArgs {
@@ -67,15 +68,20 @@ impl StatusArgs {
         let mut read = HashSet::new();
         let mut written = BTreeMap::new();
         for topic in registry.topics() {
-            let reading = TopicReading::read(&config.data, topic, ceiling);
+            let reading = TopicReading::read(&config.data, topic, ceiling, out)?;
             whole &= reading.log_error.is_none() && reading.index_error.is_none();
-            if let Some(streams) = &reading.streams {
+            if let Some(identities) = &reading.identities {
                 read.insert(topic.id);
-                written.extend(streams.iter().copied().filter(|&(identity, _)| {
-                    registry
-                        .identity(identity)
-                        .is_some_and(|identity| identity.write_topic == Some(topic.id))
-                }));
+                written.extend(
+                    identities
+                        .iter()
+                        .filter(|streams| {
+                            registry
+                                .identity(streams.identity)
+                                .is_some_and(|identity| identity.write_topic == Some(topic.id))
+                        })
+                        .map(|streams| (streams.identity, *streams)),
+                );
             }
             writeln!(out, "{}", reading.json(topic))?;
         }
@@ -83,13 +89,16 @@ impl StatusArgs {
             let streams = identity
                 .write_topic
                 .filter(|topic| read.contains(topic))
-                .map(|_| written.get(&identity.id).copied().unwrap_or(0));
+                .map(|_| written.get(&identity.id));
             let line = json!({
                 "kind": "identity",
                 "id": hex::encode(identity.id.0),
                 "name": identity.name,
                 "write_topic": identity.write_topic.map(|topic| hex::encode(topic.0)),
-                "streams": streams,
+                "streams": streams.map(|streams| streams.map_or(0, |streams| streams.streams)),
+                "last_append": streams
+                    .flatten()
+                    .and_then(|streams| appended(streams.last_append)),
             });
             writeln!(out, "{line}")?;
         }
@@ -126,24 +135,51 @@ struct TopicReading {
     index_position: Option<Lsn>,
     index_error: Option<StorageError>,
     log_end: Option<Lsn>,
-    streams: Option<Vec<(IdentityId, u64)>>,
+    identities: Option<Vec<IdentityStreams>>,
     log_error: Option<StorageError>,
 }
 
+/// Why `status` stopped reading a topic's log: the log failed, or printing
+/// what it read did.
+enum Unread {
+    Log(StorageError),
+    Out(io::Error),
+}
+
+impl From<StorageError> for Unread {
+    fn from(error: StorageError) -> Self {
+        Self::Log(error)
+    }
+}
+
+impl From<io::Error> for Unread {
+    fn from(error: io::Error) -> Self {
+        Self::Out(error)
+    }
+}
+
 impl TopicReading {
+    /// How many of a log's streams `status` reads at once.
+    const STREAMS: usize = 1_000;
+
     /// Reads a live topic's index position, then its log's end and streams,
-    /// each database opened read-only and closed before the next; reads
-    /// nothing of a topic that is not live.
-    fn read(data: &Path, topic: &Topic, ceiling: u64) -> Self {
+    /// printing a `stream` record for each to `out`, each database opened
+    /// read-only and closed before the next; reads nothing of a topic that
+    /// is not live.
+    fn read(data: &Path, topic: &Topic, ceiling: u64, out: &mut impl Write) -> io::Result<Self> {
         let mut reading = Self::default();
         if !topic.is_live() {
-            return reading;
+            return Ok(reading);
         }
         reading.index_error = reading
             .read_index(&index_path(data, topic.id), topic.id, ceiling)
             .err();
-        reading.log_error = reading.read_log(&log_path(data, topic.id), topic.id).err();
-        reading
+        match reading.read_log(&log_path(data, topic.id), topic.id, out) {
+            Ok(()) => {}
+            Err(Unread::Log(error)) => reading.log_error = Some(error),
+            Err(Unread::Out(error)) => return Err(error),
+        }
+        Ok(reading)
     }
 
     /// Reads the position of the index at `path`, if there is one.
@@ -161,22 +197,44 @@ impl TopicReading {
         Ok(())
     }
 
-    /// Reads where the log at `path` ends and how many streams it holds of
-    /// each identity, if there is one.
-    fn read_log(&mut self, path: &Path, topic: TopicId) -> Result<(), StorageError> {
+    /// Reads where the log at `path` ends and its streams of each identity,
+    /// if there is one, then prints a `stream` record for each of its streams,
+    /// [`Self::STREAMS`] at a time. Keeps none of it if a read fails.
+    fn read_log(
+        &mut self,
+        path: &Path,
+        topic: TopicId,
+        out: &mut impl Write,
+    ) -> Result<(), Unread> {
         if Self::exists(path)? {
             let log = SqliteReader::open_for(path, topic)?;
             let end = log.end()?.lsn;
             let identities = log.identities()?;
-            self.streams = Some(
-                identities
-                    .into_iter()
-                    .map(|identity| (identity.identity, identity.streams))
-                    .collect(),
-            );
+            let mut after = None;
+            loop {
+                let mut streams = log.streams(after.as_ref(), Self::STREAMS)?;
+                for (stream, at) in &streams {
+                    writeln!(out, "{}", Self::stream_json(topic, stream, *at))?;
+                }
+                if streams.len() < Self::STREAMS {
+                    break;
+                }
+                after = streams.pop().map(|(stream, _)| stream);
+            }
+            self.identities = Some(identities);
             self.log_end = Some(end);
         }
         Ok(())
+    }
+
+    fn stream_json(topic: TopicId, stream: &StreamId, at: Timestamp) -> Value {
+        let mut json = Map::new();
+        json.insert("kind".into(), "stream".into());
+        json.insert("topic".into(), hex::encode(topic.0).into());
+        json.insert("identity".into(), hex::encode(stream.identity.0).into());
+        PrintArgs::insert_bytes(&mut json, "path", &stream.path);
+        json.insert("last_append".into(), appended(at).into());
+        json.into()
     }
 
     /// Returns whether anything is at `path`, telling a missing file from one
@@ -197,13 +255,22 @@ impl TopicReading {
             _ => None,
         };
         json["log_end"] = json!(self.log_end.map(|end| end.0));
-        json["streams"] = json!(
-            self.streams
-                .as_ref()
-                .map(|streams| streams.iter().map(|&(_, n)| n).sum::<u64>())
-        );
+        json["streams"] = json!(self.identities.as_ref().map(|identities| {
+            identities
+                .iter()
+                .map(|identity| identity.streams)
+                .sum::<u64>()
+        }));
         json["index_position"] = json!(self.index_position.map(|at| at.0));
         json["entries_behind"] = json!(behind);
+        json["last_append"] = json!(
+            self.identities
+                .iter()
+                .flatten()
+                .map(|identity| identity.last_append)
+                .max()
+                .and_then(appended)
+        );
         json["log_error"] = json!(self.log_error.as_ref().map(ToString::to_string));
         json["index_error"] = json!(self.index_error.as_ref().map(ToString::to_string));
         json
@@ -539,7 +606,7 @@ impl ProcessState {
             .then(|| i64::try_from(self.last_start).ok())
             .flatten()
             .and_then(|seconds| jiff::Timestamp::from_second(seconds).ok())
-            .map(|at| at.to_string());
+            .map(rfc3339);
         json!({
             "kind": "process",
             "name": self.name,
@@ -549,6 +616,18 @@ impl ProcessState {
             "last_exit": self.last_exit,
         })
     }
+}
+
+/// Returns `at` as `status` prints a time: RFC 3339 in UTC to the
+/// millisecond.
+fn rfc3339(at: jiff::Timestamp) -> String {
+    at.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+}
+
+/// Returns an append time as `status` prints it, `None` if no date holds
+/// it.
+fn appended(at: Timestamp) -> Option<String> {
+    jiff::Timestamp::from_millisecond(at.0).ok().map(rfc3339)
 }
 
 #[cfg(test)]
@@ -685,7 +764,7 @@ mod tests {
                 "name": "indexer",
                 "running": true,
                 "starts": 2,
-                "last_start": "2023-11-14T22:13:20Z",
+                "last_start": "2023-11-14T22:13:20.000Z",
                 "last_exit": "oom",
             })
         );
@@ -696,7 +775,7 @@ mod tests {
         let admin = state("admin");
         assert_eq!(admin.last_exit, Some("success"));
         assert!(!admin.running);
-        assert_eq!(admin.json()["last_start"], "1970-01-01T00:00:01Z");
+        assert_eq!(admin.json()["last_start"], "1970-01-01T00:00:01.000Z");
     }
 
     #[test]
