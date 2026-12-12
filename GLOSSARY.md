@@ -681,6 +681,15 @@ limits, and the corpus.
 Session logs a run of the perf harness backfills, with a manifest of their
 files and of the entries the server is expected to store from them.
 
+**Task**:
+A workload of a scenario, such as a backfill of the corpus through the
+collector, that a run starts when its start condition holds.
+
+**Marker**:
+A moment a run of the perf harness records: a task's start or end, ingest
+or indexing complete, or an interrupt. The intervals between markers are
+what a run's numbers are compared over.
+
 ## Relationships
 
 - An **Operator** creates **Topics** and issues or grants **Identities**.
