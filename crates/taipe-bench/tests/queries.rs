@@ -194,8 +194,46 @@ fn each_span_is_text_of_a_doc_and_starts_where_its_tag_says() {
         assert!(starts(term, word_start), "{query:?}");
         assert!(query.hits > 0, "{query:?}");
     }
-    for query in set.queries.iter().filter(|query| query.tags[0] != "span") {
+    for query in set
+        .queries
+        .iter()
+        .filter(|query| ["near-miss", "absent"].contains(&query.tags[0]))
+    {
         assert_eq!(query.hits, 0, "{query:?}");
+    }
+}
+
+#[test]
+fn a_query_of_the_grid_carries_its_cell_and_a_variant_its_variant_alone() {
+    let dir = TempDir::new().unwrap();
+    let index = synthetic(dir.path(), 400);
+    let set = draw(&index, seed(1), 3);
+    let variants = ["order:newest", "order:oldest", "two-terms", "exclude"];
+    for query in &set.queries {
+        if variants.contains(&query.tags[0]) {
+            assert_eq!(query.tags.len(), 1, "{query:?}");
+            continue;
+        }
+        let [.., len, hits] = query.tags[..] else {
+            panic!("{query:?}");
+        };
+        let chars = query.terms[0].chars().count();
+        let (_, lengths) = QuerySet::LENGTHS
+            .iter()
+            .find(|(tag, _)| *tag == len)
+            .unwrap();
+        assert!(lengths.contains(&chars), "{query:?}");
+        let (_, range) = QuerySet::HITS.iter().find(|(tag, _)| *tag == hits).unwrap();
+        assert!(range.contains(&query.hits), "{query:?}");
+        assert_eq!(
+            query
+                .tags
+                .iter()
+                .filter(|tag| tag.starts_with("hits:"))
+                .count(),
+            1,
+            "{query:?}"
+        );
     }
 }
 
@@ -220,22 +258,13 @@ fn the_cells_left_short_are_reported() {
 
     let mut held: HashMap<(&str, &str), usize> = HashMap::new();
     for query in &set.queries {
-        let variant = query
-            .tags
-            .iter()
-            .any(|tag| tag.starts_with("order:") || ["two-terms", "exclude"].contains(tag));
-        if !variant {
-            let len = query
-                .tags
-                .iter()
-                .find(|tag| tag.starts_with("len:"))
-                .unwrap();
-            let hits = query
-                .tags
-                .iter()
-                .find(|tag| tag.starts_with("hits:"))
-                .unwrap();
-            *held.entry((hits, len)).or_default() += 1;
+        let tagged = |prefix: &str| -> Vec<&str> {
+            (query.tags.iter().copied())
+                .filter(|tag| tag.starts_with(prefix))
+                .collect()
+        };
+        if let [len] = tagged("len:")[..] {
+            *held.entry((tagged("hits:")[0], len)).or_default() += 1;
         }
     }
     assert_eq!(

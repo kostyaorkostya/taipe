@@ -183,8 +183,9 @@ fn folded(terms: &[String]) -> Vec<String> {
 /// near-miss, two spans of one doc joined, that no doc holds; or a string
 /// of letters that no doc holds. A sample of the spans comes again in
 /// variants: in each time order, with a second term, and with an excluded
-/// term, each from a doc the span matches. Terms are drawn from folded
-/// text, so they are in lower case.
+/// term, each from a doc the span matches. A variant is tagged by its
+/// variant alone, so that a grid query's tags select no variant. Terms are
+/// drawn from folded text, so they are in lower case.
 #[derive(PartialEq, Eq, Debug)]
 pub struct QuerySet {
     pub queries: Vec<SetQuery>,
@@ -202,10 +203,10 @@ pub struct SetQuery {
     #[serde(serialize_with = "order_name")]
     pub order: Order,
     pub limit: u16,
-    /// How it was drawn (`span` with `word-start` or `mid-word`,
-    /// `near-miss`, `absent`), its cell (`hits:`, and `len:` of its first
-    /// term), and its variant if it is one (`order:newest`, `order:oldest`,
-    /// `two-terms`, `exclude`).
+    /// For a query of the grid, how it was drawn (`span` with
+    /// `word-start` or `mid-word`, `near-miss`, `absent`), then its cell's
+    /// `len:` and `hits:` tags; for a variant, its variant alone
+    /// (`order:newest`, `order:oldest`, `two-terms`, `exclude`).
     pub tags: Vec<&'static str>,
     /// As [`Measured::hits`].
     pub hits: u64,
@@ -398,7 +399,7 @@ impl Drawing<'_> {
                 .position(|(_, range)| range.contains(&measured.hits))
                 .expect("the hits tags cover every count");
             let mut tags = how;
-            tags.push(QuerySet::LENGTHS[length].0);
+            tags.extend([QuerySet::LENGTHS[length].0, QuerySet::HITS[hits].0]);
             if self.fill[hits][length] < self.per_cell && self.add(query, measured, tags) {
                 self.fill[hits][length] += 1;
             }
@@ -411,8 +412,7 @@ impl Drawing<'_> {
             .collect();
         for _ in 0..self.per_cell.min(spans.len()) {
             let base = spans.swap_remove(self.pick(spans.len()));
-            let SetQuery { terms, tags, .. } = self.queries[base].clone();
-            let tags: Vec<&'static str> = tags[..tags.len() - 1].to_vec();
+            let terms = self.queries[base].terms.clone();
             for (order, variant) in [
                 (Order::Newest, "order:newest"),
                 (Order::Oldest, "order:oldest"),
@@ -423,7 +423,7 @@ impl Drawing<'_> {
                     ..Query::default()
                 };
                 let measured = self.survey.measure(&query);
-                self.add(query, measured, [&tags[..], &[variant]].concat());
+                self.add(query, measured, vec![variant]);
             }
             let holding = self.survey.holding(&terms);
             let chars = terms[0].chars().count();
@@ -450,23 +450,18 @@ impl Drawing<'_> {
                     }
                 };
                 let measured = self.survey.measure(&query);
-                self.add(query, measured, [&tags[..], &[variant]].concat());
+                self.add(query, measured, vec![variant]);
             }
         }
     }
 
-    /// Adds `query` with `tags` and its `hits:` tag, unless a query
-    /// that searches the same was added before.
-    fn add(&mut self, query: Query, measured: Measured, mut tags: Vec<&'static str>) -> bool {
+    /// Adds `query` with `tags`, unless a query that searches the same was
+    /// added before.
+    fn add(&mut self, query: Query, measured: Measured, tags: Vec<&'static str>) -> bool {
         let key = (folded(&query.terms), folded(&query.exclude), query.order);
         if !self.seen.insert(key) {
             return false;
         }
-        let hits = QuerySet::HITS
-            .iter()
-            .find(|(_, range)| range.contains(&measured.hits))
-            .expect("the hits tags cover every count");
-        tags.push(hits.0);
         self.queries.push(SetQuery {
             id: 0,
             terms: query.terms,
