@@ -52,6 +52,11 @@ class SetQuery:
     hits: int
     limit: int
 
+    @classmethod
+    def of(cls, line: dict[str, Any]) -> Self:
+        """Returns the query a line of a query set, or of the manifest's `query_set`, holds."""
+        return cls(id=line["id"], tags=tuple(line["tags"]), hits=line["hits"], limit=line["limit"])
+
     def first_page(self) -> int:
         """Returns the hits a search for its first page returns."""
         return min(self.hits, self.limit)
@@ -79,15 +84,7 @@ class QuerySet:
         except OSError as error:
             raise Unusable(f"cannot read the query set {path}: {error.strerror}") from error
         try:
-            queries = tuple(
-                SetQuery(
-                    id=line["id"],
-                    tags=tuple(line["tags"]),
-                    hits=line["hits"],
-                    limit=line["limit"],
-                )
-                for line in map(json.loads, raw.splitlines())
-            )
+            queries = tuple(SetQuery.of(line) for line in map(json.loads, raw.splitlines()))
         except (ValueError, KeyError, TypeError) as error:
             raise Unusable(f"{path} is not a query set: {error!r}") from error
         return cls(path.absolute(), hashlib.sha256(raw).hexdigest(), queries)

@@ -10,6 +10,7 @@ from taipe_perf.cgroup import Cgroup
 from taipe_perf.exit import Exit, UsageError
 from taipe_perf.live import Live
 from taipe_perf.metrics import Metrics, Scrape
+from taipe_perf.plan import SetQuery
 from taipe_perf.reports import Reports
 from taipe_perf.rundir import RunDirectory, State
 from taipe_perf.scenario import Scenario
@@ -217,7 +218,7 @@ class Requests:
     records: list[Record]
     warmup: float
     rate: float
-    queries: dict[int, Record]
+    queries: dict[int, SetQuery]
 
     ANSWERED = "answered"
     LOAD = frozenset(
@@ -243,7 +244,7 @@ class Requests:
             records=recorded.requests or [],
             warmup=Scenario.duration(task["warmup"], "warmup") if "warmup" in task else 0.0,
             rate=float(task["rate"]),
-            queries={query["id"]: query for query in query_set["queries"]},
+            queries={query["id"]: SetQuery.of(query) for query in query_set["queries"]},
         )
 
     @staticmethod
@@ -268,8 +269,7 @@ class Requests:
 
     def expected(self, record: Record) -> int:
         """Returns the hits a request's query set predicts for its first page."""
-        query = self.queries[record["query"]]
-        return min(query["hits"], query["limit"])
+        return self.queries[record["query"]].first_page()
 
     def timed(self, planned: list[Record], records: list[Record]) -> Record | None:
         """Returns how many requests the plan lines `planned` hold and how many of them
@@ -288,7 +288,7 @@ class Requests:
 
         tags: dict[str, list[Record]] = {}
         for record in measured:
-            for tag in self.queries[record["query"]]["tags"]:
+            for tag in self.queries[record["query"]].tags:
                 tags.setdefault(tag, []).append(record)
         return {
             "planned": NumberClass.TIMING.of(len(planned), "requests"),
@@ -625,7 +625,7 @@ class Validity:
     def check(name: str, status: Check, detail: str, **numbers: Any) -> Record:
         return {"name": name, "status": status.value, "detail": detail, **numbers}
 
-    def unsent(self, name: str) -> Record | None:
+    def without_requests(self, name: str) -> Record | None:
         """Returns the check `name` of the queries task when it cannot be made: not made for a
         run without one, or whose task did not start, or that stopped before a request was
         recorded; failed for a run that recorded none otherwise."""
@@ -644,8 +644,8 @@ class Validity:
         """States what came of the queries task's requests, and fails it when none was answered,
         or one came to an outcome no load causes: any but those of `Requests.LOAD` and, before
         index complete, `not_indexed`."""
-        if unsent := self.unsent("queries"):
-            return unsent
+        if unmade := self.without_requests("queries"):
+            return unmade
         requests = self.intervals.requests
         assert requests is not None
         counted: dict[str, int] = {}
@@ -700,8 +700,8 @@ class Validity:
         """Fails a run in which a request answered after index complete returned other hits
         than its query's record predicts for a first page, or one answered before returned
         more."""
-        if unsent := self.unsent("hits"):
-            return unsent
+        if unmade := self.without_requests("hits"):
+            return unmade
         requests = self.intervals.requests
         assert requests is not None
         answered = [r for r in requests.records if r["outcome"] == Requests.ANSWERED]
