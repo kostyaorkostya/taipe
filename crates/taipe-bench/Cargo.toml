@@ -26,6 +26,7 @@ compio = { workspace = true, features = ["net"] }
 dhat.workspace = true
 divan.workspace = true
 mimalloc.workspace = true
+rusqlite.workspace = true
 rustix = { workspace = true, features = ["process"] }
 taipe-client = { workspace = true, features = ["testing"] }
 taipe-ipc.workspace = true

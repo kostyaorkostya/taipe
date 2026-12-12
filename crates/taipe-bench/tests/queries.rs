@@ -588,6 +588,55 @@ fn the_binary_names_an_index_it_cannot_open() {
     assert!(!dir.path().join("queries.jsonl").exists());
 }
 
+fn damaging(index: &Path) -> rusqlite::Connection {
+    let damaging = rusqlite::Connection::open(index).unwrap();
+    // A write fails as read-only if a reader opened the index before any
+    // connection read it.
+    damaging.execute_batch("SELECT count(*) FROM docs").unwrap();
+    damaging
+}
+
+#[test]
+fn a_survey_fails_with_a_read_that_fails_after_the_index_opened() {
+    let texts: Vec<String> = (0..10).map(|n| format!("line {n}")).collect();
+    for (sql, position, error) in [
+        (
+            "DROP TABLE checkpoints",
+            false,
+            "no such table: checkpoints",
+        ),
+        ("UPDATE docs SET codec = 7", true, "out of range"),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let index = lines(dir.path(), &texts);
+        let damaging = damaging(&index);
+        let reader = reader(&index);
+        assert!(reader.position().is_ok());
+        damaging.execute_batch(sql).unwrap();
+        assert_eq!(reader.position().is_ok(), position, "{sql}");
+        let failed = Survey::of(&reader).err().unwrap();
+        assert!(failed.to_string().contains(error), "{sql}: {failed}");
+    }
+}
+
+#[test]
+fn a_build_names_an_index_whose_docs_cannot_be_read() {
+    let dir = TempDir::new().unwrap();
+    let index = lines(dir.path(), &["line".to_owned()]);
+    let damaging = damaging(&index);
+    damaging.execute_batch("UPDATE docs SET codec = 7").unwrap();
+    let file = dir.path().join("queries.jsonl");
+    let failed = QuerySet::build(&index, &file, seed(1), 1, LINE_CEILING).unwrap_err();
+    drop(damaging);
+    let failed = failed.to_string();
+    assert!(
+        failed.starts_with(&format!("{}: ", index.display())),
+        "{failed}"
+    );
+    assert!(failed.contains("out of range"), "{failed}");
+    assert!(!file.exists());
+}
+
 #[test]
 fn a_set_query_searches_with_its_limit() {
     let query = SetQuery {

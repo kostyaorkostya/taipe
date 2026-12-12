@@ -2465,6 +2465,7 @@ dependencies = [
  "hex",
  "jiff",
  "mimalloc",
+ "rusqlite",
  "rustix",
  "serde",
  "serde_json",
