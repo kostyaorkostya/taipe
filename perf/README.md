@@ -40,12 +40,23 @@ mkdir /sys/fs/cgroup/perf
 echo "+cpu +memory +io" > /sys/fs/cgroup/cgroup.subtree_control
 ```
 
+Make the perf harness's environment, once and after each change to
+`perf/pyproject.toml`:
+
+```sh
+uv sync --project perf
+```
+
 Run the smoke scenario, which backfills the corpus and stops once it is
-indexed:
+indexed. The perf harness runs from its environment, not through `uv run`:
+`uv run` passes each SIGTERM or SIGHUP it gets on to its command, so one
+sent to the whole process group, as a service manager or a terminal's
+hangup sends it, would reach the perf harness twice and stop the run at
+once.
 
 ```sh
 mkdir -p perf/runs
-uv run --project perf taipe-perf run perf/scenarios/smoke.toml \
+perf/.venv/bin/taipe-perf run perf/scenarios/smoke.toml \
   --run-dir perf/runs/smoke-1 \
   --cgroup /sys/fs/cgroup/perf \
   --server target/profiling/taipe-server \
