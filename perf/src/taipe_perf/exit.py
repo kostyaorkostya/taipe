@@ -156,11 +156,11 @@ class Interrupted(Exception):
     def killing(cls) -> Iterator[None]:
         """Marks the time the run's processes run, through which a second signal stops the run
         at once; two that arrived before it begins stop the run as it begins."""
-        if cls.received >= 2:
-            Operator.tell("stopping at once")
-            raise StoppedAtOnce
         cls.killable = True
         try:
+            if cls.received >= 2:
+                Operator.tell("stopping at once")
+                raise StoppedAtOnce
             yield
         finally:
             cls.killable = False
