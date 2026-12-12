@@ -162,8 +162,9 @@ enum Searched {
     /// The connection ended or failed, the request perhaps read.
     Ended,
     /// The server ended the connection as idle or shutting down before an
-    /// answer: it runs no request of the connection then.
-    Unread,
+    /// answer, running no request of it then: the request goes out on a new
+    /// connection.
+    Replace,
 }
 
 /// Carries out a query plan against a server's query listener, as the
@@ -355,7 +356,7 @@ impl Driver {
                 match self.search(&mut connection, request.query, start, &mut on_open) {
                     Searched::Open => (held, record) = (Some(connection), Some(on_open)),
                     Searched::Ended => record = Some(on_open),
-                    Searched::Unread => {}
+                    Searched::Replace => {}
                 }
             }
             let record = record.unwrap_or_else(|| {
@@ -441,7 +442,7 @@ impl Driver {
                 record.outcome = Outcome::Ended;
                 record.error = Some(format!("the server ended the connection: {reason:?}"));
                 if matches!(reason, Reason::Idle | Reason::Shutdown) {
-                    Searched::Unread
+                    Searched::Replace
                 } else {
                     Searched::Ended
                 }
