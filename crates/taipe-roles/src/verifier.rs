@@ -384,6 +384,18 @@ mod tests {
         fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError> {
             self.log.topic_chain(lsn)
         }
+
+        fn streams(
+            &self,
+            after: Option<&StreamId>,
+            limit: usize,
+        ) -> Result<Vec<(StreamId, taipe_core::index::Timestamp)>, StorageError> {
+            self.log.streams(after, limit)
+        }
+
+        fn identities(&self) -> Result<Vec<taipe_core::log::IdentityStreams>, StorageError> {
+            self.log.identities()
+        }
     }
 
     impl Scrub for Scrubbed<'_> {

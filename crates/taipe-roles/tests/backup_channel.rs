@@ -11,11 +11,11 @@ use bytes::Bytes;
 use compio::net::UnixStream;
 use taipe_core::clock::SystemClock;
 use taipe_core::index::Timestamp;
-use taipe_core::log::conformance::{MIB, push, records, stream};
+use taipe_core::log::conformance::{APPENDED, MIB, push, records, stream};
 use taipe_core::log::section::{self, Section};
 use taipe_core::log::{
     End, Kept, LogRead, LogWrite, Logs, Lsn, MemoryLog, MemoryLogs, ReadLimit, StorageError,
-    TopicId,
+    StreamId, TopicId,
 };
 use taipe_core::registry::{
     Audited, Change, MemoryRegistry, MemoryRegistryReader, Operation, OperationId, Registry,
@@ -30,9 +30,11 @@ use taipe_wire::auth::WorkerKeys;
 
 pub mod keys;
 mod reported;
+pub mod wall;
 
 use keys::{connection_key_root, voucher_key};
 use reported::Log;
+use wall::Wall;
 
 const TOPIC: TopicId = TopicId([1; 16]);
 const OTHER: TopicId = TopicId([2; 16]);
@@ -227,6 +229,82 @@ fn a_restore_section_stored_in_several_calls_ends_at_its_end_with_the_trainable_
     assert_eq!(end(log), end(&source));
 }
 
+/// Returns each stream of `log` with its append time.
+fn appended(log: &dyn LogRead) -> Vec<(StreamId, Timestamp)> {
+    log.streams(None, usize::MAX).unwrap()
+}
+
+/// Returns a log of `TOPIC` holding a stream of each of two identities,
+/// appended at [`APPENDED`].
+fn two_streams() -> MemoryLog {
+    let mut log = MemoryLog::new(TOPIC);
+    push(&mut log, &stream(1, "a"), "h", &records(0, 10));
+    push(&mut log, &stream(2, "b"), "h", &records(10, 4));
+    log
+}
+
+#[test]
+fn a_restored_log_carries_the_time_of_its_restore_not_its_sources() {
+    let source = two_streams();
+    let registry = restoring();
+    let mut logs = MemoryLogs::default();
+    let mut reader = registry.reader();
+    let mut marker = marked();
+    let mut worker = Worker::new(&mut logs, &mut reader, config())
+        .unwrap()
+        .restoring();
+    let section = Section {
+        topic: TOPIC,
+        end: end(&source),
+    };
+    let restored = Timestamp(APPENDED.0 + 60_000);
+
+    for stored in store_all(
+        &mut worker.serving_restore(&mut marker, &Wall::at(restored)),
+        calls(RESTORE, section, &entries(&source), 4),
+    ) {
+        stored.unwrap();
+    }
+
+    drop(worker);
+    let log = logs.get(TOPIC).unwrap();
+    assert_eq!(entries(log), entries(&source));
+    assert_eq!(
+        appended(log),
+        [(stream(1, "a"), restored), (stream(2, "b"), restored)]
+    );
+}
+
+#[test]
+fn an_unarchived_log_carries_the_time_of_each_store_into_its_streams() {
+    let source = two_streams();
+    let registry = unarchiving(end(&source));
+    let mut logs = MemoryLogs::default();
+    let mut reader = registry.reader();
+    let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
+    let section = Section {
+        topic: TOPIC,
+        end: end(&source),
+    };
+    let mut calls = calls(UNARCHIVING, section, &entries(&source), 10);
+    let last = calls.pop().unwrap();
+    let (first, second) = (Timestamp(APPENDED.0 + 1), Timestamp(APPENDED.0 + 2));
+    let wall = Wall::at(first);
+
+    for stored in store_all(&mut worker.serving(&KEYS, CEILING, &wall), calls) {
+        stored.unwrap();
+    }
+    wall.set(second);
+    let stored = worker.serving(&KEYS, CEILING, &wall).store(last).unwrap();
+
+    assert_eq!(stored.ended, Some(Ended::InPlace));
+    drop(worker);
+    assert_eq!(
+        appended(logs.get(TOPIC).unwrap()),
+        [(stream(1, "a"), first), (stream(2, "b"), second)]
+    );
+}
+
 #[test]
 fn an_unarchiving_section_stored_in_several_calls_is_moved_into_place() {
     let source = source(30);
@@ -338,7 +416,8 @@ fn an_unarchiving_section_ending_elsewhere_is_refused_and_its_staged_log_dropped
 
 fn source_of(entries: &[section::Entry]) -> MemoryLog {
     let mut log = MemoryLog::new(TOPIC);
-    log.restore(End::start(TOPIC), entries.to_vec()).unwrap();
+    log.restore(End::start(TOPIC), entries.to_vec(), APPENDED)
+        .unwrap();
     log
 }
 
@@ -760,7 +839,7 @@ impl Logs for Extended {
         };
         if let Some(more) = self.more.take() {
             let after = log.end()?;
-            log.restore(after, more).unwrap();
+            log.restore(after, more, APPENDED).unwrap();
         }
         Ok(Some(log))
     }

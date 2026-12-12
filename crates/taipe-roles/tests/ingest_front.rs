@@ -623,8 +623,12 @@ impl LogWrite for ReportingLog {
         self.log.digests(stream, generation, offset, count)
     }
 
-    fn store(&mut self, commit: &log::backend::Commit) -> Result<log::Stored, StorageError> {
-        self.log.store(commit)
+    fn store(
+        &mut self,
+        commit: &log::backend::Commit,
+        at: Timestamp,
+    ) -> Result<log::Stored, StorageError> {
+        self.log.store(commit, at)
     }
 
     fn stop(

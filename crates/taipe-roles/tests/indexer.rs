@@ -12,12 +12,12 @@ use taipe_core::index::conformance::Lines;
 use taipe_core::index::{
     Batch, Checkpoint, Doc, DocId, Header, IndexError, IndexRead, IndexWrite, Indexer, Indexes,
     Indexing, MemoryIndex, MemoryIndexes, Parsers, SessionHandle, SessionRow, Skips,
-    SubagentHandle, SubagentRow, Unnamed,
+    SubagentHandle, SubagentRow, Timestamp, Unnamed,
 };
 use taipe_core::log::conformance::{push, stream};
 use taipe_core::log::{
-    Digest, End, Entry, EntryMeta, Harness, LogRead, Lsn, MemoryLog, ReadLimit, Stopped,
-    StorageError, StreamId, TopicId, TrainError, Trainable, Trained,
+    Digest, End, Entry, EntryMeta, Harness, IdentityStreams, LogRead, Lsn, MemoryLog, ReadLimit,
+    Stopped, StorageError, StreamId, TopicId, TrainError, Trainable, Trained,
 };
 use taipe_roles::indexer::{Config, Round, Scheduler, Suspect, Unwatched, Watchdog};
 
@@ -637,6 +637,18 @@ impl LogRead for Damaged {
 
     fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError> {
         self.0.topic_chain(lsn)
+    }
+
+    fn streams(
+        &self,
+        after: Option<&StreamId>,
+        limit: usize,
+    ) -> Result<Vec<(StreamId, Timestamp)>, StorageError> {
+        self.0.streams(after, limit)
+    }
+
+    fn identities(&self) -> Result<Vec<IdentityStreams>, StorageError> {
+        self.0.identities()
     }
 }
 

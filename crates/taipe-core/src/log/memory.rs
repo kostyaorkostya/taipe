@@ -1,13 +1,15 @@
-use std::collections::{HashMap, hash_map};
+use std::collections::{BTreeMap, HashMap, hash_map};
 use std::ops::Range;
 
 use super::backend::{Commit, GenerationCheck, TopicCheck};
 
+use crate::index::Timestamp;
 use crate::registry::OperationId;
 
 use super::{
-    Digest, End, Entry, EntryMeta, Head, LogRead, LogWrite, Logs, Lsn, ReadLimit, Report, Sampling,
-    Scrub, Stopped, StorageError, Stored, StreamId, TopicId, TrainError, Trainable, Trained,
+    Digest, End, Entry, EntryMeta, Head, IdentityId, IdentityStreams, LogRead, LogWrite, Logs, Lsn,
+    ReadLimit, Report, Sampling, Scrub, Stopped, StorageError, Stored, StreamId, TopicId,
+    TrainError, Trainable, Trained,
 };
 
 /// Reference implementation of [`Logs`]: the logs of the topics created in
@@ -105,6 +107,7 @@ pub struct MemoryLog {
 struct Generation {
     head: Head,
     lsns: Vec<Lsn>,
+    appended: Timestamp,
 }
 
 impl MemoryLog {
@@ -170,6 +173,14 @@ impl MemoryLog {
 }
 
 impl MemoryLog {
+    /// Returns the append time of a stream: its newest generation's.
+    fn appended(generations: &[Generation]) -> Timestamp {
+        generations
+            .last()
+            .expect("a stream exists only with entries")
+            .appended
+    }
+
     /// Returns how many times the log was synced.
     #[must_use]
     pub fn syncs(&self) -> u64 {
@@ -201,7 +212,7 @@ impl LogWrite for MemoryLog {
         Ok(self.stored_digests(stream, generation, offset, count))
     }
 
-    fn store(&mut self, commit: &Commit) -> Result<Stored, StorageError> {
+    fn store(&mut self, commit: &Commit, at: Timestamp) -> Result<Stored, StorageError> {
         if let Some(stopped) = self.stopped {
             return Ok(Stored::Stopped(stopped));
         }
@@ -225,10 +236,12 @@ impl LogWrite for MemoryLog {
                 generations.push(Generation {
                     head: Head::empty(leaf.generation),
                     lsns: Vec::new(),
+                    appended: at,
                 });
             }
             let generation = generations.last_mut().expect("generation pushed above");
             generation.lsns.push(entry.lsn);
+            generation.appended = at;
             generation.head.push(leaf.len, leaf.digest);
             self.trainable.bytes += entry.kept.trainable();
             self.entries.0.push(entry.to_entry());
@@ -317,6 +330,41 @@ impl LogRead for MemoryLog {
             lsn => self.entries.find(lsn).map(|entry| entry.topic_chain),
         })
     }
+
+    fn streams(
+        &self,
+        after: Option<&StreamId>,
+        limit: usize,
+    ) -> Result<Vec<(StreamId, Timestamp)>, StorageError> {
+        let mut streams: Vec<(StreamId, Timestamp)> = self
+            .streams
+            .iter()
+            .filter(|(stream, _)| after.is_none_or(|after| *stream > after))
+            .map(|(stream, generations)| (stream.clone(), Self::appended(generations)))
+            .collect();
+        streams.sort_unstable();
+        streams.truncate(limit);
+        Ok(streams)
+    }
+
+    fn identities(&self) -> Result<Vec<IdentityStreams>, StorageError> {
+        let mut identities: BTreeMap<IdentityId, IdentityStreams> = BTreeMap::new();
+        for (stream, generations) in &self.streams {
+            let appended = Self::appended(generations);
+            identities
+                .entry(stream.identity)
+                .and_modify(|known| {
+                    known.streams += 1;
+                    known.last_append = known.last_append.max(appended);
+                })
+                .or_insert(IdentityStreams {
+                    identity: stream.identity,
+                    streams: 1,
+                    last_append: appended,
+                });
+        }
+        Ok(identities.into_values().collect())
+    }
 }
 
 impl Scrub for MemoryLog {
@@ -376,8 +424,9 @@ mod tests {
     use bytes::Bytes;
 
     use super::MemoryLog;
+    use crate::index::Timestamp;
     use crate::log::backend::Commit;
-    use crate::log::conformance::{section_of, source, stream};
+    use crate::log::conformance::{APPENDED, section_of, source, stream};
     use crate::log::section::RestoreError;
     use crate::log::{
         Append, AppendError, Digest, End, Harness, Head, Line, LogRead, LogWrite, Lsn, ReadLimit,
@@ -422,11 +471,11 @@ mod tests {
             self.log.digests(stream, generation, offset, count)
         }
 
-        fn store(&mut self, commit: &Commit) -> Result<Stored, StorageError> {
+        fn store(&mut self, commit: &Commit, at: Timestamp) -> Result<Stored, StorageError> {
             if let Some(first) = self.first.take() {
                 first(&mut self.log);
             }
-            self.log.store(commit)
+            self.log.store(commit, at)
         }
 
         fn stop(
@@ -457,7 +506,7 @@ mod tests {
 
     fn appending(stream: StreamId, append: Append) -> BeforeStore {
         Box::new(move |log| {
-            log.append(&stream, append, &Unredacted).unwrap();
+            log.append(&stream, append, &Unredacted, APPENDED).unwrap();
         })
     }
 
@@ -474,7 +523,7 @@ mod tests {
                 log: memory_log(),
                 first: Some(appending(other, one("first\n"))),
             };
-            let failed = log.append(&mine, one("first\n"), &Unredacted);
+            let failed = log.append(&mine, one("first\n"), &Unredacted, APPENDED);
             assert!(
                 matches!(&failed, Err(AppendError::Storage(error))
                     if error.to_string().contains("only writer")),
@@ -493,7 +542,7 @@ mod tests {
             log: memory_log(),
             first: Some(stopping()),
         };
-        let failed = log.append(&mine, one("first\n"), &Unredacted);
+        let failed = log.append(&mine, one("first\n"), &Unredacted, APPENDED);
         assert!(
             matches!(&failed, Err(AppendError::Storage(error))
                 if error.to_string().contains("only writer")),
@@ -539,9 +588,9 @@ mod tests {
             self.log.digests(stream, generation, offset, count)
         }
 
-        fn store(&mut self, commit: &Commit) -> Result<Stored, StorageError> {
+        fn store(&mut self, commit: &Commit, at: Timestamp) -> Result<Stored, StorageError> {
             self.check("store")?;
-            self.log.store(commit)
+            self.log.store(commit, at)
         }
 
         fn stop(
@@ -577,7 +626,8 @@ mod tests {
                 log: memory_log(),
                 failing: "",
             };
-            log.append(&s, one("first\n"), &Unredacted).unwrap();
+            log.append(&s, one("first\n"), &Unredacted, APPENDED)
+                .unwrap();
             log.failing = failing;
             let append = if failing == "digests" {
                 one("first\n")
@@ -587,7 +637,7 @@ mod tests {
                 Append::continuing(head, Harness::from("test"), vec![line])
             };
 
-            let failed = log.append(&s, append, &Unredacted).unwrap_err();
+            let failed = log.append(&s, append, &Unredacted, APPENDED).unwrap_err();
             assert_eq!(failed.to_string(), failing);
             assert_eq!(log.log.read(Lsn(0), ReadLimit::UNLIMITED).unwrap().len(), 1);
         }
@@ -602,7 +652,7 @@ mod tests {
                 failing,
             };
             let after = LogWrite::end(&log.log).unwrap();
-            let failed = log.restore(after, section.clone()).unwrap_err();
+            let failed = log.restore(after, section.clone(), APPENDED).unwrap_err();
             assert!(
                 matches!(&failed, RestoreError::Storage(error) if error.to_string() == failing),
                 "{failed}"
@@ -626,7 +676,7 @@ mod tests {
                 first: Some(first),
             };
             let after = LogWrite::end(&log.log).unwrap();
-            let failed = log.restore(after, section.clone());
+            let failed = log.restore(after, section.clone(), APPENDED);
             assert!(
                 matches!(&failed, Err(RestoreError::Storage(error))
                     if error.to_string().contains("only writer")),

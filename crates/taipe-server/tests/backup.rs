@@ -8,6 +8,8 @@ use taipe_core::clock::{Clock as _, SystemClock};
 
 use strum::VariantArray;
 use taipe_backup::{Convert, Kind};
+use taipe_core::index::Timestamp;
+use taipe_core::log::conformance::APPENDED;
 use taipe_core::log::section::{self, Section};
 use taipe_core::log::{self, LogRead, Lsn, ReadLimit, TopicId};
 use taipe_core::registry::{Audited, RegistryWrite, TopicState};
@@ -155,6 +157,32 @@ async fn two_backups_of_unchanged_storage_are_the_same_bytes() {
     let stdout = ran(admin(dir.path()).args(["backup", "--", "-"]));
     succeeded(&stdout);
     assert_eq!(stdout.stdout, fs::read(&files[0]).unwrap());
+}
+
+#[test]
+fn the_same_entries_appended_at_other_times_back_up_to_the_same_bytes() {
+    let lines: Vec<log::Line> = (0..30)
+        .map(|n| log::Line::Whole(format!("{{\"n\":{n}}}\n").into()))
+        .collect();
+    let backups = [APPENDED, Timestamp(APPENDED.0 + 86_400_000)].map(|at| {
+        let dir = TempDir::new().unwrap();
+        fs::create_dir(dir.path().join("data")).unwrap();
+        register(dir.path());
+        written(dir.path(), "/a.jsonl", "h", lines.clone(), at);
+        let log = SqliteReader::open(log_path(&dir.path().join("data"), TOPIC)).unwrap();
+        let stream = log::StreamId::new(support::WRITER, "/a.jsonl");
+        assert_eq!(log.streams(None, 2).unwrap(), [(stream, at)]);
+        drop(log);
+        let _server = Server::start_with_backup(dir.path(), "");
+        wait_for(
+            || dir.path().join("backup.sock").exists(),
+            "a backup socket",
+        );
+        let file = dir.path().join("backup");
+        succeeded(&ran(admin(dir.path()).arg("backup").arg(&file)));
+        fs::read(file).unwrap()
+    });
+    assert_eq!(backups[0], backups[1]);
 }
 
 #[compio::test]
@@ -811,11 +839,12 @@ async fn an_unarchived_log_has_a_dictionary_once_its_section_passes_the_training
     assert!(log::LogWrite::trainable(&log).unwrap().trained > 0);
 }
 
-/// Writes `lines` to the topic's log as a stream of `path` in `harness`.
-fn written(dir: &Path, path: &str, harness: &str, lines: Vec<log::Line>) {
-    let at = log_path(&dir.join("data"), TOPIC);
-    fs::create_dir_all(at.parent().unwrap()).unwrap();
-    let mut log = SqliteLog::create(at, TOPIC).unwrap();
+/// Writes `lines` to the topic's log as a stream of `path` in `harness`,
+/// appended at `at`.
+fn written(dir: &Path, path: &str, harness: &str, lines: Vec<log::Line>, at: Timestamp) {
+    let file = log_path(&dir.join("data"), TOPIC);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let mut log = SqliteLog::create(file, TOPIC).unwrap();
     let stream = log::StreamId::new(support::WRITER, path.to_owned());
     let mut head = log::Head::empty(0);
     let mut lines = lines.into_iter().peekable();
@@ -823,7 +852,7 @@ fn written(dir: &Path, path: &str, harness: &str, lines: Vec<log::Line>) {
         let append: Vec<log::Line> = lines.by_ref().take(4096).collect();
         let next = head.extended(&append);
         let append = log::Append::continuing(head, log::Harness::from(harness), append);
-        let appended = log::LogWrite::append(&mut log, &stream, append, &log::Unredacted);
+        let appended = log::LogWrite::append(&mut log, &stream, append, &log::Unredacted, at);
         assert_eq!(appended.unwrap(), log::Appended::Committed(next));
         head = next;
     }
@@ -875,7 +904,7 @@ fn a_backup_of_one_byte_lines_of_the_longest_path_and_harness_stays_within_the_b
     let path = format!("/{}", "p".repeat(taipe_wire::ingest::MAX_PATH - 1));
     let harness = "h".repeat(taipe_wire::ingest::MAX_HARNESS);
     let line = log::Line::Whole(bytes::Bytes::from_static(b"\n"));
-    written(dir.path(), &path, &harness, vec![line; count]);
+    written(dir.path(), &path, &harness, vec![line; count], APPENDED);
     let (_server, _) = serving_at_the_floor(dir.path());
     backed_up(dir.path(), Lsn(u64::try_from(count).unwrap()));
 }
@@ -894,6 +923,7 @@ fn a_backup_of_a_stub_of_a_line_longer_than_the_backup_servers_limit_stays_withi
         "/s.jsonl",
         "claude-code",
         vec![log::Line::Stub(stub)],
+        APPENDED,
     );
     let (_server, floor) = serving_at_the_floor(dir.path());
     assert!(len > floor, "{len} {floor}");

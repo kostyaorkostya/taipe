@@ -200,6 +200,7 @@ CREATE TABLE heads (
     end INTEGER NOT NULL,
     seq INTEGER NOT NULL,
     chain BLOB NOT NULL,
+    appended INTEGER NOT NULL,
     PRIMARY KEY (stream, generation)
 ) STRICT, WITHOUT ROWID;
 

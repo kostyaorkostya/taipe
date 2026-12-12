@@ -4,6 +4,7 @@ use taipe_core::clock::Instant;
 
 use serde::Deserialize;
 use taipe_core::clock::Clock;
+use taipe_core::index::Timestamp;
 use taipe_core::log::{
     self, Appended, Corrupt, End, LogWrite, Logs, StorageError, StreamId, TopicId, Trainable,
     Trained, section::Section,
@@ -663,7 +664,8 @@ impl Handler<Backup> for Serving<'_, '_> {
 
 impl backup::Service for Serving<'_, '_> {
     fn store(&mut self, request: Store) -> Result<backup::Stored, BackupError> {
-        self.worker.store(request)
+        self.worker
+            .store(request, Timestamp(self.clock.wall().as_millisecond()))
     }
 
     // Outside restore mode the starter has seen to it that no restore's
@@ -708,7 +710,8 @@ impl Handler<Backup> for Restoring<'_, '_> {
 
 impl backup::Service for Restoring<'_, '_> {
     fn store(&mut self, request: Store) -> Result<backup::Stored, BackupError> {
-        self.worker.store(request)
+        self.worker
+            .store(request, Timestamp(self.clock.wall().as_millisecond()))
     }
 
     fn finish(&mut self, request: Finish) -> Result<(), BackupError> {
@@ -768,7 +771,8 @@ impl Service for Serving<'_, '_> {
         .map_err(|error| Unchecked::of(&error, Method::Append))?;
         let authorized = forwarded.voucher.authorized;
         let stream = StreamId::new(authorized.identity, path);
-        let (answer, trainable) = match self.worker.append(authorized.topic, &stream, append) {
+        let at = Timestamp(self.clock.wall().as_millisecond());
+        let (answer, trainable) = match self.worker.append(authorized.topic, &stream, append, at) {
             Ok((appended, trainable)) => (Ok(Answer::Appended(appended)), trainable),
             Err(AppendError::Corrupt(corrupt)) => (Ok(Answer::Corrupt(corrupt)), None),
             Err(AppendError::Log(error)) => (Err(error), None),
@@ -822,21 +826,22 @@ impl Worker<'_> {
         head
     }
 
-    /// Appends `append` to `stream` in the log of `topic`, and returns its
-    /// outcome with the log's trainable bytes after it, `None` if they
-    /// cannot be read.
+    /// Appends `append` to `stream` in the log of `topic` at `at`, and
+    /// returns its outcome with the log's trainable bytes after it, `None` if
+    /// they cannot be read.
     fn append(
         &mut self,
         topic: TopicId,
         stream: &StreamId,
         append: log::Append,
+        at: Timestamp,
     ) -> Result<(Appended, Option<Trainable>), AppendError> {
         let stored = self
             .topics
             .log(topic)
             .map_err(AppendError::Log)
             .and_then(|log| {
-                let appended = log.append(stream, append, &self.rules)?;
+                let appended = log.append(stream, append, &self.rules, at)?;
                 let trainable = log
                     .trainable()
                     .inspect_err(
@@ -927,16 +932,16 @@ pub trait RestoreMarker {
 }
 
 impl Worker<'_> {
-    /// Stores the entries of the backup server's call in the log of the
-    /// section it opens or continues: the topic's log in a restore, its
+    /// Stores the entries of the backup server's call at `at` in the log of
+    /// the section it opens or continues: the topic's log in a restore, its
     /// staged log in an unarchiving.
-    fn store(&mut self, store: Store) -> Result<backup::Stored, BackupError> {
+    fn store(&mut self, store: Store, at: Timestamp) -> Result<backup::Stored, BackupError> {
         let operation = store.operation;
         let topic = store
             .opens
             .or(self.open.map(|open| open.section))
             .map(|section| section.topic);
-        let stored = self.store_section(store);
+        let stored = self.store_section(store, at);
         if let Err(error) = &stored {
             self.open = None;
             match error {
@@ -957,6 +962,7 @@ impl Worker<'_> {
             entries,
             ends,
         }: Store,
+        at: Timestamp,
     ) -> Result<backup::Stored, BackupError> {
         self.topics.refresh()?;
         let Some(in_progress) = self
@@ -986,7 +992,7 @@ impl Worker<'_> {
         };
         if !entries.is_empty() {
             let after = log.end()?;
-            log.restore(after, entries)?;
+            log.restore(after, entries, at)?;
         }
         let trainable = log
             .trainable()

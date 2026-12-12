@@ -287,7 +287,7 @@ mod tests {
         words_index as built, words_log as log_of,
     };
     use crate::index::{
-        DocKey, Header, IndexWrite, MemoryIndex, SessionRow, Skips, SubagentRow, Unnamed,
+        DocKey, Header, IndexWrite, MemoryIndex, SessionRow, Skips, SubagentRow, Timestamp, Unnamed,
     };
     use crate::log::conformance::{losing, stream};
     use crate::log::{Digest, End, EntryMeta, MemoryLog, StreamId};
@@ -819,6 +819,18 @@ mod tests {
         }
 
         fn topic_chain(&self, _: Lsn) -> Result<Option<Digest>, StorageError> {
+            Err(StorageError::new("failing"))
+        }
+
+        fn streams(
+            &self,
+            _: Option<&StreamId>,
+            _: usize,
+        ) -> Result<Vec<(StreamId, Timestamp)>, StorageError> {
+            Err(StorageError::new("failing"))
+        }
+
+        fn identities(&self) -> Result<Vec<crate::log::IdentityStreams>, StorageError> {
             Err(StorageError::new("failing"))
         }
     }

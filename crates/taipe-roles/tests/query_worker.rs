@@ -17,7 +17,7 @@ use taipe_core::index::{
     IndexWrite, Indexer, KeyRef, Kind, MemoryIndex, Parser, Parsers, RefPrefix, SessionHandle,
     SessionRow, Skips, Step, SubagentHandle, SubagentRow, Timestamp, Unnamed, Watch,
 };
-use taipe_core::log::conformance::{push, restart, stream};
+use taipe_core::log::conformance::{APPENDED, push, restart, stream};
 use taipe_core::log::stub::Stub;
 use taipe_core::log::{
     self, Digest, Entry, EntryMeta, Harness, IdentityId, Kept, Line, LogRead, LogWrite, Lsn,
@@ -1016,6 +1016,18 @@ impl LogRead for Recording {
         self.asked.borrow_mut().push(limit);
         self.log.chains_after(after, limit)
     }
+
+    fn streams(
+        &self,
+        after: Option<&StreamId>,
+        limit: usize,
+    ) -> Result<Vec<(StreamId, Timestamp)>, StorageError> {
+        self.log.streams(after, limit)
+    }
+
+    fn identities(&self) -> Result<Vec<log::IdentityStreams>, StorageError> {
+        self.log.identities()
+    }
 }
 
 impl Readers for Recording {
@@ -1087,6 +1099,18 @@ impl LogRead for Unreadable {
     }
 
     fn chains_after(&self, _: Lsn, _: usize) -> Result<Vec<Digest>, StorageError> {
+        Err(StorageError::new("unreadable"))
+    }
+
+    fn streams(
+        &self,
+        _: Option<&StreamId>,
+        _: usize,
+    ) -> Result<Vec<(StreamId, Timestamp)>, StorageError> {
+        Err(StorageError::new("unreadable"))
+    }
+
+    fn identities(&self) -> Result<Vec<log::IdentityStreams>, StorageError> {
         Err(StorageError::new("unreadable"))
     }
 }
@@ -1250,7 +1274,8 @@ fn show_marks_a_stub_s_doc_truncated_and_gives_only_what_it_keeps() {
         Harness::from("lines"),
         vec![Line::Stub(stub)],
     );
-    log.append(&stream(1, "a"), append, &Unredacted).unwrap();
+    log.append(&stream(1, "a"), append, &Unredacted, APPENDED)
+        .unwrap();
     let stored = &log.read(Lsn(1), ReadLimit::entries(1)).unwrap()[0];
     assert!(
         matches!(&stored.kept, Kept::Stub { chaining_values: kept, .. } if *kept == chaining_values)
@@ -1283,7 +1308,8 @@ fn show_marks_a_doc_truncated_by_the_doc_not_by_its_entry() {
     let stub = Stub::of(line.as_bytes(), 1024, (line.len() - 2048) as u64).unwrap();
     let head = log.head(&stream(1, "a")).unwrap().unwrap();
     let append = log::Append::continuing(head, Harness::from("lines"), vec![Line::Stub(stub)]);
-    log.append(&stream(1, "a"), append, &Unredacted).unwrap();
+    log.append(&stream(1, "a"), append, &Unredacted, APPENDED)
+        .unwrap();
     let (whole, skipped) = (reference(&log, 1), reference(&log, 2));
     let mut skips = Skips::default();
     skips.insert(Lsn(2));
@@ -1380,6 +1406,18 @@ impl LogRead for RolledBack {
 
     fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError> {
         self.before.topic_chain(lsn)
+    }
+
+    fn streams(
+        &self,
+        after: Option<&StreamId>,
+        limit: usize,
+    ) -> Result<Vec<(StreamId, Timestamp)>, StorageError> {
+        self.after.streams(after, limit)
+    }
+
+    fn identities(&self) -> Result<Vec<log::IdentityStreams>, StorageError> {
+        self.after.identities()
     }
 }
 

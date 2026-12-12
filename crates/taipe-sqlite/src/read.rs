@@ -5,10 +5,11 @@ use std::ops::Range;
 use bytes::Bytes;
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, named_params};
+use taipe_core::index::Timestamp;
 use taipe_core::log::backend::{GenerationCheck, TopicCheck, missing_generations};
 use taipe_core::log::{
-    Digest, End, Entry, EntryMeta, Harness, Kept, Leaf, LogRead, Lsn, Problem, ReadLimit, Report,
-    Scrub, Stopped, StorageError, StreamId, TopicId, TopicProblem,
+    Digest, End, Entry, EntryMeta, Harness, IdentityId, IdentityStreams, Kept, Leaf, LogRead, Lsn,
+    Problem, ReadLimit, Report, Scrub, Stopped, StorageError, StreamId, TopicId, TopicProblem,
 };
 use taipe_core::registry::OperationId;
 
@@ -25,6 +26,16 @@ macro_rules! entry_columns {
          e.digest, e.codec, e.dictionary, e.bytes, e.suffix_len, e.redacted_len,
          e.chaining_values, e.len, coalesce(e.stored_digest, e.digest) AS stored_digest,
          e.topic_chain"
+    };
+}
+
+// The append time of the stream of `s`: its newest generation's.
+macro_rules! appended {
+    () => {
+        "(SELECT h.appended FROM heads h
+           WHERE h.stream = s.id
+           ORDER BY h.generation DESC
+           LIMIT 1)"
     };
 }
 
@@ -233,6 +244,70 @@ impl LogDb {
             entry_meta,
         )?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn stream_times(
+        &self,
+        after: Option<&StreamId>,
+        limit: usize,
+    ) -> Result<Vec<(StreamId, Timestamp)>> {
+        let read = |row: &Row<'_>| Ok((row.stream()?, Timestamp(row.get("appended")?)));
+        let streams = if let Some(after) = after {
+            self.conn
+                .prepare_cached(concat!(
+                    "SELECT s.identity, s.path, ",
+                    appended!(),
+                    " AS appended
+                      FROM streams s
+                      WHERE (s.identity, s.path) > (:identity, :path)
+                      ORDER BY s.identity, s.path
+                      LIMIT :limit",
+                ))?
+                .query_map(
+                    named_params! {
+                        ":identity": after.identity.0,
+                        ":path": &after.path[..],
+                        ":limit": bound(limit),
+                    },
+                    read,
+                )?
+                .collect::<rusqlite::Result<_>>()?
+        } else {
+            self.conn
+                .prepare_cached(concat!(
+                    "SELECT s.identity, s.path, ",
+                    appended!(),
+                    " AS appended
+                      FROM streams s
+                      ORDER BY s.identity, s.path
+                      LIMIT :limit",
+                ))?
+                .query_map(named_params! { ":limit": bound(limit) }, read)?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        Ok(streams)
+    }
+
+    fn identity_times(&self) -> Result<Vec<IdentityStreams>> {
+        let identities = self
+            .conn
+            .prepare_cached(concat!(
+                "SELECT s.identity, count(*) AS streams, max(",
+                appended!(),
+                ") AS last_append
+                 FROM streams s
+                 GROUP BY s.identity
+                 ORDER BY s.identity",
+            ))?
+            .query_map([], |row| {
+                Ok(IdentityStreams {
+                    identity: IdentityId(row.get("identity")?),
+                    streams: row.get("streams")?,
+                    last_append: Timestamp(row.get("last_append")?),
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(identities)
     }
 
     fn chains_past(&self, after: Lsn, limit: usize) -> Result<Vec<Digest>> {
@@ -511,6 +586,18 @@ impl LogRead for LogDb {
 
     fn chains_after(&self, after: Lsn, limit: usize) -> Result<Vec<Digest>, StorageError> {
         Ok(self.chains_past(after, limit)?)
+    }
+
+    fn streams(
+        &self,
+        after: Option<&StreamId>,
+        limit: usize,
+    ) -> Result<Vec<(StreamId, Timestamp)>, StorageError> {
+        Ok(self.stream_times(after, limit)?)
+    }
+
+    fn identities(&self) -> Result<Vec<IdentityStreams>, StorageError> {
+        Ok(self.identity_times()?)
     }
 }
 

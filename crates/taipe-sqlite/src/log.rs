@@ -6,10 +6,12 @@ use std::collections::HashMap;
 use std::io;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, named_params};
+use taipe_core::index::Timestamp;
 use taipe_core::log::backend::Commit;
 use taipe_core::log::{
-    Digest, End, Entry, EntryMeta, Harness, Head, Kept, LogRead, LogWrite, Lsn, ReadLimit, Report,
-    Scrub, Stopped, StorageError, Stored, StreamId, TopicId, TrainError, Trainable, Trained,
+    Digest, End, Entry, EntryMeta, Harness, Head, IdentityStreams, Kept, LogRead, LogWrite, Lsn,
+    ReadLimit, Report, Scrub, Stopped, StorageError, Stored, StreamId, TopicId, TrainError,
+    Trainable, Trained,
 };
 use taipe_core::registry::OperationId;
 use tracing::warn;
@@ -118,9 +120,9 @@ impl SqliteLog {
         Ok(conn.current_head(row)?)
     }
 
-    fn store_commit(&mut self, commit: &Commit) -> Result<Stored> {
+    fn store_commit(&mut self, commit: &Commit, at: Timestamp) -> Result<Stored> {
         let writer = Writer::begin(&mut self.db)?;
-        let stored = writer.store(&mut self.encoder, commit)?;
+        let stored = writer.store(&mut self.encoder, commit, at)?;
         if let Stored::Committed(_) = stored {
             writer.commit()?;
         }
@@ -262,8 +264,8 @@ impl LogWrite for SqliteLog {
         Ok(self.stored_digests(stream, generation, offset, count)?)
     }
 
-    fn store(&mut self, commit: &Commit) -> Result<Stored, StorageError> {
-        Ok(self.store_commit(commit)?)
+    fn store(&mut self, commit: &Commit, at: Timestamp) -> Result<Stored, StorageError> {
+        Ok(self.store_commit(commit, at)?)
     }
 
     fn stop(&mut self, operation: OperationId) -> Result<Stopped, StorageError> {
@@ -338,6 +340,18 @@ impl LogRead for SqliteLog {
     fn chains_after(&self, after: Lsn, limit: usize) -> Result<Vec<Digest>, StorageError> {
         self.db.chains_after(after, limit)
     }
+
+    fn streams(
+        &self,
+        after: Option<&StreamId>,
+        limit: usize,
+    ) -> Result<Vec<(StreamId, Timestamp)>, StorageError> {
+        self.db.streams(after, limit)
+    }
+
+    fn identities(&self) -> Result<Vec<IdentityStreams>, StorageError> {
+        self.db.identities()
+    }
 }
 
 impl Scrub for SqliteLog {
@@ -402,7 +416,7 @@ impl<'c> Writer<'c> {
     /// streams is at the head it names, reading both inside the transaction
     /// rather than from a cache, so a rolled-back append leaves nothing ahead
     /// of the database.
-    fn store(&self, encoder: &mut Encoder, commit: &Commit) -> Result<Stored> {
+    fn store(&self, encoder: &mut Encoder, commit: &Commit, at: Timestamp) -> Result<Stored> {
         if let Some(stopped) = LogDb::stopped_on(&self.tx)? {
             return Ok(Stored::Stopped(stopped));
         }
@@ -438,10 +452,11 @@ impl<'c> Writer<'c> {
             };
             self.tx
                 .prepare_cached(
-                    "INSERT INTO heads (stream, generation, end, seq, chain)
-                     VALUES (:stream, :generation, :end, :seq, :chain)
+                    "INSERT INTO heads (stream, generation, end, seq, chain, appended)
+                     VALUES (:stream, :generation, :end, :seq, :chain, :appended)
                      ON CONFLICT (stream, generation) DO UPDATE
-                     SET end = excluded.end, seq = excluded.seq, chain = excluded.chain",
+                     SET end = excluded.end, seq = excluded.seq, chain = excluded.chain,
+                         appended = excluded.appended",
                 )?
                 .execute(named_params! {
                     ":stream": row,
@@ -449,6 +464,7 @@ impl<'c> Writer<'c> {
                     ":end": head.end,
                     ":seq": head.seq,
                     ":chain": head.chain.as_bytes(),
+                    ":appended": at.0,
                 })?;
         }
 

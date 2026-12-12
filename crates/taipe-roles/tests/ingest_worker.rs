@@ -35,9 +35,11 @@ use taipe_wire::ingest::{
 
 pub mod keys;
 mod reported;
+pub mod wall;
 
 use keys::{connection_key_root, voucher_key};
 use reported::Log;
+use wall::Wall;
 
 const TOPIC: TopicId = TopicId([1; 16]);
 const OTHER: TopicId = TopicId([2; 16]);
@@ -368,6 +370,43 @@ fn appends_continue_the_head_they_report() {
         &after(first, &["three\n"]),
     )));
     assert_eq!((second.seq, second.end), (3, 14));
+}
+
+#[test]
+fn an_append_stores_its_stream_at_the_wall_clocks_time() {
+    let mut logs = memory(&[TOPIC]);
+    let mut registry = MemoryRegistry::new().reader();
+    let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
+    let stream = stream("a.jsonl");
+    let wall = Wall::at(Timestamp(1_800_000_000_000));
+
+    let first = committed(worker.serving(&KEYS, CEILING, &wall).append(append(
+        TOPIC,
+        &stream,
+        &after(log::Head::empty(0), &["one\n"]),
+    )));
+    wall.set(Timestamp(1_800_000_000_007));
+    let sent = after(first, &["two\n"]);
+    committed(
+        worker
+            .serving(&KEYS, CEILING, &wall)
+            .append(append(TOPIC, &stream, &sent)),
+    );
+    wall.set(Timestamp(1_900_000_000_000));
+    assert_eq!(
+        appended(
+            worker
+                .serving(&KEYS, CEILING, &wall)
+                .append(append(TOPIC, &stream, &sent))
+        ),
+        Said::Appended(Appended::Duplicate(first.extended(&sent.lines)))
+    );
+
+    drop(worker);
+    assert_eq!(
+        logs.get(TOPIC).unwrap().streams(None, usize::MAX).unwrap(),
+        [(stream, Timestamp(1_800_000_000_007))]
+    );
 }
 
 #[test]
@@ -770,8 +809,12 @@ impl LogWrite for UnreadableLog {
         self.0.digests(stream, generation, offset, count)
     }
 
-    fn store(&mut self, commit: &log::backend::Commit) -> Result<log::Stored, StorageError> {
-        self.0.store(commit)
+    fn store(
+        &mut self,
+        commit: &log::backend::Commit,
+        at: Timestamp,
+    ) -> Result<log::Stored, StorageError> {
+        self.0.store(commit, at)
     }
 
     fn stop(
@@ -2148,7 +2191,11 @@ impl LogWrite for UnstorableLog {
         self.0.digests(stream, generation, offset, count)
     }
 
-    fn store(&mut self, _: &log::backend::Commit) -> Result<log::Stored, StorageError> {
+    fn store(
+        &mut self,
+        _: &log::backend::Commit,
+        _: Timestamp,
+    ) -> Result<log::Stored, StorageError> {
         Err(StorageError::new("the disk is full"))
     }
 

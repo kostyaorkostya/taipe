@@ -18,6 +18,7 @@ use std::hint::black_box;
 use bytes::Bytes;
 use serde::Deserialize;
 use taipe_bench::Corpus;
+use taipe_core::log::conformance::APPENDED;
 use taipe_core::log::stub::Prover;
 use taipe_core::log::{
     Append, Digest, Harness, IdentityId, Line, LogWrite, Redact, StreamId, TopicId, Unredacted,
@@ -126,14 +127,17 @@ fn allocations_per_line() {
     for (name, redact) in redacts {
         let mut log = SqliteLog::create_in_memory(TopicId([1; 16])).unwrap();
         let warm_stream = StreamId::new(IdentityId([2; 16]), "warm");
-        black_box(log.append(&warm_stream, warm.clone(), redact).unwrap());
+        black_box(
+            log.append(&warm_stream, warm.clone(), redact, APPENDED)
+                .unwrap(),
+        );
         let cloned: Vec<(StreamId, Append)> = streams
             .iter()
             .flat_map(|(stream, appends)| appends.iter().map(|a| (stream.clone(), a.clone())))
             .collect();
         measure(&format!("append, {name}"), lines, bytes, || {
             for (stream, append) in cloned {
-                black_box(log.append(&stream, append, redact).unwrap());
+                black_box(log.append(&stream, append, redact, APPENDED).unwrap());
             }
         });
     }

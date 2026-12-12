@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::time::Duration;
 use taipe_core::clock::Instant;
 use taipe_core::clock::{Clock as _, SystemClock};
+use taipe_core::index::Timestamp;
 
 use bytes::Bytes;
 
@@ -187,7 +188,8 @@ impl Upload for MemoryUpload {
     fn append(&mut self, stream: &[u8], append: &Append) -> Result<(), UploadError> {
         let stream = Self::stream(stream);
         let append = append.clone();
-        self.request(|log| match log.append(&stream, append, &Unredacted) {
+        let at = Timestamp(SystemClock.wall().as_millisecond());
+        self.request(|log| match log.append(&stream, append, &Unredacted, at) {
             Ok(appended) => Ok(Answer::Appended(appended)),
             Err(AppendError::Corrupt(_)) => Ok(Answer::Corrupt),
             Err(_) => Err(UploadError::Unavailable),

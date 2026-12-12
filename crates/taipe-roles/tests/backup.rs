@@ -1,6 +1,6 @@
 use bytes::Bytes;
 use taipe_core::index::Timestamp;
-use taipe_core::log::conformance::{push, stream};
+use taipe_core::log::conformance::{APPENDED, push, stream};
 use taipe_core::log::{End, LogWrite, Lsn, MemoryLog, StorageError, TopicId};
 use taipe_core::registry::conformance::Unreadable;
 use taipe_core::registry::{Change, MemoryRegistry, Operation, OperationId, RegistryWrite};
@@ -391,8 +391,13 @@ fn push_after_stop(log: &mut MemoryLog) {
         vec![taipe_core::log::Line::Whole(Bytes::from_static(b"two\n"))],
     );
     assert!(
-        log.append(&stream(1, "a"), append, &taipe_core::log::Unredacted)
-            .is_err()
+        log.append(
+            &stream(1, "a"),
+            append,
+            &taipe_core::log::Unredacted,
+            APPENDED,
+        )
+        .is_err()
     );
 }
 

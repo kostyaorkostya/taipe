@@ -9,9 +9,9 @@ use taipe_core::index::conformance::{Parsed, letters};
 use taipe_core::index::{
     Batch, Checkpoint, Doc, DocId, DocKey, EntryDocs, EntryResolution, HandlePrefix, Header,
     IndexRead, IndexWrite, Kind, MemoryIndex, Printed, SessionHandle, SessionRow, SubagentHandle,
-    SubagentRow, Unnamed,
+    SubagentRow, Timestamp, Unnamed,
 };
-use taipe_core::log::conformance::RedactSecret;
+use taipe_core::log::conformance::{APPENDED, RedactSecret};
 use taipe_core::log::section::{self, RestoreError};
 use taipe_core::log::stub::Stub;
 use taipe_core::log::{
@@ -587,7 +587,8 @@ proptest! {
         let mut memory = MemoryLog::new(TopicId([9; 16]));
         let mut sqlite = SqliteLog::create_in_memory(TopicId([9; 16])).unwrap();
         let mut originals = HashMap::new();
-        for op in &ops {
+        for (op, n) in ops.iter().zip(0..) {
+            let at = Timestamp(APPENDED.0 - n);
             if let LogOp::Restore { entries, stale } = op {
                 for spec in entries.iter().filter(|spec| !matches!(spec.kept, SpecKept::Whole { .. })) {
                     let line = Line::Whole(Bytes::copy_from_slice(&spec.line));
@@ -599,8 +600,8 @@ proptest! {
                 } else {
                     LogWrite::end(&memory).unwrap()
                 };
-                let expected = restored(memory.restore(after, entries.clone()));
-                prop_assert_eq!(expected, restored(sqlite.restore(after, entries)), "{:?}", op);
+                let expected = restored(memory.restore(after, entries.clone(), at));
+                prop_assert_eq!(expected, restored(sqlite.restore(after, entries, at)), "{:?}", op);
                 continue;
             }
             let (stream, append) = resolve(&memory, op, &originals);
@@ -609,16 +610,21 @@ proptest! {
                     originals.insert(line.digest(), line.clone());
                 }
             }
-            let expected = outcome(memory.append(&stream, append.clone(), &RedactSecret));
+            let expected = outcome(memory.append(&stream, append.clone(), &RedactSecret, at));
             prop_assert_eq!(
                 expected,
-                outcome(sqlite.append(&stream, append, &RedactSecret)),
+                outcome(sqlite.append(&stream, append, &RedactSecret, at)),
                 "{:?}",
                 op
             );
         }
 
         prop_assert_eq!(unchained(&memory), unchained(&sqlite));
+        prop_assert_eq!(
+            memory.streams(None, usize::MAX).unwrap(),
+            sqlite.streams(None, usize::MAX).unwrap()
+        );
+        prop_assert_eq!(memory.identities().unwrap(), sqlite.identities().unwrap());
         for index in 0..STREAMS.len() {
             let s = stream(index);
             let head = memory.head(&s).unwrap();

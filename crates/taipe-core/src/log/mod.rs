@@ -15,6 +15,7 @@ use std::ops::Range;
 
 use bytes::Bytes;
 
+use crate::index::Timestamp;
 use crate::registry::OperationId;
 
 pub use chain::Digest;
@@ -49,9 +50,10 @@ pub trait LogWrite {
 
     /// Stores `commit` in one transaction if the log ends at
     /// [`Commit::after`](backend::Commit::after) and each of its streams is at
-    /// the head [`Commit::streams`](backend::Commit::streams) names. Otherwise
+    /// the head [`Commit::streams`](backend::Commit::streams) names, setting
+    /// the append time of each stream it stores into to `at`. Otherwise
     /// stores nothing and returns where the log ends.
-    fn store(&mut self, commit: &backend::Commit) -> Result<Stored, StorageError>;
+    fn store(&mut self, commit: &backend::Commit, at: Timestamp) -> Result<Stored, StorageError>;
 
     /// Records that the log's writer stopped at the log's end for
     /// `operation`, in place of any such record. Until [`resume`](Self::resume)
@@ -74,7 +76,7 @@ pub trait LogWrite {
     fn stopped(&self) -> Result<Option<Stopped>, StorageError>;
 
     /// Appends `append` to `stream` if it continues the stream's current
-    /// generation or starts the next one. Each line is redacted with
+    /// generation or starts the next one, at `at`. Each line is redacted with
     /// `redact` before it is stored.
     ///
     /// # Errors
@@ -90,6 +92,7 @@ pub trait LogWrite {
         stream: &StreamId,
         append: Append,
         redact: &dyn Redact,
+        at: Timestamp,
     ) -> Result<Appended, AppendError> {
         let verified = append.verify(redact)?;
         if let Some(stopped) = self.stopped()? {
@@ -105,13 +108,14 @@ pub trait LogWrite {
             backend::Verdict::Duplicate(head) => return Ok(Appended::Duplicate(head)),
             backend::Verdict::Conflict(head) => return Ok(Appended::Conflict(head)),
         };
-        self.store(&verified.commit(stream, head, end))?
+        self.store(&verified.commit(stream, head, end), at)?
             .committed(end)?;
         Ok(Appended::Committed(verified.end(base)))
     }
 
     /// Stores `entries`, the next of a section after `after`, as the section
-    /// holds them: each keeps its redaction and is not redacted again.
+    /// holds them, at `at`: each keeps its redaction and is not redacted
+    /// again.
     ///
     /// # Errors
     ///
@@ -124,6 +128,7 @@ pub trait LogWrite {
         &mut self,
         after: End,
         entries: Vec<section::Entry>,
+        at: Timestamp,
     ) -> Result<End, section::RestoreError> {
         if let Some(stopped) = self.stopped()? {
             return Err(section::RestoreError::Stopped(stopped));
@@ -136,7 +141,7 @@ pub trait LogWrite {
         for entry in entries {
             fold.push(&entry, |stream| self.head(stream))?;
         }
-        Ok(self.store(&fold.take())?.committed(after)?)
+        Ok(self.store(&fold.take(), at)?.committed(after)?)
     }
 
     fn trainable(&self) -> Result<Trainable, StorageError>;
@@ -228,6 +233,18 @@ pub trait LogRead {
     /// Returns the topic chain up to and including `lsn`: the seed for
     /// `Lsn(0)`, and `None` past the last entry. Never decodes entry bytes.
     fn topic_chain(&self, lsn: Lsn) -> Result<Option<Digest>, StorageError>;
+
+    /// Returns the streams after `after`, or from the first if it is `None`,
+    /// in [`StreamId`]'s order, at most `limit`, each with its append time.
+    fn streams(
+        &self,
+        after: Option<&StreamId>,
+        limit: usize,
+    ) -> Result<Vec<(StreamId, Timestamp)>, StorageError>;
+
+    /// Returns each identity with a stream in the log, in order, with how
+    /// many it has and the newest of their append times.
+    fn identities(&self) -> Result<Vec<IdentityStreams>, StorageError>;
 
     /// Returns the topic chains of the entries after `after`, in LSN order,
     /// at most `limit`, from one state of the log.
@@ -402,6 +419,14 @@ impl StreamId {
             path: path.into(),
         }
     }
+}
+
+/// An identity's streams in a log, as [`LogRead::identities`] counts them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct IdentityStreams {
+    pub identity: IdentityId,
+    pub streams: u64,
+    pub last_append: Timestamp,
 }
 
 /// Position of a generation: `end` and `seq` are the offset and seq the next

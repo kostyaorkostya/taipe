@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use rusqlite::Connection;
-use taipe_core::log::conformance::RedactSecret;
+use taipe_core::log::conformance::{APPENDED, RedactSecret};
 use taipe_core::log::stub::Stub;
 use taipe_core::log::{
     Append, Appended, Digest, Harness, Head, Kept, Line, LogRead, LogWrite, Lsn, ReadLimit,
@@ -48,7 +48,7 @@ pub fn push_stub(log: &mut dyn LogWrite, stream: &StreamId, head: Head) {
     let next = head.extended(&lines);
     let append = Append::continuing(head, Harness::from("claude-code"), lines);
     assert_eq!(
-        log.append(stream, append, &RedactSecret).unwrap(),
+        log.append(stream, append, &RedactSecret, APPENDED).unwrap(),
         Appended::Committed(next)
     );
 }

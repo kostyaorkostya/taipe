@@ -167,7 +167,13 @@ impl TopicReading {
         if Self::exists(path)? {
             let log = SqliteReader::open_for(path, topic)?;
             let end = log.end()?.lsn;
-            self.streams = Some(log.streams()?);
+            let identities = log.identities()?;
+            self.streams = Some(
+                identities
+                    .into_iter()
+                    .map(|identity| (identity.identity, identity.streams))
+                    .collect(),
+            );
             self.log_end = Some(end);
         }
         Ok(())

@@ -8,7 +8,7 @@
 
 #![allow(clippy::missing_panics_doc, reason = "test cases assert")]
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 
 use bytes::Bytes;
@@ -18,10 +18,11 @@ use super::section;
 use super::stub::{Cuts, ProofError, Stub};
 use super::{
     Append, AppendError, Appended, Corrupt, Digest, End, Entry, EntryMeta, Harness, Head,
-    IdentityId, Kept, Line, LogRead, LogWrite, Logs, Lsn, MemoryLog, PLACEHOLDER, ProblemKind,
-    ReadLimit, Redact, Report, Scrub, Stopped, StorageError, Stored, StreamId, TopicId, TrainError,
-    Trainable,
+    IdentityId, IdentityStreams, Kept, Line, LogRead, LogWrite, Logs, Lsn, MemoryLog, PLACEHOLDER,
+    ProblemKind, ReadLimit, Redact, Report, Scrub, Stopped, StorageError, Stored, StreamId,
+    TopicId, TrainError, Trainable,
 };
+use crate::index::Timestamp;
 use crate::registry::OperationId;
 
 #[macro_export]
@@ -58,6 +59,11 @@ macro_rules! log_conformance {
             read_counts_a_stub_s_chaining_values_toward_the_byte_limit,
             read_stream_selects_generation_and_seqs,
             identities_never_share_a_stream,
+            an_append_sets_its_stream_s_append_time,
+            a_next_generation_sets_the_append_time_once_it_stores_a_line,
+            an_append_that_stores_nothing_leaves_the_append_time,
+            the_newest_of_an_identity_s_streams_is_its_last_append,
+            streams_are_paged_in_byte_order_of_identity_then_path,
             stub_covers_the_whole_line,
             an_unredacted_stub_keeps_its_chaining_values,
             stub_resent_whole_is_duplicate,
@@ -81,6 +87,7 @@ macro_rules! log_conformance {
             a_second_stop_names_the_later_operation,
             a_section_restored_into_an_empty_log_reads_back_entry_for_entry,
             a_restore_in_several_batches_equals_one_in_one,
+            a_restore_sets_the_append_time_of_the_streams_it_stores,
             a_restored_lost_entry_keeps_its_place_and_both_chains,
             a_lost_entry_that_skips_a_generation_is_not_restored,
             a_generation_that_skips_is_not_restored,
@@ -140,9 +147,13 @@ macro_rules! logs_conformance {
 
 pub trait Log: LogWrite + LogRead + Scrub {}
 
+/// The time the suites' appends and restores store at, unless a case gives
+/// its own.
+pub const APPENDED: Timestamp = Timestamp(1_700_000_000_000);
+
 /// Appends `lines` whole to `stream` in `harness`, redacted with
-/// [`RedactSecret`], continuing its current generation, and returns the head
-/// they leave behind.
+/// [`RedactSecret`], continuing its current generation, at [`APPENDED`],
+/// and returns the head they leave behind.
 ///
 /// # Panics
 ///
@@ -153,8 +164,23 @@ pub fn push(
     harness: &str,
     lines: &[impl AsRef<[u8]>],
 ) -> Head {
+    push_at(log, stream, harness, lines, APPENDED)
+}
+
+/// Appends `lines` as [`push`] does, at `at`.
+///
+/// # Panics
+///
+/// Panics unless the append commits.
+pub fn push_at(
+    log: &mut dyn LogWrite,
+    stream: &StreamId,
+    harness: &str,
+    lines: &[impl AsRef<[u8]>],
+    at: Timestamp,
+) -> Head {
     let head = log.head(stream).expect("head").unwrap_or(Head::empty(0));
-    push_after(log, stream, harness, head, lines)
+    push_after(log, stream, harness, head, lines, at)
 }
 
 /// Appends `lines` whole to `stream` in `harness`, redacted with
@@ -174,7 +200,14 @@ pub fn restart(
         .head(stream)
         .expect("head")
         .map_or(0, |head| head.generation + 1);
-    push_after(log, stream, harness, Head::empty(generation), lines)
+    push_after(
+        log,
+        stream,
+        harness,
+        Head::empty(generation),
+        lines,
+        APPENDED,
+    )
 }
 
 fn push_after(
@@ -183,6 +216,7 @@ fn push_after(
     harness: &str,
     head: Head,
     lines: &[impl AsRef<[u8]>],
+    at: Timestamp,
 ) -> Head {
     let lines = lines
         .iter()
@@ -193,6 +227,7 @@ fn push_after(
             stream,
             Append::continuing(head, Harness::from(harness), lines),
             &RedactSecret,
+            at,
         )
         .expect("append")
     {
@@ -273,7 +308,8 @@ fn entries_of(
 }
 
 fn apply(log: &mut dyn Log, stream: &StreamId, append: Append) -> Appended {
-    log.append(stream, append, &RedactSecret).expect("append")
+    log.append(stream, append, &RedactSecret, APPENDED)
+        .expect("append")
 }
 
 fn commit(log: &mut dyn Log, stream: &StreamId, append: Append) -> Head {
@@ -475,7 +511,7 @@ pub fn corrupt_append_stores_nothing(log: &mut dyn Log) {
     let mut corrupt = after(head, B);
     let claimed = Digest::of(b"not the chain");
     corrupt.after = claimed;
-    match log.append(&s, corrupt, &RedactSecret) {
+    match log.append(&s, corrupt, &RedactSecret, APPENDED) {
         Err(AppendError::Corrupt(error)) => assert_eq!(
             error,
             Corrupt {
@@ -678,6 +714,149 @@ pub fn identities_never_share_a_stream(log: &mut dyn Log) {
     assert_eq!(entries_of(log, &theirs, 0, 0..u64::MAX).len(), A.len());
 }
 
+fn streams_of(log: &dyn Log) -> Vec<(StreamId, Timestamp)> {
+    log.streams(None, usize::MAX).expect("streams")
+}
+
+fn append_at(log: &mut dyn Log, stream: &StreamId, append: Append, at: Timestamp) -> Appended {
+    log.append(stream, append, &RedactSecret, at)
+        .expect("append")
+}
+
+pub fn an_append_sets_its_stream_s_append_time(log: &mut dyn Log) {
+    let (a, b) = (stream(1, "a"), stream(1, "b"));
+    assert_eq!(streams_of(log), []);
+    let head = push_at(log, &a, "test", A, Timestamp(10));
+    push_at(log, &b, "test", B, Timestamp(20));
+    assert_eq!(
+        streams_of(log),
+        [(a.clone(), Timestamp(10)), (b.clone(), Timestamp(20))]
+    );
+
+    let appended = append_at(log, &a, after(head, B), Timestamp(5));
+    assert!(matches!(appended, Appended::Committed(_)), "{appended:?}");
+    assert_eq!(streams_of(log), [(a, Timestamp(5)), (b, Timestamp(20))]);
+}
+
+pub fn a_next_generation_sets_the_append_time_once_it_stores_a_line(log: &mut dyn Log) {
+    let s = stream(1, "a");
+    push_at(log, &s, "test", A, Timestamp(10));
+
+    let empty = append_at(
+        log,
+        &s,
+        append(1, 0, Digest::EMPTY_CHAIN, &[]),
+        Timestamp(20),
+    );
+    assert_eq!(empty, Appended::Committed(Head::empty(1)));
+    assert_eq!(streams_of(log), [(s.clone(), Timestamp(10))]);
+
+    let started = append_at(log, &s, append(1, 0, Digest::EMPTY_CHAIN, B), Timestamp(30));
+    assert!(matches!(started, Appended::Committed(_)), "{started:?}");
+    assert_eq!(streams_of(log), [(s, Timestamp(30))]);
+}
+
+pub fn an_append_that_stores_nothing_leaves_the_append_time(log: &mut dyn Log) {
+    let s = stream(1, "a");
+    let head = push_at(log, &s, "test", A, Timestamp(10));
+    let later = Timestamp(20);
+    let stored = [(s.clone(), Timestamp(10))];
+
+    let resent = append_at(log, &s, append(0, 0, Digest::EMPTY_CHAIN, A), later);
+    assert_eq!(resent, Appended::Duplicate(head));
+    let gap = append_at(log, &s, append(0, head.end + 1, head.chain, B), later);
+    assert_eq!(gap, Appended::Conflict(head));
+    let empty = append_at(log, &s, after(head, &[]), later);
+    assert_eq!(empty, Appended::Committed(head));
+    assert_eq!(streams_of(log), stored);
+
+    let mut corrupt = after(head, B);
+    corrupt.after = Digest::of(b"another chain");
+    assert!(matches!(
+        log.append(&s, corrupt, &RedactSecret, later),
+        Err(AppendError::Corrupt(_))
+    ));
+    let stale = verified(after(head, B)).commit(&s, Some(head), End::start(log.topic()));
+    assert_eq!(
+        log.store(&stale, later).expect("store"),
+        Stored::Moved(end_of(log))
+    );
+    let first = Head::empty(0).extended(&lines(&A[..1]));
+    let behind = verified(after(first, B)).commit(&s, Some(first), end_of(log));
+    assert_eq!(log.store(&behind, later).expect("store"), Stored::HeadMoved);
+    assert_eq!(streams_of(log), stored);
+
+    log.stop(OPERATION).expect("stop");
+    assert!(matches!(
+        log.append(&s, after(head, B), &RedactSecret, later),
+        Err(AppendError::Stopped(_))
+    ));
+    assert_eq!(streams_of(log), stored);
+}
+
+pub fn the_newest_of_an_identity_s_streams_is_its_last_append(log: &mut dyn Log) {
+    assert_eq!(log.identities().expect("identities"), []);
+    push_at(log, &stream(2, "a"), "test", A, Timestamp(30));
+    push_at(log, &stream(1, "b"), "test", A, Timestamp(40));
+    push_at(log, &stream(1, "a"), "test", A, Timestamp(50));
+    push_at(log, &stream(1, "a"), "test", B, Timestamp(20));
+    let restarted = append(1, 0, Digest::EMPTY_CHAIN, B);
+    append_at(log, &stream(2, "a"), restarted, Timestamp(25));
+
+    let identities = log.identities().expect("identities");
+    assert_eq!(
+        identities,
+        [
+            IdentityStreams {
+                identity: IdentityId([1; 16]),
+                streams: 2,
+                last_append: Timestamp(40),
+            },
+            IdentityStreams {
+                identity: IdentityId([2; 16]),
+                streams: 1,
+                last_append: Timestamp(25),
+            },
+        ]
+    );
+    for identity in identities {
+        let times = streams_of(log)
+            .into_iter()
+            .filter(|(stream, _)| stream.identity == identity.identity)
+            .map(|(_, at)| at);
+        assert_eq!(times.max(), Some(identity.last_append));
+    }
+}
+
+pub fn streams_are_paged_in_byte_order_of_identity_then_path(log: &mut dyn Log) {
+    let mut expected = Vec::new();
+    for (at, s) in [
+        stream(2, "a"),
+        stream(1, "b"),
+        stream(1, "a/z"),
+        stream(1, "B"),
+        stream(1, "a"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let at = Timestamp(i64::try_from(at).expect("small"));
+        push_at(log, &s, "test", &["x\n"], at);
+        expected.push((s, at));
+    }
+    expected.sort();
+    assert_eq!(expected[0].0, stream(1, "B"));
+    assert_eq!(expected[2].0, stream(1, "a/z"));
+
+    let page = |after: Option<&StreamId>, limit| log.streams(after, limit).expect("streams");
+    assert_eq!(page(None, 2), expected[..2]);
+    assert_eq!(page(Some(&expected[1].0), 2), expected[2..4]);
+    assert_eq!(page(Some(&expected[3].0), 2), expected[4..]);
+    assert_eq!(page(Some(&expected[4].0), 2), []);
+    assert_eq!(page(Some(&stream(1, "a/")), 1), expected[2..3]);
+    assert_eq!(page(None, 0), []);
+}
+
 /// Returns a line long enough to stub: its first chunk, a chunk between, and
 /// part of a third.
 fn long_line() -> String {
@@ -804,7 +983,7 @@ pub fn a_stub_whose_bytes_are_not_its_line_s_is_corrupt(log: &mut dyn Log) {
         let forged = Stub::new(honest.cuts(), prefix, suffix, values).expect("same lengths");
         let mut append = append_lines(head, vec![Line::Stub(forged)]);
         append.after = claimed;
-        match log.append(&s, append, &RedactSecret) {
+        match log.append(&s, append, &RedactSecret, APPENDED) {
             Err(AppendError::Corrupt(Corrupt { claimed: got, .. })) => assert_eq!(got, claimed),
             other => panic!("expected Corrupt, got {other:?}"),
         }
@@ -1051,7 +1230,7 @@ pub fn rejected_appends_leave_the_topic_chain_alone(log: &mut dyn Log) {
     let mut corrupt = after(head, B);
     corrupt.after = Digest::of(b"not the chain");
     assert!(matches!(
-        log.append(&s, corrupt, &RedactSecret),
+        log.append(&s, corrupt, &RedactSecret, APPENDED),
         Err(AppendError::Corrupt(_))
     ));
 
@@ -1106,7 +1285,7 @@ fn verified(append: Append) -> Verified {
 }
 
 fn store(log: &mut dyn Log, commit: &Commit) -> Stored {
-    log.store(commit).expect("store")
+    log.store(commit, APPENDED).expect("store")
 }
 
 /// Returns `entry` without its topic chain, to compare it with an entry of
@@ -1223,7 +1402,7 @@ pub fn a_stopped_log_stores_and_trains_nothing_and_still_reads(log: &mut dyn Log
     assert_eq!(stopped(log), Some(stop));
     let next = Append::continuing(head_of(log, &s).expect("head"), harness("test"), lines(B));
     assert!(matches!(
-        log.append(&s, next.clone(), &RedactSecret),
+        log.append(&s, next.clone(), &RedactSecret, APPENDED),
         Err(AppendError::Stopped(found)) if found == stop
     ));
     let laid = verified(next).commit(&s, head_of(log, &s), end);
@@ -1310,7 +1489,7 @@ pub fn losing(log: &MemoryLog, lost: &[Lsn]) -> MemoryLog {
         })
         .collect();
     losing
-        .restore(End::start(log.topic()), section)
+        .restore(End::start(log.topic()), section, APPENDED)
         .expect("restore");
     losing
 }
@@ -1329,7 +1508,7 @@ fn rechained(entries: Vec<Entry>, seed: Digest) -> Vec<Entry> {
 }
 
 fn restore(log: &mut dyn Log, after: End, entries: Vec<section::Entry>) -> End {
-    log.restore(after, entries).expect("restore")
+    log.restore(after, entries, APPENDED).expect("restore")
 }
 
 fn assert_restored_from(log: &dyn Log, source: &MemoryLog) {
@@ -1370,6 +1549,30 @@ pub fn a_restore_in_several_batches_equals_one_in_one(log: &mut dyn Log) {
         end = restore(log, end, batch.to_vec());
     }
     assert_restored_from(log, &source);
+}
+
+pub fn a_restore_sets_the_append_time_of_the_streams_it_stores(log: &mut dyn Log) {
+    let section = section_of(&source());
+    let (first, second) = section.split_at(5);
+    let mut expected = BTreeMap::new();
+    let mut end = end_of(log);
+    for (batch, at) in [(first, Timestamp(10)), (second, Timestamp(20))] {
+        end = log.restore(end, batch.to_vec(), at).expect("restore");
+        for entry in batch {
+            expected.insert(entry.stream.clone(), at);
+        }
+    }
+    let expected: Vec<_> = expected.into_iter().collect();
+    assert_eq!(expected.len(), 2);
+    assert_ne!(expected[0].1, expected[1].1);
+    assert_eq!(streams_of(log), expected);
+
+    let refused = log.restore(End::start(log.topic()), section, Timestamp(30));
+    assert!(
+        matches!(refused, Err(section::RestoreError::Moved { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(streams_of(log), expected);
 }
 
 /// Returns `entry` as lost, keeping only the digest of what it kept.
@@ -1457,7 +1660,7 @@ fn kept_whole(stream: &StreamId, generation: u32, text: &str) -> section::Entry 
 fn assert_not_restored(log: &mut dyn Log, entries: Vec<section::Entry>) -> section::RestoreError {
     let end = end_of(log);
     let before = all(log);
-    let refused = log.restore(end, entries).expect_err("refused");
+    let refused = log.restore(end, entries, APPENDED).expect_err("refused");
     assert_eq!(all(log), before);
     assert_eq!(end_of(log), end);
     refused
@@ -1508,6 +1711,7 @@ pub fn a_redacted_stub_that_keeps_more_than_its_line_is_restored(log: &mut dyn L
             &s,
             append_lines(Head::empty(0), vec![Line::Stub(stub)]),
             &RedactSecretTwice,
+            APPENDED,
         )
         .expect("append");
     assert!(matches!(appended, Appended::Committed(_)));
@@ -1592,7 +1796,7 @@ pub fn a_batch_that_does_not_continue_the_end_is_not_restored(log: &mut dyn Log)
     let end = restore(log, start, section[..2].to_vec());
     let before = all(log);
 
-    let refused = log.restore(start, section[2..].to_vec());
+    let refused = log.restore(start, section[2..].to_vec(), APPENDED);
     assert!(matches!(
         refused,
         Err(section::RestoreError::Moved { after, end: found }) if after == start && found == end
