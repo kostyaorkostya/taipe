@@ -2633,6 +2633,7 @@ dependencies = [
  "taipe-backup",
  "taipe-core",
  "taipe-ipc",
+ "taipe-metrics",
  "taipe-proto",
  "taipe-redact",
  "taipe-wire",

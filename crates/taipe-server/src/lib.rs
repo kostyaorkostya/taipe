@@ -36,6 +36,7 @@ use taipe_core::clock::Clock;
 use taipe_core::log::{Lsn, ReadLimit, StorageError, TopicId};
 use taipe_core::search::CursorSeal;
 use taipe_ipc::{Cancels, Client, IncarnationId, Server, Share};
+use taipe_metrics::{MetricsWrite, table};
 use taipe_redact::RuleError;
 use taipe_roles::acl::Acl;
 use taipe_roles::indexer::Watchdog;
@@ -186,17 +187,29 @@ fn report_checkpoint(path: &Path, error: &StorageError) {
     warn!(path = %path.display(), %error, "checkpoint failed");
 }
 
+/// Returns what records a checkpoint's duration into `metrics`.
+fn record_checkpoint(
+    metrics: &Arc<dyn MetricsWrite + Send + Sync>,
+) -> impl FnMut(Duration) + Send + 'static {
+    let metrics = Arc::clone(metrics);
+    move |took| metrics.time(table::CHECKPOINT_DURATION, took)
+}
+
 /// Runs the ingest worker on the logs under `config.data`, following the
 /// topic registry in its control database, with a checkpointer beside it,
 /// serving `channels` as [`ingest::Worker::serve`] does until a peer closes
 /// its channel, and reports which. It checks the front's requests with
 /// `keys` and measures time with `clock`, and the checkpointer with
-/// `checkpoints_clock`.
+/// `checkpoints_clock`. Both record into `metrics`.
 ///
 /// # Errors
 ///
 /// Returns [`RunError`] if a redaction rule is refused, the checkpointer
 /// does not start, or a channel fails.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each is a part its process hands the worker"
+)]
 pub fn ingest(
     config: IngestConfig,
     channels: ingest::Channels<'_>,
@@ -205,6 +218,7 @@ pub fn ingest(
     max_frame: usize,
     clock: &dyn Clock,
     checkpoints_clock: Arc<dyn Clock + Send + Sync>,
+    metrics: &Arc<dyn MetricsWrite + Send + Sync>,
 ) -> Result<(), RunError> {
     let _span = info_span!("ingest").entered();
     let mut registry = SqliteRegistryReader::new(&config.data);
@@ -214,7 +228,7 @@ pub fn ingest(
             config.checkpoints.every,
             config.checkpoints.wal_limit,
             checkpoints_clock,
-            |_| {},
+            record_checkpoint(metrics),
             |path, error| report_checkpoint(path, &error),
         )
         .map_err(RunError::Checkpointer)?;
@@ -225,6 +239,7 @@ pub fn ingest(
         incarnation,
         max_frame,
         clock,
+        &**metrics,
     )?;
     info!(peer = closed.name(), "the peer closed its channel");
     Ok(())
@@ -233,8 +248,9 @@ pub fn ingest(
 /// Runs the ingest worker of restore mode on the logs under `config.data`,
 /// serving the backup server on `backup` until it closes it, and syncing
 /// with the registry every `config.ingest.sync`, measuring time with
-/// `clock`, and the checkpointer with `checkpoints_clock`. Finishing the
-/// restore removes the marker the starter made.
+/// `clock`, and the checkpointer with `checkpoints_clock`, recording its
+/// checkpoints into `metrics`. Finishing the restore removes the marker the
+/// starter made.
 ///
 /// # Errors
 ///
@@ -247,6 +263,7 @@ pub fn ingest_restoring(
     max_frame: usize,
     clock: &dyn Clock,
     checkpoints_clock: Arc<dyn Clock + Send + Sync>,
+    metrics: &Arc<dyn MetricsWrite + Send + Sync>,
 ) -> Result<(), RunError> {
     let _span = info_span!("ingest").entered();
     let mut registry = SqliteRegistryReader::new(&config.data);
@@ -259,7 +276,7 @@ pub fn ingest_restoring(
             config.checkpoints.every,
             config.checkpoints.wal_limit,
             checkpoints_clock,
-            |_| {},
+            record_checkpoint(metrics),
             |path, error| report_checkpoint(path, &error),
         )
         .map_err(RunError::Checkpointer)?;
@@ -427,7 +444,7 @@ pub enum FrontError {
 /// until `stop` resolves. Then it ends
 /// every connection as the server shuts down, and returns once they have
 /// drained, or the drain timeout dropped them, and every channel has
-/// closed.
+/// closed. Records what it reads and answers into `metrics`.
 ///
 /// # Errors
 ///
@@ -446,6 +463,7 @@ pub async fn ingest_front(
     stop: impl Future<Output = ()>,
     random: Rc<dyn Random>,
     clock: Rc<dyn Clock>,
+    metrics: Rc<dyn MetricsWrite>,
 ) -> Result<(), FrontError> {
     let (worker, worker_driver) =
         Client::<Ingest>::connect(channels.worker, incarnation, max_frame).await?;
@@ -464,6 +482,7 @@ pub async fn ingest_front(
         worker,
         random,
         clock,
+        metrics,
     )?);
     front.run(listener, stop).await;
     drop(front);
@@ -533,7 +552,7 @@ pub async fn query_front(
 
 /// Runs the indexer on the logs and indexes under `config.data`, with the
 /// agents' parsers and a checkpointer beside it, telling the time by
-/// `clock`, until `stop` returns true.
+/// `clock` and recording into `metrics`, until `stop` returns true.
 ///
 /// # Errors
 ///
@@ -543,6 +562,7 @@ pub fn indexer(
     watchdog: &dyn Watchdog,
     stop: &dyn Fn() -> bool,
     clock: Arc<dyn Clock + Send + Sync>,
+    metrics: &Arc<dyn MetricsWrite + Send + Sync>,
 ) -> io::Result<()> {
     let _span = info_span!("indexer").entered();
     let mut topics = SqliteIndexes::new(&config.data, config.line_ceiling);
@@ -550,7 +570,7 @@ pub fn indexer(
         config.checkpoints.every,
         config.checkpoints.wal_limit,
         Arc::clone(&clock),
-        |_| {},
+        record_checkpoint(metrics),
         |path, error| report_checkpoint(path, &error),
     )?;
     indexer::run(
@@ -560,6 +580,7 @@ pub fn indexer(
         watchdog,
         stop,
         Box::new(clock),
+        &**metrics,
     );
     Ok(())
 }

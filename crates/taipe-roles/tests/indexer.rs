@@ -4,6 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::LazyLock;
 use std::time::Duration;
 use taipe_core::clock::Instant;
 use taipe_core::clock::{Clock as _, SystemClock};
@@ -19,6 +20,7 @@ use taipe_core::log::{
     Digest, End, Entry, EntryMeta, Harness, IdentityStreams, LogRead, Lsn, MemoryLog, ReadLimit,
     Stopped, StorageError, StreamId, TopicId, TrainError, Trainable, Trained,
 };
+use taipe_metrics::{MemoryMetrics, MetricsRead, table};
 use taipe_roles::indexer::{Config, Round, Scheduler, Suspect, Unwatched, Watchdog};
 
 const A: TopicId = TopicId([1; 16]);
@@ -40,8 +42,15 @@ fn indexer(batch: usize) -> Indexer {
     )
 }
 
-fn scheduler(batch: usize) -> Scheduler {
-    Scheduler::new(indexer(batch), Box::new(taipe_core::clock::SystemClock))
+/// Where a scheduler records what no test reads back.
+static METRICS: LazyLock<MemoryMetrics> = LazyLock::new(MemoryMetrics::new);
+
+fn scheduler(batch: usize) -> Scheduler<'static> {
+    Scheduler::new(
+        indexer(batch),
+        Box::new(taipe_core::clock::SystemClock),
+        &*METRICS,
+    )
 }
 
 #[derive(Clone)]
@@ -52,8 +61,8 @@ impl Clock {
         Self(Rc::new(Cell::new(SystemClock.now())))
     }
 
-    fn scheduler(&self, batch: usize) -> Scheduler {
-        Scheduler::new(indexer(batch), Box::new(self.clone()))
+    fn scheduler(&self, batch: usize) -> Scheduler<'static> {
+        Scheduler::new(indexer(batch), Box::new(self.clone()), &*METRICS)
     }
 }
 
@@ -216,6 +225,58 @@ fn a_topic_of_costly_batches_gets_fewer_of_them() {
         .unwrap();
     let cheap_first = parsed[..a2].iter().filter(|(topic, _)| *topic == B).count();
     assert!(cheap_first >= 9, "B had {cheap_first} batches of A's one");
+}
+
+/// Returns the lag gauges: topics behind, entries behind, and the most
+/// entries one topic is behind.
+fn lag(metrics: &MemoryMetrics) -> [u64; 3] {
+    [
+        table::TOPICS_BEHIND,
+        table::ENTRIES_BEHIND,
+        table::LARGEST_BEHIND,
+    ]
+    .map(|gauge| metrics.gauge(gauge))
+}
+
+/// Returns the entries indexed, the docs written and their doc text bytes.
+fn indexed(metrics: &MemoryMetrics) -> [u64; 3] {
+    [
+        table::INDEX_ENTRIES,
+        table::INDEX_DOCS,
+        table::INDEX_DOC_TEXT_BYTES,
+    ]
+    .map(|counter| metrics.counter(counter))
+}
+
+#[test]
+fn indexing_counts_entries_and_docs_and_the_lag_reads_zero_once_caught_up() {
+    let mut topics = MemoryIndexes::default();
+    topics.insert(A, log_of(A, &["a1", "a2", "a3", "a4", "a5"]));
+    topics.insert(B, log_of(B, &["b1", "b2", "b3"]));
+    let metrics = MemoryMetrics::new();
+    let mut scheduler = Scheduler::new(indexer(2), Box::new(SystemClock), &metrics);
+    scheduler.discover(&mut topics);
+
+    assert!(scheduler.round(&mut topics, &Unwatched).worked);
+    assert_eq!(indexed(&metrics), [4, 4, 8]);
+    assert_eq!(lag(&metrics), [2, 4, 3]);
+
+    assert!(settle(&mut scheduler, &mut topics, &Unwatched).is_empty());
+    assert_eq!(indexed(&metrics), [8, 8, 16]);
+    assert_eq!(lag(&metrics), [0, 0, 0]);
+    let batches = metrics.histogram(table::BATCH_DURATION);
+    assert_eq!(batches.buckets.iter().sum::<u64>() + batches.above, 3 + 2);
+
+    push(
+        topics.log_mut(B).unwrap(),
+        &stream(1, "a"),
+        "lines",
+        &["b4\n", "b5\n", "b6\n", "b7\n", "b8\n"],
+    );
+    scheduler.round(&mut topics, &Unwatched);
+    let [topics_behind, behind, largest] = lag(&metrics);
+    assert_eq!(topics_behind, 1);
+    assert!(behind > 0 && behind == largest, "{behind} {largest}");
 }
 
 #[test]
@@ -714,9 +775,15 @@ fn a_training_is_charged_to_its_topic_like_a_batch() {
     topics.insert(B, log_of(B, &cheap));
     let ms = Duration::from_millis(1);
     let watchdog = Recorder::costing(&clock, &[(A, ms), (B, ms)]);
+    let metrics = MemoryMetrics::new();
+    let mut scheduler = Scheduler::new(indexer(1), Box::new(clock.clone()), &metrics);
 
-    assert!(settle(&mut clock.scheduler(1), &mut topics, &watchdog).is_empty());
+    assert!(settle(&mut scheduler, &mut topics, &watchdog).is_empty());
     assert_eq!(topics.trainer.trained(A), [(88 * KIB, true)]);
+    assert_eq!(metrics.counter(table::TRAININGS), 1);
+    let trainings = metrics.histogram(table::TRAINING_DURATION);
+    assert_eq!(trainings.buckets.iter().sum::<u64>() + trainings.above, 1);
+    assert_eq!(trainings.sum, 40_000);
     let parsed: Vec<(TopicId, Lsn)> = watchdog.beats.into_inner().into_iter().flatten().collect();
     let between = |from: Lsn, to: Lsn| {
         let at = |lsn| {
@@ -744,11 +811,16 @@ fn a_failed_training_backs_off_and_indexing_goes_on() {
     topics.trainer.refusing.set(true);
     topics.insert(A, long_lines(A, 0, 50));
     let log = reported::Log::start();
-    assert!(settle(&mut scheduler(1), &mut topics, &Unwatched).is_empty());
+    let metrics = MemoryMetrics::new();
+    let mut scheduler = Scheduler::new(indexer(1), Box::new(SystemClock), &metrics);
+    assert!(settle(&mut scheduler, &mut topics, &Unwatched).is_empty());
     assert_eq!(
         topics.trainer.trained(A),
         [(88 * KIB, false), (352 * KIB, false)]
     );
+    assert_eq!(metrics.counter(table::TRAININGS), 0);
+    let trainings = metrics.histogram(table::TRAINING_DURATION);
+    assert_eq!(trainings.buckets.iter().sum::<u64>() + trainings.above, 2);
     assert_eq!(topics.docs(A), 50);
     let logged = log.take();
     assert_eq!(

@@ -13,6 +13,7 @@ use taipe_core::index::{
     Watch,
 };
 use taipe_core::log::{Lsn, ReadLimit, Sampling, TopicId};
+use taipe_metrics::{MetricsWrite, table};
 use tracing::{debug, info, warn};
 
 use crate::fair::{Fair, nanos};
@@ -114,7 +115,7 @@ impl Heartbeat for TopicBeat<'_> {
 /// trains the index's dictionaries, until `stop` returns true. Looks for
 /// new and removed topics before every round, so a deleted topic's backlog
 /// is not indexed to its end, and waits `config.poll` whenever no topic
-/// has work.
+/// has work. Records what it does into `metrics`.
 pub fn run(
     config: &Config,
     topics: &mut dyn Indexes,
@@ -122,6 +123,7 @@ pub fn run(
     watchdog: &dyn Watchdog,
     stop: &dyn Fn() -> bool,
     clock: Box<dyn Clock>,
+    metrics: &dyn MetricsWrite,
 ) {
     let indexer = Indexer::new(
         parsers,
@@ -130,7 +132,7 @@ pub fn run(
             bytes: config.batch_bytes,
         },
     );
-    let mut scheduler = Scheduler::new(indexer, clock);
+    let mut scheduler = Scheduler::new(indexer, clock, metrics);
     while !stop() {
         scheduler.discover(topics).report();
         let round = scheduler.round(topics, watchdog);
@@ -145,11 +147,12 @@ pub fn run(
 
 /// Gives the topics with work their turns, as `docs/spec/processes.md`, "The
 /// indexer", states.
-pub struct Scheduler {
+pub struct Scheduler<'m> {
     indexer: Indexer,
     states: BTreeMap<TopicId, State>,
     fair: Fair<TopicId, ()>,
     clock: Box<dyn Clock>,
+    metrics: &'m dyn MetricsWrite,
 }
 
 #[derive(Default)]
@@ -158,6 +161,8 @@ struct State {
     caught_up: bool,
     due: bool,
     failed_at: Option<u64>,
+    /// Entries of the topic's log past its index after its last batch.
+    behind: u64,
 }
 
 /// What one pass over the topics did.
@@ -187,15 +192,18 @@ impl Round {
     }
 }
 
-impl Scheduler {
+impl<'m> Scheduler<'m> {
     const LAG: Duration = Duration::from_millis(250);
 
-    pub fn new(indexer: Indexer, clock: Box<dyn Clock>) -> Self {
+    /// Returns a scheduler that tells the time by `clock` and records what
+    /// it does into `metrics`.
+    pub fn new(indexer: Indexer, clock: Box<dyn Clock>, metrics: &'m dyn MetricsWrite) -> Self {
         Self {
             indexer,
             states: BTreeMap::new(),
             fair: Fair::new(nanos(Self::LAG)),
             clock,
+            metrics,
         }
     }
 
@@ -272,7 +280,15 @@ impl Scheduler {
             };
             self.fair.start(topic, 0);
             let started = self.clock.now();
-            let turned = turn(&self.indexer, topic, state, topics, watchdog);
+            let turned = turn(
+                &self.indexer,
+                topic,
+                state,
+                topics,
+                watchdog,
+                &*self.clock,
+                self.metrics,
+            );
             let cost = self.clock.now().saturating_duration_since(started);
             self.fair.settle(topic, 0, nanos(cost));
             match turned {
@@ -287,7 +303,20 @@ impl Scheduler {
                 }
             }
         }
+        self.record_lag();
         round
+    }
+
+    /// Sets the lag gauges from each topic's entries behind after its last
+    /// batch.
+    fn record_lag(&self) {
+        let behind = self.states.values().map(|state| state.behind);
+        let topics = behind.clone().filter(|&behind| behind > 0).count();
+        self.metrics.set(table::TOPICS_BEHIND, topics as u64);
+        self.metrics
+            .set(table::ENTRIES_BEHIND, behind.clone().sum());
+        self.metrics
+            .set(table::LARGEST_BEHIND, behind.max().unwrap_or(0));
     }
 }
 
@@ -310,19 +339,29 @@ impl State {
         due_at: u64,
         index: &mut dyn IndexWrite,
         watchdog: &dyn Watchdog,
+        clock: &dyn Clock,
+        metrics: &dyn MetricsWrite,
     ) {
         watchdog.beat(Some((topic, Suspect::Training { trained: due_at })));
+        let started = clock.now();
         let trained = index.train(Sampling::BUDGET);
+        metrics.time(
+            table::TRAINING_DURATION,
+            clock.now().saturating_duration_since(started),
+        );
         watchdog.beat(None);
         match trained {
-            Ok(Some(dictionary)) => info!(
-                ?topic,
-                trained = dictionary.trained,
-                docs = dictionary.items,
-                sample = dictionary.sample,
-                size = dictionary.size,
-                "trained a dictionary"
-            ),
+            Ok(Some(dictionary)) => {
+                metrics.add(table::TRAININGS, 1);
+                info!(
+                    ?topic,
+                    trained = dictionary.trained,
+                    docs = dictionary.items,
+                    sample = dictionary.sample,
+                    size = dictionary.size,
+                    "trained a dictionary"
+                );
+            }
             Ok(None) => {}
             Err(error) => {
                 warn!(?topic, %error, "training a dictionary failed");
@@ -356,6 +395,8 @@ fn turn(
     state: &mut State,
     topics: &mut dyn Indexes,
     watchdog: &dyn Watchdog,
+    clock: &dyn Clock,
+    metrics: &dyn MetricsWrite,
 ) -> Result<bool, IndexError> {
     let Indexing {
         log,
@@ -377,7 +418,7 @@ fn turn(
     if state.due {
         state.due = false;
         if let Some(due_at) = state.due_at(topic, index) {
-            state.train(topic, due_at, index, watchdog);
+            state.train(topic, due_at, index, watchdog, clock, metrics);
             return Ok(true);
         }
     }
@@ -386,9 +427,18 @@ fn turn(
         heartbeat: &heartbeat,
         skips: watchdog.skips(topic),
     };
+    let started = clock.now();
     match indexer.step(log, index, watch) {
         Ok(Step::Indexed(batch)) => {
+            metrics.time(
+                table::BATCH_DURATION,
+                clock.now().saturating_duration_since(started),
+            );
+            metrics.add(table::INDEX_ENTRIES, batch.entries);
+            metrics.add(table::INDEX_DOCS, batch.docs);
+            metrics.add(table::INDEX_DOC_TEXT_BYTES, batch.text_bytes);
             debug!(?topic, lsn = ?batch.lsn, "indexed");
+            state.behind = log.end()?.lsn.0.saturating_sub(batch.lsn.0);
             state.caught_up = false;
             state.due = state.due_at(topic, index).is_some();
             Ok(true)
@@ -397,6 +447,7 @@ fn turn(
             if !state.caught_up {
                 debug!(?topic, ?lsn, "caught up");
             }
+            state.behind = 0;
             state.caught_up = true;
             Ok(false)
         }

@@ -18,6 +18,8 @@ use local_event::Event;
 use serde::Deserialize;
 use taipe_core::log::{IdentityId, TopicId, Trainable};
 use taipe_ipc::{Client, Method};
+use taipe_metrics::MetricsWrite;
+use taipe_metrics::table::{self, IngestFailure};
 use taipe_wire::Random;
 use taipe_wire::auth::{
     Authenticated, ConnectionId, DenialVoucher, FenceVoucher, Forwarded, Sent, Voucher,
@@ -197,6 +199,7 @@ pub struct Front {
     connections: RefCell<HashMap<ConnectionId, Rc<IngestConnection>>>,
     /// Fenced connections still draining.
     draining: Cell<usize>,
+    metrics: Rc<dyn MetricsWrite>,
     _dispatching: JoinHandle<()>,
 }
 
@@ -219,7 +222,8 @@ type Called<M> = Result<<M as Method<Ingest>>::Response, taipe_ipc::Error>;
 impl Front {
     /// Starts the task that sends requests to `worker`, so it must be called
     /// on a compio runtime. `connection_ttl` is the one `key_holder` draws
-    /// lifetimes from.
+    /// lifetimes from. Records what the front reads and answers into
+    /// `metrics`.
     ///
     /// # Errors
     ///
@@ -237,6 +241,7 @@ impl Front {
         worker: Client<Ingest>,
         random: Rc<dyn Random>,
         clock: Rc<dyn Clock>,
+        metrics: Rc<dyn MetricsWrite>,
     ) -> Result<Self, ConfigError> {
         config.validate()?;
         let work = Rc::new(Work {
@@ -264,6 +269,7 @@ impl Front {
             max_connections: config.max_connections.get(),
             connections: RefCell::default(),
             draining: Cell::new(0),
+            metrics,
             _dispatching: dispatching,
         })
     }
@@ -318,7 +324,7 @@ impl Front {
             let serving = join3(
                 read,
                 self.call_worker(identity, authorized, answering),
-                connection.answer(answers),
+                connection.answer(answers, &*self.metrics, &self.budget),
             );
             let expiring = connection.close_at(lifetime_end, Reason::Expired, &**self.gate.clock());
             match select(pin!(serving), pin!(expiring)).await {
@@ -346,9 +352,11 @@ impl Front {
         authorizing: &mpsc::UnboundedSender<Authorizing>,
     ) {
         let mut server = connection.server.borrow_mut();
+        let mut read = 0;
         loop {
             match server.next_request(self.gate.clock().now()) {
                 Ok(Some(request)) => {
+                    read += 1;
                     let sent = request.sent();
                     let call = self.gate.authorize(Authorize {
                         connection: id,
@@ -371,6 +379,29 @@ impl Front {
                 }
             }
         }
+        Self::record_read(&*self.metrics, &mut server, read, &self.budget);
+    }
+
+    /// Records into `metrics` the `read` requests `server` handed out and
+    /// those it refused as busy since, and the bytes `budget` holds.
+    fn record_read(
+        metrics: &dyn MetricsWrite,
+        server: &mut IngestServer,
+        read: u64,
+        budget: &Budget,
+    ) {
+        let refused = server.take_refused();
+        metrics.add(table::INGEST_REQUESTS, read + refused);
+        metrics.add(
+            table::INGEST_REQUESTS_FAILED.at(IngestFailure::Busy),
+            refused,
+        );
+        metrics.set(table::INGEST_IN_FLIGHT, budget.used());
+    }
+
+    fn record_connections(&self) {
+        self.metrics
+            .set(table::INGEST_CONNECTIONS, self.connections() as u64);
     }
 
     /// Queues each request, once its voucher is given, for the worker in the
@@ -636,7 +667,10 @@ impl shared::Front for Front {
                 .drive(identity, &recorded, &connection, reader, writer)
                 .await;
         }
-        let _listed = Listed::new(&self.connections, recorded.connection(), &connection);
+        let _listed = Counted::new(
+            self,
+            Listed::new(&self.connections, recorded.connection(), &connection),
+        );
         let cut = {
             let driven = pin!(self.drive(identity, &recorded, &connection, reader, &mut writer));
             match select(pin!(recorded.fenced()), driven).await {
@@ -682,6 +716,30 @@ impl shared::Front for Front {
 
     fn shut_down(&self) {
         self.close_all(Reason::Shutdown);
+    }
+}
+
+/// Keeps a connection listed until it is dropped, and the front's gauge of
+/// connections at their number as it is listed and unlisted.
+struct Counted<'a> {
+    front: &'a Front,
+    listed: Option<Listed<'a, IngestServer>>,
+}
+
+impl<'a> Counted<'a> {
+    fn new(front: &'a Front, listed: Listed<'a, IngestServer>) -> Self {
+        front.record_connections();
+        Self {
+            front,
+            listed: Some(listed),
+        }
+    }
+}
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        drop(self.listed.take());
+        self.front.record_connections();
     }
 }
 
@@ -732,10 +790,21 @@ impl Session for IngestServer {
 type IngestConnection = Connection<IngestServer>;
 
 impl IngestConnection {
-    /// Gives the server each answer in the order of the requests.
-    async fn answer(&self, mut answers: mpsc::UnboundedReceiver<Pending>) {
+    /// Gives the server each answer in the order of the requests, recording
+    /// into `metrics` each that failed and the bytes `budget` holds after it.
+    async fn answer(
+        &self,
+        mut answers: mpsc::UnboundedReceiver<Pending>,
+        metrics: &dyn MetricsWrite,
+        budget: &Budget,
+    ) {
         while let Some(pending) = answers.next().await {
-            pending.await.give(&mut self.server.borrow_mut());
+            let answer = pending.await;
+            if let Some(failure) = answer.failure() {
+                metrics.add(table::INGEST_REQUESTS_FAILED.at(failure), 1);
+            }
+            answer.give(&mut self.server.borrow_mut());
+            metrics.set(table::INGEST_IN_FLIGHT, budget.used());
             self.wake();
         }
     }
@@ -774,6 +843,16 @@ struct Answer {
 }
 
 impl Answer {
+    /// Returns why the request got no outcome of the log, if it got none.
+    fn failure(&self) -> Option<IngestFailure> {
+        match self.given {
+            Some(Answered::Authenticated(_)) => None,
+            Some(Answered::Denied(_)) => Some(IngestFailure::Denied),
+            Some(Answered::Unavailable) => Some(IngestFailure::Unavailable),
+            None => Some(IngestFailure::Unanswered),
+        }
+    }
+
     /// Gives `server` this answer, closing the connection with its reason
     /// first, so that leaving the request unanswered keeps that reason.
     fn give(self, server: &mut IngestServer) {
@@ -899,6 +978,7 @@ mod tests {
     use super::*;
 
     use taipe_core::clock::SystemClock;
+    use taipe_metrics::MetricsRead;
 
     const LIMITS: ingest::Limits = ingest::Limits {
         line_ceiling: 1 << 20,
@@ -931,16 +1011,54 @@ mod tests {
         else {
             panic!("a refusal gets no voucher");
         };
-        Answer {
+        let answer = Answer {
             reply,
             given,
             close,
-        }
-        .give(&mut server);
+        };
+        assert_eq!(answer.failure(), Some(IngestFailure::Unanswered));
+        answer.give(&mut server);
         let mut answered = Vec::new();
         server.drain_output(&mut answered);
         client.push(&answered);
         client.next_event().unwrap()
+    }
+
+    /// Returns the bytes of `count` heads a collector sends.
+    fn heads(count: usize) -> Vec<u8> {
+        let root = ConnectionKeyRoot::new(Zeroizing::new([6; ConnectionKeyRoot::LEN]));
+        let mut client = IngestClient::new(LIMITS, root.keys(ConnectionId([1; 16])));
+        for _ in 0..count {
+            client.head(b"/a").unwrap();
+        }
+        let mut sent = Vec::new();
+        client.drain_output(&mut sent);
+        sent
+    }
+
+    #[test]
+    fn a_read_counts_the_requests_taken_and_refused_as_busy_and_the_bytes_held() {
+        let cost = ingest::LINE_COST + 2;
+        let budget = Budget::new(cost, Duration::from_secs(1), Rc::new(taipe_wire::OsRandom));
+        let metrics = taipe_metrics::MemoryMetrics::new();
+        let mut holding = IngestServer::new(LIMITS, Rc::clone(&budget));
+        holding.push(&heads(1));
+        let held = holding.next_request(SystemClock.now()).unwrap();
+        assert!(held.is_some());
+        Front::record_read(&metrics, &mut holding, 1, &budget);
+        let mut refusing = IngestServer::new(LIMITS, Rc::clone(&budget));
+        refusing.push(&heads(2));
+        assert!(refusing.next_request(SystemClock.now()).unwrap().is_none());
+        Front::record_read(&metrics, &mut refusing, 0, &budget);
+
+        assert_eq!(metrics.counter(table::INGEST_REQUESTS), 3);
+        let busy = table::INGEST_REQUESTS_FAILED.at(IngestFailure::Busy);
+        assert_eq!(metrics.counter(busy), 2);
+        assert_eq!(metrics.gauge(table::INGEST_IN_FLIGHT), cost);
+        drop(held);
+        Front::record_read(&metrics, &mut refusing, 0, &budget);
+        assert_eq!(metrics.gauge(table::INGEST_IN_FLIGHT), 0);
+        assert_eq!(metrics.counter(table::INGEST_REQUESTS), 3);
     }
 
     #[test]

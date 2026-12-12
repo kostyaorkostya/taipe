@@ -13,6 +13,7 @@ use taipe_core::registry::{
     Operation, OperationId, Registry, RegistryRead, RestoreRecord, Topic, TopicState,
 };
 use taipe_ipc::{Handler, IncarnationId, Reply, Sent, Server, Share, Stream, Tick};
+use taipe_metrics::{MetricsWrite, table};
 use taipe_redact::{RedactionRules, Rule, RuleError};
 use taipe_wire::auth::{Authenticated, Authorized, Method, WorkerKeys};
 use taipe_wire::ingest::{self as wire, Answer};
@@ -255,14 +256,19 @@ impl<'a> Worker<'a> {
     /// Answers the requests on `channels` as [`Self::serving`] with `keys`
     /// and `line_ceiling` does, sharing its time between them by its
     /// `backup_share`, and ticks after each request and whenever
-    /// [`next_tick`](Self::next_tick) comes due, measuring with `clock`.
-    /// Returns which channel's peer closed it, which ends serving.
+    /// [`next_tick`](Self::next_tick) comes due, measuring with `clock` and
+    /// recording into `metrics`. Returns which channel's peer closed it,
+    /// which ends serving.
     ///
     /// # Errors
     ///
     /// Returns, with the channel it failed on, the error [`Server::channel`]
     /// fails with if our channel hello exceeds `max_frame`, and the one
     /// [`Server::serve`] fails with.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each is a part its process hands the worker"
+    )]
     pub fn serve(
         &mut self,
         channels: Channels<'_>,
@@ -271,6 +277,7 @@ impl<'a> Worker<'a> {
         incarnation: IncarnationId,
         max_frame: usize,
         clock: &dyn Clock,
+        metrics: &dyn MetricsWrite,
     ) -> Result<Peer, ServeError> {
         let mut server = Server::new(clock);
         let on = |peer| move |error| ServeError::new(Some(peer), error);
@@ -298,7 +305,7 @@ impl<'a> Worker<'a> {
             }
         };
         server
-            .serve(&mut self.serving(keys, line_ceiling, clock))
+            .serve(&mut self.serving(keys, line_ceiling, clock, metrics))
             .map(|ended| peer(ended.channel))
             .map_err(|failed| ServeError::new(failed.channel.map(peer), *failed.error))
     }
@@ -307,18 +314,21 @@ impl<'a> Worker<'a> {
     /// calls outside restore mode: it runs a request the front forwards only
     /// once it checked it with `keys`, as a request its client sent and its
     /// ACL server vouched for, and its lines against `line_ceiling`, telling
-    /// the time by `clock`.
+    /// the time by `clock` and recording each append it commits into
+    /// `metrics`.
     pub fn serving<'w>(
         &'w mut self,
         keys: &'w WorkerKeys,
         line_ceiling: u64,
         clock: &'w dyn Clock,
+        metrics: &'w dyn MetricsWrite,
     ) -> Serving<'w, 'a> {
         Serving {
             worker: self,
             keys,
             line_ceiling,
             clock,
+            metrics,
         }
     }
 
@@ -640,6 +650,7 @@ pub struct Serving<'w, 'a> {
     keys: &'w WorkerKeys,
     line_ceiling: u64,
     clock: &'w dyn Clock,
+    metrics: &'w dyn MetricsWrite,
 }
 
 impl Handler<Ingest> for Serving<'_, '_> {
@@ -772,7 +783,15 @@ impl Service for Serving<'_, '_> {
         let authorized = forwarded.voucher.authorized;
         let stream = StreamId::new(authorized.identity, path);
         let at = Timestamp(self.clock.wall().as_millisecond());
-        let (answer, trainable) = match self.worker.append(authorized.topic, &stream, append, at) {
+        let appended = self.worker.append(
+            authorized.topic,
+            &stream,
+            append,
+            at,
+            self.clock,
+            self.metrics,
+        );
+        let (answer, trainable) = match appended {
             Ok((appended, trainable)) => (Ok(Answer::Appended(appended)), trainable),
             Err(AppendError::Corrupt(corrupt)) => (Ok(Answer::Corrupt(corrupt)), None),
             Err(AppendError::Log(error)) => (Err(error), None),
@@ -828,20 +847,34 @@ impl Worker<'_> {
 
     /// Appends `append` to `stream` in the log of `topic` at `at`, and
     /// returns its outcome with the log's trainable bytes after it, `None` if
-    /// they cannot be read.
+    /// they cannot be read. Records into `metrics` an append the log
+    /// commits, timed by `clock`.
     fn append(
         &mut self,
         topic: TopicId,
         stream: &StreamId,
         append: log::Append,
         at: Timestamp,
+        clock: &dyn Clock,
+        metrics: &dyn MetricsWrite,
     ) -> Result<(Appended, Option<Trainable>), AppendError> {
         let stored = self
             .topics
             .log(topic)
             .map_err(AppendError::Log)
             .and_then(|log| {
-                let (appended, _) = log.append(stream, append, &self.rules, at)?;
+                let started = clock.now();
+                let (appended, added) = log.append(stream, append, &self.rules, at)?;
+                if let Appended::Committed(_) = appended {
+                    metrics.time(
+                        table::COMMIT_DURATION,
+                        clock.now().saturating_duration_since(started),
+                    );
+                    metrics.add(table::APPENDS, 1);
+                    metrics.add(table::ENTRIES, added.entries);
+                    metrics.add(table::LINE_BYTES, added.line_bytes);
+                    metrics.add(table::STORED_BYTES, added.stored_bytes);
+                }
                 let trainable = log
                     .trainable()
                     .inspect_err(

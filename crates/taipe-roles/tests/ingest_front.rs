@@ -25,6 +25,8 @@ use taipe_core::registry::{
     Capability, Change, MemoryRegistry, Operation, OperationId, PublicKey, RegistryWrite,
 };
 use taipe_ipc::{Client, IncarnationId};
+use taipe_metrics::table::{self, IngestFailure};
+use taipe_metrics::{MemoryMetrics, MetricsRead};
 use taipe_roles::acl::{self, Acl};
 use taipe_roles::ingest::front::{Accepting, Config, Front, Source};
 use taipe_roles::ingest::{self, Ingest, Worker};
@@ -225,6 +227,7 @@ fn worker_with<L: log::Logs + Send + 'static>(mut logs: L) -> (UnixStream, Serve
                 INCARNATION,
                 MAX_FRAME,
                 &SystemClock,
+                &MemoryMetrics::new(),
             )
             .unwrap();
         logs
@@ -267,6 +270,7 @@ async fn front_lasting<L>(
         client,
         std::rc::Rc::new(taipe_wire::OsRandom),
         std::rc::Rc::new(taipe_core::clock::SystemClock),
+        std::rc::Rc::new(MemoryMetrics::new()),
     )
     .unwrap();
     (Rc::new(front), Running { served, driver })
@@ -290,6 +294,14 @@ async fn front() -> (Rc<Front>, MemoryRegistry, Running) {
 }
 
 async fn front_with(config: Config) -> (Rc<Front>, MemoryRegistry, Running) {
+    front_recording(config, Rc::new(MemoryMetrics::new())).await
+}
+
+/// A front as [`front_with`] makes it, recording into `metrics`.
+async fn front_recording(
+    config: Config,
+    metrics: Rc<MemoryMetrics>,
+) -> (Rc<Front>, MemoryRegistry, Running) {
     let registry = registry();
     let acl = acl_server_with(&registry, caps(&config)).await;
     let (stream, served) = worker();
@@ -307,6 +319,7 @@ async fn front_with(config: Config) -> (Rc<Front>, MemoryRegistry, Running) {
         client,
         std::rc::Rc::new(taipe_wire::OsRandom),
         std::rc::Rc::new(taipe_core::clock::SystemClock),
+        metrics,
     )
     .unwrap();
     (Rc::new(front), registry, Running { served, driver })
@@ -1045,9 +1058,12 @@ async fn garbage_gets_no_reply_until_the_deadline() {
 
 #[compio::test]
 async fn a_revocation_reaches_an_open_connection() {
-    let (front, mut registry, _running) = front().await;
+    let metrics = Rc::new(MemoryMetrics::new());
+    let (front, mut registry, _running) = front_recording(CONFIG, Rc::clone(&metrics)).await;
     let arrivals = listen(&front);
     let mut collector = connect(&arrivals, WRITER).await;
+    serving(&front, 1).await;
+    assert_eq!(metrics.gauge(table::INGEST_CONNECTIONS), 1);
     let first = collector.client.head(b"/a").unwrap();
     collector.flush().await;
     assert_eq!(
@@ -1069,11 +1085,29 @@ async fn a_revocation_reaches_an_open_connection() {
         })
     );
     assert_eq!(collector.event().await, Some(Event::End(Reason::Done)));
+    serving(&front, 0).await;
+    assert_eq!(metrics.gauge(table::INGEST_CONNECTIONS), 0);
+    assert_eq!(metrics.counter(table::INGEST_REQUESTS), 2);
+    assert_eq!(failures(&metrics), [0, 1, 0, 0]);
+    assert_eq!(metrics.gauge(table::INGEST_IN_FLIGHT), 0);
+}
+
+/// Returns the requests the front counted as failed, by reason: busy,
+/// denied, unavailable and unanswered.
+fn failures(metrics: &MemoryMetrics) -> [u64; 4] {
+    [
+        IngestFailure::Busy,
+        IngestFailure::Denied,
+        IngestFailure::Unavailable,
+        IngestFailure::Unanswered,
+    ]
+    .map(|reason| metrics.counter(table::INGEST_REQUESTS_FAILED.at(reason)))
 }
 
 #[compio::test]
 async fn a_topic_being_archived_is_answered_unavailable_until_the_archiving_ends() {
-    let (front, mut registry, _running) = front().await;
+    let metrics = Rc::new(MemoryMetrics::new());
+    let (front, mut registry, _running) = front_recording(CONFIG, Rc::clone(&metrics)).await;
     let arrivals = listen(&front);
     let mut collector = connect(&arrivals, WRITER).await;
     registry
@@ -1103,6 +1137,8 @@ async fn a_topic_being_archived_is_answered_unavailable_until_the_archiving_ends
             answer: Ok(None)
         })
     );
+    assert_eq!(metrics.counter(table::INGEST_REQUESTS), 2);
+    assert_eq!(failures(&metrics), [0, 0, 1, 0]);
 }
 
 #[compio::test]
@@ -1258,7 +1294,8 @@ fn a_budget_too_small_for_two_windows_of_the_largest_requests_is_refused() {
                 acl,
                 client,
                 std::rc::Rc::new(taipe_wire::OsRandom),
-                std::rc::Rc::new(taipe_core::clock::SystemClock)
+                std::rc::Rc::new(taipe_core::clock::SystemClock),
+                std::rc::Rc::new(MemoryMetrics::new()),
             ),
             Err(taipe_roles::ingest::front::ConfigError::BudgetTooSmall)
         ));
@@ -1482,6 +1519,7 @@ async fn stalled_front(config: Config) -> Rc<Front> {
             client,
             std::rc::Rc::new(taipe_wire::OsRandom),
             std::rc::Rc::new(taipe_core::clock::SystemClock),
+            std::rc::Rc::new(MemoryMetrics::new()),
         )
         .unwrap(),
     )
@@ -1629,6 +1667,7 @@ async fn front_holding(
         client,
         std::rc::Rc::new(taipe_wire::OsRandom),
         std::rc::Rc::new(taipe_core::clock::SystemClock),
+        std::rc::Rc::new(MemoryMetrics::new()),
     )
     .unwrap();
     (Rc::new(front), Running { served, driver })
@@ -1918,6 +1957,7 @@ async fn a_hello_whose_ticket_its_acl_server_fails_to_answer_gets_no_reply() {
             worker,
             std::rc::Rc::new(taipe_wire::OsRandom),
             std::rc::Rc::new(taipe_core::clock::SystemClock),
+            std::rc::Rc::new(MemoryMetrics::new()),
         )
         .unwrap(),
     );
@@ -2658,6 +2698,7 @@ async fn requests_read_after_one_the_acl_server_refuses_are_not_sent_to_the_work
             client,
             std::rc::Rc::new(taipe_wire::OsRandom),
             std::rc::Rc::new(taipe_core::clock::SystemClock),
+            std::rc::Rc::new(MemoryMetrics::new()),
         )
         .unwrap(),
     );
@@ -2784,6 +2825,7 @@ async fn unhelpful_front(unhelpful: Unhelpful, registry: &MemoryRegistry) -> (Rc
         client,
         std::rc::Rc::new(taipe_wire::OsRandom),
         std::rc::Rc::new(taipe_core::clock::SystemClock),
+        std::rc::Rc::new(MemoryMetrics::new()),
     )
     .unwrap();
     (Rc::new(front), running)
@@ -2992,6 +3034,7 @@ async fn a_request_vouched_for_after_its_workers_own_denial_is_not_run_and_goes_
             client,
             std::rc::Rc::new(taipe_wire::OsRandom),
             std::rc::Rc::new(taipe_core::clock::SystemClock),
+            std::rc::Rc::new(MemoryMetrics::new()),
         )
         .unwrap(),
     );

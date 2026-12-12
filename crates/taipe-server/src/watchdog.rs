@@ -826,7 +826,8 @@ mod tests {
             Parsers::new(1, 1 << 20).with(Harness::from("lines"), Box::new(Lines)),
             ReadLimit::entries(1),
         );
-        let mut scheduler = Scheduler::new(indexer, Box::new(SystemClock));
+        let metrics = taipe_metrics::MemoryMetrics::new();
+        let mut scheduler = Scheduler::new(indexer, Box::new(SystemClock), &metrics);
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             scheduler.discover(topics);
             while scheduler.round(topics, &Crashing(&watched)).worked {}

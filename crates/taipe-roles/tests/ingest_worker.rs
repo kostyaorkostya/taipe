@@ -20,6 +20,7 @@ use taipe_core::clock::SystemClock;
 use taipe_core::index::Timestamp;
 use taipe_core::registry::{Change, MemoryRegistry, Operation, OperationId, RegistryWrite};
 use taipe_ipc::{Client, IncarnationId};
+use taipe_metrics::{MemoryMetrics, MetricsRead, Unit, table};
 use taipe_redact::Rule;
 use taipe_roles::Unchecked;
 use taipe_roles::ingest::Channels;
@@ -101,6 +102,9 @@ const CONNECTION: ConnectionId = ConnectionId([2; ConnectionId::LEN]);
 static KEYS: LazyLock<WorkerKeys> =
     LazyLock::new(|| WorkerKeys::new(voucher_key(), connection_key_root()));
 
+/// Where the worker records what no test reads back.
+static METRICS: LazyLock<MemoryMetrics> = LazyLock::new(MemoryMetrics::new);
+
 /// The worker as it serves its front, with the tests' keys and ceiling.
 trait Checked<'a> {
     fn checked(&mut self) -> Serving<'_, 'a>;
@@ -108,7 +112,7 @@ trait Checked<'a> {
 
 impl<'a> Checked<'a> for Worker<'a> {
     fn checked(&mut self) -> Serving<'_, 'a> {
-        self.serving(&KEYS, CEILING, &taipe_core::clock::SystemClock)
+        self.serving(&KEYS, CEILING, &taipe_core::clock::SystemClock, &*METRICS)
     }
 }
 
@@ -372,6 +376,75 @@ fn appends_continue_the_head_they_report() {
     assert_eq!((second.seq, second.end), (3, 14));
 }
 
+/// The system's monotonic clock, moved on by [`Stepped::STEP`] each time it
+/// is read.
+struct Stepped(std::cell::Cell<taipe_core::clock::Instant>);
+
+impl Stepped {
+    const STEP: Duration = Duration::from_millis(3);
+
+    fn new() -> Self {
+        Self(std::cell::Cell::new(SystemClock.now()))
+    }
+}
+
+impl taipe_core::clock::Clock for Stepped {
+    fn now(&self) -> taipe_core::clock::Instant {
+        let now = self.0.get() + Self::STEP;
+        self.0.set(now);
+        now
+    }
+
+    fn wall(&self) -> jiff::Timestamp {
+        SystemClock.wall()
+    }
+}
+
+#[test]
+fn an_append_the_log_commits_moves_the_append_counters_by_what_it_added() {
+    let mut logs = memory(&[TOPIC]);
+    let mut registry = MemoryRegistry::new().reader();
+    let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
+    let (clock, metrics) = (Stepped::new(), MemoryMetrics::new());
+    let stream = stream("a.jsonl");
+    let sent = after(log::Head::empty(0), &["one TOKENABCDEFGH\n", "two\n"]);
+    let mut serve = |sent: &log::Append| {
+        worker
+            .serving(&KEYS, CEILING, &clock, &metrics)
+            .append(append(TOPIC, &stream, sent))
+    };
+    let head = committed(serve(&sent));
+    assert_eq!(
+        appended(serve(&sent)),
+        Said::Appended(Appended::Duplicate(head))
+    );
+    let mut stale = after(head, &["three\n"]);
+    stale.start += 1;
+    assert_eq!(
+        appended(serve(&stale)),
+        Said::Appended(Appended::Conflict(head))
+    );
+    committed(serve(&after(head, &[])));
+    drop(worker);
+
+    let stored = entries(&logs, TOPIC);
+    assert_eq!(
+        stored[0].kept,
+        Kept::Whole(Bytes::from_static(b"one [RDCTD]\n"))
+    );
+    let counted = [
+        table::APPENDS,
+        table::ENTRIES,
+        table::LINE_BYTES,
+        table::STORED_BYTES,
+    ]
+    .map(|counter| metrics.counter(counter));
+    assert_eq!(counted, [2, 2, 18 + 4, 12 + 4]);
+    let timed = metrics.histogram(table::COMMIT_DURATION);
+    assert_eq!(timed.buckets.iter().sum::<u64>() + timed.above, 2);
+    assert_eq!(timed.sum, 2 * Unit::micros(Stepped::STEP));
+}
+
 #[test]
 fn an_append_stores_its_stream_at_the_wall_clocks_time() {
     let mut logs = memory(&[TOPIC]);
@@ -380,23 +453,27 @@ fn an_append_stores_its_stream_at_the_wall_clocks_time() {
     let stream = stream("a.jsonl");
     let wall = Wall::at(Timestamp(1_800_000_000_000));
 
-    let first = committed(worker.serving(&KEYS, CEILING, &wall).append(append(
-        TOPIC,
-        &stream,
-        &after(log::Head::empty(0), &["one\n"]),
-    )));
+    let first = committed(
+        worker
+            .serving(&KEYS, CEILING, &wall, &*METRICS)
+            .append(append(
+                TOPIC,
+                &stream,
+                &after(log::Head::empty(0), &["one\n"]),
+            )),
+    );
     wall.set(Timestamp(1_800_000_000_007));
     let sent = after(first, &["two\n"]);
     committed(
         worker
-            .serving(&KEYS, CEILING, &wall)
+            .serving(&KEYS, CEILING, &wall, &*METRICS)
             .append(append(TOPIC, &stream, &sent)),
     );
     wall.set(Timestamp(1_900_000_000_000));
     assert_eq!(
         appended(
             worker
-                .serving(&KEYS, CEILING, &wall)
+                .serving(&KEYS, CEILING, &wall, &*METRICS)
                 .append(append(TOPIC, &stream, &sent))
         ),
         Said::Appended(Appended::Duplicate(first.extended(&sent.lines)))
@@ -924,6 +1001,7 @@ fn start(topics: &'static [TopicId]) -> (UnixStream, Served) {
                 INCARNATION,
                 MAX_FRAME,
                 &SystemClock,
+                &*METRICS,
             )
             .map(drop)
             .map_err(|failed| failed.error);
@@ -1265,7 +1343,7 @@ fn a_worker_ticks_only_when_its_sync_is_due_while_an_unarchiving_is_in_progress(
     assert_eq!(worker.next_tick(later(1400)), Duration::ZERO);
     assert_eq!(
         taipe_ipc::Tick::next_tick(
-            &worker.serving(&KEYS, 1, &taipe_core::clock::SystemClock),
+            &worker.serving(&KEYS, 1, &taipe_core::clock::SystemClock, &*METRICS),
             later(400)
         ),
         Some(Duration::from_millis(600))
@@ -1293,6 +1371,7 @@ fn a_served_worker_fails_with_its_channel() {
                 INCARNATION,
                 max_frame,
                 &SystemClock,
+                &*METRICS,
             )
     };
     let hello = hello(b"backup");
@@ -1352,6 +1431,7 @@ fn a_worker_serving_the_backup_server_names_its_channel_when_it_ends_or_fails() 
                     INCARNATION,
                     MAX_FRAME,
                     &SystemClock,
+                    &*METRICS,
                 );
             done.send(ended).unwrap();
             drop(front);
@@ -1397,6 +1477,7 @@ async fn a_served_worker_syncs_while_no_request_arrives() {
                 INCARNATION,
                 MAX_FRAME,
                 &SystemClock,
+                &*METRICS,
             )
             .map(drop)
             .map_err(|failed| failed.error);
@@ -2012,7 +2093,7 @@ fn the_worker_refuses_an_append_past_its_own_line_ceiling() {
     );
     let log = Log::start();
     let appended = worker
-        .serving(&KEYS, 259, &taipe_core::clock::SystemClock)
+        .serving(&KEYS, 259, &taipe_core::clock::SystemClock, &*METRICS)
         .append(request);
     let logged = log.take();
     assert_eq!(appended.said, Said::Unchecked(Unchecked::Rejected));

@@ -1856,6 +1856,7 @@ mod tests {
             answering_nothing().await,
             std::rc::Rc::new(taipe_wire::OsRandom),
             std::rc::Rc::new(taipe_core::clock::SystemClock),
+            std::rc::Rc::new(taipe_metrics::MemoryMetrics::new()),
         )
         .unwrap();
         let handshaken = handshaken(config.limits());

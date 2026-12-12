@@ -23,7 +23,7 @@ use taipe_core::log::StorageError;
 use taipe_ipc::{CANCEL_SLOTS, Cancels, IncarnationId, PollClient, Stream};
 use taipe_log::report_failure;
 use taipe_metrics::table::TABLE;
-use taipe_metrics::{BuildInfo, MetricsPage, MetricsRead, ReadOnlyPage};
+use taipe_metrics::{BuildInfo, MetricsPage, MetricsRead, MetricsWrite, ReadOnlyPage};
 use taipe_roles::Mode;
 use taipe_roles::indexer::Suspect;
 use taipe_roles::ingest::{self, backup::Backup};
@@ -265,11 +265,13 @@ impl Child {
             Process::Indexer => {
                 let page = Page::map(self.fds.take_file(fds::HEARTBEAT)?)?;
                 let stopped = self.watch_stop(|| {})?;
+                let metrics: Arc<dyn MetricsWrite + Send + Sync> = Arc::new(self.metrics);
                 crate::indexer(
                     &self.config.into_indexer(),
                     &Watched::new(page),
                     &|| stopped.load(Ordering::Relaxed),
                     Arc::new(SystemClock),
+                    &metrics,
                 )?;
                 Ok(())
             }
@@ -342,6 +344,7 @@ impl Child {
         if self.mode == Mode::Restore {
             let mut backup = self.fds.take_stream(fds::BACKUP)?;
             let backup_frame = self.config.backup_frame();
+            let metrics: Arc<dyn MetricsWrite + Send + Sync> = Arc::new(self.metrics);
             crate::ingest_restoring(
                 self.config.into_ingest_worker(),
                 &mut backup,
@@ -349,6 +352,7 @@ impl Child {
                 backup_frame,
                 &SystemClock,
                 Arc::new(SystemClock),
+                &metrics,
             )?;
             return Ok(());
         }
@@ -365,6 +369,7 @@ impl Child {
                 .as_mut()
                 .map(|backup| (backup as &mut dyn Stream, self.config.backup_frame())),
         };
+        let metrics: Arc<dyn MetricsWrite + Send + Sync> = Arc::new(self.metrics);
         crate::ingest(
             self.config.into_ingest_worker(),
             channels,
@@ -373,6 +378,7 @@ impl Child {
             frame,
             &SystemClock,
             Arc::new(SystemClock),
+            &metrics,
         )?;
         Ok(())
     }
@@ -488,6 +494,7 @@ impl Child {
         if self.process == Process::IngestFront {
             let worker = self.fds.take_stream(fds::WORKER)?;
             let frame = self.config.ingest_frame();
+            let metrics: Rc<dyn MetricsWrite> = Rc::new(self.metrics);
             runtime.block_on(async {
                 let channels = IngestFrontChannels {
                     worker: compio::net::UnixStream::from_std(worker)?,
@@ -505,6 +512,7 @@ impl Child {
                     stopped,
                     Rc::new(OsRandom),
                     Rc::new(SystemClock),
+                    metrics,
                 )
                 .await?;
                 Ok(())

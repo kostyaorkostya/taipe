@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+
 use std::fs;
 use std::io::{Read, Write};
 use std::net::Ipv4Addr;
@@ -11,6 +12,7 @@ use std::thread;
 use std::time::Duration;
 use taipe_core::clock::Clock as _;
 use taipe_core::clock::Instant;
+use taipe_metrics::MetricsRead as _;
 
 use compio::BufResult;
 use compio::io::{AsyncRead, AsyncWriteExt};
@@ -77,6 +79,11 @@ fn lines(log: &mut dyn log::LogWrite, path: &str, lines: &[&str]) {
     push(log, &stream(1, path), "lines", &lines);
 }
 
+/// Metrics no test reads back.
+fn unread_metrics() -> Arc<dyn taipe_metrics::MetricsWrite + Send + Sync> {
+    Arc::new(taipe_metrics::MemoryMetrics::new())
+}
+
 fn lines_indexer() -> Indexer {
     Indexer::new(
         Parsers::new(1, 1 << 20).with(Harness::from("lines"), Box::new(Lines)),
@@ -119,6 +126,7 @@ fn ingest_on(
         MAX_FRAME,
         &SystemClock,
         Arc::new(SystemClock),
+        &unread_metrics(),
     )
 }
 
@@ -530,6 +538,7 @@ fn ingest_gives_the_backup_server_its_share_of_the_worker_while_both_wait() {
             MAX_FRAME,
             &clock,
             Arc::new(SystemClock),
+            &unread_metrics(),
         )
     });
 
@@ -673,6 +682,7 @@ fn the_restoring_ingest_worker_waits_for_its_next_tick() {
             MAX_FRAME,
             &clock,
             Arc::new(SystemClock),
+            &unread_metrics(),
         )
     });
     thread::sleep(Duration::from_millis(300));
@@ -720,6 +730,7 @@ async fn the_restoring_ingest_worker_answers_the_backup_server_by_the_registry_a
                 MAX_FRAME,
                 &SystemClock,
                 Arc::new(SystemClock),
+                &unread_metrics(),
             )
         });
         let (backup, driver) =
@@ -923,7 +934,7 @@ fn query_channels(n: usize) -> (Vec<(UnixStream, Cancels)>, Vec<(net::UnixStream
 }
 
 /// Runs rounds until no topic has work.
-fn settle(scheduler: &mut Scheduler, topics: &mut SqliteIndexes) {
+fn settle(scheduler: &mut Scheduler<'_>, topics: &mut SqliteIndexes) {
     assert!(scheduler.discover(topics).failed.is_empty());
     loop {
         let Round { worked, failed, .. } = scheduler.round(topics, &Unwatched);
@@ -941,7 +952,12 @@ fn sqlite_indexes_are_built_and_follow_their_logs() {
     let log = logs.create(TOPIC).unwrap();
     lines(log, "a", &["first line"]);
     let mut topics = SqliteIndexes::new(data.path(), 1 << 20);
-    let mut scheduler = Scheduler::new(lines_indexer(), Box::new(taipe_core::clock::SystemClock));
+    let metrics = taipe_metrics::MemoryMetrics::new();
+    let mut scheduler = Scheduler::new(
+        lines_indexer(),
+        Box::new(taipe_core::clock::SystemClock),
+        &metrics,
+    );
 
     settle(&mut scheduler, &mut topics);
     assert!(!scheduler.round(&mut topics, &Unwatched).worked);
@@ -961,7 +977,12 @@ fn sqlite_indexes_go_once_their_logs_are_removed() {
     lines(logs.create(TOPIC).unwrap(), "a", &["first line"]);
     lines(logs.create(OTHER).unwrap(), "a", &["other line"]);
     let mut topics = SqliteIndexes::new(data.path(), 1 << 20);
-    let mut scheduler = Scheduler::new(lines_indexer(), Box::new(taipe_core::clock::SystemClock));
+    let metrics = taipe_metrics::MemoryMetrics::new();
+    let mut scheduler = Scheduler::new(
+        lines_indexer(),
+        Box::new(taipe_core::clock::SystemClock),
+        &metrics,
+    );
     settle(&mut scheduler, &mut topics);
     assert!(index_path(data.path(), TOPIC).is_file());
 
@@ -1010,15 +1031,25 @@ fn an_index_removal_cut_short_is_finished_by_the_next_discovery() {
     let mut logs = SqliteLogs::new(data.path());
     lines(logs.create(TOPIC).unwrap(), "a", &["line"]);
     let mut topics = SqliteIndexes::new(data.path(), 1 << 20);
-    let mut scheduler = Scheduler::new(lines_indexer(), Box::new(taipe_core::clock::SystemClock));
+    let metrics = taipe_metrics::MemoryMetrics::new();
+    let mut scheduler = Scheduler::new(
+        lines_indexer(),
+        Box::new(taipe_core::clock::SystemClock),
+        &metrics,
+    );
     settle(&mut scheduler, &mut topics);
     drop(topics);
     log::Logs::remove(&mut logs, TOPIC).unwrap();
     let staged = interrupt_removal(&index_path(data.path(), TOPIC));
 
     let mut topics = SqliteIndexes::new(data.path(), 1 << 20);
-    let round = Scheduler::new(lines_indexer(), Box::new(taipe_core::clock::SystemClock))
-        .discover(&mut topics);
+    let metrics = taipe_metrics::MemoryMetrics::new();
+    let round = Scheduler::new(
+        lines_indexer(),
+        Box::new(taipe_core::clock::SystemClock),
+        &metrics,
+    )
+    .discover(&mut topics);
     assert_eq!(round.removed, [TOPIC]);
     assert!(!staged.exists());
 }
@@ -1038,24 +1069,37 @@ fn the_indexer_indexes_claude_code_transcripts_until_stopped() {
     );
     let config = IndexerConfig {
         data: data.path().to_owned(),
-        checkpoints: Checkpoints::default(),
+        checkpoints: Checkpoints {
+            every: Duration::from_millis(1),
+            ..Checkpoints::default()
+        },
         indexer: taipe_roles::indexer::Config {
             poll: Duration::from_millis(1),
             ..taipe_roles::indexer::Config::default()
         },
         line_ceiling: 1 << 20,
     };
+    let metrics = Arc::new(taipe_metrics::MemoryMetrics::new());
+    let checkpointed = || {
+        let timed = metrics.histogram(taipe_metrics::table::CHECKPOINT_DURATION);
+        timed.buckets.iter().sum::<u64>() + timed.above > 0
+    };
     let checks = Cell::new(0);
+    let deadline = SystemClock.now() + WAIT;
     indexer(
         &config,
         &Unwatched,
         &|| {
             checks.set(checks.get() + 1);
-            checks.get() > 20
+            checks.get() > 20 && checkpointed() || SystemClock.now() > deadline
         },
         Arc::new(taipe_core::clock::SystemClock),
+        &(Arc::clone(&metrics) as Arc<dyn taipe_metrics::MetricsWrite + Send + Sync>),
     )
     .unwrap();
+    assert!(checkpointed());
+    assert_eq!(metrics.counter(taipe_metrics::table::INDEX_ENTRIES), 1);
+    assert_eq!(metrics.gauge(taipe_metrics::table::ENTRIES_BEHIND), 0);
 
     let index = SqliteIndexReader::open(index_path(data.path(), TOPIC), 1 << 20).unwrap();
     let page = index
@@ -1875,6 +1919,7 @@ async fn a_collector_appends_through_the_assembled_ingest_server() {
         },
         std::rc::Rc::new(taipe_wire::OsRandom),
         std::rc::Rc::new(taipe_core::clock::SystemClock),
+        std::rc::Rc::new(taipe_metrics::MemoryMetrics::new()),
     ));
 
     arrivals.listening().await;
@@ -2209,6 +2254,7 @@ async fn front_beside(
             stop,
             std::rc::Rc::new(taipe_wire::OsRandom),
             std::rc::Rc::new(taipe_core::clock::SystemClock),
+            std::rc::Rc::new(taipe_metrics::MemoryMetrics::new()),
         )
         .await;
         joined(worker).await.unwrap();
