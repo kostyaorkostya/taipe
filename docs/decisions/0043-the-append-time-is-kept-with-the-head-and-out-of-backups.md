@@ -22,7 +22,7 @@ holds, and [operations.md](../operations.md#status) what `status` prints.
 ## Consequences
 
 - Every stream a restore or an unarchive stores shows the time of that
-  store until an append follows.
+  store until an append stores into the stream.
 - The time is the wall clock's, which can step back: a later store can
   record an earlier time, and an identity's last append is the newest of
   its streams' times, not that of its latest store.
