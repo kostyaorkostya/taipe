@@ -24,6 +24,7 @@ needs_cgroup = pytest.mark.skipif(
 def scratch() -> Iterator[Path]:
     with tempfile.TemporaryDirectory(prefix="taipe-perf-test-") as path:
         yield Path(path)
+        Harness.kill_all()
 
 
 def given(scratch: Path, cgroup: Path) -> dict[str, Path]:
@@ -49,6 +50,7 @@ def hold(scratch: Path) -> Iterator[Callable[..., Fifos]]:
         return made[-1]
 
     yield fifos
+    Harness.kill_all()
     for each in made:
         each.close()
 

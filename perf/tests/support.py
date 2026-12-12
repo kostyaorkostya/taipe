@@ -6,6 +6,7 @@ import signal
 import subprocess
 import sys
 from pathlib import Path
+from typing import ClassVar
 
 WITHIN = 240
 OUTPUT = 64 << 10
@@ -141,7 +142,9 @@ class Fifos:
 
 
 class Harness:
-    """The perf harness run as a process of its own."""
+    """The perf harness run as a process of its own. `kill_all` kills every one started."""
+
+    started: ClassVar[list["Harness"]] = []
 
     def __init__(
         self,
@@ -164,6 +167,14 @@ class Harness:
                 stderr=stderr,
                 env={**os.environ, **(env or {})},
             )
+        Harness.started.append(self)
+
+    @classmethod
+    def kill_all(cls) -> None:
+        while cls.started:
+            process = cls.started.pop().process
+            process.kill()
+            process.wait(WITHIN)
 
     def finish(self) -> tuple[int, str]:
         try:
