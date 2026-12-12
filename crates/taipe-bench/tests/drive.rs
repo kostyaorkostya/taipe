@@ -900,6 +900,101 @@ fn a_refused_request_is_recorded_with_its_reason_and_not_sent_again() {
     }
 }
 
+/// The system's clock moved ahead by the nanoseconds in `by`.
+struct Shifted {
+    by: AtomicU64,
+}
+
+impl Shifted {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            by: AtomicU64::new(0),
+        })
+    }
+
+    fn shift(&self, by: Duration) {
+        self.by
+            .fetch_add(u64::try_from(by.as_nanos()).unwrap(), Ordering::SeqCst);
+    }
+}
+
+impl Clock for Shifted {
+    fn now(&self) -> Instant {
+        SystemClock.now() + Duration::from_nanos(self.by.load(Ordering::SeqCst))
+    }
+
+    fn wall(&self) -> jiff::Timestamp {
+        SystemClock.wall()
+    }
+}
+
+#[test]
+fn a_hello_the_server_never_answers_is_recorded_as_closed() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let driver = fake_driver(listener.local_addr().unwrap(), 1, Arc::new(SystemClock));
+    let silent = |mut stream: TcpStream| {
+        let mut chunk = [0; 4096];
+        while stream.read(&mut chunk).is_ok_and(|read| read > 0) {}
+    };
+    let plan = [planned(0.0, 4, Mode::Fresh)];
+    let (records, connections) = while_serving(&listener, silent, || {
+        drive(&driver, &plan, &fake_searches())
+    });
+    assert_eq!(connections, 1);
+    assert_eq!(records.len(), 1, "{records:#?}");
+    let record = &records[0];
+    assert_eq!(record["outcome"], "closed", "{record}");
+    assert_eq!(record["connected"], Value::Null, "{record}");
+    assert_eq!(
+        record["error"], "the server did not answer the hello in time",
+        "{record}"
+    );
+}
+
+/// The listener moves the driver's clock a second ahead between reading
+/// the hello and replying, well inside the driver's ten seconds for the
+/// handshake, so that the handshake takes a second by that clock.
+#[test]
+fn connected_is_when_the_handshake_was_done() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let clock = Shifted::new();
+    let driver = fake_driver(
+        listener.local_addr().unwrap(),
+        1,
+        Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>,
+    );
+    let slow = |mut stream: TcpStream| {
+        let answer = testing::hello(&mut stream, &fake_key()).unwrap();
+        clock.shift(Duration::from_secs(1));
+        let mut front = testing::Server::accept(stream, answer);
+        let Some(Request::Search { reply, .. }) = front.request() else {
+            panic!("no search");
+        };
+        let page = Page {
+            hits: Vec::new(),
+            next: None,
+        };
+        reply.search(&mut front.queries, Ok(page));
+        front.flush().unwrap();
+        front.drain();
+    };
+    let plan = [planned(0.0, 4, Mode::Fresh), planned(0.0, 4, Mode::Pooled)];
+    let (records, connections) =
+        while_serving(&listener, slow, || drive(&driver, &plan, &fake_searches()));
+    assert_eq!(connections, 2);
+    assert_eq!(records.len(), 2, "{records:#?}");
+    for record in &records {
+        assert_eq!(record["outcome"], "answered", "{record}");
+        let (sent, connected, answered) = (
+            seconds(record, "sent"),
+            seconds(record, "connected"),
+            seconds(record, "answered"),
+        );
+        assert!(connected - sent >= 1.0, "{record}");
+        assert!(answered >= connected, "{record}");
+    }
+}
+
 #[test]
 fn a_connection_closed_in_the_handshake_is_its_own_outcome() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1089,24 +1184,8 @@ fn a_pooled_request_on_a_connection_ended_as_expired_is_not_sent_again() {
 /// driver must not have closed the first by then.
 #[test]
 fn a_pooled_connection_near_the_end_of_its_lifetime_is_replaced_without_waiting_for_its_end() {
-    struct Shifted {
-        by: AtomicU64,
-    }
-
-    impl Clock for Shifted {
-        fn now(&self) -> Instant {
-            SystemClock.now() + Duration::from_nanos(self.by.load(Ordering::SeqCst))
-        }
-
-        fn wall(&self) -> jiff::Timestamp {
-            SystemClock.wall()
-        }
-    }
-
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let clock = Arc::new(Shifted {
-        by: AtomicU64::new(0),
-    });
+    let clock = Shifted::new();
     let driver = fake_driver(
         listener.local_addr().unwrap(),
         1,
