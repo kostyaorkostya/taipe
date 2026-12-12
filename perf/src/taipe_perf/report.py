@@ -881,7 +881,8 @@ class Show:
                 f"CPU throttled in {cls.number(limits['throttled_periods'])} periods, for "
                 f"{cls.number(limits['throttled_seconds'])}"
             ),
-            "memory events: " + (", ".join(events) if events else "none"),
+            "memory events, the server's counting its processes': "
+            + (", ".join(events) if events else "none"),
         ]
 
     @classmethod
@@ -1020,7 +1021,7 @@ class Text:
             return ["  not measured"]
         lines = [f"  {name} {Show.number(size)}" for name, size in disk["file_bytes"].items()]
         for name, tables in disk["tables"].items():
-            lines.append(f"  {name} by table:")
+            lines.append(f"  {name} by table, in the database's file, without what its WAL holds:")
             lines += [f"    {table} {Show.number(size)}" for table, size in tables.items()]
         return lines
 

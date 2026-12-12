@@ -283,7 +283,10 @@ def test_the_text_and_the_summary_tell_the_validity_the_intervals_and_the_limits
     assert "  ingest: 30 entries, 15/s; 3.0 kB of line bytes, 0.00 MB/s" in text
     assert "  index: 12 docs, 6/s; 1.2 kB of doc text bytes, 0.00 MB/s" in text
     assert "look at: the largest CPU share, ingest-worker; the most stall, ingest-worker" in text
-    assert "memory events: server high 2, indexer high 2" in text
+    assert (
+        "memory events, the server's counting its processes': server high 2, indexer high 2" in text
+    )
+    assert "  logs/log.db by table, in the database's file, without what its WAL holds:" in text
     assert "    entries 91.8 kB" in text
     for item in RunReport.NOT_CONTROLLED + RunReport.GENERATOR_GAPS:
         assert item in text
@@ -831,7 +834,10 @@ def test_the_summary_states_the_load_and_limits_and_the_text_the_clients(tmp_pat
         "0 requests as busy: the collector set the pace\n"
     ) in summary
     assert "- Limits: CPU throttled in 3 periods, for 0.080 s\n" in summary
-    assert "- Limits: memory events: server high 2, indexer high 2\n" in summary
+    assert (
+        "- Limits: memory events, the server's counting its processes': server high 2, indexer high 2\n"
+        in summary
+    )
     text = (run_dir / "report.txt").read_text().splitlines()
     [collector] = [line for line in text if line.startswith("  collector ")][:1]
     assert collector.split()[1:4] == ["1.900", "s", "0.95"]

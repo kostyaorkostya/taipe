@@ -242,7 +242,7 @@ and the ones after that a second apart.
 | `samples.jsonl` | a sample a line: `tick`, `time`, `wall`, the `tasks` running; in `server`, CPU time and throttling (`cpu.stat`), anonymous and kernel memory, file cache, current memory and peak memory, memory events and pressure stall totals of `server/server`, the cgroup the starter puts the server's limits on, and bytes read and written per device (`io.stat`) of `server`, the cgroup delegated to the server, which also holds the starter; in `processes`, for each cgroup below `server/server` and for the starter's, `server/supervisor`, which lies outside `server/server`, so outside the CPU and memory of the `server` record, CPU time, anonymous and kernel memory, memory events and pressure stall totals; the same in `clients` for the collector's and the driver's cgroups; and the size of each file of the data directory's trees `logs`, `indexes` and `control`. The peak is the peak since the last marker where that marker's `peak_reset` is true, else since the cgroup was made. `server`'s memory events count those of each process's own limit too. A last line, `after_stop`, has the sizes after the server stopped and in `tables` each database's tables and indexes by SQLite's `dbstat`: the pages of the database's file, without what its WAL holds, whose size is in the sizes beside them |
 | `metrics.jsonl` | a scrape of the metrics socket a line: `tick`, `time`, `wall`, `tasks`, and `metrics`, each metric's series as their labels and value, or `error` when the scrape failed |
 | `state.json` | `state`: `running`, `completed`, `stopped_early` or `failed`, with `error` for the last and `at_once` for a run stopped at once, and `marker`, the last marker recorded. The perf harness holds an `flock` on the run directory until it has written its last state: a run that says `running`, or has no `state.json`, while no perf harness holds that lock was cut off. |
-| `status.jsonl` | the `topic` records `taipe-server status` printed once the server stopped cleanly (its other records name the corpus's paths) |
+| `status.jsonl` | the `topic` records `taipe-server status` printed once the server stopped cleanly, each with the topic's id and name; its other records are left out, its `stream` records naming the corpus's paths |
 | `report.json`, `report.txt`, `summary.md` | the report |
 
 ## Report
@@ -263,10 +263,11 @@ The report covers each interval between two ticks that hold markers, and
 from the first sample or to the last where no marker is there. Of each:
 
 - for each of the server's processes, the starter included, and for the
-  collector and the driver: CPU seconds, cores used, its share of the CPU
-  the server's processes used, its highest anonymous and kernel memory
-  sampled, its time stalled on CPU, memory and I/O (pressure stall `some`),
-  and its memory events;
+  collector and the driver: CPU seconds, cores used, its highest anonymous
+  and kernel memory sampled, its time stalled on CPU, memory and I/O
+  (pressure stall `some`; none where the kernel gives no pressure file),
+  and its memory events; and for each of the server's processes alone, its
+  share of the CPU the server's processes used;
 - for the server: CPU seconds and cores against `resources.cpus`,
   throttling, its peak memory and whether that peak was reset at the
   interval's start, the highest file cache sampled, stalls; entries and
@@ -279,8 +280,9 @@ from the first sample or to the last where no marker is there. Of each:
   one stalled longest.
 
 A run's last interval is partial unless the run completed. After the
-intervals come the sizes of each database and of its tables once the
-server stopped, and what the numbers do not control.
+intervals come the sizes of each database once the server stopped, and of
+its tables in the database's file, without what its WAL holds, whose size
+is beside them; and what the numbers do not control.
 
 Validity: a run is invalid when one check fails. A check that cannot be
 made is listed as not made, which does not make the run invalid. An event
@@ -299,5 +301,5 @@ is one of the reports in `server.jsonl` or `collector.jsonl`.
 It also states, for the backfill, the collector's cores and the ingest
 front's busy refusals while it ran, and that the collector set the pace
 when it used at least 0.9 of a core with no refusal; and, over the whole
-run, the server's CPU throttling and the memory events of the server and
-of each process.
+run, the server's CPU throttling and the memory events of the server,
+which count those of its processes, and of each process.
