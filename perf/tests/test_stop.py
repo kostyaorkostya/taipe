@@ -157,3 +157,14 @@ def test_a_run_whose_perf_harness_was_killed_reads_as_cut_off(scratch: Path, cgr
     harness.finish()
     assert RunDirectory.state_of(harness.run_dir)["state"] == "cut_off"
     Cgroup(cgroup).remove_children()
+
+
+@needs_cgroup
+def test_a_server_that_stops_with_a_failure_ends_the_run_invalid(
+    scratch: Path, cgroup: Path
+) -> None:
+    harness = Harness(scratch, given(scratch, cgroup), env={"FAKE_STOP_EXIT": "3"})
+    code, said = harness.finish()
+    assert code == Exit.INVALID, said
+    assert harness.state() == {"state": "failed", "error": "the server stopped with 3"}
+    assert not data_directories(scratch)

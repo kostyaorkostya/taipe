@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -13,6 +14,7 @@ from support import script
 
 from taipe_perf.cgroup import Cgroup
 from taipe_perf.exit import Exit
+from taipe_perf.machine import Mount
 
 CGROUP = os.environ.get("TAIPE_PERF_CGROUP")
 BINARIES = os.environ.get("TAIPE_PERF_BINARIES")
@@ -129,6 +131,16 @@ def test_a_run_starts_the_server_in_its_cgroup_and_stops_it_cleanly(
     data = Path(manifest["data"]["path"])
     assert data.parent == scratch
     assert not data.exists()
+    mount = Mount.of(scratch, Path("/proc/self/mountinfo").read_text())
+    assert manifest["data"] | {"path": None} == {
+        "path": None,
+        "filesystem": mount.filesystem,
+        "device": mount.device,
+    }
+    assert manifest["machine"]["cores"] == os.cpu_count()
+    assert manifest["machine"]["memory"] > 0
+    [taken] = re.findall(r"the server's data takes (\d+) bytes on disk", said)
+    assert int(taken) > 0
     assert f"under {data}, removed after the run" in said
 
 
@@ -149,10 +161,20 @@ def test_a_kept_data_directory_holds_the_topic_and_identities_registered(
     assert (topic["name"], topic["state"]) == ("perf", "live")
     identities = {r["name"]: r["write_topic"] for r in records if r["kind"] == "identity"}
     assert identities == {"collector": topic["id"], "driver": None}
+    issued = {}
     for name in ("collector", "driver"):
         credential = data / f"{name}.credential"
         assert stat.S_IMODE(credential.stat().st_mode) == 0o600
-        assert json.loads(credential.read_text())["identity"]["name"] == name
+        issued[name] = json.loads(credential.read_text())["identity"]
+        assert issued[name]["name"] == name
+    assert (issued["collector"]["write_topic_name"], issued["collector"]["allowances"]) == (
+        "perf",
+        [],
+    )
+    assert issued["driver"]["write_topic"] is None
+    assert [(a["topic_name"], a["capabilities"]) for a in issued["driver"]["allowances"]] == [
+        ("perf", {"read": True, "search": True})
+    ]
 
 
 def test_a_server_that_fails_to_start_ends_the_run_invalid_and_leaves_nothing(

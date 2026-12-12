@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -185,3 +186,20 @@ def test_a_finished_run_reads_as_it_ended(tmp_path: Path) -> None:
     run_dir.write_state(State.COMPLETED)
     run_dir.release()
     assert RunDirectory.state_of(run_dir.path)["state"] == "completed"
+
+
+def test_the_machine_is_probed_from_the_proc_it_is_given(tmp_path: Path) -> None:
+    (tmp_path / "cpuinfo").write_text("processor\t: 0\nmodel name\t: Probed CPU\n")
+    (tmp_path / "meminfo").write_text("MemTotal:       2048 kB\n")
+    machine = Machine.probe(tmp_path)
+    assert (machine.cpu_model, machine.memory) == ("Probed CPU", 2048 * 1024)
+    assert machine.cores == os.cpu_count()
+
+
+def test_disk_use_counts_the_blocks_files_take_not_their_sizes(tmp_path: Path) -> None:
+    (tmp_path / "tree").mkdir()
+    (tmp_path / "tree" / "dense").write_bytes(b"x" * (64 << 10))
+    with open(tmp_path / "tree" / "sparse", "wb") as sparse:
+        sparse.truncate(1 << 30)
+    used = Run.disk_use(tmp_path / "tree")
+    assert 64 << 10 <= used < 1 << 20
