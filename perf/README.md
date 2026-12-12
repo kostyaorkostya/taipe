@@ -193,8 +193,8 @@ arrives after that, until the disk use is measured after the stop, has the
 run stopped as in step 7, after a marker if it comes during step 6, and the
 run ends `stopped_early`, unless it fails first, as when it makes no
 progress. One that arrives later leaves the run as it ends.
-Each signal is counted as it arrives, two of the same signal during one
-SQLite statement included, and the perf harness says when it took the
+Each signal is counted, but for the merges below, two of the same signal
+during one SQLite statement included, and the perf harness says when it took the
 first, and when a second stops the run at once. A second one from the
 server's start (step 4) until the disk use is measured, or two that came
 before the server's start, stop the run at once: the processes in the
