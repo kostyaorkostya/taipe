@@ -242,7 +242,8 @@ pub trait LogRead {
         limit: usize,
     ) -> Result<Vec<(StreamId, Timestamp)>, StorageError>;
 
-    /// Returns each identity with a stream in the log, in order, with how
+    /// Returns each identity with a stream in the log, in [`IdentityId`]'s
+    /// order, with how
     /// many it has and the newest of their append times.
     fn identities(&self) -> Result<Vec<IdentityStreams>, StorageError>;
 
