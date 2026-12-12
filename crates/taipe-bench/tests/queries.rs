@@ -35,9 +35,14 @@ fn seed(seed: u64) -> NonZeroU64 {
 /// Logs and indexes `lines` lines of the synthetic corpus of seed 1 under
 /// `dir`, and returns the index's path.
 fn synthetic(dir: &Path, lines: usize) -> PathBuf {
+    indexed(dir, &Corpus::synthetic(lines, seed(1)))
+}
+
+/// Logs and indexes `corpus` under `dir`, and returns the index's path.
+fn indexed(dir: &Path, corpus: &Corpus) -> PathBuf {
     let log = dir.join("topic.sqlite");
     let index = dir.join("topic.index.sqlite");
-    Corpus::synthetic(lines, seed(1)).load(&mut SqliteLog::create(&log, TOPIC).unwrap());
+    corpus.load(&mut SqliteLog::create(&log, TOPIC).unwrap());
     let reader = SqliteReader::open(&log).unwrap();
     let mut writer = SqliteIndex::open(&index, CEILING).unwrap();
     let parsers = taipe_parsers::parsers(CEILING);
@@ -315,6 +320,38 @@ fn candidates_stop_where_the_search_stops_taking_them() {
         ..Query::default()
     });
     assert_eq!((absent.hits, absent.candidates), (0, 0));
+}
+
+#[test]
+fn time_orders_take_candidates_by_time_where_it_runs_against_the_doc_ids() {
+    let dir = TempDir::new().unwrap();
+    let mut corpus = Corpus::synthetic(400, seed(1));
+    corpus.streams.reverse();
+    let index = indexed(dir.path(), &corpus);
+    let sqlite = reader(&index);
+    let docs = sqlite.scan(None, Lsn::MAX, 1 << 20).unwrap();
+    assert!(
+        docs.windows(2).any(|pair| pair[0]
+            .ts
+            .is_some_and(|ts| pair[1].ts.is_some_and(|next| next < ts))),
+        "times run against the doc ids"
+    );
+    let survey = Survey::of(&sqlite).unwrap();
+    for term in ["cargo", "src/", "test", "the"] {
+        for order in [Order::Newest, Order::Oldest] {
+            let query = Query {
+                terms: vec![term.to_owned()],
+                order,
+                limit: 5,
+                ..Query::default()
+            };
+            let measured = survey.measure(&query);
+            assert!(measured.hits > 5, "{query:?}");
+            let (candidates, _) = first_page(&sqlite, &query);
+            assert_eq!(measured.candidates, candidates, "{query:?}");
+            assert_eq!(measured.hits, every_hit(&sqlite, &query), "{query:?}");
+        }
+    }
 }
 
 /// Runs the binary with `args` and returns its exit status and the start
