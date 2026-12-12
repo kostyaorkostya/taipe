@@ -636,11 +636,12 @@ impl ProcessState {
 #[cfg(test)]
 mod tests {
     use std::io::{Read as _, Write as _};
-    use std::os::unix::net::UnixListener;
+    use std::os::unix::net::{UnixListener, UnixStream};
     use std::sync::mpsc;
     use std::thread;
     use std::time::Duration;
 
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
     use rustix::io::Errno;
     use rustix::net::{
         AddressFamily, SocketAddrUnix, SocketFlags, SocketType, bind, connect, listen, socket_with,
@@ -927,25 +928,51 @@ mod tests {
         );
     }
 
+    /// How long the fake metrics peer waits on each step of a scrape, and a
+    /// test on the peer, before it gives up.
+    const WITHIN: Duration = Duration::from_secs(10);
+
+    /// Waits until `fd` is ready for `events`, failing past [`WITHIN`].
+    fn ready(fd: impl std::os::fd::AsFd, events: PollFlags) {
+        let mut polled = [PollFd::new(&fd, events)];
+        let ready = poll(&mut polled, Some(&Timespec::try_from(WITHIN).unwrap())).unwrap();
+        assert_eq!(ready, 1, "nothing ready within {WITHIN:?}");
+    }
+
+    /// Accepts a connection on `listener`, with reads on it that fail past
+    /// [`WITHIN`].
+    fn accepted(listener: &UnixListener) -> UnixStream {
+        ready(listener, PollFlags::IN);
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(WITHIN)).unwrap();
+        stream
+    }
+
     /// Serves one connection on a socket in `dir`, reading the request and
     /// answering with `answer`, then, if `hold`, keeping the connection
-    /// open until the peer closes it.
-    fn peer(dir: &TempDir, answer: Vec<u8>, hold: bool) -> thread::JoinHandle<Vec<u8>> {
+    /// open until the peer closes it. Sends the request it read once done.
+    fn peer(dir: &TempDir, answer: Vec<u8>, hold: bool) -> mpsc::Receiver<Vec<u8>> {
         let listener = UnixListener::bind(dir.path().join("metrics.sock")).unwrap();
+        let (done, served) = mpsc::channel();
         thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
+            let mut stream = accepted(&listener);
             let mut request = vec![0; 4096];
             let read = stream.read(&mut request).unwrap();
             request.truncate(read);
             let _ = stream.write_all(&answer);
             if hold {
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(20)))
-                    .unwrap();
                 let _ = stream.read(&mut [0; 1]);
             }
-            request
-        })
+            let _ = done.send(request);
+        });
+        served
+    }
+
+    /// Returns the request the peer read, failing if it served none within
+    /// [`WITHIN`].
+    fn served(peer: &mpsc::Receiver<Vec<u8>>) -> Vec<u8> {
+        peer.recv_timeout(WITHIN)
+            .expect("the peer served no request in time")
     }
 
     #[test]
@@ -955,7 +982,7 @@ mod tests {
         let socket = dir.path().join("metrics.sock");
         let scraped = Scraped::of(Some(&socket), Limits::SCRAPE, &SystemClock);
         assert_eq!(
-            asked.join().unwrap(),
+            served(&asked),
             b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n"
         );
         let (server, records) = scraped.json();
@@ -980,7 +1007,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let socket = dir.path().join("metrics.sock");
         let whole = answer(&recorded(), "");
-        let served = peer(&dir, whole.clone(), false);
+        let serving = peer(&dir, whole.clone(), false);
         let limits = Limits {
             bytes: whole.len() - 1,
             within: Duration::from_secs(20),
@@ -992,7 +1019,7 @@ mod tests {
                 error: format!("the answer is longer than {} bytes", whole.len() - 1),
             }
         );
-        served.join().unwrap();
+        served(&serving);
     }
 
     #[test]
@@ -1000,21 +1027,21 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let socket = dir.path().join("metrics.sock");
         let whole = answer(&recorded(), "");
-        let served = peer(&dir, whole.clone(), false);
+        let serving = peer(&dir, whole.clone(), false);
         let limits = Limits {
             bytes: whole.len(),
             within: Duration::from_secs(20),
         };
         let scraped = Scraped::of(Some(&socket), limits, &SystemClock);
         assert!(matches!(scraped, Scraped::Processes { .. }), "{scraped:?}");
-        served.join().unwrap();
+        served(&serving);
     }
 
     #[test]
     fn an_answer_not_whole_within_the_deadline_is_a_failed_scrape() {
         let dir = TempDir::new().unwrap();
         let socket = dir.path().join("metrics.sock");
-        let served = peer(&dir, b"HTTP/1.1 200 OK\r\n".to_vec(), true);
+        let serving = peer(&dir, b"HTTP/1.1 200 OK\r\n".to_vec(), true);
         let limits = Limits {
             bytes: 1 << 20,
             within: Duration::from_millis(200),
@@ -1026,7 +1053,7 @@ mod tests {
                 error: "no whole answer in time".into(),
             }
         );
-        served.join().unwrap();
+        served(&serving);
     }
 
     #[test]
@@ -1103,9 +1130,9 @@ mod tests {
     fn an_answer_that_is_not_the_metrics_is_a_failed_scrape() {
         let dir = TempDir::new().unwrap();
         let socket = dir.path().join("metrics.sock");
-        let served = peer(&dir, Asked::NotFound.response(|_| {}), false);
+        let serving = peer(&dir, Asked::NotFound.response(|_| {}), false);
         let scraped = Scraped::of(Some(&socket), Limits::SCRAPE, &SystemClock);
-        served.join().unwrap();
+        served(&serving);
         assert_eq!(
             scraped.json().0,
             json!({

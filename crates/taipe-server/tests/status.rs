@@ -2,12 +2,16 @@
 //! server started from the binary.
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::mpsc;
+use std::thread;
 
 use curve25519_dalek::MontgomeryPoint;
 use rustix::process::{Pid, Signal, kill_process};
 use serde_json::{Value, json};
+use taipe_core::clock::{Clock as _, SystemClock};
 use taipe_core::index::Timestamp;
 use taipe_core::index::conformance::Lines;
 use taipe_core::index::{Indexer, Parsers, Step, Watch};
@@ -19,27 +23,106 @@ use tempfile::TempDir;
 
 mod support;
 
-use support::{BIN, Server, TOPIC, register, wait_for};
+use support::{BIN, Server, TOPIC, WITHIN, register, wait_for};
 
 const ALPHA: TopicId = TopicId([1; 16]);
 const BETA: TopicId = TopicId([2; 16]);
 const GAMMA: TopicId = TopicId([3; 16]);
 const CEILING: u64 = 1 << 20;
 
-/// Runs `status` on the configuration in `dir`, and returns its exit code
-/// and the records it printed.
-fn status(dir: &Path) -> (i32, Vec<Value>) {
-    let output = Command::new(BIN)
-        .args(["status", "--config"])
-        .arg(dir.join("server.toml"))
-        .output()
-        .unwrap();
-    let records = String::from_utf8(output.stdout)
+/// The most a test reads of what `status` prints, far past any it prints
+/// here.
+const MOST: u64 = 16 << 20;
+
+/// `status` started from the binary, killed and reaped if dropped before it
+/// ends.
+struct Running {
+    child: Child,
+    stdout: mpsc::Receiver<Vec<u8>>,
+    stderr: mpsc::Receiver<Vec<u8>>,
+}
+
+impl Running {
+    /// Starts `status` on the configuration at `config`, scraping
+    /// `metrics_socket` if given.
+    fn start(config: &Path, metrics_socket: Option<&Path>) -> Self {
+        let mut command = Command::new(BIN);
+        command.args(["status", "--config"]).arg(config);
+        if let Some(socket) = metrics_socket {
+            command.arg("--metrics-socket").arg(socket);
+        }
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = Self::read(child.stdout.take().unwrap());
+        let stderr = Self::read(child.stderr.take().unwrap());
+        Self {
+            child,
+            stdout,
+            stderr,
+        }
+    }
+
+    /// Reads all `pipe` gives, up to a byte past [`MOST`], in a thread.
+    fn read(pipe: impl Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
+        let (done, read) = mpsc::channel();
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            pipe.take(MOST + 1).read_to_end(&mut bytes).unwrap();
+            let _ = done.send(bytes);
+        });
+        read
+    }
+
+    /// Waits until `status` closes its output and ends, failing past
+    /// [`WITHIN`] or if it printed past [`MOST`] bytes.
+    fn output(mut self) -> Output {
+        let deadline = SystemClock.now() + WITHIN;
+        let left = || deadline.saturating_duration_since(SystemClock.now());
+        let stdout = self
+            .stdout
+            .recv_timeout(left())
+            .expect("status ran past the deadline");
+        let stderr = self
+            .stderr
+            .recv_timeout(left())
+            .expect("status ran past the deadline");
+        for printed in [&stdout, &stderr] {
+            assert!(printed.len() as u64 <= MOST, "{}", printed.len());
+        }
+        let status = self.child.wait().unwrap();
+        Output {
+            status,
+            stdout,
+            stderr,
+        }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Returns `status`'s exit code and the records it printed.
+fn records(output: &Output) -> (i32, Vec<Value>) {
+    let records = std::str::from_utf8(&output.stdout)
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     (output.status.code().unwrap(), records)
+}
+
+/// Runs `status` on the configuration in `dir`, and returns its exit code
+/// and the records it printed.
+fn status(dir: &Path) -> (i32, Vec<Value>) {
+    records(&Running::start(&dir.join("server.toml"), None).output())
 }
 
 /// Returns the records of `kind`.
