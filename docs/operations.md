@@ -565,15 +565,18 @@ activation need not be at `listen.metrics`, even when that is set, and
 unit listens, the server stopped or not: scraping it starts a stopped
 service, or fails after 60 s.
 
-It prints a `topic` record for each topic the registry holds, deleted and
-archived ones included, then an `identity` record for each identity, then
-one `server` record, then a `process` record for each process, if it
-could read their state. Ids are in lowercase hex.
+For each topic the registry holds, deleted and archived ones included, it
+prints a `stream` record for each stream the topic's log holds, then the
+topic's `topic` record. Then it prints an `identity` record for each
+identity, then one `server` record, then a `process` record for each
+process, if it could read their state. Ids are in lowercase hex, and times
+in RFC 3339.
 
 | Record | Fields |
 |---|---|
-| `topic` | `id`, `name`, `state` (`live`, `archived` or `deleted`), and for an archived topic `end`, as `admin topic list` prints them. `log_end`: the LSN of the log's last entry, 0 for an empty log. `streams`: how many streams the log holds. `index_position`: the index's position, 0 for an index that has no header yet ([spec/index.md](spec/index.md#header-and-recovery)). It is read before the log end, so it is past the log end only after a power loss rolled the log back. `entries_behind`: `log_end` less `index_position`, counting a topic with no index yet as at 0, and 0 while the index is past the log end. `log_error`, `index_error`: why the log or the index could not be read, else null. |
-| `identity` | `id`, `name`, `write_topic`, and `streams`: how many streams of the identity its write topic's log holds. |
+| `topic` | `id`, `name`, `state` (`live`, `archived` or `deleted`), and for an archived topic `end`, as `admin topic list` prints them. `log_end`: the LSN of the log's last entry, 0 for an empty log. `streams`: how many streams the log holds. `index_position`: the index's position, 0 for an index that has no header yet ([spec/index.md](spec/index.md#header-and-recovery)). It is read before the log end, so it is past the log end only after a power loss rolled the log back. `entries_behind`: `log_end` less `index_position`, counting a topic with no index yet as at 0, and 0 while the index is past the log end. `last_append`: the newest append time of the log's streams ([spec/log.md](spec/log.md#streams-and-generations)). `log_error`, `index_error`: why the log or the index could not be read, else null. |
+| `stream` | `topic`, `identity`, `path`, and `last_append`: the stream's append time. `path` is a string when it is UTF-8, and otherwise in base64 under `path_base64`, as `print` prints a path ([spec/backup.md](spec/backup.md#printing)). |
+| `identity` | `id`, `name`, `write_topic`, `streams`: how many streams of the identity its write topic's log holds, and `last_append`: the newest append time of those streams. |
 | `server` | `processes`: whether the `process` records follow. If not, `reason`: `no_socket` when neither `--metrics-socket` nor `listen.metrics` names one, `unreachable` when connecting to it failed, as on a stopped server that bound its own socket, or `failed` when the scrape failed, a connect that waits past the deadline included, or did not answer with the starter's metrics; and `error`, what failed, for the last two. `socket`: the path it scraped, or null. |
 | `process` | `name`, as the starter's metrics label it. `running`: whether the starter has spawned it and not yet reaped it. `starts`: how many times the starter spawned it. `last_start`: when it last did, in RFC 3339, or null if never. `last_exit`: null if the starter has reaped no exit of it, `success`, or the reason the last one failed: `code`, `sandbox`, `oom` or `signal`. |
 
@@ -584,15 +587,25 @@ could read their state. Ids are in lowercase hex.
   or for a stranded topic) or its log could not be read;
   its `index_position` when it has no index yet or its index could not be
   read; its `entries_behind` when its `log_end` is null or its index could
-  not be read. A topic with no log in place has a null `log_error`. An
+  not be read; its `last_append` when its `log_end` is null or its log
+  holds no stream. A topic with no log in place has a null `log_error`. An
   identity's `streams` is null when it has no write topic or that topic's
-  `log_end` is null.
+  `log_end` is null, and its `last_append` when its `streams` is null
+  or 0.
+- A topic's `stream` records are read a batch at a time, after the other
+  fields its log gives, so a stream's `last_append` can be newer than its
+  topic's or its identity's. If the log fails while they are read, the
+  `stream` records printed stay, and the `topic` record says why. An
+  append time is when the server last stored an entry of
+  the stream, by its wall clock, so a restored or unarchived log shows
+  when it was restored or unarchived until appends follow
+  ([spec/backup.md](spec/backup.md#what-a-backup-holds)).
 - A topic whose log or index cannot be read is reported in its record and
   does not stop the others.
 - Its output is for the operator who ran it: besides the ids and names of
-  topics and identities, it names the metrics socket's path, and its
-  error texts may name the configuration file and the data directory's
-  files.
+  topics and identities, it names the path of every stream and the
+  metrics socket's path, and its error texts may name the configuration
+  file and the data directory's files.
 - The `process` records are what the metrics socket serves of the
   starter's metrics, `taipe_starter_*`, which only the starter's page
   holds ([Metrics](#metrics)): one for each process the starter can run,
