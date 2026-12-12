@@ -17,6 +17,19 @@ class Exit(IntEnum):
     STOPPED = 5
 
 
+class Operator:
+    """How the perf harness speaks to its operator: a line on standard error, after `PREFIX`."""
+
+    PREFIX = "taipe-perf: "
+
+    @classmethod
+    def tell(cls, message: str) -> None:
+        """Tells `message` in one write, which a signal handler may make while the run writes to
+        standard error, and says nothing if it cannot."""
+        with contextlib.suppress(OSError):
+            os.write(2, f"{cls.PREFIX}{message}\n".encode())
+
+
 class Failure(Exception):
     """Ends the command with its message and `exit`."""
 
@@ -77,14 +90,14 @@ class Interrupted(Exception):
             before = cls.received
             cls.received += cls.woken()
             if before == 0 < cls.received:
-                cls.tell(
-                    b"stopping; a second interrupt kills the run's processes at once"
+                Operator.tell(
+                    "stopping; a second interrupt kills the run's processes at once"
                     if cls.killable
-                    else b"stopping"
+                    else "stopping"
                 )
             if before < 2 <= cls.received and cls.killable:
                 cls.killable = False
-                cls.tell(b"stopping at once")
+                Operator.tell("stopping at once")
                 raise StoppedAtOnce
             if before == 0 < cls.received and cls.raising and not cls.in_order:
                 raise cls
@@ -141,7 +154,7 @@ class Interrupted(Exception):
         """Marks the time the run's processes run, through which a second signal stops the run
         at once; two that arrived before it begins stop the run as it begins."""
         if cls.received >= 2:
-            cls.tell(b"stopping at once")
+            Operator.tell("stopping at once")
             raise StoppedAtOnce
         cls.killable = True
         try:
@@ -170,13 +183,6 @@ class Interrupted(Exception):
             while chunk := os.read(cls.wakeup, 256):
                 count += sum(signum in cls.stops for signum in chunk)
         return count
-
-    @staticmethod
-    def tell(message: bytes) -> None:
-        """Tells the operator `message` on standard error, in one write, which a signal handler
-        may make while the run writes to it, and says nothing if it cannot."""
-        with contextlib.suppress(OSError):
-            os.write(2, b"taipe-perf: " + message + b"\n")
 
     @classmethod
     def stopped(cls) -> bool:

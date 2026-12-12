@@ -14,7 +14,7 @@ from taipe_perf.clock import Clock
 from taipe_perf.collector import Collector
 from taipe_perf.config import Places, ServerConfig, Table, Toml
 from taipe_perf.corpus import Corpus
-from taipe_perf.exit import Failure, Interrupted, RunFailed, StoppedAtOnce, Unusable
+from taipe_perf.exit import Failure, Interrupted, Operator, RunFailed, StoppedAtOnce, Unusable
 from taipe_perf.live import Live
 from taipe_perf.machine import Machine, Mount
 from taipe_perf.rundir import RunDirectory, State
@@ -280,7 +280,7 @@ class Run:
         such as to a hung-up terminal or a closed pipe, tells nothing more: the run directory,
         not the output, records the run."""
         try:
-            print(f"taipe-perf: {message}", file=sys.stderr, flush=True)
+            print(f"{Operator.PREFIX}{message}", file=sys.stderr, flush=True)
         except OSError:
             sys.stderr = open(os.devnull, "w")  # noqa: SIM115
 
