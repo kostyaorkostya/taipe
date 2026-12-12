@@ -133,9 +133,16 @@ fn timestamps_advance_and_sessions_vary_in_length() {
     );
 }
 
-/// Takes what the generator writes, and checks that each write is one line.
+/// Takes what the generator writes, checks that each write is one line, and
+/// fails the first write past [`Self::BOUND`] bytes, so that a generator
+/// asked for an endless corpus returns only if it writes as it makes.
 struct OneLineAtATime<'a> {
     written: &'a Cell<u64>,
+}
+
+impl OneLineAtATime<'_> {
+    const BOUND: u64 = 8 << 20;
+    const FULL: &str = "the bound is reached";
 }
 
 impl Write for OneLineAtATime<'_> {
@@ -143,6 +150,9 @@ impl Write for OneLineAtATime<'_> {
         let (last, before) = buf.split_last().unwrap();
         assert_eq!(*last, b'\n');
         assert!(!before.contains(&b'\n'));
+        if self.written.get() > Self::BOUND {
+            return Err(io::Error::other(Self::FULL));
+        }
         self.written.set(self.written.get() + buf.len() as u64);
         Ok(buf.len())
     }
@@ -154,18 +164,18 @@ impl Write for OneLineAtATime<'_> {
 
 #[test]
 fn a_corpus_is_handed_over_a_line_at_a_time() {
-    const BOUND: u64 = 8 << 20;
     let written = &Cell::new(0);
     let sessions = &Cell::new(0);
 
-    Generator::new(5)
-        .write(BOUND, move |_| {
+    let error = Generator::new(5)
+        .write(u64::MAX, move |_| {
             sessions.set(sessions.get() + 1);
             Ok(OneLineAtATime { written })
         })
-        .unwrap();
+        .unwrap_err();
 
-    assert!(written.get() >= BOUND, "{}", written.get());
+    assert_eq!(error.to_string(), OneLineAtATime::FULL);
+    assert!(written.get() > OneLineAtATime::BOUND, "{}", written.get());
     assert!(sessions.get() > 1, "{}", sessions.get());
 }
 
