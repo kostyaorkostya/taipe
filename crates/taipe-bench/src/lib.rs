@@ -206,6 +206,29 @@ pub fn index_all(parsers: &Parsers, log: &SqliteReader, index: &mut SqliteIndex)
     }
 }
 
+/// A xorshift generator: the same numbers for the same seed.
+pub(crate) struct Xorshift {
+    state: u64,
+}
+
+impl Xorshift {
+    pub(crate) fn new(seed: NonZeroU64) -> Self {
+        Self { state: seed.get() }
+    }
+
+    pub(crate) fn next(&mut self) -> u64 {
+        self.state ^= self.state << 13;
+        self.state ^= self.state >> 7;
+        self.state ^= self.state << 17;
+        self.state
+    }
+
+    /// Returns a number below `n`, which must not be zero.
+    pub(crate) fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
 /// A Claude Code session the [`Generator`] has started.
 pub struct Session {
     id: String,
@@ -224,7 +247,7 @@ impl Session {
 /// the same seed: one session after another, each line timed after the one
 /// before it.
 pub struct Generator {
-    state: u64,
+    random: Xorshift,
     words: Vec<String>,
     at: Timestamp,
 }
@@ -236,7 +259,7 @@ impl Generator {
     #[must_use]
     pub fn new(seed: NonZeroU64) -> Self {
         let mut generator = Self {
-            state: seed.get(),
+            random: Xorshift::new(seed),
             words: Vec::new(),
             at: "2026-10-06T06:03:34.806Z".parse().unwrap(),
         };
@@ -330,14 +353,11 @@ impl Generator {
     }
 
     fn next(&mut self) -> u64 {
-        self.state ^= self.state << 13;
-        self.state ^= self.state >> 7;
-        self.state ^= self.state << 17;
-        self.state
+        self.random.next()
     }
 
     fn below(&mut self, n: u64) -> u64 {
-        self.next() % n
+        self.random.below(n)
     }
 
     /// Returns a size between `low` and `high`, most of them near `low`.
