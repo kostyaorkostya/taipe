@@ -385,9 +385,9 @@ def test_the_report_writes_the_query_numbers_as_words(tmp_path: Path) -> None:
     report = report_of(run_dir(tmp_path, requests))
     text = Text.render(report)
     assert (
-        "  search: 3 of the plan's 3 requests recorded, sent at 0.80/s of the 0.80/s planned and the 2.00/s asked"
-        in text
-    )
+        "  search: 3 of the plan's 3 requests recorded, sent at 0.80/s of the 0.80/s planned "
+        "and the 2.00/s asked"
+    ) in text
     assert (
         "  queries: 2 requests planned, 2 of them recorded; 1 answered past the warm-up: "
         "latency p50 0.100 s"

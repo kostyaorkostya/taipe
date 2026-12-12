@@ -736,10 +736,10 @@ class Validity:
         """States, for the queries task, the requests of the whole plan, whether or not the run
         reached them, and those the driver recorded, the rate asked, the rate of the plan, from
         its first line to its last, which Poisson arrivals leave near the rate asked, and the
-        rate the sends achieved, the gap between latency and service time, which is how late a request was
-        sent, and the driver's CPU use. For fresh connections a large gap means the driver, not
-        the server, set the pace; for pooled ones the gap also holds the wait for one of the
-        pool's connections, which a slow server makes long."""
+        rate the sends achieved, the gap between latency and service time, which is how late a
+        request was sent, and the driver's CPU use. For fresh connections a large gap means the
+        driver, not the server, set the pace; for pooled ones the gap also holds the wait for one
+        of the pool's connections, which a slow server makes long."""
         requests = self.intervals.requests
         ticks = self.intervals.samples
         if requests is None or not ticks:
@@ -1210,8 +1210,8 @@ class Show:
             f"{load['task']}: {cls.number(load['recorded'])} of the plan's "
             f"{cls.number(load['planned'])} requests recorded, sent at "
             f"{cls.number(load['rate_achieved'])} of the {cls.number(load['rate_planned'])} "
-            f"planned and the {cls.number(load['rate_asked'])} asked; sent late, the gap between latency and "
-            f"service time, by {cls.points(lag)}; the driver used "
+            f"planned and the {cls.number(load['rate_asked'])} asked; sent late, the gap "
+            f"between latency and service time, by {cls.points(lag)}; the driver used "
             f"{cls.number(load['driver_cores'])} cores"
         )
 
