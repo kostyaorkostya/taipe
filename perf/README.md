@@ -145,4 +145,4 @@ Later signals are ignored.
 | `manifest.json` | the scenario, the rendered configuration, each binary's path and SHA-256, the machine (architecture, CPU model, cores, memory, kernel), the data directory's path, filesystem and device, the corpus by its manifest's hash, the cgroup, what was registered, and whether the run was profiled |
 | `server.toml` | the server's configuration |
 | `server.jsonl` | the server's reports, a JSON object a line; a line it wrote that is not one is kept as `{"text": ...}` |
-| `state.json` | `state`: `running`, `completed`, `stopped_early` or `failed`, with `error` for the last; `marker`: the last marker, null before the first. A run whose perf harness died stays `running`. |
+| `state.json` | `state`: `running`, `completed`, `stopped_early` or `failed`, with `error` for the last; `marker`: the last marker, null before the first. The perf harness holds an `flock` on the run directory until it has written its last state, so a run that says `running` while nobody holds the lock was cut off; `RunDirectory.state_of` reads it as `cut_off`. |

@@ -11,6 +11,7 @@ from support import Fifos, Harness, corpus, fake_cgroup, fake_server, script
 from taipe_perf.cgroup import Cgroup
 from taipe_perf.cli import main
 from taipe_perf.exit import Exit
+from taipe_perf.rundir import RunDirectory
 from taipe_perf.server import Server
 
 CGROUP = os.environ.get("TAIPE_PERF_CGROUP")
@@ -144,3 +145,15 @@ def argv(scratch: Path, run: dict[str, Path]) -> list[str]:
         str(run["cgroup"]),
         *(f"--{name}={run[name]}" for name in ("server", "collector", "bench")),
     ]
+
+
+@needs_cgroup
+def test_a_run_whose_perf_harness_was_killed_reads_as_cut_off(scratch: Path, cgroup: Path) -> None:
+    fifos = Fifos(scratch / "fifos", "admin")
+    harness = Harness(scratch, given(scratch, cgroup), env={"FAKE_FIFOS": str(fifos.directory)})
+    fifos.reached("admin")
+    assert RunDirectory.state_of(harness.run_dir)["state"] == "running"
+    harness.process.kill()
+    harness.finish()
+    assert RunDirectory.state_of(harness.run_dir)["state"] == "cut_off"
+    Cgroup(cgroup).remove_children()

@@ -1,3 +1,4 @@
+import fcntl
 import json
 import os
 from dataclasses import dataclass
@@ -9,19 +10,26 @@ from taipe_perf.exit import UsageError
 
 
 class State(StrEnum):
-    """How far a run went, as `state.json` says. A run whose perf harness died stays `running`."""
+    """How far a run went, as `state.json` says, and `cut_off` for a run whose perf harness
+    is gone while it says `running`."""
 
     RUNNING = "running"
     COMPLETED = "completed"
     STOPPED_EARLY = "stopped_early"
     FAILED = "failed"
+    CUT_OFF = "cut_off"
 
 
 @dataclass(frozen=True)
 class RunDirectory:
-    """The directory a run writes what it records into."""
+    """The directory a run writes what it records into.
+
+    The perf harness holds a lock on it while the run goes on, which the kernel drops when the
+    perf harness ends however it ends, so that a reader tells a run cut off from one running.
+    """
 
     path: Path
+    held: int
 
     MANIFEST = "manifest.json"
     STATE = "state.json"
@@ -38,7 +46,35 @@ class RunDirectory:
             path.mkdir()
         except OSError as error:
             raise UsageError(f"cannot make the run directory {path}: {error.strerror}") from error
-        return cls(path.absolute())
+        held = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        fcntl.flock(held, fcntl.LOCK_EX)
+        return cls(path.absolute(), held)
+
+    def release(self) -> None:
+        os.close(self.held)
+
+    @classmethod
+    def state_of(cls, path: Path) -> dict[str, Any]:
+        """Returns what `state.json` in the run directory at `path` says, with the state
+        `cut_off` when it is missing or says `running` and no perf harness holds the directory."""
+        try:
+            state = json.loads((path / cls.STATE).read_text())
+        except FileNotFoundError:
+            state = {"state": State.RUNNING.value}
+        if state["state"] != State.RUNNING or cls.held_by_a_run(path):
+            return state
+        return {**state, "state": State.CUT_OFF.value}
+
+    @staticmethod
+    def held_by_a_run(path: Path) -> bool:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        finally:
+            os.close(fd)
+        return False
 
     @staticmethod
     def check(path: Path) -> None:

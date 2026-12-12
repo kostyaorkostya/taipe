@@ -111,6 +111,7 @@ class Run:
             mount = Mount.of(data, Path("/proc/self/mountinfo").read_text())
             run_dir.write_json(RunDirectory.MANIFEST, run.manifest(Machine.probe(), mount))
         except BaseException:
+            run_dir.release()
             shutil.rmtree(run_dir.path, ignore_errors=True)
             shutil.rmtree(data, ignore_errors=True)
             raise

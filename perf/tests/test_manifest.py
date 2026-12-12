@@ -116,7 +116,7 @@ def test_the_manifest_records_what_the_run_was_given_and_where_it_ran(tmp_path: 
         binaries=binaries,
         cgroup=Cgroup(Path("/sys/fs/cgroup/perf")),
         corpus=Corpus.open(corpus(tmp_path / "c")),
-        run_dir=RunDirectory(tmp_path / "run"),
+        run_dir=RunDirectory(tmp_path / "run", -1),
         data=tmp_path / "d",
         places=places,
         config=config,
@@ -164,3 +164,22 @@ def test_the_manifest_records_what_the_run_was_given_and_where_it_ran(tmp_path: 
     assert config["starter"]["cgroups"] == "require"
     assert config["resources"]["memory"] == 1 << 30
     json.dumps(manifest)
+
+
+def test_a_run_whose_perf_harness_is_gone_reads_as_cut_off(tmp_path: Path) -> None:
+    run_dir = RunDirectory.make(tmp_path / "run")
+    assert RunDirectory.state_of(run_dir.path) == {"state": "running"}
+    run_dir.write_state(State.RUNNING)
+    assert RunDirectory.state_of(run_dir.path)["state"] == "running"
+    run_dir.release()
+    assert RunDirectory.state_of(run_dir.path)["state"] == "cut_off"
+    unwritten = RunDirectory.make(tmp_path / "unwritten")
+    unwritten.release()
+    assert RunDirectory.state_of(unwritten.path) == {"state": "cut_off"}
+
+
+def test_a_finished_run_reads_as_it_ended(tmp_path: Path) -> None:
+    run_dir = RunDirectory.make(tmp_path / "run")
+    run_dir.write_state(State.COMPLETED)
+    run_dir.release()
+    assert RunDirectory.state_of(run_dir.path)["state"] == "completed"

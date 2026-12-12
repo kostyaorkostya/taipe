@@ -66,12 +66,15 @@ def run(given: Given) -> int:
         say("stopped early")
         return Exit.STOPPED
     try:
-        state = prepared.carry_out()
-    except Failure as error:
-        prepared.run_dir.write_state(State.FAILED, error=str(error))
-        say(str(error))
-        return error.exit
-    prepared.run_dir.write_state(state)
+        try:
+            state = prepared.carry_out()
+        except Failure as error:
+            prepared.run_dir.write_state(State.FAILED, error=str(error))
+            say(str(error))
+            return error.exit
+        prepared.run_dir.write_state(state)
+    finally:
+        prepared.run_dir.release()
     if state is State.STOPPED_EARLY:
         say("stopped early")
         return Exit.STOPPED
