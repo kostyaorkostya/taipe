@@ -11,6 +11,7 @@
     reason = "benchmark setup fails loudly"
 )]
 
+mod drive;
 mod manifest;
 mod queries;
 
@@ -28,6 +29,7 @@ use taipe_core::log::{
 };
 use taipe_sqlite::{SqliteIndex, SqliteLog, SqliteReader};
 
+pub use drive::{Driver, Mode, Outcome, Planned, Record};
 pub use manifest::{CorpusFile, Manifest, Origin};
 pub use queries::{Cell, Measured, QuerySet, SetQuery, Survey};
 
