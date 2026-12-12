@@ -192,7 +192,7 @@ def test_a_server_that_fails_to_start_ends_the_run_invalid_and_leaves_nothing(
     )
     code, said, run_dir = run(scratch, cgroup, corpus, server=server)
     assert code == Exit.INVALID, said
-    assert "the server exited with 1 as it started: refused" in said
+    assert "the server exited with 1 as it started: refused (see server.jsonl)" in said
     state = json.loads((run_dir / "state.json").read_text())
     assert state["state"] == "failed"
     assert "refused" in state["error"]

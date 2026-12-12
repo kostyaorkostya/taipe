@@ -20,6 +20,7 @@ class Reports:
     ) -> None:
         self.found: queue.Queue[Report | None] = queue.Queue()
         self.last: Report | None = None
+        self.path = path
         self.pumping = threading.Thread(target=self.pump, args=(stderr, path, wanted), daemon=True)
         with Interrupted.spawning():
             self.pumping.start()
@@ -36,9 +37,10 @@ class Reports:
         self.found.put(None)
 
     def said(self) -> str:
-        """Returns the last report's message, as `: <message>`, or nothing without one."""
+        """Returns the last report's message and the file that holds the whole report, as
+        `: <message> (see <file>)`, or nothing without one."""
         message = self.message(self.last) if self.last else None
-        return f": {message}" if message else ""
+        return f": {message} (see {self.path.name})" if message else ""
 
     @staticmethod
     def parse(line: bytes) -> Report:
