@@ -465,20 +465,27 @@ class Validity:
             r for r in self.recorded.status if r.get("kind") == "topic" and r.get("state") == "live"
         ]
 
-    def unread(self, completion: str) -> str | None:
-        """Returns why the end state cannot be checked for `completion`, or `None` when it can."""
+    UNREAD = "`status` was not read after the server stopped"
+
+    def unread(self, completion: str) -> Record | None:
+        """Returns the check of the end state for `completion` when it cannot be made: not
+        made for a run stopped early before `completion` or without `status`, and failed for
+        another run without `status`, which ended as it was to and must be checked."""
         if self.recorded.stopped() and not self.recorded.marked(f"{completion}-complete"):
-            return f"the run stopped before {completion} complete"
+            return self.check(
+                completion, Check.NOT_MADE, f"the run stopped before {completion} complete"
+            )
         if self.recorded.status is None:
-            return "`status` was not read after the server stopped"
+            status = Check.NOT_MADE if self.recorded.stopped() else Check.FAILED
+            return self.check(completion, status, self.UNREAD)
         return None
 
     def ingest(self) -> Record:
         expected = self.recorded.manifest["corpus"]["entries"]
         if not self.recorded.backfills():
             return self.check("ingest", Check.NOT_MADE, "the run backfills nothing")
-        if reason := self.unread("ingest"):
-            return self.check("ingest", Check.NOT_MADE, reason)
+        if unread := self.unread("ingest"):
+            return unread
         topics = self.topics() or []
         unreadable = [t for t in topics if t.get("log_error") or t.get("log_end") is None]
         stored = sum(t["log_end"] for t in topics if t.get("log_end") is not None)
@@ -497,8 +504,8 @@ class Validity:
     def index(self) -> Record:
         if not self.recorded.waits_on_indexing() and not self.recorded.marked("index-complete"):
             return self.check("index", Check.NOT_MADE, "the run does not wait for indexing")
-        if reason := self.unread("index"):
-            return self.check("index", Check.NOT_MADE, reason)
+        if unread := self.unread("index"):
+            return unread
         topics = self.topics() or []
         position = sum(t.get("index_position") or 0 for t in topics)
         end = sum(t.get("log_end") or 0 for t in topics)

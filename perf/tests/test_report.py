@@ -537,6 +537,22 @@ def test_more_entries_stored_than_the_corpus_gives_fail_the_validity(tmp_path: P
     assert checks(report)["index"] == "passed"
 
 
+@pytest.mark.parametrize("name", ["complete", "short"])
+def test_a_run_not_stopped_early_without_status_fails_its_end_state(
+    tmp_path: Path, name: str
+) -> None:
+    run_dir = fixture(tmp_path, name)
+    (run_dir / "status.jsonl").unlink()
+    report = report_of(run_dir)
+    for check in report["validity"]["checks"]:
+        if check["name"] in ("ingest", "index"):
+            assert (check["status"], check["detail"]) == (
+                "failed",
+                "`status` was not read after the server stopped",
+            )
+    assert report["validity"]["valid"] is False
+
+
 def test_an_index_behind_its_log_at_the_end_fails_the_validity(tmp_path: Path) -> None:
     run_dir = fixture(tmp_path, "complete")
     rewrite(
