@@ -65,10 +65,11 @@ class Run:
 
         Raises `UsageError` or `Unusable` for what it was given.
         """
-        scenario = Scenario.load(given.scenario)
-        binaries = Binaries.given(given.server, given.collector, given.bench)
-        cgroup = Cgroup.given(given.cgroup)
-        corpus = Corpus.open(scenario.corpus)
+        with Interrupted.waiting():
+            scenario = Scenario.load(given.scenario)
+            binaries = Binaries.given(given.server, given.collector, given.bench)
+            cgroup = Cgroup.given(given.cgroup)
+            corpus = Corpus.open(scenario.corpus)
         root = scenario.data or Path(tempfile.gettempdir())
         if not root.is_dir():
             raise Unusable(f"the scenario's data directory's place {root} is not a directory")
@@ -134,42 +135,48 @@ class Run:
         }
 
     def carry_out(self) -> State:
-        """Runs the server in its cgroup, registers the topic and identities, stops the server
-        and removes what the run made but its run directory, and the data directory if kept.
+        """Runs the server in its cgroup, registers the topic and identities, stops the server,
+        and removes the cgroup's children, and the data directory unless kept.
 
-        Returns `State.STOPPED_EARLY` on `Interrupted`; raises `RunFailed` when the server
-        fails to start, register or stop.
+        Returns `State.STOPPED_EARLY` when a stop signal arrived; raises `RunFailed` when the
+        server fails to start, register or stop.
         """
+        try:
+            return self.serve()
+        finally:
+            self.cgroup.remove_children()
+            if not self.keep_data:
+                shutil.rmtree(self.data, ignore_errors=True)
+
+    def serve(self) -> State:
         self.run_dir.write_state(State.RUNNING)
         say(
             f"expected to write: the server's databases, without entries, under {self.data}"
             + ("" if self.keep_data else ", removed after the run")
         )
+        self.cgroup.make_children()
+        server = Server.start(
+            self.binaries.server.path,
+            self.run_dir.file(RunDirectory.CONFIG),
+            self.cgroup.child(Cgroup.SERVER),
+            self.places.admin,
+            self.run_dir.file(RunDirectory.SERVER_REPORTS),
+        )
+        interrupted = False
         try:
-            self.cgroup.make_children()
-            server = Server.start(
-                self.binaries.server.path,
-                self.run_dir.file(RunDirectory.CONFIG),
-                self.cgroup.child(Cgroup.SERVER),
-                self.places.admin,
-                self.run_dir.file(RunDirectory.SERVER_REPORTS),
-            )
-            try:
+            with Interrupted.waiting():
                 server.started()
                 self.register(server)
-            finally:
-                code = server.stop()
-            if code != 0:
-                raise RunFailed(f"the server stopped with {code}")
-            say(f"the data directory holds {disk_use(self.places.data)} bytes")
-            return State.COMPLETED
         except Interrupted:
-            return State.STOPPED_EARLY
+            interrupted = True
         finally:
-            Interrupted.ignore()
-            self.cgroup.remove_children()
-            if not self.keep_data:
-                shutil.rmtree(self.data, ignore_errors=True)
+            code = server.stop()
+        if code != 0:
+            raise RunFailed(f"the server stopped with {code}")
+        say(f"the data directory holds {disk_use(self.places.data)} bytes")
+        if interrupted or Interrupted.pending():
+            return State.STOPPED_EARLY
+        return State.COMPLETED
 
     def register(self, server: Server) -> None:
         """Creates the topic, and issues the collector an identity that writes it and the driver

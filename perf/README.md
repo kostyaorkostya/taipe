@@ -130,6 +130,11 @@ the scenario sets it.
 6. Stops the server by SIGTERM and prints what the data directory holds.
 7. Removes the cgroup's children, and the data directory unless kept.
 
+The first SIGINT or SIGTERM stops the run in order, wherever it arrives:
+before step 2 nothing is made; later the server is stopped as in step 6,
+waited for if its stop has begun, and the run ends `stopped_early`. Later
+signals are ignored.
+
 ## Run directory
 
 | File | Holds |

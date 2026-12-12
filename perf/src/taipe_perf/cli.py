@@ -52,23 +52,30 @@ def main(argv: list[str] | None = None) -> int:
         bench=args.bench,
         keep_data=args.keep_data,
     )
+    with Interrupted.held():
+        return run(given)
+
+
+def run(given: Given) -> int:
     try:
-        run = Run.prepare(given, os.urandom)
+        prepared = Run.prepare(given, os.urandom)
     except Failure as error:
         say(str(error))
         return error.exit
-    Interrupted.on_signal()
+    except Interrupted:
+        say("stopped early")
+        return Exit.STOPPED
     try:
-        state = run.carry_out()
+        state = prepared.carry_out()
     except Failure as error:
-        run.run_dir.write_state(State.FAILED, error=str(error))
+        prepared.run_dir.write_state(State.FAILED, error=str(error))
         say(str(error))
         return error.exit
-    run.run_dir.write_state(state)
+    prepared.run_dir.write_state(state)
     if state is State.STOPPED_EARLY:
         say("stopped early")
         return Exit.STOPPED
-    say(f"completed: {run.run_dir.path}")
+    say(f"completed: {prepared.run_dir.path}")
     return Exit.VALID
 
 

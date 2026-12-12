@@ -1,5 +1,13 @@
+import errno
 import json
+import os
+import select
+import subprocess
+import sys
 from pathlib import Path
+
+WITHIN = 240
+OUTPUT = 64 << 10
 
 
 def script(path: Path, body: str) -> Path:
@@ -34,3 +42,109 @@ def fake_cgroup(
     (path / "cgroup.controllers").write_text(controllers + "\n")
     (path / "cgroup.procs").write_text(procs)
     return path
+
+
+FAKE_SERVER = """\
+import json, os, signal, sys
+
+signal.pthread_sigmask(signal.SIG_UNBLOCK, (signal.SIGINT, signal.SIGTERM, signal.SIGHUP))
+fifos = os.environ.get("FAKE_FIFOS")
+
+
+def hold(step):
+    if fifos and os.path.exists(f"{fifos}/{step}.reached"):
+        go = os.open(f"{fifos}/{step}.go", os.O_RDWR)
+        with open(f"{fifos}/{step}.reached", "w") as reached:
+            reached.write(step)
+        os.read(go, 1)
+
+
+command = sys.argv[1]
+if command == "--help":
+    hold("help")
+elif command == "admin":
+    hold("admin")
+    print("{}")
+elif command == "run":
+    def stop(signum, frame):
+        hold("stop")
+        print("stopped cleanly", file=sys.stderr, flush=True)
+        sys.exit(int(os.environ.get("FAKE_STOP_EXIT", "0")))
+
+    signal.signal(signal.SIGTERM, stop)
+    print(json.dumps({"fields": {"message": "starting"}}), file=sys.stderr, flush=True)
+    while True:
+        signal.pause()
+"""
+
+
+def fake_server(path: Path) -> Path:
+    """Writes a stand-in for a taipe binary: it answers `--help`, `admin` with `{}`, `status`
+    with nothing, and for `run` reports `starting` and exits on SIGTERM. It holds at each step
+    a `Fifos` names."""
+    path.write_text(f"#!{sys.executable}\n{FAKE_SERVER}")
+    path.chmod(0o755)
+    return path
+
+
+class Fifos:
+    """Holds a fake server at the steps named, until the test lets each go."""
+
+    def __init__(self, directory: Path, *steps: str) -> None:
+        self.directory = directory
+        directory.mkdir()
+        for step in steps:
+            os.mkfifo(directory / f"{step}.reached")
+            os.mkfifo(directory / f"{step}.go")
+
+    def reached(self, step: str, wait: float = 60) -> None:
+        fd = os.open(self.directory / f"{step}.reached", os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            poller = select.poll()
+            poller.register(fd, select.POLLIN)
+            assert poller.poll(wait * 1000), f"the fake server never reached {step}"
+        finally:
+            os.close(fd)
+
+    def go(self, step: str) -> None:
+        try:
+            fd = os.open(self.directory / f"{step}.go", os.O_WRONLY | os.O_NONBLOCK)
+        except OSError as error:
+            if error.errno != errno.ENXIO:
+                raise
+            return
+        try:
+            os.write(fd, b"g")
+        finally:
+            os.close(fd)
+
+
+class Harness:
+    """The perf harness run as a process of its own."""
+
+    def __init__(
+        self, scratch: Path, given: dict[str, Path], *extra: str, env: dict[str, str] | None = None
+    ) -> None:
+        self.run_dir = scratch / "run"
+        self.output = scratch / "output"
+        with open(self.output, "wb") as out:
+            self.process = subprocess.Popen(
+                [sys.executable, "-m", "taipe_perf", "run", given["scenario"]]
+                + ["--run-dir", self.run_dir, "--cgroup", given["cgroup"], *extra]
+                + [f"--{name}={given[name]}" for name in ("server", "collector", "bench")],
+                stdin=subprocess.DEVNULL,
+                stdout=out,
+                stderr=subprocess.STDOUT,
+                env={**os.environ, **(env or {})},
+            )
+
+    def finish(self) -> tuple[int, str]:
+        try:
+            code = self.process.wait(WITHIN)
+        finally:
+            self.process.kill()
+        with open(self.output, "rb") as said:
+            return code, said.read(OUTPUT).decode(errors="replace")
+
+    def state(self) -> dict:
+        return json.loads((self.run_dir / "state.json").read_text())

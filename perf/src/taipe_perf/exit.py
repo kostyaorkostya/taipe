@@ -1,4 +1,6 @@
 import signal
+from collections.abc import Iterator
+from contextlib import contextmanager
 from enum import IntEnum
 from types import FrameType
 
@@ -38,22 +40,44 @@ class RunFailed(Failure):
 
 
 class Interrupted(Exception):
-    """A stop signal arrived while the run went on."""
+    """A stop signal arrived while the run went on.
+
+    While `held`, the stop signals are blocked but in `waiting` regions, so the first one raises
+    `Interrupted` there and nowhere else: one that arrives outside them stays pending, for
+    `pending` to tell. Later signals are ignored. Processes started outside a `waiting` region
+    inherit the signals blocked; taipe's own binaries block them anyway, to read them from a
+    signalfd.
+    """
 
     SIGNALS = (signal.SIGINT, signal.SIGTERM)
 
     @classmethod
-    def on_signal(cls) -> None:
-        """Makes the first SIGINT or SIGTERM raise `Interrupted`, and ignores the others."""
-
+    @contextmanager
+    def held(cls) -> Iterator[None]:
         def interrupt(signum: int, frame: FrameType | None) -> None:
-            cls.ignore()
+            for each in cls.SIGNALS:
+                signal.signal(each, signal.SIG_IGN)
             raise cls
 
-        for signum in cls.SIGNALS:
-            signal.signal(signum, interrupt)
+        handlers = {signum: signal.signal(signum, interrupt) for signum in cls.SIGNALS}
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, cls.SIGNALS)
+        try:
+            yield
+        finally:
+            if not cls.pending():
+                for signum, handler in handlers.items():
+                    signal.signal(signum, handler)
+                signal.pthread_sigmask(signal.SIG_SETMASK, mask)
 
     @classmethod
-    def ignore(cls) -> None:
-        for signum in cls.SIGNALS:
-            signal.signal(signum, signal.SIG_IGN)
+    @contextmanager
+    def waiting(cls) -> Iterator[None]:
+        try:
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, cls.SIGNALS)
+            yield
+        finally:
+            signal.pthread_sigmask(signal.SIG_BLOCK, cls.SIGNALS)
+
+    @classmethod
+    def pending(cls) -> bool:
+        return not signal.sigpending().isdisjoint(cls.SIGNALS)

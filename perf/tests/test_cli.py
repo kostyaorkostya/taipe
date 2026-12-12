@@ -1,10 +1,11 @@
+import signal
 from pathlib import Path
 
 import pytest
 from support import corpus, fake_cgroup, script
 
 from taipe_perf.cli import main
-from taipe_perf.exit import Exit
+from taipe_perf.exit import Exit, Interrupted
 
 
 @pytest.fixture
@@ -56,6 +57,15 @@ def test_a_command_line_without_a_cgroup_is_a_usage_error(given: dict[str, Path]
     with pytest.raises(SystemExit) as exited:
         main(args)
     assert exited.value.code == Exit.USAGE
+
+
+def test_the_stop_signals_are_as_they_were_after_the_command(given: dict[str, Path]) -> None:
+    handlers = [signal.getsignal(signum) for signum in Interrupted.SIGNALS]
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+    given["server"].unlink()
+    assert main(argv(given)) == Exit.UNUSABLE
+    assert [signal.getsignal(signum) for signum in Interrupted.SIGNALS] == handlers
+    assert signal.pthread_sigmask(signal.SIG_BLOCK, []) == mask
 
 
 def test_a_wrong_scenario_is_a_usage_error_and_makes_nothing(

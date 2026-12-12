@@ -1,0 +1,103 @@
+import json
+import os
+import signal
+import tempfile
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+from support import Fifos, Harness, corpus, fake_cgroup, fake_server
+
+from taipe_perf.cgroup import Cgroup
+from taipe_perf.exit import Exit
+
+CGROUP = os.environ.get("TAIPE_PERF_CGROUP")
+needs_cgroup = pytest.mark.skipif(
+    not CGROUP, reason="needs a delegated cgroup in TAIPE_PERF_CGROUP"
+)
+
+
+@pytest.fixture
+def scratch() -> Iterator[Path]:
+    with tempfile.TemporaryDirectory(prefix="taipe-perf-test-") as path:
+        yield Path(path)
+
+
+def given(scratch: Path, cgroup: Path) -> dict[str, Path]:
+    corpus(scratch / "corpus")
+    scenario = scratch / "scenario.toml"
+    scenario.write_text(f'[corpus]\npath = "corpus"\n[run]\ndata = "{scratch}"\n')
+    server = fake_server(scratch / "taipe-server")
+    return {
+        "scenario": scenario,
+        "cgroup": cgroup,
+        "server": server,
+        "collector": server,
+        "bench": server,
+    }
+
+
+@pytest.fixture
+def cgroup() -> Iterator[Path]:
+    assert CGROUP
+    path = Path(CGROUP)
+    yield path
+    left = [name for name in Cgroup.CHILDREN if (path / name).exists()]
+    Cgroup(path).remove_children()
+    assert not left, f"the run left {left} in its cgroup"
+
+
+def server_said(harness: Harness) -> list[dict]:
+    lines = (harness.run_dir / "server.jsonl").read_bytes()[: 1 << 20].splitlines()
+    return [json.loads(line) for line in lines]
+
+
+def data_directories(scratch: Path) -> list[Path]:
+    return list(scratch.glob("taipe-perf-*"))
+
+
+def test_an_interrupt_while_the_binaries_are_checked_makes_nothing(scratch: Path) -> None:
+    fifos = Fifos(scratch / "fifos", "help")
+    harness = Harness(
+        scratch,
+        given(scratch, fake_cgroup(scratch / "cgroup", "cpu memory io")),
+        env={"FAKE_FIFOS": str(fifos.directory)},
+    )
+    fifos.reached("help")
+    harness.process.send_signal(signal.SIGINT)
+    code, said = harness.finish()
+    assert code == Exit.STOPPED, said
+    assert "stopped early" in said
+    assert not harness.run_dir.exists()
+    assert not data_directories(scratch)
+
+
+@needs_cgroup
+def test_an_interrupt_while_registering_stops_the_server_cleanly(
+    scratch: Path, cgroup: Path
+) -> None:
+    fifos = Fifos(scratch / "fifos", "admin")
+    harness = Harness(scratch, given(scratch, cgroup), env={"FAKE_FIFOS": str(fifos.directory)})
+    fifos.reached("admin")
+    harness.process.send_signal(signal.SIGTERM)
+    code, said = harness.finish()
+    assert code == Exit.STOPPED, said
+    assert harness.state()["state"] == "stopped_early"
+    assert {"text": "stopped cleanly"} in server_said(harness)
+    assert not data_directories(scratch)
+
+
+@needs_cgroup
+def test_an_interrupt_while_the_server_stops_waits_for_its_clean_stop(
+    scratch: Path, cgroup: Path
+) -> None:
+    fifos = Fifos(scratch / "fifos", "stop")
+    harness = Harness(scratch, given(scratch, cgroup), env={"FAKE_FIFOS": str(fifos.directory)})
+    fifos.reached("stop")
+    harness.process.send_signal(signal.SIGINT)
+    fifos.go("stop")
+    code, said = harness.finish()
+    assert code == Exit.STOPPED, said
+    assert harness.state()["state"] == "stopped_early"
+    assert {"text": "stopped cleanly"} in server_said(harness)
+    assert not data_directories(scratch)
