@@ -209,7 +209,6 @@ pub fn index_all(parsers: &Parsers, log: &SqliteReader, index: &mut SqliteIndex)
 /// A Claude Code session the [`Generator`] has started.
 pub struct Session {
     id: String,
-    /// How many lines the session has.
     pub lines: usize,
 }
 
@@ -277,8 +276,8 @@ impl Generator {
         generator
     }
 
-    /// Starts the next session, up to an hour after the last line of the one
-    /// before.
+    /// Starts the next session, whose first line comes between 1.1 s and an
+    /// hour and two minutes after the last line of the one before.
     pub fn session(&mut self) -> Session {
         self.advance(1_000, 3_600_000);
         Session {
@@ -287,8 +286,8 @@ impl Generator {
         }
     }
 
-    /// Returns the next line of `session`, ending in a newline, timed up to
-    /// two minutes after the line before it.
+    /// Returns the next line of `session`, ending in a newline, timed between
+    /// 0.1 s and two minutes after the line before it.
     pub fn line(&mut self, session: &Session) -> Vec<u8> {
         self.advance(100, 120_000);
         let mut line = serde_json::to_vec(&self.record(&session.id)).unwrap();

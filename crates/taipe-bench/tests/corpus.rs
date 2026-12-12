@@ -118,7 +118,7 @@ fn timestamps_advance_and_sessions_vary_in_length() {
             let line: Value = serde_json::from_slice(&generator.line(&session)).unwrap();
             if let Some(timestamp) = line["timestamp"].as_str() {
                 let timestamp: Timestamp = timestamp.parse().unwrap();
-                assert!(timestamp >= previous, "{timestamp} after {last}");
+                assert!(timestamp >= previous, "{timestamp} too soon after {last}");
                 previous = timestamp + SignedDuration::from_millis(100);
                 last = timestamp;
                 timed += 1;
@@ -200,6 +200,10 @@ fn file(path: &str, content: &[u8], lines: u64, entries: u64) -> CorpusFile {
     }
 }
 
+/// The expected entries are written by hand from the collector's rule:
+/// `Harness::kind`, which [`Manifest`] calls, and the reading of each kind in
+/// taipe-collector's `read.rs` and `ingest.rs`, which it restates. A change
+/// to that reading is not caught here.
 #[test]
 fn expected_entries_follow_the_collectors_rule() {
     let dir = TempDir::new().unwrap();

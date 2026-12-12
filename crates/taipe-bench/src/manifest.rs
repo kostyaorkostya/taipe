@@ -23,7 +23,7 @@ pub struct Manifest {
     /// The newline-terminated lines of every file.
     pub lines: u64,
     pub entries: u64,
-    /// The SHA-256 of `sha256sum`'s listing of the files: a line of each
+    /// The SHA-256 of a `sha256sum`-style listing of the files: a line of each
     /// file's SHA-256, two spaces and its path, in the order of `files`.
     pub sha256: String,
     /// The files the collector reads, by path under the root in byte order.
@@ -102,8 +102,8 @@ impl Manifest {
     /// Reads the files a Claude Code collector reads under `dir.join(&root)`,
     /// by the collector's rule: symlinks and what is not a regular file or a
     /// directory are skipped, a transcript gives an entry for each
-    /// newline-terminated line, and any other file it reads gives one unless
-    /// it is empty.
+    /// newline-terminated line, and a write-once file gives one unless it is
+    /// empty.
     ///
     /// # Errors
     ///
