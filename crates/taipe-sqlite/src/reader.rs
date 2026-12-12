@@ -2,8 +2,8 @@ use std::ops::Range;
 use std::path::Path;
 
 use taipe_core::log::{
-    Digest, End, Entry, EntryMeta, LogRead, Lsn, ReadLimit, Report, Scrub, Stopped, StorageError,
-    StreamId, TopicId,
+    Digest, End, Entry, EntryMeta, IdentityId, LogRead, Lsn, ReadLimit, Report, Scrub, Stopped,
+    StorageError, StreamId, TopicId,
 };
 
 use crate::read::LogDb;
@@ -65,6 +65,30 @@ impl SqliteReader {
                 .map_err(crate::error::Error::from)?)
         })
     }
+
+    /// Returns how many streams the log holds of each identity that has
+    /// any, in the order of their ids.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if the database cannot be read.
+    pub fn streams(&self) -> Result<Vec<(IdentityId, u64)>, StorageError> {
+        retry_recovery(|| -> Result<_, StorageError> {
+            let read = || -> rusqlite::Result<Vec<(IdentityId, u64)>> {
+                self.db
+                    .conn()
+                    .prepare_cached(
+                        "SELECT identity, count(*) AS streams FROM streams
+                         GROUP BY identity ORDER BY identity",
+                    )?
+                    .query_map([], |row| {
+                        Ok((IdentityId(row.get("identity")?), row.get("streams")?))
+                    })?
+                    .collect()
+            };
+            Ok(read().map_err(crate::error::Error::from)?)
+        })
+    }
 }
 
 impl LogRead for SqliteReader {
@@ -116,9 +140,9 @@ mod tests {
     use taipe_core::log::backend::Commit;
     use taipe_core::log::conformance::{push, restart, stream};
     use taipe_core::log::{
-        Digest, End, Entry, EntryMeta, Head, Kept, LogRead, LogWrite, Lsn, ProblemKind, ReadLimit,
-        Report, Scrub, Stopped, StorageError, Stored, StreamId, TopicId, TopicProblem, TrainError,
-        Trainable, Trained,
+        Digest, End, Entry, EntryMeta, Head, IdentityId, Kept, LogRead, LogWrite, Lsn, ProblemKind,
+        ReadLimit, Report, Scrub, Stopped, StorageError, Stored, StreamId, TopicId, TopicProblem,
+        TrainError, Trainable, Trained,
     };
     use tempfile::TempDir;
 
@@ -235,6 +259,20 @@ mod tests {
     }
 
     taipe_core::log_conformance!(writer_and_reader);
+
+    #[test]
+    fn streams_are_counted_by_identity_in_the_order_of_their_ids() {
+        let mut both = writer_and_reader();
+        assert_eq!(both.reader.streams().unwrap(), []);
+        push(&mut both, &stream(2, "a"), "h", &["one\n"]);
+        push(&mut both, &stream(1, "a"), "h", &["two\n"]);
+        push(&mut both, &stream(2, "b"), "h", &["three\n"]);
+        restart(&mut both, &stream(2, "b"), "h", &["four\n"]);
+        assert_eq!(
+            both.reader.streams().unwrap(),
+            [(IdentityId([1; 16]), 1), (IdentityId([2; 16]), 2)]
+        );
+    }
 
     #[test]
     fn missing_database_is_refused() {
