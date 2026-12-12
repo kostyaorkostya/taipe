@@ -181,11 +181,13 @@ fn folded(terms: &[String]) -> Vec<String> {
 /// pair of a `hits:` and a `len:` tag, with up to a fixed number per cell.
 /// Each is a span of a doc's text, starting on a word or within one; a
 /// near-miss, two spans of one doc joined, that no doc holds; or a string
-/// of letters that no doc holds. A sample of the spans comes again in
-/// variants: in each time order, with a second term, and with an excluded
-/// term, each from a doc the span matches. A variant is tagged by its
-/// variant alone, so that a grid query's tags select no variant. Terms are
-/// drawn from folded text, so they are in lower case.
+/// of letters that no doc holds. No term holds a control character. A
+/// sample of the spans comes again in variants: in each time order, with a
+/// second term, and with an excluded term, where the term added is a span
+/// starting on a word of a doc the base span matches. A variant is tagged
+/// by its variant alone, so that a grid query's tags select no variant.
+/// Terms are drawn from text folded as FTS5's trigram tokenizer folds it,
+/// so they hold no character that folds further.
 #[derive(PartialEq, Eq, Debug)]
 pub struct QuerySet {
     pub queries: Vec<SetQuery>,
@@ -484,7 +486,8 @@ impl Drawing<'_> {
     }
 
     /// Returns a term of `chars` characters drawn as `draw` says, with the
-    /// tags that say how, or `None` if the doc drawn is too short.
+    /// tags that say how, or `None` if the doc drawn has no such term or the
+    /// term would hold a control character.
     fn term(&mut self, draw: Draw, chars: usize) -> Option<(String, Vec<&'static str>)> {
         match draw {
             Draw::Span => {
@@ -515,9 +518,9 @@ impl Drawing<'_> {
     }
 
     /// Returns `chars` characters of `doc`'s text from the first place, at
-    /// or after one drawn, where a word starts or, unless `word_start`,
-    /// goes on; `None` if there is none or the span holds a control
-    /// character.
+    /// or after one drawn, where a word starts if `word_start`, or where
+    /// one goes on if not; `None` if there is none or the span holds a
+    /// control character.
     fn span(&mut self, doc: u32, chars: usize, word_start: bool) -> Option<String> {
         let text: Vec<char> = self.survey.texts[doc as usize].chars().collect();
         let last = text.len().checked_sub(chars)?;
