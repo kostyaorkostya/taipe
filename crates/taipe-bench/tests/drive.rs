@@ -1135,6 +1135,41 @@ fn an_answer_that_does_not_arrive_in_time_fails_the_request() {
     );
 }
 
+/// A writer whose writes, or else whose flushes, fail.
+struct Failing {
+    write: bool,
+}
+
+impl Write for Failing {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.write {
+            Err(std::io::Error::other("cannot write"))
+        } else {
+            Ok(bytes.len())
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Err(std::io::Error::other("cannot flush"))
+    }
+}
+
+#[test]
+fn driving_returns_the_error_of_writing_a_record() {
+    let address = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let driver = fake_driver(address, 1, Arc::new(SystemClock));
+    let plan = [planned(0.0, 4, Mode::Fresh)];
+    for (write, said) in [(true, "cannot write"), (false, "cannot flush")] {
+        let failed = driver
+            .drive(&plan, &fake_searches(), Failing { write })
+            .unwrap_err();
+        assert_eq!(failed.to_string(), said);
+    }
+}
+
 /// Returns whether the client of `stream` has not closed it yet, reading
 /// and discarding what it sent.
 fn still_open(stream: &TcpStream) -> bool {
