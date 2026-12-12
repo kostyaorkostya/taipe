@@ -77,7 +77,7 @@ perf harness died, with:
 perf/.venv/bin/taipe-perf report perf/runs/smoke-1
 ```
 
-An interrupt stops `report` at once, as it stops any command.
+Unlike `run`, `report` stops at once on an interrupt.
 
 Remove the cgroup once no run uses it; the perf harness removes the
 children it made in it:
