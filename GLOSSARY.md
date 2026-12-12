@@ -681,6 +681,11 @@ limits, the corpus, the tasks, and when the run stops.
 Session logs a run of the perf harness backfills, with a manifest of their
 files and of the entries the server is expected to store from them.
 
+**Query set**:
+The searches a task of a scenario may send, drawn with a seed from an
+index of the corpus, each with tags that say what kind of search it is
+and the hits it finds.
+
 **Task**:
 A workload of a scenario, such as a backfill of the corpus through the
 collector, that a run starts when its trigger fires.
