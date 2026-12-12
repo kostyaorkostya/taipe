@@ -378,6 +378,27 @@ def test_a_peak_not_reset_at_an_intervals_start_is_told_as_such(tmp_path: Path) 
     assert "| 7.0 MB (not reset) |" in summary
 
 
+def test_a_stall_the_kernel_does_not_report_is_no_number(tmp_path: Path) -> None:
+    run_dir = fixture(tmp_path, "complete")
+
+    def without_io_pressure(samples: list[dict]) -> list[dict]:
+        for sample in samples:
+            for reading in [sample.get("server"), *sample.get("processes", {}).values()]:
+                if reading:
+                    del reading["pressure"]["io"]
+        return samples
+
+    rewrite(run_dir / "samples.jsonl", without_io_pressure)
+    RunReport.write(run_dir)
+    first, _ = json.loads((run_dir / "report.json").read_text())["intervals"]
+    assert first["server"]["stall_seconds"]["io"] is None
+    assert first["processes"]["ingest-worker"]["stall_seconds"]["io"] is None
+    assert first["processes"]["ingest-worker"]["stall_seconds"]["cpu"]["value"] == 0.0
+    assert first["pointers"]["stall"] is None
+    text = (run_dir / "report.txt").read_text()
+    assert "server: stalled cpu 0.000 s, memory 0.000 s, io -" in text
+
+
 def test_a_first_interval_that_starts_without_a_marker_has_a_peak_not_reset(
     tmp_path: Path,
 ) -> None:

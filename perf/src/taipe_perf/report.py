@@ -176,6 +176,16 @@ class Cgroups:
     def stall(reading: Record | None, kind: str) -> int:
         return (reading or {}).get("pressure", {}).get(kind, {}).get("some", 0)
 
+    @classmethod
+    def stalled(cls, start: Record | None, end: Record, kind: str) -> Number | None:
+        """Returns the seconds stalled on `kind` between two readings, or `None` when the end's
+        has no such pressure file, as a kernel without pressure stall information leaves."""
+        if kind not in end.get("pressure", {}):
+            return None
+        return NumberClass.RESOURCE.of(
+            (cls.stall(end, kind) - cls.stall(start, kind)) / 1e6, "seconds"
+        )
+
     @staticmethod
     def events(reading: Record | None) -> dict[str, int]:
         return (reading or {}).get("memory_events", {})
@@ -198,10 +208,7 @@ class Cgroups:
             "kernel_bytes_max": RESOURCE.of(
                 max((m.get("kernel", 0) for m in memory), default=0), "bytes"
             ),
-            "stall_seconds": {
-                kind: RESOURCE.of((cls.stall(end, kind) - cls.stall(start, kind)) / 1e6, "seconds")
-                for kind in cls.STALLS
-            },
+            "stall_seconds": {kind: cls.stalled(start, end, kind) for kind in cls.STALLS},
             "memory_events": {
                 name: RESOURCE.of(count - before.get(name, 0), "events")
                 for name, count in cls.events(end).items()
@@ -315,12 +322,7 @@ class Intervals:
                 max((s["server"].get("memory", {}).get("file", 0) for s in within), default=0),
                 "bytes",
             ),
-            "stall_seconds": {
-                kind: RESOURCE.of(
-                    (Cgroups.stall(last, kind) - Cgroups.stall(first, kind)) / 1e6, "seconds"
-                )
-                for kind in Cgroups.STALLS
-            },
+            "stall_seconds": {kind: Cgroups.stalled(first, last, kind) for kind in Cgroups.STALLS},
             "ingest": ingest,
             "index": self.counted(start, end, seconds, "index"),
             "device_bytes_written": RESOURCE.of(written, "bytes"),
@@ -382,7 +384,7 @@ class Intervals:
             "cpu_share": top({n: p["cpu_seconds"]["value"] for n, p in processes.items()}),
             "stall": top(
                 {
-                    n: sum(stall["value"] for stall in p["stall_seconds"].values())
+                    n: sum(stall["value"] for stall in p["stall_seconds"].values() if stall)
                     for n, p in processes.items()
                 }
             ),
