@@ -1,4 +1,5 @@
 use std::ops::{Add, AddAssign, Sub};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Tells the time.
@@ -9,6 +10,16 @@ pub trait Clock {
     /// Returns the time of day, for what is compared across hosts or
     /// reboots.
     fn wall(&self) -> jiff::Timestamp;
+}
+
+impl<C: Clock + ?Sized> Clock for Arc<C> {
+    fn now(&self) -> Instant {
+        (**self).now()
+    }
+
+    fn wall(&self) -> jiff::Timestamp {
+        (**self).wall()
+    }
 }
 
 /// A time on a clock's monotonic timeline, in nanoseconds. Only a [`Clock`]
@@ -116,6 +127,28 @@ mod tests {
     use super::*;
 
     const SECOND: Duration = Duration::from_secs(1);
+
+    struct Stopped;
+
+    impl Clock for Stopped {
+        fn now(&self) -> Instant {
+            Instant::from_nanos(7)
+        }
+
+        fn wall(&self) -> jiff::Timestamp {
+            jiff::Timestamp::from_second(9).unwrap()
+        }
+    }
+
+    #[test]
+    fn a_shared_clock_tells_the_time_of_the_clock_it_shares() {
+        let shared: Arc<dyn Clock + Send + Sync> = Arc::new(Stopped);
+        assert_eq!(Clock::now(&shared), Instant::from_nanos(7));
+        assert_eq!(
+            Clock::wall(&shared),
+            jiff::Timestamp::from_second(9).unwrap()
+        );
+    }
 
     #[test]
     fn an_instant_is_its_nanoseconds() {

@@ -111,7 +111,15 @@ fn ingest_on(
         front,
         backup: backup.map(|backup| (backup as &mut dyn Stream, MAX_FRAME)),
     };
-    ingest(config, channels, keys, INCARNATION, MAX_FRAME, &SystemClock)
+    ingest(
+        config,
+        channels,
+        keys,
+        INCARNATION,
+        MAX_FRAME,
+        &SystemClock,
+        Arc::new(SystemClock),
+    )
 }
 
 fn register(data: &Path, topic: TopicId) -> SqliteRegistry {
@@ -521,6 +529,7 @@ fn ingest_gives_the_backup_server_its_share_of_the_worker_while_both_wait() {
             INCARNATION,
             MAX_FRAME,
             &clock,
+            Arc::new(SystemClock),
         )
     });
 
@@ -657,7 +666,14 @@ fn the_restoring_ingest_worker_waits_for_its_next_tick() {
     let clock = CountedClock(Arc::clone(&reads));
     let began = SystemClock.now();
     let server = thread::spawn(move || {
-        ingest_restoring(config, &mut theirs, INCARNATION, MAX_FRAME, &clock)
+        ingest_restoring(
+            config,
+            &mut theirs,
+            INCARNATION,
+            MAX_FRAME,
+            &clock,
+            Arc::new(SystemClock),
+        )
     });
     thread::sleep(Duration::from_millis(300));
     let read = reads.load(Ordering::Relaxed);
@@ -697,7 +713,14 @@ async fn the_restoring_ingest_worker_answers_the_backup_server_by_the_registry_a
         let config = ingest_worker_config(data.path());
         let (ours, mut theirs) = net::UnixStream::pair().unwrap();
         let server = thread::spawn(move || {
-            ingest_restoring(config, &mut theirs, INCARNATION, MAX_FRAME, &SystemClock)
+            ingest_restoring(
+                config,
+                &mut theirs,
+                INCARNATION,
+                MAX_FRAME,
+                &SystemClock,
+                Arc::new(SystemClock),
+            )
         });
         let (backup, driver) =
             Client::<Backup>::connect(UnixStream::from_std(ours).unwrap(), INCARNATION, MAX_FRAME)
@@ -1030,7 +1053,7 @@ fn the_indexer_indexes_claude_code_transcripts_until_stopped() {
             checks.set(checks.get() + 1);
             checks.get() > 20
         },
-        Box::new(taipe_core::clock::SystemClock),
+        Arc::new(taipe_core::clock::SystemClock),
     )
     .unwrap();
 

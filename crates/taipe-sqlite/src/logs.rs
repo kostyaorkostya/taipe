@@ -1,8 +1,10 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
+use taipe_core::clock::Clock;
 use taipe_core::log::{LogWrite, Logs, StorageError, TopicId};
 
 use crate::checkpoint::CheckpointMode;
@@ -51,6 +53,8 @@ impl SqliteLogs {
         &self,
         every: Duration,
         wal_limit: u64,
+        clock: Arc<dyn Clock + Send + Sync>,
+        on_checkpoint: impl FnMut(Duration) + Send + 'static,
         on_error: impl FnMut(&Path, StorageError) + Send + 'static,
     ) -> std::io::Result<Checkpointer> {
         Checkpointer::spawn(
@@ -58,6 +62,8 @@ impl SqliteLogs {
             LOG_FILE,
             every,
             wal_limit,
+            clock,
+            on_checkpoint,
             on_error,
         )
     }

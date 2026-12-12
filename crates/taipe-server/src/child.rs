@@ -269,7 +269,7 @@ impl Child {
                     &self.config.into_indexer(),
                     &Watched::new(page),
                     &|| stopped.load(Ordering::Relaxed),
-                    Box::new(SystemClock),
+                    Arc::new(SystemClock),
                 )?;
                 Ok(())
             }
@@ -348,6 +348,7 @@ impl Child {
                 self.incarnation,
                 backup_frame,
                 &SystemClock,
+                Arc::new(SystemClock),
             )?;
             return Ok(());
         }
@@ -371,6 +372,7 @@ impl Child {
             self.incarnation,
             frame,
             &SystemClock,
+            Arc::new(SystemClock),
         )?;
         Ok(())
     }

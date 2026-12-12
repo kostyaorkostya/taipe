@@ -1,10 +1,12 @@
 use std::cell::{RefCell, RefMut};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use rusqlite::types::FromSqlError;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, named_params};
+use taipe_core::clock::Clock;
 use taipe_core::index::Timestamp;
 use taipe_core::log::{Digest, End, IdentityId, Lsn, StorageError, TopicId};
 use taipe_core::registry::{
@@ -165,6 +167,8 @@ impl SqliteRegistry {
         &self,
         every: Duration,
         wal_limit: u64,
+        clock: Arc<dyn Clock + Send + Sync>,
+        on_checkpoint: impl FnMut(Duration) + Send + 'static,
         on_error: impl FnMut(&Path, StorageError) + Send + 'static,
     ) -> std::io::Result<Checkpointer> {
         Checkpointer::spawn(
@@ -172,6 +176,8 @@ impl SqliteRegistry {
             CONTROL_FILE,
             every,
             wal_limit,
+            clock,
+            on_checkpoint,
             on_error,
         )
     }
@@ -918,6 +924,7 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
+    use taipe_core::clock::SystemClock;
     use taipe_core::registry::conformance::{Registries, create_topic};
     use taipe_core::registry::{
         BeginError, Operation, OperationId, Refusal, Registry, RegistryRead, RegistryWrite,
@@ -1039,10 +1046,16 @@ mod tests {
 
         let errors = Arc::new(Mutex::new(Vec::new()));
         let checkpointer = writer
-            .checkpointer(Duration::from_millis(10), 0, {
-                let errors = Arc::clone(&errors);
-                move |_, error| errors.lock().unwrap().push(error.to_string())
-            })
+            .checkpointer(
+                Duration::from_millis(10),
+                0,
+                Arc::new(SystemClock),
+                |_| {},
+                {
+                    let errors = Arc::clone(&errors);
+                    move |_, error| errors.lock().unwrap().push(error.to_string())
+                },
+            )
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         while wal_len() > 0 && Instant::now() < deadline {

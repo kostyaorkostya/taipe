@@ -16,6 +16,7 @@ tracing.workspace = true
 zstd = { workspace = true, features = ["zdict_builder"] }
 
 [dev-dependencies]
+jiff.workspace = true
 proptest.workspace = true
 taipe-core = { workspace = true, features = ["conformance"] }
 tempfile.workspace = true

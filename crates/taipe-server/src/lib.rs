@@ -190,7 +190,8 @@ fn report_checkpoint(path: &Path, error: &StorageError) {
 /// topic registry in its control database, with a checkpointer beside it,
 /// serving `channels` as [`ingest::Worker::serve`] does until a peer closes
 /// its channel, and reports which. It checks the front's requests with
-/// `keys` and measures time with `clock`.
+/// `keys` and measures time with `clock`, and the checkpointer with
+/// `checkpoints_clock`.
 ///
 /// # Errors
 ///
@@ -203,6 +204,7 @@ pub fn ingest(
     incarnation: IncarnationId,
     max_frame: usize,
     clock: &dyn Clock,
+    checkpoints_clock: Arc<dyn Clock + Send + Sync>,
 ) -> Result<(), RunError> {
     let _span = info_span!("ingest").entered();
     let mut registry = SqliteRegistryReader::new(&config.data);
@@ -211,6 +213,8 @@ pub fn ingest(
         .checkpointer(
             config.checkpoints.every,
             config.checkpoints.wal_limit,
+            checkpoints_clock,
+            |_| {},
             |path, error| report_checkpoint(path, &error),
         )
         .map_err(RunError::Checkpointer)?;
@@ -229,7 +233,8 @@ pub fn ingest(
 /// Runs the ingest worker of restore mode on the logs under `config.data`,
 /// serving the backup server on `backup` until it closes it, and syncing
 /// with the registry every `config.ingest.sync`, measuring time with
-/// `clock`. Finishing the restore removes the marker the starter made.
+/// `clock`, and the checkpointer with `checkpoints_clock`. Finishing the
+/// restore removes the marker the starter made.
 ///
 /// # Errors
 ///
@@ -241,6 +246,7 @@ pub fn ingest_restoring(
     incarnation: IncarnationId,
     max_frame: usize,
     clock: &dyn Clock,
+    checkpoints_clock: Arc<dyn Clock + Send + Sync>,
 ) -> Result<(), RunError> {
     let _span = info_span!("ingest").entered();
     let mut registry = SqliteRegistryReader::new(&config.data);
@@ -252,6 +258,8 @@ pub fn ingest_restoring(
         .checkpointer(
             config.checkpoints.every,
             config.checkpoints.wal_limit,
+            checkpoints_clock,
+            |_| {},
             |path, error| report_checkpoint(path, &error),
         )
         .map_err(RunError::Checkpointer)?;
@@ -534,13 +542,15 @@ pub fn indexer(
     config: &IndexerConfig,
     watchdog: &dyn Watchdog,
     stop: &dyn Fn() -> bool,
-    clock: Box<dyn Clock>,
+    clock: Arc<dyn Clock + Send + Sync>,
 ) -> io::Result<()> {
     let _span = info_span!("indexer").entered();
     let mut topics = SqliteIndexes::new(&config.data, config.line_ceiling);
     let _checkpointer = topics.checkpointer(
         config.checkpoints.every,
         config.checkpoints.wal_limit,
+        Arc::clone(&clock),
+        |_| {},
         |path, error| report_checkpoint(path, &error),
     )?;
     indexer::run(
@@ -549,7 +559,7 @@ pub fn indexer(
         taipe_parsers::parsers(config.line_ceiling),
         watchdog,
         stop,
-        clock,
+        Box::new(clock),
     );
     Ok(())
 }

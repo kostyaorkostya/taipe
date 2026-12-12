@@ -3,11 +3,13 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags};
+use taipe_core::clock::Clock;
 use taipe_core::log::StorageError;
 use tracing::debug;
 
@@ -22,7 +24,8 @@ const BUSY_TIMEOUT: Duration = Duration::from_millis(100);
 /// Checkpoints, on a thread of its own and with connections of its own,
 /// every database named `file` in the directories under `root`: passively
 /// on each tick, and truncating its WAL once that is past `wal_limit`.
-/// Stops when dropped.
+/// Hands `on_checkpoint` how long each database's checkpoint took on
+/// `clock`, and `on_error` each failure. Stops when dropped.
 pub struct Checkpointer {
     stop: Option<mpsc::Sender<()>>,
     thread: Option<JoinHandle<()>>,
@@ -37,6 +40,8 @@ impl Checkpointer {
         file: &'static str,
         every: Duration,
         wal_limit: u64,
+        clock: Arc<dyn Clock + Send + Sync>,
+        mut on_checkpoint: impl FnMut(Duration) + Send + 'static,
         mut on_error: impl FnMut(&Path, StorageError) + Send + 'static,
     ) -> io::Result<Self> {
         let (stop, stopped) = mpsc::channel::<()>();
@@ -45,7 +50,15 @@ impl Checkpointer {
             .spawn(move || {
                 let mut conns = HashMap::new();
                 while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(every) {
-                    tick(&root, file, wal_limit, &mut conns, &mut on_error);
+                    tick(
+                        &root,
+                        file,
+                        wal_limit,
+                        &mut conns,
+                        &*clock,
+                        &mut on_checkpoint,
+                        &mut on_error,
+                    );
                 }
             })?;
         Ok(Self {
@@ -69,6 +82,8 @@ fn tick(
     file: &str,
     wal_limit: u64,
     conns: &mut HashMap<PathBuf, Held>,
+    clock: &dyn Clock,
+    on_checkpoint: &mut impl FnMut(Duration),
     on_error: &mut impl FnMut(&Path, StorageError),
 ) {
     let dirs = match fs::read_dir(root) {
@@ -91,9 +106,13 @@ fn tick(
                 continue;
             }
         };
-        if let Err(error) = checkpoint_past(&path, file, wal_limit, conns) {
-            conns.remove(&path);
-            on_error(&path, error.into());
+        let started = clock.now();
+        match checkpoint_past(&path, file, wal_limit, conns) {
+            Ok(()) => on_checkpoint(clock.now().saturating_duration_since(started)),
+            Err(error) => {
+                conns.remove(&path);
+                on_error(&path, error.into());
+            }
         }
         present.insert(path);
     }
@@ -289,6 +308,7 @@ mod tests {
     }
 
     mod checkpointer {
+        use std::cell::Cell;
         use std::path::{Path, PathBuf};
         use std::sync::{Arc, Mutex};
         use std::time::{Duration, Instant};
@@ -300,6 +320,7 @@ mod tests {
 
         use std::collections::HashMap;
 
+        use taipe_core::clock::{Clock, SystemClock};
         use taipe_core::log::{Logs, StorageError};
 
         use super::append;
@@ -332,7 +353,7 @@ mod tests {
         fn start(logs: &SqliteLogs, wal_limit: u64) -> (Checkpointer, Errors) {
             let errors = Errors::default();
             let checkpointer = logs
-                .checkpointer(TICK, wal_limit, {
+                .checkpointer(TICK, wal_limit, Arc::new(SystemClock), |_| {}, {
                     let errors = Arc::clone(&errors);
                     move |path, error| {
                         errors
@@ -419,10 +440,26 @@ mod tests {
             let mut on_error =
                 |path: &Path, error: StorageError| panic!("{}: {error}", path.display());
 
-            tick(&root, LOG_FILE, u64::MAX, &mut conns, &mut on_error);
+            tick(
+                &root,
+                LOG_FILE,
+                u64::MAX,
+                &mut conns,
+                &Stepped::default(),
+                &mut |_| {},
+                &mut on_error,
+            );
             assert_eq!(conns.len(), 1);
             Logs::remove(&mut logs, TOPIC).unwrap();
-            tick(&root, LOG_FILE, u64::MAX, &mut conns, &mut on_error);
+            tick(
+                &root,
+                LOG_FILE,
+                u64::MAX,
+                &mut conns,
+                &Stepped::default(),
+                &mut |_| {},
+                &mut on_error,
+            );
             assert!(conns.is_empty());
         }
 
@@ -439,9 +476,56 @@ mod tests {
                 LOG_FILE,
                 0,
                 &mut conns,
+                &Stepped::default(),
+                &mut |_| {},
                 &mut on_error,
             );
             assert!(conns.is_empty());
+        }
+
+        #[test]
+        fn each_database_checkpointed_reports_its_time_and_a_failed_one_none() {
+            let data = TempDir::new().unwrap();
+            let mut logs = SqliteLogs::new(data.path());
+            append(logs.create(TOPIC).unwrap(), 1);
+            append(logs.create(TopicId([2; 16])).unwrap(), 1);
+            let broken = log_path(data.path(), TopicId([3; 16]));
+            fs::create_dir_all(broken.parent().unwrap()).unwrap();
+            fs::write(&broken, b"not a database at all, not even close").unwrap();
+            let mut took = Vec::new();
+            let mut failed = Vec::new();
+
+            tick(
+                &data.path().join("logs"),
+                LOG_FILE,
+                u64::MAX,
+                &mut HashMap::new(),
+                &Stepped::default(),
+                &mut |duration| took.push(duration),
+                &mut |path: &Path, _| failed.push(path.to_owned()),
+            );
+            assert_eq!(took, [Stepped::STEP; 2]);
+            assert_eq!(failed, [broken]);
+        }
+
+        /// A clock that moves on by [`Stepped::STEP`] each time it is read.
+        #[derive(Default)]
+        struct Stepped(Cell<u64>);
+
+        impl Stepped {
+            const STEP: Duration = Duration::from_millis(3);
+        }
+
+        impl Clock for Stepped {
+            fn now(&self) -> taipe_core::clock::Instant {
+                let now = self.0.get() + 3_000_000;
+                self.0.set(now);
+                taipe_core::clock::Instant::from_nanos(now)
+            }
+
+            fn wall(&self) -> jiff::Timestamp {
+                jiff::Timestamp::UNIX_EPOCH
+            }
         }
 
         #[test]
@@ -454,12 +538,28 @@ mod tests {
             let mut conns = HashMap::new();
             let mut on_error =
                 |path: &Path, error: StorageError| panic!("{}: {error}", path.display());
-            tick(&root, LOG_FILE, u64::MAX, &mut conns, &mut on_error);
+            tick(
+                &root,
+                LOG_FILE,
+                u64::MAX,
+                &mut conns,
+                &Stepped::default(),
+                &mut |_| {},
+                &mut on_error,
+            );
 
             Logs::remove(&mut logs, TOPIC).unwrap();
             append(logs.create(TOPIC).unwrap(), 50);
             assert!(wal_len(&path) > 0);
-            tick(&root, LOG_FILE, 0, &mut conns, &mut on_error);
+            tick(
+                &root,
+                LOG_FILE,
+                0,
+                &mut conns,
+                &Stepped::default(),
+                &mut |_| {},
+                &mut on_error,
+            );
             assert_eq!(wal_len(&path), 0);
             assert_eq!(
                 Some(conns[&path].file),

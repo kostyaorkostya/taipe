@@ -1,8 +1,10 @@
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
+use taipe_core::clock::Clock;
 use taipe_core::index::{Indexes, Indexing};
 use taipe_core::log::{StorageError, TopicId};
 
@@ -50,6 +52,8 @@ impl SqliteIndexes {
         &self,
         every: Duration,
         wal_limit: u64,
+        clock: Arc<dyn Clock + Send + Sync>,
+        on_checkpoint: impl FnMut(Duration) + Send + 'static,
         on_error: impl FnMut(&Path, StorageError) + Send + 'static,
     ) -> std::io::Result<Checkpointer> {
         Checkpointer::spawn(
@@ -57,6 +61,8 @@ impl SqliteIndexes {
             INDEX_FILE,
             every,
             wal_limit,
+            clock,
+            on_checkpoint,
             on_error,
         )
     }
