@@ -378,7 +378,6 @@ def test_the_query_load_states_the_rate_achieved_and_how_late_requests_were_sent
     assert values(load["send_lag"]) == pytest.approx(
         {"p50": 0.01, "p90": 0.51, "p99": 0.51, "max": 0.51}
     )
-    assert load["driver_cores"]["value"] == pytest.approx(0.0)
 
 
 def test_the_report_writes_the_query_numbers_as_words(tmp_path: Path) -> None:
@@ -432,3 +431,49 @@ def test_a_run_stopped_mid_plan_tells_the_requests_planned_from_those_recorded(
     assert "  queries: 2 requests planned, 0 of them recorded; 0 answered" in Text.render(report)
     [load] = report["validity"]["query_load"]
     assert (load["planned"]["value"], load["recorded"]["value"]) == (6, 2)
+
+
+def test_the_driver_cores_are_its_cpu_over_the_task(tmp_path: Path) -> None:
+    path = run_dir(tmp_path, [request(0.0, 1, hits=3), request(0.5, 1, hits=3)])
+    samples = [json.loads(line) for line in (path / "samples.jsonl").read_text().splitlines()]
+    for sample in samples:
+        if "clients" in sample:
+            sample["clients"]["driver"]["cpu"]["usage_usec"] += 500_000 * sample["tick"]
+    (path / "samples.jsonl").write_text("".join(json.dumps(s) + "\n" for s in samples))
+    [load] = report_of(path)["validity"]["query_load"]
+    assert load["driver_cores"]["value"] == pytest.approx(0.5)
+
+
+def test_a_task_started_after_the_run_places_its_requests_from_its_start(tmp_path: Path) -> None:
+    markers = [
+        marker(0, "task-start", "backfill", 0),
+        marker(1, "task-start", "search", 1),
+        marker(2, "ingest-complete", None, 2),
+        marker(3, "index-complete", None, 2),
+        marker(4, "task-end", "backfill", 2),
+        marker(5, "task-end", "search", 3),
+    ]
+    requests = [request(0.5, 1, hits=3), request(0.9, 1, hits=3), request(1.5, 2, hits=40)]
+    first, second, third = report_of(run_dir(tmp_path, requests, markers))["intervals"]
+    assert first["queries"] is None
+    assert second["queries"]["planned"]["value"] == 2
+    assert third["queries"]["planned"]["value"] == 1
+
+
+def test_a_run_whose_answers_all_found_nothing_answered_its_requests(tmp_path: Path) -> None:
+    requests = [request(0.5, 3, hits=0), request(1.0, 3, hits=0)]
+    queries = check(report_of(run_dir(tmp_path, requests)), "queries")
+    assert queries["status"] == "passed"
+    assert queries["detail"] == "2 requests: 2 empty"
+
+
+def test_the_send_lag_counts_refused_requests_and_an_edge_falls_in_the_later_interval(
+    tmp_path: Path,
+) -> None:
+    requests = [request(0.0, 1, hits=3), request(2.0, 1, sent=2.5, outcome="busy")]
+    report = report_of(run_dir(tmp_path, requests))
+    [load] = report["validity"]["query_load"]
+    assert load["send_lag"]["max"]["value"] == pytest.approx(0.5)
+    first, second = report["intervals"]
+    assert first["queries"]["planned"]["value"] == 1
+    assert second["queries"]["planned"]["value"] == 1
