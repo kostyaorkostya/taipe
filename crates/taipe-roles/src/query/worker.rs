@@ -11,7 +11,7 @@ use taipe_core::search::{
 use taipe_ipc::{Cancels, IncarnationId, serve};
 use taipe_metrics::MetricsWrite;
 use taipe_metrics::table::{self, QueryMethod};
-use taipe_wire::auth::{Authenticated, ConnectionId, Forwarded, ListVoucher, Method, WorkerKeys};
+use taipe_wire::auth::{Authenticated, ConnectionId, Method, WorkerKeys};
 use taipe_wire::noise::HASH_LEN;
 use taipe_wire::query::{self as wire, Answer, ShowArgs};
 use tracing::{debug, error};
@@ -46,13 +46,6 @@ impl<'a> Worker<'a> {
             clock,
             metrics,
         }
-    }
-
-    /// Records the run of a request of `method` taken at `taken`.
-    fn ran(&self, method: QueryMethod, taken: Instant) {
-        let took = self.clock.now().saturating_duration_since(taken);
-        self.metrics
-            .time(table::QUERY_RUN_DURATION.at(method), took);
     }
 
     /// Answers the query front's requests on `stream` until it closes, as
@@ -114,6 +107,24 @@ impl From<Plain> for Answered {
 }
 
 impl Serving<'_, '_> {
+    /// Runs `run` on a request of `method`, and records how long it ran if
+    /// the request passed the worker's checks.
+    fn timed(
+        &mut self,
+        method: QueryMethod,
+        run: impl FnOnce(&mut Self) -> Result<Answered, Unchecked>,
+    ) -> Result<Answered, Unchecked> {
+        let taken = self.worker.clock.now();
+        let answered = run(self);
+        if answered.is_ok() {
+            let took = self.worker.clock.now().saturating_duration_since(taken);
+            self.worker
+                .metrics
+                .time(table::QUERY_RUN_DURATION.at(method), took);
+        }
+        answered
+    }
+
     /// Returns how the worker answers the request of `id` on `connection`,
     /// whose messages hash to `hash`, with `answer`, MAC'd unless it is one
     /// sent without a `Mac`. `topic` is the topic it ran on, if any.
@@ -144,24 +155,82 @@ impl Service for Serving<'_, '_> {
         Search { forwarded }: Search,
         interrupt: &Interrupt,
     ) -> Result<Answered, Unchecked> {
-        let taken = self.worker.clock.now();
-        let answered = self.run_search(&forwarded, interrupt);
-        self.worker.ran(QueryMethod::Search, taken);
-        answered
+        self.timed(QueryMethod::Search, |serving| {
+            let search = wire::open_search(
+                serving.keys,
+                &forwarded,
+                serving.worker.clock.now().as_nanos(),
+            )
+            .map_err(|error| Unchecked::of(&error, Method::Search))?;
+            let authorized = forwarded.voucher.authorized;
+            let topic = authorized.topic;
+            let page = match search {
+                Ok(search) => {
+                    let expiry = Instant::from_nanos(authorized.expiry);
+                    let clock = Arc::clone(&serving.worker.clock);
+                    let interrupt = interrupt.clone().or_when(move || clock.now() >= expiry);
+                    serving
+                        .worker
+                        .search_topic(topic, &search.query, &interrupt)
+                }
+                Err(detail) => {
+                    debug!(?topic, detail, "search refused as invalid");
+                    Err(SearchError::Invalid(detail))
+                }
+            };
+            match &page {
+                Err(error @ (SearchError::Read(ReadError::Storage(_)) | SearchError::Seal(_))) => {
+                    error!(?topic, %error, "search failed");
+                }
+                Err(SearchError::Invalid(_)) | Ok(_) => {}
+                Err(error) => debug!(?topic, %error, "search refused"),
+            }
+            Ok(serving.answered(
+                (authorized.connection, authorized.id, &authorized.hash),
+                Some(topic),
+                page.map_or_else(SearchError::answer, |page| Ok(Answer::Search(page))),
+            ))
+        })
     }
 
     fn show(&mut self, Show { forwarded }: Show) -> Result<Answered, Unchecked> {
-        let taken = self.worker.clock.now();
-        let answered = self.run_show(&forwarded);
-        self.worker.ran(QueryMethod::Show, taken);
-        answered
+        self.timed(QueryMethod::Show, |serving| {
+            let show = wire::open_show(
+                serving.keys,
+                &forwarded,
+                serving.worker.clock.now().as_nanos(),
+            )
+            .map_err(|error| Unchecked::of(&error, Method::Show))?;
+            let authorized = forwarded.voucher.authorized;
+            let topic = authorized.topic;
+            let shown = serving.worker.show_entry(topic, &show);
+            match &shown {
+                Err(error @ ShowError::Read(ReadError::Storage(_))) => {
+                    error!(?topic, %error, "show failed");
+                }
+                Err(error) => debug!(?topic, %error, "show refused"),
+                Ok(_) => {}
+            }
+            Ok(serving.answered(
+                (authorized.connection, authorized.id, &authorized.hash),
+                Some(topic),
+                shown.map_or_else(ShowError::answer, |shown| Ok(Answer::Show(shown))),
+            ))
+        })
     }
 
     fn list(&mut self, List { listed }: List) -> Result<Answered, Unchecked> {
-        let taken = self.worker.clock.now();
-        let answered = self.run_list(&listed);
-        self.worker.ran(QueryMethod::List, taken);
-        answered
+        self.timed(QueryMethod::List, |serving| {
+            let page =
+                wire::open_list(serving.keys, &listed, serving.worker.clock.now().as_nanos())
+                    .map_err(|error| Unchecked::of(&error, Method::List))?;
+            let voucher = &listed.voucher;
+            Ok(serving.answered(
+                (voucher.connection, voucher.id, &voucher.hash),
+                None,
+                Ok(Answer::List(page)),
+            ))
+        })
     }
 
     fn deny(&mut self, Deny { denied }: Deny) -> Option<Authenticated> {
@@ -178,74 +247,6 @@ impl Service for Serving<'_, '_> {
             .authenticate(&key, voucher.id, &voucher.hash)
             .expect("a denial fits a message");
         Some(answered)
-    }
-}
-
-impl Serving<'_, '_> {
-    fn run_search(
-        &mut self,
-        forwarded: &Forwarded,
-        interrupt: &Interrupt,
-    ) -> Result<Answered, Unchecked> {
-        let search = wire::open_search(self.keys, forwarded, self.worker.clock.now().as_nanos())
-            .map_err(|error| Unchecked::of(&error, Method::Search))?;
-        let authorized = forwarded.voucher.authorized;
-        let topic = authorized.topic;
-        let page = match search {
-            Ok(search) => {
-                let expiry = Instant::from_nanos(authorized.expiry);
-                let clock = Arc::clone(&self.worker.clock);
-                let interrupt = interrupt.clone().or_when(move || clock.now() >= expiry);
-                self.worker.search_topic(topic, &search.query, &interrupt)
-            }
-            Err(detail) => {
-                debug!(?topic, detail, "search refused as invalid");
-                Err(SearchError::Invalid(detail))
-            }
-        };
-        match &page {
-            Err(error @ (SearchError::Read(ReadError::Storage(_)) | SearchError::Seal(_))) => {
-                error!(?topic, %error, "search failed");
-            }
-            Err(SearchError::Invalid(_)) | Ok(_) => {}
-            Err(error) => debug!(?topic, %error, "search refused"),
-        }
-        Ok(self.answered(
-            (authorized.connection, authorized.id, &authorized.hash),
-            Some(topic),
-            page.map_or_else(SearchError::answer, |page| Ok(Answer::Search(page))),
-        ))
-    }
-
-    fn run_show(&mut self, forwarded: &Forwarded) -> Result<Answered, Unchecked> {
-        let show = wire::open_show(self.keys, forwarded, self.worker.clock.now().as_nanos())
-            .map_err(|error| Unchecked::of(&error, Method::Show))?;
-        let authorized = forwarded.voucher.authorized;
-        let topic = authorized.topic;
-        let shown = self.worker.show_entry(topic, &show);
-        match &shown {
-            Err(error @ ShowError::Read(ReadError::Storage(_))) => {
-                error!(?topic, %error, "show failed");
-            }
-            Err(error) => debug!(?topic, %error, "show refused"),
-            Ok(_) => {}
-        }
-        Ok(self.answered(
-            (authorized.connection, authorized.id, &authorized.hash),
-            Some(topic),
-            shown.map_or_else(ShowError::answer, |shown| Ok(Answer::Show(shown))),
-        ))
-    }
-
-    fn run_list(&self, listed: &Forwarded<ListVoucher>) -> Result<Answered, Unchecked> {
-        let page = wire::open_list(self.keys, listed, self.worker.clock.now().as_nanos())
-            .map_err(|error| Unchecked::of(&error, Method::List))?;
-        let voucher = &listed.voucher;
-        Ok(self.answered(
-            (voucher.connection, voucher.id, &voucher.hash),
-            None,
-            Ok(Answer::List(page)),
-        ))
     }
 }
 

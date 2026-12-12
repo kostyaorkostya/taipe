@@ -2998,7 +2998,8 @@ fn counted(metrics: &MemoryMetrics) -> [u64; 3] {
 }
 
 /// The worker's readers search with `GrepSearch`, which feeds every doc of
-/// [`STREAMS`] newest first, the three of `b` before any `alpha`.
+/// [`STREAMS`] newest first, the three of `b` before any `alpha`. A list
+/// that fails the worker's check is not timed.
 #[test]
 fn each_search_moves_the_counters_by_what_it_took_checked_and_returned_and_each_run_is_timed() {
     let clock = Arc::new(Manual::default());
@@ -3045,6 +3046,14 @@ fn each_search_moves_the_counters_by_what_it_took_checked_and_returned_and_each_
     assert!(worker.show(show(entry, 0, 0)).is_ok());
     let list = listing(None, page_of(1, false), u64::MAX);
     assert!(listed(worker.serving(&KEYS), list).is_ok());
+    let mut rejected = listing(None, page_of(1, false), u64::MAX);
+    rejected.listed.voucher.id += 1;
+    let log = Log::start();
+    assert!(matches!(
+        worker.serving(&KEYS).list(rejected),
+        Err(Unchecked::Rejected)
+    ));
+    log.take();
     for method in [QueryMethod::Show, QueryMethod::List] {
         let runs = table::QUERY_RUN_DURATION.at(method);
         assert_eq!(observed(&metrics, runs), (1, 0), "{method:?}");

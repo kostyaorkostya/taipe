@@ -129,7 +129,7 @@ table! {
         "From the query front queueing a request for the query worker to handing it to the worker, for each request handed over, denials included.";
     pub QUERY_RUN_DURATION: histogram<QueryMethod>(Buckets::micros(4, 24))
         "taipe_query_run_duration_seconds" ["query-worker"]
-        "From the query worker taking a search, show or list from the query front to its answer, by method, those it refused included; denials left out.";
+        "From the query worker taking a search, show or list from the query front to its answer, by method, for each that passed the worker's checks, those it refused as invalid, not indexed, stale or ambiguous included; denials left out.";
     pub QUERY_CANDIDATES: counter "taipe_query_candidates_total" ["query-worker"]
         "Candidates the index proposed that the query worker's searches with terms took, those of searches that failed included.";
     pub QUERY_DOCS_CHECKED: counter "taipe_query_docs_checked_total" ["query-worker"]
