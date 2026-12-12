@@ -2,6 +2,7 @@ import fcntl
 import json
 import os
 import shutil
+import signal
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -10,7 +11,7 @@ import pytest
 from support import script
 
 from taipe_perf.cli import main
-from taipe_perf.exit import Exit, UsageError
+from taipe_perf.exit import Exit, Interrupted, UsageError
 from taipe_perf.live import Live
 from taipe_perf.report import Recorded, RunReport
 from taipe_perf.server import Server
@@ -887,6 +888,24 @@ def test_the_report_command_writes_the_report_and_exits_as_the_run_ended(
         for written in (RunReport.JSON, RunReport.TEXT, RunReport.SUMMARY):
             assert (run_dir / written).is_file()
         assert f"reported in {run_dir / RunReport.TEXT}: {said}\n" in capfd.readouterr().err
+
+
+def test_the_report_command_leaves_the_stop_signals_to_python(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def handlers() -> dict[int, Any]:
+        return {signum: signal.getsignal(signum) for signum in Interrupted.SIGNALS}
+
+    during = []
+
+    def write(path: Path) -> dict[str, Any]:
+        during.append(handlers())
+        raise UsageError("stop here")
+
+    monkeypatch.setattr(RunReport, "write", write)
+    before = handlers()
+    assert main(["report", str(tmp_path)]) == Exit.USAGE
+    assert during == [before]
 
 
 def test_a_directory_that_is_no_run_directory_is_a_usage_error(

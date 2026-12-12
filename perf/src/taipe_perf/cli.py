@@ -50,10 +50,10 @@ def parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    args = parser().parse_args(argv)
+    if args.command == "report":
+        return reported(args.run_dir)
     with Interrupted.held():
-        args = parser().parse_args(argv)
-        if args.command == "report":
-            return reported(args.run_dir)
         given = Given(
             scenario=args.scenario,
             run_dir=args.run_dir,
