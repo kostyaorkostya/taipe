@@ -47,11 +47,16 @@ data = "../disk"
     assert len(scenario.sha256) == 64
 
 
-def test_a_scenario_without_server_settings_or_data_has_none(tmp_path: Path) -> None:
-    scenario = Scenario.load(write(tmp_path, '[corpus]\npath = "/corpus"\n'))
+def test_a_scenario_without_server_settings_has_none(tmp_path: Path) -> None:
+    scenario = Scenario.load(write(tmp_path, '[corpus]\npath = "/corpus"\n[run]\ndata = "/d"\n'))
     assert scenario.settings == {}
-    assert scenario.data is None
+    assert scenario.data == Path("/d")
     assert scenario.corpus == Path("/corpus")
+
+
+def test_a_scenario_that_names_no_place_for_the_data_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(UsageError, match=r"run\.data is required"):
+        Scenario.load(write(tmp_path, '[corpus]\npath = "/corpus"\n'))
 
 
 @pytest.mark.parametrize(

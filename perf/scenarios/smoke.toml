@@ -5,3 +5,6 @@ config."query.worker.lanes" = 2
 
 [corpus]
 path = "../corpora/smoke"
+
+[run]
+data = "/var/tmp"

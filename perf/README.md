@@ -102,7 +102,7 @@ config."query.worker.lanes" = 2     # any key of the server's configuration
 path = "../corpora/smoke"           # made by `taipe-bench corpus`
 
 [run]
-data = "/var/tmp"                   # where the data directory is made; the temporary directory if unset
+data = "/var/tmp"                   # required: where, on the disk to measure, the data directory is made
 ```
 
 `server.resources` is rendered as the configuration's `resources`, with each

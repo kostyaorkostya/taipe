@@ -2,7 +2,6 @@ import json
 import os
 import shutil
 import sys
-import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -70,7 +69,7 @@ class Run:
             binaries = Binaries.given(given.server, given.collector, given.bench)
             cgroup = Cgroup.given(given.cgroup)
             corpus = Corpus.open(scenario.corpus)
-        root = scenario.data or Path(tempfile.gettempdir())
+        root = scenario.data
         if not root.is_dir():
             raise Unusable(f"the scenario's data directory's place {root} is not a directory")
         data = root.absolute() / f"taipe-perf-{random(cls.NAME_BYTES).hex()}"

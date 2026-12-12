@@ -105,7 +105,9 @@ def test_a_run_directory_is_made_once_and_written_whole(tmp_path: Path) -> None:
 
 def test_the_manifest_records_what_the_run_was_given_and_where_it_ran(tmp_path: Path) -> None:
     scenario_path = tmp_path / "scenario.toml"
-    scenario_path.write_text('[server]\nresources.memory = "1GiB"\n[corpus]\npath = "c"\n')
+    scenario_path.write_text(
+        '[server]\nresources.memory = "1GiB"\n[corpus]\npath = "c"\n[run]\ndata = "d"\n'
+    )
     scenario = Scenario.load(scenario_path)
     tools = [script(tmp_path / name, "true") for name in ("server", "collector", "bench")]
     binaries = Binaries.given(*tools)
@@ -128,7 +130,11 @@ def test_the_manifest_records_what_the_run_was_given_and_where_it_ran(tmp_path: 
         "scenario": {
             "path": str(scenario_path),
             "sha256": hashlib.sha256(scenario_path.read_bytes()).hexdigest(),
-            "table": {"server": {"resources": {"memory": "1GiB"}}, "corpus": {"path": "c"}},
+            "table": {
+                "server": {"resources": {"memory": "1GiB"}},
+                "corpus": {"path": "c"},
+                "run": {"data": "d"},
+            },
         },
         "config": config,
         "binaries": {

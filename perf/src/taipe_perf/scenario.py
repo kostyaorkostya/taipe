@@ -18,7 +18,7 @@ class Scenario:
     table: Table
     settings: Settings
     corpus: Path
-    data: Path | None
+    data: Path
 
     SECTIONS = frozenset({"server", "corpus", "run"})
     SERVER = frozenset({"resources", "config"})
@@ -61,14 +61,18 @@ class Scenario:
         if limits:
             tables.append((("resources",), limits))
         settings = ServerConfig.settings(tables)
-        data = run.get("data")
+        corpus_path = beside(path, string(corpus["path"], "corpus.path"))
+        if "data" not in run:
+            raise UsageError(
+                "run.data is required: the place, on the disk to measure, to make the data directory in"
+            )
         return cls(
             path=path,
             sha256=sha256,
             table=table,
             settings=settings,
-            corpus=beside(path, string(corpus["path"], "corpus.path")),
-            data=None if data is None else beside(path, string(data, "run.data")),
+            corpus=corpus_path,
+            data=beside(path, string(run["data"], "run.data")),
         )
 
     def to_json(self) -> dict[str, Any]:

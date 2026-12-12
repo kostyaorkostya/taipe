@@ -12,7 +12,7 @@ from taipe_perf.exit import Exit, Interrupted
 def given(tmp_path: Path) -> dict[str, Path]:
     corpus(tmp_path / "corpus")
     scenario = tmp_path / "scenario.toml"
-    scenario.write_text('[corpus]\npath = "corpus"\n')
+    scenario.write_text('[corpus]\npath = "corpus"\n[run]\ndata = "."\n')
     return {
         "scenario": scenario,
         "run_dir": tmp_path / "run",
@@ -71,7 +71,9 @@ def test_the_stop_signals_are_as_they_were_after_the_command(given: dict[str, Pa
 def test_a_wrong_scenario_is_a_usage_error_and_makes_nothing(
     given: dict[str, Path], capsys: pytest.CaptureFixture[str]
 ) -> None:
-    given["scenario"].write_text('[corpus]\npath = "corpus"\n[server]\nconfig.key = "k"\n')
+    given["scenario"].write_text(
+        '[corpus]\npath = "corpus"\n[run]\ndata = "."\n[server]\nconfig.key = "k"\n'
+    )
     assert main(argv(given)) == Exit.USAGE
     assert "key is the perf harness's to set" in capsys.readouterr().err
     assert not given["run_dir"].exists()
