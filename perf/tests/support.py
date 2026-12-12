@@ -150,12 +150,13 @@ class Harness:
         *extra: str,
         env: dict[str, str] | None = None,
         stderr: int = subprocess.STDOUT,
+        wrapper: tuple[str, ...] = (),
     ) -> None:
         self.run_dir = scratch / "run"
         self.output = scratch / "output"
         with open(self.output, "wb") as out:
             self.process = subprocess.Popen(
-                [sys.executable, "-m", "taipe_perf", "run", given["scenario"]]
+                [*wrapper, sys.executable, "-m", "taipe_perf", "run", given["scenario"]]
                 + ["--run-dir", self.run_dir, "--cgroup", given["cgroup"], *extra]
                 + [f"--{name}={given[name]}" for name in ("server", "collector", "bench")],
                 stdin=subprocess.DEVNULL,

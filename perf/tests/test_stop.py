@@ -225,3 +225,23 @@ def test_a_run_whose_output_is_gone_ends_as_it_did_all_the_same(
     assert code == (Exit.STOPPED if interrupt else Exit.VALID), harness.state()
     assert harness.state() == {"state": state}
     assert not data_directories(scratch)
+
+
+@needs_cgroup
+def test_a_hangup_ignored_as_the_run_starts_stays_ignored(
+    scratch: Path, cgroup: Path, hold: Callable[..., Fifos]
+) -> None:
+    fifos = hold("admin", "stop")
+    harness = Harness(
+        scratch,
+        given(scratch, cgroup),
+        env={"FAKE_FIFOS": str(fifos.directory)},
+        wrapper=("nohup",),
+    )
+    for step in ["admin"] * 3 + ["stop"]:
+        fifos.reached(step)
+        harness.process.send_signal(signal.SIGHUP)
+        fifos.go(step)
+    code, said = harness.finish()
+    assert code == Exit.VALID, said
+    assert harness.state() == {"state": "completed"}

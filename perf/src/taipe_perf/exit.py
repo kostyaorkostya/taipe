@@ -44,23 +44,30 @@ class Interrupted(Exception):
 
     While `held`, the stop signals are blocked but in `waiting` regions, so the first one raises
     `Interrupted` there and nowhere else: one that arrives outside them stays pending, for
-    `pending` to tell. Later signals are ignored. Processes started outside a `waiting` region
+    `pending` to tell. Later signals are ignored, and so is one ignored as the command starts,
+    as under `nohup`. Processes started outside a `waiting` region
     inherit the signals blocked: the server blocks SIGINT and SIGTERM anyway, to read them from
     a signalfd, and runs in a session of its own, which no hangup reaches.
     """
 
     SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+    stops: tuple[int, ...] = ()
 
     @classmethod
     @contextmanager
     def held(cls) -> Iterator[None]:
         def interrupt(signum: int, frame: FrameType | None) -> None:
-            for each in cls.SIGNALS:
+            for each in cls.stops:
                 signal.signal(each, signal.SIG_IGN)
             raise cls
 
-        handlers = {signum: signal.signal(signum, interrupt) for signum in cls.SIGNALS}
-        mask = signal.pthread_sigmask(signal.SIG_BLOCK, cls.SIGNALS)
+        handlers = {
+            signum: signal.signal(signum, interrupt)
+            for signum in cls.SIGNALS
+            if signal.getsignal(signum) is not signal.SIG_IGN
+        }
+        cls.stops = tuple(handlers)
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, cls.stops)
         try:
             yield
         finally:
@@ -68,16 +75,17 @@ class Interrupted(Exception):
                 for signum, handler in handlers.items():
                     signal.signal(signum, handler)
                 signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+                cls.stops = ()
 
     @classmethod
     @contextmanager
     def waiting(cls) -> Iterator[None]:
         try:
-            signal.pthread_sigmask(signal.SIG_UNBLOCK, cls.SIGNALS)
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, cls.stops)
             yield
         finally:
-            signal.pthread_sigmask(signal.SIG_BLOCK, cls.SIGNALS)
+            signal.pthread_sigmask(signal.SIG_BLOCK, cls.stops)
 
     @classmethod
     def pending(cls) -> bool:
-        return not signal.sigpending().isdisjoint(cls.SIGNALS)
+        return not signal.sigpending().isdisjoint(cls.stops)
