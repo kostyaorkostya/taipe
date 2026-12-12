@@ -551,15 +551,14 @@ impl ProcessState {
 mod tests {
     use std::io::{Read as _, Write as _};
     use std::os::unix::net::UnixListener;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
 
     use rustix::io::Errno;
     use rustix::net::{
         AddressFamily, SocketAddrUnix, SocketFlags, SocketType, bind, connect, listen, socket_with,
     };
-    use std::sync::mpsc;
-    use std::thread;
-    use std::time::Duration;
-
     use serde_json::json;
     use taipe_core::clock::SystemClock;
     use taipe_metrics::table::{
