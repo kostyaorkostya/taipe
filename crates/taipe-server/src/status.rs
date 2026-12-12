@@ -428,14 +428,13 @@ impl ProcessState {
             }
             let sample = Self::quoted(&line[name.len()..]);
             let malformed = || format!("a malformed sample of {name}: {sample}");
-            let labels = Self::labels(labels).ok_or_else(malformed)?;
+            let (process, reason) = Self::labels(labels).ok_or_else(malformed)?;
             let value: u64 = value.parse().map_err(|_| malformed())?;
-            let process = labels
-                .get(<taipe_metrics::table::Process as Label>::NAME)
+            let process = process
                 .ok_or_else(|| format!("a sample of {name} without its process: {sample}"))?;
             let at = processes
                 .iter()
-                .position(|known| known == process)
+                .position(|known| *known == process)
                 .ok_or_else(|| format!("a sample of {name} of another process: {sample}"))?;
             let series = &mut named[at];
             if name == STARTS.name() {
@@ -447,12 +446,11 @@ impl ProcessState {
             } else if name == EXITS.name() {
                 series.exits = Some(value);
             } else {
-                let reason = labels
-                    .get(ExitReason::NAME)
+                let reason = reason
                     .ok_or_else(|| format!("a sample of {name} without its reason: {sample}"))?;
                 let at = ExitReason::VALUES
                     .iter()
-                    .position(|known| known == reason)
+                    .position(|known| *known == reason)
                     .ok_or_else(|| format!("a sample of {name} of another reason: {sample}"))?;
                 series.last_exit_failed[at] = Some(value);
             }
@@ -478,19 +476,30 @@ impl ProcessState {
         format!("{}...", &text[..end])
     }
 
-    /// Returns the labels of a sample, from what follows the `{` of its name.
-    fn labels(labels: &str) -> Option<BTreeMap<&str, &str>> {
+    /// Returns the `process` and `reason` labels of a sample, from what
+    /// follows the `{` of its name, refusing any other label and either
+    /// given twice.
+    fn labels(labels: &str) -> Option<(Option<&str>, Option<&str>)> {
         let labels = labels.strip_suffix('}')?;
+        let (mut process, mut reason) = (None, None);
         if labels.is_empty() {
-            return Some(BTreeMap::new());
+            return Some((process, reason));
         }
-        labels
-            .split(',')
-            .map(|label| {
-                let (name, value) = label.split_once('=')?;
-                Some((name, value.strip_prefix('"')?.strip_suffix('"')?))
-            })
-            .collect()
+        for label in labels.split(',') {
+            let (name, value) = label.split_once('=')?;
+            let value = value.strip_prefix('"')?.strip_suffix('"')?;
+            let slot = if name == <taipe_metrics::table::Process as Label>::NAME {
+                &mut process
+            } else if name == ExitReason::NAME {
+                &mut reason
+            } else {
+                return None;
+            };
+            if slot.replace(value).is_some() {
+                return None;
+            }
+        }
+        Some((process, reason))
     }
 
     fn of(name: &'static str, series: &StarterSamples) -> Result<Self, String> {
@@ -796,6 +805,8 @@ mod tests {
             format!("{name}{{process=admin}} 1"),
             format!("{name}{{process=\"admin\" 1"),
             format!("{name}{{processes}} 1"),
+            format!("{name}{{process=\"admin\",fault=\"kill\"}} 1"),
+            format!("{name}{{process=\"a\",process=\"a\"}} 1"),
         ] {
             let mut bad = answer(&recorded(), "");
             bad.extend_from_slice(format!("{sample}\n").as_bytes());
