@@ -373,6 +373,20 @@ def test_a_peak_not_reset_at_an_intervals_start_is_told_as_such(tmp_path: Path) 
     assert text.count("(since before the interval: the peak was not reset)") == 1
 
 
+def test_a_first_interval_that_starts_without_a_marker_has_a_peak_not_reset(
+    tmp_path: Path,
+) -> None:
+    run_dir = fixture(tmp_path, "complete")
+    rewrite(
+        run_dir / "markers.jsonl",
+        lambda markers: [m | {"seq": m["seq"] - 1} for m in markers[1:]],
+    )
+    first, second = report_of(run_dir)["intervals"]
+    assert first["from"]["markers"] == []
+    assert first["server"]["peak_within_interval"] is False
+    assert second["server"]["peak_within_interval"] is True
+
+
 def test_a_run_whose_ingest_fell_short_is_invalid(tmp_path: Path) -> None:
     report = report_of(fixture(tmp_path, "short"))
     assert report["validity"]["valid"] is False

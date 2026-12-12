@@ -310,7 +310,7 @@ class Intervals:
                 "seconds",
             ),
             "peak_memory_bytes": RESOURCE.of(max(peaks, default=None), "bytes"),
-            "peak_within_interval": all(reset) if reset else start == min(self.samples),
+            "peak_within_interval": bool(reset) and all(reset),
             "file_cache_bytes_max": RESOURCE.of(
                 max((s["server"].get("memory", {}).get("file", 0) for s in within), default=0),
                 "bytes",
