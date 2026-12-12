@@ -401,7 +401,7 @@ impl Front {
             table::INGEST_REQUESTS_FAILED.at(IngestFailure::Busy),
             refused,
         );
-        metrics.set(table::INGEST_IN_FLIGHT, budget.used());
+        metrics.set(table::INGEST_IN_FLIGHT_BYTES, budget.used());
     }
 
     fn record_connections(&self) {
@@ -792,7 +792,7 @@ impl<'a> Outstanding<'a> {
         if let Some(failure) = failure {
             metrics.add(table::INGEST_REQUESTS_FAILED.at(failure), 1);
         }
-        metrics.set(table::INGEST_IN_FLIGHT, self.front.budget.used());
+        metrics.set(table::INGEST_IN_FLIGHT_BYTES, self.front.budget.used());
     }
 }
 
@@ -803,7 +803,7 @@ impl Drop for Outstanding<'_> {
             table::INGEST_REQUESTS_FAILED.at(IngestFailure::Unanswered),
             self.requests.get(),
         );
-        metrics.set(table::INGEST_IN_FLIGHT, self.front.budget.used());
+        metrics.set(table::INGEST_IN_FLIGHT_BYTES, self.front.budget.used());
     }
 }
 
@@ -1115,10 +1115,10 @@ mod tests {
         assert_eq!(metrics.counter(table::INGEST_REQUESTS), 3);
         let busy = table::INGEST_REQUESTS_FAILED.at(IngestFailure::Busy);
         assert_eq!(metrics.counter(busy), 2);
-        assert_eq!(metrics.gauge(table::INGEST_IN_FLIGHT), cost);
+        assert_eq!(metrics.gauge(table::INGEST_IN_FLIGHT_BYTES), cost);
         drop(held);
         Front::record_read(&metrics, &mut refusing, 0, &budget);
-        assert_eq!(metrics.gauge(table::INGEST_IN_FLIGHT), 0);
+        assert_eq!(metrics.gauge(table::INGEST_IN_FLIGHT_BYTES), 0);
         assert_eq!(metrics.counter(table::INGEST_REQUESTS), 3);
     }
 

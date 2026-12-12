@@ -546,12 +546,14 @@ records in its metrics page
 
 ### List of metrics
 
-Every metric, with its type, the processes that record it, its labels
-and what it counts. Every series carries a `process` label: the process
-that recorded it, or, for a metric listed with the label `process`, the
-process the starter tells of. A histogram's buckets are powers of two of
-its unit, from the first bound named to the last, each bound inclusive. A
-gauge reads 0 from each start of its process until the process sets it.
+Every metric of the metrics pages, with its type, the processes that
+record it, its labels and what it counts; `taipe_build_info`, above, is
+the one metric besides. Every series of a page's metric carries a
+`process` label: the process that recorded it, or, for a metric listed
+with the label `process`, the process the starter tells of. A histogram's
+buckets are powers of two of its unit, from the first bound named to the
+last, each bound inclusive. A gauge reads 0 from when its process takes
+its page at each start until the process sets it.
 
 Byte counts say which bytes they count:
 
@@ -581,9 +583,9 @@ Byte counts say which bytes they count:
 | `taipe_ingest_entries_total` | counter | ingest-worker |  | Entries the ingest worker's appends committed. |
 | `taipe_ingest_line_bytes_total` | counter | ingest-worker |  | Line bytes of the entries the ingest worker's appends committed. |
 | `taipe_ingest_stored_bytes_total` | counter | ingest-worker |  | Stored bytes of the entries the ingest worker's appends committed. |
-| `taipe_ingest_commit_duration_seconds` | histogram, `le` 0.000016 to 16.777216 | ingest-worker |  | From the ingest worker handing an append its topic's log committed to the log, to the log's return: checks, redaction, compression and the transaction. |
+| `taipe_ingest_commit_duration_seconds` | histogram, `le` 0.000016 to 16.777216 | ingest-worker |  | From the ingest worker handing an append to its topic's log to the log's return, for each append the log committed: checks, redaction, compression and the transaction. |
 | `taipe_index_entries_total` | counter | indexer |  | Entries the indexer indexed. |
-| `taipe_index_docs_total` | counter | indexer |  | Docs the indexer wrote for the entries it indexed, skipped docs included. |
+| `taipe_index_docs_total` | counter | indexer |  | Docs the indexer wrote for the entries it indexed, placeholder docs of skipped entries included. |
 | `taipe_index_doc_text_bytes_total` | counter | indexer |  | Doc text bytes of the docs the indexer wrote. |
 | `taipe_index_batch_duration_seconds` | histogram, `le` 0.000064 to 67.108864 | indexer |  | From the indexer reading a batch of a topic's entries from its log to the index holding them, for each batch that indexed an entry. |
 | `taipe_index_trainings_total` | counter | indexer |  | Dictionaries the indexer trained for an index. |
@@ -591,7 +593,7 @@ Byte counts say which bytes they count:
 | `taipe_index_topics_behind` | gauge | indexer |  | Topics whose log held entries past their index after the indexer's last batch of them. |
 | `taipe_index_entries_behind` | gauge | indexer |  | Entries of every topic's log past its index, each as of the indexer's last batch of the topic. |
 | `taipe_index_largest_topic_entries_behind` | gauge | indexer |  | Entries past its index of the topic furthest behind, as of the indexer's last batch of each topic. |
-| `taipe_storage_checkpoint_duration_seconds` | histogram, `le` 0.000016 to 16.777216 | ingest-worker, indexer |  | From the checkpointer starting a database's checkpoint to its end: a passive one, then a truncation if the WAL is past checkpoints.wal_limit; failed ones left out. |
+| `taipe_storage_checkpoint_duration_seconds` | histogram, `le` 0.000016 to 16.777216 | ingest-worker, indexer |  | From the checkpointer starting a database's checkpoint to its end: a passive one, then a truncation if the WAL is past `checkpoints.wal_limit`; failed ones left out. |
 
 ## Status
 

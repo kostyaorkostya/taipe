@@ -433,14 +433,14 @@ fn an_append_the_log_commits_moves_the_append_counters_by_what_it_added() {
         Kept::Whole(Bytes::from_static(b"one [RDCTD]\n"))
     );
     let counted = [
-        table::APPENDS,
-        table::ENTRIES,
-        table::LINE_BYTES,
-        table::STORED_BYTES,
+        table::INGEST_APPENDS,
+        table::INGEST_ENTRIES,
+        table::INGEST_LINE_BYTES,
+        table::INGEST_STORED_BYTES,
     ]
     .map(|counter| metrics.counter(counter));
     assert_eq!(counted, [2, 2, 18 + 4, 12 + 4]);
-    let timed = metrics.histogram(table::COMMIT_DURATION);
+    let timed = metrics.histogram(table::INGEST_COMMIT_DURATION);
     assert_eq!(timed.buckets.iter().sum::<u64>() + timed.above, 2);
     assert_eq!(timed.sum, 2 * Unit::micros(Stepped::STEP));
 }

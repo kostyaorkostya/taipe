@@ -1089,7 +1089,7 @@ async fn a_revocation_reaches_an_open_connection() {
     assert_eq!(metrics.gauge(table::INGEST_CONNECTIONS), 0);
     assert_eq!(metrics.counter(table::INGEST_REQUESTS), 2);
     assert_eq!(failures(&metrics), [0, 1, 0, 0]);
-    assert_eq!(metrics.gauge(table::INGEST_IN_FLIGHT), 0);
+    assert_eq!(metrics.gauge(table::INGEST_IN_FLIGHT_BYTES), 0);
 }
 
 /// Returns the requests the front counted as failed, by reason: busy,
@@ -1541,7 +1541,7 @@ async fn connections_still_open_past_the_drain_timeout_are_dropped() {
     collector.client.head(b"/never").unwrap();
     collector.flush().await;
     settle().await;
-    assert!(metrics.gauge(table::INGEST_IN_FLIGHT) > 0);
+    assert!(metrics.gauge(table::INGEST_IN_FLIGHT_BYTES) > 0);
     let stopped = SystemClock.now();
     stop.send(()).unwrap();
     within_limit(running).await.unwrap();
@@ -1554,7 +1554,7 @@ async fn connections_still_open_past_the_drain_timeout_are_dropped() {
     assert_eq!(front.connections(), 0);
     assert_eq!(metrics.counter(table::INGEST_REQUESTS), 1);
     assert_eq!(failures(&metrics), [0, 0, 0, 1]);
-    assert_eq!(metrics.gauge(table::INGEST_IN_FLIGHT), 0);
+    assert_eq!(metrics.gauge(table::INGEST_IN_FLIGHT_BYTES), 0);
 }
 
 #[compio::test]

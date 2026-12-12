@@ -231,9 +231,9 @@ fn a_topic_of_costly_batches_gets_fewer_of_them() {
 /// entries one topic is behind.
 fn lag(metrics: &MemoryMetrics) -> [u64; 3] {
     [
-        table::TOPICS_BEHIND,
-        table::ENTRIES_BEHIND,
-        table::LARGEST_BEHIND,
+        table::INDEX_TOPICS_BEHIND,
+        table::INDEX_ENTRIES_BEHIND,
+        table::INDEX_LARGEST_TOPIC_ENTRIES_BEHIND,
     ]
     .map(|gauge| metrics.gauge(gauge))
 }
@@ -254,7 +254,7 @@ fn indexing_counts_entries_and_docs_and_the_lag_reads_zero_once_caught_up() {
     topics.insert(A, log_of(A, &["a1", "a2", "a3", "a4", "a5"]));
     topics.insert(B, log_of(B, &["b1", "b2", "b3"]));
     let metrics = MemoryMetrics::new();
-    let mut scheduler = Scheduler::new(indexer(2), Box::new(SystemClock), &metrics);
+    let mut scheduler = Scheduler::new(indexer(2), Box::new(Clock::new()), &metrics);
     scheduler.discover(&mut topics);
 
     assert!(scheduler.round(&mut topics, &Unwatched).worked);
@@ -264,7 +264,7 @@ fn indexing_counts_entries_and_docs_and_the_lag_reads_zero_once_caught_up() {
     assert!(settle(&mut scheduler, &mut topics, &Unwatched).is_empty());
     assert_eq!(indexed(&metrics), [8, 8, 16]);
     assert_eq!(lag(&metrics), [0, 0, 0]);
-    let batches = metrics.histogram(table::BATCH_DURATION);
+    let batches = metrics.histogram(table::INDEX_BATCH_DURATION);
     assert_eq!(batches.buckets.iter().sum::<u64>() + batches.above, 3 + 2);
 
     push(
@@ -780,8 +780,8 @@ fn a_training_is_charged_to_its_topic_like_a_batch() {
 
     assert!(settle(&mut scheduler, &mut topics, &watchdog).is_empty());
     assert_eq!(topics.trainer.trained(A), [(88 * KIB, true)]);
-    assert_eq!(metrics.counter(table::TRAININGS), 1);
-    let trainings = metrics.histogram(table::TRAINING_DURATION);
+    assert_eq!(metrics.counter(table::INDEX_TRAININGS), 1);
+    let trainings = metrics.histogram(table::INDEX_TRAINING_DURATION);
     assert_eq!(trainings.buckets.iter().sum::<u64>() + trainings.above, 1);
     assert_eq!(trainings.sum, 40_000);
     let parsed: Vec<(TopicId, Lsn)> = watchdog.beats.into_inner().into_iter().flatten().collect();
@@ -818,8 +818,8 @@ fn a_failed_training_backs_off_and_indexing_goes_on() {
         topics.trainer.trained(A),
         [(88 * KIB, false), (352 * KIB, false)]
     );
-    assert_eq!(metrics.counter(table::TRAININGS), 0);
-    let trainings = metrics.histogram(table::TRAINING_DURATION);
+    assert_eq!(metrics.counter(table::INDEX_TRAININGS), 0);
+    let trainings = metrics.histogram(table::INDEX_TRAINING_DURATION);
     assert_eq!(trainings.buckets.iter().sum::<u64>() + trainings.above, 2);
     assert_eq!(topics.docs(A), 50);
     let logged = log.take();

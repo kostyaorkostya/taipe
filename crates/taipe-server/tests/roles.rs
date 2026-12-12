@@ -1081,7 +1081,7 @@ fn the_indexer_indexes_claude_code_transcripts_until_stopped() {
     };
     let metrics = Arc::new(taipe_metrics::MemoryMetrics::new());
     let checkpointed = || {
-        let timed = metrics.histogram(taipe_metrics::table::CHECKPOINT_DURATION);
+        let timed = metrics.histogram(taipe_metrics::table::STORAGE_CHECKPOINT_DURATION);
         timed.buckets.iter().sum::<u64>() + timed.above > 0
     };
     let checks = Cell::new(0);
@@ -1099,7 +1099,7 @@ fn the_indexer_indexes_claude_code_transcripts_until_stopped() {
     .unwrap();
     assert!(checkpointed());
     assert_eq!(metrics.counter(taipe_metrics::table::INDEX_ENTRIES), 1);
-    assert_eq!(metrics.gauge(taipe_metrics::table::ENTRIES_BEHIND), 0);
+    assert_eq!(metrics.gauge(taipe_metrics::table::INDEX_ENTRIES_BEHIND), 0);
 
     let index = SqliteIndexReader::open(index_path(data.path(), TOPIC), 1 << 20).unwrap();
     let page = index

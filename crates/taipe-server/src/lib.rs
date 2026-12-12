@@ -192,7 +192,7 @@ fn record_checkpoint(
     metrics: &Arc<dyn MetricsWrite + Send + Sync>,
 ) -> impl FnMut(Duration) + Send + 'static {
     let metrics = Arc::clone(metrics);
-    move |took| metrics.time(table::CHECKPOINT_DURATION, took)
+    move |took| metrics.time(table::STORAGE_CHECKPOINT_DURATION, took)
 }
 
 /// Runs the ingest worker on the logs under `config.data`, following the

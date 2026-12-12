@@ -867,13 +867,13 @@ impl Worker<'_> {
                 let (appended, added) = log.append(stream, append, &self.rules, at)?;
                 if let Appended::Committed(_) = appended {
                     metrics.time(
-                        table::COMMIT_DURATION,
+                        table::INGEST_COMMIT_DURATION,
                         clock.now().saturating_duration_since(started),
                     );
-                    metrics.add(table::APPENDS, 1);
-                    metrics.add(table::ENTRIES, added.entries);
-                    metrics.add(table::LINE_BYTES, added.line_bytes);
-                    metrics.add(table::STORED_BYTES, added.stored_bytes);
+                    metrics.add(table::INGEST_APPENDS, 1);
+                    metrics.add(table::INGEST_ENTRIES, added.entries);
+                    metrics.add(table::INGEST_LINE_BYTES, added.line_bytes);
+                    metrics.add(table::INGEST_STORED_BYTES, added.stored_bytes);
                 }
                 let trainable = log
                     .trainable()

@@ -33,14 +33,14 @@ pub enum Step {
 }
 
 /// A batch [`Indexer::step`] applied: the LSN it indexed up to, its entries,
-/// the docs they yielded, skipped docs included, and those docs' doc text
-/// bytes.
+/// the docs they yielded, placeholder docs of skipped entries included, and
+/// those docs' doc text bytes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Indexed {
     pub lsn: Lsn,
     pub entries: u64,
     pub docs: u64,
-    pub text_bytes: u64,
+    pub doc_text_bytes: u64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -175,7 +175,7 @@ impl Indexer {
             lsn: upto.lsn,
             entries: chains.len() as u64,
             docs: docs.len() as u64,
-            text_bytes: docs.iter().map(|doc| doc.text.len() as u64).sum(),
+            doc_text_bytes: docs.iter().map(|doc| doc.text.len() as u64).sum(),
         };
         index.apply(Batch { docs, chains })?;
         Ok(Step::Indexed(indexed))
@@ -234,7 +234,7 @@ mod tests {
             lsn: Lsn(lsn),
             entries,
             docs: texts.len() as u64,
-            text_bytes: texts.iter().map(|text| text.len() as u64).sum(),
+            doc_text_bytes: texts.iter().map(|text| text.len() as u64).sum(),
         })
     }
 

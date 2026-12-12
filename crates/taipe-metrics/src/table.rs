@@ -81,42 +81,42 @@ table! {
         "Requests the ingest front read and gave no outcome of the log, by reason: refused as busy, denied, answered unavailable, or left unanswered, those whose connection ended before their answer included; not one whose answer came after an earlier request of its connection was denied, which the collector does not receive.";
     pub INGEST_CONNECTIONS: gauge "taipe_ingest_connections" ["ingest-front"]
         "Connections the ingest front serves past their handshake, fenced ones still draining included.";
-    pub INGEST_IN_FLIGHT: gauge "taipe_ingest_in_flight_bytes" ["ingest-front"]
+    pub INGEST_IN_FLIGHT_BYTES: gauge "taipe_ingest_in_flight_bytes" ["ingest-front"]
         "Bytes of `ingest.front.memory_budget` held for requests read and not yet answered, as of the front's last read, answer or end of a connection.";
-    pub APPENDS: counter "taipe_ingest_appends_total" ["ingest-worker"]
+    pub INGEST_APPENDS: counter "taipe_ingest_appends_total" ["ingest-worker"]
         "Appends the ingest worker committed, empty ones included; not a duplicate or a conflict.";
-    pub ENTRIES: counter "taipe_ingest_entries_total" ["ingest-worker"]
+    pub INGEST_ENTRIES: counter "taipe_ingest_entries_total" ["ingest-worker"]
         "Entries the ingest worker's appends committed.";
-    pub LINE_BYTES: counter "taipe_ingest_line_bytes_total" ["ingest-worker"]
+    pub INGEST_LINE_BYTES: counter "taipe_ingest_line_bytes_total" ["ingest-worker"]
         "Line bytes of the entries the ingest worker's appends committed.";
-    pub STORED_BYTES: counter "taipe_ingest_stored_bytes_total" ["ingest-worker"]
+    pub INGEST_STORED_BYTES: counter "taipe_ingest_stored_bytes_total" ["ingest-worker"]
         "Stored bytes of the entries the ingest worker's appends committed.";
-    pub COMMIT_DURATION: histogram(Buckets::micros(4, 24)) "taipe_ingest_commit_duration_seconds"
+    pub INGEST_COMMIT_DURATION: histogram(Buckets::micros(4, 24)) "taipe_ingest_commit_duration_seconds"
         ["ingest-worker"]
-        "From the ingest worker handing an append its topic's log committed to the log, to the log's return: checks, redaction, compression and the transaction.";
+        "From the ingest worker handing an append to its topic's log to the log's return, for each append the log committed: checks, redaction, compression and the transaction.";
     pub INDEX_ENTRIES: counter "taipe_index_entries_total" ["indexer"]
         "Entries the indexer indexed.";
     pub INDEX_DOCS: counter "taipe_index_docs_total" ["indexer"]
-        "Docs the indexer wrote for the entries it indexed, skipped docs included.";
+        "Docs the indexer wrote for the entries it indexed, placeholder docs of skipped entries included.";
     pub INDEX_DOC_TEXT_BYTES: counter "taipe_index_doc_text_bytes_total" ["indexer"]
         "Doc text bytes of the docs the indexer wrote.";
-    pub BATCH_DURATION: histogram(Buckets::micros(6, 26)) "taipe_index_batch_duration_seconds"
+    pub INDEX_BATCH_DURATION: histogram(Buckets::micros(6, 26)) "taipe_index_batch_duration_seconds"
         ["indexer"]
         "From the indexer reading a batch of a topic's entries from its log to the index holding them, for each batch that indexed an entry.";
-    pub TRAININGS: counter "taipe_index_trainings_total" ["indexer"]
+    pub INDEX_TRAININGS: counter "taipe_index_trainings_total" ["indexer"]
         "Dictionaries the indexer trained for an index.";
-    pub TRAINING_DURATION: histogram(Buckets::micros(10, 28))
+    pub INDEX_TRAINING_DURATION: histogram(Buckets::micros(10, 28))
         "taipe_index_training_duration_seconds" ["indexer"]
         "From the indexer starting the training of an index's dictionary to its end, whether or not it trained one.";
-    pub TOPICS_BEHIND: gauge "taipe_index_topics_behind" ["indexer"]
+    pub INDEX_TOPICS_BEHIND: gauge "taipe_index_topics_behind" ["indexer"]
         "Topics whose log held entries past their index after the indexer's last batch of them.";
-    pub ENTRIES_BEHIND: gauge "taipe_index_entries_behind" ["indexer"]
+    pub INDEX_ENTRIES_BEHIND: gauge "taipe_index_entries_behind" ["indexer"]
         "Entries of every topic's log past its index, each as of the indexer's last batch of the topic.";
-    pub LARGEST_BEHIND: gauge "taipe_index_largest_topic_entries_behind" ["indexer"]
+    pub INDEX_LARGEST_TOPIC_ENTRIES_BEHIND: gauge "taipe_index_largest_topic_entries_behind" ["indexer"]
         "Entries past its index of the topic furthest behind, as of the indexer's last batch of each topic.";
-    pub CHECKPOINT_DURATION: histogram(Buckets::micros(4, 24))
+    pub STORAGE_CHECKPOINT_DURATION: histogram(Buckets::micros(4, 24))
         "taipe_storage_checkpoint_duration_seconds" ["ingest-worker", "indexer"]
-        "From the checkpointer starting a database's checkpoint to its end: a passive one, then a truncation if the WAL is past checkpoints.wal_limit; failed ones left out.";
+        "From the checkpointer starting a database's checkpoint to its end: a passive one, then a truncation if the WAL is past `checkpoints.wal_limit`; failed ones left out.";
 }
 
 /// Why the ingest front gave a request read no outcome of the log.

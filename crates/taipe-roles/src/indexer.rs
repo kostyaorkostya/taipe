@@ -312,11 +312,13 @@ impl<'m> Scheduler<'m> {
     fn record_lag(&self) {
         let behind = self.states.values().map(|state| state.behind);
         let topics = behind.clone().filter(|&behind| behind > 0).count();
-        self.metrics.set(table::TOPICS_BEHIND, topics as u64);
+        self.metrics.set(table::INDEX_TOPICS_BEHIND, topics as u64);
         self.metrics
-            .set(table::ENTRIES_BEHIND, behind.clone().sum());
-        self.metrics
-            .set(table::LARGEST_BEHIND, behind.max().unwrap_or(0));
+            .set(table::INDEX_ENTRIES_BEHIND, behind.clone().sum());
+        self.metrics.set(
+            table::INDEX_LARGEST_TOPIC_ENTRIES_BEHIND,
+            behind.max().unwrap_or(0),
+        );
     }
 }
 
@@ -346,13 +348,13 @@ impl State {
         let started = clock.now();
         let trained = index.train(Sampling::BUDGET);
         metrics.time(
-            table::TRAINING_DURATION,
+            table::INDEX_TRAINING_DURATION,
             clock.now().saturating_duration_since(started),
         );
         watchdog.beat(None);
         match trained {
             Ok(Some(dictionary)) => {
-                metrics.add(table::TRAININGS, 1);
+                metrics.add(table::INDEX_TRAININGS, 1);
                 info!(
                     ?topic,
                     trained = dictionary.trained,
@@ -431,12 +433,12 @@ fn turn(
     match indexer.step(log, index, watch) {
         Ok(Step::Indexed(batch)) => {
             metrics.time(
-                table::BATCH_DURATION,
+                table::INDEX_BATCH_DURATION,
                 clock.now().saturating_duration_since(started),
             );
             metrics.add(table::INDEX_ENTRIES, batch.entries);
             metrics.add(table::INDEX_DOCS, batch.docs);
-            metrics.add(table::INDEX_DOC_TEXT_BYTES, batch.text_bytes);
+            metrics.add(table::INDEX_DOC_TEXT_BYTES, batch.doc_text_bytes);
             debug!(?topic, lsn = ?batch.lsn, "indexed");
             state.behind = log.end()?.lsn.0.saturating_sub(batch.lsn.0);
             state.caught_up = false;
