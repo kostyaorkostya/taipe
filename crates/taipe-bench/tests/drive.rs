@@ -940,6 +940,55 @@ fn a_server_no_one_can_connect_to_fails_each_request() {
     }
 }
 
+/// Returns whether the client of `stream` has not closed it yet, reading
+/// and discarding what it sent.
+fn still_open(stream: &TcpStream) -> bool {
+    stream.set_nonblocking(true).unwrap();
+    let mut chunk = [0; 4096];
+    loop {
+        match (&*stream).read(&mut chunk) {
+            Ok(0) => return false,
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return true,
+            Err(error) => panic!("{error}"),
+        }
+    }
+}
+
+#[test]
+fn a_fresh_requests_record_is_written_before_its_connection_ends() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let driver = fake_driver(listener.local_addr().unwrap(), 1, Arc::new(SystemClock));
+    let (written, recorded) = mpsc::channel();
+    let recorded = Mutex::new(recorded);
+    let open_when_recorded = Mutex::new(None);
+    let serve = |stream: TcpStream| {
+        let answer = testing::hello(&mut &stream, &fake_key()).unwrap();
+        let mut server = testing::Server::accept(&stream, answer);
+        let Some(Request::Search { reply, .. }) = server.request() else {
+            panic!("no search");
+        };
+        let page = Page {
+            hits: Vec::new(),
+            next: None,
+        };
+        reply.search(&mut server.queries, Ok(page));
+        server.flush().unwrap();
+        recorded.lock().unwrap().recv_timeout(WITHIN).unwrap();
+        *open_when_recorded.lock().unwrap() = Some(still_open(&stream));
+    };
+    let plan = [planned(0.0, 4, Mode::Fresh)];
+    let (records, connections) = while_serving(&listener, serve, || {
+        drive_watched(&driver, &plan, &fake_searches(), |_| {
+            written.send(()).unwrap();
+        })
+    });
+    assert_eq!(connections, 1);
+    assert_eq!(records.len(), 1, "{records:#?}");
+    assert_eq!(records[0]["outcome"], "answered", "{records:#?}");
+    assert_eq!(*open_when_recorded.lock().unwrap(), Some(true));
+}
+
 #[test]
 fn a_pooled_connection_near_the_end_of_its_lifetime_is_replaced() {
     struct Shifted {

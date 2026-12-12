@@ -198,8 +198,8 @@ impl Driver {
 
     /// Reads the query plan at `plan` and the query set at `queries`,
     /// carries out the plan, and writes the record of each request to the
-    /// new file `file`, open to its owner alone, a line each as its answer
-    /// arrives.
+    /// new file `file`, open to its owner alone, a line each as what came of
+    /// it is known.
     ///
     /// # Errors
     ///
@@ -232,8 +232,8 @@ impl Driver {
     }
 
     /// Carries out `plan`, whose lines name queries of `searches` by id,
-    /// and writes the record of each request to `out`, a line each as its
-    /// answer arrives.
+    /// and writes the record of each request to `out`, a line each as what
+    /// came of it is known.
     ///
     /// # Errors
     ///
@@ -299,9 +299,7 @@ impl Driver {
                 match request.planned.connection {
                     Mode::Fresh => {
                         let records = records.clone();
-                        scope.spawn(move || {
-                            let _ = records.send(self.fresh(start, request));
-                        });
+                        scope.spawn(move || self.fresh(start, request, &records));
                     }
                     Mode::Pooled => pooled
                         .send(request)
@@ -324,20 +322,25 @@ impl Driver {
         Ok(())
     }
 
-    fn fresh(&self, start: Instant, request: &Request<'_>) -> Record {
+    /// Carries out `request` on a connection of its own, and sends its
+    /// record to `records` before ending the connection.
+    fn fresh(&self, start: Instant, request: &Request<'_>, records: &Sender<Record>) {
         let record = Record::sent(request, self.since(start));
-        match self.connect() {
-            Err(error) => record.unconnected(&error),
-            Ok(mut connection) => {
-                let mut record = Record {
-                    connected: Some(self.since(start)),
-                    ..record
-                };
-                if self.search(&mut connection, request.query, start, &mut record) {
-                    self.close(connection);
-                }
-                record
+        let mut connection = match self.connect() {
+            Ok(connection) => connection,
+            Err(error) => {
+                let _ = records.send(record.unconnected(&error));
+                return;
             }
+        };
+        let mut record = Record {
+            connected: Some(self.since(start)),
+            ..record
+        };
+        let open = self.search(&mut connection, request.query, start, &mut record);
+        let _ = records.send(record);
+        if open {
+            self.close(connection);
         }
     }
 
