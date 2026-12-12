@@ -21,7 +21,7 @@ class Server:
 
     START_WAIT = 60.0
     STOP_WAIT = 60.0
-    ADMIN_WAIT = 90.0
+    COMMAND_WAIT = 90.0
     ENTER = 'echo 0 > "$1/cgroup.procs" && shift && exec "$@"'
 
     def __init__(
@@ -68,7 +68,7 @@ class Server:
             done = subprocess.run(
                 [binary, "status", "--config", config],
                 capture_output=True,
-                timeout=cls.ADMIN_WAIT,
+                timeout=cls.COMMAND_WAIT,
                 check=False,
             )
         except (OSError, subprocess.TimeoutExpired) as error:
@@ -114,7 +114,7 @@ class Server:
         command = [str(self.binary), "admin", "--socket", str(self.admin_socket), *args]
         try:
             done = subprocess.run(
-                command, capture_output=True, timeout=self.ADMIN_WAIT, check=False
+                command, capture_output=True, timeout=self.COMMAND_WAIT, check=False
             )
         except subprocess.TimeoutExpired:
             raise RunFailed(f"`admin {' '.join(args)}` did not end in time") from None
