@@ -1,6 +1,9 @@
 import hashlib
 import json
 import os
+import signal
+import subprocess
+import threading
 from pathlib import Path
 
 import pytest
@@ -10,7 +13,7 @@ from taipe_perf.binaries import Binaries, Binary
 from taipe_perf.cgroup import Cgroup
 from taipe_perf.config import Places, ServerConfig
 from taipe_perf.corpus import Corpus
-from taipe_perf.exit import Unusable, UsageError
+from taipe_perf.exit import Interrupted, StoppedAtOnce, Unusable, UsageError
 from taipe_perf.machine import Machine, Mount
 from taipe_perf.run import Run
 from taipe_perf.rundir import RunDirectory, State
@@ -58,6 +61,51 @@ def test_a_process_is_started_once_it_has_entered_its_cgroup(tmp_path: Path, att
     process.communicate(timeout=60)
     assert entered
     assert process.returncode == 0
+
+
+def test_a_second_signal_while_a_process_enters_its_cgroup_acts_once_it_is_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cgroup = tmp_path / "collector"
+    cgroup.mkdir()
+    os.mkfifo(cgroup / "cgroup.procs")
+    spawned: list[subprocess.Popen[bytes]] = []
+    begun, entered, caught = threading.Event(), threading.Event(), threading.Event()
+    pending: list[bool] = []
+
+    class Spawned(subprocess.Popen[bytes]):
+        def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, **kwargs)
+            spawned.append(self)
+            begun.set()
+
+    def enter() -> None:
+        begun.wait(60)
+        os.kill(os.getpid(), signal.SIGTERM)
+        caught.wait(0.5)
+        pending.append(signal.SIGTERM in signal.sigpending())
+        with open(cgroup / "cgroup.procs", "rb") as procs:
+            procs.read()
+        entered.set()
+
+    monkeypatch.setattr(subprocess, "Popen", Spawned)
+    kernel = threading.Thread(target=enter, daemon=True)
+    try:
+        with Interrupted.held(), Interrupted.killing():
+            os.kill(os.getpid(), signal.SIGINT)
+            with Interrupted.spawning():
+                kernel.start()
+            with pytest.raises(StoppedAtOnce):
+                Cgroup.start(cgroup, ["true"])
+            was_in = entered.is_set()
+            caught.set()
+        assert was_in
+        assert pending == [True]
+    finally:
+        caught.set()
+        kernel.join(60)
+        for process in spawned:
+            process.communicate(timeout=60)
 
 
 def test_a_process_that_cannot_enter_its_cgroup_is_started_all_the_same(tmp_path: Path) -> None:
