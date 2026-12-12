@@ -1211,6 +1211,39 @@ fn a_query_set_or_plan_the_driver_cannot_use_fails_the_run_before_writing() {
     assert_eq!(written, b"");
 }
 
+#[test]
+fn the_server_reads_the_drivers_end_of_each_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let driver = fake_driver(listener.local_addr().unwrap(), 1, Arc::new(SystemClock));
+    let ended = AtomicUsize::new(0);
+    let serve = |mut stream: TcpStream| {
+        let answer = testing::hello(&mut stream, &fake_key()).unwrap();
+        let mut front = testing::Server::accept(stream, answer);
+        while let Some(request) = front.request() {
+            let Request::Search { reply, .. } = request else {
+                panic!("not a search");
+            };
+            let page = Page {
+                hits: Vec::new(),
+                next: None,
+            };
+            reply.search(&mut front.queries, Ok(page));
+        }
+        if front.queries.is_finished() {
+            ended.fetch_add(1, Ordering::SeqCst);
+        }
+    };
+    let plan = [planned(0.0, 4, Mode::Fresh), planned(0.0, 4, Mode::Pooled)];
+    let (records, connections) =
+        while_serving(&listener, serve, || drive(&driver, &plan, &fake_searches()));
+    assert_eq!(connections, 2);
+    assert_eq!(records.len(), 2, "{records:#?}");
+    for record in &records {
+        assert_eq!(record["outcome"], "answered", "{record}");
+    }
+    assert_eq!(ended.load(Ordering::SeqCst), 2);
+}
+
 /// Returns whether the client of `stream` has not closed it yet, reading
 /// and discarding what it sent.
 fn still_open(stream: &TcpStream) -> bool {
