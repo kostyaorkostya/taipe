@@ -406,6 +406,7 @@ class Validity:
 
     def of(self) -> Record:
         checks = [
+            self.measured(),
             self.run(),
             self.ingest(),
             self.index(),
@@ -423,6 +424,20 @@ class Validity:
     @staticmethod
     def check(name: str, status: Check, detail: str, **numbers: Number | None) -> Record:
         return {"name": name, "status": status.value, "detail": detail, **numbers}
+
+    def measured(self) -> Record:
+        """Fails a run that had nothing to measure, or measured no interval, which would otherwise
+        pass every check it makes."""
+        missing = []
+        if not self.recorded.tasks():
+            missing.append("the scenario has no task")
+        elif self.recorded.backfills() and not self.recorded.manifest["corpus"]["entries"]:
+            missing.append("the corpus gives no entries")
+        if len(self.intervals.bounds()) < 2:
+            missing.append("the run has no interval: it took one sample or none")
+        if missing:
+            return self.check("measured", Check.FAILED, "; ".join(missing))
+        return self.check("measured", Check.PASSED, "the run measured its tasks over an interval")
 
     def run(self) -> Record:
         state = self.recorded.state

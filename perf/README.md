@@ -287,6 +287,7 @@ made is listed as not made, which does not make the run invalid.
 
 | Check | Fails when | Not made when |
 |---|---|---|
+| `measured` | the scenario has no task, its backfill's corpus gives no entries, or the run has no interval: it took one sample or none | |
 | `run` | the run failed (`state.json`) | |
 | `ingest` | the entries stored, the log ends of `status`, differ from those the corpus gives, or a log could not be read | the run backfills nothing, it stopped before ingest complete, or `status` was not read |
 | `index` | an index position differs from its log's end, or a log or an index could not be read | the run does not stop at index complete and did not reach it, it stopped before index complete, or `status` was not read |

@@ -242,7 +242,7 @@ def test_a_run_whose_output_is_gone_ends_as_it_did_all_the_same(
         fifos.reached("admin")
         harness.process.send_signal(signal.SIGHUP)
     code, _ = harness.finish()
-    assert code == (Exit.STOPPED if interrupt else Exit.VALID), harness.state()
+    assert code == (Exit.STOPPED if interrupt else Exit.INVALID), harness.state()
     assert harness.state() == {"state": state, "marker": None}
     assert not data_directories(scratch)
 
@@ -263,7 +263,8 @@ def test_a_hangup_ignored_as_the_run_starts_stays_ignored(
         harness.process.send_signal(signal.SIGHUP)
         fifos.go(step)
     code, said = harness.finish()
-    assert code == Exit.VALID, said
+    assert code == Exit.INVALID, said
+    assert "invalid, failing measured" in said
     assert harness.state() == {"state": "completed", "marker": None}
 
 
@@ -368,8 +369,11 @@ def test_a_completed_run_whose_server_reported_an_error_ends_invalid(
     code, said = harness.finish()
     assert code == Exit.INVALID, said
     assert harness.state() == {"state": "completed", "marker": None}
-    assert "invalid, failing errors" in said
+    assert "invalid, failing measured, errors" in said
     report = json.loads((harness.run_dir / "report.json").read_text())
-    [failed] = [c for c in report["validity"]["checks"] if c["status"] == "failed"]
-    assert failed["detail"] == "reports at error level: server: it broke"
+    [errors] = [c for c in report["validity"]["checks"] if c["name"] == "errors"]
+    assert (errors["status"], errors["detail"]) == (
+        "failed",
+        "reports at error level: server: it broke",
+    )
     assert not data_directories(scratch)

@@ -117,7 +117,8 @@ def test_a_run_starts_the_server_in_its_cgroup_and_stops_it_cleanly(
     scratch: Path, cgroup: Path, corpus: Path
 ) -> None:
     code, said, run_dir = run(scratch, cgroup, corpus)
-    assert code == Exit.VALID, said
+    assert code == Exit.INVALID, said
+    assert "invalid, failing measured" in said
     assert json.loads((run_dir / "state.json").read_text()) == {
         "state": "completed",
         "marker": None,
@@ -153,7 +154,7 @@ def test_a_kept_data_directory_holds_the_topic_and_identities_registered(
     scratch: Path, cgroup: Path, corpus: Path
 ) -> None:
     code, said, run_dir = run(scratch, cgroup, corpus, "--keep-data")
-    assert code == Exit.VALID, said
+    assert code == Exit.INVALID, said
     data = Path(json.loads((run_dir / "manifest.json").read_text())["data"]["path"])
     status = subprocess.run(
         [binary("taipe-server"), "status", "--config", run_dir / "server.toml"],
@@ -257,7 +258,7 @@ def test_a_backfill_is_ingested_and_indexed_and_recorded_throughout(
     report = json.loads((run_dir / "report.json").read_text())
     assert report["validity"]["valid"] is True
     assert {c["name"]: c["status"] for c in report["validity"]["checks"]} == dict.fromkeys(
-        ("run", "ingest", "index", "restarts", "skipped", "errors"), "passed"
+        ("measured", "run", "ingest", "index", "restarts", "skipped", "errors"), "passed"
     )
     assert [i["partial"] for i in report["intervals"]] == [False] * len(report["intervals"])
     assert report["intervals"][0]["server"]["ingest"]["entries"]["value"] == expected

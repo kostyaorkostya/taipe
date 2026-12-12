@@ -154,6 +154,7 @@ def test_a_complete_run_passes_its_checks_and_states_its_load_and_limits(
     validity = report["validity"]
     assert validity["valid"] is True
     assert checks(report) == {
+        "measured": "passed",
         "run": "passed",
         "ingest": "passed",
         "index": "passed",
@@ -283,6 +284,7 @@ def test_a_run_stopped_early_is_reported_to_its_interrupt_with_its_end_state_unc
     assert interval["to"]["markers"][0] == {"marker": "interrupt", "task": None}
     assert interval["server"]["ingest"]["entries"]["value"] == 20
     assert checks(report) == {
+        "measured": "passed",
         "run": "passed",
         "ingest": "not_made",
         "index": "not_made",
@@ -394,6 +396,7 @@ def test_a_run_whose_ingest_fell_short_is_invalid(tmp_path: Path) -> None:
     report = report_of(fixture(tmp_path, "short"))
     assert report["validity"]["valid"] is False
     assert checks(report) == {
+        "measured": "passed",
         "run": "failed",
         "ingest": "failed",
         "index": "passed",
@@ -542,6 +545,51 @@ def test_a_run_without_a_backfill_does_not_check_its_ingest(tmp_path: Path) -> N
     assert checks(report)["index"] == "not_made"
     assert report["validity"]["load"] == []
     assert len(report["intervals"]) == 1
+    [measured] = [c for c in report["validity"]["checks"] if c["name"] == "measured"]
+    assert (measured["status"], measured["detail"]) == ("failed", "the scenario has no task")
+    assert report["validity"]["valid"] is False
+    assert RunReport.exit(report) == Exit.INVALID
+
+
+def test_a_backfill_of_a_corpus_that_gives_no_entries_measured_nothing(tmp_path: Path) -> None:
+    run_dir = fixture(tmp_path, "complete")
+    manifest = json.loads((run_dir / "manifest.json").read_text())
+    manifest["corpus"]["entries"] = 0
+    (run_dir / "manifest.json").write_text(json.dumps(manifest))
+    rewrite(
+        run_dir / "markers.jsonl",
+        lambda markers: [markers[1] | {"seq": 0, "tick": 0}, markers[3] | {"seq": 1, "tick": 0}],
+    )
+    rewrite(run_dir / "samples.jsonl", lambda samples: [samples[0], samples[-1]])
+    rewrite(run_dir / "metrics.jsonl", lambda scrapes: scrapes[:1])
+    rewrite(
+        run_dir / "status.jsonl", lambda topics: [topics[0] | {"log_end": 0, "index_position": 0}]
+    )
+    report = report_of(run_dir)
+    assert report["intervals"] == []
+    assert checks(report)["ingest"] == "passed"
+    assert checks(report)["index"] == "passed"
+    [measured] = [c for c in report["validity"]["checks"] if c["name"] == "measured"]
+    assert measured["status"] == "failed"
+    assert measured["detail"] == (
+        "the corpus gives no entries; the run has no interval: it took one sample or none"
+    )
+    assert report["validity"]["valid"] is False
+    assert RunReport.exit(report) == Exit.INVALID
+
+
+def test_a_run_stopped_before_its_second_sample_measured_nothing(tmp_path: Path) -> None:
+    run_dir = fixture(tmp_path, "stopped")
+    rewrite(
+        run_dir / "markers.jsonl",
+        lambda markers: [m | {"tick": 0, "time": 0.0} for m in markers],
+    )
+    rewrite(run_dir / "samples.jsonl", lambda samples: [samples[0], samples[-1]])
+    report = report_of(run_dir)
+    assert report["intervals"] == []
+    assert checks(report)["measured"] == "failed"
+    assert report["validity"]["valid"] is False
+    assert RunReport.exit(report) == Exit.STOPPED
 
 
 def test_scrapes_without_the_starters_metrics_do_not_check_restarts(tmp_path: Path) -> None:
