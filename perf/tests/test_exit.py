@@ -38,6 +38,16 @@ def test_a_second_signal_while_the_processes_run_stops_at_once_and_a_third_only_
         assert Interrupted.received == 3
 
 
+def test_two_signals_before_the_processes_run_stop_the_run_at_once_as_they_would_run() -> None:
+    with Interrupted.held():
+        interrupt()
+        interrupt()
+        with pytest.raises(StoppedAtOnce), Interrupted.killing():
+            pytest.fail("the processes were let run")
+        interrupt()
+        assert Interrupted.received == 3
+
+
 def test_two_signals_during_one_long_c_call_are_two() -> None:
     database = sqlite3.connect(":memory:")
     inside = threading.Event()
