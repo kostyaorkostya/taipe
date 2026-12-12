@@ -79,7 +79,8 @@ class ServerConfig:
         the scenario sets them, it renders `STEADY` and `RAISED`, which make runs alike: the
         verifier off, and the query front's limits of handshakes from one source and connections
         of one identity raised to its limits of all handshakes and connections, as rendered, so
-        that only those limit a query plan's requests, all from one source and identity.
+        that of the front's limits on handshakes and connections only the overall ones bind a
+        query plan's requests, all from one source and identity.
         """
         leaves: Settings = {
             ("data",): str(places.data),

@@ -57,8 +57,9 @@ would reach the perf harness twice and stop the run at once.
 Make the smoke scenario's query set, once: index the corpus with
 `smoke-index.toml`, which backfills it and stops once it is indexed, keeping
 the data directory; draw the query set from the topic's index; then remove
-that data directory. `taipe-bench queries` refuses a file that exists, and
-names on standard error each cell of its grid it could not fill.
+that data directory. The step reads the data directory's path from the
+run's manifest with `jq`. `taipe-bench queries` refuses a file that exists,
+and names on standard error each cell of its grid it could not fill.
 
 ```sh
 mkdir -p perf/runs
@@ -172,7 +173,7 @@ duration = "60s"                    # how long requests are planned for
 warmup = "10s"                      # 0 by default
 arrival = "constant"                # or "poisson"
 rate = 20                           # requests a second, open loop
-connection = "fresh"                # the default, or "pooled"
+connection = "pooled"               # or "fresh", the default
 pool = 4                            # pooled connections, 1 by default; only with "pooled"
 mix = { "hits:0" = 1, "hits:1-40" = 6, "hits:41+" = 2, "near-miss" = 1 }
 seed = 1
@@ -385,7 +386,7 @@ is one of the reports in `server.jsonl` or `collector.jsonl`.
 | `restarts` | the last scrape counts more than one start of a process, a kill under memory pressure or a failed exit; a process's `oom_kill` events grew; or the starter reported a process killed, killed under memory pressure or for a system call, exited with a failure, killed at the stop timeout, or a group restarting, at any time, while the server stopped included | no scrape held the starter's metrics and the starter reported none of these |
 | `skipped` | the server reported skipping an entry that failed the indexer twice | the server wrote no events |
 | `errors` | the server or the collector wrote an event at error level; the report quotes only the events' messages | |
-| `queries` | no request was answered, or one came to an outcome no load causes: any but an answer, `busy`, `deadline`, `closed`, `turned_away`, `failed`, `ended`, and `not_indexed` before index complete (placed as for `hits`); it states how many of the requests found something, found nothing (`empty`) or had each other outcome, and their share; a run not stopped early that recorded no request fails | the run has no queries task, its task did not start, or the run stopped before a request was recorded |
+| `queries` | no request was answered, or one came to an outcome no load causes: any but an answer, `busy`, `deadline`, `closed`, `turned_away`, `failed`, `ended`, and `not_indexed` before index complete (placed as for `hits`); it states how many of the requests found something, found nothing (`empty`) or had each other outcome, and their share; a run that neither stopped early nor was cut off, and recorded no request, fails | the run has no queries task, its task did not start, or the run stopped early or was cut off before a request was recorded |
 | `hits` | a request answered after index complete returned other hits than its query's `hits` predict for a first page, the lower of them and its `limit`, or one answered before returned more; a request counts as after when its task started after the index-complete marker, or when, placed as above by the time it was sent, it was sent after the sample that follows the marker | as `queries`, or no request was answered |
 
 It also states, for the backfill, the collector's cores and the ingest

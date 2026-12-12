@@ -8,8 +8,8 @@ from taipe_perf.exit import RunFailed
 
 class Driver:
     """`taipe-bench drive` carrying out a query plan, started from its binary in a cgroup. It
-    writes the record of each request as a line of its own as soon as it is known, so that a
-    driver killed leaves the records of the requests it finished."""
+    writes the record of each request as a line of its own as what came of it is known; a
+    driver killed leaves the records it wrote by then, and the last may be cut short."""
 
     STOP_WAIT = 30.0
     SAID = 4096
