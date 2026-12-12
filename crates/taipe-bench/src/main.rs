@@ -97,9 +97,9 @@ struct QueriesArgs {
 }
 
 /// Carries out a query plan against a server, sending each request at its
-/// planned time or as soon after as it can and none again, and writes the
-/// record of each request to a new file, a record a line, as what came of
-/// it is known.
+/// planned time or as soon after as it can, none again that the server may
+/// have read, and writes the record of each request to a new file, a
+/// record a line, as what came of it is known.
 #[derive(FromArgs)]
 #[argh(subcommand, name = "drive")]
 struct DriveArgs {
