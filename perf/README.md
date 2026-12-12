@@ -136,10 +136,13 @@ the scenario sets it.
 6. Stops the server by SIGTERM and prints what its `data` takes on disk.
 7. Removes the cgroup's children, and the data directory unless kept.
 
-The first SIGINT, SIGTERM or SIGHUP stops the run in order, wherever it
-arrives: before step 4 nothing is left; later the server is stopped as in
+The first SIGINT, SIGTERM or SIGHUP stops the run in order, unless it was
+ignored as the command started, as under `nohup`. One that arrives before
+step 4 leaves nothing behind. One that arrives once the server is started,
+until its disk use is measured after the stop, has the server stopped as in
 step 6, waited for if its stop has begun, and the run ends `stopped_early`.
-Later signals are ignored.
+One that arrives after that leaves the run `completed`. Later signals are
+ignored.
 
 ## Run directory
 
@@ -148,4 +151,4 @@ Later signals are ignored.
 | `manifest.json` | the scenario, the rendered configuration, each binary's path and SHA-256, the machine (architecture, CPU model, cores, memory, kernel), the data directory's path, filesystem and device, the corpus by the SHA-256 its manifest gives, the cgroup, and whether the run was profiled |
 | `server.toml` | the server's configuration |
 | `server.jsonl` | the server's reports, a JSON object a line; a line it wrote that is not one is kept as `{"text": ...}` |
-| `state.json` | `state`: `running`, `completed`, `stopped_early` or `failed`, with `error` for the last. The perf harness holds an `flock` on the run directory until it has written its last state, so a run that says `running` while nobody holds the lock was cut off; `RunDirectory.state_of` reads it as `cut_off`. |
+| `state.json` | `state`: `running`, `completed`, `stopped_early` or `failed`, with `error` for the last. The perf harness holds an `flock` on the run directory until it has written its last state: a run that says `running`, or has no `state.json`, while no perf harness holds that lock was cut off. |
