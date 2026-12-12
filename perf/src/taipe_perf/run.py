@@ -81,8 +81,8 @@ class Run:
                 raise Unusable(f"the socket path {socket} is too long for a Unix socket")
         RunDirectory.check(given.run_dir)
         config = ServerConfig.of(scenario.settings, places)
+        cgroup.make_children()
         try:
-            cgroup.make_children()
             run_dir = RunDirectory.make(given.run_dir)
         except BaseException:
             with contextlib.suppress(Failure, OSError):

@@ -1,9 +1,11 @@
+import os
 import signal
 from pathlib import Path
 
 import pytest
 from support import corpus, fake_cgroup, script
 
+from taipe_perf.cgroup import Cgroup
 from taipe_perf.cli import main
 from taipe_perf.exit import Exit, Interrupted, Unusable
 from taipe_perf.run import Given, Run
@@ -155,4 +157,24 @@ def test_a_data_directory_of_the_same_name_is_left_alone(given: dict[str, Path])
     with pytest.raises(Unusable, match="cannot make a data directory"):
         Run.prepare(run, lambda count: bytes(count))
     assert (taken / "kept").exists()
+    assert not given["run_dir"].exists()
+
+
+def test_a_failed_setup_removes_only_the_children_it_made(
+    given: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    checked = Cgroup.given(given["cgroup"])
+    (given["cgroup"] / Cgroup.DRIVER).mkdir()
+    monkeypatch.setattr(Cgroup, "given", staticmethod(lambda path: checked))
+    run = Given(
+        **{name: given[name] for name in ("scenario", "run_dir", "cgroup")},
+        server=given["server"],
+        collector=given["collector"],
+        bench=given["bench"],
+        keep_data=False,
+    )
+    with pytest.raises(Unusable, match="cannot set up the cgroup"):
+        Run.prepare(run, os.urandom)
+    assert sorted(path.name for path in given["cgroup"].iterdir() if path.is_dir()) == ["driver"]
+    assert not any((given["cgroup"] / Cgroup.DRIVER).iterdir())
     assert not given["run_dir"].exists()

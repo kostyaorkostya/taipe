@@ -52,16 +52,21 @@ class Cgroup:
         """Makes a child for the server, the collector and the driver, with the controllers, and
         marks the server's delegated, as the starter requires.
 
-        Raises `Unusable` for a cgroup the perf harness cannot write.
+        Raises `Unusable` for a cgroup the perf harness cannot write, having removed the children
+        it made, which hold no process yet, and no other.
         """
+        made: list[Path] = []
         try:
             (self.path / "cgroup.subtree_control").write_text(
                 " ".join(f"+{name}" for name in self.CONTROLLERS)
             )
             for name in self.CHILDREN:
                 self.child(name).mkdir()
+                made.append(self.child(name))
             os.setxattr(self.child(self.SERVER), self.DELEGATED, b"1")
         except OSError as error:
+            for child in reversed(made):
+                child.rmdir()
             raise Unusable(f"cannot set up the cgroup {self.path}: {error}") from error
 
     def remove_children(self) -> None:
