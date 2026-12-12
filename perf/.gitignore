@@ -2,3 +2,4 @@
 /corpora/
 /runs/
 __pycache__/
+/uv.lock
