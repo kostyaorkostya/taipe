@@ -2,6 +2,7 @@ import errno
 import json
 import os
 import select
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -49,6 +50,9 @@ import json, os, signal, sys
 
 signal.pthread_sigmask(signal.SIG_UNBLOCK, (signal.SIGINT, signal.SIGTERM, signal.SIGHUP))
 fifos = os.environ.get("FAKE_FIFOS")
+if fifos:
+    with open(f"{fifos}/pids", "a") as pids:
+        pids.write(f"{os.getpid()}\\n")
 
 
 def hold(step):
@@ -109,6 +113,19 @@ class Fifos:
             return int(os.read(fd, 32))
         finally:
             os.close(fd)
+
+    def close(self) -> None:
+        """Kills every fake server that ran with these fifos and still runs."""
+        pids = self.directory / "pids"
+        if not pids.exists():
+            return
+        mark = f"FAKE_FIFOS={self.directory}".encode()
+        for pid in map(int, pids.read_text().split()):
+            try:
+                if mark in Path(f"/proc/{pid}/environ").read_bytes().split(b"\0"):
+                    os.kill(pid, signal.SIGKILL)
+            except (FileNotFoundError, ProcessLookupError):
+                pass
 
     def go(self, step: str) -> None:
         try:

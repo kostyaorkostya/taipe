@@ -2,7 +2,7 @@ import json
 import os
 import signal
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -41,6 +41,19 @@ def given(scratch: Path, cgroup: Path) -> dict[str, Path]:
 
 
 @pytest.fixture
+def hold(scratch: Path) -> Iterator[Callable[..., Fifos]]:
+    made: list[Fifos] = []
+
+    def fifos(*steps: str) -> Fifos:
+        made.append(Fifos(scratch / "fifos", *steps))
+        return made[-1]
+
+    yield fifos
+    for each in made:
+        each.close()
+
+
+@pytest.fixture
 def cgroup() -> Iterator[Path]:
     assert CGROUP
     path = Path(CGROUP)
@@ -59,8 +72,10 @@ def data_directories(scratch: Path) -> list[Path]:
     return list(scratch.glob("taipe-perf-*"))
 
 
-def test_an_interrupt_while_the_binaries_are_checked_makes_nothing(scratch: Path) -> None:
-    fifos = Fifos(scratch / "fifos", "help")
+def test_an_interrupt_while_the_binaries_are_checked_makes_nothing(
+    scratch: Path, hold: Callable[..., Fifos]
+) -> None:
+    fifos = hold("help")
     harness = Harness(
         scratch,
         given(scratch, fake_cgroup(scratch / "cgroup", "cpu memory io")),
@@ -78,9 +93,9 @@ def test_an_interrupt_while_the_binaries_are_checked_makes_nothing(scratch: Path
 @needs_cgroup
 @pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
 def test_an_interrupt_while_registering_stops_the_server_cleanly(
-    scratch: Path, cgroup: Path, signum: int
+    scratch: Path, cgroup: Path, signum: int, hold: Callable[..., Fifos]
 ) -> None:
-    fifos = Fifos(scratch / "fifos", "admin")
+    fifos = hold("admin")
     harness = Harness(scratch, given(scratch, cgroup), env={"FAKE_FIFOS": str(fifos.directory)})
     fifos.reached("admin")
     harness.process.send_signal(signum)
@@ -93,9 +108,9 @@ def test_an_interrupt_while_registering_stops_the_server_cleanly(
 
 @needs_cgroup
 def test_an_interrupt_while_the_server_stops_waits_for_its_clean_stop(
-    scratch: Path, cgroup: Path
+    scratch: Path, cgroup: Path, hold: Callable[..., Fifos]
 ) -> None:
-    fifos = Fifos(scratch / "fifos", "stop")
+    fifos = hold("stop")
     harness = Harness(scratch, given(scratch, cgroup), env={"FAKE_FIFOS": str(fifos.directory)})
     fifos.reached("stop")
     harness.process.send_signal(signal.SIGINT)
@@ -148,14 +163,15 @@ def argv(scratch: Path, run: dict[str, Path]) -> list[str]:
 
 
 @needs_cgroup
-def test_a_run_whose_perf_harness_was_killed_reads_as_cut_off(scratch: Path, cgroup: Path) -> None:
-    fifos = Fifos(scratch / "fifos", "admin")
+def test_a_run_whose_perf_harness_was_killed_reads_as_cut_off(
+    scratch: Path, cgroup: Path, hold: Callable[..., Fifos]
+) -> None:
+    fifos = hold("admin")
     harness = Harness(scratch, given(scratch, cgroup), env={"FAKE_FIFOS": str(fifos.directory)})
-    admin = fifos.reached("admin")
+    fifos.reached("admin")
     assert RunDirectory.state_of(harness.run_dir)["state"] == "running"
     harness.process.kill()
     harness.finish()
-    os.kill(admin, signal.SIGKILL)
     assert RunDirectory.state_of(harness.run_dir)["state"] == "cut_off"
     Cgroup(cgroup).remove_children()
 
