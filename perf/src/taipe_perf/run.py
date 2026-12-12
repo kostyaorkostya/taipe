@@ -263,8 +263,7 @@ class Run:
 
     def record_status(self) -> None:
         """Records in `status.jsonl` the `topic` records `taipe-server status` prints of the
-        stopped server's data, which the report checks the end state by; nothing when it prints
-        none."""
+        stopped server's data; nothing when it prints none."""
         topics = Server.topics(self.binaries.server.path, self.run_dir.file(RunDirectory.CONFIG))
         if topics is None:
             return

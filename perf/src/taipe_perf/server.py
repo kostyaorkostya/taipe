@@ -64,7 +64,7 @@ class Server:
             raise Unusable(f"cannot check the server's configuration: {said}")
 
     @classmethod
-    def topics(cls, binary: Path, config: Path) -> list[Report] | None:
+    def topics(cls, binary: Path, config: Path) -> list[dict[str, Any]] | None:
         """Returns the `topic` records `taipe-server status` prints for the data directory of
         `config`, or `None` when it printed none because it could not run or read the control
         database. The other records are left out: a `stream` record names a path of the

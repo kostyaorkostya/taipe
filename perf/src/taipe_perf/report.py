@@ -31,11 +31,6 @@ class NumberClass(StrEnum):
         return {"value": value, "unit": unit, "class": self.value}
 
 
-DETERMINISTIC = NumberClass.DETERMINISTIC
-RESOURCE = NumberClass.RESOURCE
-TIMING = NumberClass.TIMING
-
-
 class Check(StrEnum):
     PASSED = "passed"
     FAILED = "failed"
@@ -150,7 +145,9 @@ class Database:
             for path, size in files.items():
                 name = cls.of(tree, path)
                 sizes[name] = sizes.get(name, 0) + size
-        return {name: RESOURCE.of(size, "bytes") for name, size in sorted(sizes.items())}
+        return {
+            name: NumberClass.RESOURCE.of(size, "bytes") for name, size in sorted(sizes.items())
+        }
 
     @classmethod
     def tables(cls, tables: dict[str, dict[str, dict[str, int]]]) -> dict[str, dict[str, Number]]:
@@ -161,7 +158,10 @@ class Database:
                 for table, size in sizes.items():
                     into[table] = into.get(table, 0) + size
         return {
-            name: {table: RESOURCE.of(size, "bytes") for table, size in sorted(sizes.items())}
+            name: {
+                table: NumberClass.RESOURCE.of(size, "bytes")
+                for table, size in sorted(sizes.items())
+            }
             for name, sizes in sorted(totals.items())
         }
 
@@ -194,6 +194,25 @@ class Cgroups:
         return (reading or {}).get("memory_events", {})
 
     @classmethod
+    def throttled(cls, start: Record, end: Record) -> Record:
+        """Returns the periods and seconds a cgroup was throttled between two readings."""
+        first, last = start.get("cpu", {}), end.get("cpu", {})
+        return {
+            "throttled_periods": NumberClass.RESOURCE.of(
+                last.get("nr_throttled", 0) - first.get("nr_throttled", 0), "periods"
+            ),
+            "throttled_seconds": NumberClass.RESOURCE.of(
+                (last.get("throttled_usec", 0) - first.get("throttled_usec", 0)) / 1e6, "seconds"
+            ),
+        }
+
+    @classmethod
+    def events_between(cls, start: Record | None, end: Record) -> dict[str, int]:
+        """Returns how many of each memory event a cgroup had between two readings."""
+        before = cls.events(start)
+        return {name: count - before.get(name, 0) for name, count in cls.events(end).items()}
+
+    @classmethod
     def process(
         cls, start: Record | None, end: Record, within: list[Record | None], seconds: float
     ) -> Record:
@@ -201,20 +220,19 @@ class Cgroups:
         interval's start and end, and its highest memory among the readings `within` it."""
         cpu = (cls.cpu(end) - cls.cpu(start)) / 1e6
         memory = [reading.get("memory", {}) for reading in within if reading]
-        before = cls.events(start)
         return {
-            "cpu_seconds": RESOURCE.of(cpu, "seconds"),
-            "cores": RESOURCE.of(cpu / seconds if seconds else None, "cores"),
-            "anon_bytes_max": RESOURCE.of(
+            "cpu_seconds": NumberClass.RESOURCE.of(cpu, "seconds"),
+            "cores": NumberClass.RESOURCE.of(cpu / seconds if seconds else None, "cores"),
+            "anon_bytes_max": NumberClass.RESOURCE.of(
                 max((m.get("anon", 0) for m in memory), default=0), "bytes"
             ),
-            "kernel_bytes_max": RESOURCE.of(
+            "kernel_bytes_max": NumberClass.RESOURCE.of(
                 max((m.get("kernel", 0) for m in memory), default=0), "bytes"
             ),
             "stall_seconds": {kind: cls.stalled(start, end, kind) for kind in cls.STALLS},
             "memory_events": {
-                name: RESOURCE.of(count - before.get(name, 0), "events")
-                for name, count in cls.events(end).items()
+                name: NumberClass.RESOURCE.of(count, "events")
+                for name, count in cls.events_between(start, end).items()
             },
         }
 
@@ -246,7 +264,7 @@ class Intervals:
     def bound(self, tick: int) -> Record:
         return {
             "tick": tick,
-            "time": TIMING.of(self.samples[tick]["time"], "seconds"),
+            "time": NumberClass.TIMING.of(self.samples[tick]["time"], "seconds"),
             "markers": [
                 {"marker": m["marker"], "task": m["task"]}
                 for m in self.recorded.markers
@@ -255,8 +273,7 @@ class Intervals:
         }
 
     def interval(self, start: int, end: int) -> Record:
-        first, last = self.samples[start], self.samples[end]
-        seconds = last["time"] - first["time"]
+        first, last, seconds = self.span(start, end)
         within = [self.samples[tick] for tick in sorted(self.samples) if start <= tick <= end]
         processes = {
             name: Cgroups.process(
@@ -279,12 +296,12 @@ class Intervals:
         used = sum(process["cpu_seconds"]["value"] for process in processes.values())
         for process in processes.values():
             share = process["cpu_seconds"]["value"] / used if used else None
-            process["cpu_share"] = RESOURCE.of(share, "ratio")
+            process["cpu_share"] = NumberClass.RESOURCE.of(share, "ratio")
         return {
             "from": self.bound(start),
             "to": self.bound(end),
             "partial": False,
-            "seconds": TIMING.of(seconds, "seconds"),
+            "seconds": NumberClass.TIMING.of(seconds, "seconds"),
             "tasks": sorted({task for sample in within[1:] for task in sample["tasks"]}),
             "processes": processes,
             "clients": clients,
@@ -296,7 +313,6 @@ class Intervals:
         first, last = self.samples[start]["server"], self.samples[end]["server"]
         cpu = (Cgroups.cpu(last) - Cgroups.cpu(first)) / 1e6
         cores = cpu / seconds if seconds else None
-        throttled = last.get("cpu", {})
         peaks = [s["server"].get("memory", {}).get("peak") for s in within if s["tick"] > start]
         peaks = [peak for peak in peaks if peak is not None]
         reset = [m["peak_reset"] for m in self.recorded.markers if m["tick"] == start]
@@ -304,33 +320,27 @@ class Intervals:
         ingest = self.counted(start, end, seconds, Completion.INGEST)
         line_bytes = ingest["line_bytes"]["value"] if ingest else None
         return {
-            "cpu_seconds": RESOURCE.of(cpu, "seconds"),
-            "cores": RESOURCE.of(cores, "cores"),
-            "cpus_limit": RESOURCE.of(self.cpus, "cores"),
-            "of_limit": RESOURCE.of(
+            "cpu_seconds": NumberClass.RESOURCE.of(cpu, "seconds"),
+            "cores": NumberClass.RESOURCE.of(cores, "cores"),
+            "cpus_limit": NumberClass.RESOURCE.of(self.cpus, "cores"),
+            "of_limit": NumberClass.RESOURCE.of(
                 cores / self.cpus if cores is not None and self.cpus else None, "ratio"
             ),
-            "throttled_periods": RESOURCE.of(
-                throttled.get("nr_throttled", 0) - first.get("cpu", {}).get("nr_throttled", 0),
-                "periods",
-            ),
-            "throttled_seconds": RESOURCE.of(
-                (throttled.get("throttled_usec", 0) - first.get("cpu", {}).get("throttled_usec", 0))
-                / 1e6,
-                "seconds",
-            ),
-            "peak_memory_bytes": RESOURCE.of(max(peaks, default=None), "bytes"),
+            **Cgroups.throttled(first, last),
+            "peak_memory_bytes": NumberClass.RESOURCE.of(max(peaks, default=None), "bytes"),
             "peak_within_interval": bool(reset) and all(reset),
-            "file_cache_bytes_max": RESOURCE.of(
+            "file_cache_bytes_max": NumberClass.RESOURCE.of(
                 max((s["server"].get("memory", {}).get("file", 0) for s in within), default=0),
                 "bytes",
             ),
             "stall_seconds": {kind: Cgroups.stalled(first, last, kind) for kind in Cgroups.STALLS},
             "ingest": ingest,
             "index": self.counted(start, end, seconds, Completion.INDEX),
-            "device_bytes_written": RESOURCE.of(written, "bytes"),
-            "device_bytes_read": RESOURCE.of(self.device(first, last, "rbytes"), "bytes"),
-            "write_amplification": RESOURCE.of(
+            "device_bytes_written": NumberClass.RESOURCE.of(written, "bytes"),
+            "device_bytes_read": NumberClass.RESOURCE.of(
+                self.device(first, last, "rbytes"), "bytes"
+            ),
+            "write_amplification": NumberClass.RESOURCE.of(
                 written / line_bytes if written is not None and line_bytes else None, "ratio"
             ),
             "file_bytes": Database.sizes(self.samples[end].get("data", {})),
@@ -368,8 +378,8 @@ class Intervals:
         counted: Record = {}
         for name, metric, unit in self.COUNTERS[part]:
             count = Scrape.total(last, metric) - Scrape.total(first, metric)
-            counted[name] = TIMING.of(count, unit)
-            counted[f"{name}_per_second"] = TIMING.of(
+            counted[name] = NumberClass.TIMING.of(count, unit)
+            counted[f"{name}_per_second"] = NumberClass.TIMING.of(
                 count / seconds if seconds else None, f"{unit}/second"
             )
         return counted
@@ -499,8 +509,8 @@ class Validity:
         unreadable = [t for t in topics if t.get("log_error") or t.get("log_end") is None]
         stored = sum(t["log_end"] for t in topics if t.get("log_end") is not None)
         numbers = {
-            "stored": DETERMINISTIC.of(stored, "entries"),
-            "expected": DETERMINISTIC.of(expected, "entries"),
+            "stored": NumberClass.DETERMINISTIC.of(stored, "entries"),
+            "expected": NumberClass.DETERMINISTIC.of(expected, "entries"),
         }
         if unreadable:
             return self.check("ingest", Check.FAILED, "a topic's log could not be read", **numbers)
@@ -519,8 +529,8 @@ class Validity:
         position = sum(t.get("index_position") or 0 for t in topics)
         end = sum(t.get("log_end") or 0 for t in topics)
         numbers = {
-            "index_position": DETERMINISTIC.of(position, "entries"),
-            "log_end": DETERMINISTIC.of(end, "entries"),
+            "index_position": NumberClass.DETERMINISTIC.of(position, "entries"),
+            "log_end": NumberClass.DETERMINISTIC.of(end, "entries"),
         }
         if not topics:
             return self.check("index", Check.FAILED, "no topic was read", **numbers)
@@ -590,7 +600,7 @@ class Validity:
                 "skipped",
                 Check.FAILED,
                 f"the indexer skipped {skipped} entries",
-                entries=DETERMINISTIC.of(skipped, "entries"),
+                entries=NumberClass.DETERMINISTIC.of(skipped, "entries"),
             )
         return self.check("skipped", Check.PASSED, "no entry was skipped")
 
@@ -642,9 +652,9 @@ class Validity:
             stated.append(
                 {
                     "task": task,
-                    "seconds": TIMING.of(seconds, "seconds"),
-                    "collector_cores": RESOURCE.of(cores, "cores"),
-                    "busy_refusals": RESOURCE.of(busy, "requests"),
+                    "seconds": NumberClass.TIMING.of(seconds, "seconds"),
+                    "collector_cores": NumberClass.RESOURCE.of(cores, "cores"),
+                    "busy_refusals": NumberClass.RESOURCE.of(busy, "requests"),
                     "collector_set_the_pace": cores is not None
                     and cores >= self.COLLECTOR_PACE
                     and busy == 0,
@@ -669,34 +679,19 @@ class Validity:
         if not samples:
             return None
         first, last = samples[0], samples[-1]
-        events = {
-            name: {
-                event: count - Cgroups.events(first["processes"].get(name)).get(event, 0)
-                for event, count in Cgroups.events(reading).items()
-                if count - Cgroups.events(first["processes"].get(name)).get(event, 0)
-            }
-            for name, reading in last["processes"].items()
+        grown = {
+            "server": Cgroups.events_between(first["server"], last["server"]),
+            **{
+                name: Cgroups.events_between(first["processes"].get(name), reading)
+                for name, reading in sorted(last["processes"].items())
+            },
         }
-        server = {
-            event: count - Cgroups.events(first["server"]).get(event, 0)
-            for event, count in Cgroups.events(last["server"]).items()
-            if count - Cgroups.events(first["server"]).get(event, 0)
-        }
-        cpu, before = last["server"].get("cpu", {}), first["server"].get("cpu", {})
         return {
-            "throttled_periods": RESOURCE.of(
-                cpu.get("nr_throttled", 0) - before.get("nr_throttled", 0), "periods"
-            ),
-            "throttled_seconds": RESOURCE.of(
-                (cpu.get("throttled_usec", 0) - before.get("throttled_usec", 0)) / 1e6, "seconds"
-            ),
+            **Cgroups.throttled(first["server"], last["server"]),
             "memory_events": {
-                "server": {e: RESOURCE.of(n, "events") for e, n in server.items()},
-                **{
-                    name: {e: RESOURCE.of(n, "events") for e, n in counted.items()}
-                    for name, counted in sorted(events.items())
-                    if counted
-                },
+                name: {e: NumberClass.RESOURCE.of(n, "events") for e, n in counted.items() if n}
+                for name, counted in grown.items()
+                if name == "server" or any(counted.values())
             },
         }
 
@@ -748,8 +743,8 @@ class RunReport:
                 "corpus": {
                     "sha256": corpus["sha256"],
                     "origin": corpus["origin"]["kind"],
-                    "entries": DETERMINISTIC.of(corpus["entries"], "entries"),
-                    "bytes": DETERMINISTIC.of(corpus["bytes"], "bytes"),
+                    "entries": NumberClass.DETERMINISTIC.of(corpus["entries"], "entries"),
+                    "bytes": NumberClass.DETERMINISTIC.of(corpus["bytes"], "bytes"),
                 },
             },
             "validity": Validity(recorded, intervals).of(),

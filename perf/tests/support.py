@@ -193,11 +193,11 @@ elif command == "run":
 
 
 def fake_server(path: Path) -> Path:
-    """Writes a stand-in for a taipe binary: it answers `--help`, `admin` with `{}` and the
-    status in `FAKE_ADMIN_EXIT`, `status` with nothing, and for `run` reports `starting`, and an error-level report with the
-    message in `FAKE_ERROR` if set, answers
-    scrapes of its metrics socket with no metric, and exits on SIGTERM with the status in
-    `FAKE_STOP_EXIT`, or never for `never`. It holds at each step a `Fifos` names."""
+    """Writes a stand-in for a taipe binary. It answers `--help`, `admin` with `{}` and the
+    status in `FAKE_ADMIN_EXIT`, and `status` with nothing. For `run` it reports `starting`, and
+    then an error-level report with the message in `FAKE_ERROR` if set; it answers scrapes of its
+    metrics socket with no metric, and exits on SIGTERM with the status in `FAKE_STOP_EXIT`, or
+    never for `never`. It holds at each step a `Fifos` names."""
     path.write_text(f"#!{sys.executable}\n{FAKE_SERVER}")
     path.chmod(0o755)
     return path
