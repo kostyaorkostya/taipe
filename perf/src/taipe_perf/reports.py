@@ -56,6 +56,5 @@ class Reports:
     @staticmethod
     def message(report: Report) -> str | None:
         """Returns a report's message, or the text of a line that is no report, and none of its
-        other fields: the run's state and its report repeat it, and a field such as `error` may
-        name a topic or a path."""
+        other fields, which may name a topic or a path."""
         return report.get("fields", {}).get("message", report.get("text"))

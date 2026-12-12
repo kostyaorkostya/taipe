@@ -9,6 +9,7 @@ from taipe_perf.cgroup import Cgroup
 from taipe_perf.exit import Exit, UsageError
 from taipe_perf.live import Live
 from taipe_perf.metrics import Metrics, Scrape
+from taipe_perf.reports import Reports
 from taipe_perf.rundir import RunDirectory, State
 from taipe_perf.tasks import Completion, Kind, Marker, Progress
 
@@ -413,6 +414,8 @@ class Validity:
     """The checks a run must pass to have measured anything, and what it states beside them."""
 
     SKIPPED = "skipping the entry, which failed the indexer twice"
+    UNREAD = "`status` was not read after the server stopped"
+    UNSTOPPED = "the server did not stop cleanly, so `status` was not read"
     STARTS = "taipe_starter_process_starts_total"
     COMPLETES: ClassVar[dict[Completion, Marker]] = {
         Completion.INGEST: Marker.INGEST,
@@ -491,13 +494,10 @@ class Validity:
             r for r in self.recorded.status if r.get("kind") == "topic" and r.get("state") == "live"
         ]
 
-    UNREAD = "`status` was not read after the server stopped"
-    UNSTOPPED = "the server did not stop cleanly, so `status` was not read"
-
     def unread(self, completion: Completion) -> Record | None:
         """Returns the check of the end state for `completion` when it cannot be made: not
-        made for a run stopped early before `completion` or without `status`, and failed for
-        another run without `status`, which ended as it was to and must be checked."""
+        made for a run stopped early before `completion` or without `status`, and failed for a
+        run without `status` that was not stopped early, whose end state must be checked."""
         if self.recorded.stopped() and not self.recorded.marked(self.COMPLETES[completion]):
             return self.check(
                 completion, Check.NOT_MADE, f"the run stopped before {completion} complete"
@@ -512,7 +512,7 @@ class Validity:
     def ingest(self) -> Record:
         expected = self.recorded.manifest["corpus"]["entries"]
         if not self.recorded.backfills():
-            return self.check("ingest", Check.NOT_MADE, "the run backfills nothing")
+            return self.check(Completion.INGEST, Check.NOT_MADE, "the run backfills nothing")
         if unread := self.unread(Completion.INGEST):
             return unread
         topics = self.topics() or []
@@ -523,16 +523,20 @@ class Validity:
             "expected": NumberClass.DETERMINISTIC.of(expected, "entries"),
         }
         if unreadable:
-            return self.check("ingest", Check.FAILED, "a topic's log could not be read", **numbers)
+            return self.check(
+                Completion.INGEST, Check.FAILED, "a topic's log could not be read", **numbers
+            )
         if stored != expected:
             detail = f"{stored} entries stored, of the {expected} the corpus gives"
-            return self.check("ingest", Check.FAILED, detail, **numbers)
+            return self.check(Completion.INGEST, Check.FAILED, detail, **numbers)
         detail = f"the {stored} entries the corpus gives are stored"
-        return self.check("ingest", Check.PASSED, detail, **numbers)
+        return self.check(Completion.INGEST, Check.PASSED, detail, **numbers)
 
     def index(self) -> Record:
         if not self.recorded.waits_on_indexing() and not self.recorded.marked(Marker.INDEX):
-            return self.check("index", Check.NOT_MADE, "the run does not wait for indexing")
+            return self.check(
+                Completion.INDEX, Check.NOT_MADE, "the run does not wait for indexing"
+            )
         if unread := self.unread(Completion.INDEX):
             return unread
         topics = self.topics() or []
@@ -543,15 +547,15 @@ class Validity:
             "log_end": NumberClass.DETERMINISTIC.of(end, "entries"),
         }
         if not topics:
-            return self.check("index", Check.FAILED, "no topic was read", **numbers)
+            return self.check(Completion.INDEX, Check.FAILED, "no topic was read", **numbers)
         if any(t.get("index_error") or t.get("log_error") for t in topics):
             detail = "a topic's log or index could not be read"
-            return self.check("index", Check.FAILED, detail, **numbers)
+            return self.check(Completion.INDEX, Check.FAILED, detail, **numbers)
         if any(t.get("index_position") != t.get("log_end") for t in topics):
             detail = f"the index position is {position} at the log end {end}"
-            return self.check("index", Check.FAILED, detail, **numbers)
+            return self.check(Completion.INDEX, Check.FAILED, detail, **numbers)
         detail = f"the index position is the log end, {end}"
-        return self.check("index", Check.PASSED, detail, **numbers)
+        return self.check(Completion.INDEX, Check.PASSED, detail, **numbers)
 
     @staticmethod
     def subject(event: Record) -> str:
@@ -567,9 +571,9 @@ class Validity:
         metrics = self.recorded.last_scrape() or {}
         reported = sorted(
             {
-                f"{self.subject(event)} {self.message(event)}"
+                f"{self.subject(event)} {Reports.message(event)}"
                 for event in self.recorded.server_events or []
-                if self.message(event) in self.UNHEALTHY
+                if Reports.message(event) in self.UNHEALTHY
             }
         )
         if self.STARTS not in metrics and not reported:
@@ -610,7 +614,7 @@ class Validity:
         events = self.recorded.server_events
         if events is None:
             return self.check("skipped", Check.NOT_MADE, "the server wrote no events")
-        skipped = sum(self.message(event) == self.SKIPPED for event in events)
+        skipped = sum(Reports.message(event) == self.SKIPPED for event in events)
         if skipped:
             return self.check(
                 "skipped",
@@ -620,15 +624,9 @@ class Validity:
             )
         return self.check("skipped", Check.PASSED, "no entry was skipped")
 
-    @staticmethod
-    def message(event: Record) -> str | None:
-        """Returns the message alone of an event a process wrote: its other fields may name a
-        topic or a path."""
-        return event.get("fields", {}).get("message")
-
     def errors(self) -> Record:
         found = {
-            f"{name}: {self.message(event)}"
+            f"{name}: {Reports.message(event)}"
             for name, events in (
                 ("server", self.recorded.server_events),
                 ("collector", self.recorded.collector_events),
