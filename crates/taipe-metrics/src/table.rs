@@ -119,6 +119,68 @@ table! {
     pub STORAGE_CHECKPOINT_DURATION: histogram(Buckets::micros(4, 24))
         "taipe_storage_checkpoint_duration_seconds" ["ingest-worker", "indexer"]
         "From the checkpointer starting a database's checkpoint to its end: a passive one, then a truncation if the WAL is past `checkpoints.wal_limit`; failed ones left out.";
+    pub QUERY_REQUESTS: counter<QueryMethod> "taipe_query_requests_total" ["query-front"]
+        "Searches, shows and lists the query front read from query CLIs, by method.";
+    pub QUERY_REQUESTS_FAILED: counter<(QueryMethod, QueryFailure)>
+        "taipe_query_requests_failed_total" ["query-front"]
+        "Searches, shows and lists the query front read that got no answer of the query worker running them, by method and reason: refused as busy, because its identity's or its topic's queue was full or too little of its budget was left at its turn; run past its budget (`deadline`); denied; answered unavailable; or left unanswered, those whose connection ended before their answer included. An answer of the query worker running the request counts as no failure, one refusing it as invalid, not indexed, stale or ambiguous included. A request counts by its own answer even if the query CLI never receives it.";
+    pub QUERY_WAIT_DURATION: histogram(Buckets::micros(4, 24)) "taipe_query_wait_duration_seconds"
+        ["query-front"]
+        "From the query front queueing a request for the query worker to handing it to the worker, for each request handed over, denials included.";
+    pub QUERY_RUN_DURATION: histogram<QueryMethod>(Buckets::micros(4, 24))
+        "taipe_query_run_duration_seconds" ["query-worker"]
+        "From the query worker taking a search, show or list from the query front to its answer, by method, those it refused included; denials left out.";
+    pub QUERY_CANDIDATES: counter "taipe_query_candidates_total" ["query-worker"]
+        "Candidates the index proposed that the query worker's searches with terms took, those of searches that failed included.";
+    pub QUERY_DOCS_CHECKED: counter "taipe_query_docs_checked_total" ["query-worker"]
+        "Docs whose text the query worker's searches read back and matched against their terms and excluded terms, those of searches that failed included.";
+    pub QUERY_HITS: counter "taipe_query_hits_total" ["query-worker"]
+        "Hits on the pages the query worker's searches returned.";
+}
+
+/// A query CLI's method, as the query metrics label it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum QueryMethod {
+    Search,
+    Show,
+    List,
+}
+
+impl Label for QueryMethod {
+    const NAME: &'static str = "method";
+    const VALUES: &'static [&'static str] = &["search", "show", "list"];
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// Why the query front gave a request read no answer of the query worker
+/// running it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum QueryFailure {
+    /// Refused as busy: its identity's or its topic's queue was full, or too
+    /// little of its budget was left at its turn.
+    Busy,
+    /// Run past its budget.
+    Deadline,
+    /// Denied by the ACL server, and answered by the query worker's denial.
+    Denied,
+    /// Answered unavailable.
+    Unavailable,
+    /// Left unanswered: the ACL server or the query worker refused a check,
+    /// or its connection ended before its answer.
+    Unanswered,
+}
+
+impl Label for QueryFailure {
+    const NAME: &'static str = "reason";
+    const VALUES: &'static [&'static str] =
+        &["busy", "deadline", "denied", "unavailable", "unanswered"];
+
+    fn index(self) -> usize {
+        self as usize
+    }
 }
 
 /// Why the ingest front gave a request read no outcome of the log.

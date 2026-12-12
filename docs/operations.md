@@ -595,6 +595,13 @@ Byte counts say which bytes they count:
 | `taipe_index_entries_behind` | gauge | indexer |  | Entries of every topic's log past its index's position, as of the indexer's last reading of each log's end, counted as for `taipe_index_topics_behind`. |
 | `taipe_index_largest_topic_entries_behind` | gauge | indexer |  | Entries past its index's position of the topic furthest behind, as of the indexer's last reading of each log's end, counted as for `taipe_index_topics_behind`. |
 | `taipe_storage_checkpoint_duration_seconds` | histogram, `le` 0.000016 to 16.777216 | ingest-worker, indexer |  | From the checkpointer starting a database's checkpoint to its end: a passive one, then a truncation if the WAL is past `checkpoints.wal_limit`; failed ones left out. |
+| `taipe_query_requests_total` | counter | query-front | `method`: `search`, `show`, `list` | Searches, shows and lists the query front read from query CLIs, by method. |
+| `taipe_query_requests_failed_total` | counter | query-front | `method`: `search`, `show`, `list`; `reason`: `busy`, `deadline`, `denied`, `unavailable`, `unanswered` | Searches, shows and lists the query front read that got no answer of the query worker running them, by method and reason: refused as busy, because its identity's or its topic's queue was full or too little of its budget was left at its turn; run past its budget (`deadline`); denied; answered unavailable; or left unanswered, those whose connection ended before their answer included. An answer of the query worker running the request counts as no failure, one refusing it as invalid, not indexed, stale or ambiguous included. A request counts by its own answer even if the query CLI never receives it. |
+| `taipe_query_wait_duration_seconds` | histogram, `le` 0.000016 to 16.777216 | query-front |  | From the query front queueing a request for the query worker to handing it to the worker, for each request handed over, denials included. |
+| `taipe_query_run_duration_seconds` | histogram, `le` 0.000016 to 16.777216 | query-worker | `method`: `search`, `show`, `list` | From the query worker taking a search, show or list from the query front to its answer, by method, those it refused included; denials left out. |
+| `taipe_query_candidates_total` | counter | query-worker |  | Candidates the index proposed that the query worker's searches with terms took, those of searches that failed included. |
+| `taipe_query_docs_checked_total` | counter | query-worker |  | Docs whose text the query worker's searches read back and matched against their terms and excluded terms, those of searches that failed included. |
+| `taipe_query_hits_total` | counter | query-worker |  | Hits on the pages the query worker's searches returned. |
 
 ## Status
 
