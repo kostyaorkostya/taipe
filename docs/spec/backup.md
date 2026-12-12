@@ -61,6 +61,12 @@ operation, and the server runs one at a time
   over the entries, and dictionaries and an index are made from its log.
   A backup holds no dictionary, no index, no entry the watchdog skips,
   no archived topic's entries, no orphan, no operation and no key.
+- A backup holds no append time either: the time a log keeps with each
+  stream's head ([log.md](log.md#streams-and-generations)), the one thing
+  kept with a head that is not a fold over the entries. A restore or an
+  unarchive stores each entry with the time of its own store, as an
+  append does, so a restored or unarchived log shows when it was stored
+  ([ADR 0043](../decisions/0043-the-append-time-is-kept-with-the-head-and-out-of-backups.md)).
 
 An archive file holds one topic's section, in the same format.
 
@@ -94,6 +100,8 @@ With one build, a backup of storage that has not changed is the same
 bytes, and so is a backup of what a backup restored:
 
 - No record holds a time but the audit log's own, nor anything random.
+  A section is therefore the same bytes for the same entries, whenever
+  they were stored.
 - Audit records are in `seq` order, sections in topic id order, entries
   in LSN order, and every live topic has a section.
 - Chunks are cut by the rule below, never by how the server sent the
