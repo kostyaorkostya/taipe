@@ -9,7 +9,7 @@
 use std::io::Write;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
@@ -93,6 +93,7 @@ fn run_child_with_page(
         .env("TAIPE_INCARNATION", hex::encode([3; 32]))
         .env_remove("TAIPE_SERVER_KEY")
         .env_remove("TAIPE_RESTORE")
+        .env_remove("TAIPE_BUILD_SHA256")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -271,4 +272,38 @@ fn a_front_handed_public_keys_not_as_the_starter_makes_them_stops() {
         );
         assert!(reported.contains(error), "{sealed:?}: {reported}");
     }
+}
+
+#[test]
+fn a_metrics_server_handed_a_page_that_is_not_a_file_stops() {
+    let (_page, theirs) = UnixStream::pair().unwrap();
+    let reported = run_child(
+        "metrics",
+        vec![("metrics-starter", OwnedFd::from(theirs))],
+        true,
+    );
+    assert!(
+        reported.contains("descriptor metrics-starter is not a regular file"),
+        "{reported}"
+    );
+}
+
+#[test]
+fn a_metrics_server_without_its_listener_stops() {
+    let reported = run_child("metrics", Vec::new(), true);
+    assert!(
+        reported.contains("no descriptor named listener was inherited"),
+        "{reported}"
+    );
+}
+
+#[test]
+fn a_metrics_server_without_the_builds_digest_stops() {
+    let dir = TempDir::new().unwrap();
+    let listener = UnixListener::bind(dir.path().join("metrics.sock")).unwrap();
+    let reported = run_child("metrics", vec![("listener", OwnedFd::from(listener))], true);
+    assert!(
+        reported.contains("TAIPE_BUILD_SHA256 is not set as the starter sets it"),
+        "{reported}"
+    );
 }
