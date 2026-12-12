@@ -13,7 +13,7 @@ use std::thread;
 use std::time::Duration;
 
 use serde_json::Value;
-use taipe_bench::{Corpus, QuerySet, Survey};
+use taipe_bench::{Corpus, QuerySet, SetQuery, Survey};
 use taipe_core::index::conformance::Lines;
 use taipe_core::index::{IndexRead, Parsers};
 use taipe_core::log::conformance::{push, stream};
@@ -586,4 +586,28 @@ fn the_binary_names_an_index_it_cannot_open() {
     assert_eq!(status.code(), Some(1));
     assert!(stderr.starts_with(&index.display().to_string()), "{stderr}");
     assert!(!dir.path().join("queries.jsonl").exists());
+}
+
+#[test]
+fn a_set_query_searches_with_its_limit() {
+    let query = SetQuery {
+        id: 1,
+        terms: vec!["abc".to_owned()],
+        exclude: vec!["def".to_owned()],
+        order: Order::Oldest,
+        limit: 7,
+        tags: vec!["order:oldest"],
+        hits: 9,
+        candidates: 12,
+    };
+    assert_eq!(
+        query.query(),
+        Query {
+            terms: vec!["abc".to_owned()],
+            exclude: vec!["def".to_owned()],
+            order: Order::Oldest,
+            limit: 7,
+            ..Query::default()
+        }
+    );
 }
