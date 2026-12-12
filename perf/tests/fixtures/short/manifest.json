@@ -76,6 +76,7 @@
       "bytes": 3000
     }
   },
+  "query_set": null,
   "cgroup": "/fixture/cgroup",
   "profiled": false
 }

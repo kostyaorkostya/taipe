@@ -139,7 +139,11 @@ def test_each_process_is_reported_by_its_cpu_share_its_own_memory_and_its_stalls
     assert first["processes"]["starter"]["cpu_share"]["value"] == 0
     assert first["clients"]["collector"]["cpu_seconds"]["value"] == pytest.approx(1.9)
     assert "cpu_share" not in first["clients"]["collector"]
-    assert first["pointers"] == {"cpu_share": "ingest-worker", "stall": "ingest-worker"}
+    assert first["pointers"] == {
+        "cpu_share": "ingest-worker",
+        "stall": "ingest-worker",
+        "query_tags": [],
+    }
     for events in (
         first["processes"]["indexer"]["memory_events"],
         first["processes"]["ingest-worker"]["memory_events"],
@@ -150,15 +154,14 @@ def test_each_process_is_reported_by_its_cpu_share_its_own_memory_and_its_stalls
     assert indexer["anon_bytes_max"]["value"] == 5000000
     assert indexer["memory_events"]["high"]["value"] == 2
     assert indexer["stall_seconds"]["cpu"]["value"] == pytest.approx(0.002)
-    assert second["pointers"] == {"cpu_share": "indexer", "stall": "indexer"}
+    assert second["pointers"] == {"cpu_share": "indexer", "stall": "indexer", "query_tags": []}
 
 
-def test_every_number_of_the_report_carries_a_class_and_no_topic_is_named(
-    tmp_path: Path,
-) -> None:
-    report = report_of(fixture(tmp_path, "complete"))
+def unclassed(report: dict[str, Any]) -> list[str]:
+    """Returns the path of each number of `report` that is neither an identifier nor carries
+    a class."""
     identifiers = {"schema_version", "tick", "seq"}
-    unclassed: list[str] = []
+    found: list[str] = []
 
     def walk(value: Any, path: str) -> None:
         if isinstance(value, dict):
@@ -175,10 +178,17 @@ def test_every_number_of_the_report_carries_a_class_and_no_topic_is_named(
             and not isinstance(value, bool)
             and path.rsplit(".", 1)[-1] not in identifiers
         ):
-            unclassed.append(path)
+            found.append(path)
 
     walk(report, "report")
-    assert unclassed == []
+    return found
+
+
+def test_every_number_of_the_report_carries_a_class_and_no_topic_is_named(
+    tmp_path: Path,
+) -> None:
+    report = report_of(fixture(tmp_path, "complete"))
+    assert unclassed(report) == []
     assert report["schema_version"] == RunReport.SCHEMA_VERSION
     assert report["intervals"][0]["server"]["cpu_seconds"]["class"] == "resource"
     assert report["intervals"][0]["server"]["ingest"]["entries_per_second"]["class"] == "timing"
@@ -201,6 +211,8 @@ def test_a_complete_run_passes_its_checks_and_states_its_load_and_limits(
         "restarts": "passed",
         "skipped": "passed",
         "errors": "passed",
+        "queries": "not_made",
+        "hits": "not_made",
     }
     [load] = validity["load"]
     assert load["task"] == "backfill"
@@ -353,6 +365,8 @@ def test_a_run_stopped_early_is_reported_to_its_interrupt_with_its_end_state_unc
         "restarts": "passed",
         "skipped": "passed",
         "errors": "passed",
+        "queries": "not_made",
+        "hits": "not_made",
     }
     details = {check["name"]: check["detail"] for check in report["validity"]["checks"]}
     assert details["ingest"] == "the run stopped before ingest complete"
@@ -487,6 +501,8 @@ def test_a_run_whose_ingest_fell_short_is_invalid(tmp_path: Path) -> None:
         "restarts": "passed",
         "skipped": "passed",
         "errors": "passed",
+        "queries": "not_made",
+        "hits": "not_made",
     }
     [run, ingest] = [c for c in report["validity"]["checks"] if c["status"] == "failed"]
     assert run["detail"] == "the run failed: no progress toward ingest complete in 1 s"
@@ -899,7 +915,7 @@ def test_an_interval_where_no_process_used_cpu_or_stalled_points_nowhere(tmp_pat
 
     rewrite(run_dir / "samples.jsonl", idle)
     _, second = report_of(run_dir)["intervals"]
-    assert second["pointers"] == {"cpu_share": None, "stall": None}
+    assert second["pointers"] == {"cpu_share": None, "stall": None, "query_tags": []}
     assert second["processes"]["indexer"]["cpu_share"] is None
 
 

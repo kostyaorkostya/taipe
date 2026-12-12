@@ -81,10 +81,13 @@ def run(
     settings: str = 'resources.memory = "2GiB"',
     tasks: str = "",
     stop: str = "",
+    queries: Path | None = None,
 ) -> tuple[int, str, Path]:
     scenario = scratch / "scenario.toml"
+    query_set = f'queries = "{queries}"\n' if queries else ""
     scenario.write_text(
-        f'[server]\n{settings}\n[corpus]\npath = "{corpus}"\n{tasks}[run]\ndata = "{scratch}"\n{stop}'
+        f'[server]\n{settings}\n[corpus]\npath = "{corpus}"\n{query_set}{tasks}'
+        f'[run]\ndata = "{scratch}"\n{stop}'
     )
     run_dir = scratch / "run"
     output = scratch / "output"
@@ -259,7 +262,7 @@ def test_a_backfill_is_ingested_and_indexed_and_recorded_throughout(
     assert report["validity"]["valid"] is True
     assert {c["name"]: c["status"] for c in report["validity"]["checks"]} == dict.fromkeys(
         ("measured", "run", "ingest", "index", "restarts", "skipped", "errors"), "passed"
-    )
+    ) | dict.fromkeys(("queries", "hits"), "not_made")
     assert [i["partial"] for i in report["intervals"]] == [False] * len(report["intervals"])
     assert report["intervals"][0]["server"]["ingest"]["entries"]["value"] == expected
     assert (run_dir / "report.txt").is_file()
@@ -315,6 +318,74 @@ def test_a_backfill_is_ingested_and_indexed_and_recorded_throughout(
     assert {"sandboxed", "connected", "stopping"} <= set(collector)
     assert f"the corpus's {expected} entries" in said
     assert not list(scratch.glob("taipe-perf-*"))
+
+
+SEARCH = (
+    '[[task]]\nname = "search"\nkind = "queries"\nstart = { after = "index" }\n'
+    'duration = "2s"\nwarmup = "500ms"\narrival = "constant"\nrate = 10\n'
+    'mix = { span = 3, "hits:0" = 1 }\nseed = 1\n'
+)
+
+
+def query_set(scratch: Path, cgroup: Path, corpus: Path) -> Path:
+    """Returns the query set of `corpus`, drawn from the index a backfill kept."""
+    (scratch / "index").mkdir()
+    code, said, run_dir = run(
+        scratch / "index",
+        cgroup,
+        corpus,
+        "--keep-data",
+        tasks=BACKFILL,
+        stop='stop_after = "index"\n',
+    )
+    assert code == Exit.VALID, said
+    Cgroup(cgroup).remove_children()
+    data = Path(json.loads((run_dir / "manifest.json").read_text())["data"]["path"])
+    [index] = (data / "data" / "indexes").glob("*/index.db")
+    queries = scratch / "queries.jsonl"
+    subprocess.run(
+        [binary("taipe-bench"), "queries", index, queries, "--seed", "1", "--per-cell", "2"],
+        check=True,
+        capture_output=True,
+        timeout=WITHIN,
+    )
+    return queries
+
+
+def test_a_queries_task_carries_out_its_plan_after_indexing_and_is_reported(
+    scratch: Path, cgroup: Path, corpus: Path
+) -> None:
+    queries = query_set(scratch, cgroup, corpus)
+    (scratch / "search").mkdir()
+    code, said, run_dir = run(
+        scratch / "search",
+        cgroup,
+        corpus,
+        tasks=BACKFILL + SEARCH,
+        stop='stop_after = "search"\n',
+        queries=queries,
+    )
+    assert code == Exit.VALID, said
+    plan = series(run_dir, "plan.jsonl")
+    assert [p["at"] for p in plan] == [n / 10 for n in range(20)]
+    records = series(run_dir, "requests.jsonl")
+    assert sorted(r["line"] for r in records) == list(range(1, 21))
+    assert all(r["outcome"] == "answered" for r in records)
+    markers = [(m["marker"], m["task"]) for m in series(run_dir, "markers.jsonl")]
+    assert markers.index(("index-complete", None)) < markers.index(("task-start", "search"))
+    assert markers[-1] == ("task-end", "search")
+    report = json.loads((run_dir / "report.json").read_text())
+    statuses = {c["name"]: c["status"] for c in report["validity"]["checks"]}
+    assert (statuses["queries"], statuses["hits"]) == ("passed", "passed")
+    [hits] = [c for c in report["validity"]["checks"] if c["name"] == "hits"]
+    assert hits["after_index"]["value"] == 20
+    timed = report["intervals"][-1]["queries"]
+    assert timed["requests"]["value"] == 20
+    assert timed["answered"]["value"] == 15
+    assert timed["latency"]["p50"]["value"] > 0
+    manifest = json.loads((run_dir / "manifest.json").read_text())
+    assert manifest["query_set"]["path"] == str(queries)
+    assert not list((scratch / "search").glob("taipe-perf-*"))
 
 
 @pytest.fixture

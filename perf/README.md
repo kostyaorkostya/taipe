@@ -11,7 +11,7 @@ registers a topic and two identities, backfills the corpus through the
 collector, carries out a query plan through `taipe-bench drive`, records
 markers and samples until the run stops, stops the server, removes the data
 directory and writes the run's report. `report` writes the report of any run
-directory. The report has no query section yet.
+directory.
 
 ## Commands
 
@@ -320,11 +320,13 @@ and the ones after that a second apart.
 
 `report.json` carries `schema_version`. Each number in it is an object of
 its `value`, its `unit` and its `class`: `deterministic`, decided by the
-corpus and the code (the entries the corpus gives, those stored and
-indexed at the end, entries skipped); `resource` (CPU, memory, stalls,
-memory events, throttling, bytes written and read, sizes on disk); or
-`timing` (times, and what was ingested and indexed in an interval and its
-rate, since where a marker falls depends on the sampling). A tick or a
+corpus, the queries and the code (the entries the corpus gives, those
+stored and indexed at the end, entries skipped, the requests planned, and
+those checked for their hits); `resource` (CPU, memory, stalls, memory
+events, throttling, bytes written and read, sizes on disk); or `timing`
+(times, latencies, rates, what was ingested and indexed in an interval,
+since where a marker falls depends on the sampling, and what came of
+requests, which depends on the load). A tick or a
 marker's `seq` is an identifier, not a number of the run. The classes are a
 first guess. `report.txt` holds the same numbers as words, and `summary.md`
 the server's numbers of each interval, for a job's summary or a comment.
@@ -347,8 +349,18 @@ from the first sample or to the last where no marker is there. Of each:
   bytes written over line bytes ingested; and the size of each database,
   WAL and shared-memory file at the interval's end, summed over the topics
   by tree and file name, such as `logs/log.db`;
-- where to look: the process with the largest share of the CPU, and the
-  one stalled longest.
+- for the queries task's requests planned in the interval, their count,
+  and the latency, from a request's planned time to its answer, and the
+  service time, from its sending to its answer, as the 50th, 90th and 99th
+  percentiles by nearest rank and the highest, of those answered with a page
+  and planned past the warm-up, overall and by each tag of their queries;
+- where to look: the process with the largest share of the CPU, the one
+  stalled longest, and the three query tags with the highest 99th
+  percentile of latency.
+
+A request's times count from the driver's start, which follows its task's
+start marker; a request is placed on the run's clock at the marker's time
+plus its own, which is at or before the time it names.
 
 A run's last interval is partial unless the run completed. After the
 intervals come the device bytes the server wrote from the first sample to
@@ -370,9 +382,16 @@ is one of the reports in `server.jsonl` or `collector.jsonl`.
 | `restarts` | the last scrape counts more than one start of a process, a kill under memory pressure or a failed exit; a process's `oom_kill` events grew; or the starter reported a process killed, killed under memory pressure or for a system call, exited with a failure, killed at the stop timeout, or a group restarting, at any time, while the server stopped included | no scrape held the starter's metrics and the starter reported none of these |
 | `skipped` | the server reported skipping an entry that failed the indexer twice | the server wrote no events |
 | `errors` | the server or the collector wrote an event at error level; the report quotes only the events' messages | |
+| `queries` | no request was answered, or one was denied; it states how many of the requests found something, found nothing (`empty`) or had each other outcome, and their share; a run not stopped early that recorded no request fails | the run has no queries task, its task did not start, or the run stopped before a request was recorded |
+| `hits` | a request answered after index complete returned other hits than its query's `hits` predict for a first page, the lower of them and its `limit`, or one answered before returned more; a request counts as after when its task started after the index-complete marker, or when, placed as above by the time it was sent, it was sent after the sample that follows the marker | as `queries`, or no request was answered |
 
 It also states, for the backfill, the collector's cores and the ingest
 front's busy refusals while it ran, and that the collector set the pace
-when it used at least 0.9 of a core with no refusal; and, over the whole
+when it used at least 0.9 of a core with no refusal; for the queries task,
+the requests planned and sent, the rate asked and the rate the sends
+achieved, from the first send to the last, how late requests were sent,
+which is the gap between latency and service time, as percentiles, and the
+driver's cores, a large gap meaning that the driver, not the server, set the
+pace; and, over the whole
 run, the server's CPU throttling and the memory events of the server,
 which count those of its processes, and of each process.

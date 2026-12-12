@@ -1,5 +1,6 @@
 import itertools
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -11,6 +12,7 @@ from taipe_perf.live import Live
 from taipe_perf.metrics import Metrics, Scrape
 from taipe_perf.reports import Reports
 from taipe_perf.rundir import RunDirectory, State
+from taipe_perf.scenario import Scenario
 from taipe_perf.tasks import Completion, Kind, Marker, Progress
 
 type Number = dict[str, Any]
@@ -54,6 +56,8 @@ class Recorded:
     server_events: list[Record] | None
     collector_events: list[Record] | None
     status: list[Record] | None
+    plan: list[Record] | None
+    requests: list[Record] | None
 
     @classmethod
     def read(cls, path: Path) -> Self:
@@ -84,6 +88,8 @@ class Recorded:
             server_events=cls.series(path / RunDirectory.SERVER_REPORTS),
             collector_events=cls.series(path / RunDirectory.COLLECTOR_REPORTS),
             status=cls.series(path / RunDirectory.STATUS),
+            plan=cls.series(path / RunDirectory.PLAN),
+            requests=cls.series(path / RunDirectory.REQUESTS),
         )
 
     @staticmethod
@@ -113,6 +119,14 @@ class Recorded:
         return (
             self.manifest["scenario"]["table"].get("run", {}).get("stop_after") == Completion.INDEX
         )
+
+    def querying(self) -> Record | None:
+        """Returns the scenario's queries task, or `None` without one."""
+        return next((t for t in self.tasks() if t.get("kind") == Kind.QUERIES), None)
+
+    def marker(self, marker: str, task: str | None = None) -> Record | None:
+        """Returns the first marker `marker` of `task`, or `None` when none was recorded."""
+        return next((m for m in self.markers if m["marker"] == marker and m["task"] == task), None)
 
     def marked(self, marker: str) -> bool:
         return any(m["marker"] == marker for m in self.markers)
@@ -165,6 +179,109 @@ class Database:
                 for table, size in sorted(sizes.items())
             }
             for name, sizes in sorted(totals.items())
+        }
+
+
+class Percentiles:
+    """The 50th, 90th and 99th percentiles of a list of seconds, by nearest rank, and its
+    highest: the `p`th percentile of `n` values is the `ceil(p n / 100)`th smallest."""
+
+    POINTS = (("p50", 50), ("p90", 90), ("p99", 99))
+
+    @classmethod
+    def of(cls, seconds: list[float]) -> dict[str, Number | None] | None:
+        if not seconds:
+            return None
+        ordered = sorted(seconds)
+        picked = {name: ordered[-(-len(ordered) * p // 100) - 1] for name, p in cls.POINTS}
+        return {
+            name: NumberClass.TIMING.of(value, "seconds")
+            for name, value in (*picked.items(), ("max", ordered[-1]))
+        }
+
+
+@dataclass(frozen=True)
+class Requests:
+    """The requests of a run's queries task, as `requests.jsonl` records them.
+
+    A request's times count from the driver's start, which follows the task's start marker,
+    so the marker's time plus a request's time is at or before the moment it names on the
+    run's clock. Latency counts from the request's planned time to its answer, service time
+    from its sending; the percentiles take the requests answered with a page, but for those
+    planned within the warm-up.
+    """
+
+    task: str
+    start: Record
+    records: list[Record]
+    planned: int
+    warmup: float
+    rate: float
+    queries: dict[int, Record]
+
+    ANSWERED = "answered"
+    DENIED = "denied"
+
+    @classmethod
+    def of(cls, recorded: Recorded) -> Self | None:
+        """Returns the requests of the run's queries task, or `None` when it has none or the
+        task did not start."""
+        task = recorded.querying()
+        if task is None:
+            return None
+        start = recorded.marker(Marker.TASK_START, task["name"])
+        if start is None:
+            return None
+        query_set = recorded.manifest["query_set"]
+        return cls(
+            task=task["name"],
+            start=start,
+            records=recorded.requests or [],
+            planned=len(recorded.plan or []),
+            warmup=Scenario.duration(task["warmup"], "warmup") if "warmup" in task else 0.0,
+            rate=float(task["rate"]),
+            queries={query["id"]: query for query in query_set["queries"]},
+        )
+
+    def placed(self, record: Record) -> float:
+        """Returns the time on the run's clock a request was planned for."""
+        return self.start["time"] + record["at"]
+
+    @classmethod
+    def outcome(cls, record: Record) -> str:
+        """Returns what came of a request: `found` or `empty` for an answer with hits or
+        without, else the driver's outcome, such as `busy`."""
+        if record["outcome"] == cls.ANSWERED:
+            return "found" if record["hits"] else "empty"
+        return record["outcome"]
+
+    def expected(self, record: Record) -> int:
+        """Returns the hits a request's query set predicts for its first page."""
+        query = self.queries[record["query"]]
+        return min(query["hits"], query["limit"])
+
+    def timed(self, records: list[Record]) -> Record | None:
+        """Returns the latency and service time percentiles of `records`, overall and by the
+        tags of their queries, or `None` for no record."""
+        if not records:
+            return None
+        measured = [r for r in records if r["outcome"] == self.ANSWERED and r["at"] >= self.warmup]
+
+        def percentiles(of: list[Record]) -> Record:
+            return {
+                "answered": NumberClass.TIMING.of(len(of), "requests"),
+                "latency": Percentiles.of([r["answered"] - r["at"] for r in of]),
+                "service": Percentiles.of([r["answered"] - r["sent"] for r in of]),
+            }
+
+        tags: dict[str, list[Record]] = {}
+        for record in measured:
+            for tag in self.queries[record["query"]]["tags"]:
+                tags.setdefault(tag, []).append(record)
+        return {
+            "requests": NumberClass.TIMING.of(len(records), "requests"),
+            **percentiles(measured),
+            "tags": {tag: percentiles(of) for tag, of in sorted(tags.items())},
         }
 
 
@@ -242,11 +359,14 @@ class Cgroups:
 class Intervals:
     """The intervals of a run: between each two ticks that hold a marker, and from the run's
     first sample and to its last where no marker is there. The last interval of a run that did
-    not complete is partial."""
+    not complete is partial. A request is in the interval its planned time falls in."""
+
+    SLOWEST = 3
 
     def __init__(self, recorded: Recorded) -> None:
         self.recorded = recorded
         self.samples = {sample["tick"]: sample for sample in recorded.samples}
+        self.requests = Requests.of(recorded)
         cpus = recorded.manifest["config"].get("resources", {}).get("cpus")
         self.cpus = float(cpus) if cpus is not None else None
 
@@ -277,6 +397,7 @@ class Intervals:
     def interval(self, start: int, end: int) -> Record:
         first, last, seconds = self.span(start, end)
         within = [self.samples[tick] for tick in sorted(self.samples) if start <= tick <= end]
+        queries = self.queries(start, end)
         processes = {
             name: Cgroups.process(
                 first["processes"].get(name),
@@ -308,8 +429,32 @@ class Intervals:
             "processes": processes,
             "clients": clients,
             "server": self.server(start, end, seconds, within),
-            "pointers": self.pointers(processes),
+            "queries": queries,
+            "pointers": self.pointers(processes) | {"query_tags": self.slowest(queries)},
         }
+
+    def queries(self, start: int, end: int) -> Record | None:
+        """Returns the latencies of the requests planned within the interval from `start` to
+        `end`, or `None` for none."""
+        if self.requests is None:
+            return None
+        begin, until = self.samples[start]["time"], self.samples[end]["time"]
+        return self.requests.timed(
+            [r for r in self.requests.records if begin <= self.requests.placed(r) < until]
+        )
+
+    @classmethod
+    def slowest(cls, queries: Record | None) -> list[str]:
+        """Returns the `SLOWEST` tags with the highest 99th percentile of latency, the slowest
+        first."""
+        if queries is None:
+            return []
+        p99 = {
+            tag: timed["latency"]["p99"]["value"]
+            for tag, timed in queries["tags"].items()
+            if timed["latency"]
+        }
+        return sorted(p99, key=lambda tag: -p99[tag])[: cls.SLOWEST]
 
     def server(self, start: int, end: int, seconds: float, within: list[Record]) -> Record:
         first, last = self.samples[start]["server"], self.samples[end]["server"]
@@ -450,17 +595,152 @@ class Validity:
             self.restarts(),
             self.skipped(),
             self.errors(),
+            self.queries(),
+            self.hits(),
         ]
         return {
             "valid": all(check["status"] != Check.FAILED for check in checks),
             "checks": checks,
             "load": self.load(),
+            "query_load": self.query_load(),
             "limits": self.limits(),
         }
 
     @staticmethod
-    def check(name: str, status: Check, detail: str, **numbers: Number | None) -> Record:
+    def check(name: str, status: Check, detail: str, **numbers: Any) -> Record:
         return {"name": name, "status": status.value, "detail": detail, **numbers}
+
+    def unsent(self, name: str) -> Record | None:
+        """Returns the check `name` of the queries task when it cannot be made: not made for a
+        run without one, or whose task did not start, or that stopped before a request was
+        recorded; failed for a run that recorded none otherwise."""
+        requests = self.intervals.requests
+        if self.recorded.querying() is None:
+            return self.check(name, Check.NOT_MADE, "the run has no queries task")
+        if requests is None:
+            return self.check(name, Check.NOT_MADE, "the queries task did not start")
+        if not requests.records and self.recorded.stopped():
+            return self.check(name, Check.NOT_MADE, "the run stopped before a request was recorded")
+        if not requests.records:
+            return self.check(name, Check.FAILED, "the queries task recorded no request")
+        return None
+
+    def queries(self) -> Record:
+        """States what came of the queries task's requests, and fails it when none was answered
+        or one was denied, which no load causes."""
+        if unsent := self.unsent("queries"):
+            return unsent
+        requests = self.intervals.requests
+        assert requests is not None
+        counted: dict[str, int] = {}
+        for record in requests.records:
+            outcome = Requests.outcome(record)
+            counted[outcome] = counted.get(outcome, 0) + 1
+        total = len(requests.records)
+        numbers = {
+            "requests": NumberClass.TIMING.of(total, "requests"),
+            "outcomes": {
+                outcome: {
+                    "requests": NumberClass.TIMING.of(count, "requests"),
+                    "share": NumberClass.TIMING.of(count / total, "ratio"),
+                }
+                for outcome, count in sorted(counted.items())
+            },
+        }
+        shares = ", ".join(f"{count} {outcome}" for outcome, count in sorted(counted.items()))
+        answered = counted.get("found", 0) + counted.get("empty", 0)
+        if not answered:
+            detail = f"no request of {total} was answered: {shares}"
+            return self.check("queries", Check.FAILED, detail, **numbers)
+        if denied := counted.get(Requests.DENIED):
+            detail = f"{denied} of {total} requests were denied: {shares}"
+            return self.check("queries", Check.FAILED, detail, **numbers)
+        return self.check("queries", Check.PASSED, f"{total} requests: {shares}", **numbers)
+
+    def after_index(self, requests: Requests) -> Callable[[Record], bool]:
+        """Returns whether a request was sent after index complete: its task started after the
+        marker, or it was sent, at the earliest, after the sample that follows the marker's,
+        whose scrape found indexing complete before that sample was taken."""
+        index = self.recorded.marker(Marker.INDEX)
+        if index is None:
+            return lambda _: False
+        if requests.start["seq"] > index["seq"]:
+            return lambda _: True
+        later = [s["time"] for s in self.recorded.samples if s["tick"] > index["tick"]]
+        if not later:
+            return lambda _: False
+        return lambda record: requests.start["time"] + record["sent"] >= later[0]
+
+    def hits(self) -> Record:
+        """Fails a run in which a request answered after index complete returned other hits
+        than its query's record predicts for a first page, or one answered before returned
+        more."""
+        if unsent := self.unsent("hits"):
+            return unsent
+        requests = self.intervals.requests
+        assert requests is not None
+        answered = [r for r in requests.records if r["outcome"] == Requests.ANSWERED]
+        if not answered:
+            return self.check("hits", Check.NOT_MADE, "no request was answered")
+        after = self.after_index(requests)
+        late = [r for r in answered if after(r)]
+        early = [r for r in answered if not after(r)]
+        differ = [r for r in late if r["hits"] != requests.expected(r)]
+        over = [r for r in early if r["hits"] > requests.expected(r)]
+        numbers = {
+            "after_index": NumberClass.DETERMINISTIC.of(len(late), "requests"),
+            "before_index": NumberClass.DETERMINISTIC.of(len(early), "requests"),
+            "differing": NumberClass.DETERMINISTIC.of(len(differ), "requests"),
+            "over": NumberClass.DETERMINISTIC.of(len(over), "requests"),
+        }
+        if differ or over:
+            queries = sorted({r["query"] for r in differ + over})
+            detail = (
+                f"{len(differ)} of {len(late)} requests answered after index complete returned "
+                f"other hits than their queries predict, and {len(over)} of {len(early)} before "
+                f"it more; queries {', '.join(map(str, queries))}"
+            )
+            return self.check("hits", Check.FAILED, detail, **numbers)
+        detail = (
+            f"the {len(late)} requests answered after index complete returned the hits their "
+            f"queries predict, and the {len(early)} before it no more"
+        )
+        return self.check("hits", Check.PASSED, detail, **numbers)
+
+    def query_load(self) -> list[Record]:
+        """States, for the queries task, the requests planned and sent, the rate asked and the
+        rate the sends achieved, the gap between latency and service time, which is how late a
+        request was sent, and the driver's CPU use: a large gap means the driver, not the server,
+        set the pace."""
+        requests = self.intervals.requests
+        ticks = self.intervals.samples
+        if requests is None or not ticks:
+            return []
+        sent = sorted(r["sent"] for r in requests.records)
+        span = sent[-1] - sent[0] if sent else 0.0
+        end = self.recorded.marker(Marker.TASK_END, requests.task)
+        first, last, seconds = self.intervals.span(
+            requests.start["tick"], end["tick"] if end else max(ticks)
+        )
+        cpu = (
+            Cgroups.cpu(last["clients"].get(Cgroup.DRIVER))
+            - Cgroups.cpu(first["clients"].get(Cgroup.DRIVER))
+        ) / 1e6
+        return [
+            {
+                "task": requests.task,
+                "planned": NumberClass.DETERMINISTIC.of(requests.planned, "requests"),
+                "sent": NumberClass.TIMING.of(len(sent), "requests"),
+                "rate_asked": NumberClass.TIMING.of(requests.rate, "requests/second"),
+                "rate_achieved": NumberClass.TIMING.of(
+                    (len(sent) - 1) / span if span > 0 else None, "requests/second"
+                ),
+                "send_lag": Percentiles.of([r["sent"] - r["at"] for r in requests.records]),
+                "driver_cores": NumberClass.RESOURCE.of(
+                    cpu / seconds if seconds else None, "cores"
+                ),
+            }
+        ]
 
     def measured(self) -> Record:
         """Fails a run that started no task, or has no interval after a task's start, which would
@@ -848,6 +1128,8 @@ class Show:
                 return f"{value:.2f}"
             case "entries/second" | "docs/second":
                 return f"{value:.0f}/s"
+            case "requests/second":
+                return f"{value:.2f}/s"
         return f"{value}"
 
     @classmethod
@@ -891,6 +1173,30 @@ class Show:
             f"{load['task']}: the collector used {cls.number(load['collector_cores'])} cores over "
             f"{cls.number(load['seconds'])}, the ingest front refused "
             f"{cls.number(load['busy_refusals'])} requests as busy: {pace}"
+        )
+
+    @classmethod
+    def query_load(cls, load: Record) -> str:
+        lag = load["send_lag"]
+        return (
+            f"{load['task']}: {cls.number(load['sent'])} of {cls.number(load['planned'])} "
+            f"planned requests sent, at {cls.number(load['rate_achieved'])} of the "
+            f"{cls.number(load['rate_asked'])} asked; sent late, the gap between latency and "
+            f"service time, by {cls.points(lag)}; the driver used "
+            f"{cls.number(load['driver_cores'])} cores"
+        )
+
+    @classmethod
+    def points(cls, percentiles: Record | None) -> str:
+        if percentiles is None:
+            return "-"
+        return ", ".join(f"{name} {cls.number(value)}" for name, value in percentiles.items())
+
+    @classmethod
+    def timed(cls, timed: Record) -> str:
+        return (
+            f"{cls.number(timed['answered'])} answered past the warm-up: latency "
+            f"{cls.points(timed['latency'])}; service time {cls.points(timed['service'])}"
         )
 
     @classmethod
@@ -959,6 +1265,7 @@ class Text:
             for check in validity["checks"]
         ]
         lines += ["Load:"] + [f"  {Show.load(load)}" for load in validity["load"]]
+        lines += [f"  {Show.query_load(load)}" for load in validity["query_load"]]
         lines += ["Limits:"] + [f"  {line}" for line in Show.limits(validity["limits"])]
         for number, interval in enumerate(report["intervals"], 1):
             lines += ["", Show.interval(number, interval), *cls.interval(interval)]
@@ -1039,10 +1346,17 @@ class Text:
             + "  ".join(cell.ljust(width) for cell, width in zip(row, widths, strict=True)).rstrip()
             for row in rows
         ]
+        if queries := interval["queries"]:
+            lines.append(
+                f"  queries: {Show.number(queries['requests'])} requests planned; "
+                + Show.timed(queries)
+            )
+            lines += [f"    {tag}: {Show.timed(timed)}" for tag, timed in queries["tags"].items()]
         pointers = interval["pointers"]
         lines.append(
             f"  look at: the largest CPU share, {pointers['cpu_share'] or '-'}; the most stall, "
-            f"{pointers['stall'] or '-'}"
+            f"{pointers['stall'] or '-'}; the slowest query tags, "
+            f"{', '.join(pointers['query_tags']) or '-'}"
         )
         return lines
 
@@ -1082,6 +1396,9 @@ class Summary:
         ]
         if validity["load"]:
             lines += [""] + [f"- Load: {cls.cell(Show.load(load))}" for load in validity["load"]]
+        lines += [
+            f"- Query load: {cls.cell(Show.query_load(load))}" for load in validity["query_load"]
+        ]
         lines += [""] + [f"- Limits: {line}" for line in Show.limits(validity["limits"])]
         lines.append(f"- Written: {Show.written(report['written'])}")
         if report["intervals"]:
@@ -1106,6 +1423,27 @@ class Summary:
                     f"| {Show.number(server['write_amplification'])} "
                     f"| CPU: {interval['pointers']['cpu_share'] or '-'}, "
                     f"stall: {interval['pointers']['stall'] or '-'} |"
+                )
+        if any(interval["queries"] for interval in report["intervals"]):
+            lines += [
+                "",
+                (
+                    "| Interval | Requests | Answered | Latency p50 | Latency p99 | Service p50 "
+                    "| Service p99 | Slowest tags |"
+                ),
+                "|---|---|---|---|---|---|---|---|",
+            ]
+            for interval in report["intervals"]:
+                if not (queries := interval["queries"]):
+                    continue
+                latency = queries["latency"] or {}
+                service = queries["service"] or {}
+                lines.append(
+                    f"| {Show.bound(interval['from'])} to {Show.bound(interval['to'])} "
+                    f"| {Show.number(queries['requests'])} | {Show.number(queries['answered'])} "
+                    f"| {Show.number(latency.get('p50'))} | {Show.number(latency.get('p99'))} "
+                    f"| {Show.number(service.get('p50'))} | {Show.number(service.get('p99'))} "
+                    f"| {', '.join(interval['pointers']['query_tags']) or '-'} |"
                 )
         lines += ["", "Not controlled:", ""] + [f"- {item}" for item in report["not_controlled"]]
         return "\n".join(lines) + "\n"
