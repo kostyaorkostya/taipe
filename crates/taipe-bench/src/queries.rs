@@ -664,4 +664,17 @@ mod tests {
         }
         assert_ne!(apart, 0);
     }
+
+    #[test]
+    fn a_near_miss_takes_a_part_as_long_as_its_doc_and_none_longer() {
+        let survey = survey(&["ab"]);
+        for seed in 1..=8 {
+            let mut drawing = drawing(&survey, seed);
+            let (term, _) = drawing.term(Draw::NearMiss, 3).unwrap();
+            assert!(["aab", "bab"].contains(&term.as_str()), "{term}");
+            let (term, _) = drawing.term(Draw::NearMiss, 4).unwrap();
+            assert_eq!(term, "abab");
+            assert_eq!(drawing.term(Draw::NearMiss, 5), None);
+        }
+    }
 }
