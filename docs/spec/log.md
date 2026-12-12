@@ -74,10 +74,10 @@ has the reasoning.
   there.
 - A log keeps, with each stream's head, the stream's append time: the
   time it was given by the latest store that stored an entry of the
-  stream, an append's or a restore's ([Stores](#stores)). Its writer, the
-  ingest worker, gives each store the time its wall clock reads, in
-  milliseconds since the Unix epoch. The wall clock can step back, so a
-  later store can record an earlier time.
+  stream, an append's or a restore's ([Stores](#stores)). A store is
+  given the wall clock's time, in milliseconds since the Unix epoch
+  ([storage.md](storage.md#log-database)). The wall clock can step back,
+  so a later store can record an earlier time.
 - The append time is in no digest and no chain, no append is decided on
   it, and neither a result nor a head the collector reads carries it.
   What stores nothing leaves it as it was: a `Duplicate`, a `Conflict`,
