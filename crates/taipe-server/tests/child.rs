@@ -44,7 +44,8 @@ fn memfd(bytes: &[u8], seals: SealFlags) -> OwnedFd {
 /// Runs `role` as the starter does, handing it a configuration of its own,
 /// its control channel, a metrics page and the descriptors `named`, with
 /// `TAIPE_SERVER_KEY` unless `server_key` is false; starts it unless it
-/// stopped before reading its control channel, and returns what it wrote to
+/// stopped before reading its control channel, then closes the channel, so
+/// that a process still running stops; and returns what it wrote to
 /// standard error by the time it exited, which it must do with a failure.
 fn run_child(role: &str, named: Vec<(&str, OwnedFd)>, server_key: bool) -> String {
     run_child_with_page(
@@ -115,6 +116,7 @@ fn run_child_with_page(
     if let Err(error) = (&control).write_all(&[START]) {
         assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe, "{error}");
     }
+    drop(control);
     let ran = child.wait_with_output().unwrap();
     drop(spawning);
     assert!(!ran.status.success());
