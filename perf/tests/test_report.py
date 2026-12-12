@@ -665,6 +665,16 @@ def test_a_run_not_stopped_early_without_status_fails_its_end_state(
     assert report["validity"]["valid"] is False
 
 
+def test_a_failed_run_whose_server_did_not_stop_cleanly_says_so(tmp_path: Path) -> None:
+    run_dir = fixture(tmp_path, "short")
+    (run_dir / "status.jsonl").unlink()
+    rewrite(run_dir / "samples.jsonl", lambda samples: samples[:-1])
+    report = report_of(run_dir)
+    details = {c["name"]: (c["status"], c["detail"]) for c in report["validity"]["checks"]}
+    unstopped = ("failed", "the server did not stop cleanly, so `status` was not read")
+    assert details["ingest"] == details["index"] == unstopped
+
+
 def test_an_index_behind_its_log_at_the_end_fails_the_validity(tmp_path: Path) -> None:
     run_dir = fixture(tmp_path, "complete")
     rewrite(

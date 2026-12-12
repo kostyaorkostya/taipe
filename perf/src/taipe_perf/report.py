@@ -492,6 +492,7 @@ class Validity:
         ]
 
     UNREAD = "`status` was not read after the server stopped"
+    UNSTOPPED = "the server did not stop cleanly, so `status` was not read"
 
     def unread(self, completion: Completion) -> Record | None:
         """Returns the check of the end state for `completion` when it cannot be made: not
@@ -501,9 +502,11 @@ class Validity:
             return self.check(
                 completion, Check.NOT_MADE, f"the run stopped before {completion} complete"
             )
+        if self.recorded.status is None and self.recorded.stopped():
+            return self.check(completion, Check.NOT_MADE, self.UNREAD)
         if self.recorded.status is None:
-            status = Check.NOT_MADE if self.recorded.stopped() else Check.FAILED
-            return self.check(completion, status, self.UNREAD)
+            detail = self.UNREAD if self.recorded.after_stop else self.UNSTOPPED
+            return self.check(completion, Check.FAILED, detail)
         return None
 
     def ingest(self) -> Record:
