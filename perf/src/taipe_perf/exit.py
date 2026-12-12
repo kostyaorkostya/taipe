@@ -62,13 +62,14 @@ class StoppedAtOnce(Exception):
 class Interrupted(Exception):
     """A stop signal arrived while the run went on.
 
-    While `held`, each stop signal is counted as it arrives, by the byte CPython's own handler
+    While `held`, each stop signal the main thread takes is counted, by the byte CPython's own handler
     writes for it to the wakeup descriptor: CPython runs the Python handler once for two of the
     same signal that arrive while the Python code is in one C call. Only the main thread takes
     them: every other thread the perf harness starts is started in `spawning`, and keeps them
     blocked. The main thread blocks them only while `held` sets up and tears down its handlers,
-    and in `spawning`; one sent then waits until it unblocks them, and two of the same signal
-    sent then are taken as one.
+    while the handler counts, so that no handler runs inside another and loses its count, and
+    in `spawning`; one sent then waits until it unblocks them, and two of the same signal sent
+    then are taken as one.
 
     The first raises `Interrupted` only in a `waiting` region, or as one begins when it arrived
     before; once the run stops in order, in `stopping`, it only counts. A second raises
@@ -90,20 +91,24 @@ class Interrupted(Exception):
     @contextmanager
     def held(cls) -> Iterator[None]:
         def interrupt(signum: int, frame: FrameType | None) -> None:
-            before = cls.received
-            cls.received += cls.woken()
-            if before == 0 < cls.received:
-                Operator.tell(
-                    "stopping; a second interrupt kills the run's processes at once"
-                    if cls.killable
-                    else "stopping"
-                )
-            if before < 2 <= cls.received and cls.killable:
-                cls.killable = False
-                Operator.tell("stopping at once")
-                raise StoppedAtOnce
-            if before == 0 < cls.received and cls.raising and not cls.in_order:
-                raise cls
+            mask = signal.pthread_sigmask(signal.SIG_BLOCK, cls.stops)
+            try:
+                before = cls.received
+                cls.received += cls.woken()
+                if before == 0 < cls.received:
+                    Operator.tell(
+                        "stopping; a second interrupt kills the run's processes at once"
+                        if cls.killable
+                        else "stopping"
+                    )
+                if before < 2 <= cls.received and cls.killable:
+                    cls.killable = False
+                    Operator.tell("stopping at once")
+                    raise StoppedAtOnce
+                if before == 0 < cls.received and cls.raising and not cls.in_order:
+                    raise cls
+            finally:
+                signal.pthread_sigmask(signal.SIG_SETMASK, mask)
 
         cls.received = 0
         cls.raising = cls.in_order = cls.killable = False

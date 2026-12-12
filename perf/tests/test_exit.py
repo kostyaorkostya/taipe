@@ -26,6 +26,24 @@ def test_each_signal_is_counted_as_it_arrives_and_raises_only_where_the_run_wait
             pass
 
 
+def test_a_signal_that_arrives_while_the_handler_counts_is_counted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    woken = Interrupted.woken
+    sent: list[int] = []
+
+    def woken_after_another() -> int:
+        if not sent:
+            sent.append(signal.SIGTERM)
+            interrupt(signal.SIGTERM)
+        return woken()
+
+    monkeypatch.setattr(Interrupted, "woken", woken_after_another)
+    with Interrupted.held():
+        interrupt()
+        assert Interrupted.received == 2
+
+
 def test_a_first_signal_in_a_waiting_region_raises_there() -> None:
     with Interrupted.held(), pytest.raises(Interrupted), Interrupted.waiting():
         interrupt(signal.SIGTERM)
