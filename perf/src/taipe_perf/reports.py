@@ -36,8 +36,9 @@ class Reports:
         self.found.put(None)
 
     def said(self) -> str:
-        """Returns the last report, as `: <message>`, or nothing without one."""
-        return f": {self.message(self.last)}" if self.last else ""
+        """Returns the last report's message, as `: <message>`, or nothing without one."""
+        message = self.message(self.last) if self.last else None
+        return f": {message}" if message else ""
 
     @staticmethod
     def parse(line: bytes) -> Report:
@@ -51,9 +52,8 @@ class Reports:
         return report if isinstance(report, dict) else {"text": text}
 
     @staticmethod
-    def message(report: Report) -> str:
-        fields = report.get("fields", {})
-        if "message" not in fields:
-            return report.get("text", json.dumps(report))
-        error = fields.get("error")
-        return f"{fields['message']}: {error}" if error else fields["message"]
+    def message(report: Report) -> str | None:
+        """Returns a report's message, or the text of a line that is no report, and none of its
+        other fields: the run's state and its report repeat it, and a field such as `error` may
+        name a topic or a path."""
+        return report.get("fields", {}).get("message", report.get("text"))
