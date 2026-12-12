@@ -409,7 +409,11 @@ fn a_server_is_read_with_its_processes_and_once_stopped_without() {
     );
     assert_eq!(
         of(&running, "server"),
-        [json!({ "kind": "server", "processes": true })]
+        [json!({
+            "kind": "server",
+            "processes": true,
+            "socket": dir.path().join("metrics.sock").display().to_string(),
+        })]
     );
     let processes = of(&running, "process");
     assert_eq!(processes.len(), 13);

@@ -222,10 +222,19 @@ impl Limits {
 /// What `status` learned of the processes from the metrics socket.
 #[derive(Debug, PartialEq, Eq)]
 enum Scraped {
-    Processes(Vec<ProcessStatus>),
+    Processes {
+        socket: PathBuf,
+        processes: Vec<ProcessStatus>,
+    },
     NoSocket,
-    Unreachable { socket: PathBuf, error: String },
-    Failed { socket: PathBuf, error: String },
+    Unreachable {
+        socket: PathBuf,
+        error: String,
+    },
+    Failed {
+        socket: PathBuf,
+        error: String,
+    },
 }
 
 impl Scraped {
@@ -259,7 +268,10 @@ impl Scraped {
             Err(error) => return failed(error.to_string()),
         };
         match ProcessStatus::parse(&answer) {
-            Ok(processes) => Self::Processes(processes),
+            Ok(processes) => Self::Processes {
+                socket: socket.to_owned(),
+                processes,
+            },
             Err(error) => failed(error),
         }
     }
@@ -314,8 +326,12 @@ impl Scraped {
     /// Returns the `server` record and the `process` records.
     fn json(&self) -> (Value, Vec<Value>) {
         let (reason, socket, error) = match self {
-            Self::Processes(processes) => {
-                let server = json!({ "kind": "server", "processes": true });
+            Self::Processes { socket, processes } => {
+                let server = json!({
+                    "kind": "server",
+                    "processes": true,
+                    "socket": socket.display().to_string(),
+                });
                 return (server, processes.iter().map(ProcessStatus::json).collect());
             }
             Self::NoSocket => ("no_socket", None, None),
@@ -818,17 +834,21 @@ mod tests {
     fn a_scrape_asks_for_the_metrics_and_reads_the_processes() {
         let dir = TempDir::new().unwrap();
         let asked = peer(&dir, answer(&recorded(), ""), false);
-        let scraped = Scraped::of(
-            Some(&dir.path().join("metrics.sock")),
-            Limits::SCRAPED,
-            &SystemClock,
-        );
+        let socket = dir.path().join("metrics.sock");
+        let scraped = Scraped::of(Some(&socket), Limits::SCRAPED, &SystemClock);
         assert_eq!(
             asked.join().unwrap(),
             b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n"
         );
         let (server, records) = scraped.json();
-        assert_eq!(server, json!({ "kind": "server", "processes": true }));
+        assert_eq!(
+            server,
+            json!({
+                "kind": "server",
+                "processes": true,
+                "socket": socket.display().to_string(),
+            })
+        );
         let names: Vec<&str> = records
             .iter()
             .map(|record| record["name"].as_str().unwrap())
@@ -868,7 +888,7 @@ mod tests {
             within: Duration::from_secs(20),
         };
         let scraped = Scraped::of(Some(&socket), limits, &SystemClock);
-        assert!(matches!(scraped, Scraped::Processes(_)), "{scraped:?}");
+        assert!(matches!(scraped, Scraped::Processes { .. }), "{scraped:?}");
         served.join().unwrap();
     }
 
