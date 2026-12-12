@@ -97,7 +97,7 @@ def test_a_second_signal_while_a_process_enters_its_cgroup_acts_once_it_is_in(
                 kernel.start()
             with pytest.raises(StoppedAtOnce):
                 Cgroup.start(cgroup, ["true"])
-            was_in = entered.is_set()
+            was_in = entered.wait(60)
             caught.set()
         assert was_in
         assert pending == [True]
