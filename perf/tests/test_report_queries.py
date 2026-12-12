@@ -304,7 +304,10 @@ def test_requests_answered_after_index_complete_return_what_their_queries_predic
         "differing": 0,
         "over": 0,
     }
-    assert hits["after_index"]["class"] == "deterministic"
+    assert hits["after_index"]["class"] == "timing"
+    assert hits["before_index"]["class"] == "timing"
+    assert hits["differing"]["class"] == "deterministic"
+    assert hits["over"]["class"] == "deterministic"
 
 
 @pytest.mark.parametrize(("query", "hits"), [(1, 2), (2, 70), (3, 1)])

@@ -706,8 +706,8 @@ class Validity:
         differ = [r for r in late if r["hits"] != requests.expected(r)]
         over = [r for r in early if r["hits"] > requests.expected(r)]
         numbers = {
-            "after_index": NumberClass.DETERMINISTIC.of(len(late), "requests"),
-            "before_index": NumberClass.DETERMINISTIC.of(len(early), "requests"),
+            "after_index": NumberClass.TIMING.of(len(late), "requests"),
+            "before_index": NumberClass.TIMING.of(len(early), "requests"),
             "differing": NumberClass.DETERMINISTIC.of(len(differ), "requests"),
             "over": NumberClass.DETERMINISTIC.of(len(over), "requests"),
         }

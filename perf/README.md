@@ -322,11 +322,12 @@ and the ones after that a second apart.
 its `value`, its `unit` and its `class`: `deterministic`, decided by the
 corpus, the queries and the code (the entries the corpus gives, those
 stored and indexed at the end, entries skipped, the requests planned, and
-those checked for their hits); `resource` (CPU, memory, stalls, memory
-events, throttling, bytes written and read, sizes on disk); or `timing`
-(times, latencies, rates, what was ingested and indexed in an interval,
-since where a marker falls depends on the sampling, and what came of
-requests, which depends on the load). A tick or a
+those whose hits differ from or pass what their queries predict);
+`resource` (CPU, memory, stalls, memory events, throttling, bytes written
+and read, sizes on disk); or `timing` (times, latencies, rates, what was
+ingested and indexed in an interval, since where a marker falls depends on
+the sampling, what came of requests, which depends on the load, and how
+many were answered before and after index complete). A tick or a
 marker's `seq` is an identifier, not a number of the run. The classes are a
 first guess. `report.txt` holds the same numbers as words, and `summary.md`
 the server's numbers of each interval, for a job's summary or a comment.
