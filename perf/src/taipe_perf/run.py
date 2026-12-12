@@ -108,7 +108,7 @@ class Run:
                     f"cannot make a data directory in {root}: {error.strerror}"
                 ) from error
             made_data = True
-            Run.write_secret(places.key, random(cls.KEY_BYTES))
+            cls.write_secret(places.key, random(cls.KEY_BYTES))
             run_dir.file(RunDirectory.CONFIG).write_text(ServerConfig.render(config))
             with Interrupted.waiting():
                 Server.check(binaries.server.path, run_dir.file(RunDirectory.CONFIG))
@@ -152,7 +152,7 @@ class Run:
             ended = self.serve()
         except BaseException:
             if cleanup := self.clean_up():
-                Run.say(str(cleanup))
+                self.say(str(cleanup))
             raise
         if cleanup := self.clean_up():
             raise cleanup
@@ -172,7 +172,7 @@ class Run:
 
     def serve(self) -> tuple[State, int]:
         self.run_dir.write_state(State.RUNNING)
-        Run.say(
+        self.say(
             f"expected to write: the server's databases, without entries, under {self.data}"
             + ("" if self.keep_data else ", removed after the run")
         )
@@ -213,11 +213,11 @@ class Run:
         one that reads and searches it, keeping their credentials in the data directory."""
         server.admin("topic", "create", self.TOPIC)
         collector = server.admin("identity", "issue", self.COLLECTOR, "--write", self.TOPIC)
-        Run.write_secret(self.credential(self.COLLECTOR), Run.dump(collector))
+        self.write_secret(self.credential(self.COLLECTOR), self.dump(collector))
         driver = server.admin(
             "identity", "issue", self.DRIVER, "--allow", f"{self.TOPIC}=read,search"
         )
-        Run.write_secret(self.credential(self.DRIVER), Run.dump(driver))
+        self.write_secret(self.credential(self.DRIVER), self.dump(driver))
 
     def credential(self, identity: str) -> Path:
         return self.data / f"{identity}.credential"

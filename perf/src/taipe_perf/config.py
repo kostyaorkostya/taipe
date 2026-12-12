@@ -44,15 +44,15 @@ class ServerConfig:
         """
         settings: Settings = {}
         for key, value in tables:
-            ServerConfig.flatten(key, value, settings)
+            cls.flatten(key, value, settings)
         for key, value in settings.items():
             toml_value(value)
             if any(key[: len(owned)] == owned[: len(key)] for owned in cls.OWNED):
-                raise UsageError(f"server: {ServerConfig.dotted(key)} is the perf harness's to set")
+                raise UsageError(f"server: {cls.dotted(key)} is the perf harness's to set")
         keys = sorted(settings)
         for shorter, longer in itertools.pairwise(keys):
             if longer[: len(shorter)] == shorter:
-                raise UsageError(f"server: {ServerConfig.dotted(shorter)} is set twice")
+                raise UsageError(f"server: {cls.dotted(shorter)} is set twice")
         return settings
 
     @staticmethod

@@ -46,22 +46,22 @@ class Scenario:
 
     @classmethod
     def parse(cls, table: Table, path: Path, sha256: str) -> Self:
-        Scenario.known(table, cls.SECTIONS, "")
-        server = Scenario.section(table, "server")
-        Scenario.known(server, cls.SERVER, "server.")
-        corpus = Scenario.section(table, "corpus")
-        Scenario.known(corpus, cls.CORPUS, "corpus.")
-        run = Scenario.section(table, "run")
-        Scenario.known(run, cls.RUN, "run.")
+        cls.known(table, cls.SECTIONS, "")
+        server = cls.section(table, "server")
+        cls.known(server, cls.SERVER, "server.")
+        corpus = cls.section(table, "corpus")
+        cls.known(corpus, cls.CORPUS, "corpus.")
+        run = cls.section(table, "run")
+        cls.known(run, cls.RUN, "run.")
         if "path" not in corpus:
             raise UsageError("corpus.path is required")
-        limits = Scenario.resources(Scenario.section(server, "resources", "server."))
-        config = Scenario.section(server, "config", "server.")
+        limits = cls.resources(cls.section(server, "resources", "server."))
+        config = cls.section(server, "config", "server.")
         tables = [(tuple(name.split(".")), value) for name, value in config.items()]
         if limits:
             tables.append((("resources",), limits))
         settings = ServerConfig.settings(tables)
-        corpus_path = Scenario.beside(path, Scenario.string(corpus["path"], "corpus.path"))
+        corpus_path = cls.beside(path, cls.string(corpus["path"], "corpus.path"))
         if "data" not in run:
             raise UsageError(
                 "run.data is required: the place, on the disk to measure, to make the data directory in"
@@ -72,7 +72,7 @@ class Scenario:
             table=table,
             settings=settings,
             corpus=corpus_path,
-            data=Scenario.beside(path, Scenario.string(run["data"], "run.data")),
+            data=cls.beside(path, cls.string(run["data"], "run.data")),
         )
 
     def to_json(self) -> dict[str, Any]:

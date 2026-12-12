@@ -82,7 +82,7 @@ class Server:
     def pump(self, stderr: IO[bytes], reports: Path) -> None:
         with open(reports, "ab") as out:
             for line in stderr:
-                report = Server.parse(line)
+                report = self.parse(line)
                 out.write(json.dumps(report).encode() + b"\n")
                 out.flush()
                 self.last = report
@@ -102,7 +102,7 @@ class Server:
             raise RunFailed("the server did not start in time") from None
         if report is None:
             code = self.process.wait()
-            said = f": {Server.message(self.last)}" if self.last else ""
+            said = f": {self.message(self.last)}" if self.last else ""
             raise RunFailed(f"the server exited with {code} as it started{said}")
         return report
 
