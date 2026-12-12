@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::os::unix::net;
 use std::rc::Rc;
@@ -428,17 +429,19 @@ async fn front_over(
     workers: Vec<Client<Queries>>,
     searched: Searched,
 ) -> Listening {
-    front_lasting(config, acl, workers, searched, support::TTL).await
+    let clock = Rc::new(SystemClock);
+    front_lasting(config, acl, workers, searched, support::TTL, clock).await
 }
 
 /// A front as [`front_over`] makes, whose connections last between half of
-/// `ttl` and `ttl`.
+/// `ttl` and `ttl`, telling the time by `clock`.
 async fn front_lasting(
     config: Config,
     acl: Client<Acl>,
     workers: Vec<Client<Queries>>,
     searched: Searched,
     ttl: Duration,
+    clock: Rc<dyn taipe_core::clock::Clock>,
 ) -> Listening {
     let key_holder = key_holder(config.limits(), ttl).await;
     let metrics = Rc::new(MemoryMetrics::new());
@@ -451,7 +454,7 @@ async fn front_lasting(
             acl,
             workers,
             std::rc::Rc::new(taipe_wire::OsRandom),
-            std::rc::Rc::new(taipe_core::clock::SystemClock),
+            clock,
             Rc::clone(&metrics) as Rc<dyn taipe_metrics::MetricsWrite>,
         )
         .unwrap(),
@@ -908,6 +911,58 @@ async fn a_request_past_its_identitys_queue_is_busy_and_a_later_one_on_its_conne
     assert_eq!(front.handed(), 4);
 }
 
+/// A clock that moves only when told to.
+struct Manual(Cell<taipe_core::clock::Instant>);
+
+impl taipe_core::clock::Clock for Manual {
+    fn now(&self) -> taipe_core::clock::Instant {
+        self.0.get()
+    }
+
+    fn wall(&self) -> jiff::Timestamp {
+        SystemClock.wall()
+    }
+}
+
+#[compio::test]
+async fn a_request_waits_for_the_worker_from_its_queueing_to_its_turn() {
+    let config = config();
+    let acl = acl_server(&registry(), &config).await;
+    let searched = Searched::default();
+    let workers = workers(1, &searched).await;
+    let clock = Rc::new(Manual(Cell::new(SystemClock.now())));
+    let front = front_lasting(
+        config,
+        acl,
+        workers,
+        searched,
+        support::TTL,
+        Rc::clone(&clock) as Rc<dyn taipe_core::clock::Clock>,
+    )
+    .await;
+    let mut cli = connect(&front, READER).await;
+    cli.search("slow").await;
+    front.started("slow").await;
+    cli.search("alpha").await;
+    front.settle().await;
+    clock.0.set(clock.0.get() + Duration::from_millis(30));
+    front.searched.lock().unwrap().stopped = true;
+    assert!(matches!(
+        cli.event().await,
+        Some(Event::Search {
+            answer: Err(Failure::Deadline),
+            ..
+        })
+    ));
+    assert!(matches!(
+        cli.event().await,
+        Some(Event::Search { answer: Ok(_), .. })
+    ));
+    let waited = front.metrics.histogram(table::QUERY_WAIT_DURATION);
+    assert_eq!(front.handed(), 2);
+    assert_eq!(waited.sum, 30_000);
+}
+
 /// Returns the waits a front draws from a configured `retry_after`: from
 /// half of it up to one and a half.
 fn drawn_from(retry_after: Duration) -> std::ops::Range<u32> {
@@ -1272,7 +1327,7 @@ async fn a_search_running_at_the_end_of_its_connections_lifetime_is_cancelled_as
     let searched = Searched::default();
     let workers = workers(1, &searched).await;
     let ttl = Duration::from_millis(300);
-    let front = front_lasting(config, acl, workers, searched, ttl).await;
+    let front = front_lasting(config, acl, workers, searched, ttl, Rc::new(SystemClock)).await;
     let mut cli = connect(&front, READER).await;
     cli.search("slow").await;
     front.started("slow").await;
