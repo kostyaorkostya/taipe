@@ -109,7 +109,7 @@ def test_a_scenario_that_names_no_place_for_the_data_is_refused(tmp_path: Path) 
         ),
         (
             '[corpus]\npath = "c"\n[server]\nconfig."chaos.seed" = 1979-05-27\n',
-            "has no form in the server's configuration",
+            "server: .* has no form in TOML",
         ),
         (
             '[corpus]\npath = "c"\n[server]\nresources.memory = "1 parsec"\n',

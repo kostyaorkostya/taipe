@@ -48,10 +48,14 @@ class ServerConfig:
         or a value the server's configuration cannot hold.
         """
         settings: Settings = {}
-        for key, value in tables:
-            cls.flatten(key, value, settings)
-        for key, value in settings.items():
-            Toml.value(value)
+        try:
+            for key, value in tables:
+                Toml.flatten(key, value, settings)
+            for value in settings.values():
+                Toml.value(value)
+        except UsageError as error:
+            raise UsageError(f"server: {error}") from None
+        for key in settings:
             if any(key[: len(owned)] == owned[: len(key)] for owned in cls.OWNED):
                 raise UsageError(f"server: {cls.dotted(key)} is the perf harness's to set")
         keys = sorted(settings)
@@ -96,22 +100,12 @@ class ServerConfig:
     def steadied(cls, table: Table) -> dict[str, Any]:
         """Returns the value `table` gives each key of `STEADY`, by its dotted name."""
         leaves: Settings = {}
-        cls.flatten((), table, leaves)
+        Toml.flatten((), table, leaves)
         return {cls.dotted(key): leaves[key] for key in cls.STEADY}
 
     @staticmethod
     def dotted(key: Key) -> str:
         return ".".join(key)
-
-    @staticmethod
-    def flatten(prefix: Key, value: Any, into: Settings) -> None:
-        if isinstance(value, dict) and value:
-            for name, inner in value.items():
-                ServerConfig.flatten((*prefix, name), inner, into)
-            return
-        if prefix in into:
-            raise UsageError(f"server: {ServerConfig.dotted(prefix)} is set twice")
-        into[prefix] = value
 
 
 class Toml:
@@ -123,10 +117,25 @@ class Toml:
     def render(cls, table: Table) -> str:
         """Returns `table` as TOML."""
         leaves: Settings = {}
-        ServerConfig.flatten((), table, leaves)
+        cls.flatten((), table, leaves)
         return "".join(
             f"{'.'.join(map(cls.key, key))} = {cls.value(value)}\n" for key, value in leaves.items()
         )
+
+    @classmethod
+    def flatten(cls, prefix: Key, value: Any, into: Settings) -> None:
+        """Puts into `into` each value under `value`, a table or not, by its key from `prefix`;
+        an empty table is a value.
+
+        Raises `UsageError` for a key given a value twice.
+        """
+        if isinstance(value, dict) and value:
+            for name, inner in value.items():
+                cls.flatten((*prefix, name), inner, into)
+            return
+        if prefix in into:
+            raise UsageError(f"{'.'.join(prefix)} is set twice")
+        into[prefix] = value
 
     @classmethod
     def key(cls, key: str) -> str:
@@ -160,4 +169,4 @@ class Toml:
             case dict():
                 pairs = (f"{cls.key(name)} = {cls.value(inner)}" for name, inner in value.items())
                 return "{" + ", ".join(pairs) + "}"
-        raise UsageError(f"server: {value!r} has no form in the server's configuration")
+        raise UsageError(f"{value!r} has no form in TOML")
