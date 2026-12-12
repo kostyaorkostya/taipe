@@ -175,7 +175,12 @@ fn a_topic_behind_its_log_is_told_from_one_indexed_whole() {
         &["1\n", "2\n"],
     );
     index(&data, ALPHA, 16, 1);
-    log(&data, BETA, &[stream(8, "x")], &["1\n", "2\n", "3\n"]);
+    log(
+        &data,
+        BETA,
+        &[stream(8, "x"), stream(7, "z")],
+        &["1\n", "2\n", "3\n"],
+    );
     index(&data, BETA, 1, 1);
     configure(dir.path());
 
@@ -193,7 +198,7 @@ fn a_topic_behind_its_log_is_told_from_one_indexed_whole() {
             topic(
                 BETA,
                 "beta",
-                &json!({ "log_end": 3, "streams": 1, "index_position": 1, "entries_behind": 2 })
+                &json!({ "log_end": 6, "streams": 2, "index_position": 1, "entries_behind": 5 })
             ),
             json!({
                 "kind": "topic",
