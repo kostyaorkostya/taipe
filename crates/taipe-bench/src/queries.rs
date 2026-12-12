@@ -464,13 +464,7 @@ impl Drawing<'_> {
     /// Adds `query` with `tags`, unless a query with the same terms in any
     /// order, the same excluded terms and the same order was added before.
     fn add(&mut self, query: Query, measured: Measured, tags: Vec<&'static str>) -> bool {
-        let sorted = |terms: &[String]| {
-            let mut terms = Survey::folded(terms);
-            terms.sort_unstable();
-            terms
-        };
-        let key = (sorted(&query.terms), sorted(&query.exclude), query.order);
-        if !self.seen.insert(key) {
+        if !self.seen.insert(Self::key(&query)) {
             return false;
         }
         self.queries.push(SetQuery {
@@ -484,6 +478,17 @@ impl Drawing<'_> {
             candidates: measured.candidates,
         });
         true
+    }
+
+    /// Returns what two queries share if they search the same: their
+    /// folded terms and folded excluded terms, each sorted, and their order.
+    fn key(query: &Query) -> (Vec<String>, Vec<String>, Order) {
+        let sorted = |terms: &[String]| {
+            let mut terms = Survey::folded(terms);
+            terms.sort_unstable();
+            terms
+        };
+        (sorted(&query.terms), sorted(&query.exclude), query.order)
     }
 
     /// Returns a term of `chars` characters drawn as `draw` says, with the
@@ -540,5 +545,37 @@ impl Drawing<'_> {
 
     fn pick(&mut self, n: usize) -> usize {
         self.random.below(n as u64) as usize
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use taipe_core::search::{Order, Query};
+
+    use super::Drawing;
+
+    fn query(terms: &[&str], exclude: &[&str], order: Order) -> Query {
+        Query {
+            terms: terms.iter().map(|&term| term.to_owned()).collect(),
+            exclude: exclude.iter().map(|&term| term.to_owned()).collect(),
+            order,
+            ..Query::default()
+        }
+    }
+
+    #[test]
+    fn queries_search_the_same_whatever_the_order_and_case_of_their_terms() {
+        let key = Drawing::key(&query(&["Abc", "def"], &["X", "y"], Order::Relevance));
+        assert_eq!(
+            Drawing::key(&query(&["def", "abc"], &["Y", "x"], Order::Relevance)),
+            key
+        );
+        for other in [
+            query(&["abc", "def"], &["x"], Order::Relevance),
+            query(&["abc", "def"], &["x", "y"], Order::Newest),
+            query(&["abc"], &["x", "y"], Order::Relevance),
+        ] {
+            assert_ne!(Drawing::key(&other), key, "{other:?}");
+        }
     }
 }
