@@ -108,9 +108,9 @@ pub struct Record {
     pub planned: Planned,
     /// When the driver began the request on the connection that carried
     /// it: began to connect, or on an open pooled connection began to send.
-    /// A pooled request whose open connection the server had ended without
-    /// reading it is carried by a new connection, and sent when the driver
-    /// began to connect that one.
+    /// A pooled request whose open connection the server had ended as idle
+    /// or shutting down, running no request of it, is carried by a new
+    /// connection, and sent when the driver began to connect that one.
     pub sent: f64,
     /// When the handshake of the connection the request opened was done,
     /// after which its search was sent; `None` for a request sent on an
