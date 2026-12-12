@@ -8,11 +8,43 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import ClassVar
 
 WITHIN = 240
 OUTPUT = 64 << 10
+
+
+class Said:
+    """What a process writes into a pipe, read as it comes, at most `OUTPUT` bytes. `write` is
+    the end to hand the process."""
+
+    def __init__(self) -> None:
+        self.read, self.write = os.pipe()
+        self.text = b""
+
+    def wait_for(self, text: bytes, wait: float = 60) -> None:
+        """Returns once the process has written `text`."""
+        deadline = time.monotonic() + wait
+        while text not in self.text:
+            left = deadline - time.monotonic()
+            assert left > 0, f"never said {text!r}: {self.text!r}"
+            if select.select([self.read], [], [], left)[0]:
+                chunk = os.read(self.read, 4096)
+                assert chunk, f"ended without saying {text!r}: {self.text!r}"
+                self.text = (self.text + chunk)[:OUTPUT]
+
+    def rest(self) -> bytes:
+        """Returns all it was written, once the process has closed its end."""
+        deadline = time.monotonic() + WITHIN
+        while select.select([self.read], [], [], max(deadline - time.monotonic(), 0))[0]:
+            chunk = os.read(self.read, 4096)
+            if not chunk:
+                break
+            self.text = (self.text + chunk)[:OUTPUT]
+        os.close(self.read)
+        return self.text
 
 
 class MetricsPeer:
@@ -89,7 +121,7 @@ def fake_cgroup(
 
 
 FAKE_SERVER = """\
-import json, os, signal, sys
+import json, os, signal, socket, sys, threading, tomllib
 
 signal.pthread_sigmask(signal.SIG_UNBLOCK, (signal.SIGINT, signal.SIGTERM, signal.SIGHUP))
 fifos = os.environ.get("FAKE_FIFOS")
@@ -120,6 +152,21 @@ elif command == "run":
         sys.exit(int(os.environ.get("FAKE_STOP_EXIT", "0")))
 
     signal.signal(signal.SIGTERM, signal.SIG_IGN if os.environ.get("FAKE_STOP_EXIT") == "never" else stop)
+    with open(sys.argv[3], "rb") as config:
+        metrics = tomllib.load(config)["listen"]["metrics"]
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(metrics)
+    listener.listen(8)
+
+    def scrapes():
+        while True:
+            peer, _ = listener.accept()
+            with peer:
+                peer.recv(4096)
+                hold("scrape")
+                peer.sendall(b"HTTP/1.1 200 OK\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n")
+
+    threading.Thread(target=scrapes, daemon=True).start()
     starting = {"message": "starting", "ingest": "127.0.0.1:1", "query": "127.0.0.1:2"}
     print(json.dumps({"fields": starting}), file=sys.stderr, flush=True)
     while True:
@@ -129,9 +176,9 @@ elif command == "run":
 
 def fake_server(path: Path) -> Path:
     """Writes a stand-in for a taipe binary: it answers `--help`, `admin` with `{}` and the
-    status in `FAKE_ADMIN_EXIT`, `status` with nothing, and for `run` reports `starting` and
-    exits on SIGTERM with the status in `FAKE_STOP_EXIT`, or never for `never`. It holds at each
-    step a `Fifos` names."""
+    status in `FAKE_ADMIN_EXIT`, `status` with nothing, and for `run` reports `starting`, answers
+    scrapes of its metrics socket with no metric, and exits on SIGTERM with the status in
+    `FAKE_STOP_EXIT`, or never for `never`. It holds at each step a `Fifos` names."""
     path.write_text(f"#!{sys.executable}\n{FAKE_SERVER}")
     path.chmod(0o755)
     return path

@@ -1,3 +1,5 @@
+import contextlib
+import os
 import signal
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -47,35 +49,38 @@ class StoppedAtOnce(Exception):
 class Interrupted(Exception):
     """A stop signal arrived while the run went on.
 
-    While `held`, the stop signals are blocked but in `waiting` regions, so the first one raises
-    `Interrupted` there and nowhere else: one that arrives outside them stays pending, for
-    `stopped` to tell. Once the run stops in order, in `stopping`, a first signal raises nothing
-    and only counts. A second signal raises `StoppedAtOnce`, and later ones are ignored. A signal
-    ignored as the command starts, as under `nohup`, stays ignored. Processes started outside a
-    `waiting` region inherit the signals blocked: the server and the collector block SIGINT and
-    SIGTERM anyway, to read them from a signalfd, and run in sessions of their own, which no
-    hangup reaches.
+    While `held`, each stop signal is counted as it arrives, so that two are never merged into
+    one. The first raises `Interrupted` only in a `waiting` region, or as one begins when it
+    arrived before; once the run stops in order, in `stopping`, it only counts. A second raises
+    `StoppedAtOnce` while the run's processes run, in `killing`, as soon as the Python code
+    under way gets back from a system call or a SQLite statement; before they run and once they
+    have stopped, it only counts. Later ones only count. A signal ignored as the command starts,
+    as under `nohup`, stays ignored. A process the run signals is started in `spawning`.
     """
 
     SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
     stops: tuple[int, ...] = ()
     received = 0
+    raising = False
     in_order = False
+    killable = False
 
     @classmethod
     @contextmanager
     def held(cls) -> Iterator[None]:
         def interrupt(signum: int, frame: FrameType | None) -> None:
             cls.received += 1
-            if cls.received > 1:
-                for each in cls.stops:
-                    signal.signal(each, signal.SIG_IGN)
+            if cls.received == 1:
+                cls.tell(b"stopping; a second interrupt kills the run's processes at once")
+            if cls.received == 2 and cls.killable:
+                cls.killable = False
+                cls.tell(b"stopping at once")
                 raise StoppedAtOnce
-            if not cls.in_order:
+            if cls.received == 1 and cls.raising and not cls.in_order:
                 raise cls
 
         cls.received = 0
-        cls.in_order = False
+        cls.raising = cls.in_order = cls.killable = False
         cls.stops = tuple(
             signum for signum in cls.SIGNALS if signal.getsignal(signum) is not signal.SIG_IGN
         )
@@ -83,8 +88,11 @@ class Interrupted(Exception):
         handlers = {}
         try:
             handlers = {signum: signal.signal(signum, interrupt) for signum in cls.stops}
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
             yield
         finally:
+            cls.raising = cls.killable = False
+            signal.pthread_sigmask(signal.SIG_BLOCK, cls.stops)
             if not cls.pending():
                 for signum, handler in handlers.items():
                     signal.signal(signum, handler)
@@ -94,24 +102,55 @@ class Interrupted(Exception):
     @classmethod
     @contextmanager
     def waiting(cls) -> Iterator[None]:
+        cls.raising = True
         try:
-            signal.pthread_sigmask(signal.SIG_UNBLOCK, cls.stops)
+            if cls.received and not cls.in_order:
+                raise cls
             yield
         finally:
-            signal.pthread_sigmask(signal.SIG_BLOCK, cls.stops)
+            cls.raising = False
 
     @classmethod
     @contextmanager
     def stopping(cls) -> Iterator[None]:
-        """Takes the stop signals as they come while the run stops in order: a first one only
-        counts, and a second raises `StoppedAtOnce`."""
+        """Marks the run's stop in order, through which a first signal only counts."""
         cls.in_order = True
-        with cls.waiting():
+        yield
+
+    @classmethod
+    @contextmanager
+    def killing(cls) -> Iterator[None]:
+        """Marks the time the run's processes run, through which a second signal stops the run
+        at once."""
+        cls.killable = True
+        try:
             yield
+        finally:
+            cls.killable = False
+
+    @classmethod
+    @contextmanager
+    def spawning(cls) -> Iterator[None]:
+        """Blocks the stop signals while a process is started, so that it starts with them
+        blocked: the server and the collector take them from a signalfd, and one sent to them
+        early stays pending for it rather than killing them. A signal to the perf harness in
+        that short time is taken once they are unblocked."""
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, cls.SIGNALS)
+        try:
+            yield
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+    @staticmethod
+    def tell(message: bytes) -> None:
+        """Tells the operator `message` on standard error, in one write, which a signal handler
+        may make while the run writes to it, and says nothing if it cannot."""
+        with contextlib.suppress(OSError):
+            os.write(2, b"taipe-perf: " + message + b"\n")
 
     @classmethod
     def stopped(cls) -> bool:
-        """Tells whether a stop signal has arrived, handled or still pending."""
+        """Tells whether a stop signal has arrived."""
         return cls.received > 0 or cls.pending()
 
     @classmethod

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import IO, Any, Self
 
 from taipe_perf.cgroup import Cgroup
-from taipe_perf.exit import RunFailed, Unusable, UsageError
+from taipe_perf.exit import Interrupted, RunFailed, Unusable, UsageError
 
 type Report = dict[str, Any]
 
@@ -70,14 +70,15 @@ class Reports:
             for name, value in os.environ.items()
             if not name.startswith("LISTEN_") and name != "JOURNAL_STREAM"
         }
-        return subprocess.Popen(
-            Cgroup.entering(cgroup, command),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            env=environment,
-            start_new_session=True,
-        )
+        with Interrupted.spawning():
+            return subprocess.Popen(
+                Cgroup.entering(cgroup, command),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                env=environment,
+                start_new_session=True,
+            )
 
 
 class Server:

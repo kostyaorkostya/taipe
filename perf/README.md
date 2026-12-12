@@ -180,9 +180,14 @@ the configuration has been checked (step 3) leaves nothing behind. One that
 arrives after that, until the disk use is measured after the stop, has the
 run stopped as in step 7, after a marker if it comes during step 6, and the
 run ends `stopped_early`. One that arrives later leaves the run as it ends.
-A second signal stops the run at once: the processes in the cgroup's
+Each signal is counted as it arrives, and the perf harness says it took
+the first. A second one from the server's start (step 4) until the disk
+use is measured stops the run at once: the processes in the cgroup's
 children are killed, nothing more is measured, and the run ends
-`stopped_early` with `at_once`. Later signals are ignored.
+`stopped_early` with `at_once`. It acts as soon as the work under way gets
+back from a system call or a SQLite statement, such as a `dbstat` scan in
+step 7. Two of the same signal sent within the few milliseconds a process
+is being started are taken as one. Later signals are ignored.
 
 ## Run directory
 

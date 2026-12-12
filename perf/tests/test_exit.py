@@ -1,0 +1,55 @@
+import os
+import signal
+import subprocess
+
+import pytest
+
+from taipe_perf.exit import Interrupted, StoppedAtOnce
+
+
+def interrupt(signum: int = signal.SIGINT) -> None:
+    os.kill(os.getpid(), signum)
+
+
+def test_each_signal_is_counted_as_it_arrives_and_raises_only_where_the_run_waits() -> None:
+    with Interrupted.held():
+        interrupt()
+        interrupt()
+        assert Interrupted.received == 2
+        with pytest.raises(Interrupted), Interrupted.waiting():
+            pass
+
+
+def test_a_first_signal_in_a_waiting_region_raises_there() -> None:
+    with Interrupted.held(), pytest.raises(Interrupted), Interrupted.waiting():
+        interrupt(signal.SIGTERM)
+
+
+def test_a_second_signal_while_the_processes_run_stops_at_once_and_a_third_only_counts() -> None:
+    with Interrupted.held():
+        with Interrupted.killing():
+            interrupt()
+            with pytest.raises(StoppedAtOnce):
+                interrupt()
+            interrupt()
+        assert Interrupted.received == 3
+
+
+def test_a_first_signal_while_the_run_stops_in_order_only_counts() -> None:
+    with Interrupted.held(), Interrupted.killing(), Interrupted.stopping():
+        with Interrupted.waiting():
+            interrupt(signal.SIGHUP)
+        assert Interrupted.stopped()
+        with pytest.raises(StoppedAtOnce):
+            interrupt(signal.SIGHUP)
+
+
+def test_a_process_is_started_with_the_stop_signals_blocked() -> None:
+    with Interrupted.spawning():
+        process = subprocess.Popen(
+            ["grep", "^SigBlk:", "/proc/self/status"], stdout=subprocess.PIPE
+        )
+    said, _ = process.communicate(timeout=60)
+    blocked = int(said.split()[1], 16)
+    assert all(blocked & 1 << (signum - 1) for signum in Interrupted.SIGNALS)
+    assert not signal.pthread_sigmask(signal.SIG_BLOCK, []) & set(Interrupted.SIGNALS)

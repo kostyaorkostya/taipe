@@ -217,40 +217,41 @@ class Run:
             clock,
             self.say,
         )
+        failure: Failure | None = None
         try:
-            server = Server.start(
-                self.binaries.server.path,
-                self.run_dir.file(RunDirectory.CONFIG),
-                self.cgroup.child(Cgroup.SERVER),
-                self.places.admin,
-                self.run_dir.file(RunDirectory.SERVER_REPORTS),
-            )
-            failure: Failure | None = None
-            try:
-                with Interrupted.waiting():
-                    started = server.started()
-                    self.register(server)
-                live.carry_out(started)
-            except Interrupted:
-                pass
-            except Failure as error:
-                failure = error
-            with Interrupted.stopping():
+            with Interrupted.killing():
+                server = Server.start(
+                    self.binaries.server.path,
+                    self.run_dir.file(RunDirectory.CONFIG),
+                    self.cgroup.child(Cgroup.SERVER),
+                    self.places.admin,
+                    self.run_dir.file(RunDirectory.SERVER_REPORTS),
+                )
                 try:
-                    live.stop_tasks()
+                    with Interrupted.waiting():
+                        started = server.started()
+                        self.register(server)
+                    live.carry_out(started)
+                except Interrupted:
+                    pass
                 except Failure as error:
-                    failure = failure or error
-                try:
-                    code = server.stop()
-                except RunFailed:
-                    if failure:
-                        raise failure from None
-                    raise
-                used = None
-                if code == 0:
-                    live.after_stop()
-                    used = self.disk_use(self.places.data)
-                stopped = Interrupted.stopped()
+                    failure = error
+                with Interrupted.stopping():
+                    try:
+                        live.stop_tasks()
+                    except Failure as error:
+                        failure = failure or error
+                    try:
+                        code = server.stop()
+                    except RunFailed:
+                        if failure:
+                            raise failure from None
+                        raise
+                    used = None
+                    if code == 0:
+                        live.after_stop()
+                        used = self.disk_use(self.places.data)
+                    stopped = Interrupted.stopped()
         finally:
             live.close()
         if failure:

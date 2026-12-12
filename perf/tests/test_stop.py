@@ -6,7 +6,16 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
-from support import Fifos, Harness, corpus, fake_cgroup, fake_collector, fake_server, script
+from support import (
+    Fifos,
+    Harness,
+    Said,
+    corpus,
+    fake_cgroup,
+    fake_collector,
+    fake_server,
+    script,
+)
 
 from taipe_perf.cgroup import Cgroup
 from taipe_perf.cli import main
@@ -258,6 +267,36 @@ def test_a_hangup_ignored_as_the_run_starts_stays_ignored(
 
 def series(harness: Harness, name: str) -> list[dict]:
     return [json.loads(line) for line in (harness.run_dir / name).read_text().splitlines()]
+
+
+@needs_cgroup
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
+def test_the_same_signal_twice_while_a_scrape_waits_stops_the_run_at_once(
+    scratch: Path, cgroup: Path, hold: Callable[..., Fifos], signum: int
+) -> None:
+    fifos = hold("scrape")
+    said = Said()
+    try:
+        harness = Harness(
+            scratch,
+            given(scratch, cgroup, BACKFILL),
+            env={"FAKE_FIFOS": str(fifos.directory)},
+            stderr=said.write,
+        )
+    finally:
+        os.close(said.write)
+    fifos.reached("scrape")
+    harness.process.send_signal(signum)
+    said.wait_for(b"a second interrupt kills")
+    harness.process.send_signal(signum)
+    fifos.go("scrape")
+    code, _ = harness.finish()
+    told = said.rest().decode()
+    assert code == Exit.STOPPED, told
+    assert "stopped at once" in told
+    assert harness.state()["at_once"] is True
+    assert not [s for s in series(harness, "samples.jsonl") if s.get("after_stop")]
+    assert not data_directories(scratch)
 
 
 @needs_cgroup
