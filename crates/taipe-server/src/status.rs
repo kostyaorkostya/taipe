@@ -67,9 +67,9 @@ impl StatusArgs {
         let mut read = HashSet::new();
         let mut written = BTreeMap::new();
         for topic in registry.topics() {
-            let status = TopicStatus::read(&config.data, topic, ceiling);
-            whole &= status.log_error.is_none() && status.index_error.is_none();
-            if let Some(streams) = &status.streams {
+            let reading = TopicReading::read(&config.data, topic, ceiling);
+            whole &= reading.log_error.is_none() && reading.index_error.is_none();
+            if let Some(streams) = &reading.streams {
                 read.insert(topic.id);
                 written.extend(streams.iter().copied().filter(|&(identity, _)| {
                     registry
@@ -77,7 +77,7 @@ impl StatusArgs {
                         .is_some_and(|identity| identity.write_topic == Some(topic.id))
                 }));
             }
-            writeln!(out, "{}", status.json(topic))?;
+            writeln!(out, "{}", reading.json(topic))?;
         }
         for identity in registry.identities() {
             let streams = identity
@@ -122,7 +122,7 @@ impl StatusArgs {
 
 /// What `status` read of a topic's databases; `None` where it read nothing.
 #[derive(Default)]
-struct TopicStatus {
+struct TopicReading {
     index_position: Option<Lsn>,
     index_error: Option<StorageError>,
     log_end: Option<Lsn>,
@@ -130,20 +130,20 @@ struct TopicStatus {
     log_error: Option<StorageError>,
 }
 
-impl TopicStatus {
+impl TopicReading {
     /// Reads a live topic's index position, then its log's end and streams,
     /// each database opened read-only and closed before the next; reads
     /// nothing of a topic that is not live.
     fn read(data: &Path, topic: &Topic, ceiling: u64) -> Self {
-        let mut status = Self::default();
+        let mut reading = Self::default();
         if !topic.is_live() {
-            return status;
+            return reading;
         }
-        status.index_error = status
+        reading.index_error = reading
             .read_index(&index_path(data, topic.id), topic.id, ceiling)
             .err();
-        status.log_error = status.read_log(&log_path(data, topic.id), topic.id).err();
-        status
+        reading.log_error = reading.read_log(&log_path(data, topic.id), topic.id).err();
+        reading
     }
 
     /// Reads the position of the index at `path`, if there is one.
@@ -226,7 +226,7 @@ impl Limits {
 enum Scraped {
     Processes {
         socket: PathBuf,
-        processes: Vec<ProcessStatus>,
+        processes: Vec<ProcessState>,
     },
     NoSocket,
     Unreachable {
@@ -277,7 +277,7 @@ impl Scraped {
             Ok(answer) => answer,
             Err(error) => return failed(error.to_string()),
         };
-        match ProcessStatus::parse(&answer) {
+        match ProcessState::parse(&answer) {
             Ok(processes) => Self::Processes {
                 socket: socket.to_owned(),
                 processes,
@@ -342,7 +342,7 @@ impl Scraped {
                     "processes": true,
                     "socket": socket.display().to_string(),
                 });
-                return (server, processes.iter().map(ProcessStatus::json).collect());
+                return (server, processes.iter().map(ProcessState::json).collect());
             }
             Self::NoSocket => ("no_socket", None, None),
             Self::Unreachable { socket, error } => ("unreachable", Some(socket), Some(error)),
@@ -361,7 +361,7 @@ impl Scraped {
 
 /// The state of a process, as the starter's metrics give it.
 #[derive(Debug, PartialEq, Eq)]
-struct ProcessStatus {
+struct ProcessState {
     name: &'static str,
     running: bool,
     starts: u64,
@@ -373,7 +373,7 @@ struct ProcessStatus {
 
 /// The starter's metrics of one process, as far as a scrape gave them.
 #[derive(Default)]
-struct Series {
+struct StarterSamples {
     starts: Option<u64>,
     running: Option<u64>,
     last_start: Option<u64>,
@@ -381,7 +381,7 @@ struct Series {
     last_exit_failed: [Option<u64>; ExitReason::VALUES.len()],
 }
 
-impl ProcessStatus {
+impl ProcessState {
     /// Returns the state of every process the starter's metrics name in the
     /// metrics server's whole `answer`.
     ///
@@ -406,7 +406,10 @@ impl ProcessStatus {
         let body = std::str::from_utf8(&answer[head..])
             .map_err(|error| format!("the answer is not UTF-8: {error}"))?;
         let processes = <taipe_metrics::table::Process as Label>::VALUES;
-        let mut named: Vec<Series> = processes.iter().map(|_| Series::default()).collect();
+        let mut named: Vec<StarterSamples> = processes
+            .iter()
+            .map(|_| StarterSamples::default())
+            .collect();
         for line in body.lines().filter(|line| !line.starts_with('#')) {
             let Some((series, value)) = line.rsplit_once(' ') else {
                 continue;
@@ -490,7 +493,7 @@ impl ProcessStatus {
             .collect()
     }
 
-    fn of(name: &'static str, series: &Series) -> Result<Self, String> {
+    fn of(name: &'static str, series: &StarterSamples) -> Result<Self, String> {
         let missing = || format!("the starter's metrics of {name} are not all there");
         let (Some(starts), Some(running), Some(last_start), Some(exits)) = (
             series.starts,
@@ -558,7 +561,7 @@ mod tests {
     };
     use tempfile::TempDir;
 
-    use super::{Limits, ProcessStatus, Scraped};
+    use super::{Limits, ProcessState, Scraped};
 
     /// Every slot at its largest value.
     struct Full;
@@ -610,8 +613,8 @@ mod tests {
         page
     }
 
-    fn status(name: &str) -> ProcessStatus {
-        ProcessStatus::parse(&answer(&recorded(), "label"))
+    fn state(name: &str) -> ProcessState {
+        ProcessState::parse(&answer(&recorded(), "label"))
             .unwrap()
             .into_iter()
             .find(|process| process.name == name)
@@ -645,7 +648,7 @@ mod tests {
 
     #[test]
     fn each_process_the_starters_metrics_name_is_read_in_their_order() {
-        let processes = ProcessStatus::parse(&answer(&recorded(), "a \"label\"\n")).unwrap();
+        let processes = ProcessState::parse(&answer(&recorded(), "a \"label\"\n")).unwrap();
         let names: Vec<&str> = processes.iter().map(|process| process.name).collect();
         assert_eq!(names, Process::VALUES);
     }
@@ -653,8 +656,8 @@ mod tests {
     #[test]
     fn a_process_reads_as_its_starters_metrics_say() {
         assert_eq!(
-            status("indexer"),
-            ProcessStatus {
+            state("indexer"),
+            ProcessState {
                 name: "indexer",
                 running: true,
                 starts: 2,
@@ -663,7 +666,7 @@ mod tests {
             }
         );
         assert_eq!(
-            status("indexer").json(),
+            state("indexer").json(),
             json!({
                 "kind": "process",
                 "name": "indexer",
@@ -677,7 +680,7 @@ mod tests {
 
     #[test]
     fn an_exit_that_failed_for_no_reason_is_a_success() {
-        let admin = status("admin");
+        let admin = state("admin");
         assert_eq!(admin.last_exit, Some("success"));
         assert!(!admin.running);
         assert_eq!(admin.json()["last_start"], "1970-01-01T00:00:01Z");
@@ -686,7 +689,7 @@ mod tests {
     #[test]
     fn a_process_never_started_has_no_last_start_and_no_last_exit() {
         assert_eq!(
-            status("verifier").json(),
+            state("verifier").json(),
             json!({
                 "kind": "process",
                 "name": "verifier",
@@ -700,21 +703,21 @@ mod tests {
 
     #[test]
     fn an_answer_other_than_a_200_is_refused() {
-        let error = ProcessStatus::parse(&Asked::NotFound.response(|_| {})).unwrap_err();
+        let error = ProcessState::parse(&Asked::NotFound.response(|_| {})).unwrap_err();
         assert_eq!(error, "the metrics server answered 404");
     }
 
     #[test]
     fn an_answer_cut_short_in_its_head_is_refused() {
-        let error = ProcessStatus::parse(b"HTTP/1.1 200 OK\r\nContent-Le").unwrap_err();
+        let error = ProcessState::parse(b"HTTP/1.1 200 OK\r\nContent-Le").unwrap_err();
         assert_eq!(error, "the answer's head is cut short");
-        let error = ProcessStatus::parse(b"HTTP/1.1 2x0 OK\r\n\r\n").unwrap_err();
+        let error = ProcessState::parse(b"HTTP/1.1 2x0 OK\r\n\r\n").unwrap_err();
         assert!(error.starts_with("the answer's head: "), "{error}");
     }
 
     #[test]
     fn an_answer_that_is_not_utf8_is_refused() {
-        let error = ProcessStatus::parse(b"HTTP/1.1 200 OK\r\n\r\n\xff\n").unwrap_err();
+        let error = ProcessState::parse(b"HTTP/1.1 200 OK\r\n\r\n\xff\n").unwrap_err();
         assert!(error.starts_with("the answer is not UTF-8"), "{error}");
     }
 
@@ -743,7 +746,7 @@ mod tests {
                 LAST_EXIT_FAILED.name()
             ),
         ] {
-            let error = ProcessStatus::parse(&without(&whole, &needle)).unwrap_err();
+            let error = ProcessState::parse(&without(&whole, &needle)).unwrap_err();
             assert_eq!(
                 error, "the starter's metrics of backup are not all there",
                 "{needle}"
@@ -755,13 +758,13 @@ mod tests {
     fn an_answer_without_the_starters_metrics_is_refused() {
         let empty = Asked::Metrics.response(|_| {});
         assert_eq!(
-            ProcessStatus::parse(&empty).unwrap_err(),
+            ProcessState::parse(&empty).unwrap_err(),
             "the starter's metrics of ingest-front are not all there"
         );
         let whole = answer(&recorded(), "");
         let without_backup = without(&whole, "process=\"backup\"");
         assert_eq!(
-            ProcessStatus::parse(&without_backup).unwrap_err(),
+            ProcessState::parse(&without_backup).unwrap_err(),
             "the starter's metrics of backup are not all there"
         );
     }
@@ -779,7 +782,7 @@ mod tests {
             let mut bad = answer(&recorded(), "");
             bad.extend_from_slice(format!("{metric}{labels} 1\n").as_bytes());
             assert_eq!(
-                ProcessStatus::parse(&bad).unwrap_err(),
+                ProcessState::parse(&bad).unwrap_err(),
                 format!("a sample of {metric} of another {other}: {labels} 1")
             );
         }
@@ -797,7 +800,7 @@ mod tests {
             let mut bad = answer(&recorded(), "");
             bad.extend_from_slice(format!("{sample}\n").as_bytes());
             assert_eq!(
-                ProcessStatus::parse(&bad).unwrap_err(),
+                ProcessState::parse(&bad).unwrap_err(),
                 format!("a malformed sample of {name}: {}", &sample[name.len()..])
             );
         }
@@ -809,7 +812,7 @@ mod tests {
             let mut bad = answer(&recorded(), "");
             bad.extend_from_slice(format!("{metric}{labels} 1\n").as_bytes());
             assert_eq!(
-                ProcessStatus::parse(&bad).unwrap_err(),
+                ProcessState::parse(&bad).unwrap_err(),
                 format!("a sample of {metric} without its {missing}: {labels} 1")
             );
         }
@@ -822,7 +825,7 @@ mod tests {
         let sample = format!("{{process=\"x{}\"}} x", "é".repeat(4096));
         bad.extend_from_slice(format!("{name}{sample}\n").as_bytes());
         assert_eq!(
-            ProcessStatus::parse(&bad).unwrap_err(),
+            ProcessState::parse(&bad).unwrap_err(),
             format!("a malformed sample of {name}: {}...", &sample[..31])
         );
     }
@@ -872,7 +875,7 @@ mod tests {
             .map(|record| record["name"].as_str().unwrap())
             .collect();
         assert_eq!(names, Process::VALUES);
-        assert_eq!(records[8], status("indexer").json());
+        assert_eq!(records[8], state("indexer").json());
     }
 
     #[test]
