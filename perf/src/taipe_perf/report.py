@@ -213,8 +213,8 @@ class Requests:
 
     task: str
     start: Record
+    plan: list[Record]
     records: list[Record]
-    planned: int
     warmup: float
     rate: float
     queries: dict[int, Record]
@@ -236,16 +236,17 @@ class Requests:
         return cls(
             task=task["name"],
             start=start,
+            plan=recorded.plan or [],
             records=recorded.requests or [],
-            planned=len(recorded.plan or []),
             warmup=Scenario.duration(task["warmup"], "warmup") if "warmup" in task else 0.0,
             rate=float(task["rate"]),
             queries={query["id"]: query for query in query_set["queries"]},
         )
 
-    def placed(self, record: Record) -> float:
-        """Returns the time on the run's clock a request was planned for."""
-        return self.start["time"] + record["at"]
+    def placed(self, line: Record) -> float:
+        """Returns the time on the run's clock a plan line, or the record of its request, was
+        planned for."""
+        return self.start["time"] + line["at"]
 
     @classmethod
     def outcome(cls, record: Record) -> str:
@@ -260,10 +261,11 @@ class Requests:
         query = self.queries[record["query"]]
         return min(query["hits"], query["limit"])
 
-    def timed(self, records: list[Record]) -> Record | None:
-        """Returns the latency and service time percentiles of `records`, overall and by the
-        tags of their queries, or `None` for no record."""
-        if not records:
+    def timed(self, planned: list[Record], records: list[Record]) -> Record | None:
+        """Returns how many requests the plan lines `planned` hold and how many of them
+        `records` records, and the latency and service time percentiles of `records`, overall
+        and by the tags of their queries, or `None` for no plan line."""
+        if not planned:
             return None
         measured = [r for r in records if r["outcome"] == self.ANSWERED and r["at"] >= self.warmup]
 
@@ -279,7 +281,8 @@ class Requests:
             for tag in self.queries[record["query"]]["tags"]:
                 tags.setdefault(tag, []).append(record)
         return {
-            "requests": NumberClass.TIMING.of(len(records), "requests"),
+            "planned": NumberClass.TIMING.of(len(planned), "requests"),
+            "recorded": NumberClass.TIMING.of(len(records), "requests"),
             **percentiles(measured),
             "tags": {tag: percentiles(of) for tag, of in sorted(tags.items())},
         }
@@ -434,14 +437,16 @@ class Intervals:
         }
 
     def queries(self, start: int, end: int) -> Record | None:
-        """Returns the latencies of the requests planned within the interval from `start` to
-        `end`, or `None` for none."""
+        """Returns the requests planned within the interval from `start` to `end`, those of
+        them recorded and their latencies, or `None` for none planned."""
         if self.requests is None:
             return None
         begin, until = self.samples[start]["time"], self.samples[end]["time"]
-        return self.requests.timed(
-            [r for r in self.requests.records if begin <= self.requests.placed(r) < until]
-        )
+
+        def within(lines: list[Record]) -> list[Record]:
+            return [line for line in lines if begin <= self.requests.placed(line) < until]
+
+        return self.requests.timed(within(self.requests.plan), within(self.requests.records))
 
     @classmethod
     def slowest(cls, queries: Record | None) -> list[str]:
@@ -708,7 +713,8 @@ class Validity:
         return self.check("hits", Check.PASSED, detail, **numbers)
 
     def query_load(self) -> list[Record]:
-        """States, for the queries task, the requests planned and sent, the rate asked and the
+        """States, for the queries task, the requests of the whole plan, whether or not the run
+        reached them, and those the driver recorded, the rate asked and the
         rate the sends achieved, the gap between latency and service time, which is how late a
         request was sent, and the driver's CPU use: a large gap means the driver, not the server,
         set the pace."""
@@ -729,8 +735,8 @@ class Validity:
         return [
             {
                 "task": requests.task,
-                "planned": NumberClass.DETERMINISTIC.of(requests.planned, "requests"),
-                "sent": NumberClass.TIMING.of(len(sent), "requests"),
+                "planned": NumberClass.DETERMINISTIC.of(len(requests.plan), "requests"),
+                "recorded": NumberClass.TIMING.of(len(sent), "requests"),
                 "rate_asked": NumberClass.TIMING.of(requests.rate, "requests/second"),
                 "rate_achieved": NumberClass.TIMING.of(
                     (len(sent) - 1) / span if span > 0 else None, "requests/second"
@@ -1179,8 +1185,9 @@ class Show:
     def query_load(cls, load: Record) -> str:
         lag = load["send_lag"]
         return (
-            f"{load['task']}: {cls.number(load['sent'])} of {cls.number(load['planned'])} "
-            f"planned requests sent, at {cls.number(load['rate_achieved'])} of the "
+            f"{load['task']}: {cls.number(load['recorded'])} of the plan's "
+            f"{cls.number(load['planned'])} requests recorded, sent at "
+            f"{cls.number(load['rate_achieved'])} of the "
             f"{cls.number(load['rate_asked'])} asked; sent late, the gap between latency and "
             f"service time, by {cls.points(lag)}; the driver used "
             f"{cls.number(load['driver_cores'])} cores"
@@ -1348,8 +1355,8 @@ class Text:
         ]
         if queries := interval["queries"]:
             lines.append(
-                f"  queries: {Show.number(queries['requests'])} requests planned; "
-                + Show.timed(queries)
+                f"  queries: {Show.number(queries['planned'])} requests planned, "
+                f"{Show.number(queries['recorded'])} of them recorded; " + Show.timed(queries)
             )
             lines += [f"    {tag}: {Show.timed(timed)}" for tag, timed in queries["tags"].items()]
         pointers = interval["pointers"]
@@ -1428,10 +1435,10 @@ class Summary:
             lines += [
                 "",
                 (
-                    "| Interval | Requests | Answered | Latency p50 | Latency p99 | Service p50 "
-                    "| Service p99 | Slowest tags |"
+                    "| Interval | Planned | Recorded | Answered | Latency p50 | Latency p99 "
+                    "| Service p50 | Service p99 | Slowest tags |"
                 ),
-                "|---|---|---|---|---|---|---|---|",
+                "|---|---|---|---|---|---|---|---|---|",
             ]
             for interval in report["intervals"]:
                 if not (queries := interval["queries"]):
@@ -1440,7 +1447,8 @@ class Summary:
                 service = queries["service"] or {}
                 lines.append(
                     f"| {Show.bound(interval['from'])} to {Show.bound(interval['to'])} "
-                    f"| {Show.number(queries['requests'])} | {Show.number(queries['answered'])} "
+                    f"| {Show.number(queries['planned'])} | {Show.number(queries['recorded'])} "
+                    f"| {Show.number(queries['answered'])} "
                     f"| {Show.number(latency.get('p50'))} | {Show.number(latency.get('p99'))} "
                     f"| {Show.number(service.get('p50'))} | {Show.number(service.get('p99'))} "
                     f"| {', '.join(interval['pointers']['query_tags']) or '-'} |"

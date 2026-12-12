@@ -87,6 +87,7 @@ def run_dir(
     markers: list[dict[str, Any]] = DURING,
     task: dict[str, Any] = SEARCH,
     state: str = "completed",
+    unrecorded: tuple[float, ...] = (),
 ) -> Path:
     path = Path(shutil.copytree(FIXTURES / "complete", tmp_path / "run"))
     manifest = json.loads((path / "manifest.json").read_text())
@@ -100,6 +101,8 @@ def run_dir(
         lines = "".join(json.dumps(r) + "\n" for r in requests)
         (path / "requests.jsonl").write_text(lines)
         planned = [{"at": r["at"], "query": r["query"], "connection": "fresh"} for r in requests]
+        planned += [{"at": at, "query": 1, "connection": "fresh"} for at in unrecorded]
+        planned.sort(key=lambda line: line["at"])
         (path / "plan.jsonl").write_text("".join(json.dumps(p) + "\n" for p in planned))
     return path
 
@@ -158,7 +161,8 @@ def test_latency_counts_from_the_planned_time_and_service_time_from_the_sending(
     ]
     first, second = report_of(run_dir(tmp_path, requests))["intervals"]
     queries = first["queries"]
-    assert queries["requests"]["value"] == 3
+    assert queries["planned"]["value"] == 3
+    assert queries["recorded"]["value"] == 3
     assert queries["answered"]["value"] == 2
     assert values(queries["latency"]) == pytest.approx(
         {"p50": 0.2, "p90": 0.5, "p99": 0.5, "max": 0.5}
@@ -172,7 +176,7 @@ def test_latency_counts_from_the_planned_time_and_service_time_from_the_sending(
     )
     assert queries["tags"]["span"]["answered"]["value"] == 2
     assert first["pointers"]["query_tags"] == ["hits:1-40", "len:5-8", "span"]
-    assert second["queries"]["requests"]["value"] == 2
+    assert second["queries"]["planned"]["value"] == 2
     assert values(second["queries"]["latency"]) == pytest.approx(
         {"p50": 0.25, "p90": 0.25, "p99": 0.25, "max": 0.25}
     )
@@ -335,7 +339,7 @@ def test_the_query_load_states_the_rate_achieved_and_how_late_requests_were_sent
     [load] = report_of(run_dir(tmp_path, requests))["validity"]["query_load"]
     assert load["task"] == "search"
     assert load["planned"]["value"] == 4
-    assert load["sent"]["value"] == 4
+    assert load["recorded"]["value"] == 4
     assert load["rate_asked"] == {"value": 2.0, "unit": "requests/second", "class": "timing"}
     assert load["rate_achieved"]["value"] == pytest.approx(1.5)
     assert values(load["send_lag"]) == pytest.approx(
@@ -348,14 +352,22 @@ def test_the_report_writes_the_query_numbers_as_words(tmp_path: Path) -> None:
     requests = [request(0.0, 1, hits=3), request(1.5, 2, hits=40), request(2.5, 1, hits=3)]
     report = report_of(run_dir(tmp_path, requests))
     text = Text.render(report)
-    assert "  search: 3 of 3 planned requests sent, at 0.80/s of the 2.00/s asked" in text
-    assert "  queries: 2 requests planned; 1 answered past the warm-up: latency p50 0.100 s" in text
+    assert (
+        "  search: 3 of the plan's 3 requests recorded, sent at 0.80/s of the 2.00/s asked" in text
+    )
+    assert (
+        "  queries: 2 requests planned, 2 of them recorded; 1 answered past the warm-up: "
+        "latency p50 0.100 s"
+    ) in text
     assert "    hits:41+: 1 answered past the warm-up" in text
     assert "the slowest query tags, hits:41+, len:9-16, span" in text
     summary = Summary.render(report)
-    assert "- Query load: search: 3 of 3 planned requests sent" in summary
-    assert "| Interval | Requests | Answered | Latency p50 |" in summary
-    assert "| 2 | 1 | 0.100 s | 0.100 s | 0.100 s | 0.100 s | hits:41+, len:9-16, span |" in summary
+    assert "- Query load: search: 3 of the plan's 3 requests recorded" in summary
+    assert "| Interval | Planned | Recorded | Answered | Latency p50 |" in summary
+    assert (
+        "| 2 | 2 | 1 | 0.100 s | 0.100 s | 0.100 s | 0.100 s | hits:41+, len:9-16, span |"
+        in summary
+    )
 
 
 def test_every_query_number_carries_a_class(
@@ -368,3 +380,21 @@ def test_every_query_number_carries_a_class(
     ]
     report = report_of(run_dir(tmp_path, requests))
     assert unclassed(report) == []
+
+
+def test_a_run_stopped_mid_plan_tells_the_requests_planned_from_those_recorded(
+    tmp_path: Path,
+) -> None:
+    markers = [*DURING[:3], marker(3, "interrupt", None, 3), marker(4, "task-end", "search", 3)]
+    requests = [request(0.0, 1, hits=1), request(0.5, 1, hits=1)]
+    unrecorded = (1.0, 1.5, 2.0, 2.5)
+    report = report_of(
+        run_dir(tmp_path, requests, markers, state="stopped_early", unrecorded=unrecorded)
+    )
+    first, second = report["intervals"]
+    assert (first["queries"]["planned"]["value"], first["queries"]["recorded"]["value"]) == (4, 2)
+    assert (second["queries"]["planned"]["value"], second["queries"]["recorded"]["value"]) == (2, 0)
+    assert second["queries"]["latency"] is None
+    assert "  queries: 2 requests planned, 0 of them recorded; 0 answered" in Text.render(report)
+    [load] = report["validity"]["query_load"]
+    assert (load["planned"]["value"], load["recorded"]["value"]) == (6, 2)

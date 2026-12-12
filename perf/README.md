@@ -349,8 +349,10 @@ from the first sample or to the last where no marker is there. Of each:
   bytes written over line bytes ingested; and the size of each database,
   WAL and shared-memory file at the interval's end, summed over the topics
   by tree and file name, such as `logs/log.db`;
-- for the queries task's requests planned in the interval, their count,
-  and the latency, from a request's planned time to its answer, and the
+- for the queries task: the lines of its plan planned in the interval, and
+  how many of them the driver recorded, which is fewer where the run stopped
+  before their answers; and the latency, from a request's planned time to
+  its answer, and the
   service time, from its sending to its answer, as the 50th, 90th and 99th
   percentiles by nearest rank and the highest, of those answered with a page
   and planned past the warm-up, overall and by each tag of their queries;
@@ -388,7 +390,8 @@ is one of the reports in `server.jsonl` or `collector.jsonl`.
 It also states, for the backfill, the collector's cores and the ingest
 front's busy refusals while it ran, and that the collector set the pace
 when it used at least 0.9 of a core with no refusal; for the queries task,
-the requests planned and sent, the rate asked and the rate the sends
+the requests the whole plan holds, whether or not the run reached them,
+and those the driver recorded, the rate asked and the rate the sends
 achieved, from the first send to the last, how late requests were sent,
 which is the gap between latency and service time, as percentiles, and the
 driver's cores, a large gap meaning that the driver, not the server, set the

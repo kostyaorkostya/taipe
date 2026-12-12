@@ -380,7 +380,7 @@ def test_a_queries_task_carries_out_its_plan_after_indexing_and_is_reported(
     [hits] = [c for c in report["validity"]["checks"] if c["name"] == "hits"]
     assert hits["after_index"]["value"] == 20
     timed = report["intervals"][-1]["queries"]
-    assert timed["requests"]["value"] == 20
+    assert (timed["planned"]["value"], timed["recorded"]["value"]) == (20, 20)
     assert timed["answered"]["value"] == 15
     assert timed["latency"]["p50"]["value"] > 0
     manifest = json.loads((run_dir / "manifest.json").read_text())
