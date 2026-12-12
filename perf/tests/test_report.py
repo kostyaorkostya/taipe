@@ -11,6 +11,7 @@ from support import script
 
 from taipe_perf.cli import main
 from taipe_perf.exit import Exit, UsageError
+from taipe_perf.live import Live
 from taipe_perf.report import Recorded, RunReport
 from taipe_perf.server import Server
 
@@ -297,6 +298,11 @@ def test_the_text_and_the_summary_tell_the_validity_the_intervals_and_the_limits
     for item in RunReport.NOT_CONTROLLED:
         assert f"- {item}" in summary
     assert TOPIC not in text + summary
+
+
+def test_the_limit_of_the_markers_names_the_sampling_period() -> None:
+    [polling] = [item for item in RunReport.NOT_CONTROLLED if item.startswith("Markers")]
+    assert polling.endswith(f"the sampling period, {Live.EVERY:g} s.")
 
 
 def test_a_corpus_of_session_logs_is_reported_without_the_generators_gaps(

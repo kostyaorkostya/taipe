@@ -7,6 +7,7 @@ from typing import Any, ClassVar, Self
 
 from taipe_perf.cgroup import Cgroup
 from taipe_perf.exit import Exit, UsageError
+from taipe_perf.live import Live
 from taipe_perf.metrics import Metrics, Scrape
 from taipe_perf.rundir import RunDirectory, State
 from taipe_perf.tasks import Completion, Kind, Marker, Progress
@@ -712,7 +713,7 @@ class RunReport:
         "The corpus may or may not be in the page cache when a backfill starts.",
         (
             "Markers are found by polling, so an interval's edges are good to about the sampling "
-            "period, a second."
+            f"period, {Live.EVERY:g} s."
         ),
         "Device bytes written lag writeback, and leave out the filesystem's own journal.",
     )
