@@ -221,7 +221,7 @@ class Requests:
     queries: dict[int, SetQuery]
 
     ANSWERED = "answered"
-    LOAD = frozenset(
+    VALID = frozenset(
         {"found", "empty", "busy", "deadline", "closed", "turned_away", "failed", "ended"}
     )
     NOT_INDEXED = "not_indexed"
@@ -642,7 +642,8 @@ class Validity:
 
     def queries(self) -> Record:
         """States what came of the queries task's requests, and fails it when none was answered,
-        or one came to an outcome no load causes: any but those of `Requests.LOAD` and, before
+        or one came to an outcome no load causes: any but the answers and load outcomes of
+        `Requests.VALID` and, before
         index complete, `not_indexed`."""
         if unmade := self.without_requests("queries"):
             return unmade
@@ -673,7 +674,7 @@ class Validity:
             {
                 Requests.outcome(r)
                 for r in requests.records
-                if Requests.outcome(r) not in Requests.LOAD
+                if Requests.outcome(r) not in Requests.VALID
                 and (r["outcome"] != Requests.NOT_INDEXED or after(r))
             }
         )
