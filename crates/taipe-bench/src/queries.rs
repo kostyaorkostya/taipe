@@ -6,13 +6,13 @@ use std::ops::RangeInclusive;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use taipe_core::index::IndexRead;
 use taipe_core::log::StorageError;
 use taipe_core::search::{MAX_LIMIT, Order, Query, RELEVANCE_CAP, TimeKey, fold};
 use taipe_sqlite::SqliteIndexReader;
 
-use crate::{Xorshift, at};
+use crate::{Xorshift, at, json_lines};
 
 /// An index read once: each doc's text with its case folded, its place in
 /// the time orders, and the docs that hold each trigram.
@@ -236,14 +236,40 @@ impl SetQuery {
     /// Returns the search for the query's first page.
     #[must_use]
     pub fn query(&self) -> Query {
+        Self::first_page(
+            self.terms.clone(),
+            self.exclude.clone(),
+            self.order,
+            self.limit,
+        )
+    }
+
+    fn first_page(terms: Vec<String>, exclude: Vec<String>, order: Order, limit: u16) -> Query {
         Query {
-            terms: self.terms.clone(),
-            exclude: self.exclude.clone(),
-            order: self.order,
-            limit: self.limit,
+            terms,
+            exclude,
+            order,
+            limit,
             ..Query::default()
         }
     }
+}
+
+/// A query of a query set's file, but for what a search does not send.
+#[derive(Deserialize)]
+struct SetLine {
+    id: usize,
+    terms: Vec<String>,
+    exclude: Vec<String>,
+    #[serde(deserialize_with = "order_named")]
+    order: Order,
+    limit: u16,
+}
+
+fn order_named<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Order, D::Error> {
+    String::deserialize(deserializer)?
+        .parse()
+        .map_err(serde::de::Error::custom)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -336,6 +362,23 @@ impl QuerySet {
             cells,
             per_cell,
         }
+    }
+
+    /// Reads the query set's file at `path` and returns the search for each
+    /// query's first page, by id, as [`SetQuery::query`] makes it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of reading the file, or of a line that is not a
+    /// query of a query set.
+    pub fn searches(path: &Path) -> io::Result<HashMap<usize, Query>> {
+        Ok(json_lines::<SetLine>(path)?
+            .into_iter()
+            .map(|line| {
+                let query = SetQuery::first_page(line.terms, line.exclude, line.order, line.limit);
+                (line.id, query)
+            })
+            .collect())
     }
 
     /// Returns the cells that hold fewer than `per_cell` queries.

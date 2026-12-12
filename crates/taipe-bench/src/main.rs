@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use argh::FromArgs;
+use hex::FromHex as _;
 use taipe_bench::{Driver, Manifest, QuerySet};
 use taipe_client::Credential;
 use taipe_core::clock::SystemClock;
@@ -127,8 +128,7 @@ struct DriveArgs {
 
 impl DriveArgs {
     fn run(self) -> io::Result<()> {
-        let mut topic = TopicId([0; 16]);
-        hex::decode_to_slice(&self.topic, &mut topic.0).map_err(|_| {
+        let topic = TopicId::from_hex(&self.topic).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("--topic {}: not 32 hex digits", self.topic),

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
-use std::fs::{File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::fs::OpenOptions;
+use std::io::{self, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::num::NonZeroUsize;
 use std::os::unix::fs::OpenOptionsExt as _;
@@ -11,16 +11,15 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 use taipe_client::{ConnectError, Connection, Credential};
 use taipe_core::clock::{Clock, Instant};
 use taipe_core::log::TopicId;
-use taipe_core::search::{Order, Query};
+use taipe_core::search::Query;
 use taipe_wire::Random;
 use taipe_wire::query::{Event, Reason, SearchArgs};
 
-use crate::at;
+use crate::{QuerySet, at, json_lines};
 
 /// How a request of a query plan connects.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -87,8 +86,10 @@ impl Outcome {
     }
 }
 
-fn outcome_name<S: Serializer>(outcome: &Outcome, serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.serialize_str(outcome.name())
+impl Serialize for Outcome {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
+    }
 }
 
 /// The record of a request, as a line of its file: the number of the plan
@@ -117,7 +118,6 @@ pub struct Record {
     pub connected: Option<f64>,
     /// When the server's answer, refusal or end arrived.
     pub answered: Option<f64>,
-    #[serde(serialize_with = "outcome_name")]
     pub outcome: Outcome,
     pub hits: Option<usize>,
     /// What failed or why the server ended the connection, for an outcome
@@ -152,24 +152,6 @@ struct Request<'a> {
     due: Duration,
     planned: &'a Planned,
     query: &'a Query,
-}
-
-/// A query of a query set, as a line of its file, but for what the driver
-/// does not send.
-#[derive(Deserialize)]
-struct SetLine {
-    id: usize,
-    terms: Vec<String>,
-    exclude: Vec<String>,
-    #[serde(deserialize_with = "order_named")]
-    order: Order,
-    limit: u16,
-}
-
-fn order_named<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Order, D::Error> {
-    String::deserialize(deserializer)?
-        .parse()
-        .map_err(serde::de::Error::custom)
 }
 
 /// What came of a search on a connection, for the connection.
@@ -224,19 +206,7 @@ impl Driver {
     /// not hold, of making `file`, which must not exist, or of writing.
     pub fn run(&self, plan: &Path, queries: &Path, file: &Path) -> io::Result<()> {
         let plan: Vec<Planned> = json_lines(plan)?;
-        let searches: HashMap<usize, Query> = json_lines::<SetLine>(queries)?
-            .into_iter()
-            .map(|line| {
-                let query = Query {
-                    terms: line.terms,
-                    exclude: line.exclude,
-                    order: line.order,
-                    limit: line.limit,
-                    ..Query::default()
-                };
-                (line.id, query)
-            })
-            .collect();
+        let searches = QuerySet::searches(queries)?;
         let requests = Self::requests(&plan, &searches)?;
         let out = OpenOptions::new()
             .write(true)
@@ -503,21 +473,4 @@ impl Driver {
     fn since(&self, start: Instant) -> f64 {
         (self.clock.now() - start).as_secs_f64()
     }
-}
-
-/// Reads every line of the file at `path` as JSON.
-fn json_lines<T: DeserializeOwned>(path: &Path) -> io::Result<Vec<T>> {
-    let file = File::open(path).map_err(at(path))?;
-    (1..)
-        .zip(BufReader::new(file).lines())
-        .map(|(number, line)| {
-            let line = line.map_err(at(path))?;
-            serde_json::from_str(&line).map_err(|error| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("{}: line {number}: {error}", path.display()),
-                )
-            })
-        })
-        .collect()
 }

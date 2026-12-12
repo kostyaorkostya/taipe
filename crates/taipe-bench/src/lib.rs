@@ -16,7 +16,7 @@ mod manifest;
 mod queries;
 
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, BufRead as _, Write};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
@@ -212,6 +212,23 @@ pub fn index_all(parsers: &Parsers, log: &SqliteReader, index: &mut SqliteIndex)
 
 fn at(path: &Path) -> impl FnOnce(io::Error) -> io::Error {
     move |error| io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+}
+
+/// Reads every line of the file at `path` as JSON.
+fn json_lines<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<Vec<T>> {
+    let file = fs::File::open(path).map_err(at(path))?;
+    (1..)
+        .zip(io::BufReader::new(file).lines())
+        .map(|(number, line)| {
+            let line = line.map_err(at(path))?;
+            serde_json::from_str(&line).map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{}: line {number}: {error}", path.display()),
+                )
+            })
+        })
+        .collect()
 }
 
 /// A xorshift generator: the same numbers for the same seed.
