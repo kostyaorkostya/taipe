@@ -244,6 +244,34 @@ mod tests {
     }
 
     #[test]
+    fn an_end_that_cannot_be_read_from_an_opened_log_is_an_error() {
+        let data = TempDir::new().unwrap();
+        let mut logs = SqliteLogs::new(data.path());
+        push(
+            logs.create(TOPIC).unwrap(),
+            &stream(1, "a"),
+            "lines",
+            &["one\n"],
+        );
+        let damaging = rusqlite::Connection::open(log_path(data.path(), TOPIC)).unwrap();
+        damaging
+            .execute_batch("UPDATE entries SET topic_chain = x'00'")
+            .unwrap();
+
+        let failed = SqliteIndexes::new(data.path(), 1 << 20)
+            .end(TOPIC)
+            .unwrap_err();
+        drop(damaging);
+
+        assert!(
+            failed
+                .to_string()
+                .contains("32 byte value out of 1 byte blob"),
+            "{failed}"
+        );
+    }
+
+    #[test]
     fn a_log_replaced_by_another_file_is_read_from_that_file() {
         let data = TempDir::new().unwrap();
         let mut logs = SqliteLogs::new(data.path());
