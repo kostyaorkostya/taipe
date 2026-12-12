@@ -30,15 +30,15 @@ impl Metric {
         let first = self.first() + series * self.kind.width();
         match self.kind {
             Kind::Counter => {
-                let value = page.counter(Counter::slot(first));
+                let value = page.counter(Counter::slot(first, name));
                 let _ = writeln!(out, "{name}{{{labels}}} {value}");
             }
             Kind::Gauge => {
-                let value = page.gauge(Gauge::slot(first));
+                let value = page.gauge(Gauge::slot(first, name));
                 let _ = writeln!(out, "{name}{{{labels}}} {value}");
             }
             Kind::Histogram(buckets) => {
-                let observed = page.histogram(Histogram::slot(first, buckets));
+                let observed = page.histogram(Histogram::slot(first, name, buckets));
                 let unit = buckets.unit();
                 let mut count = 0u64;
                 for (i, n) in observed.buckets.iter().enumerate() {

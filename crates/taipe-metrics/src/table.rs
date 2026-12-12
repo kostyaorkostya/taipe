@@ -316,7 +316,9 @@ impl Buckets {
         self.unit
     }
 
-    pub(crate) const fn bounds(self) -> usize {
+    /// Returns how many bounds the buckets have, the bucket above them
+    /// aside.
+    pub const fn bounds(self) -> usize {
         (self.most - self.least) as usize + 1
     }
 
@@ -402,18 +404,21 @@ impl<A: Label, B: Label> Labels for (A, B) {
 /// without, one series.
 pub struct Counter<L = ()> {
     first: usize,
+    name: &'static str,
     labels: PhantomData<fn(L)>,
 }
 
 /// A gauge of a [`Table`], as [`Counter`] is a counter.
 pub struct Gauge<L = ()> {
     first: usize,
+    name: &'static str,
     labels: PhantomData<fn(L)>,
 }
 
 /// A histogram of a [`Table`], as [`Counter`] is a counter.
 pub struct Histogram<L = ()> {
     first: usize,
+    name: &'static str,
     buckets: Buckets,
     labels: PhantomData<fn(L)>,
 }
@@ -447,25 +452,31 @@ impl<L: Labels> Counter<L> {
     #[must_use]
     pub const fn row(metric: &Metric) -> Self {
         assert!(matches!(metric.kind, Kind::Counter), "not a counter");
-        Self::slot(metric.first)
+        Self::slot(metric.first, metric.name)
     }
 
     /// Returns the series of `labels`.
     pub fn at(self, labels: L) -> Counter {
-        Counter::slot(self.first + labels.series())
+        Counter::slot(self.first + labels.series(), self.name)
     }
 }
 
 impl<L> Counter<L> {
-    pub(crate) const fn slot(first: usize) -> Self {
+    pub(crate) const fn slot(first: usize, name: &'static str) -> Self {
         Self {
             first,
+            name,
             labels: PhantomData,
         }
     }
 
     pub(crate) fn first(self) -> usize {
         self.first
+    }
+
+    /// Returns the name of the metric.
+    pub fn name(self) -> &'static str {
+        self.name
     }
 }
 
@@ -474,25 +485,31 @@ impl<L: Labels> Gauge<L> {
     #[must_use]
     pub const fn row(metric: &Metric) -> Self {
         assert!(matches!(metric.kind, Kind::Gauge), "not a gauge");
-        Self::slot(metric.first)
+        Self::slot(metric.first, metric.name)
     }
 
     /// Returns the series of `labels`.
     pub fn at(self, labels: L) -> Gauge {
-        Gauge::slot(self.first + labels.series())
+        Gauge::slot(self.first + labels.series(), self.name)
     }
 }
 
 impl<L> Gauge<L> {
-    pub(crate) const fn slot(first: usize) -> Self {
+    pub(crate) const fn slot(first: usize, name: &'static str) -> Self {
         Self {
             first,
+            name,
             labels: PhantomData,
         }
     }
 
     pub(crate) fn first(self) -> usize {
         self.first
+    }
+
+    /// Returns the name of the metric.
+    pub fn name(self) -> &'static str {
+        self.name
     }
 }
 
@@ -503,22 +520,24 @@ impl<L: Labels> Histogram<L> {
         let Kind::Histogram(buckets) = metric.kind else {
             panic!("not a histogram");
         };
-        Self::slot(metric.first, buckets)
+        Self::slot(metric.first, metric.name, buckets)
     }
 
     /// Returns the series of `labels`.
     pub fn at(self, labels: L) -> Histogram {
         Histogram::slot(
             self.first + labels.series() * Kind::Histogram(self.buckets).width(),
+            self.name,
             self.buckets,
         )
     }
 }
 
 impl<L> Histogram<L> {
-    pub(crate) const fn slot(first: usize, buckets: Buckets) -> Self {
+    pub(crate) const fn slot(first: usize, name: &'static str, buckets: Buckets) -> Self {
         Self {
             first,
+            name,
             buckets,
             labels: PhantomData,
         }
@@ -528,7 +547,12 @@ impl<L> Histogram<L> {
         self.first
     }
 
-    pub(crate) fn buckets(self) -> Buckets {
+    /// Returns the name of the metric.
+    pub fn name(self) -> &'static str {
+        self.name
+    }
+
+    pub fn buckets(self) -> Buckets {
         self.buckets
     }
 }
@@ -664,6 +688,20 @@ mod tests {
             .collect();
         assert_eq!(widths, [1, 6, 1, 2, 5, 2 * 4, 5, 4, 2, 3]);
         assert_eq!(conformance::TABLE.slots(), 37);
+    }
+
+    #[test]
+    fn a_row_and_each_of_its_series_carry_the_name_of_their_metric() {
+        let names: Vec<&str> = conformance::TABLE
+            .metrics()
+            .iter()
+            .map(|metric| metric.name)
+            .collect();
+        assert_eq!(APPENDS.name(), names[0]);
+        assert_eq!(FAILED.at((Method::Read, Reason::Budget)).name(), names[1]);
+        assert_eq!(BEHIND.at(()).name(), names[2]);
+        assert_eq!(COMMIT_DURATION.name(), names[4]);
+        assert_eq!(RUN_DURATION.at(Method::Read).name(), names[5]);
     }
 
     #[test]
