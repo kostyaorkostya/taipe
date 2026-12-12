@@ -837,6 +837,9 @@ mod tests {
             request.truncate(read);
             let _ = stream.write_all(&answer);
             if hold {
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(20)))
+                    .unwrap();
                 let _ = stream.read(&mut [0; 1]);
             }
             request
