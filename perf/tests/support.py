@@ -247,8 +247,9 @@ class Fifos:
             os.mkfifo(directory / f"{step}.go")
 
     def reached(self, step: str, wait: float = 60) -> int:
-        """Returns the pid of the fake server holding at `step`, once one does."""
-        fd = os.open(self.directory / f"{step}.reached", os.O_RDONLY | os.O_NONBLOCK)
+        """Returns the pid of the fake server holding at `step`, once one does. It opens the fifo
+        for writing too, so that the end of the previous step's write never reads as the end."""
+        fd = os.open(self.directory / f"{step}.reached", os.O_RDWR | os.O_NONBLOCK)
         try:
             poller = select.poll()
             poller.register(fd, select.POLLIN)
