@@ -209,6 +209,7 @@ impl Connection {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
     use std::thread;
 
     use taipe_core::clock::SystemClock;
@@ -226,7 +227,7 @@ mod tests {
     struct Running {
         dir: TempDir,
         stop: UnixStream,
-        served: thread::JoinHandle<io::Result<()>>,
+        served: mpsc::Receiver<io::Result<()>>,
     }
 
     impl Running {
@@ -234,7 +235,8 @@ mod tests {
             let dir = TempDir::new().unwrap();
             let listener = UnixListener::bind(dir.path().join("metrics.sock")).unwrap();
             let (stop, stopped) = UnixStream::pair().unwrap();
-            let served = thread::spawn(move || {
+            let (ended, served) = mpsc::channel();
+            thread::spawn(move || {
                 let starter = MemoryMetrics::new();
                 starter.add(STARTS.at(table::Process::Indexer), 3);
                 let served = Served {
@@ -244,20 +246,36 @@ mod tests {
                         label: "r1",
                     },
                 };
-                serve(&listener, &served, stopped.as_fd(), &SystemClock, limits)
+                let _ = ended.send(serve(
+                    &listener,
+                    &served,
+                    stopped.as_fd(),
+                    &SystemClock,
+                    limits,
+                ));
             });
             Self { dir, stop, served }
         }
 
+        /// Connects to the server, with reads on the connection that fail
+        /// past [`WITHIN`].
         fn connect(&self) -> UnixStream {
-            UnixStream::connect(self.dir.path().join("metrics.sock")).unwrap()
+            let stream = UnixStream::connect(self.dir.path().join("metrics.sock")).unwrap();
+            stream.set_read_timeout(Some(WITHIN)).unwrap();
+            stream
         }
 
         fn stop(mut self) {
             self.stop.write_all(b"s").unwrap();
-            self.served.join().unwrap().unwrap();
+            self.served.recv_timeout(WITHIN).unwrap().unwrap();
         }
     }
+
+    /// How long a test waits on the server before it fails.
+    const WITHIN: Duration = Duration::from_secs(10);
+
+    /// The most a test reads of an answer, far past any the server makes.
+    const MOST: usize = 16 << 20;
 
     /// Sends `request` on a new connection and returns all it is answered
     /// before the connection ends.
@@ -267,9 +285,15 @@ mod tests {
         read_to_end(&mut stream)
     }
 
+    /// Reads what `stream` is sent until the server ends the connection,
+    /// failing past [`MOST`] bytes.
     fn read_to_end(stream: &mut UnixStream) -> String {
         let mut answer = String::new();
-        stream.read_to_string(&mut answer).unwrap();
+        (&*stream)
+            .take(u64::try_from(MOST).unwrap() + 1)
+            .read_to_string(&mut answer)
+            .unwrap();
+        assert!(answer.len() <= MOST, "{}", answer.len());
         answer
     }
 

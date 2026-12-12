@@ -36,12 +36,29 @@ fn started(dir: &Path, extra: &str) -> Server {
     server
 }
 
+/// The most a test reads of an answer, far past any the metrics server
+/// makes.
+const MOST: usize = 16 << 20;
+
 /// Reads all `stream` is sent until the server ends the connection.
 fn read_to_end(stream: &mut UnixStream) -> String {
-    stream.set_read_timeout(Some(WITHIN)).unwrap();
+    read_answer(stream).unwrap()
+}
+
+/// Reads all `stream` is sent until the server ends the connection, failing
+/// if a read waits past [`WITHIN`] or the answer runs past [`MOST`] bytes.
+fn read_answer(stream: &mut UnixStream) -> std::io::Result<String> {
+    stream.set_read_timeout(Some(WITHIN))?;
     let mut answer = String::new();
-    stream.read_to_string(&mut answer).unwrap();
-    answer
+    (&*stream)
+        .take(u64::try_from(MOST).unwrap() + 1)
+        .read_to_string(&mut answer)?;
+    if answer.len() > MOST {
+        return Err(std::io::Error::other(format!(
+            "an answer past {MOST} bytes"
+        )));
+    }
+    Ok(answer)
 }
 
 /// Scrapes the metrics socket under `dir` and returns the body of the
@@ -61,9 +78,7 @@ fn scrape(dir: &Path) -> String {
 fn tried_scrape(dir: &Path) -> Option<String> {
     let mut stream = UnixStream::connect(socket(dir)).ok()?;
     stream.write_all(GET).ok()?;
-    stream.set_read_timeout(Some(WITHIN)).ok()?;
-    let mut answer = String::new();
-    stream.read_to_string(&mut answer).ok()?;
+    let answer = read_answer(&mut stream).ok()?;
     let (head, body) = answer.split_once("\r\n\r\n")?;
     head.starts_with("HTTP/1.1 200 OK\r\n")
         .then(|| body.to_owned())
