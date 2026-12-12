@@ -529,9 +529,47 @@ impl Serving {
 /// Carries out `plan` with `driver` and returns its records in the order
 /// they were written.
 fn drive(driver: &Driver, plan: &[Planned], searches: &HashMap<usize, Query>) -> Vec<Value> {
-    let mut out = Vec::new();
+    drive_watched(driver, plan, searches, |_| {})
+}
+
+/// Carries out `plan` as [`drive`] does, calling `wrote` with the number of
+/// records written so far each time the driver writes one.
+fn drive_watched(
+    driver: &Driver,
+    plan: &[Planned],
+    searches: &HashMap<usize, Query>,
+    wrote: impl FnMut(usize) + Send,
+) -> Vec<Value> {
+    let mut out = Watched {
+        bytes: Vec::new(),
+        lines: 0,
+        wrote,
+    };
     driver.drive(plan, searches, &mut out).unwrap();
-    records(&out)
+    records(&out.bytes)
+}
+
+/// A writer that keeps what it is given, and calls `wrote` with the number
+/// of lines it holds after each write that ends one.
+struct Watched<F> {
+    bytes: Vec<u8>,
+    lines: usize,
+    wrote: F,
+}
+
+impl<F: FnMut(usize)> Write for Watched<F> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.bytes.extend_from_slice(bytes);
+        if bytes.ends_with(b"\n") {
+            self.lines += 1;
+            (self.wrote)(self.lines);
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 fn records(bytes: &[u8]) -> Vec<Value> {
@@ -782,17 +820,11 @@ fn fake_searches() -> HashMap<usize, Query> {
 /// Answers each search of a connection as its term says, counting it in
 /// `served` first.
 fn answer_by_term(stream: TcpStream, served: &AtomicUsize) {
-    answer_by_term_after(stream, served, &|| {});
-}
-
-/// Answers each search as [`answer_by_term`] does, once `before` has run.
-fn answer_by_term_after(stream: TcpStream, served: &AtomicUsize, before: &dyn Fn()) {
     testing::serve(stream, &fake_key(), |request, queries| {
         let Request::Search { search, reply, .. } = request else {
             panic!("not a search");
         };
         served.fetch_add(1, Ordering::SeqCst);
-        before();
         let answer = match search.query.terms[0].as_str() {
             "busy" => Err(Failure::Busy { retry_after_ms: 1 }),
             "late" => Err(Failure::Deadline),
@@ -929,16 +961,20 @@ fn a_pooled_connection_near_the_end_of_its_lifetime_is_replaced() {
     );
     let lifetime = Duration::from_nanos(testing::LIFETIME);
     let served = AtomicUsize::new(0);
-    let past_lifetime = || {
-        clock.by.store(
-            u64::try_from(lifetime.as_nanos()).unwrap(),
-            Ordering::SeqCst,
-        );
+    let past_lifetime = |written| {
+        if written == 1 {
+            clock.by.store(
+                u64::try_from(lifetime.as_nanos()).unwrap(),
+                Ordering::SeqCst,
+            );
+        }
     };
-    let serve = |stream| answer_by_term_after(stream, &served, &past_lifetime);
     let plan = [planned(0.0, 4, Mode::Pooled), planned(1.0, 4, Mode::Pooled)];
-    let (records, connections) =
-        while_serving(&listener, serve, || drive(&driver, &plan, &fake_searches()));
+    let (records, connections) = while_serving(
+        &listener,
+        |stream| answer_by_term(stream, &served),
+        || drive_watched(&driver, &plan, &fake_searches(), past_lifetime),
+    );
     assert_eq!(connections, 2);
     assert_eq!(served.load(Ordering::SeqCst), 2);
     let records = by_sent(records);
