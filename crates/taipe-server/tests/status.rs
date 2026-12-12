@@ -6,7 +6,7 @@ use std::fs;
 use std::io::{self, Read, Write as _};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -844,6 +844,27 @@ const READ_FIELDS: [&str; 5] = [
     "last_append",
 ];
 
+/// Directories whose search permission is taken away until this is
+/// dropped.
+struct Unsearchable(Vec<PathBuf>);
+
+impl Unsearchable {
+    fn new(dirs: Vec<PathBuf>) -> Self {
+        for dir in &dirs {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        Self(dirs)
+    }
+}
+
+impl Drop for Unsearchable {
+    fn drop(&mut self) {
+        for dir in &self.0 {
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        }
+    }
+}
+
 #[test]
 fn a_topic_whose_databases_cannot_be_reached_is_reported_and_read_no_further() {
     let dir = TempDir::new().unwrap();
@@ -853,19 +874,29 @@ fn a_topic_whose_databases_cannot_be_reached_is_reported_and_read_no_further() {
     index(&data, ALPHA, 16, 1);
     configure(dir.path());
     let unreachable = [log_path(&data, ALPHA), index_path(&data, ALPHA)];
-    let search = |mode| {
-        for path in &unreachable {
-            fs::set_permissions(path.parent().unwrap(), fs::Permissions::from_mode(mode)).unwrap();
-        }
+    let privileged = rustix::process::geteuid().is_root();
+
+    let (code, records) = {
+        let _unsearchable = Unsearchable::new(
+            unreachable
+                .iter()
+                .map(|path| path.parent().unwrap().to_owned())
+                .collect(),
+        );
+        status(dir.path())
     };
 
-    search(0);
-    let (code, records) = status(dir.path());
-    search(0o700);
-
+    let alpha = &of(&records, "topic")[0];
+    if privileged {
+        assert_eq!(code, 0);
+        assert_eq!(alpha["log_error"], Value::Null);
+        assert_eq!(alpha["index_error"], Value::Null);
+        assert_eq!(alpha["log_end"], 1);
+        assert_eq!(alpha["index_position"], 1);
+        return;
+    }
     assert_eq!(code, 1);
     assert_eq!(of(&records, "stream"), Vec::<Value>::new());
-    let alpha = &of(&records, "topic")[0];
     let denied = io::Error::from_raw_os_error(Errno::ACCESS.raw_os_error());
     assert_eq!(
         alpha["log_error"],
