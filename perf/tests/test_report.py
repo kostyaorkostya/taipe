@@ -561,6 +561,30 @@ def test_a_restarted_or_killed_process_fails_the_validity(
             {"message": "restarting", "group": "query", "after": "512ms"},
             "query restarting",
         ),
+        (
+            {"message": "killed by the out-of-memory killer", "role": "indexer"},
+            "indexer killed by the out-of-memory killer",
+        ),
+        (
+            {
+                "message": "killed for a system call its sandbox does not allow; the kernel log "
+                "names it",
+                "role": "metrics",
+            },
+            "metrics killed for a system call its sandbox does not allow; the kernel log names it",
+        ),
+        (
+            {"message": "the indexer stopped beating, killing it"},
+            "starter the indexer stopped beating, killing it",
+        ),
+        (
+            {"message": "asked again to stop, killing the processes"},
+            "starter asked again to stop, killing the processes",
+        ),
+        (
+            {"message": "killing under memory pressure", "role": "verifier"},
+            "verifier killing under memory pressure",
+        ),
     ],
 )
 def test_a_process_killed_or_failed_as_the_server_stops_fails_the_validity(
