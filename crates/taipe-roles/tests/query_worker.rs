@@ -2181,11 +2181,12 @@ fn denied_search(terms: &[&str]) -> Deny {
 #[test]
 fn a_search_its_acl_server_denied_is_answered_denied_under_its_connections_response_key() {
     let mut readers = readers(STREAMS, true);
+    let metrics = Arc::new(MemoryMetrics::new());
     let mut worker = Worker::new(
         &mut readers,
         &PlainSeal,
         std::sync::Arc::new(taipe_core::clock::SystemClock),
-        std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+        metrics.clone(),
     );
     let deny = denied_search(&["alpha5"]);
     let hash = deny.denied.voucher.hash;
@@ -2197,6 +2198,10 @@ fn a_search_its_acl_server_denied_is_answered_denied_under_its_connections_respo
         panic!("not a search's answer");
     };
     assert_eq!(answer, Err(Failure::Denied));
+    for method in [QueryMethod::Search, QueryMethod::Show, QueryMethod::List] {
+        let runs = table::QUERY_RUN_DURATION.at(method);
+        assert_eq!(observed(&metrics, runs), (0, 0), "{method:?}");
+    }
 }
 
 #[test]
