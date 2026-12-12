@@ -9,6 +9,7 @@ from taipe_perf.cgroup import Cgroup
 from taipe_perf.exit import Exit, UsageError
 from taipe_perf.metrics import Metrics, Scrape
 from taipe_perf.rundir import RunDirectory, State
+from taipe_perf.tasks import Completion, Kind, Marker, Progress
 
 type Number = dict[str, Any]
 type Record = dict[str, Any]
@@ -108,11 +109,13 @@ class Recorded:
         return self.manifest["scenario"]["table"].get("task", [])
 
     def backfills(self) -> list[str]:
-        return [task["name"] for task in self.tasks() if task.get("kind") == "collector"]
+        return [task["name"] for task in self.tasks() if task.get("kind") == Kind.COLLECTOR]
 
     def waits_on_indexing(self) -> bool:
         """Tells whether the scenario has the run stop at index complete."""
-        return self.manifest["scenario"]["table"].get("run", {}).get("stop_after") == "index"
+        return (
+            self.manifest["scenario"]["table"].get("run", {}).get("stop_after") == Completion.INDEX
+        )
 
     def marked(self, marker: str) -> bool:
         return any(m["marker"] == marker for m in self.markers)
@@ -122,7 +125,7 @@ class Recorded:
 
     def at_marker(self) -> Record | None:
         """Returns the marker the run stopped at: its interrupt, or else its last marker."""
-        stops = [m for m in self.markers if m["marker"] == "interrupt"] or self.markers
+        stops = [m for m in self.markers if m["marker"] == Marker.INTERRUPT] or self.markers
         if not stops:
             return None
         return {key: stops[-1][key] for key in ("seq", "marker", "task", "tick")}
@@ -298,7 +301,7 @@ class Intervals:
         peaks = [peak for peak in peaks if peak is not None]
         reset = [m["peak_reset"] for m in self.recorded.markers if m["tick"] == start]
         written = self.device(first, last, "wbytes")
-        ingest = self.counted(start, end, seconds, "ingest")
+        ingest = self.counted(start, end, seconds, Completion.INGEST)
         line_bytes = ingest["line_bytes"]["value"] if ingest else None
         return {
             "cpu_seconds": RESOURCE.of(cpu, "seconds"),
@@ -324,7 +327,7 @@ class Intervals:
             ),
             "stall_seconds": {kind: Cgroups.stalled(first, last, kind) for kind in Cgroups.STALLS},
             "ingest": ingest,
-            "index": self.counted(start, end, seconds, "index"),
+            "index": self.counted(start, end, seconds, Completion.INDEX),
             "device_bytes_written": RESOURCE.of(written, "bytes"),
             "device_bytes_read": RESOURCE.of(self.device(first, last, "rbytes"), "bytes"),
             "write_amplification": RESOURCE.of(
@@ -343,20 +346,20 @@ class Intervals:
 
         return total(last) - total(first)
 
-    COUNTERS: ClassVar[dict[str, tuple[tuple[str, str, str], ...]]] = {
-        "ingest": (
-            ("entries", "taipe_ingest_entries_total", "entries"),
-            ("line_bytes", "taipe_ingest_line_bytes_total", "bytes"),
+    COUNTERS: ClassVar[dict[Completion, tuple[tuple[str, str, str], ...]]] = {
+        Completion.INGEST: (
+            ("entries", Progress.INGESTED_ENTRIES, "entries"),
+            ("line_bytes", Progress.INGESTED_LINE_BYTES, "bytes"),
         ),
-        "index": (
-            ("entries", "taipe_index_entries_total", "entries"),
+        Completion.INDEX: (
+            ("entries", Progress.INDEXED_ENTRIES, "entries"),
             ("line_bytes", "taipe_index_line_bytes_total", "bytes"),
             ("docs", "taipe_index_docs_total", "docs"),
             ("doc_text_bytes", "taipe_index_doc_text_bytes_total", "bytes"),
         ),
     }
 
-    def counted(self, start: int, end: int, seconds: float, part: str) -> Record | None:
+    def counted(self, start: int, end: int, seconds: float, part: Completion) -> Record | None:
         """Returns what the ingest worker or the indexer counted over an interval, and its rate,
         from the scrapes at its start and end; `None` when one of them failed."""
         first, last = self.recorded.scrapes.get(start), self.recorded.scrapes.get(end)
@@ -400,6 +403,10 @@ class Validity:
 
     SKIPPED = "skipping the entry, which failed the indexer twice"
     STARTS = "taipe_starter_process_starts_total"
+    COMPLETES: ClassVar[dict[Completion, Marker]] = {
+        Completion.INGEST: Marker.INGEST,
+        Completion.INDEX: Marker.INDEX,
+    }
     KILLS = frozenset(
         {
             "killed by a signal",
@@ -469,11 +476,11 @@ class Validity:
 
     UNREAD = "`status` was not read after the server stopped"
 
-    def unread(self, completion: str) -> Record | None:
+    def unread(self, completion: Completion) -> Record | None:
         """Returns the check of the end state for `completion` when it cannot be made: not
         made for a run stopped early before `completion` or without `status`, and failed for
         another run without `status`, which ended as it was to and must be checked."""
-        if self.recorded.stopped() and not self.recorded.marked(f"{completion}-complete"):
+        if self.recorded.stopped() and not self.recorded.marked(self.COMPLETES[completion]):
             return self.check(
                 completion, Check.NOT_MADE, f"the run stopped before {completion} complete"
             )
@@ -486,7 +493,7 @@ class Validity:
         expected = self.recorded.manifest["corpus"]["entries"]
         if not self.recorded.backfills():
             return self.check("ingest", Check.NOT_MADE, "the run backfills nothing")
-        if unread := self.unread("ingest"):
+        if unread := self.unread(Completion.INGEST):
             return unread
         topics = self.topics() or []
         unreadable = [t for t in topics if t.get("log_error") or t.get("log_end") is None]
@@ -504,9 +511,9 @@ class Validity:
         return self.check("ingest", Check.PASSED, detail, **numbers)
 
     def index(self) -> Record:
-        if not self.recorded.waits_on_indexing() and not self.recorded.marked("index-complete"):
+        if not self.recorded.waits_on_indexing() and not self.recorded.marked(Marker.INDEX):
             return self.check("index", Check.NOT_MADE, "the run does not wait for indexing")
-        if unread := self.unread("index"):
+        if unread := self.unread(Completion.INDEX):
             return unread
         topics = self.topics() or []
         position = sum(t.get("index_position") or 0 for t in topics)
@@ -616,9 +623,9 @@ class Validity:
         ticks = self.intervals.samples
         for task in self.recorded.backfills():
             marked = {m["marker"]: m["tick"] for m in self.recorded.markers if m["task"] == task}
-            if "task-start" not in marked or not ticks:
+            if Marker.TASK_START not in marked or not ticks:
                 continue
-            start, end = marked["task-start"], marked.get("task-end", max(ticks))
+            start, end = marked[Marker.TASK_START], marked.get(Marker.TASK_END, max(ticks))
             first, last, seconds = self.intervals.span(start, end)
             cpu = (
                 Cgroups.cpu(last["clients"].get(Cgroup.COLLECTOR))
