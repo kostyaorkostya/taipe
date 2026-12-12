@@ -556,6 +556,7 @@ mod tests {
     use rustix::net::{
         AddressFamily, SocketAddrUnix, SocketFlags, SocketType, bind, connect, listen, socket_with,
     };
+    use std::sync::mpsc;
     use std::thread;
     use std::time::Duration;
 
@@ -976,8 +977,13 @@ mod tests {
             bytes: 1 << 20,
             within: Duration::from_millis(200),
         };
+        let (scraped, scrape) = mpsc::channel();
+        let scraping = socket.clone();
+        thread::spawn(move || scraped.send(Scraped::of(Some(&scraping), limits, &SystemClock)));
         assert_eq!(
-            Scraped::of(Some(&socket), limits, &SystemClock),
+            scrape
+                .recv_timeout(Duration::from_secs(20))
+                .expect("the connect waited past the deadline"),
             Scraped::Failed {
                 socket,
                 error: "no whole answer in time".into(),
