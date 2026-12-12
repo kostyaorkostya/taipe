@@ -10,6 +10,7 @@ use std::sync::Arc;
 use rustix::process::{Pid, Signal, kill_process};
 use sha2::{Digest as _, Sha256};
 use strum::VariantArray;
+use taipe_core::clock::{Clock as _, SystemClock};
 use taipe_server::Process;
 use tempfile::TempDir;
 
@@ -338,6 +339,62 @@ fn a_build_label_of_4096_bytes_is_served_whole() {
                 && line.contains(&format!("label=\"{label}\"}}"))),
         "{body}"
     );
+}
+
+/// Returns the count of the histogram samples `name` of `process` in
+/// `body`, or 0 if there is none.
+fn observations(body: &str, name: &str, process: &str) -> u64 {
+    let prefix = format!("{name}_count{{process=\"{process}\"}} ");
+    body.lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .map_or(0, |count| count.parse().unwrap())
+}
+
+#[compio::test]
+async fn a_scrape_shows_what_the_ingest_front_the_ingest_worker_and_the_indexer_did() {
+    let dir = TempDir::new().unwrap();
+    data(&dir);
+    support::register(dir.path());
+    let server = started(dir.path(), "[checkpoints]\nevery = \"10ms\"\n");
+    let line = support::prompt("u-1", "2026-01-01T00:00:00Z", "needle");
+    let mut collector = support::Collector::connect(&server).await;
+    collector
+        .append(taipe_core::log::Head::empty(0), &line)
+        .await;
+    collector.finish().await;
+
+    let counted = [
+        "taipe_ingest_requests_total{process=\"ingest-front\"} 1".to_owned(),
+        "taipe_ingest_appends_total{process=\"ingest-worker\"} 1".to_owned(),
+        "taipe_ingest_entries_total{process=\"ingest-worker\"} 1".to_owned(),
+        format!(
+            "taipe_ingest_line_bytes_total{{process=\"ingest-worker\"}} {}",
+            line.len()
+        ),
+        "taipe_index_entries_total{process=\"indexer\"} 1".to_owned(),
+        "taipe_index_docs_total{process=\"indexer\"} 1".to_owned(),
+    ];
+    let checkpoints = "taipe_storage_checkpoint_duration_seconds";
+    let deadline = SystemClock.now() + WITHIN;
+    let body = loop {
+        let body = scrape(dir.path());
+        if counted.iter().all(|line| has(&body, line))
+            && observations(&body, checkpoints, "ingest-worker") > 0
+            && observations(&body, checkpoints, "indexer") > 0
+        {
+            break body;
+        }
+        assert!(SystemClock.now() < deadline, "{body}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert!(
+        has(
+            &body,
+            "taipe_ingest_commit_duration_seconds_count{process=\"ingest-worker\"} 1"
+        ),
+        "{body}"
+    );
+    stop_and_wait(server);
 }
 
 #[test]
