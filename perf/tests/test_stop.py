@@ -287,7 +287,7 @@ def test_the_same_signal_twice_while_a_scrape_waits_stops_the_run_at_once(
         os.close(said.write)
     fifos.reached("scrape")
     harness.process.send_signal(signum)
-    said.wait_for(b"a second interrupt kills")
+    said.wait_for(b"a second interrupt kills", wait=2)
     harness.process.send_signal(signum)
     fifos.go("scrape")
     code, _ = harness.finish()
