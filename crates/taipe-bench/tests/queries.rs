@@ -660,3 +660,48 @@ fn a_set_query_searches_with_its_limit() {
         }
     );
 }
+
+#[test]
+fn reading_a_query_set_names_the_file_and_what_is_wrong_with_it() {
+    let dir = TempDir::new().unwrap();
+    let missing = dir.path().join("missing.jsonl");
+    let failed = QuerySet::searches(&missing).unwrap_err();
+    assert_eq!(failed.kind(), std::io::ErrorKind::NotFound, "{failed}");
+    assert!(
+        failed
+            .to_string()
+            .starts_with(&format!("{}: ", missing.display())),
+        "{failed}"
+    );
+
+    let line = |order: &str| {
+        format!(
+            r#"{{"id":1,"terms":["abc"],"exclude":[],"order":{order},"limit":20,"tags":[],"hits":0,"candidates":0}}"#
+        )
+        .into_bytes()
+    };
+    let file = dir.path().join("queries.jsonl");
+    fs::write(&file, [line(r#""newest""#), b"\n".to_vec()].concat()).unwrap();
+    assert_eq!(QuerySet::searches(&file).unwrap().len(), 1);
+    for (second, said) in [
+        (
+            line("1"),
+            "line 2: invalid type: integer `1`, expected a string",
+        ),
+        (vec![0xff], "stream did not contain valid UTF-8"),
+    ] {
+        fs::write(
+            &file,
+            [line(r#""newest""#), b"\n".to_vec(), second, b"\n".to_vec()].concat(),
+        )
+        .unwrap();
+        let failed = QuerySet::searches(&file).unwrap_err();
+        assert_eq!(failed.kind(), std::io::ErrorKind::InvalidData, "{failed}");
+        let failed = failed.to_string();
+        assert!(
+            failed.starts_with(&format!("{}: ", file.display())),
+            "{failed}"
+        );
+        assert!(failed.contains(said), "{said}: {failed}");
+    }
+}
