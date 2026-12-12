@@ -1,6 +1,9 @@
 import os
+import select
 import signal
+import sqlite3
 import subprocess
+import threading
 
 import pytest
 
@@ -33,6 +36,35 @@ def test_a_second_signal_while_the_processes_run_stops_at_once_and_a_third_only_
                 interrupt()
             interrupt()
         assert Interrupted.received == 3
+
+
+def test_two_signals_during_one_long_c_call_are_two() -> None:
+    database = sqlite3.connect(":memory:")
+    inside = threading.Event()
+
+    def progress() -> int:
+        database.set_progress_handler(None, 0)
+        inside.set()
+        return 0
+
+    def send() -> None:
+        assert inside.wait(60)
+        interrupt()
+        assert select.select([Interrupted.wakeup], [], [], 60)[0]
+        interrupt()
+
+    database.set_progress_handler(progress, 1000)
+    sender = threading.Thread(target=send)
+    sender.start()
+    try:
+        with Interrupted.held(), Interrupted.killing(), pytest.raises(StoppedAtOnce):
+            database.execute(
+                "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 3000000)"
+                " SELECT sum(x) FROM n"
+            ).fetchone()
+    finally:
+        sender.join(60)
+        database.close()
 
 
 def test_a_first_signal_while_the_run_stops_in_order_only_counts() -> None:

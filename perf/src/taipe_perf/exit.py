@@ -49,8 +49,9 @@ class StoppedAtOnce(Exception):
 class Interrupted(Exception):
     """A stop signal arrived while the run went on.
 
-    While `held`, each stop signal is counted as it arrives, so that two are never merged into
-    one. The first raises `Interrupted` only in a `waiting` region, or as one begins when it
+    While `held`, each stop signal is counted as it arrives, by the byte CPython's own handler
+    writes for it to the wakeup descriptor: CPython runs the Python handler once for two of the
+    same signal that arrive while the Python code is in one C call. The first raises `Interrupted` only in a `waiting` region, or as one begins when it
     arrived before; once the run stops in order, in `stopping`, it only counts. A second raises
     `StoppedAtOnce` while the run's processes run, in `killing`, as soon as the Python code
     under way gets back from a system call or a SQLite statement; before they run and once they
@@ -64,19 +65,21 @@ class Interrupted(Exception):
     raising = False
     in_order = False
     killable = False
+    wakeup = -1
 
     @classmethod
     @contextmanager
     def held(cls) -> Iterator[None]:
         def interrupt(signum: int, frame: FrameType | None) -> None:
-            cls.received += 1
-            if cls.received == 1:
+            before = cls.received
+            cls.received += cls.woken()
+            if before == 0 < cls.received:
                 cls.tell(b"stopping; a second interrupt kills the run's processes at once")
-            if cls.received == 2 and cls.killable:
+            if before < 2 <= cls.received and cls.killable:
                 cls.killable = False
                 cls.tell(b"stopping at once")
                 raise StoppedAtOnce
-            if cls.received == 1 and cls.raising and not cls.in_order:
+            if before == 0 < cls.received and cls.raising and not cls.in_order:
                 raise cls
 
         cls.received = 0
@@ -85,6 +88,10 @@ class Interrupted(Exception):
             signum for signum in cls.SIGNALS if signal.getsignal(signum) is not signal.SIG_IGN
         )
         mask = signal.pthread_sigmask(signal.SIG_BLOCK, cls.stops)
+        cls.wakeup, wakeup = os.pipe()
+        os.set_blocking(cls.wakeup, False)
+        os.set_blocking(wakeup, False)
+        woken = signal.set_wakeup_fd(wakeup, warn_on_full_buffer=False)
         handlers = {}
         try:
             handlers = {signum: signal.signal(signum, interrupt) for signum in cls.stops}
@@ -99,6 +106,9 @@ class Interrupted(Exception):
                     signal.signal(signum, handler)
                 signal.pthread_sigmask(signal.SIG_SETMASK, mask)
                 cls.stops = ()
+            signal.set_wakeup_fd(woken)
+            os.close(wakeup)
+            os.close(cls.wakeup)
 
     @classmethod
     @contextmanager
@@ -141,6 +151,15 @@ class Interrupted(Exception):
             yield
         finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+    @classmethod
+    def woken(cls) -> int:
+        """Returns how many stop signals arrived since it last read the wakeup descriptor."""
+        count = 0
+        with contextlib.suppress(BlockingIOError):
+            while chunk := os.read(cls.wakeup, 256):
+                count += sum(signum in cls.stops for signum in chunk)
+        return count
 
     @staticmethod
     def tell(message: bytes) -> None:
