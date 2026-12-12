@@ -82,7 +82,7 @@ class Server:
     def pump(self, stderr: IO[bytes], reports: Path) -> None:
         with open(reports, "ab") as out:
             for line in stderr:
-                report = parse(line)
+                report = Server.parse(line)
                 out.write(json.dumps(report).encode() + b"\n")
                 out.flush()
                 self.last = report
@@ -102,7 +102,7 @@ class Server:
             raise RunFailed("the server did not start in time") from None
         if report is None:
             code = self.process.wait()
-            said = f": {message(self.last)}" if self.last else ""
+            said = f": {Server.message(self.last)}" if self.last else ""
             raise RunFailed(f"the server exited with {code} as it started{said}")
         return report
 
@@ -136,21 +136,21 @@ class Server:
             self.pumping.join(self.STOP_WAIT)
         return code
 
+    @staticmethod
+    def parse(line: bytes) -> Report:
+        """Returns a line of the server's standard error as a report; a line that is not a JSON
+        object, as a process writes when it fails before reading its configuration, as its `text`."""
+        text = line.decode(errors="replace").rstrip("\n")
+        try:
+            report = json.loads(text)
+        except ValueError:
+            return {"text": text}
+        return report if isinstance(report, dict) else {"text": text}
 
-def parse(line: bytes) -> Report:
-    """Returns a line of the server's standard error as a report; a line that is not a JSON
-    object, as a process writes when it fails before reading its configuration, as its `text`."""
-    text = line.decode(errors="replace").rstrip("\n")
-    try:
-        report = json.loads(text)
-    except ValueError:
-        return {"text": text}
-    return report if isinstance(report, dict) else {"text": text}
-
-
-def message(report: Report) -> str:
-    fields = report.get("fields", {})
-    if "message" not in fields:
-        return report.get("text", json.dumps(report))
-    error = fields.get("error")
-    return f"{fields['message']}: {error}" if error else fields["message"]
+    @staticmethod
+    def message(report: Report) -> str:
+        fields = report.get("fields", {})
+        if "message" not in fields:
+            return report.get("text", json.dumps(report))
+        error = fields.get("error")
+        return f"{fields['message']}: {error}" if error else fields["message"]

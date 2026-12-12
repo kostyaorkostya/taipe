@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 from taipe_perf.exit import Exit, Failure, Interrupted
-from taipe_perf.run import Given, Run, say
+from taipe_perf.run import Given, Run
 from taipe_perf.rundir import State
 
 
@@ -60,25 +60,25 @@ def run(given: Given) -> int:
     try:
         prepared = Run.prepare(given, os.urandom)
     except Failure as error:
-        say(str(error))
+        Run.say(str(error))
         return error.exit
     except Interrupted:
-        say("stopped early")
+        Run.say("stopped early")
         return Exit.STOPPED
     try:
         try:
             state = prepared.carry_out()
         except Failure as error:
             prepared.run_dir.write_state(State.FAILED, error=str(error))
-            say(str(error))
+            Run.say(str(error))
             return error.exit
         prepared.run_dir.write_state(state)
     finally:
         prepared.run_dir.release()
     if state is State.STOPPED_EARLY:
-        say("stopped early")
+        Run.say("stopped early")
         return Exit.STOPPED
-    say(f"completed: {prepared.run_dir.path}")
+    Run.say(f"completed: {prepared.run_dir.path}")
     return Exit.VALID
 
 

@@ -46,22 +46,22 @@ class Scenario:
 
     @classmethod
     def parse(cls, table: Table, path: Path, sha256: str) -> Self:
-        known(table, cls.SECTIONS, "")
-        server = section(table, "server")
-        known(server, cls.SERVER, "server.")
-        corpus = section(table, "corpus")
-        known(corpus, cls.CORPUS, "corpus.")
-        run = section(table, "run")
-        known(run, cls.RUN, "run.")
+        Scenario.known(table, cls.SECTIONS, "")
+        server = Scenario.section(table, "server")
+        Scenario.known(server, cls.SERVER, "server.")
+        corpus = Scenario.section(table, "corpus")
+        Scenario.known(corpus, cls.CORPUS, "corpus.")
+        run = Scenario.section(table, "run")
+        Scenario.known(run, cls.RUN, "run.")
         if "path" not in corpus:
             raise UsageError("corpus.path is required")
-        limits = resources(section(server, "resources", "server."))
-        config = section(server, "config", "server.")
+        limits = Scenario.resources(Scenario.section(server, "resources", "server."))
+        config = Scenario.section(server, "config", "server.")
         tables = [(tuple(name.split(".")), value) for name, value in config.items()]
         if limits:
             tables.append((("resources",), limits))
         settings = ServerConfig.settings(tables)
-        corpus_path = beside(path, string(corpus["path"], "corpus.path"))
+        corpus_path = Scenario.beside(path, Scenario.string(corpus["path"], "corpus.path"))
         if "data" not in run:
             raise UsageError(
                 "run.data is required: the place, on the disk to measure, to make the data directory in"
@@ -72,50 +72,52 @@ class Scenario:
             table=table,
             settings=settings,
             corpus=corpus_path,
-            data=beside(path, string(run["data"], "run.data")),
+            data=Scenario.beside(path, Scenario.string(run["data"], "run.data")),
         )
 
     def to_json(self) -> dict[str, Any]:
         return {"path": str(self.path), "sha256": self.sha256, "table": self.table}
 
+    @staticmethod
+    def known(table: Table, keys: frozenset[str], prefix: str) -> None:
+        for key in table:
+            if key not in keys:
+                raise UsageError(f"unknown key {prefix}{key}")
 
-def known(table: Table, keys: frozenset[str], prefix: str) -> None:
-    for key in table:
-        if key not in keys:
-            raise UsageError(f"unknown key {prefix}{key}")
+    @staticmethod
+    def section(table: Table, name: str, prefix: str = "") -> Table:
+        value = table.get(name, {})
+        if not isinstance(value, dict):
+            raise UsageError(f"{prefix}{name} is a table")
+        return value
 
+    @staticmethod
+    def string(value: Any, key: str) -> str:
+        if not isinstance(value, str) or not value:
+            raise UsageError(f"{key} is a non-empty string")
+        return value
 
-def section(table: Table, name: str, prefix: str = "") -> Table:
-    value = table.get(name, {})
-    if not isinstance(value, dict):
-        raise UsageError(f"{prefix}{name} is a table")
-    return value
+    @staticmethod
+    def beside(scenario: Path, path: str) -> Path:
+        return (scenario.parent / Path(path).expanduser()).resolve()
 
-
-def string(value: Any, key: str) -> str:
-    if not isinstance(value, str) or not value:
-        raise UsageError(f"{key} is a non-empty string")
-    return value
-
-
-def beside(scenario: Path, path: str) -> Path:
-    return (scenario.parent / Path(path).expanduser()).resolve()
-
-
-def resources(table: Table) -> Table:
-    """Returns `server.resources` with each memory limit in bytes, the form the server reads."""
-    converted: Table = {}
-    for key, value in table.items():
-        if key == "memory":
-            converted[key] = size(value, "server.resources.memory")
-        elif isinstance(value, dict):
-            converted[key] = {
-                name: size(limit, f"server.resources.{key}.memory") if name == "memory" else limit
-                for name, limit in value.items()
-            }
-        else:
-            converted[key] = value
-    return converted
+    @staticmethod
+    def resources(table: Table) -> Table:
+        """Returns `server.resources` with each memory limit in bytes, the form the server reads."""
+        converted: Table = {}
+        for key, value in table.items():
+            if key == "memory":
+                converted[key] = size(value, "server.resources.memory")
+            elif isinstance(value, dict):
+                converted[key] = {
+                    name: size(limit, f"server.resources.{key}.memory")
+                    if name == "memory"
+                    else limit
+                    for name, limit in value.items()
+                }
+            else:
+                converted[key] = value
+        return converted
 
 
 UNITS = {

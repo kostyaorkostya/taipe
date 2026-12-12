@@ -31,10 +31,6 @@ class Given:
     keep_data: bool
 
 
-def say(message: str) -> None:
-    print(f"taipe-perf: {message}", file=sys.stderr, flush=True)
-
-
 @dataclass(frozen=True)
 class Run:
     """A run, its inputs checked and its run directory and data directory made."""
@@ -103,7 +99,7 @@ class Run:
                 raise Unusable(
                     f"cannot make a data directory in {root}: {error.strerror}"
                 ) from error
-            write_secret(places.key, random(cls.KEY_BYTES))
+            Run.write_secret(places.key, random(cls.KEY_BYTES))
             run_dir.file(RunDirectory.CONFIG).write_text(ServerConfig.render(config))
             with Interrupted.waiting():
                 Server.check(binaries.server.path, run_dir.file(RunDirectory.CONFIG))
@@ -143,7 +139,7 @@ class Run:
             state = self.serve()
         except BaseException:
             if cleanup := self.clean_up():
-                say(str(cleanup))
+                Run.say(str(cleanup))
             raise
         if cleanup := self.clean_up():
             raise cleanup
@@ -163,7 +159,7 @@ class Run:
 
     def serve(self) -> State:
         self.run_dir.write_state(State.RUNNING)
-        say(
+        Run.say(
             f"expected to write: the server's databases, without entries, under {self.data}"
             + ("" if self.keep_data else ", removed after the run")
         )
@@ -195,7 +191,7 @@ class Run:
             raise failure
         if code != 0:
             raise RunFailed(f"the server stopped with {code}")
-        say(f"the data directory holds {disk_use(self.places.data)} bytes")
+        Run.say(f"the data directory holds {Run.disk_use(self.places.data)} bytes")
         if interrupted or Interrupted.pending():
             return State.STOPPED_EARLY
         return State.COMPLETED
@@ -205,29 +201,33 @@ class Run:
         one that reads and searches it, keeping their credentials in the data directory."""
         server.admin("topic", "create", self.TOPIC)
         collector = server.admin("identity", "issue", self.COLLECTOR, "--write", self.TOPIC)
-        write_secret(self.credential(self.COLLECTOR), dump(collector))
+        Run.write_secret(self.credential(self.COLLECTOR), Run.dump(collector))
         driver = server.admin(
             "identity", "issue", self.DRIVER, "--allow", f"{self.TOPIC}=read,search"
         )
-        write_secret(self.credential(self.DRIVER), dump(driver))
+        Run.write_secret(self.credential(self.DRIVER), Run.dump(driver))
 
     def credential(self, identity: str) -> Path:
         return self.data / f"{identity}.credential"
 
+    @staticmethod
+    def say(message: str) -> None:
+        print(f"taipe-perf: {message}", file=sys.stderr, flush=True)
 
-def dump(value: Any) -> bytes:
-    return json.dumps(value).encode()
+    @staticmethod
+    def disk_use(path: Path) -> int:
+        """Returns the bytes the files under `path` take on disk."""
+        total = 0
+        for directory, _, files in os.walk(path):
+            for name in files:
+                total += os.lstat(os.path.join(directory, name)).st_blocks * 512
+        return total
 
+    @staticmethod
+    def write_secret(path: Path, content: bytes) -> None:
+        with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
+            out.write(content)
 
-def write_secret(path: Path, content: bytes) -> None:
-    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
-        out.write(content)
-
-
-def disk_use(path: Path) -> int:
-    """Returns the bytes the files under `path` take on disk."""
-    total = 0
-    for directory, _, files in os.walk(path):
-        for name in files:
-            total += os.lstat(os.path.join(directory, name)).st_blocks * 512
-    return total
+    @staticmethod
+    def dump(value: Any) -> bytes:
+        return json.dumps(value).encode()

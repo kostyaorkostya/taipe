@@ -44,15 +44,15 @@ class ServerConfig:
         """
         settings: Settings = {}
         for key, value in tables:
-            flatten(key, value, settings)
+            ServerConfig.flatten(key, value, settings)
         for key, value in settings.items():
             toml_value(value)
             if any(key[: len(owned)] == owned[: len(key)] for owned in cls.OWNED):
-                raise UsageError(f"server: {dotted(key)} is the perf harness's to set")
+                raise UsageError(f"server: {ServerConfig.dotted(key)} is the perf harness's to set")
         keys = sorted(settings)
         for shorter, longer in itertools.pairwise(keys):
             if longer[: len(shorter)] == shorter:
-                raise UsageError(f"server: {dotted(shorter)} is set twice")
+                raise UsageError(f"server: {ServerConfig.dotted(shorter)} is set twice")
         return settings
 
     @staticmethod
@@ -86,25 +86,25 @@ class ServerConfig:
     def render(table: Table) -> str:
         """Returns `table` as TOML, a line for each value under its dotted key."""
         leaves: Settings = {}
-        flatten((), table, leaves)
+        ServerConfig.flatten((), table, leaves)
         return "".join(
             f"{'.'.join(map(toml_key, key))} = {toml_value(value)}\n"
             for key, value in leaves.items()
         )
 
+    @staticmethod
+    def dotted(key: Key) -> str:
+        return ".".join(key)
 
-def dotted(key: Key) -> str:
-    return ".".join(key)
-
-
-def flatten(prefix: Key, value: Any, into: Settings) -> None:
-    if isinstance(value, dict) and value:
-        for name, inner in value.items():
-            flatten((*prefix, name), inner, into)
-        return
-    if prefix in into:
-        raise UsageError(f"server: {dotted(prefix)} is set twice")
-    into[prefix] = value
+    @staticmethod
+    def flatten(prefix: Key, value: Any, into: Settings) -> None:
+        if isinstance(value, dict) and value:
+            for name, inner in value.items():
+                ServerConfig.flatten((*prefix, name), inner, into)
+            return
+        if prefix in into:
+            raise UsageError(f"server: {ServerConfig.dotted(prefix)} is set twice")
+        into[prefix] = value
 
 
 BARE = re.compile(r"[A-Za-z0-9_-]+")

@@ -10,7 +10,7 @@ from taipe_perf.cgroup import Cgroup
 from taipe_perf.config import Places, ServerConfig
 from taipe_perf.corpus import Corpus
 from taipe_perf.exit import Unusable, UsageError
-from taipe_perf.machine import Machine, Mount, cpu_model, mem_total
+from taipe_perf.machine import Machine, Mount
 from taipe_perf.run import Run
 from taipe_perf.rundir import RunDirectory, State
 from taipe_perf.scenario import Scenario
@@ -67,10 +67,12 @@ def test_a_corpus_is_read_from_its_manifest(tmp_path: Path) -> None:
 
 
 def test_the_machine_is_read_from_proc() -> None:
-    assert cpu_model("processor\t: 0\nmodel name\t: Some CPU @ 3GHz\n") == "Some CPU @ 3GHz"
-    assert cpu_model("processor\t: 0\nCPU part\t: 0xd08\n") is None
-    assert mem_total("MemTotal:       16382064 kB\nMemFree: 1 kB\n") == 16382064 * 1024
-    assert mem_total("") is None
+    assert (
+        Machine.model_name("processor\t: 0\nmodel name\t: Some CPU @ 3GHz\n") == "Some CPU @ 3GHz"
+    )
+    assert Machine.model_name("processor\t: 0\nCPU part\t: 0xd08\n") is None
+    assert Machine.mem_total("MemTotal:       16382064 kB\nMemFree: 1 kB\n") == 16382064 * 1024
+    assert Machine.mem_total("") is None
 
 
 MOUNTINFO = """\
