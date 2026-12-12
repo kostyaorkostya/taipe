@@ -1,0 +1,1023 @@
+import itertools
+import json
+from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path
+from typing import Any, ClassVar, Self
+
+from taipe_perf.cgroup import Cgroup
+from taipe_perf.exit import Exit, UsageError
+from taipe_perf.metrics import Metrics, Scrape
+from taipe_perf.rundir import RunDirectory, State
+
+type Number = dict[str, Any]
+type Record = dict[str, Any]
+
+
+class NumberClass(StrEnum):
+    """What a number of `report.json` depends on: the corpus, the queries and the code alone; the
+    resources the run took; or how fast it went."""
+
+    DETERMINISTIC = "deterministic"
+    RESOURCE = "resource"
+    TIMING = "timing"
+
+    def of(self, value: float | None, unit: str) -> Number | None:
+        """Returns `value` as a number of the report, with its unit and this class, or `None`
+        for no value."""
+        if value is None:
+            return None
+        return {"value": value, "unit": unit, "class": self.value}
+
+
+DETERMINISTIC = NumberClass.DETERMINISTIC
+RESOURCE = NumberClass.RESOURCE
+TIMING = NumberClass.TIMING
+
+
+class Check(StrEnum):
+    PASSED = "passed"
+    FAILED = "failed"
+    NOT_MADE = "not_made"
+
+
+@dataclass(frozen=True)
+class Recorded:
+    """What a run directory holds, as the report reads it. A last line of a series that does not
+    parse, as a perf harness killed while it wrote it leaves, is left out."""
+
+    path: Path
+    manifest: Record
+    state: Record
+    markers: list[Record]
+    samples: list[Record]
+    after_stop: Record | None
+    scrapes: dict[int, Metrics | None]
+    server_reports: list[Record] | None
+    collector_reports: list[Record] | None
+    status: list[Record] | None
+
+    @classmethod
+    def read(cls, path: Path) -> Self:
+        """Reads the run directory at `path`.
+
+        Raises `UsageError` for a directory without a manifest, or one whose run is still
+        running.
+        """
+        try:
+            manifest = json.loads((path / RunDirectory.MANIFEST).read_text())
+        except (OSError, ValueError) as error:
+            raise UsageError(f"{path} is not a run directory: {error}") from error
+        state = RunDirectory.state_of(path)
+        if state["state"] == State.RUNNING:
+            raise UsageError(f"the run in {path} is still running")
+        samples = cls.series(path / RunDirectory.SAMPLES) or []
+        return cls(
+            path=path,
+            manifest=manifest,
+            state=state,
+            markers=cls.series(path / RunDirectory.MARKERS) or [],
+            samples=[s for s in samples if not s.get("after_stop")],
+            after_stop=next((s for s in samples if s.get("after_stop")), None),
+            scrapes={
+                scrape["tick"]: scrape.get("metrics")
+                for scrape in cls.series(path / RunDirectory.METRICS) or []
+            },
+            server_reports=cls.series(path / RunDirectory.SERVER_REPORTS),
+            collector_reports=cls.series(path / RunDirectory.COLLECTOR_REPORTS),
+            status=cls.series(path / RunDirectory.STATUS),
+        )
+
+    @staticmethod
+    def series(path: Path) -> list[Record] | None:
+        """Returns the records of the series at `path`, or `None` when it was not written."""
+        try:
+            lines = path.read_bytes().splitlines()
+        except FileNotFoundError:
+            return None
+        records = []
+        for number, line in enumerate(lines, 1):
+            try:
+                records.append(json.loads(line))
+            except ValueError:
+                if number < len(lines):
+                    raise
+        return records
+
+    def tasks(self) -> list[Record]:
+        return self.manifest["scenario"]["table"].get("task", [])
+
+    def backfills(self) -> list[str]:
+        return [task["name"] for task in self.tasks() if task.get("kind") == "collector"]
+
+    def waits_on_indexing(self) -> bool:
+        """Tells whether the scenario has the run stop at index complete."""
+        return self.manifest["scenario"]["table"].get("run", {}).get("stop_after") == "index"
+
+    def marked(self, marker: str) -> bool:
+        return any(m["marker"] == marker for m in self.markers)
+
+    def stopped(self) -> bool:
+        return self.state["state"] in (State.STOPPED_EARLY, State.CUT_OFF)
+
+    def at_marker(self) -> Record | None:
+        """Returns the marker the run stopped at: its interrupt, or else its last marker."""
+        stops = [m for m in self.markers if m["marker"] == "interrupt"] or self.markers
+        if not stops:
+            return None
+        return {key: stops[-1][key] for key in ("seq", "marker", "task", "tick")}
+
+    def last_scrape(self) -> Metrics | None:
+        scraped = [tick for tick, metrics in self.scrapes.items() if metrics is not None]
+        return self.scrapes[max(scraped)] if scraped else None
+
+
+class Database:
+    """Names a file of the data directory by its tree and its own name, such as `logs/log.db`,
+    so that the files of every topic add up and no topic is named."""
+
+    @staticmethod
+    def of(tree: str, path: str) -> str:
+        return f"{tree}/{Path(path).name}"
+
+    @classmethod
+    def sizes(cls, data: dict[str, dict[str, int]]) -> dict[str, Number]:
+        sizes: dict[str, int] = {}
+        for tree, files in data.items():
+            for path, size in files.items():
+                name = cls.of(tree, path)
+                sizes[name] = sizes.get(name, 0) + size
+        return {name: RESOURCE.of(size, "bytes") for name, size in sorted(sizes.items())}
+
+    @classmethod
+    def tables(cls, tables: dict[str, dict[str, dict[str, int]]]) -> dict[str, dict[str, Number]]:
+        totals: dict[str, dict[str, int]] = {}
+        for tree, databases in tables.items():
+            for path, sizes in databases.items():
+                into = totals.setdefault(cls.of(tree, path), {})
+                for table, size in sizes.items():
+                    into[table] = into.get(table, 0) + size
+        return {
+            name: {table: RESOURCE.of(size, "bytes") for table, size in sorted(sizes.items())}
+            for name, sizes in sorted(totals.items())
+        }
+
+
+class Cgroups:
+    """Differences and highs of what samples read of a cgroup."""
+
+    STALLS = ("cpu", "memory", "io")
+
+    @staticmethod
+    def cpu(reading: Record | None) -> int:
+        return (reading or {}).get("cpu", {}).get("usage_usec", 0)
+
+    @staticmethod
+    def stall(reading: Record | None, kind: str) -> int:
+        return (reading or {}).get("pressure", {}).get(kind, {}).get("some", 0)
+
+    @staticmethod
+    def events(reading: Record | None) -> dict[str, int]:
+        return (reading or {}).get("memory_events", {})
+
+    @classmethod
+    def process(
+        cls, start: Record | None, end: Record, within: list[Record | None], seconds: float
+    ) -> Record:
+        """Returns a process's numbers over an interval: from the readings of its cgroup at the
+        interval's start and end, and its highest memory among the readings `within` it."""
+        cpu = (cls.cpu(end) - cls.cpu(start)) / 1e6
+        memory = [reading.get("memory", {}) for reading in within if reading]
+        before = cls.events(start)
+        return {
+            "cpu_seconds": RESOURCE.of(cpu, "seconds"),
+            "cores": RESOURCE.of(cpu / seconds if seconds else None, "cores"),
+            "anon_bytes_max": RESOURCE.of(
+                max((m.get("anon", 0) for m in memory), default=0), "bytes"
+            ),
+            "kernel_bytes_max": RESOURCE.of(
+                max((m.get("kernel", 0) for m in memory), default=0), "bytes"
+            ),
+            "stall_seconds": {
+                kind: RESOURCE.of((cls.stall(end, kind) - cls.stall(start, kind)) / 1e6, "seconds")
+                for kind in cls.STALLS
+            },
+            "memory_events": {
+                name: RESOURCE.of(count - before.get(name, 0), "events")
+                for name, count in cls.events(end).items()
+            },
+        }
+
+
+class Intervals:
+    """The intervals of a run: between each two ticks that hold a marker, and from the run's
+    first sample and to its last where no marker is there. The last interval of a run that did
+    not complete is partial."""
+
+    def __init__(self, recorded: Recorded) -> None:
+        self.recorded = recorded
+        self.samples = {sample["tick"]: sample for sample in recorded.samples}
+        cpus = recorded.manifest["config"].get("resources", {}).get("cpus")
+        self.cpus = float(cpus) if cpus is not None else None
+
+    def bounds(self) -> list[int]:
+        if not self.samples:
+            return []
+        ticks = {min(self.samples), max(self.samples), *(m["tick"] for m in self.recorded.markers)}
+        return sorted(tick for tick in ticks if tick in self.samples)
+
+    def all(self) -> list[Record]:
+        bounds = self.bounds()
+        intervals = [self.interval(start, end) for start, end in itertools.pairwise(bounds)]
+        if intervals and self.recorded.state["state"] != State.COMPLETED:
+            intervals[-1]["partial"] = True
+        return intervals
+
+    def bound(self, tick: int) -> Record:
+        return {
+            "tick": tick,
+            "time": TIMING.of(self.samples[tick]["time"], "seconds"),
+            "markers": [
+                {"marker": m["marker"], "task": m["task"]}
+                for m in self.recorded.markers
+                if m["tick"] == tick
+            ],
+        }
+
+    def interval(self, start: int, end: int) -> Record:
+        first, last = self.samples[start], self.samples[end]
+        seconds = last["time"] - first["time"]
+        within = [self.samples[tick] for tick in sorted(self.samples) if start <= tick <= end]
+        processes = {
+            name: Cgroups.process(
+                first["processes"].get(name),
+                reading,
+                [sample["processes"].get(name) for sample in within],
+                seconds,
+            )
+            for name, reading in sorted(last["processes"].items())
+        }
+        clients = {
+            name: Cgroups.process(
+                first["clients"].get(name),
+                reading,
+                [sample["clients"].get(name) for sample in within],
+                seconds,
+            )
+            for name, reading in sorted(last["clients"].items())
+        }
+        used = sum(process["cpu_seconds"]["value"] for process in processes.values())
+        for process in processes.values():
+            share = process["cpu_seconds"]["value"] / used if used else None
+            process["cpu_share"] = RESOURCE.of(share, "ratio")
+        return {
+            "from": self.bound(start),
+            "to": self.bound(end),
+            "partial": False,
+            "seconds": TIMING.of(seconds, "seconds"),
+            "tasks": sorted({task for sample in within[1:] for task in sample["tasks"]}),
+            "processes": processes,
+            "clients": clients,
+            "server": self.server(start, end, seconds, within),
+            "pointers": self.pointers(processes),
+        }
+
+    def server(self, start: int, end: int, seconds: float, within: list[Record]) -> Record:
+        first, last = self.samples[start]["server"], self.samples[end]["server"]
+        cpu = (Cgroups.cpu(last) - Cgroups.cpu(first)) / 1e6
+        cores = cpu / seconds if seconds else None
+        throttled = last.get("cpu", {})
+        peaks = [s["server"].get("memory", {}).get("peak") for s in within if s["tick"] > start]
+        peaks = [peak for peak in peaks if peak is not None]
+        reset = [m["peak_reset"] for m in self.recorded.markers if m["tick"] == start]
+        written = self.device(first, last, "wbytes")
+        ingest = self.counted(start, end, seconds, "ingest")
+        line_bytes = ingest["line_bytes"]["value"] if ingest else None
+        return {
+            "cpu_seconds": RESOURCE.of(cpu, "seconds"),
+            "cores": RESOURCE.of(cores, "cores"),
+            "cpus_limit": RESOURCE.of(self.cpus, "cores"),
+            "of_limit": RESOURCE.of(
+                cores / self.cpus if cores is not None and self.cpus else None, "ratio"
+            ),
+            "throttled_periods": RESOURCE.of(
+                throttled.get("nr_throttled", 0) - first.get("cpu", {}).get("nr_throttled", 0),
+                "periods",
+            ),
+            "throttled_seconds": RESOURCE.of(
+                (throttled.get("throttled_usec", 0) - first.get("cpu", {}).get("throttled_usec", 0))
+                / 1e6,
+                "seconds",
+            ),
+            "peak_memory_bytes": RESOURCE.of(max(peaks, default=None), "bytes"),
+            "peak_within_interval": all(reset) if reset else start == min(self.samples),
+            "file_cache_bytes_max": RESOURCE.of(
+                max((s["server"].get("memory", {}).get("file", 0) for s in within), default=0),
+                "bytes",
+            ),
+            "stall_seconds": {
+                kind: RESOURCE.of(
+                    (Cgroups.stall(last, kind) - Cgroups.stall(first, kind)) / 1e6, "seconds"
+                )
+                for kind in Cgroups.STALLS
+            },
+            "ingest": ingest,
+            "index": self.counted(start, end, seconds, "index"),
+            "device_bytes_written": RESOURCE.of(written, "bytes"),
+            "device_bytes_read": RESOURCE.of(self.device(first, last, "rbytes"), "bytes"),
+            "write_amplification": RESOURCE.of(
+                written / line_bytes if written is not None and line_bytes else None, "ratio"
+            ),
+            "file_bytes": Database.sizes(self.samples[end].get("data", {})),
+        }
+
+    @staticmethod
+    def device(first: Record, last: Record, field: str) -> int | None:
+        if "io" not in last:
+            return None
+
+        def total(reading: Record) -> int:
+            return sum(device.get(field, 0) for device in reading.get("io", {}).values())
+
+        return total(last) - total(first)
+
+    COUNTERS: ClassVar[dict[str, tuple[tuple[str, str, str], ...]]] = {
+        "ingest": (
+            ("entries", "taipe_ingest_entries_total", "entries"),
+            ("line_bytes", "taipe_ingest_line_bytes_total", "bytes"),
+        ),
+        "index": (
+            ("entries", "taipe_index_entries_total", "entries"),
+            ("line_bytes", "taipe_index_line_bytes_total", "bytes"),
+            ("docs", "taipe_index_docs_total", "docs"),
+            ("doc_text_bytes", "taipe_index_doc_text_bytes_total", "bytes"),
+        ),
+    }
+
+    def counted(self, start: int, end: int, seconds: float, part: str) -> Record | None:
+        """Returns what the ingest worker or the indexer counted over an interval, and its rate,
+        from the scrapes at its start and end; `None` when one of them failed."""
+        first, last = self.recorded.scrapes.get(start), self.recorded.scrapes.get(end)
+        if first is None or last is None:
+            return None
+        counted: Record = {}
+        for name, metric, unit in self.COUNTERS[part]:
+            count = Scrape.total(last, metric) - Scrape.total(first, metric)
+            counted[name] = TIMING.of(count, unit)
+            counted[f"{name}_per_second"] = TIMING.of(
+                count / seconds if seconds else None, f"{unit}/second"
+            )
+        return counted
+
+    @staticmethod
+    def pointers(processes: dict[str, Record]) -> Record:
+        """Returns the process with the largest share of the CPU and the one stalled longest, or
+        `None` for one where every process reads zero."""
+
+        def top(score: dict[str, float]) -> str | None:
+            name = max(score, key=lambda name: score[name], default=None)
+            return name if name is not None and score[name] > 0 else None
+
+        return {
+            "cpu_share": top({n: p["cpu_seconds"]["value"] for n, p in processes.items()}),
+            "stall": top(
+                {
+                    n: sum(stall["value"] for stall in p["stall_seconds"].values())
+                    for n, p in processes.items()
+                }
+            ),
+        }
+
+    def span(self, start: int, end: int) -> tuple[Record, Record, float]:
+        first, last = self.samples[start], self.samples[end]
+        return first, last, last["time"] - first["time"]
+
+
+class Validity:
+    """The checks a run must pass to have measured anything, and what it states beside them."""
+
+    SKIPPED = "skipping the entry, which failed the indexer twice"
+    COLLECTOR_PACE = 0.9
+    ERROR = "ERROR"
+
+    def __init__(self, recorded: Recorded, intervals: Intervals) -> None:
+        self.recorded = recorded
+        self.intervals = intervals
+
+    def of(self) -> Record:
+        checks = [
+            self.run(),
+            self.ingest(),
+            self.index(),
+            self.restarts(),
+            self.skipped(),
+            self.errors(),
+        ]
+        return {
+            "valid": all(check["status"] != Check.FAILED for check in checks),
+            "checks": checks,
+            "load": self.load(),
+            "limits": self.limits(),
+        }
+
+    @staticmethod
+    def check(name: str, status: Check, detail: str, **numbers: Number | None) -> Record:
+        return {"name": name, "status": status.value, "detail": detail, **numbers}
+
+    def run(self) -> Record:
+        state = self.recorded.state
+        if state["state"] == State.FAILED:
+            return self.check("run", Check.FAILED, f"the run failed: {state.get('error')}")
+        return self.check("run", Check.PASSED, f"the run ended {state['state'].replace('_', ' ')}")
+
+    def topics(self) -> list[Record] | None:
+        if self.recorded.status is None:
+            return None
+        return [
+            r for r in self.recorded.status if r.get("kind") == "topic" and r.get("state") == "live"
+        ]
+
+    def unread(self, completion: str) -> str | None:
+        """Returns why the end state cannot be checked for `completion`, or `None` when it can."""
+        if self.recorded.stopped() and not self.recorded.marked(f"{completion}-complete"):
+            return f"the run stopped before {completion} complete"
+        if self.recorded.status is None:
+            return "`status` was not read after the server stopped"
+        return None
+
+    def ingest(self) -> Record:
+        expected = self.recorded.manifest["corpus"]["entries"]
+        if not self.recorded.backfills():
+            return self.check("ingest", Check.NOT_MADE, "the run backfills nothing")
+        if reason := self.unread("ingest"):
+            return self.check("ingest", Check.NOT_MADE, reason)
+        topics = self.topics() or []
+        unreadable = [t for t in topics if t.get("log_error") or t.get("log_end") is None]
+        stored = sum(t["log_end"] for t in topics if t.get("log_end") is not None)
+        numbers = {
+            "stored": DETERMINISTIC.of(stored, "entries"),
+            "expected": DETERMINISTIC.of(expected, "entries"),
+        }
+        if unreadable:
+            return self.check("ingest", Check.FAILED, "a topic's log could not be read", **numbers)
+        if stored != expected:
+            detail = f"{stored} entries stored, of the {expected} the corpus gives"
+            return self.check("ingest", Check.FAILED, detail, **numbers)
+        detail = f"the {stored} entries the corpus gives are stored"
+        return self.check("ingest", Check.PASSED, detail, **numbers)
+
+    def index(self) -> Record:
+        if not self.recorded.waits_on_indexing() and not self.recorded.marked("index-complete"):
+            return self.check("index", Check.NOT_MADE, "the run does not wait for indexing")
+        if reason := self.unread("index"):
+            return self.check("index", Check.NOT_MADE, reason)
+        topics = self.topics() or []
+        position = sum(t.get("index_position") or 0 for t in topics)
+        end = sum(t.get("log_end") or 0 for t in topics)
+        numbers = {
+            "index_position": DETERMINISTIC.of(position, "entries"),
+            "log_end": DETERMINISTIC.of(end, "entries"),
+        }
+        if not topics:
+            return self.check("index", Check.FAILED, "no topic was read", **numbers)
+        if any(t.get("index_error") or t.get("log_error") for t in topics):
+            detail = "a topic's log or index could not be read"
+            return self.check("index", Check.FAILED, detail, **numbers)
+        if any(t.get("index_position") != t.get("log_end") for t in topics):
+            detail = f"the index position is {position} at the log end {end}"
+            return self.check("index", Check.FAILED, detail, **numbers)
+        detail = f"the index position is the log end, {end}"
+        return self.check("index", Check.PASSED, detail, **numbers)
+
+    def restarts(self) -> Record:
+        metrics = self.recorded.last_scrape()
+        if metrics is None or "taipe_starter_process_starts_total" not in metrics:
+            return self.check("restarts", Check.NOT_MADE, "no scrape held the starter's metrics")
+        restarted = {
+            labels["process"]
+            for labels, starts in metrics["taipe_starter_process_starts_total"]
+            if starts > 1
+        }
+        killed = {
+            labels["process"]
+            for name in (
+                "taipe_starter_memory_pressure_kills_total",
+                "taipe_starter_process_exits_failed_total",
+            )
+            for labels, count in metrics.get(name, [])
+            if count > 0
+        }
+        samples = self.recorded.samples
+        killed |= {
+            name
+            for name, reading in samples[-1]["processes"].items()
+            if Cgroups.events(reading).get("oom_kill", 0)
+            > Cgroups.events(samples[0]["processes"].get(name)).get("oom_kill", 0)
+        }
+        if restarted or killed:
+            detail = "; ".join(
+                part
+                for part in (
+                    f"restarted: {', '.join(sorted(restarted))}" if restarted else "",
+                    f"killed or failed: {', '.join(sorted(killed))}" if killed else "",
+                )
+                if part
+            )
+            return self.check("restarts", Check.FAILED, detail)
+        return self.check("restarts", Check.PASSED, "no process restarted or was killed")
+
+    def skipped(self) -> Record:
+        reports = self.recorded.server_reports
+        if reports is None:
+            return self.check("skipped", Check.NOT_MADE, "the server wrote no reports")
+        skipped = sum(self.message(r) == self.SKIPPED for r in reports)
+        if skipped:
+            return self.check(
+                "skipped",
+                Check.FAILED,
+                f"the indexer skipped {skipped} entries",
+                entries=DETERMINISTIC.of(skipped, "entries"),
+            )
+        return self.check("skipped", Check.PASSED, "no entry was skipped")
+
+    @staticmethod
+    def message(report: Record) -> str | None:
+        """Returns a report's message alone: its other fields may name a topic or a path."""
+        return report.get("fields", {}).get("message")
+
+    def errors(self) -> Record:
+        found = {
+            f"{name}: {self.message(r)}"
+            for name, reports in (
+                ("server", self.recorded.server_reports),
+                ("collector", self.recorded.collector_reports),
+            )
+            for r in reports or []
+            if r.get("level") == self.ERROR
+        }
+        if found:
+            return self.check(
+                "errors", Check.FAILED, "reports at error level: " + "; ".join(sorted(found))
+            )
+        return self.check("errors", Check.PASSED, "no report is at error level")
+
+    def load(self) -> list[Record]:
+        """States, for each backfill, the collector's CPU use and the ingest front's busy
+        refusals while it ran, and whether the collector set the pace: a full core and no
+        refusal."""
+        stated = []
+        ticks = self.intervals.samples
+        for task in self.recorded.backfills():
+            marked = {m["marker"]: m["tick"] for m in self.recorded.markers if m["task"] == task}
+            if "task-start" not in marked or not ticks:
+                continue
+            start, end = marked["task-start"], marked.get("task-end", max(ticks))
+            first, last, seconds = self.intervals.span(start, end)
+            cpu = (
+                Cgroups.cpu(last["clients"].get(Cgroup.COLLECTOR))
+                - Cgroups.cpu(first["clients"].get(Cgroup.COLLECTOR))
+            ) / 1e6
+            cores = cpu / seconds if seconds else None
+            scraped = [self.recorded.scrapes.get(start), self.recorded.scrapes.get(end)]
+            busy = (
+                self.busy(scraped[1]) - self.busy(scraped[0])
+                if scraped[0] is not None and scraped[1] is not None
+                else None
+            )
+            stated.append(
+                {
+                    "task": task,
+                    "seconds": TIMING.of(seconds, "seconds"),
+                    "collector_cores": RESOURCE.of(cores, "cores"),
+                    "busy_refusals": RESOURCE.of(busy, "requests"),
+                    "collector_set_the_pace": cores is not None
+                    and cores >= self.COLLECTOR_PACE
+                    and busy == 0,
+                }
+            )
+        return stated
+
+    @staticmethod
+    def busy(metrics: Metrics) -> int:
+        return int(
+            sum(
+                value
+                for labels, value in metrics.get("taipe_ingest_requests_failed_total", [])
+                if labels.get("reason") == "busy"
+            )
+        )
+
+    def limits(self) -> Record | None:
+        """States the server's CPU throttling and the memory events of the server and of each
+        process over the whole run."""
+        samples = self.recorded.samples
+        if not samples:
+            return None
+        first, last = samples[0], samples[-1]
+        events = {
+            name: {
+                event: count - Cgroups.events(first["processes"].get(name)).get(event, 0)
+                for event, count in Cgroups.events(reading).items()
+                if count - Cgroups.events(first["processes"].get(name)).get(event, 0)
+            }
+            for name, reading in last["processes"].items()
+        }
+        server = {
+            event: count - Cgroups.events(first["server"]).get(event, 0)
+            for event, count in Cgroups.events(last["server"]).items()
+            if count - Cgroups.events(first["server"]).get(event, 0)
+        }
+        cpu, before = last["server"].get("cpu", {}), first["server"].get("cpu", {})
+        return {
+            "throttled_periods": RESOURCE.of(
+                cpu.get("nr_throttled", 0) - before.get("nr_throttled", 0), "periods"
+            ),
+            "throttled_seconds": RESOURCE.of(
+                (cpu.get("throttled_usec", 0) - before.get("throttled_usec", 0)) / 1e6, "seconds"
+            ),
+            "memory_events": {
+                "server": {e: RESOURCE.of(n, "events") for e, n in server.items()},
+                **{
+                    name: {e: RESOURCE.of(n, "events") for e, n in counted.items()}
+                    for name, counted in sorted(events.items())
+                    if counted
+                },
+            },
+        }
+
+
+class RunReport:
+    """The report of a run: `report.json`, `report.txt` and `summary.md`, made from what its run
+    directory holds, whether the run completed, was stopped early or cut off, or failed."""
+
+    SCHEMA_VERSION = 1
+    JSON = "report.json"
+    TEXT = "report.txt"
+    SUMMARY = "summary.md"
+    NOT_CONTROLLED = (
+        (
+            "The collector and the driver have cgroups of their own but share the machine's CPUs "
+            "with the server; on a small machine they compete."
+        ),
+        "The corpus may or may not be in the page cache when a backfill starts.",
+        (
+            "Markers are found by polling, so an interval's edges are good to about the sampling "
+            "period, a second."
+        ),
+        "Device bytes written lag writeback, and leave out the filesystem's own journal.",
+    )
+    GENERATOR_GAPS = (
+        (
+            "The corpus is synthetic, and its generator has a closed vocabulary, no repeated "
+            "content, no large lines, and writes one stream at a time."
+        ),
+    )
+
+    @classmethod
+    def of(cls, recorded: Recorded) -> Record:
+        manifest = recorded.manifest
+        intervals = Intervals(recorded)
+        corpus = manifest["corpus"]
+        return {
+            "schema_version": cls.SCHEMA_VERSION,
+            "binaries": {
+                name: {"sha256": binary["sha256"]} for name, binary in manifest["binaries"].items()
+            },
+            "run": {
+                "state": recorded.state["state"],
+                "at_once": recorded.state.get("at_once", False),
+                "error": recorded.state.get("error"),
+                "at_marker": recorded.at_marker(),
+                "profiled": manifest["profiled"],
+                "scenario_sha256": manifest["scenario"]["sha256"],
+                "corpus": {
+                    "sha256": corpus["sha256"],
+                    "origin": corpus["origin"]["kind"],
+                    "entries": DETERMINISTIC.of(corpus["entries"], "entries"),
+                    "bytes": DETERMINISTIC.of(corpus["bytes"], "bytes"),
+                },
+            },
+            "validity": Validity(recorded, intervals).of(),
+            "intervals": intervals.all(),
+            "disk": cls.disk(recorded.after_stop),
+            "not_controlled": [
+                *cls.NOT_CONTROLLED,
+                *(cls.GENERATOR_GAPS if corpus["origin"]["kind"] == "synthetic" else ()),
+            ],
+        }
+
+    @staticmethod
+    def disk(after_stop: Record | None) -> Record | None:
+        """Returns the size of each database and of its tables once the server stopped."""
+        if after_stop is None:
+            return None
+        return {
+            "file_bytes": Database.sizes(after_stop["data"]),
+            "tables": Database.tables(after_stop["tables"]),
+        }
+
+    @staticmethod
+    def exit(report: Record) -> Exit:
+        """Returns the perf harness's exit status for the run `report` tells of."""
+        if report["run"]["state"] in (State.STOPPED_EARLY, State.CUT_OFF):
+            return Exit.STOPPED
+        return Exit.VALID if report["validity"]["valid"] else Exit.INVALID
+
+    @classmethod
+    def write(cls, path: Path) -> Record:
+        """Writes the report of the run directory at `path` into it, and returns it.
+
+        Raises `UsageError` as `Recorded.read` does.
+        """
+        report = cls.of(Recorded.read(path))
+        (path / cls.JSON).write_text(json.dumps(report, indent=2) + "\n")
+        (path / cls.TEXT).write_text(Text.render(report))
+        (path / cls.SUMMARY).write_text(Summary.render(report))
+        return report
+
+    @staticmethod
+    def ran(report: Record) -> str:
+        """Returns how the run ended, in words."""
+        run = report["run"]
+        marker = run["at_marker"]
+        at = f" at marker {marker['seq']} ({Show.marker(marker)})" if marker else ""
+        match run["state"]:
+            case State.COMPLETED:
+                return "completed"
+            case State.STOPPED_EARLY if run["at_once"]:
+                return f"stopped at once{at}"
+            case State.STOPPED_EARLY:
+                return f"stopped early{at}"
+            case State.CUT_OFF:
+                return f"cut off{at}: its perf harness ended without stopping it"
+        return f"failed{at}: {run['error']}"
+
+
+class Show:
+    """Numbers and markers of a report as words."""
+
+    @staticmethod
+    def number(number: Number | None) -> str:
+        if number is None:
+            return "-"
+        value, unit = number["value"], number["unit"]
+        match unit:
+            case "bytes" if value < 1e6:
+                return f"{value / 1e3:.1f} kB"
+            case "bytes":
+                return f"{value / 1e6:.1f} MB"
+            case "bytes/second":
+                return f"{value / 1e6:.2f} MB/s"
+            case "seconds":
+                return f"{value:.3f} s"
+            case "cores" | "ratio":
+                return f"{value:.2f}"
+            case "entries/second" | "docs/second":
+                return f"{value:.0f}/s"
+        return f"{value}"
+
+    @staticmethod
+    def share(number: Number | None) -> str:
+        return "-" if number is None else f"{number['value']:.0%}"
+
+    @staticmethod
+    def marker(marker: Record) -> str:
+        return f"{marker['marker']} {marker['task']}" if marker["task"] else marker["marker"]
+
+    @classmethod
+    def bound(cls, bound: Record) -> str:
+        markers = ", ".join(cls.marker(m) for m in bound["markers"])
+        return f"tick {bound['tick']} ({markers})" if markers else f"tick {bound['tick']}"
+
+    @classmethod
+    def interval(cls, number: int, interval: Record) -> str:
+        partial = ", partial" if interval["partial"] else ""
+        return (
+            f"Interval {number}: {cls.bound(interval['from'])} to {cls.bound(interval['to'])}, "
+            f"{cls.number(interval['seconds'])}{partial}"
+        )
+
+    @classmethod
+    def load(cls, load: Record) -> str:
+        pace = (
+            "the collector set the pace"
+            if load["collector_set_the_pace"]
+            else "the collector did not set the pace"
+        )
+        return (
+            f"{load['task']}: the collector used {cls.number(load['collector_cores'])} cores over "
+            f"{cls.number(load['seconds'])}, the ingest front refused "
+            f"{cls.number(load['busy_refusals'])} requests as busy: {pace}"
+        )
+
+    @classmethod
+    def limits(cls, limits: Record | None) -> list[str]:
+        if limits is None:
+            return ["not sampled"]
+        events = [
+            f"{name} {event} {count['value']}"
+            for name, counted in limits["memory_events"].items()
+            for event, count in counted.items()
+        ]
+        return [
+            (
+                f"CPU throttled in {cls.number(limits['throttled_periods'])} periods, for "
+                f"{cls.number(limits['throttled_seconds'])}"
+            ),
+            "memory events: " + (", ".join(events) if events else "none"),
+        ]
+
+    @classmethod
+    def counted(cls, name: str, counted: Record | None) -> str:
+        if counted is None:
+            return f"{name}: not scraped"
+        return (
+            f"{name}: {cls.number(counted['entries'])} entries, "
+            f"{cls.number(counted['entries_per_second'])}; "
+            f"{cls.number(counted['line_bytes'])} of line bytes, "
+            f"{cls.number(counted['line_bytes_per_second'])}"
+        )
+
+
+class Text:
+    """`report.txt`: every number of the report, as words."""
+
+    COLUMNS = (
+        "process",
+        "cpu",
+        "cores",
+        "share",
+        "anon max",
+        "kernel max",
+        "stall cpu",
+        "stall mem",
+        "stall io",
+        "memory events",
+    )
+
+    @classmethod
+    def render(cls, report: Record) -> str:
+        lines = [f"taipe-perf report, schema {report['schema_version']}"]
+        lines += [f"{name} sha256 {b['sha256']}" for name, b in report["binaries"].items()]
+        lines += ["", f"Run: {RunReport.ran(report)}"]
+        validity = report["validity"]
+        lines += ["", f"Validity: {'valid' if validity['valid'] else 'invalid'}"]
+        lines += [
+            f"  {check['status'].replace('_', ' ')}: {check['name']}: {check['detail']}"
+            for check in validity["checks"]
+        ]
+        lines += ["Load:"] + [f"  {Show.load(load)}" for load in validity["load"]]
+        lines += ["Limits:"] + [f"  {line}" for line in Show.limits(validity["limits"])]
+        for number, interval in enumerate(report["intervals"], 1):
+            lines += ["", Show.interval(number, interval), *cls.interval(interval)]
+        lines += ["", "Disk after the server stopped:", *cls.disk(report["disk"])]
+        lines += ["", "Not controlled:"] + [f"  {item}" for item in report["not_controlled"]]
+        return "\n".join(lines) + "\n"
+
+    @classmethod
+    def interval(cls, interval: Record) -> list[str]:
+        server = interval["server"]
+        peak = (
+            ""
+            if server["peak_within_interval"]
+            else " (since before the interval: the peak was not reset)"
+        )
+        lines = [
+            f"  tasks: {', '.join(interval['tasks']) or 'none'}",
+            (
+                f"  server: CPU {Show.number(server['cpu_seconds'])}, "
+                f"{Show.number(server['cores'])} cores, {Show.share(server['of_limit'])} of its "
+                f"limit of {Show.number(server['cpus_limit'])}; throttled in "
+                f"{Show.number(server['throttled_periods'])} periods, for "
+                f"{Show.number(server['throttled_seconds'])}"
+            ),
+            (
+                f"  server: peak memory {Show.number(server['peak_memory_bytes'])}{peak}, file cache "
+                f"at most {Show.number(server['file_cache_bytes_max'])}; device bytes written "
+                f"{Show.number(server['device_bytes_written'])}, read "
+                f"{Show.number(server['device_bytes_read'])}; write amplification "
+                f"{Show.number(server['write_amplification'])}"
+            ),
+            "  server: stalled "
+            + ", ".join(f"{k} {Show.number(v)}" for k, v in server["stall_seconds"].items()),
+            f"  {Show.counted('ingest', server['ingest'])}",
+            f"  {Show.counted('index', server['index'])}",
+        ]
+        if server["index"] is not None:
+            lines.append(
+                f"  index: {Show.number(server['index']['docs'])} docs, "
+                f"{Show.number(server['index']['doc_text_bytes'])} of doc text bytes"
+            )
+        lines.append(
+            "  files: "
+            + ", ".join(
+                f"{name} {Show.number(size)}" for name, size in server["file_bytes"].items()
+            )
+        )
+        rows = [cls.COLUMNS]
+        for group in ("processes", "clients"):
+            for name, process in interval[group].items():
+                events = ", ".join(
+                    f"{event} {count['value']}"
+                    for event, count in process["memory_events"].items()
+                    if count["value"]
+                )
+                rows.append(
+                    (
+                        name,
+                        Show.number(process["cpu_seconds"]),
+                        Show.number(process["cores"]),
+                        Show.share(process.get("cpu_share")),
+                        Show.number(process["anon_bytes_max"]),
+                        Show.number(process["kernel_bytes_max"]),
+                        *(Show.number(s) for s in process["stall_seconds"].values()),
+                        events or "-",
+                    )
+                )
+        widths = [max(len(row[i]) for row in rows) for i in range(len(cls.COLUMNS))]
+        lines += [
+            "  "
+            + "  ".join(cell.ljust(width) for cell, width in zip(row, widths, strict=True)).rstrip()
+            for row in rows
+        ]
+        pointers = interval["pointers"]
+        lines.append(
+            f"  look at: the largest CPU share, {pointers['cpu_share'] or '-'}; the most stall, "
+            f"{pointers['stall'] or '-'}"
+        )
+        return lines
+
+    @staticmethod
+    def disk(disk: Record | None) -> list[str]:
+        if disk is None:
+            return ["  not measured"]
+        lines = [f"  {name} {Show.number(size)}" for name, size in disk["file_bytes"].items()]
+        for name, tables in disk["tables"].items():
+            lines.append(f"  {name} by table:")
+            lines += [f"    {table} {Show.number(size)}" for table, size in tables.items()]
+        return lines
+
+
+class Summary:
+    """`summary.md`: the run, its validity and the server's numbers of each interval, in
+    Markdown, for a job's summary or a comment."""
+
+    @classmethod
+    def render(cls, report: Record) -> str:
+        validity = report["validity"]
+        lines = ["# taipe-perf run", ""]
+        lines += [f"- `{name}` sha256 `{b['sha256']}`" for name, b in report["binaries"].items()]
+        lines += [
+            "",
+            (
+                f"Run: {RunReport.ran(report)}. "
+                f"Validity: **{'valid' if validity['valid'] else 'invalid'}**."
+            ),
+            "",
+            "| Check | Status | Detail |",
+            "|---|---|---|",
+        ]
+        lines += [
+            f"| {c['name']} | {c['status'].replace('_', ' ')} | {cls.cell(c['detail'])} |"
+            for c in validity["checks"]
+        ]
+        if validity["load"]:
+            lines += [""] + [f"- Load: {cls.cell(Show.load(load))}" for load in validity["load"]]
+        lines += [""] + [f"- Limits: {line}" for line in Show.limits(validity["limits"])]
+        if report["intervals"]:
+            lines += [
+                "",
+                (
+                    "| Interval | Seconds | Server cores | Peak memory | Ingest | Index "
+                    "| Device written | Write amp. | Look at |"
+                ),
+                "|---|---|---|---|---|---|---|---|---|",
+            ]
+            for interval in report["intervals"]:
+                server = interval["server"]
+                partial = " (partial)" if interval["partial"] else ""
+                lines.append(
+                    f"| {Show.bound(interval['from'])} to {Show.bound(interval['to'])}{partial} "
+                    f"| {Show.number(interval['seconds'])} | {Show.number(server['cores'])} "
+                    f"| {Show.number(server['peak_memory_bytes'])} "
+                    f"| {cls.rate(server['ingest'])} | {cls.rate(server['index'])} "
+                    f"| {Show.number(server['device_bytes_written'])} "
+                    f"| {Show.number(server['write_amplification'])} "
+                    f"| CPU: {interval['pointers']['cpu_share'] or '-'}, "
+                    f"stall: {interval['pointers']['stall'] or '-'} |"
+                )
+        lines += ["", "Not controlled:", ""] + [f"- {item}" for item in report["not_controlled"]]
+        return "\n".join(lines) + "\n"
+
+    @staticmethod
+    def rate(counted: Record | None) -> str:
+        if counted is None:
+            return "-"
+        return (
+            f"{Show.number(counted['entries_per_second'])}, "
+            f"{Show.number(counted['line_bytes_per_second'])}"
+        )
+
+    @staticmethod
+    def cell(text: str) -> str:
+        return text.replace("|", "\\|")

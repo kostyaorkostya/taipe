@@ -1,0 +1,12 @@
+{
+  "state": "stopped_early",
+  "marker": {
+    "seq": 2,
+    "marker": "task-end",
+    "task": "backfill",
+    "tick": 2,
+    "time": 2.0,
+    "wall": 1800000002.0,
+    "peak_reset": true
+  }
+}

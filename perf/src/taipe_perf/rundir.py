@@ -59,6 +59,7 @@ class RunDirectory:
     MARKERS = "markers.jsonl"
     SAMPLES = "samples.jsonl"
     METRICS = "metrics.jsonl"
+    STATUS = "status.jsonl"
 
     @classmethod
     def make(cls, path: Path) -> Self:

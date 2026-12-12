@@ -1,0 +1,3 @@
+{"seq":0,"marker":"task-start","task":"backfill","tick":0,"time":0.0,"wall":1800000000.0,"peak_reset":true}
+{"seq":1,"marker":"no-progress","task":null,"tick":3,"time":3.0,"wall":1800000003.0,"peak_reset":true}
+{"seq":2,"marker":"task-end","task":"backfill","tick":3,"time":3.0,"wall":1800000003.0,"peak_reset":true}

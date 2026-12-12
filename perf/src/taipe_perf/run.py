@@ -251,6 +251,7 @@ class Run:
                     if code == 0:
                         live.after_stop()
                         used = self.disk_use(self.places.data)
+                        self.record_status()
                     stopped = Interrupted.stopped()
         finally:
             live.close()
@@ -259,6 +260,20 @@ class Run:
         if used is None:
             raise RunFailed(f"the server stopped with {code}")
         return Ended(State.STOPPED_EARLY if stopped else State.COMPLETED, used)
+
+    def record_status(self) -> None:
+        """Records in `status.jsonl` the `topic` records `taipe-server status` prints of the
+        stopped server's data, which the report checks the end state by; nothing when it prints
+        none."""
+        topics = Server.topics(self.binaries.server.path, self.run_dir.file(RunDirectory.CONFIG))
+        if topics is None:
+            return
+        status = self.run_dir.series(RunDirectory.STATUS)
+        try:
+            for topic in topics:
+                status.append(topic)
+        finally:
+            status.close()
 
     def register(self, server: Server) -> None:
         """Creates the topic, and issues the collector an identity that writes it and the driver

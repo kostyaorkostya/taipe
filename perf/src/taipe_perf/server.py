@@ -63,6 +63,26 @@ class Server:
         if done.returncode != 0:
             raise Unusable(f"cannot check the server's configuration: {said}")
 
+    @classmethod
+    def topics(cls, binary: Path, config: Path) -> list[Report] | None:
+        """Returns the `topic` records `taipe-server status` prints for the data directory of
+        `config`, or `None` when it printed none because it could not run or read the control
+        database. The other records are left out: a `stream` record names a path of the
+        corpus."""
+        try:
+            done = subprocess.run(
+                [binary, "status", "--config", config],
+                capture_output=True,
+                timeout=cls.COMMAND_WAIT,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        records = [json.loads(line) for line in done.stdout.splitlines() if line.strip()]
+        if done.returncode != 0 and not records:
+            return None
+        return [record for record in records if record.get("kind") == "topic"]
+
     def started(self) -> Report:
         """Returns the starter's `starting` report, once it is made, which it makes once its
         sockets listen.

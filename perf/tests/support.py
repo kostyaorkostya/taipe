@@ -184,6 +184,9 @@ elif command == "run":
     threading.Thread(target=scrapes, daemon=True).start()
     starting = {"message": "starting", "ingest": "127.0.0.1:1", "query": "127.0.0.1:2"}
     print(json.dumps({"fields": starting}), file=sys.stderr, flush=True)
+    if os.environ.get("FAKE_ERROR"):
+        error = {"level": "ERROR", "fields": {"message": os.environ["FAKE_ERROR"]}}
+        print(json.dumps(error), file=sys.stderr, flush=True)
     while True:
         signal.pause()
 """
@@ -191,7 +194,8 @@ elif command == "run":
 
 def fake_server(path: Path) -> Path:
     """Writes a stand-in for a taipe binary: it answers `--help`, `admin` with `{}` and the
-    status in `FAKE_ADMIN_EXIT`, `status` with nothing, and for `run` reports `starting`, answers
+    status in `FAKE_ADMIN_EXIT`, `status` with nothing, and for `run` reports `starting`, and an error-level report with the
+    message in `FAKE_ERROR` if set, answers
     scrapes of its metrics socket with no metric, and exits on SIGTERM with the status in
     `FAKE_STOP_EXIT`, or never for `never`. It holds at each step a `Fifos` names."""
     path.write_text(f"#!{sys.executable}\n{FAKE_SERVER}")

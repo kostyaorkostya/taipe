@@ -3,7 +3,8 @@ import os
 from pathlib import Path
 
 from taipe_perf.clock import SystemClock
-from taipe_perf.exit import Exit, Failure, Interrupted
+from taipe_perf.exit import Exit, Failure, Interrupted, UsageError
+from taipe_perf.report import Check, RunReport
 from taipe_perf.run import Given, Run
 from taipe_perf.rundir import State
 
@@ -38,12 +39,21 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--keep-data", action="store_true", help="keep the data directory after the run"
     )
+    report = commands.add_parser(
+        "report",
+        help="report a run",
+        description="Writes report.json, report.txt and summary.md into a run directory, "
+        "however its run ended.",
+    )
+    report.add_argument("run_dir", type=Path, help="the run directory")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     with Interrupted.held():
         args = parser().parse_args(argv)
+        if args.command == "report":
+            return reported(args.run_dir)
         given = Given(
             scenario=args.scenario,
             run_dir=args.run_dir,
@@ -65,20 +75,47 @@ def run(given: Given) -> int:
     except Interrupted:
         Run.say("stopped early")
         return Exit.STOPPED
+    failure: Failure | None = None
     try:
         try:
             ended = prepared.carry_out(SystemClock())
         except Failure as error:
+            failure = error
             prepared.run_dir.write_state(State.FAILED, error=str(error))
-            Run.say(str(error))
-            return error.exit
-        prepared.run_dir.write_state(ended.state, **({"at_once": True} if ended.at_once else {}))
+        else:
+            prepared.run_dir.write_state(
+                ended.state, **({"at_once": True} if ended.at_once else {})
+            )
     finally:
         prepared.run_dir.release()
+    if failure:
+        Run.say(str(failure))
+        reported(prepared.run_dir.path)
+        return failure.exit
     if ended.used is not None:
         Run.say(f"the server's data took {ended.used} bytes on disk")
-    if ended.state is State.STOPPED_EARLY:
-        Run.say("stopped at once" if ended.at_once else "stopped early")
+    if ended.at_once:
+        Run.say(f"stopped at once; `taipe-perf report {prepared.run_dir.path}` reports it")
         return Exit.STOPPED
-    Run.say(f"completed: {prepared.run_dir.path}")
-    return Exit.VALID
+    code = reported(prepared.run_dir.path)
+    if ended.state is State.STOPPED_EARLY:
+        Run.say("stopped early")
+    elif code == Exit.VALID:
+        Run.say(f"completed: {prepared.run_dir.path}")
+    return code
+
+
+def reported(path: Path) -> int:
+    """Writes the report of the run directory at `path`, says where and whether the run is
+    valid, and returns the exit status of the run it reports."""
+    try:
+        report = RunReport.write(path)
+    except UsageError as error:
+        Run.say(str(error))
+        return error.exit
+    failed = [c["name"] for c in report["validity"]["checks"] if c["status"] == Check.FAILED]
+    Run.say(
+        f"reported in {path / RunReport.TEXT}: "
+        + (f"invalid, failing {', '.join(failed)}" if failed else "valid")
+    )
+    return RunReport.exit(report)

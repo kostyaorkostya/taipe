@@ -1,0 +1,13 @@
+{
+  "state": "failed",
+  "marker": {
+    "seq": 2,
+    "marker": "task-end",
+    "task": "backfill",
+    "tick": 3,
+    "time": 3.0,
+    "wall": 1800000003.0,
+    "peak_reset": true
+  },
+  "error": "no progress toward ingest complete in 1 s"
+}

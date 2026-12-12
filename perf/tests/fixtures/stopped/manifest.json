@@ -1,0 +1,81 @@
+{
+  "scenario": {
+    "path": "/fixture/smoke.toml",
+    "sha256": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c",
+    "table": {
+      "server": {
+        "resources": {
+          "memory": "1GiB",
+          "cpus": 2
+        }
+      },
+      "corpus": {
+        "path": "corpus"
+      },
+      "task": [
+        {
+          "name": "backfill",
+          "kind": "collector",
+          "start": "run"
+        }
+      ],
+      "run": {
+        "data": "/fixture",
+        "stop_after": "index"
+      }
+    }
+  },
+  "config": {
+    "data": "/fixture/taipe-perf-00000000/data",
+    "resources": {
+      "memory": 1073741824,
+      "cpus": 2
+    },
+    "starter": {
+      "cgroups": "require"
+    }
+  },
+  "steadied": {
+    "verifier.enabled": false,
+    "collector.rescan": "1s"
+  },
+  "binaries": {
+    "taipe-server": {
+      "path": "/fixture/taipe-server",
+      "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+    },
+    "taipe-collector": {
+      "path": "/fixture/taipe-collector",
+      "sha256": "2222222222222222222222222222222222222222222222222222222222222222"
+    },
+    "taipe-bench": {
+      "path": "/fixture/taipe-bench",
+      "sha256": "3333333333333333333333333333333333333333333333333333333333333333"
+    }
+  },
+  "machine": {
+    "architecture": "x86_64",
+    "cpu_model": "fixture",
+    "cores": 4,
+    "memory": 8000000000,
+    "kernel": "6.12"
+  },
+  "data": {
+    "path": "/fixture/taipe-perf-00000000",
+    "filesystem": "xfs",
+    "device": "/dev/vda3"
+  },
+  "corpus": {
+    "path": "/fixture/corpus",
+    "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "bytes": 3000,
+    "entries": 30,
+    "origin": {
+      "kind": "synthetic",
+      "seed": 1,
+      "bytes": 3000
+    }
+  },
+  "cgroup": "/fixture/cgroup",
+  "profiled": false
+}

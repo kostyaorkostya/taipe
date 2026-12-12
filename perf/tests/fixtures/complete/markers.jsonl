@@ -1,0 +1,4 @@
+{"seq":0,"marker":"task-start","task":"backfill","tick":0,"time":0.0,"wall":1800000000.0,"peak_reset":true}
+{"seq":1,"marker":"ingest-complete","task":null,"tick":2,"time":2.0,"wall":1800000002.0,"peak_reset":true}
+{"seq":2,"marker":"task-end","task":"backfill","tick":2,"time":2.0,"wall":1800000002.0,"peak_reset":true}
+{"seq":3,"marker":"index-complete","task":null,"tick":3,"time":3.0,"wall":1800000003.0,"peak_reset":true}

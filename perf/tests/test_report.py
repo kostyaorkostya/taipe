@@ -1,0 +1,596 @@
+import fcntl
+import json
+import os
+import shutil
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+from support import script
+
+from taipe_perf.cli import main
+from taipe_perf.exit import Exit, UsageError
+from taipe_perf.report import Recorded, RunReport
+from taipe_perf.server import Server
+
+FIXTURES = Path(__file__).parent / "fixtures"
+TOPIC = "aa" * 16
+
+
+def fixture(tmp_path: Path, name: str) -> Path:
+    return Path(shutil.copytree(FIXTURES / name, tmp_path / name))
+
+
+def report_of(path: Path) -> dict[str, Any]:
+    return RunReport.of(Recorded.read(path))
+
+
+def rewrite(path: Path, change: Callable[[list[dict]], list[dict]]) -> None:
+    records = [json.loads(line) for line in path.read_text().splitlines()]
+    path.write_text("".join(json.dumps(r) + "\n" for r in change(records)))
+
+
+def values(numbers: dict[str, Any]) -> dict[str, Any]:
+    return {name: number["value"] for name, number in numbers.items()}
+
+
+def checks(report: dict[str, Any]) -> dict[str, str]:
+    return {check["name"]: check["status"] for check in report["validity"]["checks"]}
+
+
+def test_a_complete_run_is_reported_for_each_interval_between_its_markers(
+    tmp_path: Path,
+) -> None:
+    report = report_of(fixture(tmp_path, "complete"))
+    first, second = report["intervals"]
+    assert first["from"]["tick"] == 0
+    assert first["from"]["markers"] == [{"marker": "task-start", "task": "backfill"}]
+    assert first["to"]["tick"] == 2
+    assert first["to"]["markers"] == [
+        {"marker": "ingest-complete", "task": None},
+        {"marker": "task-end", "task": "backfill"},
+    ]
+    assert (second["from"]["tick"], second["to"]["tick"]) == (2, 3)
+    assert first["seconds"]["value"] == 2.0
+    assert not first["partial"]
+    assert not second["partial"]
+    assert first["tasks"] == ["backfill"]
+    assert second["tasks"] == []
+
+    server = first["server"]
+    assert server["cpu_seconds"]["value"] == pytest.approx(1.5)
+    assert server["cores"]["value"] == pytest.approx(0.75)
+    assert server["cpus_limit"]["value"] == 2.0
+    assert server["of_limit"]["value"] == pytest.approx(0.375)
+    assert server["throttled_periods"]["value"] == 2
+    assert server["throttled_seconds"]["value"] == pytest.approx(0.05)
+    assert server["peak_memory_bytes"]["value"] == 8000000
+    assert server["peak_within_interval"] is True
+    assert server["device_bytes_written"]["value"] == 4000000
+    assert server["write_amplification"]["value"] == pytest.approx(4000000 / 3000)
+    assert values(server["ingest"]) == {
+        "entries": 30,
+        "entries_per_second": 15.0,
+        "line_bytes": 3000,
+        "line_bytes_per_second": 1500.0,
+    }
+    assert values(server["index"])["entries"] == 20
+    assert values(server["index"])["docs"] == 12
+    assert values(server["file_bytes"]) == {
+        "control/control.db": 4096,
+        "indexes/index.db": 50000,
+        "logs/log.db": 100000,
+        "logs/log.db-wal": 8000,
+    }
+    assert second["server"]["peak_memory_bytes"]["value"] == 7000000
+    assert second["server"]["throttled_periods"]["value"] == 1
+    assert second["server"]["ingest"]["entries"]["value"] == 0
+    assert second["server"]["index"]["entries"]["value"] == 10
+    assert second["server"]["write_amplification"] is None
+
+
+def test_each_process_is_reported_by_its_cpu_share_its_own_memory_and_its_stalls(
+    tmp_path: Path,
+) -> None:
+    first, second = report_of(fixture(tmp_path, "complete"))["intervals"]
+    worker = first["processes"]["ingest-worker"]
+    assert worker["cpu_seconds"]["value"] == pytest.approx(1.0)
+    assert worker["cores"]["value"] == pytest.approx(0.5)
+    assert worker["cpu_share"]["value"] == pytest.approx(2 / 3)
+    assert worker["anon_bytes_max"]["value"] == 3000000
+    assert worker["kernel_bytes_max"]["value"] == 100000
+    assert values(worker["stall_seconds"]) == {"cpu": 0.0, "memory": 0.0, "io": 0.003}
+    assert first["processes"]["indexer"]["cpu_share"]["value"] == pytest.approx(1 / 3)
+    assert first["processes"]["starter"]["cpu_share"]["value"] == 0
+    assert first["clients"]["collector"]["cpu_seconds"]["value"] == pytest.approx(1.9)
+    assert "cpu_share" not in first["clients"]["collector"]
+    assert first["pointers"] == {"cpu_share": "ingest-worker", "stall": "ingest-worker"}
+    indexer = second["processes"]["indexer"]
+    assert indexer["anon_bytes_max"]["value"] == 5000000
+    assert indexer["memory_events"]["high"]["value"] == 2
+    assert indexer["stall_seconds"]["cpu"]["value"] == pytest.approx(0.002)
+    assert second["pointers"] == {"cpu_share": "indexer", "stall": "indexer"}
+
+
+def test_every_number_of_the_report_carries_a_class_and_no_topic_is_named(
+    tmp_path: Path,
+) -> None:
+    report = report_of(fixture(tmp_path, "complete"))
+    identifiers = {"schema_version", "tick", "seq"}
+    unclassed: list[str] = []
+
+    def walk(value: Any, path: str) -> None:
+        if isinstance(value, dict):
+            if set(value) == {"value", "unit", "class"}:
+                assert value["class"] in ("deterministic", "resource", "timing"), path
+                return
+            for key, inner in value.items():
+                walk(inner, f"{path}.{key}")
+        elif isinstance(value, list):
+            for index, inner in enumerate(value):
+                walk(inner, f"{path}[{index}]")
+        elif (
+            isinstance(value, int | float)
+            and not isinstance(value, bool)
+            and path.rsplit(".", 1)[-1] not in identifiers
+        ):
+            unclassed.append(path)
+
+    walk(report, "report")
+    assert unclassed == []
+    assert report["schema_version"] == RunReport.SCHEMA_VERSION
+    assert report["intervals"][0]["server"]["cpu_seconds"]["class"] == "resource"
+    assert report["intervals"][0]["server"]["ingest"]["entries_per_second"]["class"] == "timing"
+    [ingest] = [c for c in report["validity"]["checks"] if c["name"] == "ingest"]
+    assert ingest["stored"] == {"value": 30, "unit": "entries", "class": "deterministic"}
+    assert TOPIC not in json.dumps(report)
+
+
+def test_a_complete_run_passes_its_checks_and_states_its_load_and_limits(
+    tmp_path: Path,
+) -> None:
+    report = report_of(fixture(tmp_path, "complete"))
+    validity = report["validity"]
+    assert validity["valid"] is True
+    assert checks(report) == {
+        "run": "passed",
+        "ingest": "passed",
+        "index": "passed",
+        "restarts": "passed",
+        "skipped": "passed",
+        "errors": "passed",
+    }
+    [load] = validity["load"]
+    assert load["task"] == "backfill"
+    assert load["collector_cores"]["value"] == pytest.approx(0.95)
+    assert load["busy_refusals"]["value"] == 0
+    assert load["collector_set_the_pace"] is True
+    limits = validity["limits"]
+    assert limits["throttled_periods"]["value"] == 3
+    assert limits["throttled_seconds"]["value"] == pytest.approx(0.08)
+    assert values(limits["memory_events"]["indexer"]) == {"high": 2}
+    assert limits["memory_events"]["server"] == {}
+    assert RunReport.exit(report) == Exit.VALID
+
+
+def test_the_disk_after_the_stop_is_reported_by_database_and_table(tmp_path: Path) -> None:
+    disk = report_of(fixture(tmp_path, "complete"))["disk"]
+    assert values(disk["file_bytes"]) == {
+        "control/control.db": 4096,
+        "indexes/index.db": 50000,
+        "logs/log.db": 100000,
+        "logs/log.db-wal": 0,
+    }
+    assert values(disk["tables"]["logs/log.db"]) == {
+        "entries": 91808,
+        "heads": 4096,
+        "streams": 4096,
+    }
+    assert set(disk["tables"]) == {"control/control.db", "indexes/index.db", "logs/log.db"}
+
+
+def test_the_files_of_every_topic_add_up_by_database(tmp_path: Path) -> None:
+    run_dir = fixture(tmp_path, "complete")
+
+    def two_topics(samples: list[dict]) -> list[dict]:
+        last = samples[-1]
+        last["data"]["logs"]["bb/log.db"] = 1000
+        last["tables"]["logs"]["bb/log.db"] = {"entries": 500, "topic": 4096}
+        return samples
+
+    rewrite(run_dir / "samples.jsonl", two_topics)
+    disk = report_of(run_dir)["disk"]
+    assert disk["file_bytes"]["logs/log.db"]["value"] == 101000
+    assert values(disk["tables"]["logs/log.db"])["entries"] == 92308
+    assert values(disk["tables"]["logs/log.db"])["topic"] == 4096
+
+
+def test_each_report_heads_with_the_digest_of_each_binary(tmp_path: Path) -> None:
+    run_dir = fixture(tmp_path, "complete")
+    report = RunReport.write(run_dir)
+    assert report["binaries"] == {
+        "taipe-server": {"sha256": "11" * 32},
+        "taipe-collector": {"sha256": "22" * 32},
+        "taipe-bench": {"sha256": "33" * 32},
+    }
+    assert json.loads((run_dir / "report.json").read_text()) == report
+    text = (run_dir / "report.txt").read_text().splitlines()
+    assert text[1:4] == [
+        f"taipe-server sha256 {'11' * 32}",
+        f"taipe-collector sha256 {'22' * 32}",
+        f"taipe-bench sha256 {'33' * 32}",
+    ]
+    summary = (run_dir / "summary.md").read_text()
+    head = summary[: summary.index("Run:")]
+    for digit, name in (("11", "taipe-server"), ("22", "taipe-collector"), ("33", "taipe-bench")):
+        assert f"`{name}` sha256 `{digit * 32}`" in head
+
+
+def test_the_text_and_the_summary_tell_the_validity_the_intervals_and_the_limits(
+    tmp_path: Path,
+) -> None:
+    run_dir = fixture(tmp_path, "complete")
+    RunReport.write(run_dir)
+    text = (run_dir / "report.txt").read_text()
+    assert "Run: completed" in text
+    assert "Validity: valid" in text
+    assert "  passed: ingest: the 30 entries the corpus gives are stored" in text
+    assert (
+        "Interval 1: tick 0 (task-start backfill) to tick 2 (ingest-complete, task-end "
+        "backfill), 2.000 s" in text
+    )
+    assert "  ingest: 30 entries, 15/s; 3.0 kB of line bytes, 0.00 MB/s" in text
+    assert "look at: the largest CPU share, ingest-worker; the most stall, ingest-worker" in text
+    assert "memory events: indexer high 2" in text
+    assert "    entries 91.8 kB" in text
+    for item in RunReport.NOT_CONTROLLED + RunReport.GENERATOR_GAPS:
+        assert item in text
+    summary = (run_dir / "summary.md").read_text()
+    assert "Validity: **valid**." in summary
+    assert "| ingest | passed | the 30 entries the corpus gives are stored |" in summary
+    assert "| tick 2 (ingest-complete, task-end backfill) to tick 3 (index-complete) |" in summary
+    for item in RunReport.NOT_CONTROLLED:
+        assert f"- {item}" in summary
+    assert TOPIC not in text + summary
+
+
+def test_a_corpus_of_session_logs_is_reported_without_the_generators_gaps(
+    tmp_path: Path,
+) -> None:
+    run_dir = fixture(tmp_path, "complete")
+    manifest = json.loads((run_dir / "manifest.json").read_text())
+    manifest["corpus"]["origin"] = {"kind": "session-logs"}
+    (run_dir / "manifest.json").write_text(json.dumps(manifest))
+    report = report_of(run_dir)
+    assert report["not_controlled"] == list(RunReport.NOT_CONTROLLED)
+
+
+def test_a_run_stopped_early_is_reported_to_its_interrupt_with_its_end_state_unchecked(
+    tmp_path: Path,
+) -> None:
+    run_dir = fixture(tmp_path, "stopped")
+    report = RunReport.write(run_dir)
+    assert report["run"]["state"] == "stopped_early"
+    assert report["run"]["at_marker"] == {
+        "seq": 1,
+        "marker": "interrupt",
+        "task": None,
+        "tick": 2,
+    }
+    [interval] = report["intervals"]
+    assert interval["partial"] is True
+    assert interval["to"]["markers"][0] == {"marker": "interrupt", "task": None}
+    assert interval["server"]["ingest"]["entries"]["value"] == 20
+    assert checks(report) == {
+        "run": "passed",
+        "ingest": "not_made",
+        "index": "not_made",
+        "restarts": "passed",
+        "skipped": "passed",
+        "errors": "passed",
+    }
+    details = {check["name"]: check["detail"] for check in report["validity"]["checks"]}
+    assert details["ingest"] == "the run stopped before ingest complete"
+    assert report["validity"]["valid"] is True
+    assert RunReport.exit(report) == Exit.STOPPED
+    text = (run_dir / "report.txt").read_text()
+    assert "Run: stopped early at marker 1 (interrupt)" in text
+    assert "2.000 s, partial" in text
+    assert "  not made: ingest: the run stopped before ingest complete" in text
+    assert "(partial)" in (run_dir / "summary.md").read_text()
+
+
+def test_a_run_stopped_after_ingest_complete_checks_what_it_stored(tmp_path: Path) -> None:
+    run_dir = fixture(tmp_path, "stopped")
+    rewrite(
+        run_dir / "markers.jsonl",
+        lambda markers: [
+            markers[0],
+            markers[0] | {"seq": 1, "marker": "ingest-complete", "task": None, "tick": 1},
+            *({**m, "seq": m["seq"] + 1} for m in markers[1:]),
+        ],
+    )
+    report = report_of(run_dir)
+    assert checks(report)["ingest"] == "failed"
+    assert checks(report)["index"] == "not_made"
+    assert report["validity"]["valid"] is False
+    assert len(report["intervals"]) == 2
+    assert [i["partial"] for i in report["intervals"]] == [False, True]
+
+
+def test_a_run_stopped_at_once_or_cut_off_has_its_last_interval_partial(tmp_path: Path) -> None:
+    run_dir = fixture(tmp_path, "complete")
+    (run_dir / "state.json").unlink()
+    (run_dir / "status.jsonl").unlink()
+
+    def one_more(samples: list[dict]) -> list[dict]:
+        during = [s for s in samples if not s.get("after_stop")]
+        return [*during, during[-1] | {"tick": 4, "time": 4.0}]
+
+    rewrite(run_dir / "samples.jsonl", one_more)
+    with open(run_dir / "samples.jsonl", "a") as samples:
+        samples.write('{"tick": 5, "time"')
+    report = report_of(run_dir)
+    assert report["run"]["state"] == "cut_off"
+    assert report["run"]["at_marker"]["marker"] == "index-complete"
+    *complete, last = report["intervals"]
+    assert [i["partial"] for i in complete] == [False, False]
+    assert last["partial"] is True
+    assert (last["from"]["tick"], last["to"]["tick"], last["to"]["markers"]) == (3, 4, [])
+    assert last["server"]["ingest"] is None
+    assert report["disk"] is None
+    details = {check["name"]: check["detail"] for check in report["validity"]["checks"]}
+    assert details["ingest"] == "`status` was not read after the server stopped"
+    assert RunReport.exit(report) == Exit.STOPPED
+    assert "cut off at marker 3 (index-complete)" in RunReport.ran(report)
+    text = RunReport.write(run_dir)
+    assert "ingest: not scraped" in (run_dir / "report.txt").read_text()
+    assert text["validity"]["valid"] is True
+
+
+def test_a_run_stopped_at_once_says_so(tmp_path: Path) -> None:
+    run_dir = fixture(tmp_path, "stopped")
+    state = json.loads((run_dir / "state.json").read_text())
+    (run_dir / "state.json").write_text(json.dumps(state | {"at_once": True}))
+    report = report_of(run_dir)
+    assert report["run"]["at_once"] is True
+    assert RunReport.ran(report) == "stopped at once at marker 1 (interrupt)"
+    assert RunReport.exit(report) == Exit.STOPPED
+
+
+def test_a_peak_not_reset_at_an_intervals_start_is_told_as_such(tmp_path: Path) -> None:
+    run_dir = fixture(tmp_path, "complete")
+    rewrite(
+        run_dir / "markers.jsonl",
+        lambda markers: [m | {"peak_reset": m["tick"] != 2} for m in markers],
+    )
+    RunReport.write(run_dir)
+    first, second = json.loads((run_dir / "report.json").read_text())["intervals"]
+    assert first["server"]["peak_within_interval"] is True
+    assert second["server"]["peak_within_interval"] is False
+    text = (run_dir / "report.txt").read_text()
+    assert text.count("(since before the interval: the peak was not reset)") == 1
+
+
+def test_a_run_whose_ingest_fell_short_is_invalid(tmp_path: Path) -> None:
+    report = report_of(fixture(tmp_path, "short"))
+    assert report["validity"]["valid"] is False
+    assert checks(report) == {
+        "run": "failed",
+        "ingest": "failed",
+        "index": "passed",
+        "restarts": "passed",
+        "skipped": "passed",
+        "errors": "passed",
+    }
+    [run, ingest] = [c for c in report["validity"]["checks"] if c["status"] == "failed"]
+    assert run["detail"] == "the run failed: no progress toward ingest complete in 1 s"
+    assert ingest["detail"] == "20 entries stored, of the 30 the corpus gives"
+    assert (ingest["stored"]["value"], ingest["expected"]["value"]) == (20, 30)
+    assert report["intervals"][-1]["partial"] is True
+    assert report["intervals"][-1]["to"]["markers"][0]["marker"] == "no-progress"
+    assert RunReport.exit(report) == Exit.INVALID
+    assert RunReport.ran(report).startswith("failed at marker 2 (task-end backfill)")
+
+
+def restarted(scrapes: list[dict]) -> list[dict]:
+    starts = scrapes[-1]["metrics"]["taipe_starter_process_starts_total"]
+    scrapes[-1]["metrics"]["taipe_starter_process_starts_total"] = [
+        [labels, 2 if labels["process"] == "indexer" else count] for labels, count in starts
+    ]
+    return scrapes
+
+
+def killed(scrapes: list[dict]) -> list[dict]:
+    scrapes[-1]["metrics"]["taipe_starter_memory_pressure_kills_total"][1][1] = 1
+    return scrapes
+
+
+def failed_exit(scrapes: list[dict]) -> list[dict]:
+    scrapes[-1]["metrics"]["taipe_starter_process_exits_failed_total"][2][1] = 1
+    return scrapes
+
+
+def oom_killed(samples: list[dict]) -> list[dict]:
+    samples[3]["processes"]["indexer"]["memory_events"]["oom_kill"] = 1
+    return samples
+
+
+@pytest.mark.parametrize(
+    ("series", "change", "detail"),
+    [
+        ("metrics.jsonl", restarted, "restarted: indexer"),
+        ("metrics.jsonl", killed, "killed or failed: indexer"),
+        ("metrics.jsonl", failed_exit, "killed or failed: indexer"),
+        ("samples.jsonl", oom_killed, "killed or failed: indexer"),
+    ],
+)
+def test_a_restarted_or_killed_process_fails_the_validity(
+    tmp_path: Path, series: str, change: Callable[[list[dict]], list[dict]], detail: str
+) -> None:
+    run_dir = fixture(tmp_path, "complete")
+    rewrite(run_dir / series, change)
+    report = report_of(run_dir)
+    assert report["validity"]["valid"] is False
+    [failed] = [c for c in report["validity"]["checks"] if c["status"] == "failed"]
+    assert (failed["name"], failed["detail"]) == ("restarts", detail)
+    assert RunReport.exit(report) == Exit.INVALID
+
+
+@pytest.mark.parametrize("series", ["server.jsonl", "collector.jsonl"])
+def test_a_report_at_error_level_fails_the_validity(tmp_path: Path, series: str) -> None:
+    run_dir = fixture(tmp_path, "complete")
+    error = {"level": "ERROR", "fields": {"message": "it broke", "error": f"in {TOPIC}"}}
+    rewrite(run_dir / series, lambda reports: [*reports, error])
+    report = report_of(run_dir)
+    assert report["validity"]["valid"] is False
+    [failed] = [c for c in report["validity"]["checks"] if c["status"] == "failed"]
+    assert failed["name"] == "errors"
+    assert failed["detail"] == f"reports at error level: {series.split('.')[0]}: it broke"
+    assert TOPIC not in json.dumps(report)
+
+
+def test_a_skipped_entry_fails_the_validity(tmp_path: Path) -> None:
+    run_dir = fixture(tmp_path, "complete")
+    skipped = {
+        "level": "WARN",
+        "fields": {"message": "skipping the entry, which failed the indexer twice"},
+    }
+    rewrite(run_dir / "server.jsonl", lambda reports: [*reports, skipped])
+    report = report_of(run_dir)
+    assert checks(report)["skipped"] == "failed"
+    assert report["validity"]["valid"] is False
+
+
+def test_more_entries_stored_than_the_corpus_gives_fail_the_validity(tmp_path: Path) -> None:
+    run_dir = fixture(tmp_path, "complete")
+    rewrite(
+        run_dir / "status.jsonl",
+        lambda topics: [topics[0] | {"log_end": 31, "index_position": 31}],
+    )
+    report = report_of(run_dir)
+    [ingest] = [c for c in report["validity"]["checks"] if c["name"] == "ingest"]
+    assert ingest["status"] == "failed"
+    assert ingest["detail"] == "31 entries stored, of the 30 the corpus gives"
+    assert checks(report)["index"] == "passed"
+
+
+def test_an_index_behind_its_log_at_the_end_fails_the_validity(tmp_path: Path) -> None:
+    run_dir = fixture(tmp_path, "complete")
+    rewrite(
+        run_dir / "status.jsonl",
+        lambda topics: [topics[0] | {"index_position": 29, "entries_behind": 1}],
+    )
+    report = report_of(run_dir)
+    [index] = [c for c in report["validity"]["checks"] if c["name"] == "index"]
+    assert index["status"] == "failed"
+    assert index["detail"] == "the index position is 29 at the log end 30"
+    assert report["validity"]["valid"] is False
+
+
+def test_a_log_that_could_not_be_read_fails_the_end_state(tmp_path: Path) -> None:
+    run_dir = fixture(tmp_path, "complete")
+    rewrite(
+        run_dir / "status.jsonl",
+        lambda topics: [topics[0] | {"log_end": None, "log_error": "it broke"}],
+    )
+    report = report_of(run_dir)
+    assert checks(report)["ingest"] == "failed"
+    assert checks(report)["index"] == "failed"
+
+
+def test_a_run_that_does_not_wait_for_indexing_does_not_check_it(tmp_path: Path) -> None:
+    run_dir = fixture(tmp_path, "complete")
+    manifest = json.loads((run_dir / "manifest.json").read_text())
+    manifest["scenario"]["table"]["run"]["stop_after"] = "ingest"
+    (run_dir / "manifest.json").write_text(json.dumps(manifest))
+    rewrite(run_dir / "markers.jsonl", lambda markers: markers[:3])
+    rewrite(run_dir / "status.jsonl", lambda topics: [topics[0] | {"index_position": 20}])
+    report = report_of(run_dir)
+    assert checks(report)["index"] == "not_made"
+    assert report["validity"]["valid"] is True
+
+
+def test_a_run_without_a_backfill_does_not_check_its_ingest(tmp_path: Path) -> None:
+    run_dir = fixture(tmp_path, "complete")
+    manifest = json.loads((run_dir / "manifest.json").read_text())
+    manifest["scenario"]["table"]["task"] = []
+    manifest["scenario"]["table"]["run"] = {"data": "/fixture"}
+    (run_dir / "manifest.json").write_text(json.dumps(manifest))
+    rewrite(run_dir / "markers.jsonl", lambda markers: [])
+    rewrite(run_dir / "status.jsonl", lambda topics: [topics[0] | {"log_end": 0}])
+    report = report_of(run_dir)
+    assert checks(report)["ingest"] == "not_made"
+    assert checks(report)["index"] == "not_made"
+    assert report["validity"]["load"] == []
+    assert len(report["intervals"]) == 1
+
+
+def test_scrapes_without_the_starters_metrics_do_not_check_restarts(tmp_path: Path) -> None:
+    run_dir = fixture(tmp_path, "complete")
+    rewrite(
+        run_dir / "metrics.jsonl",
+        lambda scrapes: [
+            {k: v for k, v in s.items() if k != "metrics"} | {"error": "no"} for s in scrapes
+        ],
+    )
+    report = report_of(run_dir)
+    assert checks(report)["restarts"] == "not_made"
+    assert report["intervals"][0]["server"]["ingest"] is None
+    assert report["validity"]["load"][0]["busy_refusals"] is None
+    assert report["validity"]["load"][0]["collector_set_the_pace"] is False
+
+
+def test_a_run_still_running_is_not_reported(tmp_path: Path) -> None:
+    run_dir = fixture(tmp_path, "complete")
+    (run_dir / "state.json").write_text('{"state": "running", "marker": null}')
+    held = os.open(run_dir, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        with pytest.raises(UsageError, match="still running"):
+            Recorded.read(run_dir)
+    finally:
+        os.close(held)
+
+
+def test_the_report_command_writes_the_report_and_exits_as_the_run_ended(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    for name, code, said in (
+        ("complete", Exit.VALID, "valid"),
+        ("stopped", Exit.STOPPED, "valid"),
+        ("short", Exit.INVALID, "invalid, failing run, ingest"),
+    ):
+        run_dir = fixture(tmp_path, name)
+        assert main(["report", str(run_dir)]) == code
+        for written in (RunReport.JSON, RunReport.TEXT, RunReport.SUMMARY):
+            assert (run_dir / written).is_file()
+        assert f"reported in {run_dir / RunReport.TEXT}: {said}\n" in capfd.readouterr().err
+
+
+def test_a_directory_that_is_no_run_directory_is_a_usage_error(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["report", str(tmp_path)]) == Exit.USAGE
+    assert f"{tmp_path} is not a run directory" in capfd.readouterr().err
+
+
+def test_status_is_kept_for_its_topic_records_alone(tmp_path: Path) -> None:
+    records = [
+        {"kind": "stream", "topic": TOPIC, "identity": "bb", "path": "/home/someone/a.jsonl"},
+        {"kind": "topic", "id": TOPIC, "name": "perf", "log_end": 3},
+        {"kind": "identity", "id": "bb", "name": "collector"},
+        {"kind": "server", "processes": False, "reason": "unreachable"},
+    ]
+    body = "\n".join(f"echo '{json.dumps(record)}'" for record in records)
+    server = script(tmp_path / "taipe-server", f'[ "$1" = status ] || exit 9\n{body}\nexit 1')
+    assert Server.topics(server, tmp_path / "server.toml") == [records[1]]
+
+
+def test_status_that_printed_nothing_and_failed_is_not_kept(tmp_path: Path) -> None:
+    server = script(tmp_path / "taipe-server", "exit 1")
+    assert Server.topics(server, tmp_path / "server.toml") is None
+    assert Server.topics(tmp_path / "missing", tmp_path / "server.toml") is None
+    printed_none = script(tmp_path / "quiet", "exit 0")
+    assert Server.topics(printed_none, tmp_path / "server.toml") == []

@@ -1,0 +1,5 @@
+{"role":"starter","timestamp":"2027-01-15T08:00:00.000000Z","level":"INFO","fields":{"message":"build"},"target":"taipe_starter"}
+{"role":"starter","timestamp":"2027-01-15T08:00:00.000000Z","level":"INFO","fields":{"message":"starting"},"target":"taipe_starter"}
+{"role":"indexer","timestamp":"2027-01-15T08:00:00.000000Z","level":"INFO","fields":{"message":"trained a dictionary"},"target":"taipe_indexer"}
+{"role":"starter","timestamp":"2027-01-15T08:00:00.000000Z","level":"INFO","fields":{"message":"stopping"},"target":"taipe_starter"}
+{"role":"starter","timestamp":"2027-01-15T08:00:00.000000Z","level":"INFO","fields":{"message":"stopped"},"target":"taipe_starter"}

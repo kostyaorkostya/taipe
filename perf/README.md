@@ -9,7 +9,9 @@ repository's root.
 So far `run` starts the server in the cgroup with the scenario's
 configuration, registers a topic and two identities, backfills the corpus
 through the collector, records markers and samples until the run stops,
-stops the server and removes the data directory. It writes no report yet.
+stops the server, removes the data directory and writes the run's report.
+`report` writes the report of any run directory. The report has no query
+section yet.
 
 ## Commands
 
@@ -67,6 +69,14 @@ perf/.venv/bin/taipe-perf run perf/scenarios/smoke.toml \
 `--keep-data` keeps the data directory after the run; `taipe-server status
 --config perf/runs/smoke-1/server.toml` then reads it.
 
+The run ends by writing its report, unless it was stopped at once. Write
+the report of a run directory, again or for a run stopped at once or whose
+perf harness died, with:
+
+```sh
+perf/.venv/bin/taipe-perf report perf/runs/smoke-1
+```
+
 Remove the cgroup once no run uses it; the perf harness removes the
 children it made in it:
 
@@ -96,10 +106,13 @@ TAIPE_PERF_CGROUP=/sys/fs/cgroup/perf TAIPE_PERF_BINARIES=$PWD/target/profiling 
 |---|---|
 | 0 | a completed valid run |
 | 1 | the perf harness failed |
-| 2 | a usage error: the command line or the scenario is wrong, the server refuses the configuration it renders, or the run directory exists |
+| 2 | a usage error: the command line or the scenario is wrong, the server refuses the configuration it renders, or the run directory exists; for `report`, a directory that holds no manifest or whose run is still running |
 | 3 | an environment the perf harness cannot use: a binary that does not run, a cgroup or a corpus it cannot use |
-| 4 | an invalid run: the server failed to start, register or stop, the collector failed, or the run made no progress |
-| 5 | a run stopped early by SIGINT, SIGTERM or SIGHUP |
+| 4 | an invalid run: the server failed to start, register or stop, the collector failed, the run made no progress, or a check of its report failed |
+| 5 | a run stopped early by SIGINT, SIGTERM or SIGHUP, or, for `report`, one whose perf harness ended without stopping it |
+
+`report` exits with the status of the run it reports: 5 for a run stopped
+early or cut off, else 4 for an invalid run, else 0.
 
 ## Scenario
 
@@ -182,9 +195,10 @@ ends invalid.
    say, in their own cgroups, and records a marker at each task's start and
    end and at ingest and index complete, until the run stops.
 7. Stops the tasks still running, stops the server by SIGTERM, samples the
-   data directory and its databases' tables once more, and prints what its
-   `data` takes on disk.
+   data directory and its databases' tables once more, prints what its
+   `data` takes on disk, and has `taipe-server status` read the data.
 8. Removes the cgroup's children, and the data directory unless kept.
+9. Writes the run's report, unless the run was stopped at once.
 
 The first SIGINT, SIGTERM or SIGHUP stops the run in order, unless it was
 ignored as the command started, as under `nohup`. One that arrives before
@@ -228,3 +242,60 @@ and the ones after that a second apart.
 | `samples.jsonl` | a sample a line: `tick`, `time`, `wall`, the `tasks` running; in `server`, CPU time and throttling (`cpu.stat`), anonymous and kernel memory, file cache, current memory and peak memory, memory events and pressure stall totals of `server/server`, the cgroup the starter puts the server's limits on, and bytes read and written per device (`io.stat`) of `server`, the cgroup delegated to the server, which also holds the starter; in `processes`, for each cgroup below `server/server` and for the starter's, `server/supervisor`, which lies outside `server/server`, so outside the CPU and memory of the `server` record, CPU time, anonymous and kernel memory, memory events and pressure stall totals; the same in `clients` for the collector's and the driver's cgroups; and the size of each file of the data directory's trees `logs`, `indexes` and `control`. The peak is the peak since the last marker where that marker's `peak_reset` is true, else since the cgroup was made. `server`'s memory events count those of each process's own limit too. A last line, `after_stop`, has the sizes after the server stopped and in `tables` each database's tables and indexes by SQLite's `dbstat`: the pages of the database's file, without what its WAL holds, whose size is in the sizes beside them |
 | `metrics.jsonl` | a scrape of the metrics socket a line: `tick`, `time`, `wall`, `tasks`, and `metrics`, each metric's series as their labels and value, or `error` when the scrape failed |
 | `state.json` | `state`: `running`, `completed`, `stopped_early` or `failed`, with `error` for the last and `at_once` for a run stopped at once, and `marker`, the last marker recorded. The perf harness holds an `flock` on the run directory until it has written its last state: a run that says `running`, or has no `state.json`, while no perf harness holds that lock was cut off. |
+| `status.jsonl` | the `topic` records `taipe-server status` printed once the server stopped cleanly (its other records name the corpus's paths) |
+| `report.json`, `report.txt`, `summary.md` | the report |
+
+## Report
+
+`report.json` carries `schema_version`. Each number in it is an object of
+its `value`, its `unit` and its `class`: `deterministic`, decided by the
+corpus and the code (the entries the corpus gives, those stored and
+indexed at the end, entries skipped); `resource` (CPU, memory, stalls,
+memory events, throttling, bytes written and read, sizes on disk); or
+`timing` (times, and what was ingested and indexed in an interval and its
+rate, since where a marker falls depends on the sampling). A tick or a
+marker's `seq` is an identifier, not a number of the run. The classes are a
+first guess. `report.txt` holds the same numbers as words, and `summary.md`
+the server's numbers of each interval, for a job's summary or a comment.
+Each starts with the SHA-256 of each binary.
+
+The report covers each interval between two ticks that hold markers, and
+from the first sample or to the last where no marker is there. Of each:
+
+- for each of the server's processes, the starter included, and for the
+  collector and the driver: CPU seconds, cores used, its share of the CPU
+  the server's processes used, its highest anonymous and kernel memory
+  sampled, its time stalled on CPU, memory and I/O (pressure stall `some`),
+  and its memory events;
+- for the server: CPU seconds and cores against `resources.cpus`,
+  throttling, its peak memory and whether that peak was reset at the
+  interval's start, the highest file cache sampled, stalls; entries and
+  line bytes ingested and indexed, docs and doc text bytes written, and
+  their rates; device bytes written and read; write amplification, device
+  bytes written over line bytes ingested; and the size of each database,
+  WAL and shared-memory file at the interval's end, summed over the topics
+  by tree and file name, such as `logs/log.db`;
+- where to look: the process with the largest share of the CPU, and the
+  one stalled longest.
+
+A run's last interval is partial unless the run completed. After the
+intervals come the sizes of each database and of its tables once the
+server stopped, and what the numbers do not control.
+
+Validity: a run is invalid when one check fails. A check that cannot be
+made is listed as not made, which does not make the run invalid.
+
+| Check | Fails when | Not made when |
+|---|---|---|
+| `run` | the run failed (`state.json`) | |
+| `ingest` | the entries stored, the log ends of `status`, differ from those the corpus gives, or a log could not be read | the run backfills nothing, it stopped before ingest complete, or `status` was not read |
+| `index` | an index position differs from its log's end, or a log or an index could not be read | the run does not stop at index complete and did not reach it, it stopped before index complete, or `status` was not read |
+| `restarts` | the last scrape counts more than one start of a process, a kill under memory pressure or a failed exit, or a process's `oom_kill` events grew | no scrape held the starter's metrics |
+| `skipped` | the server reported skipping an entry that failed the indexer twice | the server wrote no reports |
+| `errors` | the server or the collector reported at error level; the report names only the messages | |
+
+It also states, for the backfill, the collector's cores and the ingest
+front's busy refusals while it ran, and that the collector set the pace
+when it used at least 0.9 of a core with no refusal; and, over the whole
+run, the server's CPU throttling and the memory events of the server and
+of each process.

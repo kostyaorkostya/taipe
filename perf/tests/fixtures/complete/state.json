@@ -1,0 +1,12 @@
+{
+  "state": "completed",
+  "marker": {
+    "seq": 3,
+    "marker": "index-complete",
+    "task": null,
+    "tick": 3,
+    "time": 3.0,
+    "wall": 1800000003.0,
+    "peak_reset": true
+  }
+}

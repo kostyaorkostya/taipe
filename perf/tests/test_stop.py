@@ -301,6 +301,7 @@ def test_the_same_signal_twice_while_a_scrape_waits_stops_the_run_at_once(
     assert "stopped at once" in told
     assert harness.state()["at_once"] is True
     assert not [s for s in series(harness, "samples.jsonl") if s.get("after_stop")]
+    assert not (harness.run_dir / "report.json").exists()
     assert not data_directories(scratch)
 
 
@@ -329,6 +330,7 @@ def test_a_second_interrupt_kills_the_run_at_once_and_measures_nothing_more(
     assert state["marker"] == series(harness, "markers.jsonl")[-1]
     assert {"text": "stopped cleanly"} not in server_said(harness)
     assert not [s for s in series(harness, "samples.jsonl") if s.get("after_stop")]
+    assert not (harness.run_dir / "report.json").exists()
     assert "the server's data took" not in said
     assert not data_directories(scratch)
 
@@ -352,4 +354,22 @@ def test_a_run_that_makes_no_progress_is_stopped_in_order_and_ends_invalid(
     collector = [r["fields"]["message"] for r in series(harness, "collector.jsonl")]
     assert collector == ["connected", "stopping"]
     assert [s for s in series(harness, "samples.jsonl") if s.get("after_stop")]
+    report = json.loads((harness.run_dir / "report.json").read_text())
+    assert report["validity"]["valid"] is False
+    assert "reported in" in said
+    assert not data_directories(scratch)
+
+
+@needs_cgroup
+def test_a_completed_run_whose_server_reported_an_error_ends_invalid(
+    scratch: Path, cgroup: Path
+) -> None:
+    harness = Harness(scratch, given(scratch, cgroup), env={"FAKE_ERROR": "it broke"})
+    code, said = harness.finish()
+    assert code == Exit.INVALID, said
+    assert harness.state() == {"state": "completed", "marker": None}
+    assert "invalid, failing errors" in said
+    report = json.loads((harness.run_dir / "report.json").read_text())
+    [failed] = [c for c in report["validity"]["checks"] if c["status"] == "failed"]
+    assert failed["detail"] == "reports at error level: server: it broke"
     assert not data_directories(scratch)

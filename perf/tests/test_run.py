@@ -252,6 +252,18 @@ def test_a_backfill_is_ingested_and_indexed_and_recorded_throughout(
     assert all(m["peak_reset"] for m in markers)
     state = json.loads((run_dir / "state.json").read_text())
     assert state == {"state": "completed", "marker": markers[-1]}
+    [topic] = series(run_dir, "status.jsonl")
+    assert (topic["log_end"], topic["index_position"]) == (expected, expected)
+    report = json.loads((run_dir / "report.json").read_text())
+    assert report["validity"]["valid"] is True
+    assert {c["name"]: c["status"] for c in report["validity"]["checks"]} == dict.fromkeys(
+        ("run", "ingest", "index", "restarts", "skipped", "errors"), "passed"
+    )
+    assert [i["partial"] for i in report["intervals"]] == [False] * len(report["intervals"])
+    assert report["intervals"][0]["server"]["ingest"]["entries"]["value"] == expected
+    assert (run_dir / "report.txt").is_file()
+    assert (run_dir / "summary.md").is_file()
+    assert f"reported in {run_dir / 'report.txt'}: valid" in said
 
     scrapes = {s["tick"]: s for s in series(run_dir, "metrics.jsonl")}
     at_index = scrapes[at["index-complete"]]
@@ -356,4 +368,9 @@ def test_an_interrupted_backfill_leaves_a_readable_run_directory(
     assert messages(run_dir, "stopped")
     collector = [r["fields"]["message"] for r in series(run_dir, "collector.jsonl")]
     assert collector == ["connected", "stopping"]
+    report = json.loads((run_dir / "report.json").read_text())
+    checks = {c["name"]: c["status"] for c in report["validity"]["checks"]}
+    assert (checks["ingest"], checks["index"]) == ("not_made", "not_made")
+    assert report["intervals"][-1]["partial"] is True
+    assert report["run"]["at_marker"]["marker"] == "interrupt"
     assert not list(scratch.glob("taipe-perf-*"))
