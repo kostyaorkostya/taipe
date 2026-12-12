@@ -336,7 +336,7 @@ impl Scraped {
 /// The state of a process, as the starter's metrics give it.
 #[derive(Debug, PartialEq, Eq)]
 struct ProcessStatus {
-    name: String,
+    name: &'static str,
     running: bool,
     starts: u64,
     last_start: u64,
@@ -352,7 +352,7 @@ struct Series {
     running: Option<u64>,
     last_start: Option<u64>,
     exits: Option<u64>,
-    last_exit_failed: BTreeMap<String, u64>,
+    last_exit_failed: [Option<u64>; ExitReason::VALUES.len()],
 }
 
 impl ProcessStatus {
@@ -379,7 +379,8 @@ impl ProcessStatus {
         }
         let body = std::str::from_utf8(&answer[head..])
             .map_err(|error| format!("the answer is not UTF-8: {error}"))?;
-        let mut named: Vec<(String, Series)> = Vec::new();
+        let processes = <taipe_metrics::table::Process as Label>::VALUES;
+        let mut named: Vec<Series> = processes.iter().map(|_| Series::default()).collect();
         for line in body.lines().filter(|line| !line.starts_with('#')) {
             let Some((series, value)) = line.rsplit_once(' ') else {
                 continue;
@@ -403,14 +404,11 @@ impl ProcessStatus {
             let process = labels
                 .get(<taipe_metrics::table::Process as Label>::NAME)
                 .ok_or_else(|| format!("a sample of {name} without its process: {sample}"))?;
-            let at = named
+            let at = processes
                 .iter()
-                .position(|(named, _)| named == process)
-                .unwrap_or_else(|| {
-                    named.push(((*process).to_owned(), Series::default()));
-                    named.len() - 1
-                });
-            let series = &mut named[at].1;
+                .position(|known| known == process)
+                .ok_or_else(|| format!("a sample of {name} of another process: {sample}"))?;
+            let series = &mut named[at];
             if name == STARTS.name() {
                 series.starts = Some(value);
             } else if name == RUNNING.name() {
@@ -423,12 +421,17 @@ impl ProcessStatus {
                 let reason = labels
                     .get(ExitReason::NAME)
                     .ok_or_else(|| format!("a sample of {name} without its reason: {sample}"))?;
-                series.last_exit_failed.insert((*reason).to_owned(), value);
+                let at = ExitReason::VALUES
+                    .iter()
+                    .position(|known| known == reason)
+                    .ok_or_else(|| format!("a sample of {name} of another reason: {sample}"))?;
+                series.last_exit_failed[at] = Some(value);
             }
         }
-        named
-            .into_iter()
-            .map(|(name, series)| Self::of(name, &series))
+        processes
+            .iter()
+            .zip(&named)
+            .map(|(&name, series)| Self::of(name, series))
             .collect()
     }
 
@@ -461,7 +464,7 @@ impl ProcessStatus {
             .collect()
     }
 
-    fn of(name: String, series: &Series) -> Result<Self, String> {
+    fn of(name: &'static str, series: &Series) -> Result<Self, String> {
         let missing = || format!("the starter's metrics of {name} are not all there");
         let (Some(starts), Some(running), Some(last_start), Some(exits)) = (
             series.starts,
@@ -472,10 +475,10 @@ impl ProcessStatus {
             return Err(missing());
         };
         let mut failed = None;
-        for &reason in ExitReason::VALUES {
-            match series.last_exit_failed.get(reason) {
+        for (&reason, last) in ExitReason::VALUES.iter().zip(series.last_exit_failed) {
+            match last {
                 None => return Err(missing()),
-                Some(&0) => {}
+                Some(0) => {}
                 Some(_) => failed = failed.or(Some(reason)),
             }
         }
@@ -612,7 +615,7 @@ mod tests {
     #[test]
     fn each_process_the_starters_metrics_name_is_read_in_their_order() {
         let processes = ProcessStatus::parse(&answer(&recorded(), "a \"label\"\n")).unwrap();
-        let names: Vec<&str> = processes.iter().map(|process| &*process.name).collect();
+        let names: Vec<&str> = processes.iter().map(|process| process.name).collect();
         assert_eq!(names, Process::VALUES);
     }
 
@@ -621,7 +624,7 @@ mod tests {
         assert_eq!(
             status("indexer"),
             ProcessStatus {
-                name: "indexer".into(),
+                name: "indexer",
                 running: true,
                 starts: 2,
                 last_start: 1_700_000_000,
@@ -713,6 +716,40 @@ mod tests {
             assert_eq!(
                 error, "the starter's metrics of backup are not all there",
                 "{needle}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_answer_without_the_starters_metrics_is_refused() {
+        let empty = Asked::Metrics.response(|_| {});
+        assert_eq!(
+            ProcessStatus::parse(&empty).unwrap_err(),
+            "the starter's metrics of ingest-front are not all there"
+        );
+        let whole = answer(&recorded(), "");
+        let without_backup = without(&whole, "process=\"backup\"");
+        assert_eq!(
+            ProcessStatus::parse(&without_backup).unwrap_err(),
+            "the starter's metrics of backup are not all there"
+        );
+    }
+
+    #[test]
+    fn a_sample_of_a_process_or_a_reason_outside_the_table_is_refused() {
+        for (metric, labels, other) in [
+            (STARTS.name(), "{process=\"elsewhere\"}", "process"),
+            (
+                LAST_EXIT_FAILED.name(),
+                "{process=\"admin\",reason=\"x\"}",
+                "reason",
+            ),
+        ] {
+            let mut bad = answer(&recorded(), "");
+            bad.extend_from_slice(format!("{metric}{labels} 1\n").as_bytes());
+            assert_eq!(
+                ProcessStatus::parse(&bad).unwrap_err(),
+                format!("a sample of {metric} of another {other}: {labels} 1")
             );
         }
     }
