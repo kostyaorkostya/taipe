@@ -635,7 +635,8 @@ impl ProcessState {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{Read as _, Write as _};
+    use std::cell::Cell;
+    use std::io::{self, Read as _, Write as _};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::sync::mpsc;
     use std::thread;
@@ -647,7 +648,7 @@ mod tests {
         AddressFamily, SocketAddrUnix, SocketFlags, SocketType, bind, connect, listen, socket_with,
     };
     use serde_json::json;
-    use taipe_core::clock::SystemClock;
+    use taipe_core::clock::{Clock, Instant, SystemClock};
     use taipe_metrics::table::{
         EXITS, ExitReason, LAST_EXIT_FAILED, Process, RUNNING, START_TIMESTAMP, STARTS, TABLE,
     };
@@ -1143,6 +1144,106 @@ mod tests {
                 "socket": socket.display().to_string(),
             })
         );
+    }
+
+    /// A clock that stands still until its `jumps_at`th reading, then reads an
+    /// hour on.
+    struct Late {
+        at: Instant,
+        read: Cell<usize>,
+        jumps_at: usize,
+    }
+
+    impl Clock for Late {
+        fn now(&self) -> Instant {
+            self.read.set(self.read.get() + 1);
+            if self.read.get() < self.jumps_at {
+                self.at
+            } else {
+                self.at + Duration::from_secs(3600)
+            }
+        }
+
+        fn wall(&self) -> jiff::Timestamp {
+            jiff::Timestamp::UNIX_EPOCH
+        }
+    }
+
+    #[test]
+    fn a_scrape_past_its_deadline_before_any_step_is_a_failed_scrape() {
+        for (jumps_at, step) in [(2, "connect"), (3, "send"), (4, "read")] {
+            let dir = TempDir::new().unwrap();
+            let socket = dir.path().join("metrics.sock");
+            let _listening = UnixListener::bind(&socket).unwrap();
+            let clock = Late {
+                at: SystemClock.now(),
+                read: Cell::new(0),
+                jumps_at,
+            };
+            assert_eq!(
+                Scraped::of(Some(&socket), Limits::SCRAPE, &clock),
+                Scraped::Failed {
+                    socket,
+                    error: "no whole answer in time".into(),
+                },
+                "{step}"
+            );
+            assert_eq!(clock.read.get(), jumps_at, "{step}");
+        }
+    }
+
+    #[test]
+    fn a_peer_that_closes_with_the_request_unread_is_a_failed_scrape_with_its_error() {
+        let dir = TempDir::new().unwrap();
+        let socket = dir.path().join("metrics.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let (done, closed) = mpsc::channel();
+        thread::spawn(move || {
+            let stream = accepted(&listener);
+            ready(&stream, PollFlags::IN);
+            drop(stream);
+            let _ = done.send(());
+        });
+        assert_eq!(
+            Scraped::of(Some(&socket), Limits::SCRAPE, &SystemClock),
+            Scraped::Failed {
+                socket,
+                error: io::Error::from_raw_os_error(Errno::CONNRESET.raw_os_error()).to_string(),
+            }
+        );
+        closed.recv_timeout(WITHIN).unwrap();
+    }
+
+    #[test]
+    fn a_line_without_a_value_is_skipped_and_a_label_value_not_quoted_refused() {
+        let mut skipped = answer(&recorded(), "");
+        skipped.extend_from_slice(format!("{}\n", STARTS.name()).as_bytes());
+        let dir = TempDir::new().unwrap();
+        let socket = dir.path().join("metrics.sock");
+        let serving = peer(&dir, skipped, false);
+        assert_eq!(
+            Scraped::of(Some(&socket), Limits::SCRAPE, &SystemClock),
+            Scraped::Processes {
+                socket,
+                processes: ProcessState::parse(&answer(&recorded(), "")).unwrap(),
+            }
+        );
+        served(&serving);
+
+        let name = STARTS.name();
+        let mut refused = answer(&recorded(), "");
+        refused.extend_from_slice(format!("{name}{{process=\"admin}} 1\n").as_bytes());
+        let dir = TempDir::new().unwrap();
+        let socket = dir.path().join("metrics.sock");
+        let serving = peer(&dir, refused, false);
+        assert_eq!(
+            Scraped::of(Some(&socket), Limits::SCRAPE, &SystemClock),
+            Scraped::Failed {
+                socket,
+                error: format!("a malformed sample of {name}: {{process=\"admin}} 1"),
+            }
+        );
+        served(&serving);
     }
 
     #[test]

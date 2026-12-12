@@ -2,14 +2,19 @@
 //! server started from the binary.
 
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::fs;
+use std::io::{self, Read, Write as _};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc;
 use std::thread;
 
 use curve25519_dalek::MontgomeryPoint;
-use rustix::process::{Pid, Signal, kill_process};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::io::Errno;
+use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process, waitid};
 use serde_json::{Value, json};
 use taipe_core::clock::{Clock as _, SystemClock};
 use taipe_core::index::Timestamp;
@@ -18,6 +23,8 @@ use taipe_core::index::{Indexer, Parsers, Step, Watch};
 use taipe_core::log::conformance::{APPENDED, push_at};
 use taipe_core::log::{Harness, IdentityId, ReadLimit, StreamId, TopicId};
 use taipe_core::registry::{Change, PublicKey, RegistryWrite};
+use taipe_metrics::table::TABLE;
+use taipe_metrics::{Asked, MemoryMetrics};
 use taipe_sqlite::{SqliteLogs, SqliteReader, SqliteRegistry, create_index, index_path, log_path};
 use tempfile::TempDir;
 
@@ -75,6 +82,10 @@ impl Running {
             let _ = done.send(bytes);
         });
         read
+    }
+
+    fn pid(&self) -> Pid {
+        Pid::from_raw(i32::try_from(self.child.id()).unwrap()).unwrap()
     }
 
     /// Waits until `status` closes its output and ends, failing past
@@ -802,4 +813,282 @@ fn a_server_is_read_with_its_processes_and_once_stopped_without() {
         dir.path().join("metrics.sock").display().to_string()
     );
     assert_eq!(of(&stopped, "process"), Vec::<Value>::new());
+}
+
+#[test]
+fn a_configuration_missing_or_not_toml_prints_nothing_and_says_why() {
+    let dir = TempDir::new().unwrap();
+    let missing = dir.path().join("missing.toml");
+    let not_toml = dir.path().join("server.toml");
+    fs::write(&not_toml, "data =\n").unwrap();
+    let absent = io::Error::from_raw_os_error(Errno::NOENT.raw_os_error()).to_string();
+
+    for (config, error) in [(&missing, absent.as_str()), (&not_toml, "TOML parse error")] {
+        let output = Running::start(config, None).output();
+
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.stdout, b"");
+        let said = String::from_utf8(output.stderr).unwrap();
+        let prefix = format!("taipe-server status: {}: ", config.display());
+        assert!(said.starts_with(&prefix), "{said}");
+        assert!(said.contains(error), "{said}");
+    }
+}
+
+/// The fields of a `topic` record read from its databases.
+const READ_FIELDS: [&str; 5] = [
+    "log_end",
+    "streams",
+    "index_position",
+    "entries_behind",
+    "last_append",
+];
+
+#[test]
+fn a_topic_whose_databases_cannot_be_reached_is_reported_and_read_no_further() {
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    registry(&data);
+    log(&data, ALPHA, &[stream(7, "a")], &["1\n"]);
+    index(&data, ALPHA, 16, 1);
+    configure(dir.path());
+    let unreachable = [log_path(&data, ALPHA), index_path(&data, ALPHA)];
+    let search = |mode| {
+        for path in &unreachable {
+            fs::set_permissions(path.parent().unwrap(), fs::Permissions::from_mode(mode)).unwrap();
+        }
+    };
+
+    search(0);
+    let (code, records) = status(dir.path());
+    search(0o700);
+
+    assert_eq!(code, 1);
+    assert_eq!(of(&records, "stream"), Vec::<Value>::new());
+    let alpha = &of(&records, "topic")[0];
+    let denied = io::Error::from_raw_os_error(Errno::ACCESS.raw_os_error());
+    assert_eq!(
+        alpha["log_error"],
+        format!("{}: {denied}", unreachable[0].display())
+    );
+    assert_eq!(
+        alpha["index_error"],
+        format!("{}: {denied}", unreachable[1].display())
+    );
+    for field in READ_FIELDS {
+        assert_eq!(alpha[field], Value::Null, "{field}");
+    }
+    assert_eq!(of(&records, "topic")[1]["log_error"], Value::Null);
+}
+
+/// Opens the database at `path` and runs `sql` on it, returning the
+/// connection, which keeps the change in its write-ahead log while open.
+fn damaged(path: &Path, sql: &str) -> rusqlite::Connection {
+    let damaging = rusqlite::Connection::open(path).unwrap();
+    damaging.execute_batch(sql).unwrap();
+    damaging
+}
+
+#[test]
+fn an_index_whose_position_cannot_be_read_leaves_its_topic_without_a_lag() {
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    registry(&data);
+    log(&data, ALPHA, &[stream(7, "a")], &["1\n", "2\n"]);
+    index(&data, ALPHA, 16, 1);
+    let damaging = damaged(
+        &index_path(&data, ALPHA),
+        "UPDATE checkpoints SET topic_chain = x'00'",
+    );
+    configure(dir.path());
+
+    let (code, records) = status(dir.path());
+    drop(damaging);
+
+    assert_eq!(code, 1);
+    let alpha = &of(&records, "topic")[0];
+    let error = alpha["index_error"].as_str().unwrap();
+    assert!(
+        error.contains("32 byte value out of 1 byte blob"),
+        "{error}"
+    );
+    assert_eq!(alpha["log_error"], Value::Null);
+    assert_eq!(alpha["log_end"], 2);
+    assert_eq!(alpha["index_position"], Value::Null);
+    assert_eq!(alpha["entries_behind"], Value::Null);
+}
+
+#[test]
+fn an_index_of_another_topic_is_reported_in_its_topics_record() {
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    registry(&data);
+    log(&data, ALPHA, &[stream(7, "a")], &["1\n"]);
+    index(&data, ALPHA, 16, 1);
+    log(&data, BETA, &[stream(8, "b")], &["1\n"]);
+    fs::create_dir_all(index_path(&data, BETA).parent().unwrap().parent().unwrap()).unwrap();
+    fs::rename(
+        index_path(&data, ALPHA).parent().unwrap(),
+        index_path(&data, BETA).parent().unwrap(),
+    )
+    .unwrap();
+    configure(dir.path());
+
+    let (code, records) = status(dir.path());
+
+    assert_eq!(code, 1);
+    let topics = of(&records, "topic");
+    assert_eq!(topics[0]["index_error"], Value::Null);
+    assert_eq!(topics[0]["index_position"], Value::Null);
+    assert_eq!(
+        topics[1]["index_error"],
+        "the index belongs to another topic"
+    );
+    assert_eq!(topics[1]["index_position"], Value::Null);
+    assert_eq!(topics[1]["entries_behind"], Value::Null);
+    assert_eq!(topics[1]["log_end"], 1);
+}
+
+#[test]
+fn a_log_whose_end_cannot_be_read_nulls_its_fields() {
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    registry(&data);
+    log(&data, ALPHA, &[stream(7, "a")], &["1\n"]);
+    let damaging = damaged(
+        &log_path(&data, ALPHA),
+        "UPDATE entries SET topic_chain = x'00'",
+    );
+    configure(dir.path());
+
+    let (code, records) = status(dir.path());
+    drop(damaging);
+
+    assert_eq!(code, 1);
+    assert_eq!(of(&records, "stream"), Vec::<Value>::new());
+    let alpha = &of(&records, "topic")[0];
+    let error = alpha["log_error"].as_str().unwrap();
+    assert!(
+        error.contains("32 byte value out of 1 byte blob"),
+        "{error}"
+    );
+    for field in READ_FIELDS {
+        assert_eq!(alpha[field], Value::Null, "{field}");
+    }
+    assert_eq!(
+        of(&records, "identity")[0],
+        identity(7, "alpha-writer", Some(ALPHA), &Value::Null, &Value::Null)
+    );
+}
+
+#[test]
+fn a_metrics_socket_path_too_long_for_an_address_is_unreachable() {
+    let dir = TempDir::new().unwrap();
+    configure(dir.path());
+    let socket = dir.path().join("s".repeat(200));
+
+    let (code, records) =
+        records(&Running::start(&dir.path().join("server.toml"), Some(&socket)).output());
+
+    assert_eq!(code, 0);
+    assert_eq!(
+        records,
+        [json!({
+            "kind": "server",
+            "processes": false,
+            "reason": "unreachable",
+            "error": io::Error::from_raw_os_error(Errno::NAMETOOLONG.raw_os_error()).to_string(),
+            "socket": socket.display().to_string(),
+        })]
+    );
+}
+
+/// Waits until `fd` is ready to read, failing past [`WITHIN`].
+fn readable(fd: impl std::os::fd::AsFd) {
+    let mut polled = [PollFd::new(&fd, PollFlags::IN)];
+    let ready = poll(&mut polled, Some(&Timespec::try_from(WITHIN).unwrap())).unwrap();
+    assert_eq!(ready, 1, "nothing to read within {WITHIN:?}");
+}
+
+/// Returns the number of the one socket `pid` holds open.
+fn socket_of(pid: Pid) -> String {
+    let mut sockets = fs::read_dir(format!("/proc/{}/fd", pid.as_raw_nonzero()))
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| {
+            fs::read_link(entry.path())
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("socket:")
+        })
+        .map(|entry| entry.file_name().into_string().unwrap());
+    let socket = sockets.next().expect("no socket open");
+    assert_eq!(sockets.next(), None);
+    socket
+}
+
+/// Returns whether `pid` sleeps in a system call on the descriptor `fd`.
+fn sleeps_on(pid: Pid, fd: &str) -> bool {
+    let pid = pid.as_raw_nonzero();
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let syscall = fs::read_to_string(format!("/proc/{pid}/syscall")).unwrap();
+    let fd = format!("{:#x}", fd.parse::<u32>().unwrap());
+    stat.rsplit_once(") ").unwrap().1.starts_with('S')
+        && syscall.split(' ').nth(1) == Some(fd.as_str())
+}
+
+#[test]
+fn a_read_of_the_answer_interrupted_by_a_stop_goes_on_once_continued() {
+    let dir = TempDir::new().unwrap();
+    configure(dir.path());
+    let socket = dir.path().join("metrics.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let running = Running::start(&dir.path().join("server.toml"), Some(&socket));
+
+    readable(&listener);
+    let (mut stream, _) = listener.accept().unwrap();
+    stream.set_read_timeout(Some(WITHIN)).unwrap();
+    let mut request = Vec::new();
+    while !request.ends_with(b"\r\n\r\n") {
+        let mut chunk = [0; 4096];
+        let read = stream.read(&mut chunk).unwrap();
+        assert!(read > 0 && request.len() + read <= 4096, "{request:?}");
+        request.extend_from_slice(&chunk[..read]);
+    }
+    let pid = running.pid();
+    let fd = socket_of(pid);
+    let deadline = SystemClock.now() + WITHIN;
+    while !sleeps_on(pid, &fd) {
+        assert!(
+            SystemClock.now() < deadline,
+            "status never waited on its read"
+        );
+        thread::yield_now();
+    }
+    kill_process(pid, Signal::STOP).unwrap();
+    let stopped = waitid(
+        WaitId::Pid(pid),
+        WaitIdOptions::STOPPED | WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(stopped.stopped());
+    kill_process(pid, Signal::CONT).unwrap();
+    let page = MemoryMetrics::new();
+    let _ =
+        stream.write_all(&Asked::Metrics.response(|out| TABLE.render(&[("starter", &page)], out)));
+    drop(stream);
+
+    let (code, records) = records(&running.output());
+
+    assert_eq!(code, 0);
+    assert_eq!(
+        of(&records, "server"),
+        [json!({
+            "kind": "server",
+            "processes": true,
+            "socket": socket.display().to_string(),
+        })]
+    );
+    assert_eq!(of(&records, "process").len(), 13);
 }
