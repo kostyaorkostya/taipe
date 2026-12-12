@@ -1749,6 +1749,50 @@ pub fn an_interrupted_search_does_not_start(index: &mut dyn Searchable) {
     }
 }
 
+pub fn a_search_stops_once_interrupted(index: &mut dyn Searchable) {
+    load(index, &needles());
+    for query in thorough() {
+        let (interrupt, asked) = interrupt_after(10);
+        assert!(
+            matches!(
+                index.search(&query, &PlainSeal, &interrupt, &Counts::default()),
+                Err(SearchError::Interrupted)
+            ),
+            "{query:?}"
+        );
+        let asked = asked.load(Ordering::Relaxed);
+        assert!(
+            (11..usize::try_from(MANY).unwrap()).contains(&asked),
+            "{query:?}: {asked} checks"
+        );
+    }
+}
+
+pub fn an_interrupted_search_leaves_nothing_behind(index: &mut dyn Searchable) {
+    for query in thorough() {
+        load(index, &needles());
+        let whole = index
+            .search(&query, &PlainSeal, &Interrupt::NEVER, &Counts::default())
+            .expect("search");
+        assert!(matches!(
+            index.search(
+                &query,
+                &PlainSeal,
+                &interrupt_after(10).0,
+                &Counts::default()
+            ),
+            Err(SearchError::Interrupted)
+        ));
+        load(index, &needles());
+        assert_eq!(
+            index
+                .search(&query, &PlainSeal, &Interrupt::NEVER, &Counts::default())
+                .expect("search"),
+            whole
+        );
+    }
+}
+
 /// Every doc holds the term, so both implementations feed the same docs:
 /// each one up to where the page ends.
 pub fn a_search_counts_the_docs_it_takes_and_checks(index: &mut dyn Searchable) {
@@ -1798,50 +1842,6 @@ pub fn a_search_counts_the_docs_it_takes_and_checks(index: &mut dyn Searchable) 
         ..Query::default()
     };
     assert_eq!(counted(newest(excluding)), (0, 3, 2));
-}
-
-pub fn a_search_stops_once_interrupted(index: &mut dyn Searchable) {
-    load(index, &needles());
-    for query in thorough() {
-        let (interrupt, asked) = interrupt_after(10);
-        assert!(
-            matches!(
-                index.search(&query, &PlainSeal, &interrupt, &Counts::default()),
-                Err(SearchError::Interrupted)
-            ),
-            "{query:?}"
-        );
-        let asked = asked.load(Ordering::Relaxed);
-        assert!(
-            (11..usize::try_from(MANY).unwrap()).contains(&asked),
-            "{query:?}: {asked} checks"
-        );
-    }
-}
-
-pub fn an_interrupted_search_leaves_nothing_behind(index: &mut dyn Searchable) {
-    for query in thorough() {
-        load(index, &needles());
-        let whole = index
-            .search(&query, &PlainSeal, &Interrupt::NEVER, &Counts::default())
-            .expect("search");
-        assert!(matches!(
-            index.search(
-                &query,
-                &PlainSeal,
-                &interrupt_after(10).0,
-                &Counts::default()
-            ),
-            Err(SearchError::Interrupted)
-        ));
-        load(index, &needles());
-        assert_eq!(
-            index
-                .search(&query, &PlainSeal, &Interrupt::NEVER, &Counts::default())
-                .expect("search"),
-            whole
-        );
-    }
 }
 
 /// Cursors of every order, with and without a time range, at the extremes

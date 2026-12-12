@@ -170,6 +170,7 @@ mod tests {
 
         crate::index_conformance!(|| GrepSearch::new(MemoryIndex::new()));
     }
+
     mod counts {
         use super::{GrepSearch, MemoryIndex};
         use crate::index::IndexWrite;
