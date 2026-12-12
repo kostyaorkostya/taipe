@@ -256,6 +256,14 @@ impl Scraped {
         };
         let stream = match Self::connect(socket, left) {
             Ok(stream) => stream,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                return failed("no whole answer in time".into());
+            }
             Err(error) => {
                 return Self::Unreachable {
                     socket: socket.to_owned(),
@@ -529,6 +537,11 @@ impl ProcessStatus {
 mod tests {
     use std::io::{Read as _, Write as _};
     use std::os::unix::net::UnixListener;
+
+    use rustix::io::Errno;
+    use rustix::net::{
+        AddressFamily, SocketAddrUnix, SocketFlags, SocketType, bind, connect, listen, socket_with,
+    };
     use std::thread;
     use std::time::Duration;
 
@@ -909,6 +922,48 @@ mod tests {
             }
         );
         served.join().unwrap();
+    }
+
+    #[test]
+    fn a_connect_not_accepted_within_the_deadline_is_a_failed_scrape() {
+        let dir = TempDir::new().unwrap();
+        let socket = dir.path().join("metrics.sock");
+        let address = SocketAddrUnix::new(&socket).unwrap();
+        let listener = socket_with(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        bind(&listener, &address).unwrap();
+        listen(&listener, 0).unwrap();
+        let mut waiting = Vec::new();
+        loop {
+            let client = socket_with(
+                AddressFamily::UNIX,
+                SocketType::STREAM,
+                SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+                None,
+            )
+            .unwrap();
+            match connect(&client, &address) {
+                Ok(()) => waiting.push(client),
+                Err(Errno::AGAIN) => break,
+                Err(error) => panic!("{error}"),
+            }
+        }
+        let limits = Limits {
+            bytes: 1 << 20,
+            within: Duration::from_millis(200),
+        };
+        assert_eq!(
+            Scraped::of(Some(&socket), limits, &SystemClock),
+            Scraped::Failed {
+                socket,
+                error: "no whole answer in time".into(),
+            }
+        );
     }
 
     #[test]
