@@ -120,8 +120,8 @@ pub struct Record {
     pub answered: Option<f64>,
     pub outcome: Outcome,
     pub hits: Option<usize>,
-    /// What failed or why the server ended the connection, for an outcome
-    /// that is neither an answer nor a refusal.
+    /// What failed or why the server ended the connection, for `closed`,
+    /// `ended` and `failed`.
     pub error: Option<String>,
 }
 
