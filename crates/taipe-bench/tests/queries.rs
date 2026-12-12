@@ -266,6 +266,59 @@ fn no_two_queries_search_the_same_and_no_variant_repeats_its_term() {
 }
 
 #[test]
+fn a_near_miss_some_doc_holds_or_with_a_control_character_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let mut texts: Vec<String> = (10..40).map(|n| "a".repeat(n)).collect();
+    texts.extend((10..40).map(|n| "b\t".repeat(n)));
+    let index = lines(dir.path(), &texts);
+    let set = draw(&index, seed(1), 3);
+    assert_ne!(tagged(&set, "absent"), 0);
+    assert_eq!(tagged(&set, "near-miss"), 0);
+    for query in &set.queries {
+        for term in query.terms.iter().chain(&query.exclude) {
+            assert!(!term.chars().any(char::is_control), "{query:?}");
+        }
+    }
+}
+
+#[test]
+fn a_variants_added_term_starts_a_word_of_a_doc_its_base_matches() {
+    let dir = TempDir::new().unwrap();
+    let index = synthetic(dir.path(), 400);
+    let set = draw(&index, seed(1), 3);
+    let texts: Vec<String> = reader(&index)
+        .scan(None, Lsn::MAX, 1 << 20)
+        .unwrap()
+        .into_iter()
+        .map(|doc| doc.text.chars().map(fold).collect())
+        .collect();
+    let mut added = 0;
+    for query in &set.queries {
+        let other = match query.tags[0] {
+            "two-terms" => &query.terms[1],
+            "exclude" => &query.exclude[0],
+            _ => continue,
+        };
+        added += 1;
+        let base = &query.terms[0];
+        let starts = texts
+            .iter()
+            .filter(|text| text.contains(base.as_str()))
+            .any(|text| {
+                text.match_indices(other.as_str()).any(|(at, _)| {
+                    !text[..at]
+                        .chars()
+                        .next_back()
+                        .is_some_and(char::is_alphanumeric)
+                })
+            });
+        assert!(starts, "{query:?}");
+        assert!(other.chars().next().unwrap().is_alphanumeric(), "{query:?}");
+    }
+    assert_ne!(added, 0);
+}
+
+#[test]
 fn one_seed_and_index_give_the_same_set() {
     let (a, b) = (TempDir::new().unwrap(), TempDir::new().unwrap());
     let (a, b) = (synthetic(a.path(), 200), synthetic(b.path(), 200));
@@ -496,4 +549,5 @@ fn the_binary_names_an_index_it_cannot_open() {
     ]);
     assert_eq!(status.code(), Some(1));
     assert!(stderr.starts_with(&index.display().to_string()), "{stderr}");
+    assert!(!dir.path().join("queries.jsonl").exists());
 }
