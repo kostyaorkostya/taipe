@@ -17,7 +17,7 @@ pub struct Manifest {
     /// The root, relative to the corpus directory or absolute.
     pub root: PathBuf,
     pub harness: &'static str,
-    pub source: Source,
+    pub origin: Origin,
     pub bytes: u64,
     /// The newline-terminated lines of every file.
     pub lines: u64,
@@ -32,11 +32,11 @@ pub struct Manifest {
 /// How a corpus was made.
 #[derive(Serialize, PartialEq, Eq, Debug)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
-pub enum Source {
+pub enum Origin {
     /// Written by the [`Generator`] from `seed`, `bytes` long or just past.
     Synthetic { seed: NonZeroU64, bytes: u64 },
-    /// Transcripts already on disk, read where they are.
-    Transcripts,
+    /// Session logs already on disk, read where they are.
+    SessionLogs,
 }
 
 /// A file of a corpus.
@@ -73,26 +73,26 @@ impl Manifest {
             }
             Ok(BufWriter::new(File::create_new(&path).map_err(at(&path))?))
         })?;
-        let manifest = Self::describe(
+        let manifest = Self::read(
             dir,
             PathBuf::from(Self::SYNTHETIC_ROOT),
-            Source::Synthetic { seed, bytes },
+            Origin::Synthetic { seed, bytes },
         )?;
         manifest.write(dir)?;
         Ok(manifest)
     }
 
     /// Makes the directory `dir` and writes into it the manifest of the
-    /// transcripts under `root`, which stay where they are.
+    /// session logs under `root`, which stay where they are.
     ///
     /// # Errors
     ///
     /// Returns the error of making `dir`, which must not exist, of reading
-    /// the transcripts, or of writing the manifest.
-    pub fn transcripts(dir: &Path, root: &Path) -> io::Result<Self> {
+    /// the session logs, or of writing the manifest.
+    pub fn describe(dir: &Path, root: &Path) -> io::Result<Self> {
         let root = std::path::absolute(root)?;
         fs::create_dir(dir).map_err(at(dir))?;
-        let manifest = Self::describe(dir, root, Source::Transcripts)?;
+        let manifest = Self::read(dir, root, Origin::SessionLogs)?;
         manifest.write(dir)?;
         Ok(manifest)
     }
@@ -107,7 +107,7 @@ impl Manifest {
     ///
     /// Returns the error of reading a directory or a file, and
     /// [`io::ErrorKind::InvalidData`] for a path that is not UTF-8.
-    pub fn describe(dir: &Path, root: PathBuf, source: Source) -> io::Result<Self> {
+    pub fn read(dir: &Path, root: PathBuf, origin: Origin) -> io::Result<Self> {
         let harness = Harness::ClaudeCode;
         let base = dir.join(&root);
         let mut found = Vec::new();
@@ -116,7 +116,7 @@ impl Manifest {
         let mut manifest = Self {
             root,
             harness: harness.name(),
-            source,
+            origin,
             bytes: 0,
             lines: 0,
             entries: 0,

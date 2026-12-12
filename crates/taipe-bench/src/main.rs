@@ -19,7 +19,7 @@ enum Command {
 }
 
 /// Makes a corpus directory: a corpus and its manifest, or the manifest of
-/// transcripts elsewhere.
+/// session logs elsewhere.
 #[derive(FromArgs)]
 #[argh(subcommand, name = "corpus")]
 struct CorpusArgs {
@@ -50,12 +50,12 @@ struct Generate {
     bytes: u64,
 }
 
-/// Writes the manifest of a directory of Claude Code transcripts, copying
+/// Writes the manifest of a directory of Claude Code session logs, copying
 /// none of them.
 #[derive(FromArgs)]
 #[argh(subcommand, name = "describe")]
 struct Describe {
-    /// the directory the transcripts are under, as a collector's root
+    /// the directory the session logs are under, as a collector's root
     #[argh(positional)]
     root: PathBuf,
     /// the corpus directory to make
@@ -70,7 +70,7 @@ fn main() -> ExitCode {
         CorpusCommand::Generate(generate) => {
             Manifest::generate(&generate.dir, generate.seed, generate.bytes)
         }
-        CorpusCommand::Describe(describe) => Manifest::transcripts(&describe.dir, &describe.root),
+        CorpusCommand::Describe(describe) => Manifest::describe(&describe.dir, &describe.root),
     };
     match made {
         Ok(_) => ExitCode::SUCCESS,

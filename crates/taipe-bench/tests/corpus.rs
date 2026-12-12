@@ -15,7 +15,7 @@ use std::time::Duration;
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
-use taipe_bench::{Corpus, CorpusFile, Generator, Manifest, Source};
+use taipe_bench::{Corpus, CorpusFile, Generator, Manifest, Origin};
 use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_taipe-bench");
@@ -55,8 +55,8 @@ fn one_seed_and_size_give_the_same_corpus() {
     assert_eq!(tree(&a), tree(&b));
     assert_eq!(manifest.root, Path::new("projects"));
     assert_eq!(
-        manifest.source,
-        Source::Synthetic {
+        manifest.origin,
+        Origin::Synthetic {
             seed: seed(7),
             bytes: 300_000
         }
@@ -217,7 +217,7 @@ fn expected_entries_follow_the_collectors_rule() {
     std::os::unix::fs::symlink(root.join("p/s.jsonl"), root.join("p/link.jsonl")).unwrap();
     let corpus = dir.path().join("corpus");
 
-    let manifest = Manifest::transcripts(&corpus, &root).unwrap();
+    let manifest = Manifest::describe(&corpus, &root).unwrap();
 
     let files = vec![
         file("p/s.jsonl", transcript, 3, 3),
@@ -235,7 +235,7 @@ fn expected_entries_follow_the_collectors_rule() {
         Manifest {
             root: root.clone(),
             harness: "claude-code",
-            source: Source::Transcripts,
+            origin: Origin::SessionLogs,
             bytes: files.iter().map(|file| file.bytes).sum(),
             lines: 4,
             entries: 6,
@@ -259,7 +259,7 @@ fn a_path_that_is_not_utf8_is_refused() {
     let root = dir.path().join("projects");
     write(&root.join(OsStr::from_bytes(b"\xff/s.jsonl")), b"{}\n");
 
-    let error = Manifest::describe(dir.path(), root, Source::Transcripts).unwrap_err();
+    let error = Manifest::read(dir.path(), root, Origin::SessionLogs).unwrap_err();
 
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 }
@@ -269,7 +269,7 @@ fn a_missing_root_is_named() {
     let dir = TempDir::new().unwrap();
     let root = dir.path().join("missing");
 
-    let error = Manifest::describe(dir.path(), root.clone(), Source::Transcripts).unwrap_err();
+    let error = Manifest::read(dir.path(), root.clone(), Origin::SessionLogs).unwrap_err();
 
     assert_eq!(error.kind(), io::ErrorKind::NotFound);
     assert!(
@@ -337,11 +337,11 @@ fn the_binary_generates_and_describes_a_corpus() {
     assert_eq!(generated["root"], "projects");
     assert_eq!(generated["harness"], "claude-code");
     assert_eq!(
-        generated["source"],
+        generated["origin"],
         json!({"kind": "synthetic", "seed": 3, "bytes": 50000})
     );
     assert_eq!(described["root"], root.to_str().unwrap());
-    assert_eq!(described["source"], json!({"kind": "transcripts"}));
+    assert_eq!(described["origin"], json!({"kind": "session-logs"}));
     for field in ["bytes", "lines", "entries", "sha256", "files"] {
         assert_eq!(described[field], generated[field], "{field}");
     }

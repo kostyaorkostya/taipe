@@ -27,7 +27,7 @@ use taipe_core::log::{
 };
 use taipe_sqlite::{SqliteIndex, SqliteLog, SqliteReader};
 
-pub use manifest::{CorpusFile, Manifest, Source};
+pub use manifest::{CorpusFile, Manifest, Origin};
 
 /// The batch size the indexer starts with.
 pub const BATCH: ReadLimit = ReadLimit {
