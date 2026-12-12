@@ -108,9 +108,10 @@ data = "/var/tmp"                   # where the data directory is made; the temp
 `server.resources` is rendered as the configuration's `resources`, with each
 `memory` in bytes. `server.config` names keys of the server's configuration
 (`docs/operations.md`) and their values. The perf harness sets `data`,
-`key`, `listen`, `log.format` and `starter.cgroups = "require"` itself and
-refuses a scenario that sets them; `ingest.worker.rules` is `[]` unless the
-scenario sets it.
+`key`, `previous_keys`, `listen`, `log.format` and `starter.cgroups =
+"require"` itself, and refuses a scenario that sets one of them or a table
+holding one, such as an empty `starter`; `ingest.worker.rules` is `[]` unless
+the scenario sets it.
 
 ## A run
 

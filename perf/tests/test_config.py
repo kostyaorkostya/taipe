@@ -82,9 +82,21 @@ def test_a_setting_the_perf_harness_owns_is_refused_however_nested() -> None:
         (("key",), "/k"),
         (("listen", "metrics"), "/m"),
         (("listen",), {"ingest": "0.0.0.0:1"}),
+        (("starter",), {}),
+        (("log",), {}),
+        (("log",), "json"),
     ]:
         with pytest.raises(UsageError, match="is the perf harness's to set"):
             ServerConfig.settings([(key, value)])
+
+
+def test_a_setting_beside_one_the_perf_harness_owns_is_taken() -> None:
+    settings = ServerConfig.settings(
+        [(("starter",), {"build_label": "r1"}), (("log", "level"), "debug")]
+    )
+    table = ServerConfig.of(settings, PLACES)
+    assert table["starter"] == {"cgroups": "require", "build_label": "r1"}
+    assert table["log"] == {"format": "json", "level": "debug"}
 
 
 def test_a_value_toml_cannot_hold_is_refused() -> None:

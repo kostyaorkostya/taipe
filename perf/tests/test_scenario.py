@@ -78,6 +78,10 @@ def test_a_scenario_without_server_settings_or_data_has_none(tmp_path: Path) -> 
             "starter.cgroups is the perf harness's to set",
         ),
         (
+            '[corpus]\npath = "c"\n[server.config.starter]\n',
+            "starter is the perf harness's to set",
+        ),
+        (
             '[corpus]\npath = "c"\n[server]\nconfig.data = "/d"\n',
             "data is the perf harness's to set",
         ),

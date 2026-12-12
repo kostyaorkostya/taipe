@@ -39,15 +39,15 @@ class ServerConfig:
     def settings(cls, tables: list[tuple[Key, Any]]) -> Settings:
         """Returns the settings each `(key, value)` makes, one for each value under a table.
 
-        Raises `UsageError` for a key set twice, one the perf harness sets, or a value the
-        server's configuration cannot hold.
+        Raises `UsageError` for a key set twice, one the perf harness sets or a table holding one,
+        or a value the server's configuration cannot hold.
         """
         settings: Settings = {}
         for key, value in tables:
             flatten(key, value, settings)
         for key, value in settings.items():
             toml_value(value)
-            if any(key[: len(owned)] == owned for owned in cls.OWNED):
+            if any(key[: len(owned)] == owned[: len(key)] for owned in cls.OWNED):
                 raise UsageError(f"server: {dotted(key)} is the perf harness's to set")
         keys = sorted(settings)
         for shorter, longer in itertools.pairwise(keys):
