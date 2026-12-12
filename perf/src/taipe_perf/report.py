@@ -220,7 +220,10 @@ class Requests:
     queries: dict[int, Record]
 
     ANSWERED = "answered"
-    DENIED = "denied"
+    LOAD = frozenset(
+        {"found", "empty", "busy", "deadline", "closed", "turned_away", "failed", "ended"}
+    )
+    NOT_INDEXED = "not_indexed"
 
     @classmethod
     def of(cls, recorded: Recorded) -> Self | None:
@@ -631,8 +634,9 @@ class Validity:
         return None
 
     def queries(self) -> Record:
-        """States what came of the queries task's requests, and fails it when none was answered
-        or one was denied, which no load causes."""
+        """States what came of the queries task's requests, and fails it when none was answered,
+        or one came to an outcome no load causes: any but those of `Requests.LOAD` and, before
+        index complete, `not_indexed`."""
         if unsent := self.unsent("queries"):
             return unsent
         requests = self.intervals.requests
@@ -657,8 +661,17 @@ class Validity:
         if not answered:
             detail = f"no request of {total} was answered: {shares}"
             return self.check("queries", Check.FAILED, detail, **numbers)
-        if denied := counted.get(Requests.DENIED):
-            detail = f"{denied} of {total} requests were denied: {shares}"
+        after = self.after_index(requests)
+        wrong = sorted(
+            {
+                Requests.outcome(r)
+                for r in requests.records
+                if Requests.outcome(r) not in Requests.LOAD
+                and (r["outcome"] != Requests.NOT_INDEXED or after(r))
+            }
+        )
+        if wrong:
+            detail = f"requests came to outcomes no load causes, {', '.join(wrong)}: {shares}"
             return self.check("queries", Check.FAILED, detail, **numbers)
         return self.check("queries", Check.PASSED, f"{total} requests: {shares}", **numbers)
 
