@@ -191,15 +191,19 @@ ignored as the command started, as under `nohup`. One that arrives before
 the configuration has been checked (step 3) leaves nothing behind. One that
 arrives after that, until the disk use is measured after the stop, has the
 run stopped as in step 7, after a marker if it comes during step 6, and the
-run ends `stopped_early`. One that arrives later leaves the run as it ends.
-Each signal is counted as it arrives, and the perf harness says it took
-the first. A second one from the server's start (step 4) until the disk
-use is measured stops the run at once: the processes in the cgroup's
-children are killed, nothing more is measured, and the run ends
+run ends `stopped_early`, unless it fails first, as when it makes no
+progress. One that arrives later leaves the run as it ends.
+Each signal is counted as it arrives, two of the same signal during one
+SQLite statement included, and the perf harness says when it took the
+first, and when a second stops the run at once. A second one from the
+server's start (step 4) until the disk use is measured, or two that came
+before the server's start, stop the run at once: the processes in the
+cgroup's children are killed, nothing more is measured, and the run ends
 `stopped_early` with `at_once`. It acts as soon as the work under way gets
 back from a system call or a SQLite statement, such as a `dbstat` scan in
-step 7. Two of the same signal sent within the few milliseconds a process
-is being started are taken as one. Later signals are ignored.
+step 7. Two of the same signal sent within the few milliseconds the server
+or the collector is being started, until it is in its cgroup, are taken as
+one. Later signals are ignored.
 
 ## Run directory
 
@@ -220,6 +224,6 @@ and the ones after that a second apart.
 | `server.jsonl` | the server's reports, a JSON object a line; a line it wrote that is not one is kept as `{"text": ...}` |
 | `collector.toml`, `collector.jsonl` | the collector's configuration and its reports, as the server's |
 | `markers.jsonl` | a marker a line: `seq`, `marker` (`task-start`, `task-end`, `ingest-complete`, `index-complete`, `interrupt`, `no-progress`), its `task`, its `tick`, `time` in seconds since the run began, `wall` time, and whether the server's peak memory was reset there (`peak_reset`) |
-| `samples.jsonl` | a sample a line: `tick`, `time`, `wall`, the `tasks` running; in `server`, CPU time and throttling (`cpu.stat`), anonymous and kernel memory, file cache, current memory and peak memory, memory events and pressure stall totals of `server/server`, the cgroup the starter puts the server's limits on, and bytes read and written per device (`io.stat`) of `server`, the cgroup delegated to the server, which also holds the starter; in `processes`, for each cgroup below `server/server` and for the starter's, `server/supervisor`, which is outside `server`'s CPU and memory, CPU time, anonymous and kernel memory, memory events and pressure stall totals; the same in `clients` for the collector's and the driver's cgroups; and the size of each file of the data directory's trees `logs`, `indexes` and `control`. The peak is the peak since the last marker where that marker's `peak_reset` is true, else since the cgroup was made. `server`'s memory events count those of each process's own limit too. A last line, `after_stop`, has the sizes after the server stopped and in `tables` each database's tables and indexes by SQLite's `dbstat`: the pages of the database's file, without what its WAL holds, whose size is in the sizes beside them |
+| `samples.jsonl` | a sample a line: `tick`, `time`, `wall`, the `tasks` running; in `server`, CPU time and throttling (`cpu.stat`), anonymous and kernel memory, file cache, current memory and peak memory, memory events and pressure stall totals of `server/server`, the cgroup the starter puts the server's limits on, and bytes read and written per device (`io.stat`) of `server`, the cgroup delegated to the server, which also holds the starter; in `processes`, for each cgroup below `server/server` and for the starter's, `server/supervisor`, which lies outside `server/server`, so outside the CPU and memory of the `server` record, CPU time, anonymous and kernel memory, memory events and pressure stall totals; the same in `clients` for the collector's and the driver's cgroups; and the size of each file of the data directory's trees `logs`, `indexes` and `control`. The peak is the peak since the last marker where that marker's `peak_reset` is true, else since the cgroup was made. `server`'s memory events count those of each process's own limit too. A last line, `after_stop`, has the sizes after the server stopped and in `tables` each database's tables and indexes by SQLite's `dbstat`: the pages of the database's file, without what its WAL holds, whose size is in the sizes beside them |
 | `metrics.jsonl` | a scrape of the metrics socket a line: `tick`, `time`, `wall`, `tasks`, and `metrics`, each metric's series as their labels and value, or `error` when the scrape failed |
 | `state.json` | `state`: `running`, `completed`, `stopped_early` or `failed`, with `error` for the last and `at_once` for a run stopped at once, and `marker`, the last marker recorded. The perf harness holds an `flock` on the run directory until it has written its last state: a run that says `running`, or has no `state.json`, while no perf harness holds that lock was cut off. |

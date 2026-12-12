@@ -51,12 +51,15 @@ class Interrupted(Exception):
 
     While `held`, each stop signal is counted as it arrives, by the byte CPython's own handler
     writes for it to the wakeup descriptor: CPython runs the Python handler once for two of the
-    same signal that arrive while the Python code is in one C call. The first raises `Interrupted` only in a `waiting` region, or as one begins when it
-    arrived before; once the run stops in order, in `stopping`, it only counts. A second raises
+    same signal that arrive while the Python code is in one C call. The stop signals are blocked
+    only while `held` sets up and tears down its handlers, and in `spawning`.
+
+    The first raises `Interrupted` only in a `waiting` region, or as one begins when it arrived
+    before; once the run stops in order, in `stopping`, it only counts. A second raises
     `StoppedAtOnce` while the run's processes run, in `killing`, as soon as the Python code
-    under way gets back from a system call or a SQLite statement; before they run and once they
-    have stopped, it only counts. Later ones only count. A signal ignored as the command starts,
-    as under `nohup`, stays ignored. A process the run signals is started in `spawning`.
+    under way gets back from a system call or a SQLite statement, or as `killing` begins when
+    it arrived before; once they have stopped, it only counts. Later ones only count. A signal
+    ignored as the command starts, as under `nohup`, stays ignored.
     """
 
     SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
