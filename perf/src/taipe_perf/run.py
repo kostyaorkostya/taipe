@@ -12,7 +12,7 @@ from taipe_perf.binaries import Binaries
 from taipe_perf.cgroup import Cgroup
 from taipe_perf.config import Places, ServerConfig, Table
 from taipe_perf.corpus import Corpus
-from taipe_perf.exit import Interrupted, RunFailed, Unusable
+from taipe_perf.exit import Failure, Interrupted, RunFailed, Unusable
 from taipe_perf.machine import Machine, Mount
 from taipe_perf.rundir import RunDirectory, State
 from taipe_perf.scenario import Scenario
@@ -142,11 +142,26 @@ class Run:
         server fails to start, register or stop.
         """
         try:
-            return self.serve()
-        finally:
+            state = self.serve()
+        except BaseException:
+            if cleanup := self.clean_up():
+                say(str(cleanup))
+            raise
+        if cleanup := self.clean_up():
+            raise cleanup
+        return state
+
+    def clean_up(self) -> RunFailed | None:
+        """Removes the cgroup's children, and the data directory unless kept, and returns why the
+        children could not be removed."""
+        try:
             self.cgroup.remove_children()
+        except (Failure, OSError) as error:
+            return RunFailed(f"cannot remove the cgroup's children: {error}")
+        finally:
             if not self.keep_data:
                 shutil.rmtree(self.data, ignore_errors=True)
+        return None
 
     def serve(self) -> State:
         self.run_dir.write_state(State.RUNNING)
@@ -163,14 +178,23 @@ class Run:
             self.run_dir.file(RunDirectory.SERVER_REPORTS),
         )
         interrupted = False
+        failure: Failure | None = None
         try:
             with Interrupted.waiting():
                 server.started()
                 self.register(server)
         except Interrupted:
             interrupted = True
-        finally:
+        except Failure as error:
+            failure = error
+        try:
             code = server.stop()
+        except RunFailed:
+            if failure:
+                raise failure from None
+            raise
+        if failure:
+            raise failure
         if code != 0:
             raise RunFailed(f"the server stopped with {code}")
         say(f"the data directory holds {disk_use(self.places.data)} bytes")

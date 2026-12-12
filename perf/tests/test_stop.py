@@ -6,10 +6,12 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
-from support import Fifos, Harness, corpus, fake_cgroup, fake_server
+from support import Fifos, Harness, corpus, fake_cgroup, fake_server, script
 
 from taipe_perf.cgroup import Cgroup
+from taipe_perf.cli import main
 from taipe_perf.exit import Exit
+from taipe_perf.server import Server
 
 CGROUP = os.environ.get("TAIPE_PERF_CGROUP")
 needs_cgroup = pytest.mark.skipif(
@@ -102,3 +104,43 @@ def test_an_interrupt_while_the_server_stops_waits_for_its_clean_stop(
     assert harness.state()["state"] == "stopped_early"
     assert {"text": "stopped cleanly"} in server_said(harness)
     assert not data_directories(scratch)
+
+
+def test_a_failed_cleanup_still_removes_the_data_directory_and_reports_the_first_failure(
+    scratch: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    run = given(scratch, fake_cgroup(scratch / "cgroup", "cpu memory io"))
+    run["server"] = script(scratch / "exits", "true")
+    assert main(argv(scratch, run)) == Exit.INVALID
+    said = capsys.readouterr().err
+    assert "the server exited with 0 as it started" in said
+    assert "cannot remove the cgroup's children" in said
+    state = json.loads((scratch / "run" / "state.json").read_text())
+    assert state["error"].startswith("the server exited with 0 as it started")
+    assert not data_directories(scratch)
+
+
+@needs_cgroup
+def test_a_server_that_fails_and_does_not_stop_is_reported_by_its_first_failure(
+    scratch: Path, cgroup: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(Server, "STOP_WAIT", 0.5)
+    monkeypatch.setenv("FAKE_ADMIN_EXIT", "1")
+    monkeypatch.setenv("FAKE_STOP_EXIT", "never")
+    assert main(argv(scratch, given(scratch, cgroup))) == Exit.INVALID
+    said = capsys.readouterr().err
+    assert "`admin topic create perf` failed" in said
+    assert "did not stop in time" not in said
+    assert not data_directories(scratch)
+
+
+def argv(scratch: Path, run: dict[str, Path]) -> list[str]:
+    return [
+        "run",
+        str(run["scenario"]),
+        "--run-dir",
+        str(scratch / "run"),
+        "--cgroup",
+        str(run["cgroup"]),
+        *(f"--{name}={run[name]}" for name in ("server", "collector", "bench")),
+    ]

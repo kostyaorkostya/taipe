@@ -65,13 +65,14 @@ if command == "--help":
 elif command == "admin":
     hold("admin")
     print("{}")
+    sys.exit(int(os.environ.get("FAKE_ADMIN_EXIT", "0")))
 elif command == "run":
     def stop(signum, frame):
         hold("stop")
         print("stopped cleanly", file=sys.stderr, flush=True)
         sys.exit(int(os.environ.get("FAKE_STOP_EXIT", "0")))
 
-    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN if os.environ.get("FAKE_STOP_EXIT") == "never" else stop)
     print(json.dumps({"fields": {"message": "starting"}}), file=sys.stderr, flush=True)
     while True:
         signal.pause()
@@ -79,9 +80,10 @@ elif command == "run":
 
 
 def fake_server(path: Path) -> Path:
-    """Writes a stand-in for a taipe binary: it answers `--help`, `admin` with `{}`, `status`
-    with nothing, and for `run` reports `starting` and exits on SIGTERM. It holds at each step
-    a `Fifos` names."""
+    """Writes a stand-in for a taipe binary: it answers `--help`, `admin` with `{}` and the
+    status in `FAKE_ADMIN_EXIT`, `status` with nothing, and for `run` reports `starting` and
+    exits on SIGTERM with the status in `FAKE_STOP_EXIT`, or never for `never`. It holds at each
+    step a `Fifos` names."""
     path.write_text(f"#!{sys.executable}\n{FAKE_SERVER}")
     path.chmod(0o755)
     return path
