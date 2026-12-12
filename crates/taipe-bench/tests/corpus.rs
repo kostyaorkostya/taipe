@@ -283,6 +283,24 @@ fn a_missing_root_is_named() {
     );
 }
 
+#[test]
+fn describing_into_a_directory_that_exists_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("projects");
+    write(&root.join("p/s.jsonl"), b"{}\n");
+    let corpus = dir.path().join("corpus");
+    fs::create_dir(&corpus).unwrap();
+
+    let error = Manifest::describe(&corpus, &root).unwrap_err();
+
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+    assert!(
+        error.to_string().starts_with(&corpus.display().to_string()),
+        "{error}"
+    );
+    assert_eq!(fs::read_dir(&corpus).unwrap().count(), 0);
+}
+
 /// A file whose permissions are taken away until this is dropped.
 struct Unreadable<'a>(&'a Path);
 
