@@ -15,13 +15,14 @@ from taipe_perf.tasks import Completion, Event, Kind, Marker, Progress, Schedule
 
 
 class Live:
-    """A run under way: it samples every `EVERY` seconds, and at each marker, and starts and
-    stops the tasks as its schedule says.
+    """A run under way: it samples every `EVERY` seconds, and once more at an interrupt, and
+    starts and stops the tasks as its schedule says. A sample that runs late is followed by one
+    at once, then by one every `EVERY` seconds.
 
-    Each marker is a line of `markers.jsonl` naming the tick whose sample and scrape it took, so
-    the counters at a marker are those of that tick. The server's peak memory is reset as the
-    markers of a tick are recorded, so that the peak a sample reads is the peak since the last
-    marker.
+    Each marker is a line of `markers.jsonl` naming by its `tick` the sample and scrape it was
+    decided from, so the counters at a marker are those of that sample. The server's peak memory
+    is reset as the markers decided from a sample are recorded, so that the peak a sample reads
+    is the peak since the last marker.
     """
 
     EVERY = 1.0

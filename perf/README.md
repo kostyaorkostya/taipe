@@ -155,8 +155,9 @@ or after a set time.
 Ingest is complete once the ingest worker's `taipe_ingest_entries_total`
 reaches the entries the corpus's manifest expects, and indexing once the
 indexer's `taipe_index_entries_total` does. The run stops at `stop_after`;
-without it, once every task has ended. A run whose two counters do not move
-for `no_progress`, once its collector has started, is stopped in order and
+without it, once every task has ended. A run whose ingest and index
+counters (those two and `taipe_ingest_line_bytes_total`) do not move for
+`no_progress`, once its collector has started, is stopped in order and
 ends invalid.
 
 ## A run
@@ -204,8 +205,13 @@ is being started are taken as one. Later signals are ignored.
 
 Each series is a file of JSON lines, each line written whole as it is
 recorded, so that a run stopped at once or cut off keeps what it recorded.
-A sample and a scrape are taken every second, a tick, and at each marker;
-the counters at a marker are those its tick's scrape read.
+The run takes a sample and a scrape every second, numbered from 0 in their
+field `tick`, and one more at an interrupt. A marker is decided from a
+sample and its scrape, and names it by its `tick`: the counters at a marker
+are those that scrape read, taken just before the marker. A sample that
+runs late, as while the collector stops at ingest complete, delays the next
+one and the markers decided from it; the sample after it is taken at once,
+and the ones after that a second apart.
 
 | File | Holds |
 |---|---|
@@ -214,6 +220,6 @@ the counters at a marker are those its tick's scrape read.
 | `server.jsonl` | the server's reports, a JSON object a line; a line it wrote that is not one is kept as `{"text": ...}` |
 | `collector.toml`, `collector.jsonl` | the collector's configuration and its reports, as the server's |
 | `markers.jsonl` | a marker a line: `seq`, `marker` (`task-start`, `task-end`, `ingest-complete`, `index-complete`, `interrupt`, `no-progress`), its `task`, its `tick`, `time` in seconds since the run began, `wall` time, and whether the server's peak memory was reset there (`peak_reset`) |
-| `samples.jsonl` | a sample a tick: `tick`, `time`, `wall`, the `tasks` running; for the server's cgroup, CPU time and throttling (`cpu.stat`), anonymous and kernel memory, file cache, current memory and the peak since the last marker, memory events, pressure stall totals and bytes read and written per device (`io.stat`); for each of its processes' cgroups, and the starter's, and in `clients` the collector's and the driver's, CPU time, anonymous and kernel memory, memory events and pressure stall totals; and the size of each file of the data directory's trees `logs`, `indexes` and `control`. A last line, `after_stop`, has the sizes after the server stopped and each database's tables by SQLite's `dbstat` |
-| `metrics.jsonl` | a scrape of the metrics socket a tick: `tick`, `time`, `wall`, `tasks`, and `metrics`, each metric's series as their labels and value, or `error` when the scrape failed |
+| `samples.jsonl` | a sample a line: `tick`, `time`, `wall`, the `tasks` running; in `server`, CPU time and throttling (`cpu.stat`), anonymous and kernel memory, file cache, current memory and peak memory, memory events and pressure stall totals of `server/server`, the cgroup the starter puts the server's limits on, and bytes read and written per device (`io.stat`) of `server`, the cgroup delegated to the server, which also holds the starter; in `processes`, for each cgroup below `server/server` and for the starter's, `server/supervisor`, which is outside `server`'s CPU and memory, CPU time, anonymous and kernel memory, memory events and pressure stall totals; the same in `clients` for the collector's and the driver's cgroups; and the size of each file of the data directory's trees `logs`, `indexes` and `control`. The peak is the peak since the last marker where that marker's `peak_reset` is true, else since the cgroup was made. `server`'s memory events count those of each process's own limit too. A last line, `after_stop`, has the sizes after the server stopped and in `tables` each database's tables and indexes by SQLite's `dbstat`: the pages of the database's file, without what its WAL holds, whose size is in the sizes beside them |
+| `metrics.jsonl` | a scrape of the metrics socket a line: `tick`, `time`, `wall`, `tasks`, and `metrics`, each metric's series as their labels and value, or `error` when the scrape failed |
 | `state.json` | `state`: `running`, `completed`, `stopped_early` or `failed`, with `error` for the last and `at_once` for a run stopped at once, and `marker`, the last marker recorded. The perf harness holds an `flock` on the run directory until it has written its last state: a run that says `running`, or has no `state.json`, while no perf harness holds that lock was cut off. |

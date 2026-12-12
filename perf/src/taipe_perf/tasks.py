@@ -98,8 +98,7 @@ class Marker(StrEnum):
 
 @dataclass(frozen=True)
 class Event:
-    """A marker the run records, with the task it is of; a task's start or end also has the task
-    started or stopped."""
+    """A marker to record, and the task it starts or ends."""
 
     marker: Marker
     task: Task | None = None
@@ -112,8 +111,8 @@ class Schedule:
     Ingest is complete once the entries the ingest worker committed reach the entries the corpus
     is expected to give, and indexing once the entries the indexer indexed do. The run ends at
     `stop_after`, a completion or a task's end, or, without one, once every task has ended. It
-    ends stalled when, once a collector task has started, neither counter moves for
-    `no_progress` seconds. A run that has not ended still waits on ingest or indexing, since a
+    ends stalled when, once a collector task has started, none of the counters of `Progress`
+    moves for `no_progress` seconds. A run that has not ended still waits on ingest or indexing, since a
     collector task ends at ingest complete and is the only kind of task.
     """
 

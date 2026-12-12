@@ -25,7 +25,8 @@ class Scrape:
     @classmethod
     def fetch(cls, path: Path) -> str:
         """Returns the body of the metrics server's answer to `GET /metrics` on the socket at
-        `path`, whole within `WITHIN` seconds of connecting and at most `BYTES` long.
+        `path`, at most `BYTES` long. Each wait on the socket is at most `WITHIN` seconds, and
+        once `WITHIN` seconds have passed since connecting, it reads only what has already come.
 
         Raises `ScrapeError` or `OSError` when it has none.
         """
