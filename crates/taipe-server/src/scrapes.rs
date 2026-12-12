@@ -209,7 +209,8 @@ impl Connection {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, mpsc};
     use std::thread;
 
     use taipe_core::clock::SystemClock;
@@ -232,6 +233,12 @@ mod tests {
 
     impl Running {
         fn start(limits: Limits, copies: usize) -> Self {
+            Self::start_on(limits, copies, Arc::new(SystemClock))
+        }
+
+        /// Starts the server as [`Self::start`] does, telling the time by
+        /// `clock`.
+        fn start_on(limits: Limits, copies: usize, clock: Arc<dyn Clock + Send + Sync>) -> Self {
             let dir = TempDir::new().unwrap();
             let listener = UnixListener::bind(dir.path().join("metrics.sock")).unwrap();
             let (stop, stopped) = UnixStream::pair().unwrap();
@@ -246,13 +253,7 @@ mod tests {
                         label: "r1",
                     },
                 };
-                let _ = ended.send(serve(
-                    &listener,
-                    &served,
-                    stopped.as_fd(),
-                    &SystemClock,
-                    limits,
-                ));
+                let _ = ended.send(serve(&listener, &served, stopped.as_fd(), &*clock, limits));
             });
             Self { dir, stop, served }
         }
@@ -276,6 +277,29 @@ mod tests {
 
     /// The most a test reads of an answer, far past any the server makes.
     const MOST: usize = 16 << 20;
+
+    /// A clock that stands where a test sets it.
+    struct Stepped(AtomicU64);
+
+    impl Stepped {
+        fn at(at: Instant) -> Arc<Self> {
+            Arc::new(Self(AtomicU64::new(at.as_nanos())))
+        }
+
+        fn set(&self, at: Instant) {
+            self.0.store(at.as_nanos(), Ordering::SeqCst);
+        }
+    }
+
+    impl Clock for Stepped {
+        fn now(&self) -> Instant {
+            Instant::from_nanos(self.0.load(Ordering::SeqCst))
+        }
+
+        fn wall(&self) -> jiff::Timestamp {
+            jiff::Timestamp::UNIX_EPOCH
+        }
+    }
 
     /// Sends `request` on a new connection and returns all it is answered
     /// before the connection ends.
@@ -307,6 +331,13 @@ mod tests {
     /// Pages of the starter served as one, so that an answer is far longer
     /// than a socket's send buffer.
     const COPIES: usize = 100;
+
+    /// Holds the server to one connection at a time, so that a connection
+    /// it still holds keeps the next out.
+    const ONE: Limits = Limits {
+        connections: 1,
+        timeout: Duration::from_secs(60),
+    };
 
     fn header(answer: &str, name: &str) -> usize {
         answer
@@ -438,6 +469,79 @@ mod tests {
         assert_eq!(answer, other);
         let body = answer.split_once("\r\n\r\n").unwrap().1;
         assert_eq!(body.len(), header(&answer, "Content-Length: "));
+        running.stop();
+    }
+
+    #[test]
+    fn a_connection_is_closed_once_the_clock_reaches_its_time_and_not_before() {
+        let start = Instant::from_nanos(1 << 40);
+        let clock = Stepped::at(start);
+        let running = Running::start_on(LONG, 1, clock.clone());
+        let mut stalled = running.connect();
+        stalled.write_all(b"GET /metr").unwrap();
+        assert!(asked(&running, GET).starts_with("HTTP/1.1 200 OK\r\n"));
+        clock.set(start + LONG.timeout - Duration::from_nanos(1));
+        assert!(asked(&running, GET).starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(waits(&mut stalled));
+        clock.set(start + LONG.timeout);
+        assert!(asked(&running, GET).starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(!waits(&mut stalled));
+        assert_eq!(read_to_end(&mut stalled), "");
+        running.stop();
+    }
+
+    #[test]
+    fn at_the_cap_a_held_connection_turning_ready_lets_no_other_in() {
+        let running = Running::start(
+            Limits {
+                connections: 4,
+                timeout: Duration::from_secs(60),
+            },
+            COPIES,
+        );
+        let mut held: Vec<UnixStream> = (0..4).map(|_| running.connect()).collect();
+        held[3].write_all(GET).unwrap();
+        held[3].read_exact(&mut [0]).unwrap();
+        let mut waiting = running.connect();
+        waiting.write_all(GET).unwrap();
+        for stream in &mut held[..3] {
+            stream.write_all(GET).unwrap();
+            stream.read_exact(&mut [0]).unwrap();
+        }
+        assert!(waits(&mut waiting));
+        drop(held.remove(0));
+        let answer = read_to_end(&mut waiting);
+        assert!(
+            answer.starts_with("HTTP/1.1 200 OK\r\n"),
+            "{}",
+            &answer[..64]
+        );
+        running.stop();
+    }
+
+    #[test]
+    fn a_peer_that_closes_before_its_whole_head_frees_its_place() {
+        let running = Running::start(ONE, 1);
+        let mut closed = running.connect();
+        closed.write_all(b"GET /metr").unwrap();
+        drop(closed);
+        let answer = asked(&running, GET);
+        assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
+        running.stop();
+    }
+
+    #[test]
+    fn a_peer_that_closes_before_reading_its_answer_frees_its_place() {
+        let running = Running::start(ONE, COPIES);
+        let mut closed = running.connect();
+        closed.write_all(GET).unwrap();
+        drop(closed);
+        let answer = asked(&running, GET);
+        assert!(
+            answer.starts_with("HTTP/1.1 200 OK\r\n"),
+            "{}",
+            &answer[..64]
+        );
         running.stop();
     }
 }
