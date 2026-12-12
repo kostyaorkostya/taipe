@@ -294,7 +294,7 @@ is one of the reports in `server.jsonl` or `collector.jsonl`.
 
 | Check | Fails when | Not made when |
 |---|---|---|
-| `measured` | the scenario has no task, its backfill's corpus gives no entries, or the run has no interval: it took one sample or none | |
+| `measured` | the scenario has no task, its backfill's corpus gives no entries, the run started no task, or it has no interval after a task's start | |
 | `run` | the run failed (`state.json`) | |
 | `ingest` | the entries stored, the log ends of `status`, differ from those the corpus gives, a log could not be read, or `status` was not read on a run not stopped early or cut off | the run backfills nothing, or it stopped early or cut off before ingest complete or without `status` |
 | `index` | an index position differs from its log's end, a log or an index could not be read, no topic was read, or `status` was not read on a run not stopped early or cut off | the run does not stop at index complete and did not reach it, or it stopped early or cut off before index complete or without `status` |

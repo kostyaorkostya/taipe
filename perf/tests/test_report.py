@@ -761,9 +761,7 @@ def test_a_backfill_of_a_corpus_that_gives_no_entries_measured_nothing(tmp_path:
     assert checks(report)["index"] == "passed"
     [measured] = [c for c in report["validity"]["checks"] if c["name"] == "measured"]
     assert measured["status"] == "failed"
-    assert measured["detail"] == (
-        "the corpus gives no entries; the run has no interval: it took one sample or none"
-    )
+    assert measured["detail"] == ("the corpus gives no entries; the run started no task")
     assert report["validity"]["valid"] is False
     assert RunReport.exit(report) == Exit.INVALID
 
@@ -780,6 +778,29 @@ def test_a_run_stopped_before_its_second_sample_measured_nothing(tmp_path: Path)
     assert checks(report)["measured"] == "failed"
     assert report["validity"]["valid"] is False
     assert RunReport.exit(report) == Exit.STOPPED
+
+
+def test_a_run_stopped_before_its_task_started_measured_nothing(tmp_path: Path) -> None:
+    run_dir = fixture(tmp_path, "stopped")
+    manifest = json.loads((run_dir / "manifest.json").read_text())
+    manifest["scenario"]["table"]["task"][0]["start"] = {"elapsed": "5m"}
+    (run_dir / "manifest.json").write_text(json.dumps(manifest))
+    rewrite(run_dir / "markers.jsonl", lambda markers: [markers[1] | {"seq": 0}])
+    report = report_of(run_dir)
+    assert len(report["intervals"]) == 1
+    [measured] = [c for c in report["validity"]["checks"] if c["name"] == "measured"]
+    assert (measured["status"], measured["detail"]) == ("failed", "the run started no task")
+    assert report["validity"]["valid"] is False
+
+
+def test_a_run_whose_task_started_at_its_last_sample_measured_nothing(tmp_path: Path) -> None:
+    run_dir = fixture(tmp_path, "stopped")
+    rewrite(run_dir / "markers.jsonl", lambda markers: [m | {"tick": 2} for m in markers])
+    report = report_of(run_dir)
+    assert len(report["intervals"]) == 1
+    [measured] = [c for c in report["validity"]["checks"] if c["name"] == "measured"]
+    assert measured["detail"] == "the run has no interval after a task's start"
+    assert report["validity"]["valid"] is False
 
 
 def test_scrapes_without_the_starters_metrics_do_not_check_restarts(tmp_path: Path) -> None:

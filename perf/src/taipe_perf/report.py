@@ -459,18 +459,23 @@ class Validity:
         return {"name": name, "status": status.value, "detail": detail, **numbers}
 
     def measured(self) -> Record:
-        """Fails a run that had nothing to measure, or measured no interval, which would otherwise
-        pass every check it makes."""
+        """Fails a run that started no task, or has no interval after a task's start, which would
+        otherwise pass every check it makes."""
         missing = []
         if not self.recorded.tasks():
             missing.append("the scenario has no task")
         elif self.recorded.backfills() and not self.recorded.manifest["corpus"]["entries"]:
             missing.append("the corpus gives no entries")
-        if len(self.intervals.bounds()) < 2:
-            missing.append("the run has no interval: it took one sample or none")
+        started = [m["tick"] for m in self.recorded.markers if m["marker"] == Marker.TASK_START]
+        if self.recorded.tasks() and not started:
+            missing.append("the run started no task")
+        elif started and not any(tick > min(started) for tick in self.intervals.bounds()):
+            missing.append("the run has no interval after a task's start")
         if missing:
             return self.check("measured", Check.FAILED, "; ".join(missing))
-        return self.check("measured", Check.PASSED, "the run measured its tasks over an interval")
+        return self.check(
+            "measured", Check.PASSED, "the run started a task and has an interval after its start"
+        )
 
     def run(self) -> Record:
         state = self.recorded.state
