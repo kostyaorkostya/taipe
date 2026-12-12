@@ -6,6 +6,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::num::NonZeroU64;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
@@ -303,6 +304,10 @@ fn run(args: &[&OsStr]) -> (ExitStatus, String) {
     (child.wait().unwrap(), stderr)
 }
 
+fn mode(path: &Path) -> u32 {
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
 fn read_manifest(dir: &Path) -> Value {
     serde_json::from_slice(&fs::read(dir.join(Manifest::FILE)).unwrap()).unwrap()
 }
@@ -332,6 +337,10 @@ fn the_binary_generates_and_describes_a_corpus() {
     ]);
     assert!(status.success(), "{status}: {stderr}");
 
+    for dir in [&generated, &described] {
+        assert_eq!(mode(dir), 0o700, "{}", dir.display());
+        assert_eq!(mode(&dir.join(Manifest::FILE)), 0o600, "{}", dir.display());
+    }
     let generated = read_manifest(&generated);
     let described = read_manifest(&described);
     assert_eq!(generated["root"], "projects");

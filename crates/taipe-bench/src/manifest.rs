@@ -1,6 +1,7 @@
-use std::fs::{self, File};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Write};
 use std::num::NonZeroU64;
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -56,15 +57,15 @@ impl Manifest {
     /// The root under a synthetic corpus's directory.
     pub const SYNTHETIC_ROOT: &str = "projects";
 
-    /// Makes the directory `dir` and writes a corpus of `bytes` from `seed`
-    /// under it, with its manifest.
+    /// Makes the directory `dir`, open to its owner alone, and writes a corpus
+    /// of `bytes` from `seed` under it, with its manifest.
     ///
     /// # Errors
     ///
     /// Returns the error of making `dir`, which must not exist, or of writing
     /// or reading the corpus.
     pub fn generate(dir: &Path, seed: NonZeroU64, bytes: u64) -> io::Result<Self> {
-        fs::create_dir(dir).map_err(at(dir))?;
+        DirBuilder::new().mode(0o700).create(dir).map_err(at(dir))?;
         let root = dir.join(Self::SYNTHETIC_ROOT);
         Generator::new(seed).write(bytes, |path| {
             let path = root.join(path);
@@ -82,8 +83,9 @@ impl Manifest {
         Ok(manifest)
     }
 
-    /// Makes the directory `dir` and writes into it the manifest of the
-    /// session logs under `root`, which stay where they are.
+    /// Makes the directory `dir`, open to its owner alone, and writes into it
+    /// the manifest of the session logs under `root`, which stay where they
+    /// are.
     ///
     /// # Errors
     ///
@@ -91,7 +93,7 @@ impl Manifest {
     /// the session logs, or of writing the manifest.
     pub fn describe(dir: &Path, root: &Path) -> io::Result<Self> {
         let root = std::path::absolute(root)?;
-        fs::create_dir(dir).map_err(at(dir))?;
+        DirBuilder::new().mode(0o700).create(dir).map_err(at(dir))?;
         let manifest = Self::read(dir, root, Origin::SessionLogs)?;
         manifest.write(dir)?;
         Ok(manifest)
@@ -166,7 +168,13 @@ impl Manifest {
 
     fn write(&self, dir: &Path) -> io::Result<()> {
         let path = dir.join(Self::FILE);
-        let mut file = BufWriter::new(File::create_new(&path).map_err(at(&path))?);
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(at(&path))?;
+        let mut file = BufWriter::new(file);
         serde_json::to_writer_pretty(&mut file, self)?;
         file.write_all(b"\n")?;
         file.flush()
