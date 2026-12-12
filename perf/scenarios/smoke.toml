@@ -1,0 +1,7 @@
+[server]
+resources.memory = "2GiB"
+resources.cpus = 2
+config."query.worker.lanes" = 2
+
+[corpus]
+path = "../corpora/smoke"

@@ -1,0 +1,102 @@
+from pathlib import Path
+
+import pytest
+from support import corpus, fake_cgroup, script
+
+from taipe_perf.cli import main
+from taipe_perf.exit import Exit
+
+
+@pytest.fixture
+def given(tmp_path: Path) -> dict[str, Path]:
+    corpus(tmp_path / "corpus")
+    scenario = tmp_path / "scenario.toml"
+    scenario.write_text('[corpus]\npath = "corpus"\n')
+    return {
+        "scenario": scenario,
+        "run_dir": tmp_path / "run",
+        "cgroup": fake_cgroup(tmp_path / "cgroup", "cpu memory io"),
+        "server": script(tmp_path / "taipe-server", "true"),
+        "collector": script(tmp_path / "taipe-collector", "true"),
+        "bench": script(tmp_path / "taipe-bench", "true"),
+    }
+
+
+def argv(given: dict[str, Path]) -> list[str]:
+    return [
+        "run",
+        str(given["scenario"]),
+        "--run-dir",
+        str(given["run_dir"]),
+        "--cgroup",
+        str(given["cgroup"]),
+        "--server",
+        str(given["server"]),
+        "--collector",
+        str(given["collector"]),
+        "--bench",
+        str(given["bench"]),
+    ]
+
+
+def test_the_exit_statuses_are_distinct() -> None:
+    assert len({*Exit, 1}) == len(Exit) + 1
+    assert Exit.VALID == 0
+
+
+def test_a_command_line_without_a_cgroup_is_a_usage_error(given: dict[str, Path]) -> None:
+    args = argv(given)
+    del args[4:6]
+    with pytest.raises(SystemExit) as exited:
+        main(args)
+    assert exited.value.code == Exit.USAGE
+
+
+def test_a_wrong_scenario_is_a_usage_error_and_makes_nothing(
+    given: dict[str, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    given["scenario"].write_text('[corpus]\npath = "corpus"\n[server]\nconfig.key = "k"\n')
+    assert main(argv(given)) == Exit.USAGE
+    assert "key is the perf harness's to set" in capsys.readouterr().err
+    assert not given["run_dir"].exists()
+
+
+def test_a_run_directory_that_exists_is_a_usage_error(
+    given: dict[str, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    given["run_dir"].mkdir()
+    (given["run_dir"] / "kept").write_text("")
+    assert main(argv(given)) == Exit.USAGE
+    assert "cannot make the run directory" in capsys.readouterr().err
+    assert [path.name for path in given["run_dir"].iterdir()] == ["kept"]
+
+
+@pytest.mark.parametrize(
+    ("spoil", "said"),
+    [
+        (lambda given: given["server"].unlink(), "taipe-server does not run"),
+        (lambda given: script(given["bench"], "exit 1"), "taipe-bench does not run"),
+        (
+            lambda given: (given["cgroup"] / "cgroup.controllers").write_text("cpu memory\n"),
+            "lacks the controllers io",
+        ),
+        (lambda given: (given["cgroup"] / "cgroup.procs").write_text("1\n"), "holds processes"),
+        (
+            lambda given: (given["scenario"].parent / "corpus" / "manifest.json").unlink(),
+            "cannot read the corpus's manifest",
+        ),
+        (
+            lambda given: given["scenario"].write_text(
+                '[corpus]\npath = "corpus"\n[run]\ndata = "nowhere"\n'
+            ),
+            "nowhere is not a directory",
+        ),
+    ],
+)
+def test_an_environment_the_perf_harness_cannot_use_says_what_it_lacks_and_makes_nothing(
+    given: dict[str, Path], capsys: pytest.CaptureFixture[str], spoil, said: str
+) -> None:
+    spoil(given)
+    assert main(argv(given)) == Exit.UNUSABLE
+    assert said in capsys.readouterr().err
+    assert not given["run_dir"].exists()

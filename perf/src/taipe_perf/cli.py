@@ -1,0 +1,76 @@
+import argparse
+import os
+import sys
+from pathlib import Path
+
+from taipe_perf.exit import Exit, Failure, Interrupted
+from taipe_perf.run import Given, Run, say
+from taipe_perf.rundir import State
+
+
+def parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="taipe-perf",
+        description="The perf harness: runs a scenario against a taipe server under set limits.",
+        epilog=(
+            f"Exit status: {Exit.VALID} a completed valid run, {Exit.USAGE} a usage error, "
+            f"{Exit.UNUSABLE} an environment the perf harness cannot use, {Exit.INVALID} an "
+            f"invalid run, {Exit.STOPPED} a run stopped early; 1 the perf harness failing."
+        ),
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+    run = commands.add_parser(
+        "run",
+        help="run a scenario",
+        description="Runs a scenario against the binaries given, in the cgroup given.",
+    )
+    run.add_argument("scenario", type=Path, help="the scenario file")
+    run.add_argument("--run-dir", type=Path, required=True, help="the run directory to make")
+    run.add_argument(
+        "--cgroup",
+        type=Path,
+        required=True,
+        help="a delegated cgroup v2 with the cpu, memory and io controllers, holding nothing",
+    )
+    run.add_argument("--server", type=Path, required=True, help="the taipe-server binary")
+    run.add_argument("--collector", type=Path, required=True, help="the taipe-collector binary")
+    run.add_argument("--bench", type=Path, required=True, help="the taipe-bench binary")
+    run.add_argument(
+        "--keep-data", action="store_true", help="keep the data directory after the run"
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parser().parse_args(argv)
+    given = Given(
+        scenario=args.scenario,
+        run_dir=args.run_dir,
+        cgroup=args.cgroup,
+        server=args.server,
+        collector=args.collector,
+        bench=args.bench,
+        keep_data=args.keep_data,
+    )
+    try:
+        run = Run.prepare(given, os.urandom)
+    except Failure as error:
+        say(str(error))
+        return error.exit
+    Interrupted.on_signal()
+    try:
+        state = run.carry_out()
+    except Failure as error:
+        run.run_dir.write_state(State.FAILED, error=str(error))
+        say(str(error))
+        return error.exit
+    run.run_dir.write_state(state)
+    if state is State.STOPPED_EARLY:
+        say("stopped early")
+        return Exit.STOPPED
+    say(f"completed: {run.run_dir.path}")
+    return Exit.VALID
+
+
+if __name__ == "__main__":
+    sys.exit(main())

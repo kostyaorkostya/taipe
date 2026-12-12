@@ -1,0 +1,26 @@
+[project]
+name = "taipe-perf"
+version = "0.1.0"
+description = "The perf harness: runs a scenario against a taipe server under set limits"
+requires-python = ">=3.13"
+dependencies = []
+
+[project.scripts]
+taipe-perf = "taipe_perf.cli:main"
+
+[dependency-groups]
+dev = ["pytest"]
+
+[build-system]
+requires = ["uv_build>=0.9,<0.14"]
+build-backend = "uv_build"
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+extend-select = ["I", "UP", "B", "RUF"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+tmp_path_retention_policy = "none"

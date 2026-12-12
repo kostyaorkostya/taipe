@@ -1,0 +1,194 @@
+import json
+import os
+import shutil
+import sys
+import tempfile
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Self
+
+from taipe_perf.binaries import Binaries
+from taipe_perf.cgroup import Cgroup
+from taipe_perf.config import Places, ServerConfig, Table
+from taipe_perf.corpus import Corpus
+from taipe_perf.exit import Interrupted, RunFailed, Unusable
+from taipe_perf.machine import Machine, Mount
+from taipe_perf.rundir import RunDirectory, State
+from taipe_perf.scenario import Scenario
+from taipe_perf.server import Server
+
+
+@dataclass(frozen=True)
+class Given:
+    """What the command line gives a run."""
+
+    scenario: Path
+    run_dir: Path
+    cgroup: Path
+    server: Path
+    collector: Path
+    bench: Path
+    keep_data: bool
+
+
+def say(message: str) -> None:
+    print(f"taipe-perf: {message}", file=sys.stderr, flush=True)
+
+
+@dataclass(frozen=True)
+class Run:
+    """A run, its inputs checked and its run directory and data directory made."""
+
+    scenario: Scenario
+    binaries: Binaries
+    cgroup: Cgroup
+    corpus: Corpus
+    run_dir: RunDirectory
+    data: Path
+    places: Places
+    config: Table
+    keep_data: bool
+
+    TOPIC = "perf"
+    COLLECTOR = "collector"
+    DRIVER = "driver"
+    KEY_BYTES = 32
+    SOCKET_PATH = 107
+
+    @classmethod
+    def prepare(cls, given: Given, random: Callable[[int], bytes]) -> Self:
+        """Checks what the run is given, then makes its run directory and its data directory,
+        writes the server's key, configuration and the manifest.
+
+        Raises `UsageError` or `Unusable` for what it was given.
+        """
+        scenario = Scenario.load(given.scenario)
+        binaries = Binaries.given(given.server, given.collector, given.bench)
+        cgroup = Cgroup.given(given.cgroup)
+        corpus = Corpus.open(scenario.corpus)
+        root = scenario.data or Path(tempfile.gettempdir())
+        if not root.is_dir():
+            raise Unusable(f"the scenario's data directory's place {root} is not a directory")
+        run_dir = RunDirectory.make(given.run_dir)
+        try:
+            data = Path(tempfile.mkdtemp(prefix="taipe-perf-", dir=root)).absolute()
+        except OSError as error:
+            raise Unusable(f"cannot make a data directory in {root}: {error.strerror}") from error
+        places = Places(
+            data=data / "data",
+            key=data / "server.key",
+            admin=data / "admin.sock",
+            metrics=data / "metrics.sock",
+        )
+        for socket in (places.admin, places.metrics):
+            if len(os.fsencode(socket)) > cls.SOCKET_PATH:
+                shutil.rmtree(data)
+                raise Unusable(f"the socket path {socket} is too long for a Unix socket")
+        write_secret(places.key, random(cls.KEY_BYTES))
+        config = ServerConfig.of(scenario.settings, places)
+        run = cls(
+            scenario=scenario,
+            binaries=binaries,
+            cgroup=cgroup,
+            corpus=corpus,
+            run_dir=run_dir,
+            data=data,
+            places=places,
+            config=config,
+            keep_data=given.keep_data,
+        )
+        run_dir.file(RunDirectory.CONFIG).write_text(ServerConfig.render(config))
+        mount = Mount.of(data, Path("/proc/self/mountinfo").read_text())
+        run_dir.write_json(RunDirectory.MANIFEST, run.manifest(Machine.probe(), mount))
+        return run
+
+    def manifest(self, machine: Machine, mount: Mount | None) -> dict[str, Any]:
+        return {
+            "scenario": self.scenario.to_json(),
+            "config": self.config,
+            "binaries": self.binaries.to_json(),
+            "machine": machine.to_json(),
+            "data": {
+                "path": str(self.data),
+                "filesystem": mount and mount.filesystem,
+                "device": mount and mount.device,
+            },
+            "corpus": self.corpus.to_json(),
+            "cgroup": str(self.cgroup.path),
+            "registered": {
+                "topic": self.TOPIC,
+                "identities": {self.COLLECTOR: "write", self.DRIVER: "read,search"},
+            },
+            "profiled": False,
+        }
+
+    def carry_out(self) -> State:
+        """Runs the server in its cgroup, registers the topic and identities, stops the server
+        and removes what the run made but its run directory, and the data directory if kept.
+
+        Returns `State.STOPPED_EARLY` on `Interrupted`; raises `RunFailed` when the server
+        fails to start, register or stop.
+        """
+        self.run_dir.write_state(State.RUNNING)
+        say(
+            f"expected to write: the server's databases, without entries, under {self.data}"
+            + ("" if self.keep_data else ", removed after the run")
+        )
+        try:
+            self.cgroup.make_children()
+            server = Server.start(
+                self.binaries.server.path,
+                self.run_dir.file(RunDirectory.CONFIG),
+                self.cgroup.child(Cgroup.SERVER),
+                self.places.admin,
+                self.run_dir.file(RunDirectory.SERVER_REPORTS),
+            )
+            try:
+                server.started()
+                self.register(server)
+            finally:
+                code = server.stop()
+            if code != 0:
+                raise RunFailed(f"the server stopped with {code}")
+            say(f"the data directory holds {disk_use(self.places.data)} bytes")
+            return State.COMPLETED
+        except Interrupted:
+            return State.STOPPED_EARLY
+        finally:
+            Interrupted.ignore()
+            self.cgroup.remove_children()
+            if not self.keep_data:
+                shutil.rmtree(self.data, ignore_errors=True)
+
+    def register(self, server: Server) -> None:
+        """Creates the topic, and issues the collector an identity that writes it and the driver
+        one that reads and searches it, keeping their credentials in the data directory."""
+        server.admin("topic", "create", self.TOPIC)
+        collector = server.admin("identity", "issue", self.COLLECTOR, "--write", self.TOPIC)
+        write_secret(self.credential(self.COLLECTOR), dump(collector))
+        driver = server.admin(
+            "identity", "issue", self.DRIVER, "--allow", f"{self.TOPIC}=read,search"
+        )
+        write_secret(self.credential(self.DRIVER), dump(driver))
+
+    def credential(self, identity: str) -> Path:
+        return self.data / f"{identity}.credential"
+
+
+def dump(value: Any) -> bytes:
+    return json.dumps(value).encode()
+
+
+def write_secret(path: Path, content: bytes) -> None:
+    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
+        out.write(content)
+
+
+def disk_use(path: Path) -> int:
+    """Returns the bytes the files under `path` take on disk."""
+    total = 0
+    for directory, _, files in os.walk(path):
+        for name in files:
+            total += os.lstat(os.path.join(directory, name)).st_blocks * 512
+    return total

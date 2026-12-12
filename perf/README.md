@@ -1,0 +1,139 @@
+# The perf harness
+
+`taipe-perf` runs a scenario against a taipe server it is given, in a cgroup
+it is given, and leaves a run directory. It builds nothing: the binaries and
+the cgroup are inputs, and what they were built from is the operator's
+business. It is a `uv` project; every command below runs from the
+repository's root.
+
+So far `run` starts the server in the cgroup with the scenario's
+configuration, registers a topic and two identities, stops the server and
+removes the data directory. It runs no workload yet.
+
+## Commands
+
+Build the binaries. The `profiling` profile is a release build that keeps
+its symbols:
+
+```sh
+cargo build --profile profiling --locked -p taipe-server -p taipe-collector -p taipe-bench
+```
+
+Make the smoke scenario's corpus, once. `taipe-bench corpus` refuses a
+directory that exists, and makes only the last component of its path:
+
+```sh
+mkdir -p perf/corpora
+target/profiling/taipe-bench corpus generate perf/corpora/smoke --seed 1 --bytes 20000000
+```
+
+Give the run a cgroup: a cgroup v2 with the `cpu`, `memory` and `io`
+controllers, which holds no process and which the perf harness's user can
+write. Where the cgroup root is delegated to that user, as in the
+development sandbox:
+
+```sh
+mkdir /sys/fs/cgroup/perf
+echo "+cpu +memory +io" > /sys/fs/cgroup/cgroup.subtree_control
+```
+
+Run the smoke scenario:
+
+```sh
+mkdir -p perf/runs
+uv run --project perf taipe-perf run perf/scenarios/smoke.toml \
+  --run-dir perf/runs/smoke-1 \
+  --cgroup /sys/fs/cgroup/perf \
+  --server target/profiling/taipe-server \
+  --collector target/profiling/taipe-collector \
+  --bench target/profiling/taipe-bench
+```
+
+`--keep-data` keeps the data directory after the run; `taipe-server status
+--config perf/runs/smoke-1/server.toml` then reads it.
+
+Remove the cgroup once no run uses it; the perf harness removes the
+children it made in it:
+
+```sh
+rmdir /sys/fs/cgroup/perf
+```
+
+Check and test the perf harness:
+
+```sh
+ruff check perf
+ruff format --check perf
+uv run --project perf pytest
+```
+
+The tests that start a real server run only when given a cgroup, as above,
+and the directory of the binaries:
+
+```sh
+TAIPE_PERF_CGROUP=/sys/fs/cgroup/perf TAIPE_PERF_BINARIES=target/profiling \
+  uv run --project perf pytest
+```
+
+## Exit status
+
+| Status | Meaning |
+|---|---|
+| 0 | a completed valid run |
+| 1 | the perf harness failed |
+| 2 | a usage error: the command line or the scenario is wrong, or the run directory exists |
+| 3 | an environment the perf harness cannot use: a binary that does not run, a cgroup or a corpus it cannot use |
+| 4 | an invalid run: the server failed to start, register or stop |
+| 5 | a run stopped early by SIGINT or SIGTERM |
+
+## Scenario
+
+A TOML file. A relative path in it is taken from the file's directory.
+Unknown keys are refused.
+
+```toml
+[server]
+resources.memory = "2GiB"           # bytes, or a number with B, kB, MB, GB, TB, KiB, MiB, GiB or TiB
+resources.cpus = 2
+resources.indexer.memory = "512MiB"
+config."query.worker.lanes" = 2     # any key of the server's configuration
+
+[corpus]
+path = "../corpora/smoke"           # made by `taipe-bench corpus`
+
+[run]
+data = "/var/tmp"                   # where the data directory is made; the temporary directory if unset
+```
+
+`server.resources` is rendered as the configuration's `resources`, with each
+`memory` in bytes. `server.config` names keys of the server's configuration
+(`docs/operations.md`) and their values. The perf harness sets `data`,
+`key`, `listen`, `log.format` and `starter.cgroups = "require"` itself and
+refuses a scenario that sets them; `ingest.worker.rules` is `[]` unless the
+scenario sets it.
+
+## A run
+
+1. Checks the scenario, that each binary runs (`--help`), the cgroup and
+   the corpus's manifest, and makes nothing if one fails.
+2. Makes the run directory, and a data directory `taipe-perf-*` in
+   `run.data`, open to its owner alone, holding the server's key, its
+   `data`, its admin and metrics sockets and the identities' credentials.
+3. Makes the children `server`, `collector` and `driver` of the cgroup,
+   with the `cpu`, `memory` and `io` controllers, and marks `server`
+   delegated (`user.delegate`).
+4. Starts the server in `server`, on its rendered configuration. Its
+   starter makes its own cgroups inside.
+5. Creates the topic `perf`, and issues the identity `collector`, which
+   writes it, and `driver`, which reads and searches it.
+6. Stops the server by SIGTERM and prints what the data directory holds.
+7. Removes the cgroup's children, and the data directory unless kept.
+
+## Run directory
+
+| File | Holds |
+|---|---|
+| `manifest.json` | the scenario, the rendered configuration, each binary's path and SHA-256, the machine (architecture, CPU model, cores, memory, kernel), the data directory's path, filesystem and device, the corpus by its manifest's hash, the cgroup, what was registered, and whether the run was profiled |
+| `server.toml` | the server's configuration |
+| `server.jsonl` | the server's reports, a JSON object a line; a line it wrote that is not one is kept as `{"text": ...}` |
+| `state.json` | `state`: `running`, `completed`, `stopped_early` or `failed`, with `error` for the last; `marker`: the last marker, null before the first. A run whose perf harness died stays `running`. |

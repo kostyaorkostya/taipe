@@ -1,0 +1,140 @@
+import itertools
+import json
+import math
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from taipe_perf.exit import UsageError
+
+type Table = dict[str, Any]
+type Key = tuple[str, ...]
+type Settings = dict[Key, Any]
+
+
+@dataclass(frozen=True)
+class Places:
+    """Where the perf harness puts what the server's configuration names."""
+
+    data: Path
+    key: Path
+    admin: Path
+    metrics: Path
+
+
+class ServerConfig:
+    """The server's configuration a run renders: the scenario's settings, and the perf harness's."""
+
+    OWNED: tuple[Key, ...] = (
+        ("data",),
+        ("key",),
+        ("previous_keys",),
+        ("listen",),
+        ("log", "format"),
+        ("starter", "cgroups"),
+    )
+
+    @classmethod
+    def settings(cls, tables: list[tuple[Key, Any]]) -> Settings:
+        """Returns the settings each `(key, value)` makes, one for each value under a table.
+
+        Raises `UsageError` for a key set twice, one the perf harness sets, or a value the
+        server's configuration cannot hold.
+        """
+        settings: Settings = {}
+        for key, value in tables:
+            flatten(key, value, settings)
+        for key, value in settings.items():
+            toml_value(value)
+            if any(key[: len(owned)] == owned for owned in cls.OWNED):
+                raise UsageError(f"server: {dotted(key)} is the perf harness's to set")
+        keys = sorted(settings)
+        for shorter, longer in itertools.pairwise(keys):
+            if longer[: len(shorter)] == shorter:
+                raise UsageError(f"server: {dotted(shorter)} is set twice")
+        return settings
+
+    @staticmethod
+    def of(settings: Settings, places: Places) -> Table:
+        """Returns the configuration of a run, with `settings` from its scenario, as a table.
+
+        The perf harness listens on free ports of the loopback, and requires cgroups: the server
+        would otherwise run without them and only report it, and nothing would be sampled.
+        """
+        leaves: Settings = {
+            ("data",): str(places.data),
+            ("key",): str(places.key),
+            ("log", "format"): "json",
+            ("listen", "ingest"): "127.0.0.1:0",
+            ("listen", "query"): "127.0.0.1:0",
+            ("listen", "admin"): str(places.admin),
+            ("listen", "metrics"): str(places.metrics),
+            ("starter", "cgroups"): "require",
+        }
+        leaves |= settings
+        leaves.setdefault(("ingest", "worker", "rules"), [])
+        table: Table = {}
+        for key, value in leaves.items():
+            place = table
+            for part in key[:-1]:
+                place = place.setdefault(part, {})
+            place[key[-1]] = value
+        return table
+
+    @staticmethod
+    def render(table: Table) -> str:
+        """Returns `table` as TOML, a line for each value under its dotted key."""
+        leaves: Settings = {}
+        flatten((), table, leaves)
+        return "".join(
+            f"{'.'.join(map(toml_key, key))} = {toml_value(value)}\n"
+            for key, value in leaves.items()
+        )
+
+
+def dotted(key: Key) -> str:
+    return ".".join(key)
+
+
+def flatten(prefix: Key, value: Any, into: Settings) -> None:
+    if isinstance(value, dict) and value:
+        for name, inner in value.items():
+            flatten((*prefix, name), inner, into)
+        return
+    if prefix in into:
+        raise UsageError(f"server: {dotted(prefix)} is set twice")
+    into[prefix] = value
+
+
+BARE = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def toml_key(key: str) -> str:
+    return key if BARE.fullmatch(key) else toml_string(key)
+
+
+def toml_string(value: str) -> str:
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
+def toml_value(value: Any) -> str:
+    match value:
+        case bool():
+            return "true" if value else "false"
+        case int():
+            return str(value)
+        case float() if math.isnan(value):
+            return "nan"
+        case float() if math.isinf(value):
+            return "inf" if value > 0 else "-inf"
+        case float():
+            return repr(value)
+        case str():
+            return toml_string(value)
+        case list():
+            return "[" + ", ".join(map(toml_value, value)) + "]"
+        case dict():
+            pairs = (f"{toml_key(name)} = {toml_value(inner)}" for name, inner in value.items())
+            return "{" + ", ".join(pairs) + "}"
+    raise UsageError(f"server: {value!r} has no form in the server's configuration")

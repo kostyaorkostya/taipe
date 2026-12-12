@@ -1,0 +1,96 @@
+import os
+import select
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Self
+
+from taipe_perf.exit import RunFailed, Unusable
+
+
+@dataclass(frozen=True)
+class Cgroup:
+    """The delegated cgroup a run is given, which the perf harness makes its children in."""
+
+    path: Path
+
+    CONTROLLERS = ("cpu", "memory", "io")
+    SERVER = "server"
+    COLLECTOR = "collector"
+    DRIVER = "driver"
+    CHILDREN = (SERVER, COLLECTOR, DRIVER)
+    DELEGATED = "user.delegate"
+    KILL_WAIT = 10.0
+
+    @classmethod
+    def given(cls, path: Path) -> Self:
+        """Checks the cgroup at `path`: a cgroup v2 with the cpu, memory and io controllers,
+        holding no process and none of the children a run makes.
+
+        Raises `Unusable` naming what it lacks.
+        """
+        path = path.absolute()
+        try:
+            controllers = (path / "cgroup.controllers").read_text().split()
+            procs = (path / "cgroup.procs").read_text().split()
+        except OSError as error:
+            raise Unusable(f"{path} is not a cgroup v2: {error.strerror}") from error
+        missing = [name for name in cls.CONTROLLERS if name not in controllers]
+        if missing:
+            raise Unusable(f"the cgroup {path} lacks the controllers {', '.join(missing)}")
+        if procs:
+            raise Unusable(f"the cgroup {path} holds processes")
+        for name in cls.CHILDREN:
+            if (path / name).exists():
+                raise Unusable(f"the cgroup {path} already holds {name}")
+        return cls(path)
+
+    def child(self, name: str) -> Path:
+        return self.path / name
+
+    def make_children(self) -> None:
+        """Makes a child for the server, the collector and the driver, with the controllers, and
+        marks the server's delegated, as the starter requires.
+
+        Raises `Unusable` for a cgroup the perf harness cannot write.
+        """
+        try:
+            (self.path / "cgroup.subtree_control").write_text(
+                " ".join(f"+{name}" for name in self.CONTROLLERS)
+            )
+            for name in self.CHILDREN:
+                self.child(name).mkdir()
+            os.setxattr(self.child(self.SERVER), self.DELEGATED, b"1")
+        except OSError as error:
+            raise Unusable(f"cannot set up the cgroup {self.path}: {error}") from error
+
+    def remove_children(self) -> None:
+        """Kills what the children hold and removes them and everything below them.
+
+        Raises `RunFailed` when a child does not empty in time.
+        """
+        for name in self.CHILDREN:
+            child = self.child(name)
+            if not child.exists():
+                continue
+            (child / "cgroup.kill").write_text("1")
+            self.empty(child, self.KILL_WAIT)
+            for below, _, _ in sorted(os.walk(child), key=lambda walked: -len(walked[0])):
+                os.rmdir(below)
+
+    @staticmethod
+    def empty(cgroup: Path, wait: float) -> None:
+        """Returns once the cgroup and those below it hold no process, waiting up to `wait` seconds
+        on changes to its `cgroup.events`."""
+        deadline = time.monotonic() + wait
+        with open(cgroup / "cgroup.events", "rb", buffering=0) as events:
+            poller = select.poll()
+            poller.register(events, select.POLLPRI)
+            while True:
+                events.seek(0)
+                if b"populated 0" in events.read():
+                    return
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise RunFailed(f"the cgroup {cgroup} still holds processes")
+                poller.poll(left * 1000)
