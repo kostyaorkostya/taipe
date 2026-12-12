@@ -1,12 +1,13 @@
 import json
 import os
+import select
 import signal
 import tomllib
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
-from support import corpus, fake_collector
+from support import corpus, fake_bench, fake_collector
 
 from taipe_perf.cgroup import Cgroup
 from taipe_perf.collector import Collector
@@ -17,7 +18,8 @@ from taipe_perf.rundir import RunDirectory
 from taipe_perf.scenario import Scenario
 from taipe_perf.tasks import Progress
 
-STARTED = {"fields": {"message": "starting", "ingest": "127.0.0.1:7420"}}
+STARTED = {"fields": {"message": "starting", "ingest": "127.0.0.1:7420", "query": "127.0.0.1:7421"}}
+TOPIC = "aa" * 16
 
 
 class Clock:
@@ -94,9 +96,11 @@ MADE: list[Live] = []
 def collectors_killed() -> Iterator[None]:
     yield
     while MADE:
-        if collector := MADE.pop().collector:
-            collector.process.kill()
-            collector.process.wait(60)
+        made = MADE.pop()
+        for process in (made.collector, made.driver):
+            if process:
+                process.process.kill()
+                process.process.wait(60)
 
 
 def live(
@@ -104,15 +108,18 @@ def live(
     sampler: Sampler,
     clock: Clock,
     run: str = 'stop_after = "index"\nno_progress = "3s"',
+    tasks: str = "",
 ) -> tuple[Live, RunDirectory, list[str]]:
     table = tomllib.loads(
-        '[corpus]\npath = "c"\n[[task]]\nname = "backfill"\nkind = "collector"\nstart = "run"\n'
-        f'[run]\ndata = "/d"\n{run}\n'
+        '[corpus]\npath = "c"\nqueries = "q.jsonl"\n'
+        '[[task]]\nname = "backfill"\nkind = "collector"\nstart = "run"\n'
+        f'{tasks}[run]\ndata = "/d"\n{run}\n'
     )
     scenario = Scenario.parse(table, tmp_path / "s.toml", "00" * 32)
     cgroup = tmp_path / "cgroup"
-    (cgroup / Cgroup.COLLECTOR).mkdir(parents=True)
-    (cgroup / Cgroup.COLLECTOR / "cgroup.procs").write_text("")
+    for child in (Cgroup.COLLECTOR, Cgroup.DRIVER):
+        (cgroup / child).mkdir(parents=True)
+        (cgroup / child / "cgroup.procs").write_text("")
     run_dir = RunDirectory.make(tmp_path / "run")
     said: list[str] = []
     made = Live(
@@ -123,6 +130,8 @@ def live(
         sampler,  # type: ignore[arg-type]
         fake_collector(tmp_path / "taipe-collector"),
         tmp_path / "collector.credential",
+        fake_bench(tmp_path / "taipe-bench"),
+        tmp_path / "driver.credential",
         clock,
         said.append,
     )
@@ -147,7 +156,7 @@ def test_a_backfill_is_marked_from_its_start_to_index_complete(tmp_path: Path) -
     )
     clock = Clock()
     run, run_dir, said = live(tmp_path, sampler, clock)
-    run.carry_out(STARTED)
+    run.carry_out(STARTED, TOPIC)
     assert markers(run_dir.path) == [
         (0, "task-start", "backfill", 0, 0.0),
         (1, "ingest-complete", None, 2, 2.0),
@@ -195,7 +204,7 @@ def test_a_run_that_makes_no_progress_ends_stalled_and_leaves_its_tasks_to_the_s
     sampler = Sampler(Progress(0, 0, 0), None, Progress(0, 0, 0))
     run, run_dir, _ = live(tmp_path, sampler, Clock())
     with pytest.raises(RunFailed, match="no progress toward ingest complete in 3 s"):
-        run.carry_out(STARTED)
+        run.carry_out(STARTED, TOPIC)
     assert markers(run_dir.path) == [
         (0, "task-start", "backfill", 0, 0.0),
         (1, "no-progress", None, 3, 3.0),
@@ -215,7 +224,7 @@ def test_a_run_whose_ingest_completed_without_indexing_names_what_it_waited_on(
     sampler = Sampler(Progress(0, 0, 0), Progress(2, 208, 1))
     run, _, _ = live(tmp_path, sampler, Clock())
     with pytest.raises(RunFailed, match="no progress toward index complete in 3 s"):
-        run.carry_out(STARTED)
+        run.carry_out(STARTED, TOPIC)
     run.close()
 
 
@@ -226,7 +235,7 @@ def test_a_collector_that_exits_before_ingest_completes_fails_the_run(
     clock = Clock(meanwhile=lambda: run.collector and run.collector.process.wait(60))
     run, run_dir, _ = live(tmp_path, Sampler(Progress(0, 0, 0)), clock)
     with pytest.raises(RunFailed, match="the collector exited with 3 before ingest completed"):
-        run.carry_out(STARTED)
+        run.carry_out(STARTED, TOPIC)
     assert [m[1:3] for m in markers(run_dir.path)] == [
         ("task-start", "backfill"),
         ("task-end", "backfill"),
@@ -240,7 +249,7 @@ def test_an_interrupt_is_marked_with_the_tasks_it_ends(tmp_path: Path) -> None:
     sampler = Sampler(Progress(0, 0, 0), Progress(1, 100, 0))
     run, run_dir, _ = live(tmp_path, sampler, Clock(interrupt_at=2))
     with pytest.raises(Interrupted):
-        run.carry_out(STARTED)
+        run.carry_out(STARTED, TOPIC)
     assert markers(run_dir.path) == [
         (0, "task-start", "backfill", 0, 0.0),
         (1, "interrupt", None, 2, 1.0),
@@ -258,7 +267,7 @@ def test_the_completions_an_interrupts_scrape_reads_are_marked_before_it(tmp_pat
     sampler = Sampler(Progress(0, 0, 0), Progress(2, 208, 0))
     run, run_dir, _ = live(tmp_path, sampler, Clock(interrupt_at=1))
     with pytest.raises(Interrupted):
-        run.carry_out(STARTED)
+        run.carry_out(STARTED, TOPIC)
     assert markers(run_dir.path) == [
         (0, "task-start", "backfill", 0, 0.0),
         (1, "ingest-complete", None, 1, 0.0),
@@ -274,7 +283,7 @@ def test_an_interrupt_taken_in_the_tick_the_run_ends_is_marked(tmp_path: Path) -
     with Interrupted.held():
         run, run_dir, _ = live(tmp_path, sampler, Clock())
         with pytest.raises(Interrupted):
-            run.carry_out(STARTED)
+            run.carry_out(STARTED, TOPIC)
     assert [m[1:4] for m in markers(run_dir.path)] == [
         ("task-start", "backfill", 0),
         ("ingest-complete", None, 1),
@@ -293,7 +302,7 @@ def test_a_tick_that_overruns_is_followed_by_one_tick_at_once_and_then_one_a_sec
     sampler = Sampler(Progress(0, 0, 0), slow=(clock, 1, 5.0))
     run, _, _ = live(tmp_path, sampler, clock, 'stop_after = "index"\nno_progress = "1h"')
     with pytest.raises(Interrupted):
-        run.carry_out(STARTED)
+        run.carry_out(STARTED, TOPIC)
     assert [now for _, now, _ in sampler.taken] == [0.0, 1.0, 6.0, 7.0, 7.0]
     run.stop_tasks()
     run.close()
@@ -304,7 +313,7 @@ def test_times_count_from_before_the_server_starts(tmp_path: Path) -> None:
     sampler = Sampler(Progress(0, 0, 0), Progress(2, 208, 2))
     run, run_dir, _ = live(tmp_path, sampler, clock)
     clock.now += 7.0
-    run.carry_out(STARTED)
+    run.carry_out(STARTED, TOPIC)
     assert [now for _, now, _ in sampler.taken] == [7.0, 8.0]
     assert markers(run_dir.path)[0][4] == 7.0
     run.close()
@@ -316,7 +325,7 @@ def test_a_collector_that_stops_with_a_failure_fails_the_run(
     monkeypatch.setenv("FAKE_COLLECTOR_STOP", "4")
     run, _, _ = live(tmp_path, Sampler(Progress(0, 0, 0), Progress(2, 208, 0)), Clock())
     with pytest.raises(RunFailed, match="the collector stopped with 4"):
-        run.carry_out(STARTED)
+        run.carry_out(STARTED, TOPIC)
     run.close()
 
 
@@ -330,8 +339,106 @@ def test_a_collector_that_does_not_stop_in_time_fails_the_run(
     run, _, _ = live(tmp_path, Sampler(Progress(0, 0, 0), Progress(2, 208, 0)), clock)
     try:
         with pytest.raises(RunFailed, match="the collector did not stop in time"):
-            run.carry_out(STARTED)
+            run.carry_out(STARTED, TOPIC)
     finally:
         started[0].process.kill()
         started[0].process.wait(60)
+    run.close()
+
+
+SEARCH = (
+    '[[task]]\nname = "search"\nkind = "queries"\nstart = { after = "index" }\nduration = "1s"\n'
+    'arrival = "constant"\nrate = 1\nmix = { span = 1 }\nseed = 1\n'
+)
+SEARCHED = 'stop_after = "search"\nno_progress = "3s"'
+
+
+def waits_for_the_driver(run: list[Live]) -> Clock:
+    """Returns a clock that, as the run waits, waits for the driver started to exit."""
+    return Clock(meanwhile=lambda: run[0].driver and run[0].driver.process.wait(60))
+
+
+def test_a_queries_task_drives_its_plan_and_ends_once_the_driver_has(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_BENCH_ARGS", str(tmp_path / "args.json"))
+    sampler = Sampler(Progress(0, 0, 0), Progress(2, 208, 2))
+    made: list[Live] = []
+    run, run_dir, said = live(tmp_path, sampler, waits_for_the_driver(made), SEARCHED, SEARCH)
+    made.append(run)
+    run.carry_out(STARTED, TOPIC)
+    assert [m[1:4] for m in markers(run_dir.path)] == [
+        ("task-start", "backfill", 0),
+        ("ingest-complete", None, 1),
+        ("index-complete", None, 1),
+        ("task-end", "backfill", 1),
+        ("task-start", "search", 1),
+        ("task-end", "search", 2),
+    ]
+    assert json.loads((tmp_path / "args.json").read_text()) == [
+        "drive",
+        str(run_dir.path / "plan.jsonl"),
+        str(tmp_path / "q.jsonl"),
+        str(run_dir.path / "requests.jsonl"),
+        "--server",
+        "127.0.0.1:7421",
+        "--credential",
+        str(tmp_path / "driver.credential"),
+        "--topic",
+        TOPIC,
+        "--pool",
+        "1",
+    ]
+    assert (tmp_path / "cgroup" / "driver" / "cgroup.procs").read_text().strip() == "0"
+    assert said[-2:] == ["started the task search", "ended the task search"]
+    run.stop_tasks()
+    assert run.driver is None
+    run.close()
+
+
+def test_a_driver_that_exits_with_a_failure_fails_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_BENCH_ARGS", str(tmp_path / "args.json"))
+    monkeypatch.setenv("FAKE_BENCH", "3")
+    sampler = Sampler(Progress(0, 0, 0), Progress(2, 208, 2))
+    made: list[Live] = []
+    run, run_dir, _ = live(tmp_path, sampler, waits_for_the_driver(made), SEARCHED, SEARCH)
+    made.append(run)
+    with pytest.raises(RunFailed, match="the driver exited with 3: drive failed"):
+        run.carry_out(STARTED, TOPIC)
+    assert [m[1:3] for m in markers(run_dir.path)][-1] == ("task-end", "search")
+    run.close()
+
+
+def test_an_interrupt_kills_the_driver_and_keeps_what_it_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_BENCH_ARGS", str(tmp_path / "args.json"))
+    monkeypatch.setenv("FAKE_BENCH", "never")
+    sampler = Sampler(Progress(0, 0, 0), Progress(2, 208, 2))
+    driving: list[bytes] = []
+
+    def wait_for_driving() -> None:
+        if run.driver and not driving:
+            stderr = run.driver.process.stderr
+            assert stderr is not None
+            assert select.select([stderr], [], [], 60)[0], "the driver never started driving"
+            driving.append(stderr.readline())
+
+    clock = Clock(interrupt_at=3, meanwhile=wait_for_driving)
+    run, run_dir, _ = live(tmp_path, sampler, clock, SEARCHED, SEARCH)
+    with pytest.raises(Interrupted):
+        run.carry_out(STARTED, TOPIC)
+    assert [m[1:3] for m in markers(run_dir.path)][-2:] == [
+        ("interrupt", None),
+        ("task-end", "search"),
+    ]
+    assert driving == [b"driving\n"]
+    driver = run.driver
+    assert driver is not None
+    run.stop_tasks()
+    assert run.driver is None
+    assert driver.process.returncode == -signal.SIGKILL
+    assert lines(run_dir.path / "requests.jsonl") == [{"line": 1}]
     run.close()

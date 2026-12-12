@@ -29,9 +29,14 @@ class Series:
         self.fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_CLOEXEC, 0o644)
 
     def append(self, record: dict[str, Any]) -> None:
-        line = (json.dumps(record, separators=(",", ":")) + "\n").encode()
+        line = self.line(record).encode()
         while line:
             line = line[os.write(self.fd, line) :]
+
+    @staticmethod
+    def line(record: dict[str, Any]) -> str:
+        """Returns `record` as a line of a series."""
+        return json.dumps(record, separators=(",", ":")) + "\n"
 
     def close(self) -> None:
         os.close(self.fd)
@@ -60,6 +65,8 @@ class RunDirectory:
     SAMPLES = "samples.jsonl"
     METRICS = "metrics.jsonl"
     STATUS = "status.jsonl"
+    PLAN = "plan.jsonl"
+    REQUESTS = "requests.jsonl"
 
     @classmethod
     def make(cls, path: Path) -> Self:

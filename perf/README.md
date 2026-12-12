@@ -6,12 +6,12 @@ the cgroup are inputs, and what they were built from is the operator's
 business. It is a `uv` project; every command below runs from the
 repository's root.
 
-So far `run` starts the server in the cgroup with the scenario's
-configuration, registers a topic and two identities, backfills the corpus
-through the collector, records markers and samples until the run stops,
-stops the server, removes the data directory and writes the run's report.
-`report` writes the report of any run directory. The report has no query
-section yet.
+`run` starts the server in the cgroup with the scenario's configuration,
+registers a topic and two identities, backfills the corpus through the
+collector, carries out a query plan through `taipe-bench drive`, records
+markers and samples until the run stops, stops the server, removes the data
+directory and writes the run's report. `report` writes the report of any run
+directory. The report has no query section yet.
 
 ## Commands
 
@@ -49,15 +49,36 @@ Make the perf harness's environment, once and after each change to
 uv sync --project perf
 ```
 
-Run the smoke scenario, which backfills the corpus and stops once it is
-indexed. The perf harness runs from its environment, not through `uv run`:
-`uv run` passes each SIGTERM or SIGHUP it gets on to its command, so one
-sent to the whole process group, as a service manager or a terminal's
-hangup sends it, would reach the perf harness twice and stop the run at
-once.
+The perf harness runs from its environment, not through `uv run`: `uv run`
+passes each SIGTERM or SIGHUP it gets on to its command, so one sent to the
+whole process group, as a service manager or a terminal's hangup sends it,
+would reach the perf harness twice and stop the run at once.
+
+Make the smoke scenario's query set, once: index the corpus with
+`smoke-index.toml`, which backfills it and stops once it is indexed, keeping
+the data directory; draw the query set from the topic's index; then remove
+that data directory. `taipe-bench queries` refuses a file that exists, and
+names on standard error each cell of its grid it could not fill.
 
 ```sh
 mkdir -p perf/runs
+perf/.venv/bin/taipe-perf run perf/scenarios/smoke-index.toml \
+  --run-dir perf/runs/smoke-index \
+  --cgroup /sys/fs/cgroup/perf \
+  --server target/profiling/taipe-server \
+  --collector target/profiling/taipe-collector \
+  --bench target/profiling/taipe-bench \
+  --keep-data
+data=$(jq -r .data.path perf/runs/smoke-index/manifest.json)
+target/profiling/taipe-bench queries "$data"/data/indexes/*/index.db \
+  perf/corpora/smoke/queries.jsonl --seed 1 --per-cell 8
+rm -r "$data"
+```
+
+Run the smoke scenario, which backfills the corpus and, once it is indexed,
+sends queries for a minute:
+
+```sh
 perf/.venv/bin/taipe-perf run perf/scenarios/smoke.toml \
   --run-dir perf/runs/smoke-1 \
   --cgroup /sys/fs/cgroup/perf \
@@ -68,6 +89,12 @@ perf/.venv/bin/taipe-perf run perf/scenarios/smoke.toml \
 
 `--keep-data` keeps the data directory after the run; `taipe-server status
 --config perf/runs/smoke-1/server.toml` then reads it.
+
+The larger scenario, `large.toml`, backfills a corpus of 200 MB and sends
+queries from once 50 MB are stored, so that they overlap ingest and
+indexing, for two minutes. Its corpus and query set are made as the smoke
+scenario's, with `--bytes 200000000`, `perf/corpora/large` and
+`large-index.toml`.
 
 The run ends by writing its report, unless it was stopped at once. Write
 the report of a run directory, again or for a run stopped at once or whose
@@ -108,9 +135,9 @@ TAIPE_PERF_CGROUP=/sys/fs/cgroup/perf TAIPE_PERF_BINARIES=$PWD/target/profiling 
 |---|---|
 | 0 | a completed valid run |
 | 1 | the perf harness failed |
-| 2 | a usage error: the command line or the scenario is wrong, the server refuses the configuration it renders, or the run directory exists; for `report`, a directory that holds no manifest or whose run is still running |
-| 3 | an environment the perf harness cannot use: a binary that does not run, a cgroup or a corpus it cannot use |
-| 4 | an invalid run: the server failed to start, register or stop, the collector failed, the run made no progress, or a check of its report failed |
+| 2 | a usage error: the command line or the scenario is wrong, its query plan is empty or its mix names a tag no query holds, the server refuses the configuration it renders, or the run directory exists; for `report`, a directory that holds no manifest or whose run is still running |
+| 3 | an environment the perf harness cannot use: a binary that does not run, a cgroup, a corpus or a query set it cannot use |
+| 4 | an invalid run: the server failed to start, register or stop, the collector or the driver failed, the run made no progress, or a check of its report failed |
 | 5 | a run stopped early by SIGINT, SIGTERM or SIGHUP, or, for `report`, one whose perf harness ended without stopping it |
 
 `report` exits with the status of the run it reports: 5 for a run stopped
@@ -130,15 +157,29 @@ config."query.worker.lanes" = 2     # any key of the server's configuration
 
 [corpus]
 path = "../corpora/smoke"           # made by `taipe-bench corpus`
+queries = "../corpora/smoke/queries.jsonl"  # made by `taipe-bench queries`; required for a queries task
 
 [[task]]
 name = "backfill"                   # the task's own name, not ingest or index
 kind = "collector"
 start = "run"                       # or { elapsed = "30s" }
 
+[[task]]
+name = "search"
+kind = "queries"
+start = { after = "index" }         # any start
+duration = "60s"                    # how long requests are planned for
+warmup = "10s"                      # 0 by default
+arrival = "constant"                # or "poisson"
+rate = 20                           # requests a second, open loop
+connection = "fresh"                # the default, or "pooled"
+pool = 4                            # pooled connections, 1 by default; only with "pooled"
+mix = { "hits:0" = 1, "hits:1-40" = 6, "hits:41+" = 2, "near-miss" = 1 }
+seed = 1
+
 [run]
 data = "/var/tmp"                   # required: where, on the disk to measure, the data directory is made
-stop_after = "index"                # or "ingest", or a task's name
+stop_after = "search"               # or "ingest", "index", or another task's name
 no_progress = "2m"                  # the default
 ```
 
@@ -164,33 +205,55 @@ A task starts at the run's start (`"run"`), once ingest or indexing is
 complete (`{ after = "ingest" }`, `{ after = "index" }`), once the server has
 stored that many line bytes (`{ ingested = "100MB" }`), or that long after
 the run's start (`{ elapsed = "30s" }`; durations as the server writes them:
-`250ms`, `30s`, `2m`, `1h`). The one kind of task so far is `collector`: it
-runs the collector on the corpus, as the identity `collector`, and ends once
-ingest is complete. A run has one at most, and it starts at the run's start
-or after a set time.
+`250ms`, `30s`, `2m`, `1h`). A start on ingest or indexing needs a
+collector task. A task is of one of two kinds, and a run has one of each at
+most:
+
+- `collector` runs the collector on the corpus, as the identity `collector`,
+  and ends once ingest is complete. It starts at the run's start or after a
+  set time.
+- `queries` runs `taipe-bench drive` on its query plan, as the identity
+  `driver`, and ends once the driver has carried the plan out and exited.
+
+A queries task's plan is drawn before the run starts, the same for the same
+seed and query set, and written to `plan.jsonl`: a request a line, with its
+time from the task's start (`at`), its query's `id` (`query`) and its
+`connection`. Its send times are `rate` a second apart from the task's
+start, or, for `poisson`, the arrivals of a Poisson process of that rate,
+until `duration`; each rounded to the microsecond. Each request draws a tag
+of `mix` by its weight, then the next of the tag's queries in an order drawn
+without repeating until they run out, and drawn again then. A query's tags
+are those `taipe-bench queries` gives it, such as `hits:1-40`, `len:5-8`,
+`span`, `near-miss` or `absent`. The arrivals and the draws come from
+Python's `random.Random(seed).random()`, whose sequence Python keeps the same
+across versions. The driver sends each request at its time, or as soon after
+as it can, waits for no answer before sending the next, and sends none
+again; `fresh` requests each open a connection and `pooled` ones share
+`pool` connections kept open.
 
 Ingest is complete once the ingest worker's `taipe_ingest_entries_total`
 reaches the entries the corpus's manifest expects, and indexing once the
 indexer's `taipe_index_entries_total` does. The run stops at `stop_after`;
 without it, once every task has ended. A run whose ingest and index
 counters (those two and `taipe_ingest_line_bytes_total`) do not move for
-`no_progress`, once its collector has started, is stopped in order and
-ends invalid.
+`no_progress`, once its collector has started and until indexing is
+complete, is stopped in order and ends invalid.
 
 ## A run
 
 1. Checks the scenario, that each binary runs (`--help`), that the cgroup
-   has the controllers and holds no process, the corpus's manifest, and the
-   places of the run and data directories, and makes nothing if one fails.
+   has the controllers and holds no process, the corpus's manifest and the
+   query set, and draws the query plan; then checks the places of the run
+   and data directories. It makes nothing if one fails.
 2. Makes the children `server`, `collector` and `driver` of the cgroup,
    with the `cpu`, `memory` and `io` controllers, and marks `server`
    delegated (`user.delegate`); a cgroup it cannot write is refused here.
 3. Makes the run directory, and a data directory `taipe-perf-*` in
    `run.data`, open to its owner alone, holding the server's key, its
    `data`, its admin and metrics sockets and the identities' credentials.
-   Renders the server's configuration and has `taipe-server status
-   --config` read it, which checks it as the starter does. A failure in
-   steps 2 and 3 removes what they made.
+   Writes the query plan. Renders the server's configuration and has
+   `taipe-server status --config` read it, which checks it as the starter
+   does. A failure in steps 2 and 3 removes what they made.
 4. Starts the server in `server`, on its rendered configuration. Its
    starter makes its own cgroups inside.
 5. Creates the topic `perf`, and issues the identity `collector`, which
@@ -198,9 +261,11 @@ ends invalid.
 6. Samples the run every second, starts and ends the tasks as their starts
    say, in their own cgroups, and records a marker at each task's start and
    end and at ingest and index complete, until the run stops.
-7. Stops the tasks still running, stops the server by SIGTERM, samples the
-   data directory and its databases' tables once more, prints what its
-   `data` takes on disk, and has `taipe-server status` read the data.
+7. Stops the tasks still running, the collector by SIGTERM and the driver
+   by SIGKILL, which keeps the records it wrote, stops the server by
+   SIGTERM, samples the data directory and its databases' tables once more,
+   prints what its `data` takes on disk, and has `taipe-server status` read
+   the data.
 8. Removes the cgroup's children, and the data directory unless kept.
 9. Writes the run's report, unless the run was stopped at once.
 
@@ -220,9 +285,9 @@ cgroup's children are killed, nothing more is measured, and the run ends
 `stopped_early` with `at_once`. It acts as soon as the work under way gets
 back from a system call or a SQLite statement, such as a `dbstat` scan in
 step 7. Two of the same signal sent within the few milliseconds the server
-or the collector is being started, and its reports' reader with it, or
-within the microseconds the perf harness takes to count a signal, are taken
-as one. Later signals are ignored.
+or the collector is being started, and its reports' reader with it, or the
+driver, or within the microseconds the perf harness takes to count a
+signal, are taken as one. Later signals are ignored.
 
 ## Run directory
 
@@ -238,7 +303,9 @@ and the ones after that a second apart.
 
 | File | Holds |
 |---|---|
-| `manifest.json` | the scenario, the rendered configuration, what was rendered so that runs behave alike (`steadied`), each binary's path and SHA-256, the machine (architecture, CPU model, cores, memory, kernel), the data directory's path, filesystem and device, the corpus by the SHA-256 its manifest gives, the cgroup, and whether the run was profiled |
+| `manifest.json` | the scenario, the rendered configuration, what was rendered so that runs behave alike (`steadied`), each binary's path and SHA-256, the machine (architecture, CPU model, cores, memory, kernel), the data directory's path, filesystem and device, the corpus by the SHA-256 its manifest gives, the query set (`query_set`, or `null` without one) by its path and SHA-256 with each query's `id`, `tags`, `hits` and `limit` but not its terms, the cgroup, and whether the run was profiled |
+| `plan.jsonl` | the query plan of the queries task, as the scenario section says, written before the run starts |
+| `requests.jsonl` | the record of each request of the plan that the driver finished, a line each, in the order they finished: the plan line's number (`line`) and fields, the times it was `sent`, its handshake done (`connected`, `null` on an open pooled connection) and `answered`, in seconds from the driver's start, its `outcome` (`answered`, a refusal's reason such as `busy`, `deadline` or `denied`, `turned_away`, `closed`, `ended` or `failed`), the `hits` its first page held and the `error` |
 | `server.toml` | the server's configuration |
 | `server.jsonl` | the server's reports, a JSON object a line; a line it wrote that is not one is kept as `{"text": ...}` |
 | `collector.toml`, `collector.jsonl` | the collector's configuration and its reports, as the server's |

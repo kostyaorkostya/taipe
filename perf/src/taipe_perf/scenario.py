@@ -7,6 +7,7 @@ from typing import Any, ClassVar, Self
 
 from taipe_perf.config import ServerConfig, Settings, Table
 from taipe_perf.exit import UsageError
+from taipe_perf.plan import Arrival, Mode, QueryLoad
 from taipe_perf.tasks import After, AtRun, Completion, Elapsed, Ingested, Kind, Task, Trigger
 
 
@@ -19,6 +20,7 @@ class Scenario:
     table: Table
     settings: Settings
     corpus: Path
+    queries: Path | None
     data: Path
     tasks: tuple[Task, ...]
     stop_after: str | None
@@ -26,8 +28,11 @@ class Scenario:
 
     SECTIONS = frozenset({"server", "corpus", "task", "run"})
     SERVER = frozenset({"resources", "config"})
-    CORPUS = frozenset({"path"})
+    CORPUS = frozenset({"path", "queries"})
     TASK = frozenset({"name", "kind", "start"})
+    QUERIES = frozenset(
+        {"duration", "warmup", "arrival", "rate", "connection", "pool", "mix", "seed"}
+    )
     RUN = frozenset({"data", "stop_after", "no_progress"})
     NO_PROGRESS = 120.0
 
@@ -73,6 +78,11 @@ class Scenario:
                 "run.data is required: the place, on the disk to measure, to make the data directory in"
             )
         tasks = cls.tasks_of(table.get("task", []))
+        queries = corpus.get("queries")
+        if queries is not None:
+            queries = cls.beside(path, cls.string(queries, "corpus.queries"))
+        elif any(task.kind is Kind.QUERIES for task in tasks):
+            raise UsageError("corpus.queries is required for a queries task")
         stop_after = run.get("stop_after")
         if stop_after is not None:
             stop_after = cls.string(stop_after, "run.stop_after")
@@ -89,6 +99,7 @@ class Scenario:
             table=table,
             settings=settings,
             corpus=corpus_path,
+            queries=queries,
             data=cls.beside(path, cls.string(run["data"], "run.data")),
             tasks=tasks,
             stop_after=stop_after,
@@ -103,7 +114,7 @@ class Scenario:
             raise UsageError("task is an array of tables")
         tasks: list[Task] = []
         for table in value:
-            cls.known(table, cls.TASK, "task.")
+            cls.known(table, cls.TASK | cls.QUERIES, "task.")
             name = cls.string(table.get("name"), "task.name")
             if name in Completion or name in (task.name for task in tasks):
                 raise UsageError(f"task {name!r}: a task's name is its own, not ingest or index")
@@ -113,6 +124,8 @@ class Scenario:
                 raise UsageError(
                     f"task {name!r}: kind is one of {', '.join(Kind)}, not {table.get('kind')!r}"
                 ) from None
+            if kind is Kind.COLLECTOR:
+                cls.known(table, cls.TASK, f"task {name!r}: ")
             start = cls.trigger(table.get("start"), name)
             if kind is Kind.COLLECTOR:
                 if not isinstance(start, AtRun | Elapsed):
@@ -122,8 +135,67 @@ class Scenario:
                     )
                 if any(task.kind is Kind.COLLECTOR for task in tasks):
                     raise UsageError(f"task {name!r}: a run has one collector task at most")
-            tasks.append(Task(name, kind, start))
+            load = None
+            if kind is Kind.QUERIES:
+                if any(task.kind is Kind.QUERIES for task in tasks):
+                    raise UsageError(f"task {name!r}: a run has one queries task at most")
+                load = cls.load_of(table, name)
+            tasks.append(Task(name, kind, start, load))
+        if not any(task.kind is Kind.COLLECTOR for task in tasks):
+            for task in tasks:
+                if isinstance(task.start, After | Ingested):
+                    raise UsageError(
+                        f"task {task.name!r}: a start on ingest or indexing needs a collector task"
+                    )
         return tuple(tasks)
+
+    @classmethod
+    def load_of(cls, table: Table, task: str) -> QueryLoad:
+        """Returns the load a queries task's table sets."""
+        key = f"task {task!r}:"
+        for required in ("duration", "arrival", "rate", "mix", "seed"):
+            if required not in table:
+                raise UsageError(f"{key} {required} is required for a queries task")
+        duration = cls.duration(table["duration"], f"{key} duration")
+        warmup = cls.duration(table["warmup"], f"{key} warmup") if "warmup" in table else 0.0
+        if warmup >= duration:
+            raise UsageError(f"{key} warmup is shorter than duration")
+        try:
+            arrival = Arrival(table["arrival"])
+        except ValueError:
+            raise UsageError(f"{key} arrival is constant or poisson") from None
+        try:
+            connection = Mode(table.get("connection", Mode.FRESH))
+        except ValueError:
+            raise UsageError(f"{key} connection is fresh or pooled") from None
+        if "pool" in table and connection is not Mode.POOLED:
+            raise UsageError(f'{key} pool is for connection = "pooled"')
+        pool = table.get("pool", 1)
+        if not isinstance(pool, int) or isinstance(pool, bool) or pool < 1:
+            raise UsageError(f"{key} pool is a whole number above zero")
+        mix = table["mix"]
+        if not isinstance(mix, dict) or not mix:
+            raise UsageError(f'{key} mix is a table of weights by tag, such as {{ "hits:0" = 1 }}')
+        seed = table["seed"]
+        if not isinstance(seed, int) or isinstance(seed, bool) or seed < 0:
+            raise UsageError(f"{key} seed is a whole number, zero or above")
+        return QueryLoad(
+            duration=duration,
+            warmup=warmup,
+            arrival=arrival,
+            rate=cls.positive(table["rate"], f"{key} rate"),
+            connection=connection,
+            pool=pool,
+            mix=tuple((tag, cls.positive(w, f"{key} mix.{tag}")) for tag, w in mix.items()),
+            seed=seed,
+        )
+
+    @staticmethod
+    def positive(value: Any, key: str) -> float:
+        """Returns a number above zero, as a float."""
+        if isinstance(value, int | float) and not isinstance(value, bool) and value > 0:
+            return float(value)
+        raise UsageError(f"{key} is a number above zero")
 
     @staticmethod
     def trigger(value: Any, task: str) -> Trigger:

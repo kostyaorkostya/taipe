@@ -1,3 +1,4 @@
+import json
 import os
 import signal
 from pathlib import Path
@@ -177,4 +178,58 @@ def test_a_failed_setup_removes_only_the_children_it_made(
         Run.prepare(run, os.urandom)
     assert sorted(path.name for path in given["cgroup"].iterdir() if path.is_dir()) == ["driver"]
     assert not any((given["cgroup"] / Cgroup.DRIVER).iterdir())
+    assert not given["run_dir"].exists()
+
+
+def with_queries(given: dict[str, Path], mix: str) -> None:
+    query = {"id": 1, "terms": ["x"], "exclude": [], "order": "relevance", "limit": 20}
+    query |= {"tags": ["span"], "hits": 2, "candidates": 2}
+    (given["scenario"].parent / "queries.jsonl").write_text(json.dumps(query) + "\n")
+    given["scenario"].write_text(
+        '[corpus]\npath = "corpus"\nqueries = "queries.jsonl"\n[run]\ndata = "."\n'
+        '[[task]]\nname = "search"\nkind = "queries"\nstart = "run"\nduration = "1s"\n'
+        f'arrival = "constant"\nrate = 4\nmix = {mix}\nseed = 1\n'
+    )
+
+
+def test_the_query_plan_is_written_before_the_run_starts(given: dict[str, Path]) -> None:
+    with_queries(given, "{ span = 1 }")
+    run = Run.prepare(
+        Given(
+            **{name: given[name] for name in ("scenario", "run_dir", "cgroup")},
+            server=given["server"],
+            collector=given["collector"],
+            bench=given["bench"],
+            keep_data=False,
+        ),
+        os.urandom,
+    )
+    run.run_dir.release()
+    plan = [json.loads(line) for line in (given["run_dir"] / "plan.jsonl").read_text().splitlines()]
+    assert plan == [{"at": at, "query": 1, "connection": "fresh"} for at in (0, 0.25, 0.5, 0.75)]
+    manifest = json.loads((given["run_dir"] / "manifest.json").read_text())
+    assert manifest["query_set"]["queries"] == [{"id": 1, "tags": ["span"], "hits": 2, "limit": 20}]
+
+
+def test_a_mix_naming_a_tag_no_query_holds_is_a_usage_error_that_makes_nothing(
+    given: dict[str, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    with_queries(given, '{ span = 1, "hits:41+" = 1 }')
+    assert main(argv(given)) == Exit.USAGE
+    assert (
+        "task 'search': the mix names the tag 'hits:41+', which no query of the set holds"
+        in capsys.readouterr().err
+    )
+    assert not given["run_dir"].exists()
+    assert not list(given["scenario"].parent.glob("taipe-perf-*"))
+    assert not [path for path in given["cgroup"].iterdir() if path.is_dir()]
+
+
+def test_a_query_set_that_cannot_be_read_is_unusable(
+    given: dict[str, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    with_queries(given, "{ span = 1 }")
+    (given["scenario"].parent / "queries.jsonl").unlink()
+    assert main(argv(given)) == Exit.UNUSABLE
+    assert "cannot read the query set" in capsys.readouterr().err
     assert not given["run_dir"].exists()

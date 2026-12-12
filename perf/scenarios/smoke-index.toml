@@ -1,0 +1,16 @@
+[server]
+resources.memory = "2GiB"
+resources.cpus = 2
+config."query.worker.lanes" = 2
+
+[corpus]
+path = "../corpora/smoke"
+
+[[task]]
+name = "backfill"
+kind = "collector"
+start = "run"
+
+[run]
+data = "/var/tmp"
+stop_after = "index"

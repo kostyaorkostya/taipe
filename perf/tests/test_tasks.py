@@ -191,3 +191,48 @@ def test_an_interrupt_ends_the_run_and_every_task_running() -> None:
     ]
     assert schedule.done
     assert schedule.active() == []
+
+
+SEARCH = Task("search", Kind.QUERIES, After(Completion.INDEX))
+
+
+def test_a_queries_task_runs_until_its_work_is_told_finished() -> None:
+    schedule = Schedule((BACKFILL, SEARCH), 10, "search", 5.0)
+    schedule.step(0.0, at(0, 0))
+    assert schedule.step(1.0, at(10, 10)) == [
+        Event(Marker.INGEST),
+        Event(Marker.INDEX),
+        Event(Marker.TASK_END, BACKFILL),
+        Event(Marker.TASK_START, SEARCH),
+    ]
+    assert schedule.step(2.0, at(10, 10), ["backfill"]) == []
+    assert schedule.active() == ["search"]
+    assert not schedule.done
+    assert schedule.step(3.0, at(10, 10), ["search"]) == [Event(Marker.TASK_END, SEARCH)]
+    assert schedule.done
+
+
+def test_no_progress_is_not_counted_once_indexing_is_complete() -> None:
+    schedule = Schedule((BACKFILL, SEARCH), 10, "search", 5.0)
+    schedule.step(0.0, at(0, 0))
+    schedule.step(1.0, at(10, 10))
+    assert schedule.step(60.0, at(10, 10)) == []
+    assert not schedule.stalled
+
+
+def test_a_queries_task_during_ingest_leaves_no_progress_counted_until_index_complete() -> None:
+    during = Task("search", Kind.QUERIES, AtRun())
+    schedule = Schedule((BACKFILL, during), 10, None, 5.0)
+    schedule.step(0.0, at(0, 0))
+    schedule.step(1.0, at(10, 4))
+    assert schedule.step(6.0, at(10, 4))[0] == Event(Marker.NO_PROGRESS)
+    assert schedule.stalled
+
+
+def test_a_run_with_no_stop_waits_for_its_queries_task_past_index_complete() -> None:
+    schedule = Schedule((BACKFILL, SEARCH), 10, None, 5.0)
+    schedule.step(0.0, at(0, 0))
+    schedule.step(1.0, at(10, 10))
+    assert not schedule.done
+    assert schedule.step(2.0, None, ["search"]) == [Event(Marker.TASK_END, SEARCH)]
+    assert schedule.done

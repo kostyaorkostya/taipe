@@ -3,6 +3,7 @@ from pathlib import Path
 import pytest
 
 from taipe_perf.exit import UsageError
+from taipe_perf.plan import Arrival, Mode, QueryLoad
 from taipe_perf.scenario import Scenario
 from taipe_perf.tasks import After, AtRun, Completion, Elapsed, Ingested, Kind, Task
 
@@ -64,7 +65,7 @@ def test_a_scenario_that_names_no_place_for_the_data_is_refused(tmp_path: Path) 
     ("text", "error"),
     [
         ('[corpus]\npath = "c"\n[tasks]\n', "unknown key tasks"),
-        ('[corpus]\npath = "c"\nqueries = "q"\n', "unknown key corpus.queries"),
+        ('[corpus]\npath = "c"\nquery = "q"\n', "unknown key corpus.query"),
         ('[corpus]\npath = "c"\n[server]\nconfi = {}\n', "unknown key server.confi"),
         ('[corpus]\npath = "c"\n[run]\ndata = "/d"\nstop = "index"\n', "unknown key run.stop"),
         ("[corpus]\n", "corpus.path is required"),
@@ -218,7 +219,10 @@ COLLECTS = '[[task]]\nname = "a"\nkind = "collector"\n'
         ("[task]\n", "task is an array of tables"),
         (COLLECTS + 'start = "run"\nwhen = 1\n', "unknown key task.when"),
         ('[[task]]\nkind = "collector"\nstart = "run"\n', "task.name is a non-empty string"),
-        ('[[task]]\nname = "a"\nkind = "queries"\nstart = "run"\n', "kind is one of collector"),
+        (
+            '[[task]]\nname = "a"\nkind = "load"\nstart = "run"\n',
+            "kind is one of collector, queries",
+        ),
         (COLLECTS + 'start = "now"\n', 'start is "run"'),
         (COLLECTS + 'start = { after = "search" }\n', 'start is "run"'),
         (COLLECTS + 'start = { elapsed = "1s", after = "index" }\n', 'start is "run"'),
@@ -237,6 +241,113 @@ COLLECTS = '[[task]]\nname = "a"\nkind = "collector"\n'
 def test_a_task_that_is_wrong_is_refused_saying_why(tmp_path: Path, tasks: str, error: str) -> None:
     with pytest.raises(UsageError, match=error):
         Scenario.load(write(tmp_path, TASKED + tasks))
+
+
+QUERIES = """
+[[task]]
+name = "search"
+kind = "queries"
+start = { after = "index" }
+duration = "2m"
+warmup = "10s"
+arrival = "poisson"
+rate = 20
+connection = "pooled"
+pool = 4
+mix = { "hits:0" = 1, "hits:1-40" = 6.5, near-miss = 1 }
+seed = 7
+"""
+
+
+def test_a_queries_task_reads_its_load_and_the_corpus_its_query_set(tmp_path: Path) -> None:
+    text = (
+        '[corpus]\npath = "c"\nqueries = "c/queries.jsonl"\n[run]\ndata = "/d"\n'
+        'stop_after = "search"\n[[task]]\nname = "backfill"\nkind = "collector"\nstart = "run"\n'
+        + QUERIES
+    )
+    scenario = Scenario.load(write(tmp_path, text))
+    assert scenario.queries == tmp_path / "c" / "queries.jsonl"
+    assert scenario.stop_after == "search"
+    assert scenario.tasks[1] == Task(
+        "search",
+        Kind.QUERIES,
+        After(Completion.INDEX),
+        QueryLoad(
+            duration=120.0,
+            warmup=10.0,
+            arrival=Arrival.POISSON,
+            rate=20.0,
+            connection=Mode.POOLED,
+            pool=4,
+            mix=(("hits:0", 1.0), ("hits:1-40", 6.5), ("near-miss", 1.0)),
+            seed=7,
+        ),
+    )
+
+
+def test_a_queries_task_connects_fresh_with_no_warmup_unless_told(tmp_path: Path) -> None:
+    task = (
+        '[[task]]\nname = "q"\nkind = "queries"\nstart = "run"\nduration = "1m"\n'
+        'arrival = "constant"\nrate = 1.5\nmix = { absent = 1 }\nseed = 0\n'
+    )
+    scenario = Scenario.load(
+        write(tmp_path, TASKED.replace("\n[run]", '\nqueries = "q"\n[run]') + task)
+    )
+    load = scenario.tasks[0].load
+    assert load is not None
+    assert (load.connection, load.pool, load.warmup, load.rate) == (Mode.FRESH, 1, 0.0, 1.5)
+
+
+def queries_task(**keys: str) -> str:
+    table = {
+        "name": '"q"',
+        "kind": '"queries"',
+        "start": '"run"',
+        "duration": '"1m"',
+        "arrival": '"constant"',
+        "rate": "10",
+        "mix": "{ absent = 1 }",
+        "seed": "1",
+    }
+    table |= keys
+    return "[[task]]\n" + "".join(f"{k} = {v}\n" for k, v in table.items() if v)
+
+
+@pytest.mark.parametrize(
+    ("tasks", "error"),
+    [
+        (queries_task(duration=""), "duration is required for a queries task"),
+        (queries_task(mix=""), "mix is required for a queries task"),
+        (queries_task(seed=""), "seed is required for a queries task"),
+        (queries_task(duration='"0s"'), "duration is a duration above zero"),
+        (queries_task(warmup='"1m"'), "warmup is shorter than duration"),
+        (queries_task(arrival='"bursty"'), "arrival is constant or poisson"),
+        (queries_task(connection='"shared"'), "connection is fresh or pooled"),
+        (queries_task(rate="0"), "rate is a number above zero"),
+        (queries_task(rate='"fast"'), "rate is a number above zero"),
+        (queries_task(pool="2"), 'pool is for connection = "pooled"'),
+        (queries_task(connection='"pooled"', pool="0"), "pool is a whole number above zero"),
+        (queries_task(mix="{}"), "mix is a table of weights by tag"),
+        (queries_task(mix="{ absent = 0 }"), r"mix\.absent is a number above zero"),
+        (queries_task(seed="-1"), "seed is a whole number, zero or above"),
+        (queries_task(seed="true"), "seed is a whole number, zero or above"),
+        (queries_task() + queries_task(name='"r"'), "one queries task at most"),
+        (queries_task(start='{ after = "index" }'), "needs a collector task"),
+        (queries_task(start='{ ingested = "1MB" }'), "needs a collector task"),
+        (COLLECTS + 'start = "run"\nrate = 1\n', "unknown key task 'a': rate"),
+    ],
+)
+def test_a_queries_task_that_is_wrong_is_refused_saying_why(
+    tmp_path: Path, tasks: str, error: str
+) -> None:
+    corpus = TASKED.replace("\n[run]", '\nqueries = "q"\n[run]')
+    with pytest.raises(UsageError, match=error):
+        Scenario.load(write(tmp_path, corpus + tasks))
+
+
+def test_a_queries_task_needs_a_query_set(tmp_path: Path) -> None:
+    with pytest.raises(UsageError, match=r"corpus\.queries is required for a queries task"):
+        Scenario.load(write(tmp_path, TASKED + queries_task()))
 
 
 @pytest.mark.parametrize(

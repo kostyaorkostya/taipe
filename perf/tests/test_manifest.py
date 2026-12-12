@@ -186,6 +186,7 @@ def test_the_manifest_records_what_the_run_was_given_and_where_it_ran(tmp_path: 
         binaries=binaries,
         cgroup=Cgroup(Path("/sys/fs/cgroup/perf")),
         corpus=Corpus.open(corpus(tmp_path / "c")),
+        query_set=None,
         run_dir=RunDirectory(tmp_path / "run", -1),
         data=tmp_path / "d",
         places=places,
@@ -234,6 +235,7 @@ def test_the_manifest_records_what_the_run_was_given_and_where_it_ran(tmp_path: 
         },
         "data": {"path": str(tmp_path / "d"), "filesystem": "xfs", "device": "/dev/vda3"},
         "corpus": run.corpus.to_json(),
+        "query_set": None,
         "cgroup": "/sys/fs/cgroup/perf",
         "profiled": False,
     }

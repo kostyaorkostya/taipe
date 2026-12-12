@@ -158,7 +158,7 @@ if command == "--help":
     hold("help")
 elif command == "admin":
     hold("admin")
-    print("{}")
+    print(json.dumps({"id": "aa" * 16}))
     sys.exit(int(os.environ.get("FAKE_ADMIN_EXIT", "0")))
 elif command == "run":
     def stop(signum, frame):
@@ -193,7 +193,7 @@ elif command == "run":
 
 
 def fake_server(path: Path) -> Path:
-    """Writes a stand-in for a taipe binary. It answers `--help`, `admin` with `{}` and the
+    """Writes a stand-in for a taipe binary. It answers `--help`, `admin` with an `id` and the
     status in `FAKE_ADMIN_EXIT`, and `status` with nothing. For `run` it reports `starting`, and
     then an error-level report with the message in `FAKE_ERROR` if set; it answers scrapes of its
     metrics socket with no metric, and exits on SIGTERM with the status in `FAKE_STOP_EXIT`, or
@@ -236,6 +236,36 @@ def fake_collector(path: Path) -> Path:
     the mask it is started with, which must block it. With a `Fifos` holding `collect`, it tells
     it has started there, without holding."""
     path.write_text(f"#!{sys.executable}\n{FAKE_COLLECTOR}")
+    path.chmod(0o755)
+    return path
+
+
+FAKE_BENCH = """\
+import json, os, signal, sys
+
+if sys.argv[1] == "--help":
+    sys.exit(0)
+with open(os.environ["FAKE_BENCH_ARGS"], "w") as args:
+    json.dump(sys.argv[1:], args)
+with open(sys.argv[4], "w") as records:
+    records.write(json.dumps({"line": 1}) + "\\n")
+behaviour = os.environ.get("FAKE_BENCH", "0")
+if behaviour == "never":
+    print("driving", file=sys.stderr, flush=True)
+    while True:
+        signal.pause()
+if behaviour != "0":
+    print("drive failed", file=sys.stderr, flush=True)
+sys.exit(int(behaviour))
+"""
+
+
+def fake_bench(path: Path) -> Path:
+    """Writes a stand-in for `taipe-bench`: it answers `--help`, and otherwise writes its
+    arguments to the file `FAKE_BENCH_ARGS` names and a record to the file its fourth argument
+    names, then exits with the status in `FAKE_BENCH`, 0 by default, saying `drive failed` for
+    any other, or for `never` says `driving` and runs until killed."""
+    path.write_text(f"#!{sys.executable}\n{FAKE_BENCH}")
     path.chmod(0o755)
     return path
 

@@ -14,10 +14,19 @@ from taipe_perf.clock import Clock
 from taipe_perf.collector import Collector
 from taipe_perf.config import Places, ServerConfig, Table, Toml
 from taipe_perf.corpus import Corpus
-from taipe_perf.exit import Failure, Interrupted, Operator, RunFailed, StoppedAtOnce, Unusable
+from taipe_perf.exit import (
+    Failure,
+    Interrupted,
+    Operator,
+    RunFailed,
+    StoppedAtOnce,
+    Unusable,
+    UsageError,
+)
 from taipe_perf.live import Live
 from taipe_perf.machine import Machine, Mount
-from taipe_perf.rundir import RunDirectory, State
+from taipe_perf.plan import Planned, QueryPlan, QuerySet
+from taipe_perf.rundir import RunDirectory, Series, State
 from taipe_perf.sample import Sampler
 from taipe_perf.scenario import Scenario
 from taipe_perf.server import Server
@@ -55,6 +64,7 @@ class Run:
     binaries: Binaries
     cgroup: Cgroup
     corpus: Corpus
+    query_set: QuerySet | None
     run_dir: RunDirectory
     data: Path
     places: Places
@@ -70,9 +80,9 @@ class Run:
 
     @classmethod
     def prepare(cls, given: Given, random: Callable[[int], bytes]) -> Self:
-        """Checks what the run is given, then makes the cgroup's children, its run directory and
-        its data directory, and writes the server's key, its configuration and the manifest. A
-        failure leaves none of them.
+        """Checks what the run is given and draws the query plan, then makes the cgroup's
+        children, its run directory and its data directory, and writes the server's key, its
+        configuration, the query plan and the manifest. A failure leaves none of them.
 
         Raises `UsageError` or `Unusable` for what it was given.
         """
@@ -81,6 +91,15 @@ class Run:
             binaries = Binaries.given(given.server, given.collector, given.bench)
             cgroup = Cgroup.given(given.cgroup)
             corpus = Corpus.open(scenario.corpus)
+            query_set = QuerySet.load(scenario.queries) if scenario.queries else None
+        plan: list[Planned] = []
+        for task in scenario.tasks:
+            if task.load is not None:
+                assert query_set is not None
+                try:
+                    plan = QueryPlan.draw(task.load, query_set)
+                except UsageError as error:
+                    raise UsageError(f"{given.scenario}: task {task.name!r}: {error}") from None
         root = scenario.data
         if not root.is_dir():
             raise Unusable(f"the scenario's data directory's place {root} is not a directory")
@@ -108,6 +127,7 @@ class Run:
             binaries=binaries,
             cgroup=cgroup,
             corpus=corpus,
+            query_set=query_set,
             run_dir=run_dir,
             data=data,
             places=places,
@@ -125,6 +145,10 @@ class Run:
             made_data = True
             cls.write_secret(places.key, random(cls.KEY_BYTES))
             run_dir.file(RunDirectory.CONFIG).write_text(Toml.render(config))
+            if plan:
+                run_dir.file(RunDirectory.PLAN).write_text(
+                    "".join(Series.line(planned.to_json()) for planned in plan)
+                )
             with Interrupted.waiting():
                 Server.check(binaries.server.path, run_dir.file(RunDirectory.CONFIG))
             mount = Mount.of(data, Path("/proc/self/mountinfo").read_text())
@@ -152,6 +176,7 @@ class Run:
                 "device": mount.device,
             },
             "corpus": self.corpus.to_json(),
+            "query_set": self.query_set.to_json() if self.query_set else None,
             "cgroup": str(self.cgroup.path),
             "profiled": False,
         }
@@ -214,6 +239,8 @@ class Run:
             Sampler(self.cgroup, self.places.data, self.places.metrics, self.run_dir, clock),
             self.binaries.collector.path,
             self.credential(self.COLLECTOR),
+            self.binaries.bench.path,
+            self.credential(self.DRIVER),
             clock,
             self.say,
         )
@@ -230,8 +257,8 @@ class Run:
                 try:
                     with Interrupted.waiting():
                         started = server.started()
-                        self.register(server)
-                    live.carry_out(started)
+                        topic = self.register(server)
+                    live.carry_out(started, topic)
                 except Interrupted:
                     pass
                 except Failure as error:
@@ -274,16 +301,18 @@ class Run:
         finally:
             status.close()
 
-    def register(self, server: Server) -> None:
+    def register(self, server: Server) -> str:
         """Creates the topic, and issues the collector an identity that writes it and the driver
-        one that reads and searches it, keeping their credentials in the data directory."""
-        server.admin("topic", "create", self.TOPIC)
+        one that reads and searches it, keeping their credentials in the data directory. Returns
+        the topic's id."""
+        topic = server.admin("topic", "create", self.TOPIC)["id"]
         collector = server.admin("identity", "issue", self.COLLECTOR, "--write", self.TOPIC)
         self.write_secret(self.credential(self.COLLECTOR), self.dump(collector))
         driver = server.admin(
             "identity", "issue", self.DRIVER, "--allow", f"{self.TOPIC}=read,search"
         )
         self.write_secret(self.credential(self.DRIVER), self.dump(driver))
+        return topic
 
     def credential(self, identity: str) -> Path:
         return self.data / f"{identity}.credential"

@@ -1,8 +1,10 @@
+from collections.abc import Collection
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Self
 
 from taipe_perf.metrics import Metrics, Scrape
+from taipe_perf.plan import QueryLoad
 
 
 class Completion(StrEnum):
@@ -75,16 +77,21 @@ type Trigger = AtRun | After | Ingested | Elapsed
 
 
 class Kind(StrEnum):
-    """What a task runs. A collector task backfills the corpus and ends once ingest completes."""
+    """What a task runs. A collector task backfills the corpus and ends once ingest completes; a
+    queries task carries out its query plan through the driver and ends once the driver has."""
 
     COLLECTOR = "collector"
+    QUERIES = "queries"
 
 
 @dataclass(frozen=True)
 class Task:
+    """A task, and for a queries task the load its query plan is drawn for."""
+
     name: str
     kind: Kind
     start: Trigger
+    load: QueryLoad | None = None
 
 
 class Marker(StrEnum):
@@ -109,11 +116,11 @@ class Schedule:
     task starts and ends, when ingest and indexing complete, and when the run ends.
 
     Ingest is complete once the entries the ingest worker committed reach the entries the corpus
-    is expected to give, and indexing once the entries the indexer indexed do. The run ends at
-    `stop_after`, a completion or a task's end, or, without one, once every task has ended. It
-    ends stalled when, once a collector task has started, none of the counters of `Progress`
-    moves for `no_progress` seconds. A run that has not ended still waits on ingest or
-    indexing, since a collector task ends at ingest complete and is the only kind of task.
+    is expected to give, and indexing once the entries the indexer indexed do. A collector task
+    ends at ingest complete, and a queries task once its work has, as `step` is told. The run
+    ends at `stop_after`, a completion or a task's end, or, without one, once every task has
+    ended. It ends stalled when, once a collector task has started and before index complete,
+    none of the counters of `Progress` moves for `no_progress` seconds.
     """
 
     def __init__(
@@ -133,12 +140,17 @@ class Schedule:
     def active(self) -> list[str]:
         return [task.name for task in self.running]
 
-    def step(self, now: float, progress: Progress | None) -> list[Event]:
+    def step(
+        self, now: float, progress: Progress | None, finished: Collection[str] = ()
+    ) -> list[Event]:
         """Returns what happened by `now`, `progress` being what the latest scrape read, or
-        `None` when it read nothing."""
+        `None` when it read nothing, and `finished` the names of the queries tasks whose work
+        has ended."""
         events = self.complete(now, progress)
-        if Completion.INGEST in self.reached:
-            for task in [task for task in self.running if task.kind is Kind.COLLECTOR]:
+        for task in list(self.running):
+            if (task.kind is Kind.COLLECTOR and Completion.INGEST in self.reached) or (
+                task.kind is Kind.QUERIES and task.name in finished
+            ):
                 events.append(self.end(task))
         if not self.done:
             for task in [
@@ -154,6 +166,7 @@ class Schedule:
         if (
             not self.done
             and self.progressed_at is not None
+            and Completion.INDEX not in self.reached
             and now - self.progressed_at >= self.no_progress
         ):
             events.append(Event(Marker.NO_PROGRESS))

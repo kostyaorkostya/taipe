@@ -6,6 +6,7 @@ from taipe_perf.clock import Clock
 from taipe_perf.collector import Collector
 from taipe_perf.config import Toml
 from taipe_perf.corpus import Corpus
+from taipe_perf.driver import Driver
 from taipe_perf.exit import Interrupted, RunFailed
 from taipe_perf.reports import Report
 from taipe_perf.rundir import RunDirectory, State
@@ -16,8 +17,8 @@ from taipe_perf.tasks import Completion, Event, Kind, Marker, Progress, Schedule
 
 class Live:
     """A run under way: it samples every `EVERY` seconds, and once more at an interrupt, and
-    starts and stops the tasks as its schedule says. A sample that runs late is followed by one
-    at once, then by one every `EVERY` seconds.
+    starts and stops the tasks as its schedule says, a queries task's end being the driver's
+    exit. A sample that runs late is followed by one at once, then by one every `EVERY` seconds.
 
     Each marker is a line of `markers.jsonl` naming by its `tick` the sample and scrape it was
     decided from, so the counters at a marker are those of that sample. The server's peak memory
@@ -36,6 +37,8 @@ class Live:
         sampler: Sampler,
         collector: Path,
         credential: Path,
+        bench: Path,
+        driver_credential: Path,
         clock: Clock,
         say: Callable[[str], None],
     ) -> None:
@@ -55,21 +58,26 @@ class Live:
         self.tick = 0
         self.binary = collector
         self.credential = credential
+        self.bench = bench
+        self.driver_credential = driver_credential
         self.collector: Collector | None = None
+        self.driver: Driver | None = None
         self.started: Report = {}
+        self.topic = ""
 
     def now(self) -> float:
         return self.clock.monotonic() - self.origin
 
-    def carry_out(self, started: Report) -> None:
+    def carry_out(self, started: Report, topic: str) -> None:
         """Runs the tasks until the schedule ends the run, `started` being the server's
-        `starting` report.
+        `starting` report and `topic` the id of the topic the tasks write and search.
 
-        Raises `RunFailed` when the collector fails, or the run makes no progress, and
-        `Interrupted` when a stop signal arrives, once it has recorded the marker of the
+        Raises `RunFailed` when the collector or the driver fails, or the run makes no progress,
+        and `Interrupted` when a stop signal arrives, once it has recorded the marker of the
         interrupt.
         """
         self.started = started
+        self.topic = topic
         self.say("running the tasks")
         due = self.clock.monotonic()
         while True:
@@ -80,7 +88,13 @@ class Live:
                     f"the collector exited with {code} before ingest completed"
                     + self.collector.said()
                 )
-            self.record(self.schedule.step(now, progress), tick, now)
+            finished = []
+            if self.driver and (code := self.driver.exited()) is not None:
+                if code != 0:
+                    self.record(self.schedule.abandon(), tick, now)
+                    raise RunFailed(f"the driver exited with {code}{self.driver.said()}")
+                finished = [t.name for t in self.scenario.tasks if t.kind is Kind.QUERIES]
+            self.record(self.schedule.step(now, progress, finished), tick, now)
             if self.schedule.stalled:
                 waited = "index" if Completion.INGEST in self.schedule.reached else "ingest"
                 raise RunFailed(
@@ -147,21 +161,43 @@ class Live:
                 self.cgroup.child(Cgroup.COLLECTOR),
                 self.run_dir.file(RunDirectory.COLLECTOR_REPORTS),
             )
+        elif task.kind is Kind.QUERIES:
+            assert task.load is not None and self.scenario.queries is not None
+            self.driver = Driver.start(
+                self.bench,
+                self.cgroup.child(Cgroup.DRIVER),
+                self.run_dir.file(RunDirectory.PLAN),
+                self.scenario.queries,
+                self.run_dir.file(RunDirectory.REQUESTS),
+                self.started["fields"]["query"],
+                self.driver_credential,
+                self.topic,
+                task.load.pool,
+            )
         self.say(f"started the task {task.name}")
 
     def end(self, task: Task) -> None:
         if task.kind is Kind.COLLECTOR and self.collector:
             collector, self.collector = self.collector, None
             collector.stop()
+        elif task.kind is Kind.QUERIES and self.driver:
+            driver, self.driver = self.driver, None
+            driver.stop()
 
     def stop_tasks(self) -> None:
-        """Stops the tasks still running, as the run stops.
+        """Stops the tasks still running, as the run stops: the collector in order, the driver
+        at once.
 
-        Raises `RunFailed` when one fails to stop.
+        Raises `RunFailed` when one fails to stop, or the driver had failed.
         """
-        if self.collector:
-            collector, self.collector = self.collector, None
-            collector.stop()
+        try:
+            if self.collector:
+                collector, self.collector = self.collector, None
+                collector.stop()
+        finally:
+            if self.driver:
+                driver, self.driver = self.driver, None
+                driver.stop()
 
     def after_stop(self) -> None:
         self.sampler.after_stop(self.tick, self.now())

@@ -5,12 +5,24 @@ config."query.worker.lanes" = 2
 
 [corpus]
 path = "../corpora/smoke"
+queries = "../corpora/smoke/queries.jsonl"
 
 [[task]]
 name = "backfill"
 kind = "collector"
 start = "run"
 
+[[task]]
+name = "search"
+kind = "queries"
+start = { after = "index" }
+duration = "60s"
+warmup = "10s"
+arrival = "constant"
+rate = 20
+mix = { "hits:0" = 1, "hits:1-40" = 6, "hits:41+" = 2, "near-miss" = 1 }
+seed = 1
+
 [run]
 data = "/var/tmp"
-stop_after = "index"
+stop_after = "search"
