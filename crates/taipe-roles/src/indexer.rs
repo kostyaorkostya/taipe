@@ -225,7 +225,9 @@ impl<'m> Scheduler<'m> {
 
     /// Adds the topics whose log appeared since the last call, and drops
     /// those whose log is gone, removing their index: an index can always
-    /// be rebuilt, so its log alone decides whether it stays.
+    /// be rebuilt, so its log alone decides whether it stays. Opens each
+    /// topic it adds, creating its index if it has none, to read its index
+    /// position and log end.
     pub fn discover(&mut self, topics: &mut dyn Indexes) -> Round {
         let mut round = Round::default();
         let found = match topics.topics() {
@@ -264,7 +266,8 @@ impl<'m> Scheduler<'m> {
         round
     }
 
-    /// Queues the topics that have work, then runs as many turns as they
+    /// Reads every topic's log end if `poll` has passed since it last did,
+    /// queues the topics that have work, then runs as many turns as they
     /// number, each a batch or a training, for the topic that has used the
     /// least indexer time.
     pub fn round(&mut self, topics: &mut dyn Indexes, watchdog: &dyn Watchdog) -> Round {
@@ -326,7 +329,7 @@ impl<'m> Scheduler<'m> {
         round
     }
 
-    /// Reads every topic's log end, unless it did less than `poll` ago, and
+    /// Reads every topic's log end unless it did less than `poll` ago; then
     /// sets the lag gauges. A topic whose log cannot be read keeps the end
     /// it last read; its turns read the same log and report the failure.
     fn poll(&mut self, topics: &mut dyn Indexes) {
@@ -386,7 +389,8 @@ impl State {
         self.end.map_or(0, |end| end.0.saturating_sub(position))
     }
 
-    /// Raises the end to `lsn`, which a turn indexed, if it is past it.
+    /// Sets the position to `lsn`, which a turn indexed, and raises the end
+    /// to it if it is past it.
     fn indexed_to(&mut self, lsn: Lsn) {
         self.position = Some(lsn);
         self.end = self.end.max(Some(lsn));
