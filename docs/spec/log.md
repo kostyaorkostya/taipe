@@ -211,8 +211,8 @@ and stores them only if the log still ends at the LSN and topic chain they
 were verified against and each stream is at the head they continue;
 otherwise it stores nothing and returns where the log now ends, that
 a stream's head moved, or where the log's writer stopped. It
-assigns their LSNs, links both chains, updates the heads, sets the append
-time of each stream it stores into to the time it is given, updates the
+assigns their LSNs, links both chains, updates the heads, sets each stored
+stream's append time to the time it is given, updates the
 trainable bytes and compresses the lines, in one transaction.
 
 - An append's lines are verified by `Append::verify`, which checks the
