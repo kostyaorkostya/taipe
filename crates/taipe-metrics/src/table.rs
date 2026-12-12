@@ -74,6 +74,73 @@ table! {
         "Times the starter killed the process to relieve memory pressure.";
     pub INJECTIONS: counter<(Process, Fault)> "taipe_starter_chaos_injections_total" ["starter"]
         "Faults the starter injected into the process, by fault; not those chaos only reports when leashed.";
+    pub INGEST_REQUESTS: counter "taipe_ingest_requests_total" ["ingest-front"]
+        "Heads and appends the ingest front read from collectors, those it refused as busy included.";
+    pub INGEST_REQUESTS_FAILED: counter<IngestFailure> "taipe_ingest_requests_failed_total"
+        ["ingest-front"]
+        "Requests the ingest front read and gave no outcome of the log, by reason: refused as busy, denied, answered unavailable, or left unanswered.";
+    pub INGEST_CONNECTIONS: gauge "taipe_ingest_connections" ["ingest-front"]
+        "Connections the ingest front serves past their handshake, fenced ones still draining included.";
+    pub INGEST_IN_FLIGHT: gauge "taipe_ingest_in_flight_bytes" ["ingest-front"]
+        "Bytes of ingest.front.memory_budget held for requests read and not yet answered, as of the front's last read or answer.";
+    pub APPENDS: counter "taipe_ingest_appends_total" ["ingest-worker"]
+        "Appends the ingest worker committed, empty ones included; not a duplicate or a conflict.";
+    pub ENTRIES: counter "taipe_ingest_entries_total" ["ingest-worker"]
+        "Entries the ingest worker's appends committed.";
+    pub LINE_BYTES: counter "taipe_ingest_line_bytes_total" ["ingest-worker"]
+        "Line bytes of the entries the ingest worker's appends committed.";
+    pub STORED_BYTES: counter "taipe_ingest_stored_bytes_total" ["ingest-worker"]
+        "Stored bytes of the entries the ingest worker's appends committed.";
+    pub COMMIT_DURATION: histogram(Buckets::micros(4, 24)) "taipe_ingest_commit_duration_seconds"
+        ["ingest-worker"]
+        "From the ingest worker handing an append its topic's log committed to the log, to the log's return: checks, redaction, compression and the transaction.";
+    pub INDEX_ENTRIES: counter "taipe_index_entries_total" ["indexer"]
+        "Entries the indexer indexed.";
+    pub INDEX_DOCS: counter "taipe_index_docs_total" ["indexer"]
+        "Docs the indexer wrote for the entries it indexed, skipped docs included.";
+    pub INDEX_DOC_TEXT_BYTES: counter "taipe_index_doc_text_bytes_total" ["indexer"]
+        "Doc text bytes of the docs the indexer wrote.";
+    pub BATCH_DURATION: histogram(Buckets::micros(6, 26)) "taipe_index_batch_duration_seconds"
+        ["indexer"]
+        "From the indexer reading a batch of a topic's entries from its log to the index holding them, for each batch that indexed an entry.";
+    pub TRAININGS: counter "taipe_index_trainings_total" ["indexer"]
+        "Dictionaries the indexer trained for an index.";
+    pub TRAINING_DURATION: histogram(Buckets::micros(10, 28))
+        "taipe_index_training_duration_seconds" ["indexer"]
+        "From the indexer starting the training of an index's dictionary to its end, whether or not it trained one.";
+    pub TOPICS_BEHIND: gauge "taipe_index_topics_behind" ["indexer"]
+        "Topics whose log held entries past their index after the indexer's last batch of them.";
+    pub ENTRIES_BEHIND: gauge "taipe_index_entries_behind" ["indexer"]
+        "Entries of every topic's log past its index, each as of the indexer's last batch of the topic.";
+    pub LARGEST_BEHIND: gauge "taipe_index_largest_topic_entries_behind" ["indexer"]
+        "Entries past its index of the topic furthest behind, as of the indexer's last batch of each topic.";
+    pub CHECKPOINT_DURATION: histogram(Buckets::micros(4, 24))
+        "taipe_storage_checkpoint_duration_seconds" ["ingest-worker", "indexer"]
+        "From the checkpointer starting a database's checkpoint to its end: a passive one, then a truncation if the WAL is past checkpoints.wal_limit; failed ones left out.";
+}
+
+/// Why the ingest front gave a request read no outcome of the log.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum IngestFailure {
+    /// Refused as busy, past the memory budget.
+    Busy,
+    /// Denied by the topic registry or the ingest worker.
+    Denied,
+    /// Answered unavailable: storage failed, the log is stopped, a voucher
+    /// expired, or a peer did not answer.
+    Unavailable,
+    /// Left unanswered: the ACL server or the ingest worker refused a check,
+    /// or the connection stopped taking requests after a denial.
+    Unanswered,
+}
+
+impl Label for IngestFailure {
+    const NAME: &'static str = "reason";
+    const VALUES: &'static [&'static str] = &["busy", "denied", "unavailable", "unanswered"];
+
+    fn index(self) -> usize {
+        self as usize
+    }
 }
 
 /// A process the starter runs, as the starter's metrics label it.
@@ -656,8 +723,16 @@ mod tests {
             &mut out,
         );
         let out = String::from_utf8(out).unwrap();
-        let samples: Vec<&str> = out.lines().filter(|line| !line.starts_with('#')).collect();
+        let samples: Vec<&str> = out
+            .lines()
+            .filter(|line| line.starts_with("taipe_starter_"))
+            .collect();
         assert_eq!(samples.len(), 13 * (5 + 4 + 4 + 4));
+        assert!(
+            out.lines()
+                .filter(|line| !line.starts_with('#') && !line.starts_with("taipe_starter_"))
+                .all(|line| line.contains("{process=\"indexer\""))
+        );
         assert!(samples.iter().all(|line| line.ends_with(" 0")));
         for line in [
             "taipe_starter_process_starts_total{process=\"ingest-front\"} 0",
@@ -672,6 +747,59 @@ mod tests {
         ] {
             assert!(samples.contains(&line), "{line}");
         }
+    }
+
+    /// Returns the row of the list of metrics in `docs/operations.md` that
+    /// documents `metric`.
+    fn documented(metric: &super::Metric) -> String {
+        let kind = match metric.kind {
+            Kind::Histogram(buckets) => {
+                let unit = buckets.unit();
+                let first = unit.format(buckets.bound(0));
+                let last = unit.format(buckets.bound(buckets.bounds() - 1));
+                format!("histogram, `le` {first} to {last}")
+            }
+            kind => kind.name().to_owned(),
+        };
+        let labels: Vec<String> = metric
+            .labels
+            .iter()
+            .map(|&(name, values)| {
+                if name == "process" {
+                    format!("`{name}`")
+                } else {
+                    let values: Vec<String> =
+                        values.iter().map(|value| format!("`{value}`")).collect();
+                    format!("`{name}`: {}", values.join(", "))
+                }
+            })
+            .collect();
+        format!(
+            "| `{}` | {kind} | {} | {} | {} |",
+            metric.name,
+            metric.processes.join(", "),
+            labels.join("; "),
+            metric.help
+        )
+    }
+
+    #[test]
+    fn the_list_of_metrics_in_operations_md_is_the_table() {
+        let operations = include_str!("../../../docs/operations.md");
+        let (_, list) = operations
+            .split_once("\n### List of metrics\n")
+            .expect("operations.md lists the metrics");
+        let listed: Vec<&str> = list
+            .lines()
+            .take_while(|line| !line.starts_with('#'))
+            .filter(|line| line.starts_with("| `"))
+            .collect();
+        let expected: Vec<String> = TABLE.metrics().iter().map(documented).collect();
+        assert!(
+            listed == expected,
+            "the list should read:\n{}",
+            expected.join("\n")
+        );
     }
 
     #[test]

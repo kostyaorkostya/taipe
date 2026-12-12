@@ -81,7 +81,7 @@ impl Metric {
 
 impl Unit {
     /// Returns `value` in the base unit: seconds or bytes.
-    fn format(self, value: u64) -> String {
+    pub(crate) fn format(self, value: u64) -> String {
         match self {
             Self::Micros => format!("{}.{:06}", value / 1_000_000, value % 1_000_000),
             Self::Bytes => value.to_string(),

@@ -544,6 +544,55 @@ records in its metrics page
   a chaos fault for instance, is the scraper's to retry: the pages lose
   nothing.
 
+### List of metrics
+
+Every metric, with its type, the processes that record it, its labels
+and what it counts. Every series carries a `process` label: the process
+that recorded it, or, for a metric listed with the label `process`, the
+process the starter tells of. A histogram's buckets are powers of two of
+its unit, from the first bound named to the last, each bound inclusive. A
+gauge reads 0 from each start of its process until the process sets it.
+
+Byte counts say which bytes they count:
+
+- line bytes: the line as the collector read it, newline included: the
+  length every entry keeps, also for a stub or a redacted entry. They are
+  the measure of how much was ingested.
+- stored bytes: what the log's row holds of the line, after redaction and
+  compression.
+- doc text bytes: the text of the docs an entry yields, before
+  compression.
+
+| Metric | Type | Processes | Labels | Counts |
+|---|---|---|---|---|
+| `taipe_starter_process_starts_total` | counter | starter | `process` | Times the starter spawned the process. |
+| `taipe_starter_process_start_timestamp_seconds` | gauge | starter | `process` | Wall-clock time of the process's last spawn, in whole seconds since the Unix epoch. |
+| `taipe_starter_process_running` | gauge | starter | `process` | 1 from the process's spawn until the starter reaps it, else 0. |
+| `taipe_starter_process_exits_total` | counter | starter | `process` | Exits of the process the starter reaped. |
+| `taipe_starter_process_exits_failed_total` | counter | starter | `process`; `reason`: `code`, `sandbox`, `oom`, `signal` | Exits of the process the starter reaped that failed, by reason. |
+| `taipe_starter_process_last_exit_failed` | gauge | starter | `process`; `reason`: `code`, `sandbox`, `oom`, `signal` | 1 for the reason the process's last reaped exit failed with; 0 for every reason if it succeeded or none was reaped. |
+| `taipe_starter_memory_pressure_kills_total` | counter | starter | `process` | Times the starter killed the process to relieve memory pressure. |
+| `taipe_starter_chaos_injections_total` | counter | starter | `process`; `fault`: `kill`, `stop`, `slow`, `squeeze` | Faults the starter injected into the process, by fault; not those chaos only reports when leashed. |
+| `taipe_ingest_requests_total` | counter | ingest-front |  | Heads and appends the ingest front read from collectors, those it refused as busy included. |
+| `taipe_ingest_requests_failed_total` | counter | ingest-front | `reason`: `busy`, `denied`, `unavailable`, `unanswered` | Requests the ingest front read and gave no outcome of the log, by reason: refused as busy, denied, answered unavailable, or left unanswered. |
+| `taipe_ingest_connections` | gauge | ingest-front |  | Connections the ingest front serves past their handshake, fenced ones still draining included. |
+| `taipe_ingest_in_flight_bytes` | gauge | ingest-front |  | Bytes of ingest.front.memory_budget held for requests read and not yet answered, as of the front's last read or answer. |
+| `taipe_ingest_appends_total` | counter | ingest-worker |  | Appends the ingest worker committed, empty ones included; not a duplicate or a conflict. |
+| `taipe_ingest_entries_total` | counter | ingest-worker |  | Entries the ingest worker's appends committed. |
+| `taipe_ingest_line_bytes_total` | counter | ingest-worker |  | Line bytes of the entries the ingest worker's appends committed. |
+| `taipe_ingest_stored_bytes_total` | counter | ingest-worker |  | Stored bytes of the entries the ingest worker's appends committed. |
+| `taipe_ingest_commit_duration_seconds` | histogram, `le` 0.000016 to 16.777216 | ingest-worker |  | From the ingest worker handing an append its topic's log committed to the log, to the log's return: checks, redaction, compression and the transaction. |
+| `taipe_index_entries_total` | counter | indexer |  | Entries the indexer indexed. |
+| `taipe_index_docs_total` | counter | indexer |  | Docs the indexer wrote for the entries it indexed, skipped docs included. |
+| `taipe_index_doc_text_bytes_total` | counter | indexer |  | Doc text bytes of the docs the indexer wrote. |
+| `taipe_index_batch_duration_seconds` | histogram, `le` 0.000064 to 67.108864 | indexer |  | From the indexer reading a batch of a topic's entries from its log to the index holding them, for each batch that indexed an entry. |
+| `taipe_index_trainings_total` | counter | indexer |  | Dictionaries the indexer trained for an index. |
+| `taipe_index_training_duration_seconds` | histogram, `le` 0.001024 to 268.435456 | indexer |  | From the indexer starting the training of an index's dictionary to its end, whether or not it trained one. |
+| `taipe_index_topics_behind` | gauge | indexer |  | Topics whose log held entries past their index after the indexer's last batch of them. |
+| `taipe_index_entries_behind` | gauge | indexer |  | Entries of every topic's log past its index, each as of the indexer's last batch of the topic. |
+| `taipe_index_largest_topic_entries_behind` | gauge | indexer |  | Entries past its index of the topic furthest behind, as of the indexer's last batch of each topic. |
+| `taipe_storage_checkpoint_duration_seconds` | histogram, `le` 0.000016 to 16.777216 | ingest-worker, indexer |  | From the checkpointer starting a database's checkpoint to its end: a passive one, then a truncation if the WAL is past checkpoints.wal_limit; failed ones left out. |
+
 ## Status
 
 `taipe-server status --config <file>` prints what the data directory the
