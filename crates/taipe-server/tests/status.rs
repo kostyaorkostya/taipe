@@ -466,6 +466,35 @@ fn past_a_batch() -> Vec<StreamId> {
 }
 
 #[test]
+fn a_log_failing_as_its_identities_are_read_prints_no_stream_and_nulls_its_fields() {
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    registry(&data);
+    log(&data, ALPHA, &[stream(7, "a")], &["1\n"]);
+    let damaging = rusqlite::Connection::open(log_path(&data, ALPHA)).unwrap();
+    damaging
+        .execute_batch("PRAGMA foreign_keys = OFF; DELETE FROM heads;")
+        .unwrap();
+    configure(dir.path());
+
+    let (code, records) = status(dir.path());
+    drop(damaging);
+
+    assert_eq!(code, 1);
+    assert_eq!(of(&records, "stream"), Vec::<Value>::new());
+    let alpha = &of(&records, "topic")[0];
+    let error = alpha["log_error"].as_str().unwrap();
+    assert!(error.contains("last_append"), "{error}");
+    for field in ["log_end", "streams", "entries_behind", "last_append"] {
+        assert_eq!(alpha[field], Value::Null, "{field}");
+    }
+    assert_eq!(
+        of(&records, "identity")[0],
+        identity(7, "alpha-writer", Some(ALPHA), &Value::Null, &Value::Null)
+    );
+}
+
+#[test]
 fn a_log_failing_between_batches_keeps_the_streams_printed_and_nulls_its_fields() {
     let dir = TempDir::new().unwrap();
     let data = dir.path().join("data");
