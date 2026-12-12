@@ -18,7 +18,9 @@ use taipe_core::index::conformance::Lines;
 use taipe_core::index::{IndexRead, Parsers};
 use taipe_core::log::conformance::{push, stream};
 use taipe_core::log::{Harness, Lsn, TopicId};
-use taipe_core::search::{Counts, GrepSearch, Interrupt, Order, PlainSeal, Query, Search, fold};
+use taipe_core::search::{
+    Counts, GrepSearch, Interrupt, Order, PlainSeal, Query, RELEVANCE_CAP, Search, fold,
+};
 use taipe_sqlite::{SqliteIndex, SqliteIndexReader, SqliteLog, SqliteReader};
 use tempfile::TempDir;
 
@@ -80,10 +82,9 @@ fn first_page(search: &dyn Search, query: &Query) -> (u64, usize) {
     (counts.candidates(), page.hits.len())
 }
 
-/// Returns the hits of every page of `query` in the newest order.
+/// Returns the hits of every page of `query`, following its cursor.
 fn every_hit(search: &dyn Search, query: &Query) -> u64 {
     let mut query = Query {
-        order: Order::Newest,
         limit: 40,
         ..query.clone()
     };
@@ -301,8 +302,14 @@ fn candidates_stop_where_the_search_stops_taking_them() {
         terms: vec!["needle".to_owned()],
         ..Query::default()
     });
-    assert_eq!(relevance.hits, 2600 - 372);
+    assert_eq!(relevance.hits, RELEVANCE_CAP as u64);
     assert!(relevance.candidates < 2600, "{relevance:?}");
+    let newest = survey.measure(&Query {
+        terms: vec!["needle".to_owned()],
+        order: Order::Newest,
+        ..Query::default()
+    });
+    assert_eq!(newest.hits, 2600 - 372);
     let absent = survey.measure(&Query {
         terms: vec!["needlex".to_owned()],
         ..Query::default()

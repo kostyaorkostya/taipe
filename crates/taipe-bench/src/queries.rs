@@ -26,7 +26,9 @@ pub struct Survey {
 /// What a search finds for a query in a surveyed index.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Measured {
-    /// The docs the query matches, on all its pages.
+    /// The hits the search returns on all the query's pages, following
+    /// its cursor: every doc the query matches, but under
+    /// [`Order::Relevance`] only the newest [`RELEVANCE_CAP`] of them.
     pub hits: u64,
     /// The candidates the index proposes that the SQLite search takes for
     /// the query's first page, as `docs/spec/search.md` "Counts" states.
@@ -88,7 +90,10 @@ impl Survey {
                 })
                 .collect()
         };
-        let hits = matched.iter().filter(|&&matched| matched).count();
+        let mut hits = matched.iter().filter(|&&matched| matched).count();
+        if query.order == Order::Relevance {
+            hits = hits.min(RELEVANCE_CAP);
+        }
         let taken = match query.order {
             Order::Relevance => {
                 let mut found = 0;
