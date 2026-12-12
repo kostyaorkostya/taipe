@@ -12,7 +12,7 @@ from taipe_perf.binaries import Binaries
 from taipe_perf.cgroup import Cgroup
 from taipe_perf.clock import Clock
 from taipe_perf.collector import Collector
-from taipe_perf.config import Places, ServerConfig, Table
+from taipe_perf.config import Places, ServerConfig, Table, Toml
 from taipe_perf.corpus import Corpus
 from taipe_perf.exit import Failure, Interrupted, RunFailed, StoppedAtOnce, Unusable
 from taipe_perf.live import Live
@@ -124,7 +124,7 @@ class Run:
                 ) from error
             made_data = True
             cls.write_secret(places.key, random(cls.KEY_BYTES))
-            run_dir.file(RunDirectory.CONFIG).write_text(ServerConfig.render(config))
+            run_dir.file(RunDirectory.CONFIG).write_text(Toml.render(config))
             with Interrupted.waiting():
                 Server.check(binaries.server.path, run_dir.file(RunDirectory.CONFIG))
             mount = Mount.of(data, Path("/proc/self/mountinfo").read_text())

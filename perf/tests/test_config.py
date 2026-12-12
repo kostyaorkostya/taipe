@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from taipe_perf.config import Places, ServerConfig
+from taipe_perf.config import Places, ServerConfig, Toml
 from taipe_perf.exit import UsageError
 
 PLACES = Places(
@@ -74,13 +74,13 @@ def test_the_rendered_configuration_reads_back_as_the_table() -> None:
         },
         PLACES,
     )
-    text = ServerConfig.render(table)
+    text = Toml.render(table)
     assert 'starter.cgroups = "require"\n' in text
     assert tomllib.loads(text) == table
 
 
 def test_nan_renders_as_toml_nan() -> None:
-    text = ServerConfig.render({"x": math.nan})
+    text = Toml.render({"x": math.nan})
     assert text == "x = nan\n"
     assert math.isnan(tomllib.loads(text)["x"])
 

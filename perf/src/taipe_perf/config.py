@@ -51,7 +51,7 @@ class ServerConfig:
         for key, value in tables:
             cls.flatten(key, value, settings)
         for key, value in settings.items():
-            toml_value(value)
+            Toml.value(value)
             if any(key[: len(owned)] == owned[: len(key)] for owned in cls.OWNED):
                 raise UsageError(f"server: {cls.dotted(key)} is the perf harness's to set")
         keys = sorted(settings)
@@ -100,16 +100,6 @@ class ServerConfig:
         return {cls.dotted(key): leaves[key] for key in cls.STEADY}
 
     @staticmethod
-    def render(table: Table) -> str:
-        """Returns `table` as TOML, a line for each value under its dotted key."""
-        leaves: Settings = {}
-        ServerConfig.flatten((), table, leaves)
-        return "".join(
-            f"{'.'.join(map(toml_key, key))} = {toml_value(value)}\n"
-            for key, value in leaves.items()
-        )
-
-    @staticmethod
     def dotted(key: Key) -> str:
         return ".".join(key)
 
@@ -124,34 +114,50 @@ class ServerConfig:
         into[prefix] = value
 
 
-BARE = re.compile(r"[A-Za-z0-9_-]+")
+class Toml:
+    """The TOML the perf harness writes: a line for each value under its dotted key."""
 
+    BARE = re.compile(r"[A-Za-z0-9_-]+")
 
-def toml_key(key: str) -> str:
-    return key if BARE.fullmatch(key) else toml_string(key)
+    @classmethod
+    def render(cls, table: Table) -> str:
+        """Returns `table` as TOML."""
+        leaves: Settings = {}
+        ServerConfig.flatten((), table, leaves)
+        return "".join(
+            f"{'.'.join(map(cls.key, key))} = {cls.value(value)}\n" for key, value in leaves.items()
+        )
 
+    @classmethod
+    def key(cls, key: str) -> str:
+        return key if cls.BARE.fullmatch(key) else cls.string(key)
 
-def toml_string(value: str) -> str:
-    return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+    @staticmethod
+    def string(value: str) -> str:
+        return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
 
+    @classmethod
+    def value(cls, value: Any) -> str:
+        """Returns `value` in TOML.
 
-def toml_value(value: Any) -> str:
-    match value:
-        case bool():
-            return "true" if value else "false"
-        case int():
-            return str(value)
-        case float() if math.isnan(value):
-            return "nan"
-        case float() if math.isinf(value):
-            return "inf" if value > 0 else "-inf"
-        case float():
-            return repr(value)
-        case str():
-            return toml_string(value)
-        case list():
-            return "[" + ", ".join(map(toml_value, value)) + "]"
-        case dict():
-            pairs = (f"{toml_key(name)} = {toml_value(inner)}" for name, inner in value.items())
-            return "{" + ", ".join(pairs) + "}"
-    raise UsageError(f"server: {value!r} has no form in the server's configuration")
+        Raises `UsageError` for a value TOML cannot hold.
+        """
+        match value:
+            case bool():
+                return "true" if value else "false"
+            case int():
+                return str(value)
+            case float() if math.isnan(value):
+                return "nan"
+            case float() if math.isinf(value):
+                return "inf" if value > 0 else "-inf"
+            case float():
+                return repr(value)
+            case str():
+                return cls.string(value)
+            case list():
+                return "[" + ", ".join(map(cls.value, value)) + "]"
+            case dict():
+                pairs = (f"{cls.key(name)} = {cls.value(inner)}" for name, inner in value.items())
+                return "{" + ", ".join(pairs) + "}"
+        raise UsageError(f"server: {value!r} has no form in the server's configuration")

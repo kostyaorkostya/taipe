@@ -4,7 +4,7 @@ from pathlib import Path
 from taipe_perf.cgroup import Cgroup
 from taipe_perf.clock import Clock
 from taipe_perf.collector import Collector
-from taipe_perf.config import ServerConfig
+from taipe_perf.config import Toml
 from taipe_perf.corpus import Corpus
 from taipe_perf.exit import Interrupted, RunFailed
 from taipe_perf.reports import Report
@@ -136,7 +136,7 @@ class Live:
         if task.kind is Kind.COLLECTOR:
             config = self.run_dir.file(RunDirectory.COLLECTOR_CONFIG)
             config.write_text(
-                ServerConfig.render(
+                Toml.render(
                     Collector.config(self.started["fields"]["ingest"], self.credential, self.corpus)
                 )
             )
