@@ -566,8 +566,8 @@ unit listens, the server stopped or not: scraping it starts a stopped
 service, or fails after 60 s.
 
 For each topic the registry holds, deleted and archived ones included, it
-prints a `stream` record for each stream the topic's log holds, then the
-topic's `topic` record. Then it prints an `identity` record for each
+prints, for a live topic whose log it reads, a `stream` record for each
+stream of that log, then the topic's `topic` record. Then it prints an `identity` record for each
 identity, then one `server` record, then a `process` record for each
 process, if it could read their state. Ids are in lowercase hex, and times
 in RFC 3339.
@@ -594,7 +594,8 @@ in RFC 3339.
   or 0.
 - A topic's `stream` records are read a batch at a time, after the other
   fields its log gives, so a stream's `last_append` can be newer than its
-  topic's or its identity's. If the log fails while they are read, the
+  topic's or its identity's, and on a running server a stream created
+  while they are read may have no record. If the log fails while they are read, the
   `stream` records printed stay, and the `topic` record says why. An
   append time is when the server last stored an entry of
   the stream, by its wall clock, so a restored or unarchived log shows
@@ -603,8 +604,8 @@ in RFC 3339.
 - A topic whose log or index cannot be read is reported in its record and
   does not stop the others.
 - Its output is for the operator who ran it: besides the ids and names of
-  topics and identities, it names the path of every stream and the
-  metrics socket's path, and its error texts may name the configuration
+  topics and identities, it names the path of each stream it prints and
+  the metrics socket's path, and its error texts may name the configuration
   file and the data directory's files.
 - The `process` records are what the metrics socket serves of the
   starter's metrics, `taipe_starter_*`, which only the starter's page
