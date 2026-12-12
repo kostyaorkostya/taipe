@@ -2457,14 +2457,18 @@ dependencies = [
 name = "taipe-bench"
 version = "0.1.0"
 dependencies = [
+ "argh",
  "bytes",
  "compio",
  "dhat",
  "divan",
+ "hex",
  "jiff",
  "mimalloc",
  "serde",
  "serde_json",
+ "sha2",
+ "taipe-collector",
  "taipe-core",
  "taipe-ipc",
  "taipe-parsers",

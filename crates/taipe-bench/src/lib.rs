@@ -11,6 +11,8 @@
     reason = "benchmark setup fails loudly"
 )]
 
+mod manifest;
+
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -23,6 +25,8 @@ use taipe_core::log::{
     Digest, Entry, IdentityId, Kept, LogRead, Lsn, ReadLimit, Sampling, StreamId,
 };
 use taipe_sqlite::{SqliteIndex, SqliteLog, SqliteReader};
+
+pub use manifest::{CorpusFile, Manifest, Source};
 
 /// The batch size the indexer starts with.
 pub const BATCH: ReadLimit = ReadLimit {

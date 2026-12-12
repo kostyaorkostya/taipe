@@ -7,8 +7,13 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+argh.workspace = true
+hex.workspace = true
 jiff.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+taipe-collector.workspace = true
 taipe-core = { workspace = true, features = ["conformance"] }
 taipe-parsers.workspace = true
 taipe-sqlite.workspace = true
@@ -19,7 +24,6 @@ compio = { workspace = true, features = ["net"] }
 dhat.workspace = true
 divan.workspace = true
 mimalloc.workspace = true
-serde.workspace = true
 taipe-ipc.workspace = true
 taipe-redact.workspace = true
 taipe-roles.workspace = true

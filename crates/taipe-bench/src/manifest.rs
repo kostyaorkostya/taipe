@@ -1,0 +1,210 @@
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+use sha2::{Digest as _, Sha256};
+use taipe_collector::{FileKind, Harness};
+
+use crate::Generator;
+
+/// What a corpus directory holds: the files under a Claude Code root that a
+/// collector reads, and the entries the server is expected to store from
+/// them.
+#[derive(Serialize, PartialEq, Eq, Debug)]
+pub struct Manifest {
+    /// The root, relative to the corpus directory or absolute.
+    pub root: PathBuf,
+    pub harness: &'static str,
+    pub source: Source,
+    pub bytes: u64,
+    /// The newline-terminated lines of every file.
+    pub lines: u64,
+    pub entries: u64,
+    /// The SHA-256 of `sha256sum`'s listing of the files: a line of each
+    /// file's SHA-256, two spaces and its path, in the order of `files`.
+    pub sha256: String,
+    /// The files the collector reads, by path under the root in byte order.
+    pub files: Vec<CorpusFile>,
+}
+
+/// How a corpus was made.
+#[derive(Serialize, PartialEq, Eq, Debug)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum Source {
+    /// Written by the [`Generator`] from `seed`, `bytes` long or just past.
+    Synthetic { seed: u64, bytes: u64 },
+    /// Transcripts already on disk, read where they are.
+    Transcripts,
+}
+
+/// A file of a corpus.
+#[derive(Serialize, PartialEq, Eq, Debug)]
+pub struct CorpusFile {
+    pub path: String,
+    pub bytes: u64,
+    pub lines: u64,
+    pub entries: u64,
+    pub sha256: String,
+}
+
+impl Manifest {
+    /// The manifest's file in a corpus directory.
+    pub const FILE: &str = "manifest.json";
+
+    /// The root under a synthetic corpus's directory.
+    pub const SYNTHETIC_ROOT: &str = "projects";
+
+    /// Makes the directory `dir` and writes a corpus of `bytes` from `seed`
+    /// under it, with its manifest.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of making `dir`, which must not exist, or of writing
+    /// or reading the corpus.
+    pub fn generate(dir: &Path, seed: u64, bytes: u64) -> io::Result<Self> {
+        fs::create_dir(dir).map_err(at(dir))?;
+        let root = dir.join(Self::SYNTHETIC_ROOT);
+        Generator::new(seed).write(bytes, |path| {
+            let path = root.join(path);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(at(parent))?;
+            }
+            Ok(BufWriter::new(File::create_new(&path).map_err(at(&path))?))
+        })?;
+        let manifest = Self::describe(
+            dir,
+            PathBuf::from(Self::SYNTHETIC_ROOT),
+            Source::Synthetic { seed, bytes },
+        )?;
+        manifest.write(dir)?;
+        Ok(manifest)
+    }
+
+    /// Makes the directory `dir` and writes into it the manifest of the
+    /// transcripts under `root`, which stay where they are.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of making `dir`, which must not exist, of reading
+    /// the transcripts, or of writing the manifest.
+    pub fn transcripts(dir: &Path, root: &Path) -> io::Result<Self> {
+        let root = std::path::absolute(root)?;
+        fs::create_dir(dir).map_err(at(dir))?;
+        let manifest = Self::describe(dir, root, Source::Transcripts)?;
+        manifest.write(dir)?;
+        Ok(manifest)
+    }
+
+    /// Reads the files a Claude Code collector reads under `dir.join(&root)`,
+    /// by the collector's rule: symlinks and what is not a regular file or a
+    /// directory are skipped, a transcript gives an entry for each
+    /// newline-terminated line, and any other file it reads gives one unless
+    /// it is empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of reading a directory or a file, and
+    /// [`io::ErrorKind::InvalidData`] for a path that is not UTF-8.
+    pub fn describe(dir: &Path, root: PathBuf, source: Source) -> io::Result<Self> {
+        let harness = Harness::ClaudeCode;
+        let base = dir.join(&root);
+        let mut found = Vec::new();
+        Self::find(harness, &base, Path::new(""), &mut found)?;
+        found.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        let mut manifest = Self {
+            root,
+            harness: harness.name(),
+            source,
+            bytes: 0,
+            lines: 0,
+            entries: 0,
+            sha256: String::new(),
+            files: Vec::with_capacity(found.len()),
+        };
+        let mut listing = Sha256::new();
+        for (path, kind) in found {
+            let file = CorpusFile::read(&base, path, kind)?;
+            manifest.bytes += file.bytes;
+            manifest.lines += file.lines;
+            manifest.entries += file.entries;
+            listing.update(format!("{}  {}\n", file.sha256, file.path));
+            manifest.files.push(file);
+        }
+        manifest.sha256 = hex::encode(listing.finalize());
+        Ok(manifest)
+    }
+
+    fn find(
+        harness: Harness,
+        base: &Path,
+        relative: &Path,
+        found: &mut Vec<(String, FileKind)>,
+    ) -> io::Result<()> {
+        let dir = base.join(relative);
+        for entry in fs::read_dir(&dir).map_err(at(&dir))? {
+            let entry = entry?;
+            let path = relative.join(entry.file_name());
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() {
+                Self::find(harness, base, &path, found)?;
+            } else if file_type.is_file()
+                && let Some(kind) = harness.kind(&path)
+            {
+                let path = path.into_os_string().into_string().map_err(|path| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{} is not UTF-8", path.display()),
+                    )
+                })?;
+                found.push((path, kind));
+            }
+        }
+        Ok(())
+    }
+
+    fn write(&self, dir: &Path) -> io::Result<()> {
+        let path = dir.join(Self::FILE);
+        let mut file = BufWriter::new(File::create_new(&path).map_err(at(&path))?);
+        serde_json::to_writer_pretty(&mut file, self)?;
+        file.write_all(b"\n")?;
+        file.flush()
+    }
+}
+
+impl CorpusFile {
+    fn read(base: &Path, path: String, kind: FileKind) -> io::Result<Self> {
+        let full = base.join(&path);
+        let mut file = File::open(&full).map_err(at(&full))?;
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0; 1 << 16];
+        let (mut bytes, mut lines) = (0, 0);
+        loop {
+            let read = file.read(&mut buffer).map_err(at(&full))?;
+            if read == 0 {
+                break;
+            }
+            let chunk = &buffer[..read];
+            hasher.update(chunk);
+            bytes += read as u64;
+            for &byte in chunk {
+                lines += u64::from(byte == b'\n');
+            }
+        }
+        let entries = match kind {
+            FileKind::Lines => lines,
+            FileKind::WriteOnce => u64::from(bytes > 0),
+        };
+        Ok(Self {
+            path,
+            bytes,
+            lines,
+            entries,
+            sha256: hex::encode(hasher.finalize()),
+        })
+    }
+}
+
+fn at(path: &Path) -> impl FnOnce(io::Error) -> io::Error {
+    move |error| io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+}

@@ -1,11 +1,102 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, reason = "a test")]
 
 use std::cell::Cell;
-use std::io::{self, Write};
+use std::ffi::OsStr;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
-use serde_json::Value;
-use taipe_bench::Generator;
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+use taipe_bench::{Corpus, CorpusFile, Generator, Manifest, Source};
+use tempfile::TempDir;
+
+const BIN: &str = env!("CARGO_BIN_EXE_taipe-bench");
+
+/// Returns every file under `dir` with its content, by path.
+fn tree(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let relative = path.strip_prefix(dir).unwrap().to_owned();
+        if path.is_dir() {
+            files.extend(
+                tree(&path)
+                    .into_iter()
+                    .map(|(under, content)| (relative.join(under), content)),
+            );
+        } else {
+            files.push((relative, fs::read(&path).unwrap()));
+        }
+    }
+    files.sort();
+    files
+}
+
+#[test]
+fn one_seed_and_size_give_the_same_corpus() {
+    let dir = TempDir::new().unwrap();
+    let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+
+    let manifest = Manifest::generate(&a, 7, 300_000).unwrap();
+    assert_eq!(Manifest::generate(&b, 7, 300_000).unwrap(), manifest);
+
+    assert_eq!(tree(&a), tree(&b));
+    assert_eq!(manifest.root, Path::new("projects"));
+    assert_eq!(
+        manifest.source,
+        Source::Synthetic {
+            seed: 7,
+            bytes: 300_000
+        }
+    );
+    assert!(manifest.bytes >= 300_000, "{}", manifest.bytes);
+    assert!(manifest.bytes < 400_000, "{}", manifest.bytes);
+    assert_eq!(manifest.entries, manifest.lines);
+}
+
+#[test]
+fn two_seeds_give_different_corpora() {
+    let dir = TempDir::new().unwrap();
+    let a = Manifest::generate(&dir.path().join("a"), 7, 100_000).unwrap();
+    let b = Manifest::generate(&dir.path().join("b"), 8, 100_000).unwrap();
+
+    assert_ne!(a.sha256, b.sha256);
+    for file in &a.files {
+        assert!(
+            b.files.iter().all(|other| other.path != file.path),
+            "{} in both",
+            file.path
+        );
+    }
+}
+
+#[test]
+fn the_synthetic_corpus_in_memory_is_the_one_on_disk() {
+    let dir = TempDir::new().unwrap();
+    let corpus = Corpus::synthetic(1500, 9);
+
+    Manifest::generate(&dir.path().join("c"), 9, corpus.bytes() as u64).unwrap();
+
+    assert_eq!(corpus.lines(), 1500);
+    assert!(corpus.streams.len() > 1, "{}", corpus.streams.len());
+    let mut streams: Vec<(PathBuf, Vec<u8>)> = corpus
+        .streams
+        .into_iter()
+        .map(|(path, lines)| {
+            let path = path.strip_prefix("/home/a/.claude/projects/").unwrap();
+            (PathBuf::from(path), lines.concat())
+        })
+        .collect();
+    streams.sort();
+    assert_eq!(tree(&dir.path().join("c/projects")), streams);
+}
 
 #[test]
 fn timestamps_advance_and_sessions_vary_in_length() {
@@ -76,4 +167,190 @@ fn a_corpus_is_handed_over_a_line_at_a_time() {
 
     assert!(written.get() >= BOUND, "{}", written.get());
     assert!(sessions.get() > 1, "{}", sessions.get());
+}
+
+fn write(path: &Path, content: &[u8]) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, content).unwrap();
+}
+
+fn file(path: &str, content: &[u8], lines: u64, entries: u64) -> CorpusFile {
+    CorpusFile {
+        path: path.to_owned(),
+        bytes: content.len() as u64,
+        lines,
+        entries,
+        sha256: hex::encode(Sha256::digest(content)),
+    }
+}
+
+#[test]
+fn expected_entries_follow_the_collectors_rule() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("projects");
+    let transcript = b"{\"a\":1}\n\n{\"b\":2}\n{\"c\":";
+    let result = b"output, and no newline";
+    let meta = b"{\"agentType\":\"Explore\"}";
+    let subagent = b"{}\n";
+    write(&root.join("p/s.jsonl"), transcript);
+    write(&root.join("p/s/tool-results/toolu_01.txt"), result);
+    write(&root.join("p/s/tool-results/toolu_02.txt"), b"");
+    write(&root.join("p/s/subagents/agent-a1.meta.json"), meta);
+    write(&root.join("p/s/subagents/agent-a1.jsonl"), subagent);
+    write(&root.join("p/s/notes.md"), b"not collected\n");
+    write(&root.join("p/s/agent-a1.meta.json"), b"{}");
+    std::os::unix::fs::symlink(root.join("p/s.jsonl"), root.join("p/link.jsonl")).unwrap();
+    let corpus = dir.path().join("corpus");
+
+    let manifest = Manifest::transcripts(&corpus, &root).unwrap();
+
+    let files = vec![
+        file("p/s.jsonl", transcript, 3, 3),
+        file("p/s/subagents/agent-a1.jsonl", subagent, 1, 1),
+        file("p/s/subagents/agent-a1.meta.json", meta, 0, 1),
+        file("p/s/tool-results/toolu_01.txt", result, 0, 1),
+        file("p/s/tool-results/toolu_02.txt", b"", 0, 0),
+    ];
+    let mut listing = Sha256::new();
+    for file in &files {
+        listing.update(format!("{}  {}\n", file.sha256, file.path));
+    }
+    assert_eq!(
+        manifest,
+        Manifest {
+            root: root.clone(),
+            harness: "claude-code",
+            source: Source::Transcripts,
+            bytes: files.iter().map(|file| file.bytes).sum(),
+            lines: 4,
+            entries: 6,
+            sha256: hex::encode(listing.finalize()),
+            files,
+        }
+    );
+    assert_eq!(
+        tree(&corpus),
+        [(
+            PathBuf::from(Manifest::FILE),
+            fs::read(corpus.join(Manifest::FILE)).unwrap()
+        )],
+        "only the manifest is written"
+    );
+}
+
+#[test]
+fn a_path_that_is_not_utf8_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("projects");
+    write(&root.join(OsStr::from_bytes(b"\xff/s.jsonl")), b"{}\n");
+
+    let error = Manifest::describe(dir.path(), root, Source::Transcripts).unwrap_err();
+
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn a_missing_root_is_named() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("missing");
+
+    let error = Manifest::describe(dir.path(), root.clone(), Source::Transcripts).unwrap_err();
+
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    assert!(
+        error.to_string().starts_with(&root.display().to_string()),
+        "{error}"
+    );
+}
+
+/// Runs the binary with `args` and returns its exit status and the start
+/// of its standard error.
+fn run(args: &[&OsStr]) -> (ExitStatus, String) {
+    let mut child = Command::new(BIN)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let (send, receive) = mpsc::channel();
+    thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stderr.take(64 << 10).read_to_string(&mut text);
+        let _ = send.send(text);
+    });
+    let Ok(stderr) = receive.recv_timeout(Duration::from_mins(1)) else {
+        child.kill().unwrap();
+        child.wait().unwrap();
+        panic!("taipe-bench did not exit within a minute");
+    };
+    (child.wait().unwrap(), stderr)
+}
+
+fn read_manifest(dir: &Path) -> Value {
+    serde_json::from_slice(&fs::read(dir.join(Manifest::FILE)).unwrap()).unwrap()
+}
+
+#[test]
+fn the_binary_generates_and_describes_a_corpus() {
+    let dir = TempDir::new().unwrap();
+    let generated = dir.path().join("generated");
+    let described = dir.path().join("described");
+    let root = generated.join("projects");
+
+    let (status, stderr) = run(&[
+        "corpus".as_ref(),
+        "generate".as_ref(),
+        generated.as_ref(),
+        "--seed".as_ref(),
+        "3".as_ref(),
+        "--bytes".as_ref(),
+        "50000".as_ref(),
+    ]);
+    assert!(status.success(), "{status}: {stderr}");
+    let (status, stderr) = run(&[
+        "corpus".as_ref(),
+        "describe".as_ref(),
+        root.as_ref(),
+        described.as_ref(),
+    ]);
+    assert!(status.success(), "{status}: {stderr}");
+
+    let generated = read_manifest(&generated);
+    let described = read_manifest(&described);
+    assert_eq!(generated["root"], "projects");
+    assert_eq!(generated["harness"], "claude-code");
+    assert_eq!(
+        generated["source"],
+        json!({"kind": "synthetic", "seed": 3, "bytes": 50000})
+    );
+    assert_eq!(described["root"], root.to_str().unwrap());
+    assert_eq!(described["source"], json!({"kind": "transcripts"}));
+    for field in ["bytes", "lines", "entries", "sha256", "files"] {
+        assert_eq!(described[field], generated[field], "{field}");
+    }
+    assert!(generated["entries"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn the_binary_refuses_a_directory_that_exists() {
+    let dir = TempDir::new().unwrap();
+
+    let (status, stderr) = run(&[
+        "corpus".as_ref(),
+        "generate".as_ref(),
+        dir.path().as_ref(),
+        "--seed".as_ref(),
+        "1".as_ref(),
+        "--bytes".as_ref(),
+        "1".as_ref(),
+    ]);
+
+    assert_eq!(status.code(), Some(1));
+    assert!(
+        stderr.starts_with(&dir.path().display().to_string()),
+        "{stderr}"
+    );
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
 }
