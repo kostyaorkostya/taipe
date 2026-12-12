@@ -839,8 +839,10 @@ class Show:
     @classmethod
     def interval(cls, number: int, interval: Record) -> str:
         partial = ", partial" if interval["partial"] else ""
+        start, end = interval["from"], interval["to"]
         return (
-            f"Interval {number}: {cls.bound(interval['from'])} to {cls.bound(interval['to'])}, "
+            f"Interval {number}: {cls.bound(start)} at {cls.number(start['time'])} to "
+            f"{cls.bound(end)} at {cls.number(end['time'])}, "
             f"{cls.number(interval['seconds'])}{partial}"
         )
 
@@ -906,7 +908,15 @@ class Text:
     def render(cls, report: Record) -> str:
         lines = [f"taipe-perf report, schema {report['schema_version']}"]
         lines += [f"{name} sha256 {b['sha256']}" for name, b in report["binaries"].items()]
-        lines += ["", f"Run: {RunReport.ran(report)}"]
+        corpus = report["run"]["corpus"]
+        lines += [
+            "",
+            f"Run: {RunReport.ran(report)}",
+            (
+                f"Corpus: {corpus['origin']}, sha256 {corpus['sha256']}, "
+                f"{Show.number(corpus['entries'])} entries in {Show.number(corpus['bytes'])}"
+            ),
+        ]
         validity = report["validity"]
         lines += ["", f"Validity: {'valid' if validity['valid'] else 'invalid'}"]
         lines += [
@@ -953,7 +963,9 @@ class Text:
         if server["index"] is not None:
             lines.append(
                 f"  index: {Show.number(server['index']['docs'])} docs, "
-                f"{Show.number(server['index']['doc_text_bytes'])} of doc text bytes"
+                f"{Show.number(server['index']['docs_per_second'])}; "
+                f"{Show.number(server['index']['doc_text_bytes'])} of doc text bytes, "
+                f"{Show.number(server['index']['doc_text_bytes_per_second'])}"
             )
         lines.append(
             "  files: "

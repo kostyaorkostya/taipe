@@ -238,10 +238,12 @@ def test_the_text_and_the_summary_tell_the_validity_the_intervals_and_the_limits
     assert "Validity: valid" in text
     assert "  passed: ingest: the 30 entries the corpus gives are stored" in text
     assert (
-        "Interval 1: tick 0 (task-start backfill) to tick 2 (ingest-complete, task-end "
-        "backfill), 2.000 s" in text
+        "Interval 1: tick 0 (task-start backfill) at 0.000 s to tick 2 (ingest-complete, "
+        "task-end backfill) at 2.000 s, 2.000 s" in text
     )
+    assert f"Corpus: synthetic, sha256 {'cc' * 32}, 30 entries in 3.0 kB" in text
     assert "  ingest: 30 entries, 15/s; 3.0 kB of line bytes, 0.00 MB/s" in text
+    assert "  index: 12 docs, 6/s; 1.2 kB of doc text bytes, 0.00 MB/s" in text
     assert "look at: the largest CPU share, ingest-worker; the most stall, ingest-worker" in text
     assert "memory events: indexer high 2" in text
     assert "    entries 91.8 kB" in text
