@@ -160,10 +160,6 @@ def test_the_manifest_records_what_the_run_was_given_and_where_it_ran(tmp_path: 
         "data": {"path": str(tmp_path / "d"), "filesystem": "xfs", "device": "/dev/vda3"},
         "corpus": run.corpus.to_json(),
         "cgroup": "/sys/fs/cgroup/perf",
-        "registered": {
-            "topic": "perf",
-            "identities": {"collector": "write", "driver": "read,search"},
-        },
         "profiled": False,
     }
     assert config["starter"]["cgroups"] == "require"

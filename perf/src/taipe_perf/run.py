@@ -129,10 +129,6 @@ class Run:
             },
             "corpus": self.corpus.to_json(),
             "cgroup": str(self.cgroup.path),
-            "registered": {
-                "topic": self.TOPIC,
-                "identities": {self.COLLECTOR: "write", self.DRIVER: "read,search"},
-            },
             "profiled": False,
         }
 
