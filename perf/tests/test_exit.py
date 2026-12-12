@@ -4,10 +4,13 @@ import signal
 import sqlite3
 import subprocess
 import threading
+from pathlib import Path
 
 import pytest
+from support import blocks_the_stop_signals
 
 from taipe_perf.exit import Interrupted, StoppedAtOnce
+from taipe_perf.reports import Reports
 
 
 def interrupt(signum: int = signal.SIGINT) -> None:
@@ -78,7 +81,8 @@ def test_two_signals_during_one_long_c_call_are_two() -> None:
 
     database.set_progress_handler(progress, 1000)
     sender = threading.Thread(target=send)
-    sender.start()
+    with Interrupted.spawning():
+        sender.start()
     try:
         with Interrupted.held(), Interrupted.killing(), pytest.raises(StoppedAtOnce):
             database.execute(
@@ -105,9 +109,25 @@ def test_a_process_is_started_with_the_stop_signals_blocked() -> None:
             ["grep", "^SigBlk:", "/proc/self/status"], stdout=subprocess.PIPE
         )
     said, _ = process.communicate(timeout=60)
-    blocked = int(said.split()[1], 16)
-    assert all(blocked & 1 << (signum - 1) for signum in Interrupted.SIGNALS)
+    assert blocks_the_stop_signals(said.decode())
     assert not signal.pthread_sigmask(signal.SIG_BLOCK, []) & set(Interrupted.SIGNALS)
+
+
+def test_a_stop_signal_waits_for_the_main_thread_while_a_report_pump_runs(tmp_path: Path) -> None:
+    read, write = os.pipe()
+    with open(read, "rb") as stderr, Interrupted.held():
+        reports = Reports(stderr, tmp_path / "reports.jsonl")
+        try:
+            pump = Path(f"/proc/self/task/{reports.pumping.native_id}/status").read_text()
+            assert blocks_the_stop_signals(pump)
+            with Interrupted.spawning():
+                interrupt()
+                assert not select.select([Interrupted.wakeup], [], [], 0.5)[0], "a pump took it"
+                assert signal.SIGINT in signal.sigpending()
+            assert Interrupted.received == 1
+        finally:
+            os.close(write)
+            reports.pumping.join(60)
 
 
 def test_the_signals_a_command_took_are_not_counted_after_it() -> None:

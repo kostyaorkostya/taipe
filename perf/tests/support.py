@@ -14,6 +14,7 @@ from typing import ClassVar
 
 WITHIN = 240
 OUTPUT = 64 << 10
+STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 
 class Said:
@@ -84,6 +85,20 @@ class MetricsPeer:
             assert not thread.is_alive(), "a connection the peer was to answer never came"
         self.listener.close()
         self.path.unlink(missing_ok=True)
+
+
+def blocks_the_stop_signals(status: str) -> bool:
+    """Tells whether the thread whose `/proc` status is `status` blocks SIGINT, SIGTERM and
+    SIGHUP."""
+    line = next(line for line in status.splitlines() if line.startswith("SigBlk:"))
+    mask = int(line.split()[1], 16)
+    return all(mask & 1 << (signum - 1) for signum in STOP_SIGNALS)
+
+
+def other_threads(pid: int) -> list[str]:
+    """Returns the `/proc` status of each thread of `pid` but its main thread."""
+    tasks = Path(f"/proc/{pid}/task")
+    return [(tasks / tid / "status").read_text() for tid in os.listdir(tasks) if int(tid) != pid]
 
 
 def script(path: Path, body: str) -> Path:

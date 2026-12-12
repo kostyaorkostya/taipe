@@ -10,10 +10,12 @@ from support import (
     Fifos,
     Harness,
     Said,
+    blocks_the_stop_signals,
     corpus,
     fake_cgroup,
     fake_collector,
     fake_server,
+    other_threads,
     script,
 )
 
@@ -286,6 +288,9 @@ def test_the_same_signal_twice_while_a_scrape_waits_stops_the_run_at_once(
     finally:
         os.close(said.write)
     fifos.reached("scrape")
+    threads = other_threads(harness.process.pid)
+    assert threads
+    assert all(blocks_the_stop_signals(thread) for thread in threads)
     harness.process.send_signal(signum)
     said.wait_for(b"a second interrupt kills", wait=2)
     harness.process.send_signal(signum)

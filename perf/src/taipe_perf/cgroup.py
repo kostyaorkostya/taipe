@@ -58,8 +58,9 @@ class Cgroup:
         """Starts `command` in `cgroup` and in a session of its own, its standard error piped,
         without the descriptors or the journal a service manager may have handed the perf
         harness. Returns once the process is in `cgroup`, or has ended: `sh` holds its standard
-        output until it execs the command with standard output on `/dev/null`, so that the stop
-        signals stay blocked until killing the cgroup kills the process."""
+        output until it execs the command with standard output on `/dev/null`, so that a stop
+        signal, which only the main thread takes, is taken only once killing the cgroup kills
+        the process."""
         environment = {
             name: value
             for name, value in os.environ.items()

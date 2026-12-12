@@ -64,8 +64,11 @@ class Interrupted(Exception):
 
     While `held`, each stop signal is counted as it arrives, by the byte CPython's own handler
     writes for it to the wakeup descriptor: CPython runs the Python handler once for two of the
-    same signal that arrive while the Python code is in one C call. The stop signals are blocked
-    only while `held` sets up and tears down its handlers, and in `spawning`.
+    same signal that arrive while the Python code is in one C call. Only the main thread takes
+    them: every other thread the perf harness starts is started in `spawning`, and keeps them
+    blocked. The main thread blocks them only while `held` sets up and tears down its handlers,
+    and in `spawning`; one sent then waits until it unblocks them, and two of the same signal
+    sent then are taken as one.
 
     The first raises `Interrupted` only in a `waiting` region, or as one begins when it arrived
     before; once the run stops in order, in `stopping`, it only counts. A second raises
@@ -165,10 +168,11 @@ class Interrupted(Exception):
     @classmethod
     @contextmanager
     def spawning(cls) -> Iterator[None]:
-        """Blocks the stop signals while a process is started, so that it starts with them
-        blocked: the server and the collector take them from a signalfd, and one sent to them
-        early stays pending for it rather than killing them. A signal to the perf harness in
-        that short time is taken once they are unblocked."""
+        """Blocks the stop signals in the calling thread while a process or a thread is started,
+        so that it starts with them blocked. The server and the collector take them from a
+        signalfd, and one sent to them early stays pending for it rather than killing them; a
+        thread keeps them blocked, so that it never takes one meant for the main thread. A
+        signal to the perf harness in that short time is taken once they are unblocked."""
         mask = signal.pthread_sigmask(signal.SIG_BLOCK, cls.SIGNALS)
         try:
             yield

@@ -5,13 +5,15 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import IO, Any
 
+from taipe_perf.exit import Interrupted
+
 type Report = dict[str, Any]
 
 
 class Reports:
     """What a process writes on standard error, appended to a file as JSON objects as it comes.
     The reports `wanted` picks are handed on through `found`, then `None` once the process's
-    standard error ends."""
+    standard error ends. The thread that reads them blocks the stop signals."""
 
     def __init__(
         self, stderr: IO[bytes], path: Path, wanted: Callable[[Report], bool] = lambda _: False
@@ -19,7 +21,8 @@ class Reports:
         self.found: queue.Queue[Report | None] = queue.Queue()
         self.last: Report | None = None
         self.pumping = threading.Thread(target=self.pump, args=(stderr, path, wanted), daemon=True)
-        self.pumping.start()
+        with Interrupted.spawning():
+            self.pumping.start()
 
     def pump(self, stderr: IO[bytes], path: Path, wanted: Callable[[Report], bool]) -> None:
         with open(path, "ab") as out:
