@@ -459,6 +459,107 @@ fn every_stream_is_printed_past_a_batch_and_a_path_not_utf8_in_base64() {
     );
 }
 
+/// Returns the streams of identity 7 at paths `0000` to `1000`, one more
+/// than a batch of `status`.
+fn past_a_batch() -> Vec<StreamId> {
+    (0..=1_000).map(|n| stream(7, &format!("{n:04}"))).collect()
+}
+
+#[test]
+fn a_log_failing_between_batches_keeps_the_streams_printed_and_nulls_its_fields() {
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    registry(&data);
+    let streams = past_a_batch();
+    log(&data, ALPHA, &streams, &["1\n"]);
+    let damaging = rusqlite::Connection::open(log_path(&data, ALPHA)).unwrap();
+    damaging
+        .execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             DELETE FROM heads WHERE stream = (SELECT id FROM streams WHERE path = CAST('1000' AS BLOB));",
+        )
+        .unwrap();
+    configure(dir.path());
+
+    let (code, records) = status(dir.path());
+    drop(damaging);
+
+    assert_eq!(code, 1);
+    assert_eq!(
+        of(&records, "stream"),
+        streams[..1_000]
+            .iter()
+            .map(|stream| stream_record(ALPHA, stream, PRINTED))
+            .collect::<Vec<_>>()
+    );
+    let alpha = &of(&records, "topic")[0];
+    assert!(alpha["log_error"].is_string(), "{alpha}");
+    for field in ["log_end", "streams", "entries_behind", "last_append"] {
+        assert_eq!(alpha[field], Value::Null, "{field}");
+    }
+    assert_eq!(
+        of(&records, "identity")[0],
+        identity(7, "alpha-writer", Some(ALPHA), &Value::Null, &Value::Null)
+    );
+}
+
+#[test]
+fn an_append_time_no_date_holds_is_printed_null() {
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    registry(&data);
+    log_at(
+        &data,
+        ALPHA,
+        &[(stream(7, "a"), Timestamp(i64::MAX))],
+        &["1\n"],
+    );
+    configure(dir.path());
+
+    let (code, records) = status(dir.path());
+
+    assert_eq!(code, 0);
+    assert_eq!(
+        of(&records, "stream"),
+        [json!({
+            "kind": "stream",
+            "topic": hex::encode(ALPHA.0),
+            "identity": hex::encode([7; 16]),
+            "path": "a",
+            "last_append": null,
+        })]
+    );
+    let alpha = &of(&records, "topic")[0];
+    assert_eq!(alpha["streams"], 1);
+    assert_eq!(alpha["last_append"], Value::Null);
+    assert_eq!(
+        of(&records, "identity")[0],
+        identity(7, "alpha-writer", Some(ALPHA), &json!(1), &Value::Null)
+    );
+}
+
+#[test]
+fn an_output_closed_while_streams_are_printed_ends_status_with_its_error() {
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    registry(&data);
+    log(&data, ALPHA, &past_a_batch(), &["1\n"]);
+    configure(dir.path());
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+
+    let output = Command::new(BIN)
+        .args(["status", "--config"])
+        .arg(dir.path().join("server.toml"))
+        .stdout(writer)
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    let said = String::from_utf8(output.stderr).unwrap();
+    assert!(said.contains("Broken pipe"), "{said}");
+}
+
 #[test]
 fn a_broken_index_leaves_its_topic_without_a_lag() {
     let dir = TempDir::new().unwrap();
