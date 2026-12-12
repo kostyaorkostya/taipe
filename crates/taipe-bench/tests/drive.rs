@@ -1431,10 +1431,6 @@ fn a_pooled_connection_near_the_end_of_its_lifetime_is_replaced_without_waiting_
 /// Runs `taipe-bench drive` on `plan` with a credential and a server that
 /// are never used, and returns its exit status and standard error.
 fn refused(dir: &Path, plan: &[Value], out: &Path) -> (ExitStatus, String) {
-    let set = dir.join("queries.jsonl");
-    write_lines(&set, &query_set());
-    let plan_file = dir.join("plan.jsonl");
-    write_lines(&plan_file, plan);
     let credential = dir.join("agent.json");
     let key = hex::encode([7; 32]);
     fs::write(
@@ -1442,13 +1438,33 @@ fn refused(dir: &Path, plan: &[Value], out: &Path) -> (ExitStatus, String) {
         json!({"private_key": key, "server_key": key}).to_string(),
     )
     .unwrap();
+    refused_as(
+        dir,
+        plan,
+        out,
+        ("127.0.0.1:9", &credential, &hex::encode([1; 16])),
+    )
+}
+
+/// Runs `taipe-bench drive` on `plan` as [`refused`] does, with the given
+/// `--server`, `--credential` and `--topic`.
+fn refused_as(
+    dir: &Path,
+    plan: &[Value],
+    out: &Path,
+    (server, credential, topic): (&str, &Path, &str),
+) -> (ExitStatus, String) {
+    let set = dir.join("queries.jsonl");
+    write_lines(&set, &query_set());
+    let plan_file = dir.join("plan.jsonl");
+    write_lines(&plan_file, plan);
     let (status, _, stderr) = ran(Command::new(BIN)
         .arg("drive")
         .args([&plan_file, &set, &out.to_owned()])
-        .args(["--server", "127.0.0.1:9"])
+        .args(["--server", server])
         .arg("--credential")
-        .arg(&credential)
-        .args(["--topic", &hex::encode([1; 16])]));
+        .arg(credential)
+        .args(["--topic", topic]));
     (status, stderr)
 }
 
@@ -1484,4 +1500,41 @@ fn the_binary_refuses_a_plan_it_cannot_carry_out_and_writes_nothing() {
     assert_eq!(status.code(), Some(1), "{stderr}");
     assert!(stderr.starts_with(&out.display().to_string()), "{stderr}");
     assert_eq!(fs::read_to_string(&out).unwrap(), "kept");
+}
+
+/// A `--server` without a port fails as a name that does not resolve does,
+/// without a lookup.
+#[test]
+fn the_binary_refuses_a_topic_credential_or_server_it_cannot_use() {
+    let dir = TempDir::new().unwrap();
+    let out = dir.path().join("requests.jsonl");
+    let plan = [json!({"at": 0.5, "query": 1, "connection": "fresh"})];
+    let credential = dir.path().join("agent.json");
+    let key = hex::encode([7; 32]);
+    fs::write(
+        &credential,
+        json!({"private_key": key, "server_key": key}).to_string(),
+    )
+    .unwrap();
+    let missing = dir.path().join("missing.json");
+    let topic = hex::encode([1; 16]);
+    for (options, said) in [
+        (
+            ("127.0.0.1:9", credential.as_path(), "0123"),
+            "--topic 0123: not 32 hex digits".to_owned(),
+        ),
+        (
+            ("127.0.0.1:9", missing.as_path(), topic.as_str()),
+            format!("cannot read the credential {}: ", missing.display()),
+        ),
+        (
+            ("127.0.0.1", credential.as_path(), topic.as_str()),
+            "127.0.0.1: invalid socket address".to_owned(),
+        ),
+    ] {
+        let (status, stderr) = refused_as(dir.path(), &plan, &out, options);
+        assert_eq!(status.code(), Some(1), "{stderr}");
+        assert!(stderr.starts_with(&said), "{said}: {stderr}");
+        assert!(!out.exists());
+    }
 }
