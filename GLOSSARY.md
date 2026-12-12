@@ -40,8 +40,8 @@ The operator's tool for topics and identities, used on the server host.
 
 **Status**:
 The operator's command, `taipe-server status`, that prints each topic's
-log end and index position, each identity's streams, and the state of each
-process.
+log end and index position, each stream's append time, each identity's
+streams, and the state of each process.
 
 ### Log
 
@@ -97,6 +97,10 @@ _Avoid_: rotation, version, epoch
 The end of a stream's newest generation: where the next append to the
 stream must start.
 _Avoid_: tail, progress, cursor
+
+**Append time**:
+When the server last stored an entry of a stream, by its own clock. The
+log keeps it with the stream's head.
 
 **Digest**:
 The digest of a line as the collector read it.
