@@ -202,8 +202,9 @@ cgroup's children are killed, nothing more is measured, and the run ends
 `stopped_early` with `at_once`. It acts as soon as the work under way gets
 back from a system call or a SQLite statement, such as a `dbstat` scan in
 step 7. Two of the same signal sent within the few milliseconds the server
-or the collector is being started, until it is in its cgroup, are taken as
-one. Later signals are ignored.
+or the collector is being started, and its reports' reader with it, or
+within the microseconds the perf harness takes to count a signal, are taken
+as one. Later signals are ignored.
 
 ## Run directory
 
