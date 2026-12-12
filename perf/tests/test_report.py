@@ -75,19 +75,51 @@ def test_a_complete_run_is_reported_for_each_interval_between_its_markers(
         "line_bytes": 3000,
         "line_bytes_per_second": 1500.0,
     }
-    assert values(server["index"])["entries"] == 20
-    assert values(server["index"])["docs"] == 12
+    assert values(server["index"]) == {
+        "entries": 20,
+        "entries_per_second": 10.0,
+        "line_bytes": 1800,
+        "line_bytes_per_second": 900.0,
+        "docs": 12,
+        "docs_per_second": 6.0,
+        "doc_text_bytes": 1200,
+        "doc_text_bytes_per_second": 600.0,
+    }
+    assert server["file_cache_bytes_max"]["value"] == 300000
+    assert server["device_bytes_read"]["value"] == 4000
+    assert values(server["stall_seconds"]) == pytest.approx(
+        {"cpu": 0.002, "memory": 0.0002, "io": 0.008}
+    )
     assert values(server["file_bytes"]) == {
         "control/control.db": 4096,
         "indexes/index.db": 50000,
         "logs/log.db": 100000,
         "logs/log.db-wal": 8000,
     }
-    assert second["server"]["peak_memory_bytes"]["value"] == 7000000
-    assert second["server"]["throttled_periods"]["value"] == 1
-    assert second["server"]["ingest"]["entries"]["value"] == 0
-    assert second["server"]["index"]["entries"]["value"] == 10
-    assert second["server"]["write_amplification"] is None
+    server = second["server"]
+    assert server["cpu_seconds"]["value"] == pytest.approx(1.0)
+    assert server["cores"]["value"] == pytest.approx(1.0)
+    assert server["peak_memory_bytes"]["value"] == 7000000
+    assert server["throttled_periods"]["value"] == 1
+    assert server["throttled_seconds"]["value"] == pytest.approx(0.03)
+    assert server["device_bytes_written"]["value"] == 2000000
+    assert server["device_bytes_read"]["value"] == 5000
+    assert server["file_cache_bytes_max"]["value"] == 200000
+    assert values(server["stall_seconds"]) == pytest.approx(
+        {"cpu": 0.0025, "memory": 0.0001, "io": 0.01}
+    )
+    assert server["ingest"]["entries"]["value"] == 0
+    assert values(server["index"]) == {
+        "entries": 10,
+        "entries_per_second": 10.0,
+        "line_bytes": 900,
+        "line_bytes_per_second": 900.0,
+        "docs": 6,
+        "docs_per_second": 6.0,
+        "doc_text_bytes": 600,
+        "doc_text_bytes_per_second": 600.0,
+    }
+    assert server["write_amplification"] is None
 
 
 def test_each_process_is_reported_by_its_cpu_share_its_own_memory_and_its_stalls(
@@ -106,6 +138,12 @@ def test_each_process_is_reported_by_its_cpu_share_its_own_memory_and_its_stalls
     assert first["clients"]["collector"]["cpu_seconds"]["value"] == pytest.approx(1.9)
     assert "cpu_share" not in first["clients"]["collector"]
     assert first["pointers"] == {"cpu_share": "ingest-worker", "stall": "ingest-worker"}
+    for events in (
+        first["processes"]["indexer"]["memory_events"],
+        first["processes"]["ingest-worker"]["memory_events"],
+        first["clients"]["collector"]["memory_events"],
+    ):
+        assert set(values(events).values()) == {0}
     indexer = second["processes"]["indexer"]
     assert indexer["anon_bytes_max"]["value"] == 5000000
     assert indexer["memory_events"]["high"]["value"] == 2
@@ -171,7 +209,7 @@ def test_a_complete_run_passes_its_checks_and_states_its_load_and_limits(
     assert limits["throttled_periods"]["value"] == 3
     assert limits["throttled_seconds"]["value"] == pytest.approx(0.08)
     assert values(limits["memory_events"]["indexer"]) == {"high": 2}
-    assert limits["memory_events"]["server"] == {}
+    assert values(limits["memory_events"]["server"]) == {"high": 2}
     assert RunReport.exit(report) == Exit.VALID
 
 
@@ -245,7 +283,7 @@ def test_the_text_and_the_summary_tell_the_validity_the_intervals_and_the_limits
     assert "  ingest: 30 entries, 15/s; 3.0 kB of line bytes, 0.00 MB/s" in text
     assert "  index: 12 docs, 6/s; 1.2 kB of doc text bytes, 0.00 MB/s" in text
     assert "look at: the largest CPU share, ingest-worker; the most stall, ingest-worker" in text
-    assert "memory events: indexer high 2" in text
+    assert "memory events: server high 2, indexer high 2" in text
     assert "    entries 91.8 kB" in text
     for item in RunReport.NOT_CONTROLLED + RunReport.GENERATOR_GAPS:
         assert item in text
@@ -323,7 +361,7 @@ def test_a_run_stopped_after_ingest_complete_checks_what_it_stored(tmp_path: Pat
     assert [i["partial"] for i in report["intervals"]] == [False, True]
 
 
-def test_a_run_stopped_at_once_or_cut_off_has_its_last_interval_partial(tmp_path: Path) -> None:
+def test_a_run_cut_off_has_its_last_interval_partial(tmp_path: Path) -> None:
     run_dir = fixture(tmp_path, "complete")
     (run_dir / "state.json").unlink()
     (run_dir / "status.jsonl").unlink()
@@ -359,6 +397,7 @@ def test_a_run_stopped_at_once_says_so(tmp_path: Path) -> None:
     (run_dir / "state.json").write_text(json.dumps(state | {"at_once": True}))
     report = report_of(run_dir)
     assert report["run"]["at_once"] is True
+    assert report["intervals"][-1]["partial"] is True
     assert RunReport.ran(report) == "stopped at once at marker 1 (interrupt)"
     assert RunReport.exit(report) == Exit.STOPPED
 
@@ -398,7 +437,7 @@ def test_a_stall_the_kernel_does_not_report_is_no_number(tmp_path: Path) -> None
     assert first["processes"]["ingest-worker"]["stall_seconds"]["cpu"]["value"] == 0.0
     assert first["pointers"]["stall"] is None
     text = (run_dir / "report.txt").read_text()
-    assert "server: stalled cpu 0.000 s, memory 0.000 s, io -" in text
+    assert "server: stalled cpu 0.002 s, memory 0.000 s, io -" in text
 
 
 def test_a_first_interval_that_starts_without_a_marker_has_a_peak_not_reset(
@@ -596,8 +635,57 @@ def test_a_log_that_could_not_be_read_fails_the_end_state(tmp_path: Path) -> Non
         lambda topics: [topics[0] | {"log_end": None, "log_error": "it broke"}],
     )
     report = report_of(run_dir)
-    assert checks(report)["ingest"] == "failed"
-    assert checks(report)["index"] == "failed"
+    details = {c["name"]: (c["status"], c["detail"]) for c in report["validity"]["checks"]}
+    assert details["ingest"] == ("failed", "a topic's log could not be read")
+    assert details["index"] == ("failed", "a topic's log or index could not be read")
+
+
+def test_a_log_whose_end_was_read_with_an_error_fails_the_end_state(tmp_path: Path) -> None:
+    run_dir = fixture(tmp_path, "complete")
+    rewrite(run_dir / "status.jsonl", lambda topics: [topics[0] | {"log_error": "it broke"}])
+    details = {c["name"]: c["detail"] for c in report_of(run_dir)["validity"]["checks"]}
+    assert details["ingest"] == "a topic's log could not be read"
+
+
+def test_an_index_that_could_not_be_read_fails_the_end_state(tmp_path: Path) -> None:
+    run_dir = fixture(tmp_path, "complete")
+    rewrite(run_dir / "status.jsonl", lambda topics: [topics[0] | {"index_error": "it broke"}])
+    report = report_of(run_dir)
+    [index] = [c for c in report["validity"]["checks"] if c["name"] == "index"]
+    assert (index["status"], index["detail"]) == (
+        "failed",
+        "a topic's log or index could not be read",
+    )
+    assert checks(report)["ingest"] == "passed"
+
+
+def test_status_without_a_topic_fails_the_end_state(tmp_path: Path) -> None:
+    run_dir = fixture(tmp_path, "complete")
+    rewrite(run_dir / "status.jsonl", lambda topics: [])
+    details = {c["name"]: c["detail"] for c in report_of(run_dir)["validity"]["checks"]}
+    assert details["index"] == "no topic was read"
+    assert details["ingest"] == "0 entries stored, of the 30 the corpus gives"
+
+
+def test_only_live_topics_count_in_the_end_state(tmp_path: Path) -> None:
+    run_dir = fixture(tmp_path, "complete")
+    deleted = {"kind": "topic", "state": "deleted", "log_end": None, "index_position": None}
+    rewrite(run_dir / "status.jsonl", lambda topics: [*topics, deleted])
+    report = report_of(run_dir)
+    assert checks(report)["ingest"] == "passed"
+    assert checks(report)["index"] == "passed"
+
+
+@pytest.mark.parametrize(("position", "status"), [(30, "passed"), (29, "failed")])
+def test_a_run_stopped_at_ingest_that_reached_index_complete_checks_its_index(
+    tmp_path: Path, position: int, status: str
+) -> None:
+    run_dir = fixture(tmp_path, "complete")
+    manifest = json.loads((run_dir / "manifest.json").read_text())
+    manifest["scenario"]["table"]["run"]["stop_after"] = "ingest"
+    (run_dir / "manifest.json").write_text(json.dumps(manifest))
+    rewrite(run_dir / "status.jsonl", lambda topics: [topics[0] | {"index_position": position}])
+    assert checks(report_of(run_dir))["index"] == status
 
 
 def test_a_run_that_does_not_wait_for_indexing_does_not_check_it(tmp_path: Path) -> None:
@@ -685,6 +773,69 @@ def test_scrapes_without_the_starters_metrics_do_not_check_restarts(tmp_path: Pa
     assert report["intervals"][0]["server"]["ingest"] is None
     assert report["validity"]["load"][0]["busy_refusals"] is None
     assert report["validity"]["load"][0]["collector_set_the_pace"] is False
+
+
+def test_a_collector_short_of_a_core_did_not_set_the_pace(tmp_path: Path) -> None:
+    run_dir = fixture(tmp_path, "complete")
+
+    def slower(samples: list[dict]) -> list[dict]:
+        samples[2]["clients"]["collector"]["cpu"]["usage_usec"] -= 120000
+        return samples
+
+    rewrite(run_dir / "samples.jsonl", slower)
+    [load] = report_of(run_dir)["validity"]["load"]
+    assert load["collector_cores"]["value"] == pytest.approx(0.89)
+    assert load["collector_set_the_pace"] is False
+
+
+def test_a_busy_refusal_while_the_backfill_ran_is_stated(tmp_path: Path) -> None:
+    run_dir = fixture(tmp_path, "complete")
+
+    def refused(scrapes: list[dict]) -> list[dict]:
+        scrapes[2]["metrics"]["taipe_ingest_requests_failed_total"][0][1] = 4
+        return scrapes
+
+    rewrite(run_dir / "metrics.jsonl", refused)
+    [load] = report_of(run_dir)["validity"]["load"]
+    assert load["busy_refusals"]["value"] == 4
+    assert load["collector_set_the_pace"] is False
+
+
+def test_a_bad_line_before_the_last_of_a_series_is_refused(tmp_path: Path) -> None:
+    run_dir = fixture(tmp_path, "complete")
+    lines = (run_dir / "markers.jsonl").read_text().splitlines()
+    (run_dir / "markers.jsonl").write_text("\n".join([lines[0], '{"seq"', *lines[1:]]) + "\n")
+    with pytest.raises(ValueError):
+        Recorded.read(run_dir)
+
+
+def test_an_interval_where_no_process_used_cpu_or_stalled_points_nowhere(tmp_path: Path) -> None:
+    run_dir = fixture(tmp_path, "complete")
+
+    def idle(samples: list[dict]) -> list[dict]:
+        samples[3]["processes"] = samples[2]["processes"]
+        return samples
+
+    rewrite(run_dir / "samples.jsonl", idle)
+    _, second = report_of(run_dir)["intervals"]
+    assert second["pointers"] == {"cpu_share": None, "stall": None}
+    assert second["processes"]["indexer"]["cpu_share"] is None
+
+
+def test_the_summary_states_the_load_and_limits_and_the_text_the_clients(tmp_path: Path) -> None:
+    run_dir = fixture(tmp_path, "complete")
+    RunReport.write(run_dir)
+    summary = (run_dir / "summary.md").read_text()
+    assert (
+        "- Load: backfill: the collector used 0.95 cores over 2.000 s, the ingest front refused "
+        "0 requests as busy: the collector set the pace\n"
+    ) in summary
+    assert "- Limits: CPU throttled in 3 periods, for 0.080 s\n" in summary
+    assert "- Limits: memory events: server high 2, indexer high 2\n" in summary
+    text = (run_dir / "report.txt").read_text().splitlines()
+    [collector] = [line for line in text if line.startswith("  collector ")][:1]
+    assert collector.split()[1:4] == ["1.900", "s", "0.95"]
+    assert any(line.startswith("  driver ") for line in text)
 
 
 def test_a_run_still_running_is_not_reported(tmp_path: Path) -> None:
