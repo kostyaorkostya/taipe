@@ -70,7 +70,7 @@ and how to turn each on.
 | `query.front.retry_after` | About how long a CLI refused as busy waits. CLIs hold the wait to at least 500 ms and give up after 30 s in all ([spec/search.md](spec/search.md)). At least `1s`, so that no wait drawn ([spec/wire.md](spec/wire.md)) is under the 500 ms CLIs wait anyway. | `1s` |
 | `query.front.idle_timeout` | How long a connection may have nothing in flight. | `30s` |
 | `indexer.batch_entries`, `indexer.batch_bytes` | Bounds of one batch: entries, and bytes of stored entries. | 1000, 8 MiB |
-| `indexer.poll` | Wait when no topic has work. | `250ms` |
+| `indexer.poll` | Wait when no topic has work. Also when the indexer reads every topic's log end again for the `taipe_index_*_behind` gauges: at the start of the first round once this has passed since it last did. It also reads a topic's log end when it finds the topic, and a turn raises it to the last entry it indexed, reading nothing; so the gauges can lag the logs by up to this plus a round. | `250ms` |
 | `starter.suspect_timeout` | How long the indexer may work on what its heartbeat names, parsing one entry or running one training, before it is killed and that suspect blamed. | `30s` |
 | `starter.heartbeat_timeout` | How long the indexer may go without a heartbeat while its heartbeat names nothing. At least twice `indexer.poll` and at least `starter.suspect_timeout`. | `10m` |
 | `starter.cgroups` | `auto`, `require` or `off`. See Resource limits. | `auto` |
@@ -591,9 +591,9 @@ Byte counts say which bytes they count:
 | `taipe_index_batch_duration_seconds` | histogram, `le` 0.000064 to 67.108864 | indexer |  | From the indexer reading a batch of a topic's entries from its log to the index holding them, for each batch that indexed an entry. |
 | `taipe_index_trainings_total` | counter | indexer |  | Dictionaries the indexer trained for an index. |
 | `taipe_index_training_duration_seconds` | histogram, `le` 0.001024 to 268.435456 | indexer |  | From the indexer starting the training of an index's dictionary to its end, whether or not it trained one. |
-| `taipe_index_topics_behind` | gauge | indexer |  | Topics whose log held entries past their index after the indexer's last batch of them. |
-| `taipe_index_entries_behind` | gauge | indexer |  | Entries of every topic's log past its index, each as of the indexer's last batch of the topic. |
-| `taipe_index_largest_topic_entries_behind` | gauge | indexer |  | Entries past its index of the topic furthest behind, as of the indexer's last batch of each topic. |
+| `taipe_index_topics_behind` | gauge | indexer |  | Topics whose log ended past their index's position, as of the indexer's last reading of each log's end: when it finds the topic, at the start of a round once `indexer.poll` has passed since the last reading, and raised by each batch it indexes past it; so the gauges can lag the logs by up to `indexer.poll` plus a round. A topic whose index position the indexer does not know, because it has not read it since it started or a recovery of it failed, counts as at position 0. |
+| `taipe_index_entries_behind` | gauge | indexer |  | Entries of every topic's log past its index's position, as of the indexer's last reading of each log's end. |
+| `taipe_index_largest_topic_entries_behind` | gauge | indexer |  | Entries past its index's position of the topic furthest behind, as of the indexer's last reading of each log's end. |
 | `taipe_storage_checkpoint_duration_seconds` | histogram, `le` 0.000016 to 16.777216 | ingest-worker, indexer |  | From the checkpointer starting a database's checkpoint to its end: a passive one, then a truncation if the WAL is past `checkpoints.wal_limit`; failed ones left out. |
 
 ## Status

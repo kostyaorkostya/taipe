@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{IndexWrite, MemoryIndex};
-use crate::log::{LogRead, MemoryLog, StorageError, TopicId};
+use crate::log::{LogRead, Lsn, MemoryLog, StorageError, TopicId};
 
 /// Every topic's log and index, as the indexer reaches them.
 pub trait Indexes {
@@ -28,6 +28,15 @@ pub trait Indexes {
     ///
     /// Returns [`StorageError`] if the log cannot be asked.
     fn grown(&mut self, topic: TopicId) -> Result<bool, StorageError>;
+
+    /// Returns the LSN of the last entry of `topic`'s log, `Lsn(0)` for an
+    /// empty one, reading the log alone, so that it answers while the
+    /// topic's index cannot be opened.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if the log cannot be read.
+    fn end(&mut self, topic: TopicId) -> Result<Lsn, StorageError>;
 
     /// Returns every topic that has an index, whether or not it still has a
     /// log, and every topic of which a removal cut short left something.
@@ -106,6 +115,14 @@ impl Indexes for MemoryIndexes {
 
     fn grown(&mut self, _: TopicId) -> Result<bool, StorageError> {
         Ok(true)
+    }
+
+    fn end(&mut self, topic: TopicId) -> Result<Lsn, StorageError> {
+        let log = self
+            .logs
+            .get(&topic)
+            .ok_or_else(|| StorageError::new("the topic has no log"))?;
+        Ok(LogRead::end(log)?.lsn)
     }
 
     fn indexed(&mut self) -> Result<Vec<TopicId>, StorageError> {

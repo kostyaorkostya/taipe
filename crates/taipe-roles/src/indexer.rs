@@ -7,7 +7,7 @@ use std::thread;
 use std::time::Duration;
 
 use serde::Deserialize;
-use taipe_core::clock::Clock;
+use taipe_core::clock::{Clock, Instant};
 use taipe_core::index::{
     Heartbeat, IndexError, IndexWrite, Indexer, Indexes, Indexing, Parsers, Recovery, Skips, Step,
     Watch,
@@ -132,7 +132,7 @@ pub fn run(
             bytes: config.batch_bytes,
         },
     );
-    let mut scheduler = Scheduler::new(indexer, clock, metrics);
+    let mut scheduler = Scheduler::new(indexer, clock, config.poll, metrics);
     while !stop() {
         scheduler.discover(topics).report();
         let round = scheduler.round(topics, watchdog);
@@ -153,6 +153,10 @@ pub struct Scheduler<'m> {
     fair: Fair<TopicId, ()>,
     clock: Box<dyn Clock>,
     metrics: &'m dyn MetricsWrite,
+    /// The least time between two readings of every topic's log end.
+    poll: Duration,
+    /// When every topic's log end was last read.
+    polled: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -161,8 +165,12 @@ struct State {
     caught_up: bool,
     due: bool,
     failed_at: Option<u64>,
-    /// Entries of the topic's log past its index after its last batch.
-    behind: u64,
+    /// The topic's index position, as the indexer last learned it; `None`
+    /// until it reads it, and again once a recovery of it fails.
+    position: Option<Lsn>,
+    /// The LSN the topic's log ends at, as the indexer last read it, raised
+    /// by each batch indexed past it.
+    end: Option<Lsn>,
 }
 
 /// What one pass over the topics did.
@@ -195,15 +203,23 @@ impl Round {
 impl<'m> Scheduler<'m> {
     const LAG: Duration = Duration::from_millis(250);
 
-    /// Returns a scheduler that tells the time by `clock` and records what
-    /// it does into `metrics`.
-    pub fn new(indexer: Indexer, clock: Box<dyn Clock>, metrics: &'m dyn MetricsWrite) -> Self {
+    /// Returns a scheduler that tells the time by `clock`, records what it
+    /// does into `metrics`, and reads every topic's log end at the start of
+    /// a round once `poll` has passed since it last did.
+    pub fn new(
+        indexer: Indexer,
+        clock: Box<dyn Clock>,
+        poll: Duration,
+        metrics: &'m dyn MetricsWrite,
+    ) -> Self {
         Self {
             indexer,
             states: BTreeMap::new(),
             fair: Fair::new(nanos(Self::LAG)),
             clock,
             metrics,
+            poll,
+            polled: None,
         }
     }
 
@@ -228,7 +244,9 @@ impl<'m> Scheduler<'m> {
             kept
         });
         for &topic in &found {
-            self.states.entry(topic).or_default();
+            self.states
+                .entry(topic)
+                .or_insert_with(|| State::found(topic, topics));
         }
         let indexed = match topics.indexed() {
             Ok(indexed) => indexed,
@@ -251,6 +269,7 @@ impl<'m> Scheduler<'m> {
     /// least indexer time.
     pub fn round(&mut self, topics: &mut dyn Indexes, watchdog: &dyn Watchdog) -> Round {
         let mut round = Round::default();
+        self.poll(topics);
         for (&topic, state) in &mut self.states {
             if self.fair.is_queued(topic) {
                 continue;
@@ -307,10 +326,29 @@ impl<'m> Scheduler<'m> {
         round
     }
 
-    /// Sets the lag gauges from each topic's entries behind after its last
-    /// batch.
+    /// Reads every topic's log end, unless it did less than `poll` ago, and
+    /// sets the lag gauges. A topic whose log cannot be read keeps the end
+    /// it last read; its turns read the same log and report the failure.
+    fn poll(&mut self, topics: &mut dyn Indexes) {
+        let now = self.clock.now();
+        if self
+            .polled
+            .is_some_and(|polled| now.saturating_duration_since(polled) < self.poll)
+        {
+            return;
+        }
+        self.polled = Some(now);
+        for (&topic, state) in &mut self.states {
+            if let Ok(end) = topics.end(topic) {
+                state.end = Some(end);
+            }
+        }
+        self.record_lag();
+    }
+
+    /// Sets the lag gauges from each topic's lag.
     fn record_lag(&self) {
-        let behind = self.states.values().map(|state| state.behind);
+        let behind = self.states.values().map(State::lag);
         let topics = behind.clone().filter(|&behind| behind > 0).count();
         self.metrics.set(table::INDEX_TOPICS_BEHIND, topics as u64);
         self.metrics
@@ -323,6 +361,37 @@ impl<'m> Scheduler<'m> {
 }
 
 impl State {
+    /// Returns the state of `topic` as the indexer finds it: its index
+    /// position and log end read through `topics.open`, or, if that fails,
+    /// its log end alone. Opening it before its first turn is safe because
+    /// that turn recovers it whatever the opening found.
+    fn found(topic: TopicId, topics: &mut dyn Indexes) -> Self {
+        match topics.open(topic) {
+            Ok(Indexing { log, index, .. }) => Self {
+                position: index.position().ok().map(|position| position.lsn),
+                end: log.end().ok().map(|end| end.lsn),
+                ..Self::default()
+            },
+            Err(_) => Self {
+                end: topics.end(topic).ok(),
+                ..Self::default()
+            },
+        }
+    }
+
+    /// Returns the entries of the topic's log past its index position, an
+    /// unknown position counting as 0 and an unknown end as no entries.
+    fn lag(&self) -> u64 {
+        let position = self.position.map_or(0, |position| position.0);
+        self.end.map_or(0, |end| end.0.saturating_sub(position))
+    }
+
+    /// Raises the end to `lsn`, which a turn indexed, if it is past it.
+    fn indexed_to(&mut self, lsn: Lsn) {
+        self.position = Some(lsn);
+        self.end = self.end.max(Some(lsn));
+    }
+
     fn has_work(&self, topic: TopicId, topics: &mut dyn Indexes) -> Result<bool, IndexError> {
         Ok(!self.caught_up || !self.recovered || topics.grown(topic)?)
     }
@@ -411,7 +480,14 @@ fn turn(
     if !state.recovered || replaced {
         watchdog.beat(None);
         state.record_training_skip(topic, index, watchdog);
-        if !matches!(indexer.recover(log, index)?, Recovery::Resumed(_)) {
+        let recovery = indexer
+            .recover(log, index)
+            .inspect_err(|_| state.position = None)?;
+        state.position = Some(match recovery {
+            Recovery::Reset => Lsn(0),
+            Recovery::Resumed(lsn) | Recovery::Rewound { to: lsn, .. } => lsn,
+        });
+        if !matches!(recovery, Recovery::Resumed(_)) {
             state.failed_at = None;
         }
         state.recovered = true;
@@ -441,7 +517,7 @@ fn turn(
             metrics.add(table::INDEX_DOCS, batch.docs);
             metrics.add(table::INDEX_DOC_TEXT_BYTES, batch.doc_text_bytes);
             debug!(?topic, lsn = ?batch.lsn, "indexed");
-            state.behind = log.end()?.lsn.0.saturating_sub(batch.lsn.0);
+            state.indexed_to(batch.lsn);
             state.caught_up = false;
             state.due = state.due_at(topic, index).is_some();
             Ok(true)
@@ -450,7 +526,7 @@ fn turn(
             if !state.caught_up {
                 debug!(?topic, ?lsn, "caught up");
             }
-            state.behind = 0;
+            state.indexed_to(lsn);
             state.caught_up = true;
             Ok(false)
         }

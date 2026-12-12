@@ -956,6 +956,7 @@ fn sqlite_indexes_are_built_and_follow_their_logs() {
     let mut scheduler = Scheduler::new(
         lines_indexer(),
         Box::new(taipe_core::clock::SystemClock),
+        Duration::ZERO,
         &metrics,
     );
 
@@ -981,6 +982,7 @@ fn sqlite_indexes_go_once_their_logs_are_removed() {
     let mut scheduler = Scheduler::new(
         lines_indexer(),
         Box::new(taipe_core::clock::SystemClock),
+        Duration::ZERO,
         &metrics,
     );
     settle(&mut scheduler, &mut topics);
@@ -1035,6 +1037,7 @@ fn an_index_removal_cut_short_is_finished_by_the_next_discovery() {
     let mut scheduler = Scheduler::new(
         lines_indexer(),
         Box::new(taipe_core::clock::SystemClock),
+        Duration::ZERO,
         &metrics,
     );
     settle(&mut scheduler, &mut topics);
@@ -1047,6 +1050,7 @@ fn an_index_removal_cut_short_is_finished_by_the_next_discovery() {
     let round = Scheduler::new(
         lines_indexer(),
         Box::new(taipe_core::clock::SystemClock),
+        Duration::ZERO,
         &metrics,
     )
     .discover(&mut topics);

@@ -20,7 +20,7 @@ use taipe_core::log::{
     Digest, End, Entry, EntryMeta, Harness, IdentityStreams, LogRead, Lsn, MemoryLog, ReadLimit,
     Stopped, StorageError, StreamId, TopicId, TrainError, Trainable, Trained,
 };
-use taipe_metrics::{MemoryMetrics, MetricsRead, table};
+use taipe_metrics::{MemoryMetrics, MetricsRead, MetricsWrite as _, table};
 use taipe_roles::indexer::{Config, Round, Scheduler, Suspect, Unwatched, Watchdog};
 
 const A: TopicId = TopicId([1; 16]);
@@ -49,6 +49,7 @@ fn scheduler(batch: usize) -> Scheduler<'static> {
     Scheduler::new(
         indexer(batch),
         Box::new(taipe_core::clock::SystemClock),
+        Duration::ZERO,
         &*METRICS,
     )
 }
@@ -62,7 +63,12 @@ impl Clock {
     }
 
     fn scheduler(&self, batch: usize) -> Scheduler<'static> {
-        Scheduler::new(indexer(batch), Box::new(self.clone()), &*METRICS)
+        Scheduler::new(
+            indexer(batch),
+            Box::new(self.clone()),
+            Duration::ZERO,
+            &*METRICS,
+        )
     }
 }
 
@@ -256,7 +262,8 @@ fn indexing_counts_entries_and_docs_and_the_lag_reads_zero_once_caught_up() {
     topics.insert(A, log_of(A, &["a1", "a2", "a3", "a4", "a5"]));
     topics.insert(B, log_of(B, &["b1", "b2", "b3"]));
     let metrics = MemoryMetrics::new();
-    let mut scheduler = Scheduler::new(indexer(2), Box::new(Clock::new()), &metrics);
+    let mut scheduler =
+        Scheduler::new(indexer(2), Box::new(Clock::new()), Duration::ZERO, &metrics);
     scheduler.discover(&mut topics);
 
     assert!(scheduler.round(&mut topics, &Unwatched).worked);
@@ -279,6 +286,157 @@ fn indexing_counts_entries_and_docs_and_the_lag_reads_zero_once_caught_up() {
     let [topics_behind, behind, largest] = lag(&metrics);
     assert_eq!(topics_behind, 1);
     assert!(behind > 0 && behind == largest, "{behind} {largest}");
+}
+
+/// A scheduler on the manual clock `clock`, reading the log ends at most
+/// once a `poll`, recording into `metrics`.
+fn lagging<'m>(
+    batch: usize,
+    clock: &Clock,
+    poll: Duration,
+    metrics: &'m MemoryMetrics,
+) -> Scheduler<'m> {
+    Scheduler::new(indexer(batch), Box::new(clock.clone()), poll, metrics)
+}
+
+#[test]
+fn a_topic_whose_turns_fail_counts_its_log_and_then_its_growth() {
+    let mut topics = MemoryIndexes::default();
+    topics.insert(A, log_of(A, &["a1", "a2", "a3"]));
+    topics.insert(B, log_of(B, &["b1"]));
+    let mut flaky = Flaky {
+        topics,
+        broken: A,
+        failing: Cell::new(true),
+        ends: Cell::new(0),
+    };
+    let metrics = MemoryMetrics::new();
+    let mut scheduler = lagging(16, &Clock::new(), Duration::ZERO, &metrics);
+
+    scheduler.discover(&mut flaky);
+    assert_eq!(scheduler.round(&mut flaky, &Unwatched).failed.len(), 1);
+    assert_eq!(lag(&metrics), [1, 3, 3]);
+    flaky.failing.set(false);
+    assert!(settle(&mut scheduler, &mut flaky, &Unwatched).is_empty());
+    assert_eq!(lag(&metrics), [0, 0, 0]);
+
+    flaky.failing.set(true);
+    assert_eq!(scheduler.round(&mut flaky, &Unwatched).failed.len(), 1);
+    assert_eq!(lag(&metrics), [0, 0, 0]);
+    push(
+        flaky.topics.log_mut(A).unwrap(),
+        &stream(1, "a"),
+        "lines",
+        &["a4\n", "a5\n"],
+    );
+    assert_eq!(scheduler.round(&mut flaky, &Unwatched).failed.len(), 1);
+    assert_eq!(lag(&metrics), [1, 2, 2]);
+}
+
+#[test]
+fn a_topic_whose_recovery_fails_counts_its_whole_log() {
+    let mut topics = Trainings::new(Trainer::default());
+    topics.insert(A, log_of(A, &["a1", "a2", "a3"]));
+    let metrics = MemoryMetrics::new();
+    let mut scheduler = lagging(16, &Clock::new(), Duration::ZERO, &metrics);
+    assert!(settle(&mut scheduler, &mut topics, &Unwatched).is_empty());
+    assert_eq!(lag(&metrics), [0, 0, 0]);
+
+    topics.insert(A, log_of(A, &["a1", "a2", "a3"]));
+    topics.trainer.unrecoverable.set(true);
+    assert_eq!(scheduler.round(&mut topics, &Unwatched).failed.len(), 1);
+    assert_eq!(lag(&metrics), [1, 3, 3]);
+}
+
+#[test]
+fn a_topic_the_rounds_budget_leaves_without_a_turn_still_counts() {
+    let mut topics = MemoryIndexes::default();
+    topics.insert(A, log_of(A, &["a1", "a2", "a3"]));
+    topics.insert(B, log_of(B, &["b1", "b2", "b3"]));
+    let clock = Clock::new();
+    let slow = Duration::from_millis(300);
+    let watchdog = Recorder::costing(&clock, &[(A, slow), (B, slow)]);
+    let metrics = MemoryMetrics::new();
+    let mut scheduler = lagging(1, &clock, Duration::ZERO, &metrics);
+
+    scheduler.discover(&mut topics);
+    scheduler.round(&mut topics, &watchdog);
+    assert_eq!(watchdog.beats.borrow().iter().flatten().count(), 1);
+    assert_eq!(lag(&metrics), [2, 5, 3]);
+}
+
+#[test]
+fn a_new_indexer_over_caught_up_topics_reads_no_lag_from_its_first_round() {
+    let mut topics = MemoryIndexes::default();
+    topics.insert(A, log_of(A, &["a1", "a2", "a3"]));
+    topics.insert(B, log_of(B, &["b1"]));
+    assert!(settle(&mut scheduler(16), &mut topics, &Unwatched).is_empty());
+    let metrics = MemoryMetrics::new();
+    for gauge in [
+        table::INDEX_TOPICS_BEHIND,
+        table::INDEX_ENTRIES_BEHIND,
+        table::INDEX_LARGEST_TOPIC_ENTRIES_BEHIND,
+    ] {
+        metrics.set(gauge, 7);
+    }
+    let mut scheduler = lagging(16, &Clock::new(), Duration::ZERO, &metrics);
+
+    scheduler.discover(&mut topics);
+    scheduler.round(&mut topics, &Unwatched);
+    assert_eq!(lag(&metrics), [0, 0, 0]);
+}
+
+#[test]
+fn the_log_ends_are_read_at_polls_alone() {
+    let mut topics = MemoryIndexes::default();
+    topics.insert(A, log_of(A, &["a1", "a2", "a3", "a4", "a5"]));
+    topics.insert(B, log_of(B, &["b1", "b2", "b3"]));
+    let mut flaky = Flaky {
+        topics,
+        broken: A,
+        failing: Cell::new(false),
+        ends: Cell::new(0),
+    };
+    let clock = Clock::new();
+    let metrics = MemoryMetrics::new();
+    let mut scheduler = lagging(1, &clock, Duration::from_secs(1), &metrics);
+
+    scheduler.discover(&mut flaky);
+    assert_eq!(flaky.ends.get(), 0);
+    assert!(scheduler.round(&mut flaky, &Unwatched).worked);
+    assert_eq!(flaky.ends.get(), 2);
+    assert!(scheduler.round(&mut flaky, &Unwatched).worked);
+    assert_eq!(flaky.ends.get(), 2);
+    clock.0.set(clock.0.get() + Duration::from_secs(1));
+    assert!(scheduler.round(&mut flaky, &Unwatched).worked);
+    assert_eq!(flaky.ends.get(), 4);
+}
+
+/// A watchdog that keeps the entries behind the gauges read at each
+/// training's beat.
+struct Lagging<'a> {
+    metrics: &'a MemoryMetrics,
+    seen: RefCell<Vec<u64>>,
+}
+
+impl Watchdog for Lagging<'_> {
+    fn beat(&self, suspect: Option<(TopicId, Suspect)>) {
+        if let Some((_, Suspect::Training { .. })) = suspect {
+            let behind = self.metrics.gauge(table::INDEX_ENTRIES_BEHIND);
+            self.seen.borrow_mut().push(behind);
+        }
+    }
+
+    fn skips(&self, _: TopicId) -> &Skips {
+        static NONE: Skips = Skips::NONE;
+        &NONE
+    }
+
+    fn training_skip(&self, _: TopicId) -> Option<u64> {
+        None
+    }
+
+    fn clear_training_skip(&self, _: TopicId) {}
 }
 
 #[test]
@@ -359,10 +517,13 @@ fn a_running_indexer_rewinds_once_a_rolled_back_log_grows_past_it() {
 }
 
 /// [`MemoryIndexes`] whose topic `broken` fails to open while `failing` is set.
+/// Indexes whose `broken` topic fails to open while `failing` is set, and
+/// that count the reads of a log's end.
 struct Flaky {
     topics: MemoryIndexes,
     broken: TopicId,
     failing: Cell<bool>,
+    ends: Cell<usize>,
 }
 
 impl Indexes for Flaky {
@@ -379,6 +540,11 @@ impl Indexes for Flaky {
 
     fn grown(&mut self, topic: TopicId) -> Result<bool, StorageError> {
         self.topics.grown(topic)
+    }
+
+    fn end(&mut self, topic: TopicId) -> Result<Lsn, StorageError> {
+        self.ends.set(self.ends.get() + 1);
+        self.topics.end(topic)
     }
 
     fn indexed(&mut self) -> Result<Vec<TopicId>, StorageError> {
@@ -399,6 +565,7 @@ fn a_failing_topic_is_reported_and_the_others_go_on() {
         topics,
         broken: A,
         failing: Cell::new(true),
+        ends: Cell::new(0),
     };
     let mut scheduler = scheduler(16);
 
@@ -458,6 +625,7 @@ struct Trainer {
     cost: Option<(Clock, Duration)>,
     trained: RefCell<Vec<(TopicId, u64, bool)>>,
     unrecordable: Cell<bool>,
+    unrecoverable: Cell<bool>,
     recorded: RefCell<Vec<(TopicId, u64)>>,
     last_beat: Rc<Cell<Option<(TopicId, Suspect)>>>,
     beats_at_training: RefCell<Vec<Option<(TopicId, Suspect)>>>,
@@ -492,6 +660,9 @@ struct TrainedIndex {
 
 impl IndexRead for TrainedIndex {
     fn header(&self) -> Result<Option<Header>, StorageError> {
+        if self.trainer.unrecoverable.get() {
+            return Err(StorageError::new("the header is unreadable"));
+        }
         self.index.header()
     }
 
@@ -654,6 +825,14 @@ impl Indexes for Trainings {
         Ok(true)
     }
 
+    fn end(&mut self, topic: TopicId) -> Result<Lsn, StorageError> {
+        let log: &dyn LogRead = match self.damaged.get(&topic) {
+            Some(damaged) => damaged,
+            None => &self.logs[&topic],
+        };
+        Ok(log.end()?.lsn)
+    }
+
     fn indexed(&mut self) -> Result<Vec<TopicId>, StorageError> {
         Ok(self.indexes.keys().copied().collect())
     }
@@ -748,6 +927,33 @@ fn long_lines(topic: TopicId, from: usize, lines: usize) -> MemoryLog {
 }
 
 #[test]
+fn a_backlog_shows_while_the_first_turn_after_a_start_trains() {
+    let mut topics = Trainings::new(Trainer::default());
+    topics.trainer.refusing.set(true);
+    topics.insert(A, long_lines(A, 0, 12));
+    assert!(settle(&mut scheduler(1), &mut topics, &Unwatched).is_empty());
+    topics.trainer.refusing.set(false);
+    let backlog: Vec<String> = (0..5).map(|n| format!("more {n}\n")).collect();
+    push(
+        topics.logs.get_mut(&A).unwrap(),
+        &stream(1, "a"),
+        "lines",
+        &backlog,
+    );
+    let metrics = MemoryMetrics::new();
+    let watchdog = Lagging {
+        metrics: &metrics,
+        seen: RefCell::default(),
+    };
+    let mut scheduler = lagging(1, &Clock::new(), Duration::ZERO, &metrics);
+
+    scheduler.discover(&mut topics);
+    scheduler.round(&mut topics, &watchdog);
+    assert_eq!(topics.trainer.trained(A).last(), Some(&(96 * KIB, true)));
+    assert_eq!(*watchdog.seen.borrow(), [5]);
+}
+
+#[test]
 fn an_index_past_its_threshold_trains_once_then_not_again_until_the_next() {
     let mut topics = Trainings::new(Trainer::default());
     topics.insert(A, long_lines(A, 0, 50));
@@ -778,7 +984,12 @@ fn a_training_is_charged_to_its_topic_like_a_batch() {
     let ms = Duration::from_millis(1);
     let watchdog = Recorder::costing(&clock, &[(A, ms), (B, ms)]);
     let metrics = MemoryMetrics::new();
-    let mut scheduler = Scheduler::new(indexer(1), Box::new(clock.clone()), &metrics);
+    let mut scheduler = Scheduler::new(
+        indexer(1),
+        Box::new(clock.clone()),
+        Duration::ZERO,
+        &metrics,
+    );
 
     assert!(settle(&mut scheduler, &mut topics, &watchdog).is_empty());
     assert_eq!(topics.trainer.trained(A), [(88 * KIB, true)]);
@@ -814,7 +1025,7 @@ fn a_failed_training_backs_off_and_indexing_goes_on() {
     topics.insert(A, long_lines(A, 0, 50));
     let log = reported::Log::start();
     let metrics = MemoryMetrics::new();
-    let mut scheduler = Scheduler::new(indexer(1), Box::new(SystemClock), &metrics);
+    let mut scheduler = Scheduler::new(indexer(1), Box::new(SystemClock), Duration::ZERO, &metrics);
     assert!(settle(&mut scheduler, &mut topics, &Unwatched).is_empty());
     assert_eq!(
         topics.trainer.trained(A),

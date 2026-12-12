@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use taipe_core::clock::Clock;
 use taipe_core::index::{Indexes, Indexing};
-use taipe_core::log::{StorageError, TopicId};
+use taipe_core::log::{LogRead, Lsn, StorageError, TopicId};
 
 use crate::layout::{self, INDEX_FILE};
 use crate::{Checkpointer, SqliteIndex, SqliteReader, create_index, index_path, log_path};
@@ -126,6 +126,13 @@ impl Indexes for SqliteIndexes {
         Ok(opened.data_version.replace(version) != Some(version))
     }
 
+    /// Opens the topic's log read-only for this reading alone, so that a log
+    /// replaced in place is read from its new file.
+    fn end(&mut self, topic: TopicId) -> Result<Lsn, StorageError> {
+        let log = SqliteReader::open_for(&log_path(&self.data, topic), topic)?;
+        Ok(LogRead::end(&log)?.lsn)
+    }
+
     /// Lists no index while there is no `logs/` tree, so that a data
     /// directory without its logs, as when misconfigured, has every index
     /// kept rather than removed.
@@ -206,6 +213,34 @@ mod tests {
         push(log, &stream(1, "a"), "lines", &["one\n"]);
         assert!(topics.grown(TOPIC).unwrap());
         assert!(!topics.grown(TOPIC).unwrap());
+    }
+
+    #[test]
+    fn the_end_is_read_from_the_log_alone_and_from_a_replacing_file() {
+        let data = TempDir::new().unwrap();
+        let mut logs = SqliteLogs::new(data.path());
+        let mut topics = SqliteIndexes::new(data.path(), 1 << 20);
+        assert!(topics.end(TOPIC).is_err());
+        logs.create(TOPIC).unwrap();
+        assert_eq!(topics.end(TOPIC).unwrap(), Lsn(0));
+        push(
+            logs.log(TOPIC).unwrap().unwrap(),
+            &stream(1, "a"),
+            "lines",
+            &["one\n"],
+        );
+        assert_eq!(topics.end(TOPIC).unwrap(), Lsn(1));
+        assert!(!index_path(data.path(), TOPIC).exists());
+
+        topics.open(TOPIC).unwrap();
+        push(
+            logs.staged(TOPIC).unwrap(),
+            &stream(1, "a"),
+            "lines",
+            &["one\n", "two\n", "three\n"],
+        );
+        logs.move_staged(TOPIC).unwrap();
+        assert_eq!(topics.end(TOPIC).unwrap(), Lsn(3));
     }
 
     #[test]
