@@ -181,9 +181,10 @@ impl Survey {
 /// Each is a span of a doc's text, starting on a word or within one; a
 /// near-miss, two spans of one doc joined, that no doc holds; or a string
 /// of letters that no doc holds. No term holds a control character. A
-/// sample of the spans comes again in variants: in each time order, with a
-/// second term, and with an excluded term, where the term added is a span
-/// starting on a word of a doc the base span matches. A variant is tagged
+/// sample of the spans comes again in variants: in each time order and,
+/// where a second term can be drawn for it, with a second term and with an
+/// excluded term, the term added being a span starting on a word of a doc
+/// the base span matches. A variant is tagged
 /// by its variant alone, so that a grid query's tags select no variant.
 /// Terms are drawn from text folded as FTS5's trigram tokenizer folds it,
 /// so they hold no character that folds further.
@@ -461,8 +462,8 @@ impl Drawing<'_> {
         }
     }
 
-    /// Adds `query` with `tags`, unless a query with the same terms in any
-    /// order, the same excluded terms and the same order was added before.
+    /// Adds `query` with `tags`, unless its folded terms, sorted, its folded
+    /// excluded terms, sorted, and its order all repeat a query added before.
     fn add(&mut self, query: Query, measured: Measured, tags: Vec<&'static str>) -> bool {
         if !self.seen.insert(Self::key(&query)) {
             return false;
