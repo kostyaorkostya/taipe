@@ -85,7 +85,7 @@ class Live:
                 raise RunFailed(
                     f"no progress toward {waited} complete in {self.scenario.no_progress:g} s"
                 )
-            due += self.EVERY
+            due = max(due + self.EVERY, self.clock.monotonic())
             try:
                 with Interrupted.waiting():
                     if self.schedule.done:

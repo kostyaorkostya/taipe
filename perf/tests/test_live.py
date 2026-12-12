@@ -51,11 +51,18 @@ class Clock:
 
 class Sampler:
     """Returns the progress it is given for each tick in turn, the last one from then on, and
-    sends the perf harness SIGINT as it samples `interrupt_at`."""
+    sends the perf harness SIGINT as it samples `interrupt_at`; `slow` is a clock, a tick and the
+    seconds that tick's sample takes."""
 
-    def __init__(self, *progress: Progress | None, interrupt_at: int | None = None) -> None:
+    def __init__(
+        self,
+        *progress: Progress | None,
+        interrupt_at: int | None = None,
+        slow: tuple[Clock, int, float] | None = None,
+    ) -> None:
         self.progress = list(progress)
         self.interrupt_at = interrupt_at
+        self.slow = slow
         self.taken: list[tuple[int, float, list[str]]] = []
         self.resets: list[int] = []
         self.stopped: list[int] = []
@@ -64,6 +71,8 @@ class Sampler:
         self.taken.append((tick, now, tasks))
         if tick == self.interrupt_at:
             os.kill(os.getpid(), signal.SIGINT)
+        if self.slow and tick == self.slow[1]:
+            self.slow[0].now += self.slow[2]
         return self.progress.pop(0) if len(self.progress) > 1 else self.progress[0]
 
     def reset_peak(self) -> bool:
@@ -272,5 +281,18 @@ def test_an_interrupt_taken_in_the_tick_the_run_ends_is_marked(tmp_path: Path) -
         ("task-end", "backfill", 1),
         ("interrupt", None, 2),
     ]
+    run.stop_tasks()
+    run.close()
+
+
+def test_a_tick_that_overruns_is_followed_by_one_tick_at_once_and_then_one_a_second(
+    tmp_path: Path,
+) -> None:
+    clock = Clock(interrupt_at=4)
+    sampler = Sampler(Progress(0, 0, 0), slow=(clock, 1, 5.0))
+    run, _, _ = live(tmp_path, sampler, clock, 'stop_after = "index"\nno_progress = "1h"')
+    with pytest.raises(Interrupted):
+        run.carry_out(STARTED)
+    assert [now for _, now, _ in sampler.taken] == [0.0, 1.0, 6.0, 7.0, 7.0]
     run.stop_tasks()
     run.close()
