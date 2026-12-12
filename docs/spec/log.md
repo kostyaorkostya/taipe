@@ -72,6 +72,18 @@ has the reasoning.
 - The head of a stream is the end of its newest generation: the
   generation, the end offset, the next seq and the generation chain up to
   there.
+- A log keeps, with each stream's head, the stream's append time: the
+  time it was given by the latest store that stored an entry of the
+  stream, an append's or a restore's ([Stores](#stores)). Its writer, the
+  ingest worker, gives each store the time its wall clock reads, in
+  milliseconds since the Unix epoch. The wall clock can step back, so a
+  later store can record an earlier time.
+- The append time is in no digest and no chain, no append is decided on
+  it, and neither a result nor a head the collector reads carries it.
+  What stores nothing leaves it as it was: a `Duplicate`, a `Conflict`,
+  an append without lines, a store that is refused or fails.
+  [ADR 0043](../decisions/0043-the-append-time-is-kept-with-the-head-and-out-of-backups.md)
+  has the reasoning.
 
 ## Digests
 
@@ -197,8 +209,9 @@ and stores them only if the log still ends at the LSN and topic chain they
 were verified against and each stream is at the head they continue;
 otherwise it stores nothing and returns where the log now ends, that
 a stream's head moved, or where the log's writer stopped. It
-assigns their LSNs, links both chains, updates the heads and trainable
-bytes and compresses the lines, in one transaction.
+assigns their LSNs, links both chains, updates the heads, sets the append
+time of each stream it stores into to the time it is given, updates the
+trainable bytes and compresses the lines, in one transaction.
 
 - An append's lines are verified by `Append::verify`, which checks the
   generation chain and redacts them.
@@ -350,6 +363,11 @@ this contract, except for training:
   seq, without the bytes they keep.
 - `topic` returns the id of the topic the log was made for, whose seed
   `topic_chain` gives at LSN 0.
+- `streams` returns the streams after a given one, in order of identity
+  and then path, at most a given count, each with its append time.
+- `identities` returns, for each identity with a stream in the log, how
+  many streams it has there and its last append: the newest of its
+  streams' append times.
 - `chains_after` returns the topic chains of the entries after an LSN, in
   LSN order, at most a given count, from one state of the log, as `read`
   gives them for those entries.
