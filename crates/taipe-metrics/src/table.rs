@@ -78,7 +78,7 @@ table! {
         "Heads and appends the ingest front read from collectors, those it refused as busy included.";
     pub INGEST_REQUESTS_FAILED: counter<IngestFailure> "taipe_ingest_requests_failed_total"
         ["ingest-front"]
-        "Requests the ingest front read and gave no outcome of the log, by reason: refused as busy, denied, answered unavailable, or left unanswered, those whose connection ended before their answer included; not one whose answer came after an earlier request of its connection was denied, which the collector does not receive.";
+        "Requests the ingest front read and gave no outcome of the log, by reason: refused as busy, denied, answered unavailable, or left unanswered, those whose connection ended before their answer included. A request counts by its own answer even if the collector never receives it; one answered successfully after an earlier request of its connection was denied or rejected counts as no failure, though the collector never receives its answer.";
     pub INGEST_CONNECTIONS: gauge "taipe_ingest_connections" ["ingest-front"]
         "Connections the ingest front serves past their handshake, fenced ones still draining included.";
     pub INGEST_IN_FLIGHT_BYTES: gauge "taipe_ingest_in_flight_bytes" ["ingest-front"]
@@ -111,11 +111,11 @@ table! {
         "taipe_index_training_duration_seconds" ["indexer"]
         "From the indexer starting the training of an index's dictionary to its end, whether or not it trained one.";
     pub INDEX_TOPICS_BEHIND: gauge "taipe_index_topics_behind" ["indexer"]
-        "Topics whose log ended past their index's position, as of the indexer's last reading of each log's end: when it finds the topic, at the start of a round once `indexer.poll` has passed since the last reading, and raised by each batch it indexes past it; so the gauges can lag the logs by up to `indexer.poll` plus a round. A topic whose index position the indexer does not know, because it has not read it since it started or a recovery of it failed, counts as at position 0.";
+        "Topics whose log ended past their index's position, as of the indexer's last reading of each log's end: when it finds the topic, at the start of a round once `indexer.poll` has passed since the last reading, and raised by each batch it indexes past it; so this gauge and the other two `taipe_index_*_behind` gauges can lag the logs by up to `indexer.poll` plus a round. A topic whose index position the indexer does not know, because it has not read it since it started or a recovery of it failed, counts as at position 0.";
     pub INDEX_ENTRIES_BEHIND: gauge "taipe_index_entries_behind" ["indexer"]
-        "Entries of every topic's log past its index's position, as of the indexer's last reading of each log's end.";
+        "Entries of every topic's log past its index's position, as of the indexer's last reading of each log's end, counted as for `taipe_index_topics_behind`.";
     pub INDEX_LARGEST_TOPIC_ENTRIES_BEHIND: gauge "taipe_index_largest_topic_entries_behind" ["indexer"]
-        "Entries past its index's position of the topic furthest behind, as of the indexer's last reading of each log's end.";
+        "Entries past its index's position of the topic furthest behind, as of the indexer's last reading of each log's end, counted as for `taipe_index_topics_behind`.";
     pub STORAGE_CHECKPOINT_DURATION: histogram(Buckets::micros(4, 24))
         "taipe_storage_checkpoint_duration_seconds" ["ingest-worker", "indexer"]
         "From the checkpointer starting a database's checkpoint to its end: a passive one, then a truncation if the WAL is past `checkpoints.wal_limit`; failed ones left out.";
