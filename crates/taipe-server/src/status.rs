@@ -24,7 +24,7 @@ use taipe_sqlite::{SqliteIndexReader, SqliteReader, SqliteRegistryReader, index_
 
 use crate::ServerConfig;
 use crate::admin_cli::topic_json;
-use crate::print::PrintArgs;
+use crate::json;
 
 /// Prints each topic's log end and index position, each stream's append
 /// time, each identity's streams, and the state of each process as the
@@ -75,18 +75,18 @@ impl StatusArgs {
                 written.extend(
                     identities
                         .iter()
-                        .filter(|streams| {
+                        .filter(|counted| {
                             registry
-                                .identity(streams.identity)
+                                .identity(counted.identity)
                                 .is_some_and(|identity| identity.write_topic == Some(topic.id))
                         })
-                        .map(|streams| (streams.identity, *streams)),
+                        .map(|counted| (counted.identity, *counted)),
                 );
             }
             writeln!(out, "{}", reading.json(topic))?;
         }
         for identity in registry.identities() {
-            let streams = identity
+            let in_read_topic: Option<Option<&IdentityStreams>> = identity
                 .write_topic
                 .filter(|topic| read.contains(topic))
                 .map(|_| written.get(&identity.id));
@@ -95,10 +95,10 @@ impl StatusArgs {
                 "id": hex::encode(identity.id.0),
                 "name": identity.name,
                 "write_topic": identity.write_topic.map(|topic| hex::encode(topic.0)),
-                "streams": streams.map(|streams| streams.map_or(0, |streams| streams.streams)),
-                "last_append": streams
+                "streams": in_read_topic.map(|counted| counted.map_or(0, |counted| counted.streams)),
+                "last_append": in_read_topic
                     .flatten()
-                    .and_then(|streams| appended(streams.last_append)),
+                    .and_then(|counted| Self::printed_time(counted.last_append)),
             });
             writeln!(out, "{line}")?;
         }
@@ -113,6 +113,20 @@ impl StatusArgs {
         }
         out.flush()?;
         Ok(whole)
+    }
+
+    /// Returns `at` as `status` prints a time: RFC 3339 in UTC to the
+    /// millisecond.
+    fn rfc3339(at: jiff::Timestamp) -> String {
+        at.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+    }
+
+    /// Returns an append time as `status` prints it, `None` if no date holds
+    /// it.
+    fn printed_time(at: Timestamp) -> Option<String> {
+        jiff::Timestamp::from_millisecond(at.0)
+            .ok()
+            .map(Self::rfc3339)
     }
 
     /// Reads and checks the configuration file as the starter does, but for
@@ -199,7 +213,8 @@ impl TopicReading {
 
     /// Reads where the log at `path` ends and its streams of each identity,
     /// if there is one, then prints a `stream` record for each of its streams,
-    /// [`Self::STREAMS`] at a time. Keeps none of it if a read fails.
+    /// [`Self::STREAMS`] at a time. Keeps none of the log's fields if a read
+    /// fails; the records printed stay.
     fn read_log(
         &mut self,
         path: &Path,
@@ -232,8 +247,8 @@ impl TopicReading {
         json.insert("kind".into(), "stream".into());
         json.insert("topic".into(), hex::encode(topic.0).into());
         json.insert("identity".into(), hex::encode(stream.identity.0).into());
-        PrintArgs::insert_bytes(&mut json, "path", &stream.path);
-        json.insert("last_append".into(), appended(at).into());
+        json::insert_bytes(&mut json, "path", &stream.path);
+        json.insert("last_append".into(), StatusArgs::printed_time(at).into());
         json.into()
     }
 
@@ -269,7 +284,7 @@ impl TopicReading {
                 .flatten()
                 .map(|identity| identity.last_append)
                 .max()
-                .and_then(appended)
+                .and_then(StatusArgs::printed_time)
         );
         json["log_error"] = json!(self.log_error.as_ref().map(ToString::to_string));
         json["index_error"] = json!(self.index_error.as_ref().map(ToString::to_string));
@@ -606,7 +621,7 @@ impl ProcessState {
             .then(|| i64::try_from(self.last_start).ok())
             .flatten()
             .and_then(|seconds| jiff::Timestamp::from_second(seconds).ok())
-            .map(rfc3339);
+            .map(StatusArgs::rfc3339);
         json!({
             "kind": "process",
             "name": self.name,
@@ -616,18 +631,6 @@ impl ProcessState {
             "last_exit": self.last_exit,
         })
     }
-}
-
-/// Returns `at` as `status` prints a time: RFC 3339 in UTC to the
-/// millisecond.
-fn rfc3339(at: jiff::Timestamp) -> String {
-    at.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
-}
-
-/// Returns an append time as `status` prints it, `None` if no date holds
-/// it.
-fn appended(at: Timestamp) -> Option<String> {
-    jiff::Timestamp::from_millisecond(at.0).ok().map(rfc3339)
 }
 
 #[cfg(test)]

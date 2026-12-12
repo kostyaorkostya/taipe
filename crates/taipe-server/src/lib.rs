@@ -10,6 +10,7 @@ mod chaos;
 pub mod child;
 mod config;
 mod control;
+mod json;
 mod metrics;
 mod pressure;
 mod print;

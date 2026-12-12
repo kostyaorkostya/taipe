@@ -6,8 +6,6 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use argh::FromArgs;
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
 use serde_json::{Map, Value, json};
 use taipe_backup::{Convert, Event, Reader};
 use taipe_core::log::section::{self, Section};
@@ -18,6 +16,7 @@ use taipe_wire::admin::Violation;
 
 use crate::admin_cli::{audited_json, end_json};
 use crate::backup_cli::Records;
+use crate::json;
 
 /// Prints a backup or an archive file as JSON lines, one per record.
 #[derive(FromArgs)]
@@ -105,21 +104,21 @@ impl PrintArgs {
         } = entry;
         let mut json = Map::new();
         json.insert("identity".into(), hex::encode(identity.0).into());
-        Self::insert_bytes(&mut json, "path", &path);
+        json::insert_bytes(&mut json, "path", &path);
         json.insert("harness".into(), harness.0.into());
         json.insert("generation".into(), generation.into());
         json.insert("len".into(), len.into());
         json.insert("digest".into(), hex::encode(digest.as_bytes()).into());
         match kept {
-            Kept::Whole(bytes) => Self::insert_bytes(&mut json, "whole", &bytes),
+            Kept::Whole(bytes) => json::insert_bytes(&mut json, "whole", &bytes),
             Kept::Stub {
                 prefix,
                 suffix,
                 chaining_values,
             } => {
                 let mut stub = Map::new();
-                Self::insert_bytes(&mut stub, "prefix", &prefix);
-                Self::insert_bytes(&mut stub, "suffix", &suffix);
+                json::insert_bytes(&mut stub, "prefix", &prefix);
+                json::insert_bytes(&mut stub, "suffix", &suffix);
                 if !chaining_values.is_empty() {
                     stub.insert(
                         "chaining_values".into(),
@@ -134,14 +133,5 @@ impl PrintArgs {
         }
         json.insert("redacted".into(), redacted.into());
         json.into()
-    }
-
-    /// Inserts `bytes` under `key` as a string if they are UTF-8, and
-    /// otherwise in base64 under `key` with the suffix `_base64`.
-    pub(crate) fn insert_bytes(json: &mut Map<String, Value>, key: &str, bytes: &[u8]) {
-        match std::str::from_utf8(bytes) {
-            Ok(text) => json.insert(key.into(), text.into()),
-            Err(_) => json.insert(format!("{key}_base64"), STANDARD.encode(bytes).into()),
-        };
     }
 }
