@@ -64,8 +64,8 @@ exactly one writing process
   or a stopped server
   ([ADR 0042](../decisions/0042-status-reads-the-databases-and-the-metrics-socket.md)).
   It reads the control database, then holds one live topic's index and
-  log open at a time, and reads no entry and no doc, so its memory does
-  not grow with the size of a log
+  log open at a time, reads a log's streams a batch at a time, and reads
+  no entry and no doc, so its memory does not grow with the size of a log
   ([operations.md](../operations.md#status)).
 - A restore and an unarchive write through these writers, and no other
   process: the admin server replays the audit log, and the ingest worker
@@ -157,6 +157,11 @@ exactly one writing process
   holds.
 - A lost entry a restore stores has no kept bytes and no codec, and
   keeps its `stored_digest` ([log.md](log.md#entries-and-lsns)).
+- A stream's append time ([log.md](log.md#streams-and-generations)) is
+  the `appended` column of its head's row in `heads`, the row of its
+  newest generation, which each store into the stream writes in its
+  transaction. A row of an older generation keeps the time of the last
+  store into that generation.
 - The log of a topic being archived records the LSN and topic chain at
   which its writer stopped, and the id of the operation it stopped for.
   While the log holds that record the writer stores nothing and trains no
