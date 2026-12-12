@@ -28,9 +28,28 @@ def test_the_configuration_requires_cgroups_and_names_the_runs_places() -> None:
             "metrics": "/d/metrics.sock",
         },
         "starter": {"cgroups": "require"},
-        "query": {"worker": {"lanes": 3}},
+        "query": {
+            "worker": {"lanes": 3},
+            "front": {
+                "accepting": {"max_handshakes_per_source": 128},
+                "max_connections_per_identity": 128,
+            },
+        },
         "resources": {"cpus": 1.5},
         "ingest": {"worker": {"rules": []}},
+        "verifier": {"enabled": False},
+    }
+
+
+def test_the_settings_that_keep_runs_alike_yield_to_the_scenarios() -> None:
+    table = ServerConfig.of(
+        {("verifier", "enabled"): True, ("query", "front", "max_connections_per_identity"): 8},
+        PLACES,
+    )
+    assert ServerConfig.steadied(table) == {
+        "verifier.enabled": True,
+        "query.front.accepting.max_handshakes_per_source": 128,
+        "query.front.max_connections_per_identity": 8,
     }
 
 

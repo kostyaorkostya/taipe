@@ -4,7 +4,7 @@ import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from taipe_perf.exit import UsageError
 
@@ -34,6 +34,11 @@ class ServerConfig:
         ("log", "format"),
         ("starter", "cgroups"),
     )
+    STEADY: ClassVar[Settings] = {
+        ("verifier", "enabled"): False,
+        ("query", "front", "accepting", "max_handshakes_per_source"): 128,
+        ("query", "front", "max_connections_per_identity"): 128,
+    }
 
     @classmethod
     def settings(cls, tables: list[tuple[Key, Any]]) -> Settings:
@@ -60,7 +65,10 @@ class ServerConfig:
         """Returns the configuration of a run, with `settings` from its scenario, as a table.
 
         The perf harness listens on free ports of the loopback, and requires cgroups: the server
-        would otherwise run without them and only report it, and nothing would be sampled.
+        would otherwise run without them and only report it, and nothing would be sampled. Unless
+        the scenario sets them, it renders `STEADY`, which makes runs alike: the verifier off,
+        and the query front's limits of handshakes from one source and connections of one
+        identity raised to its limits of all handshakes and connections.
         """
         leaves: Settings = {
             ("data",): str(places.data),
@@ -74,6 +82,8 @@ class ServerConfig:
         }
         leaves |= settings
         leaves.setdefault(("ingest", "worker", "rules"), [])
+        for key, value in ServerConfig.STEADY.items():
+            leaves.setdefault(key, value)
         table: Table = {}
         for key, value in leaves.items():
             place = table
@@ -81,6 +91,13 @@ class ServerConfig:
                 place = place.setdefault(part, {})
             place[key[-1]] = value
         return table
+
+    @classmethod
+    def steadied(cls, table: Table) -> dict[str, Any]:
+        """Returns the value `table` gives each key of `STEADY`, by its dotted name."""
+        leaves: Settings = {}
+        cls.flatten((), table, leaves)
+        return {cls.dotted(key): leaves[key] for key in cls.STEADY}
 
     @staticmethod
     def render(table: Table) -> str:

@@ -7,8 +7,9 @@ business. It is a `uv` project; every command below runs from the
 repository's root.
 
 So far `run` starts the server in the cgroup with the scenario's
-configuration, registers a topic and two identities, stops the server and
-removes the data directory. It runs no workload yet.
+configuration, registers a topic and two identities, backfills the corpus
+through the collector, records markers and samples until the run stops,
+stops the server and removes the data directory. It writes no report yet.
 
 ## Commands
 
@@ -39,7 +40,8 @@ mkdir /sys/fs/cgroup/perf
 echo "+cpu +memory +io" > /sys/fs/cgroup/cgroup.subtree_control
 ```
 
-Run the smoke scenario:
+Run the smoke scenario, which backfills the corpus and stops once it is
+indexed:
 
 ```sh
 mkdir -p perf/runs
@@ -85,7 +87,7 @@ TAIPE_PERF_CGROUP=/sys/fs/cgroup/perf TAIPE_PERF_BINARIES=$PWD/target/profiling 
 | 1 | the perf harness failed |
 | 2 | a usage error: the command line or the scenario is wrong, the server refuses the configuration it renders, or the run directory exists |
 | 3 | an environment the perf harness cannot use: a binary that does not run, a cgroup or a corpus it cannot use |
-| 4 | an invalid run: the server failed to start, register or stop |
+| 4 | an invalid run: the server failed to start, register or stop, the collector failed, or the run made no progress |
 | 5 | a run stopped early by SIGINT, SIGTERM or SIGHUP |
 
 ## Scenario
@@ -103,8 +105,15 @@ config."query.worker.lanes" = 2     # any key of the server's configuration
 [corpus]
 path = "../corpora/smoke"           # made by `taipe-bench corpus`
 
+[[task]]
+name = "backfill"                   # the task's own name, not ingest or index
+kind = "collector"
+start = "run"                       # or { elapsed = "30s" }
+
 [run]
 data = "/var/tmp"                   # required: where, on the disk to measure, the data directory is made
+stop_after = "index"                # or "ingest", or a task's name
+no_progress = "2m"                  # the default
 ```
 
 `server.resources` is rendered as the configuration's `resources`, with each
@@ -114,6 +123,30 @@ data = "/var/tmp"                   # required: where, on the disk to measure, t
 "require"` itself, and refuses a scenario that sets one of them or a table
 holding one, such as an empty `starter`; `ingest.worker.rules` is `[]` unless
 the scenario sets it.
+
+So that runs behave alike, the perf harness also renders, unless the
+scenario sets them, `verifier.enabled = false`, and the query front's
+`accepting.max_handshakes_per_source` and `max_connections_per_identity`
+raised to its limits of all handshakes and all connections, 128 each. The
+collector rescans its root every second, so that write-once files, sent once
+two scans agree, do not hold up the backfill. The manifest's `steadied`
+says what each of these was.
+
+A task starts at the run's start (`"run"`), once ingest or indexing is
+complete (`{ after = "ingest" }`, `{ after = "index" }`), once the server has
+stored that many line bytes (`{ ingested = "100MB" }`), or that long after
+the run's start (`{ elapsed = "30s" }`; durations as the server writes them:
+`250ms`, `30s`, `2m`, `1h`). The one kind of task so far is `collector`: it
+runs the collector on the corpus, as the identity `collector`, and ends once
+ingest is complete. A run has one at most, and it starts at the run's start
+or after a set time.
+
+Ingest is complete once the ingest worker's `taipe_ingest_entries_total`
+reaches the entries the corpus's manifest expects, and indexing once the
+indexer's `taipe_index_entries_total` does. The run stops at `stop_after`;
+without it, once every task has ended. A run whose two counters do not move
+for `no_progress`, once its collector has started, is stopped in order and
+ends invalid.
 
 ## A run
 
@@ -133,22 +166,38 @@ the scenario sets it.
    starter makes its own cgroups inside.
 5. Creates the topic `perf`, and issues the identity `collector`, which
    writes it, and `driver`, which reads and searches it.
-6. Stops the server by SIGTERM and prints what its `data` takes on disk.
-7. Removes the cgroup's children, and the data directory unless kept.
+6. Samples the run every second, starts and ends the tasks as their starts
+   say, in their own cgroups, and records a marker at each task's start and
+   end and at ingest and index complete, until the run stops.
+7. Stops the tasks still running, stops the server by SIGTERM, samples the
+   data directory and its databases' tables once more, and prints what its
+   `data` takes on disk.
+8. Removes the cgroup's children, and the data directory unless kept.
 
 The first SIGINT, SIGTERM or SIGHUP stops the run in order, unless it was
 ignored as the command started, as under `nohup`. One that arrives before
 the configuration has been checked (step 3) leaves nothing behind. One that
 arrives after that, until the disk use is measured after the stop, has the
-server stopped as in step 6, waited for if its stop has begun, and the run
-ends `stopped_early`. One that arrives later leaves the run `completed`.
-Later signals are ignored.
+run stopped as in step 7, after a marker if it comes during step 6, and the
+run ends `stopped_early`. One that arrives later leaves the run as it ends.
+A second signal stops the run at once: the processes in the cgroup's
+children are killed, nothing more is measured, and the run ends
+`stopped_early` with `at_once`. Later signals are ignored.
 
 ## Run directory
 
+Each series is a file of JSON lines, each line written whole as it is
+recorded, so that a run stopped at once or cut off keeps what it recorded.
+A sample and a scrape are taken every second, a tick, and at each marker;
+the counters at a marker are those its tick's scrape read.
+
 | File | Holds |
 |---|---|
-| `manifest.json` | the scenario, the rendered configuration, each binary's path and SHA-256, the machine (architecture, CPU model, cores, memory, kernel), the data directory's path, filesystem and device, the corpus by the SHA-256 its manifest gives, the cgroup, and whether the run was profiled |
+| `manifest.json` | the scenario, the rendered configuration, what was rendered so that runs behave alike (`steadied`), each binary's path and SHA-256, the machine (architecture, CPU model, cores, memory, kernel), the data directory's path, filesystem and device, the corpus by the SHA-256 its manifest gives, the cgroup, and whether the run was profiled |
 | `server.toml` | the server's configuration |
 | `server.jsonl` | the server's reports, a JSON object a line; a line it wrote that is not one is kept as `{"text": ...}` |
-| `state.json` | `state`: `running`, `completed`, `stopped_early` or `failed`, with `error` for the last. The perf harness holds an `flock` on the run directory until it has written its last state: a run that says `running`, or has no `state.json`, while no perf harness holds that lock was cut off. |
+| `collector.toml`, `collector.jsonl` | the collector's configuration and its reports, as the server's |
+| `markers.jsonl` | a marker a line: `seq`, `marker` (`task-start`, `task-end`, `ingest-complete`, `index-complete`, `interrupt`, `no-progress`), its `task`, its `tick`, `time` in seconds since the run began, `wall` time, and whether the server's peak memory was reset there (`peak_reset`) |
+| `samples.jsonl` | a sample a tick: `tick`, `time`, `wall`, the `tasks` running; for the server's cgroup, CPU time and throttling (`cpu.stat`), anonymous and kernel memory, file cache, current memory and the peak since the last marker, memory events, pressure stall totals and bytes read and written per device (`io.stat`); for each of its processes' cgroups, and the starter's, and in `clients` the collector's and the driver's, CPU time, anonymous and kernel memory, memory events and pressure stall totals; and the size of each file of the data directory's trees `logs`, `indexes` and `control`. A last line, `after_stop`, has the sizes after the server stopped and each database's tables by SQLite's `dbstat` |
+| `metrics.jsonl` | a scrape of the metrics socket a tick: `tick`, `time`, `wall`, `tasks`, and `metrics`, each metric's series as their labels and value, or `error` when the scrape failed |
+| `state.json` | `state`: `running`, `completed`, `stopped_early` or `failed`, with `error` for the last and `at_once` for a run stopped at once, and `marker`, the last marker recorded. The perf harness holds an `flock` on the run directory until it has written its last state: a run that says `running`, or has no `state.json`, while no perf harness holds that lock was cut off. |

@@ -2,6 +2,7 @@ import argparse
 import os
 from pathlib import Path
 
+from taipe_perf.clock import SystemClock
 from taipe_perf.exit import Exit, Failure, Interrupted
 from taipe_perf.run import Given, Run
 from taipe_perf.rundir import State
@@ -66,17 +67,18 @@ def run(given: Given) -> int:
         return Exit.STOPPED
     try:
         try:
-            state, used = prepared.carry_out()
+            ended = prepared.carry_out(SystemClock())
         except Failure as error:
             prepared.run_dir.write_state(State.FAILED, error=str(error))
             Run.say(str(error))
             return error.exit
-        prepared.run_dir.write_state(state)
+        prepared.run_dir.write_state(ended.state, **({"at_once": True} if ended.at_once else {}))
     finally:
         prepared.run_dir.release()
-    Run.say(f"the server's data took {used} bytes on disk")
-    if state is State.STOPPED_EARLY:
-        Run.say("stopped early")
+    if ended.used is not None:
+        Run.say(f"the server's data took {ended.used} bytes on disk")
+    if ended.state is State.STOPPED_EARLY:
+        Run.say("stopped at once" if ended.at_once else "stopped early")
         return Exit.STOPPED
     Run.say(f"completed: {prepared.run_dir.path}")
     return Exit.VALID

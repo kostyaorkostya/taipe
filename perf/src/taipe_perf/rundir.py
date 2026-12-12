@@ -20,21 +20,45 @@ class State(StrEnum):
     CUT_OFF = "cut_off"
 
 
-@dataclass(frozen=True)
+class Series:
+    """A file of JSON lines a run appends to as it goes. Each line is written whole as it is
+    recorded, unbuffered, so that the file holds every line recorded however the perf harness
+    ends."""
+
+    def __init__(self, path: Path) -> None:
+        self.fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_CLOEXEC, 0o644)
+
+    def append(self, record: dict[str, Any]) -> None:
+        line = (json.dumps(record, separators=(",", ":")) + "\n").encode()
+        while line:
+            line = line[os.write(self.fd, line) :]
+
+    def close(self) -> None:
+        os.close(self.fd)
+
+
+@dataclass
 class RunDirectory:
     """The directory a run writes what it records into.
 
     The perf harness holds a lock on it while the run goes on, which the kernel drops when the
     perf harness ends however it ends, so that a reader tells a run cut off from one running.
+    `marker` is the last marker recorded, which the state names.
     """
 
     path: Path
     held: int
+    marker: dict[str, Any] | None = None
 
     MANIFEST = "manifest.json"
     STATE = "state.json"
     CONFIG = "server.toml"
     SERVER_REPORTS = "server.jsonl"
+    COLLECTOR_CONFIG = "collector.toml"
+    COLLECTOR_REPORTS = "collector.jsonl"
+    MARKERS = "markers.jsonl"
+    SAMPLES = "samples.jsonl"
+    METRICS = "metrics.jsonl"
 
     @classmethod
     def make(cls, path: Path) -> Self:
@@ -107,4 +131,7 @@ class RunDirectory:
         partial.replace(self.file(name))
 
     def write_state(self, state: State, **details: Any) -> None:
-        self.write_json(self.STATE, {"state": state.value, **details})
+        self.write_json(self.STATE, {"state": state.value, "marker": self.marker, **details})
+
+    def series(self, name: str) -> Series:
+        return Series(self.file(name))

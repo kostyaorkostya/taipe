@@ -6,7 +6,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
-from support import Fifos, Harness, corpus, fake_cgroup, fake_server, script
+from support import Fifos, Harness, corpus, fake_cgroup, fake_collector, fake_server, script
 
 from taipe_perf.cgroup import Cgroup
 from taipe_perf.cli import main
@@ -27,16 +27,19 @@ def scratch() -> Iterator[Path]:
         Harness.kill_all()
 
 
-def given(scratch: Path, cgroup: Path) -> dict[str, Path]:
+BACKFILL = '[[task]]\nname = "backfill"\nkind = "collector"\nstart = "run"\n'
+
+
+def given(scratch: Path, cgroup: Path, tasks: str = "", run: str = "") -> dict[str, Path]:
     corpus(scratch / "corpus")
     scenario = scratch / "scenario.toml"
-    scenario.write_text(f'[corpus]\npath = "corpus"\n[run]\ndata = "{scratch}"\n')
+    scenario.write_text(f'[corpus]\npath = "corpus"\n{tasks}[run]\ndata = "{scratch}"\n{run}')
     server = fake_server(scratch / "taipe-server")
     return {
         "scenario": scenario,
         "cgroup": cgroup,
         "server": server,
-        "collector": server,
+        "collector": fake_collector(scratch / "taipe-collector"),
         "bench": server,
     }
 
@@ -185,7 +188,11 @@ def test_a_server_that_stops_with_a_failure_ends_the_run_invalid(
     harness = Harness(scratch, given(scratch, cgroup), env={"FAKE_STOP_EXIT": "3"})
     code, said = harness.finish()
     assert code == Exit.INVALID, said
-    assert harness.state() == {"state": "failed", "error": "the server stopped with 3"}
+    assert harness.state() == {
+        "state": "failed",
+        "marker": None,
+        "error": "the server stopped with 3",
+    }
     assert not data_directories(scratch)
 
 
@@ -225,7 +232,7 @@ def test_a_run_whose_output_is_gone_ends_as_it_did_all_the_same(
         harness.process.send_signal(signal.SIGHUP)
     code, _ = harness.finish()
     assert code == (Exit.STOPPED if interrupt else Exit.VALID), harness.state()
-    assert harness.state() == {"state": state}
+    assert harness.state() == {"state": state, "marker": None}
     assert not data_directories(scratch)
 
 
@@ -246,4 +253,59 @@ def test_a_hangup_ignored_as_the_run_starts_stays_ignored(
         fifos.go(step)
     code, said = harness.finish()
     assert code == Exit.VALID, said
-    assert harness.state() == {"state": "completed"}
+    assert harness.state() == {"state": "completed", "marker": None}
+
+
+def series(harness: Harness, name: str) -> list[dict]:
+    return [json.loads(line) for line in (harness.run_dir / name).read_text().splitlines()]
+
+
+@needs_cgroup
+def test_a_second_interrupt_kills_the_run_at_once_and_measures_nothing_more(
+    scratch: Path, cgroup: Path, hold: Callable[..., Fifos]
+) -> None:
+    fifos = hold("collect", "stop")
+    harness = Harness(
+        scratch, given(scratch, cgroup, BACKFILL), env={"FAKE_FIFOS": str(fifos.directory)}
+    )
+    fifos.reached("collect")
+    harness.process.send_signal(signal.SIGINT)
+    fifos.reached("stop")
+    harness.process.send_signal(signal.SIGTERM)
+    code, said = harness.finish()
+    assert code == Exit.STOPPED, said
+    assert "stopped at once" in said
+    state = harness.state()
+    assert (state["state"], state["at_once"]) == ("stopped_early", True)
+    assert [m["marker"] for m in series(harness, "markers.jsonl")] == [
+        "task-start",
+        "interrupt",
+        "task-end",
+    ]
+    assert state["marker"] == series(harness, "markers.jsonl")[-1]
+    assert {"text": "stopped cleanly"} not in server_said(harness)
+    assert not [s for s in series(harness, "samples.jsonl") if s.get("after_stop")]
+    assert "the server's data took" not in said
+    assert not data_directories(scratch)
+
+
+@needs_cgroup
+def test_a_run_that_makes_no_progress_is_stopped_in_order_and_ends_invalid(
+    scratch: Path, cgroup: Path
+) -> None:
+    harness = Harness(scratch, given(scratch, cgroup, BACKFILL, 'no_progress = "1s"\n'))
+    code, said = harness.finish()
+    assert code == Exit.INVALID, said
+    state = harness.state()
+    assert state["state"] == "failed"
+    assert state["error"] == "no progress toward ingest complete in 1 s"
+    assert [m["marker"] for m in series(harness, "markers.jsonl")] == [
+        "task-start",
+        "no-progress",
+        "task-end",
+    ]
+    assert {"text": "stopped cleanly"} in server_said(harness)
+    collector = [r["fields"]["message"] for r in series(harness, "collector.jsonl")]
+    assert collector == ["connected", "stopping"]
+    assert [s for s in series(harness, "samples.jsonl") if s.get("after_stop")]
+    assert not data_directories(scratch)

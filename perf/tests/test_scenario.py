@@ -3,7 +3,8 @@ from pathlib import Path
 import pytest
 
 from taipe_perf.exit import UsageError
-from taipe_perf.scenario import Scenario, size
+from taipe_perf.scenario import Scenario, duration, size
+from taipe_perf.tasks import After, AtRun, Completion, Elapsed, Ingested, Kind, Task
 
 
 def write(tmp_path: Path, text: str) -> Path:
@@ -65,7 +66,7 @@ def test_a_scenario_that_names_no_place_for_the_data_is_refused(tmp_path: Path) 
         ('[corpus]\npath = "c"\n[tasks]\n', "unknown key tasks"),
         ('[corpus]\npath = "c"\nqueries = "q"\n', "unknown key corpus.queries"),
         ('[corpus]\npath = "c"\n[server]\nconfi = {}\n', "unknown key server.confi"),
-        ('[corpus]\npath = "c"\n[run]\nstop_after = "index"\n', "unknown key run.stop_after"),
+        ('[corpus]\npath = "c"\n[run]\ndata = "/d"\nstop = "index"\n', "unknown key run.stop"),
         ("[corpus]\n", "corpus.path is required"),
         ("[corpus]\npath = 1\n", "corpus.path is a non-empty string"),
         ('corpus = "c"\n', "corpus is a table"),
@@ -160,3 +161,101 @@ def test_a_size_is_read_in_bytes(value: object, bytes_: int) -> None:
 def test_a_size_that_names_no_bytes_is_refused(value: object) -> None:
     with pytest.raises(UsageError, match="k is a size above zero"):
         size(value, "k")
+
+
+def test_a_scenario_reads_its_tasks_and_when_the_run_stops(tmp_path: Path) -> None:
+    text = """
+[corpus]
+path = "c"
+
+[[task]]
+name = "backfill"
+kind = "collector"
+start = { elapsed = "30s" }
+
+[run]
+data = "/d"
+stop_after = "index"
+no_progress = "90s"
+"""
+    scenario = Scenario.load(write(tmp_path, text))
+    assert scenario.tasks == (Task("backfill", Kind.COLLECTOR, Elapsed(30.0)),)
+    assert scenario.stop_after == "index"
+    assert scenario.no_progress == 90.0
+    assert Scenario.load(write(tmp_path, text.replace('"index"', '"backfill"'))).stop_after == (
+        "backfill"
+    )
+
+
+def test_a_scenario_without_tasks_runs_none_and_stops_once_they_end(tmp_path: Path) -> None:
+    scenario = Scenario.load(write(tmp_path, '[corpus]\npath = "c"\n[run]\ndata = "/d"\n'))
+    assert scenario.tasks == ()
+    assert scenario.stop_after is None
+    assert scenario.no_progress == Scenario.NO_PROGRESS
+
+
+@pytest.mark.parametrize(
+    ("start", "trigger"),
+    [
+        ("run", AtRun()),
+        ({"after": "ingest"}, After(Completion.INGEST)),
+        ({"after": "index"}, After(Completion.INDEX)),
+        ({"ingested": "100MB"}, Ingested(100_000_000)),
+        ({"elapsed": "1.5m"}, Elapsed(90.0)),
+    ],
+)
+def test_a_tasks_start_is_read_as_its_trigger(start: object, trigger: object) -> None:
+    assert Scenario.trigger(start, "t") == trigger
+
+
+TASKED = '[corpus]\npath = "c"\n[run]\ndata = "/d"\n'
+COLLECTS = '[[task]]\nname = "a"\nkind = "collector"\n'
+
+
+@pytest.mark.parametrize(
+    ("tasks", "error"),
+    [
+        ("[task]\n", "task is an array of tables"),
+        (COLLECTS + 'start = "run"\nwhen = 1\n', "unknown key task.when"),
+        ('[[task]]\nkind = "collector"\nstart = "run"\n', "task.name is a non-empty string"),
+        ('[[task]]\nname = "a"\nkind = "queries"\nstart = "run"\n', "kind is one of collector"),
+        (COLLECTS + 'start = "now"\n', 'start is "run"'),
+        (COLLECTS + 'start = { after = "search" }\n', 'start is "run"'),
+        (COLLECTS + 'start = { elapsed = "1s", after = "index" }\n', 'start is "run"'),
+        (COLLECTS + 'start = { elapsed = "soon" }\n', "start.elapsed is a duration above zero"),
+        (COLLECTS + 'start = { ingested = "lots" }\n', "start.ingested is a size above zero"),
+        (COLLECTS + 'start = { after = "ingest" }\n', "starts at the run's start or after a set"),
+        (COLLECTS + 'start = { ingested = "1MB" }\n', "starts at the run's start or after a set"),
+        (
+            COLLECTS + 'start = "run"\n[[task]]\nname = "b"\nkind = "collector"\nstart = "run"\n',
+            "one collector task at most",
+        ),
+        (COLLECTS + 'start = "run"\n' + COLLECTS + 'start = "run"\n', "a task's name is its own"),
+        ('[[task]]\nname = "index"\nkind = "collector"\nstart = "run"\n', "not ingest or index"),
+    ],
+)
+def test_a_task_that_is_wrong_is_refused_saying_why(tmp_path: Path, tasks: str, error: str) -> None:
+    with pytest.raises(UsageError, match=error):
+        Scenario.load(write(tmp_path, TASKED + tasks))
+
+
+@pytest.mark.parametrize(
+    ("run", "error"),
+    [
+        ('stop_after = "search"', "run.stop_after is ingest, index or a task's name"),
+        ('stop_after = "index"', "needs a collector task"),
+        ("stop_after = 1", "run.stop_after is a non-empty string"),
+        ('no_progress = "0s"', "run.no_progress is a duration above zero"),
+        ("no_progress = 30", "run.no_progress is a duration above zero"),
+    ],
+)
+def test_when_a_run_stops_is_refused_when_wrong(tmp_path: Path, run: str, error: str) -> None:
+    with pytest.raises(UsageError, match=error):
+        Scenario.load(write(tmp_path, TASKED + run + "\n"))
+
+
+@pytest.mark.parametrize(
+    ("value", "seconds"), [("250ms", 0.25), ("30s", 30.0), ("2m", 120.0), ("1h", 3600.0)]
+)
+def test_a_duration_is_read_in_seconds(value: str, seconds: float) -> None:
+    assert duration(value, "d") == seconds

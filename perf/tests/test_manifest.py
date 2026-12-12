@@ -94,9 +94,11 @@ def test_a_path_lies_on_its_deepest_mount() -> None:
 def test_a_run_directory_is_made_once_and_written_whole(tmp_path: Path) -> None:
     run_dir = RunDirectory.make(tmp_path / "run")
     run_dir.write_state(State.RUNNING)
+    run_dir.marker = {"seq": 0, "marker": "interrupt"}
     run_dir.write_state(State.FAILED, error="why")
     assert json.loads(run_dir.file("state.json").read_text()) == {
         "state": "failed",
+        "marker": {"seq": 0, "marker": "interrupt"},
         "error": "why",
     }
     assert sorted(path.name for path in run_dir.path.iterdir()) == ["state.json"]
@@ -138,6 +140,12 @@ def test_the_manifest_records_what_the_run_was_given_and_where_it_ran(tmp_path: 
             },
         },
         "config": config,
+        "steadied": {
+            "verifier.enabled": False,
+            "query.front.accepting.max_handshakes_per_source": 128,
+            "query.front.max_connections_per_identity": 128,
+            "collector.rescan": "1s",
+        },
         "binaries": {
             "taipe-server": {
                 "path": str(tools[0]),
@@ -217,4 +225,4 @@ def test_a_run_that_ends_while_its_state_is_read_reads_as_it_ended(
         return False
 
     monkeypatch.setattr(RunDirectory, "held_by_a_run", staticmethod(ends_first))
-    assert RunDirectory.state_of(run_dir.path) == {"state": "completed"}
+    assert RunDirectory.state_of(run_dir.path) == {"state": "completed", "marker": None}

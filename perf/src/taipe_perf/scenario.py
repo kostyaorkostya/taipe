@@ -7,6 +7,7 @@ from typing import Any, Self
 
 from taipe_perf.config import ServerConfig, Settings, Table
 from taipe_perf.exit import UsageError
+from taipe_perf.tasks import After, AtRun, Completion, Elapsed, Ingested, Kind, Task, Trigger
 
 
 @dataclass(frozen=True)
@@ -19,11 +20,16 @@ class Scenario:
     settings: Settings
     corpus: Path
     data: Path
+    tasks: tuple[Task, ...]
+    stop_after: str | None
+    no_progress: float
 
-    SECTIONS = frozenset({"server", "corpus", "run"})
+    SECTIONS = frozenset({"server", "corpus", "task", "run"})
     SERVER = frozenset({"resources", "config"})
     CORPUS = frozenset({"path"})
-    RUN = frozenset({"data"})
+    TASK = frozenset({"name", "kind", "start"})
+    RUN = frozenset({"data", "stop_after", "no_progress"})
+    NO_PROGRESS = 120.0
 
     @classmethod
     def load(cls, path: Path) -> Self:
@@ -66,6 +72,17 @@ class Scenario:
             raise UsageError(
                 "run.data is required: the place, on the disk to measure, to make the data directory in"
             )
+        tasks = cls.tasks_of(table.get("task", []))
+        stop_after = run.get("stop_after")
+        if stop_after is not None:
+            stop_after = cls.string(stop_after, "run.stop_after")
+            if stop_after not in {*Completion, *(task.name for task in tasks)}:
+                raise UsageError(
+                    f"run.stop_after is ingest, index or a task's name, not {stop_after!r}"
+                )
+            if stop_after in Completion and not any(t.kind is Kind.COLLECTOR for t in tasks):
+                raise UsageError(f"run.stop_after = {stop_after!r} needs a collector task")
+        no_progress = run.get("no_progress")
         return cls(
             path=path,
             sha256=sha256,
@@ -73,6 +90,59 @@ class Scenario:
             settings=settings,
             corpus=corpus_path,
             data=cls.beside(path, cls.string(run["data"], "run.data")),
+            tasks=tasks,
+            stop_after=stop_after,
+            no_progress=cls.NO_PROGRESS
+            if no_progress is None
+            else duration(no_progress, "run.no_progress"),
+        )
+
+    @classmethod
+    def tasks_of(cls, value: Any) -> tuple[Task, ...]:
+        if not isinstance(value, list) or not all(isinstance(task, dict) for task in value):
+            raise UsageError("task is an array of tables")
+        tasks: list[Task] = []
+        for table in value:
+            cls.known(table, cls.TASK, "task.")
+            name = cls.string(table.get("name"), "task.name")
+            if name in Completion or name in (task.name for task in tasks):
+                raise UsageError(f"task {name!r}: a task's name is its own, not ingest or index")
+            try:
+                kind = Kind(table.get("kind"))
+            except ValueError:
+                raise UsageError(
+                    f"task {name!r}: kind is one of {', '.join(Kind)}, not {table.get('kind')!r}"
+                ) from None
+            start = cls.trigger(table.get("start"), name)
+            if kind is Kind.COLLECTOR:
+                if not isinstance(start, AtRun | Elapsed):
+                    raise UsageError(
+                        f"task {name!r}: a collector task starts at the run's start or after a "
+                        "set time"
+                    )
+                if any(task.kind is Kind.COLLECTOR for task in tasks):
+                    raise UsageError(f"task {name!r}: a run has one collector task at most")
+            tasks.append(Task(name, kind, start))
+        return tuple(tasks)
+
+    @staticmethod
+    def trigger(value: Any, task: str) -> Trigger:
+        """Returns the start a task's `start` names: `"run"`, `{ after = "ingest" }` or
+        `"index"`, `{ ingested = <size> }`, or `{ elapsed = <duration> }`."""
+        if value == "run":
+            return AtRun()
+        if isinstance(value, dict) and len(value) == 1:
+            [(name, given)] = value.items()
+            key = f"task {task!r}: start.{name}"
+            if name == "after" and given in Completion:
+                return After(Completion(given))
+            if name == "ingested":
+                return Ingested(size(given, key))
+            if name == "elapsed":
+                return Elapsed(duration(given, key))
+        raise UsageError(
+            f'task {task!r}: start is "run", {{ after = "ingest" }}, {{ after = "index" }}, '
+            "{ ingested = <size> } or { elapsed = <duration> }"
         )
 
     def to_json(self) -> dict[str, Any]:
@@ -147,3 +217,17 @@ def size(value: Any, key: str) -> int:
         f"{key} is a size above zero: bytes, or a number with one of the units "
         + ", ".join(unit for unit in UNITS if unit)
     )
+
+
+DURATION_UNITS = {"ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0}
+DURATION = re.compile(r"(\d+(?:\.\d+)?)(ms|s|m|h)")
+
+
+def duration(value: Any, key: str) -> float:
+    """Returns the seconds a duration names, written as the server's are: `30s`, `250ms`, `2m`,
+    `1h`."""
+    if isinstance(value, str) and (match := DURATION.fullmatch(value.strip())):
+        number, unit = match.groups()
+        if (seconds := float(number) * DURATION_UNITS[unit]) > 0:
+            return seconds
+    raise UsageError(f"{key} is a duration above zero, such as 30s, 250ms, 2m or 1h")

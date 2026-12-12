@@ -1,15 +1,49 @@
+import contextlib
 import errno
 import json
 import os
 import select
 import signal
+import socket
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import ClassVar
 
 WITHIN = 240
 OUTPUT = 64 << 10
+
+
+class MetricsPeer:
+    """A metrics socket that answers each connection it is told to answer with the bytes given,
+    and records what each asked."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.listener.bind(str(path))
+        self.listener.listen(4)
+        self.answering: list[threading.Thread] = []
+        self.asked: list[bytes] = []
+
+    def answer(self, answer: bytes) -> None:
+        def once() -> None:
+            peer, _ = self.listener.accept()
+            with peer, contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                self.asked.append(peer.recv(4096))
+                peer.sendall(answer)
+
+        self.answering.append(threading.Thread(target=once, daemon=True))
+        self.answering[-1].start()
+
+    def close(self) -> None:
+        """Waits for every answer it was told to give, then stops listening."""
+        for thread in self.answering:
+            thread.join(WITHIN)
+            assert not thread.is_alive(), "a connection the peer was to answer never came"
+        self.listener.close()
+        self.path.unlink(missing_ok=True)
 
 
 def script(path: Path, body: str) -> Path:
@@ -78,7 +112,8 @@ elif command == "run":
         sys.exit(int(os.environ.get("FAKE_STOP_EXIT", "0")))
 
     signal.signal(signal.SIGTERM, signal.SIG_IGN if os.environ.get("FAKE_STOP_EXIT") == "never" else stop)
-    print(json.dumps({"fields": {"message": "starting"}}), file=sys.stderr, flush=True)
+    starting = {"message": "starting", "ingest": "127.0.0.1:1", "query": "127.0.0.1:2"}
+    print(json.dumps({"fields": starting}), file=sys.stderr, flush=True)
     while True:
         signal.pause()
 """
@@ -90,6 +125,38 @@ def fake_server(path: Path) -> Path:
     exits on SIGTERM with the status in `FAKE_STOP_EXIT`, or never for `never`. It holds at each
     step a `Fifos` names."""
     path.write_text(f"#!{sys.executable}\n{FAKE_SERVER}")
+    path.chmod(0o755)
+    return path
+
+
+FAKE_COLLECTOR = """\
+import json, os, signal, sys
+
+if sys.argv[1] == "--help":
+    sys.exit(0)
+signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGTERM,))
+fifos = os.environ.get("FAKE_FIFOS")
+if fifos:
+    with open(f"{fifos}/pids", "a") as pids:
+        pids.write(f"{os.getpid()}\\n")
+print(json.dumps({"fields": {"message": "connected"}}), file=sys.stderr, flush=True)
+if fifos and os.path.exists(f"{fifos}/collect.reached"):
+    with open(f"{fifos}/collect.reached", "w") as reached:
+        reached.write(str(os.getpid()))
+if "FAKE_COLLECTOR_EXIT" in os.environ:
+    sys.exit(int(os.environ["FAKE_COLLECTOR_EXIT"]))
+signal.sigwait((signal.SIGTERM,))
+print(json.dumps({"fields": {"message": "stopping"}}), file=sys.stderr, flush=True)
+"""
+
+
+def fake_collector(path: Path) -> Path:
+    """Writes a stand-in for the collector: it answers `--help`, and otherwise reports
+    `connected` and exits with the status in `FAKE_COLLECTOR_EXIT`, or sends nothing until
+    SIGTERM, then reports `stopping` and exits 0. It takes SIGTERM as the collector does, from
+    the mask it is started with, which must block it. With a `Fifos` holding `collect`, it tells
+    it has started there, without holding."""
+    path.write_text(f"#!{sys.executable}\n{FAKE_COLLECTOR}")
     path.chmod(0o755)
     return path
 

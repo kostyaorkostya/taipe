@@ -1,0 +1,221 @@
+import json
+import signal
+import tomllib
+from collections.abc import Callable, Iterator
+from pathlib import Path
+
+import pytest
+from support import corpus, fake_collector
+
+from taipe_perf.cgroup import Cgroup
+from taipe_perf.corpus import Corpus
+from taipe_perf.exit import Interrupted, RunFailed
+from taipe_perf.live import Live
+from taipe_perf.rundir import RunDirectory
+from taipe_perf.scenario import Scenario
+from taipe_perf.tasks import Progress
+
+STARTED = {"fields": {"message": "starting", "ingest": "127.0.0.1:7420"}}
+
+
+class Clock:
+    """Advances only as the run waits; `interrupt_at` makes that wait raise as a stop signal
+    would, and `meanwhile` is what happens while the run waits."""
+
+    def __init__(
+        self, interrupt_at: int | None = None, meanwhile: Callable[[], object] = lambda: None
+    ) -> None:
+        self.now = 100.0
+        self.waits = 0
+        self.interrupt_at = interrupt_at
+        self.meanwhile = meanwhile
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def wall(self) -> float:
+        return 1.8e9 + self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.waits += 1
+        if self.waits == self.interrupt_at:
+            raise Interrupted
+        self.meanwhile()
+        self.now += seconds
+
+
+class Sampler:
+    """Returns the progress it is given for each tick in turn, the last one from then on."""
+
+    def __init__(self, *progress: Progress | None) -> None:
+        self.progress = list(progress)
+        self.taken: list[tuple[int, float, list[str]]] = []
+        self.resets: list[int] = []
+        self.stopped: list[int] = []
+
+    def take(self, tick: int, now: float, tasks: list[str]) -> Progress | None:
+        self.taken.append((tick, now, tasks))
+        return self.progress.pop(0) if len(self.progress) > 1 else self.progress[0]
+
+    def reset_peak(self) -> bool:
+        self.resets.append(self.taken[-1][0])
+        return True
+
+    def after_stop(self, tick: int, now: float) -> None:
+        self.stopped.append(tick)
+
+    def close(self) -> None:
+        pass
+
+
+@pytest.fixture(autouse=True)
+def term_blocked() -> Iterator[None]:
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGTERM,))
+    yield
+    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+
+def live(
+    tmp_path: Path,
+    sampler: Sampler,
+    clock: Clock,
+    run: str = 'stop_after = "index"\nno_progress = "3s"',
+) -> tuple[Live, RunDirectory, list[str]]:
+    table = tomllib.loads(
+        '[corpus]\npath = "c"\n[[task]]\nname = "backfill"\nkind = "collector"\nstart = "run"\n'
+        f'[run]\ndata = "/d"\n{run}\n'
+    )
+    scenario = Scenario.parse(table, tmp_path / "s.toml", "00" * 32)
+    cgroup = tmp_path / "cgroup"
+    (cgroup / Cgroup.COLLECTOR).mkdir(parents=True)
+    (cgroup / Cgroup.COLLECTOR / "cgroup.procs").write_text("")
+    run_dir = RunDirectory.make(tmp_path / "run")
+    said: list[str] = []
+    made = Live(
+        scenario,
+        Corpus.open(corpus(tmp_path / "c")),
+        Cgroup(cgroup),
+        run_dir,
+        sampler,  # type: ignore[arg-type]
+        fake_collector(tmp_path / "taipe-collector"),
+        tmp_path / "collector.credential",
+        clock,
+        said.append,
+    )
+    return made, run_dir, said
+
+
+def lines(path: Path) -> list[dict]:
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def markers(run_dir: Path) -> list[tuple[int, str, str | None, int, float]]:
+    return [
+        (m["seq"], m["marker"], m["task"], m["tick"], m["time"])
+        for m in lines(run_dir / "markers.jsonl")
+    ]
+
+
+def test_a_backfill_is_marked_from_its_start_to_index_complete(tmp_path: Path) -> None:
+    sampler = Sampler(
+        Progress(0, 0, 0), Progress(1, 100, 0), Progress(2, 208, 1), Progress(2, 208, 2)
+    )
+    clock = Clock()
+    run, run_dir, said = live(tmp_path, sampler, clock)
+    run.carry_out(STARTED)
+    assert markers(run_dir.path) == [
+        (0, "task-start", "backfill", 0, 0.0),
+        (1, "ingest-complete", None, 2, 2.0),
+        (2, "task-end", "backfill", 2, 2.0),
+        (3, "index-complete", None, 3, 3.0),
+    ]
+    assert lines(run_dir.path / "markers.jsonl")[1]["wall"] == 1.8e9 + 102.0
+    assert sampler.taken == [
+        (0, 0.0, []),
+        (1, 1.0, ["backfill"]),
+        (2, 2.0, ["backfill"]),
+        (3, 3.0, []),
+    ]
+    assert sampler.resets == [0, 2, 3]
+    state = json.loads((run_dir.path / "state.json").read_text())
+    assert state["state"] == "running"
+    assert state["marker"]["seq"] == 3
+    assert run_dir.marker == lines(run_dir.path / "markers.jsonl")[-1]
+    collector = tomllib.loads((run_dir.path / "collector.toml").read_text())
+    assert collector == {
+        "server": "127.0.0.1:7420",
+        "credential": str(tmp_path / "collector.credential"),
+        "rescan": "1s",
+        "log": {"format": "json"},
+        "root": [
+            {"name": "corpus", "path": str(tmp_path / "c" / "projects"), "harness": "claude-code"}
+        ],
+    }
+    reported = [r["fields"]["message"] for r in lines(run_dir.path / "collector.jsonl")]
+    assert reported == ["connected", "stopping"]
+    assert run.collector is None
+    assert said == [
+        "running the tasks",
+        "started the task backfill",
+        "ended the task backfill",
+    ]
+    run.after_stop()
+    assert sampler.stopped == [4]
+    run.close()
+
+
+def test_a_run_that_makes_no_progress_ends_stalled_and_leaves_its_tasks_to_the_stop(
+    tmp_path: Path,
+) -> None:
+    sampler = Sampler(Progress(0, 0, 0), None, Progress(0, 0, 0))
+    run, run_dir, _ = live(tmp_path, sampler, Clock())
+    with pytest.raises(RunFailed, match="no progress toward ingest complete in 3 s"):
+        run.carry_out(STARTED)
+    assert markers(run_dir.path) == [
+        (0, "task-start", "backfill", 0, 0.0),
+        (1, "no-progress", None, 3, 3.0),
+        (2, "task-end", "backfill", 3, 3.0),
+    ]
+    assert run.collector is not None
+    run.stop_tasks()
+    assert run.collector is None
+    reported = [r["fields"]["message"] for r in lines(run_dir.path / "collector.jsonl")]
+    assert reported == ["connected", "stopping"]
+    run.close()
+
+
+def test_a_run_whose_ingest_completed_without_indexing_names_what_it_waited_on(
+    tmp_path: Path,
+) -> None:
+    sampler = Sampler(Progress(0, 0, 0), Progress(2, 208, 1))
+    run, _, _ = live(tmp_path, sampler, Clock())
+    with pytest.raises(RunFailed, match="no progress toward index complete in 3 s"):
+        run.carry_out(STARTED)
+    run.close()
+
+
+def test_a_collector_that_exits_before_ingest_completes_fails_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_COLLECTOR_EXIT", "3")
+    clock = Clock(meanwhile=lambda: run.collector and run.collector.process.wait(60))
+    run, _, _ = live(tmp_path, Sampler(Progress(0, 0, 0)), clock)
+    with pytest.raises(RunFailed, match="the collector exited with 3 before ingest completed"):
+        run.carry_out(STARTED)
+    run.close()
+
+
+def test_an_interrupt_is_marked_with_the_tasks_it_ends(tmp_path: Path) -> None:
+    sampler = Sampler(Progress(0, 0, 0), Progress(1, 100, 0))
+    run, run_dir, _ = live(tmp_path, sampler, Clock(interrupt_at=2))
+    with pytest.raises(Interrupted):
+        run.carry_out(STARTED)
+    assert markers(run_dir.path) == [
+        (0, "task-start", "backfill", 0, 0.0),
+        (1, "interrupt", None, 2, 1.0),
+        (2, "task-end", "backfill", 2, 1.0),
+    ]
+    assert sampler.taken[-1] == (2, 1.0, ["backfill"])
+    assert run.collector is not None
+    run.stop_tasks()
+    run.close()

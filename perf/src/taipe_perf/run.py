@@ -10,13 +10,28 @@ from typing import Any, Self
 
 from taipe_perf.binaries import Binaries
 from taipe_perf.cgroup import Cgroup
+from taipe_perf.clock import Clock
+from taipe_perf.collector import Collector
 from taipe_perf.config import Places, ServerConfig, Table
 from taipe_perf.corpus import Corpus
-from taipe_perf.exit import Failure, Interrupted, RunFailed, Unusable
+from taipe_perf.exit import Failure, Interrupted, RunFailed, StoppedAtOnce, Unusable
+from taipe_perf.live import Live
 from taipe_perf.machine import Machine, Mount
 from taipe_perf.rundir import RunDirectory, State
+from taipe_perf.sample import Sampler
 from taipe_perf.scenario import Scenario
 from taipe_perf.server import Server
+from taipe_perf.tasks import Kind
+
+
+@dataclass(frozen=True)
+class Ended:
+    """How a run ended, and the bytes the server's data took on disk once it stopped, unless
+    the run was stopped at once, which measures nothing more."""
+
+    state: State
+    used: int | None
+    at_once: bool = False
 
 
 @dataclass(frozen=True)
@@ -128,6 +143,7 @@ class Run:
         return {
             "scenario": self.scenario.to_json(),
             "config": self.config,
+            "steadied": ServerConfig.steadied(self.config) | {"collector.rescan": Collector.RESCAN},
             "binaries": self.binaries.to_json(),
             "machine": machine.to_json(),
             "data": {
@@ -140,16 +156,20 @@ class Run:
             "profiled": False,
         }
 
-    def carry_out(self) -> tuple[State, int]:
-        """Runs the server in its cgroup, registers the topic and identities, stops the server,
-        and removes the cgroup's children, and the data directory unless kept.
+    def carry_out(self, clock: Clock) -> Ended:
+        """Runs the server in its cgroup, registers the topic and identities, runs the tasks,
+        stops the server, and removes the cgroup's children, and the data directory unless kept.
 
-        Returns how the run ended, `State.STOPPED_EARLY` when a stop signal arrived, and the
-        bytes the server's data took on disk; raises `RunFailed` when the server fails to start,
-        register or stop.
+        Returns how the run ended, `State.STOPPED_EARLY` when a stop signal arrived; raises
+        `RunFailed` when the server fails to start, register or stop, or a task fails, or the run
+        makes no progress.
         """
         try:
-            ended = self.serve()
+            ended = self.serve(clock)
+        except StoppedAtOnce:
+            if cleanup := self.clean_up():
+                self.say(str(cleanup))
+            return Ended(State.STOPPED_EARLY, None, at_once=True)
         except BaseException:
             if cleanup := self.clean_up():
                 self.say(str(cleanup))
@@ -170,43 +190,74 @@ class Run:
                 shutil.rmtree(self.data, ignore_errors=True)
         return None
 
-    def serve(self) -> tuple[State, int]:
+    def serve(self, clock: Clock) -> Ended:
+        """Runs the server and the tasks, then stops them in order, as at the end of the run
+        however it ends: after the schedule's end, a stop signal, or a failure."""
         self.run_dir.write_state(State.RUNNING)
+        backfills = any(task.kind is Kind.COLLECTOR for task in self.scenario.tasks)
         self.say(
-            f"expected to write: the server's databases, without entries, under {self.data}"
+            "expected to write: "
+            + (
+                f"the corpus's {self.corpus.entries} entries, from {self.corpus.bytes} bytes of "
+                "files, into the server's databases"
+                if backfills
+                else "the server's databases, without entries"
+            )
+            + f" under {self.data}"
             + ("" if self.keep_data else ", removed after the run")
         )
-        server = Server.start(
-            self.binaries.server.path,
-            self.run_dir.file(RunDirectory.CONFIG),
-            self.cgroup.child(Cgroup.SERVER),
-            self.places.admin,
-            self.run_dir.file(RunDirectory.SERVER_REPORTS),
+        live = Live(
+            self.scenario,
+            self.corpus,
+            self.cgroup,
+            self.run_dir,
+            Sampler(self.cgroup, self.places.data, self.places.metrics, self.run_dir, clock),
+            self.binaries.collector.path,
+            self.credential(self.COLLECTOR),
+            clock,
+            self.say,
         )
-        interrupted = False
-        failure: Failure | None = None
         try:
-            with Interrupted.waiting():
-                server.started()
-                self.register(server)
-        except Interrupted:
-            interrupted = True
-        except Failure as error:
-            failure = error
-        try:
-            code = server.stop()
-        except RunFailed:
-            if failure:
-                raise failure from None
-            raise
+            server = Server.start(
+                self.binaries.server.path,
+                self.run_dir.file(RunDirectory.CONFIG),
+                self.cgroup.child(Cgroup.SERVER),
+                self.places.admin,
+                self.run_dir.file(RunDirectory.SERVER_REPORTS),
+            )
+            failure: Failure | None = None
+            try:
+                with Interrupted.waiting():
+                    started = server.started()
+                    self.register(server)
+                live.carry_out(started)
+            except Interrupted:
+                pass
+            except Failure as error:
+                failure = error
+            with Interrupted.stopping():
+                try:
+                    live.stop_tasks()
+                except Failure as error:
+                    failure = failure or error
+                try:
+                    code = server.stop()
+                except RunFailed:
+                    if failure:
+                        raise failure from None
+                    raise
+                used = None
+                if code == 0:
+                    live.after_stop()
+                    used = self.disk_use(self.places.data)
+                stopped = Interrupted.stopped()
+        finally:
+            live.close()
         if failure:
             raise failure
-        if code != 0:
+        if used is None:
             raise RunFailed(f"the server stopped with {code}")
-        used = self.disk_use(self.places.data)
-        if interrupted or Interrupted.pending():
-            return State.STOPPED_EARLY, used
-        return State.COMPLETED, used
+        return Ended(State.STOPPED_EARLY if stopped else State.COMPLETED, used)
 
     def register(self, server: Server) -> None:
         """Creates the topic, and issues the collector an identity that writes it and the driver

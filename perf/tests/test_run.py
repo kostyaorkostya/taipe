@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import re
+import signal
 import stat
 import subprocess
 import sys
@@ -10,11 +11,12 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
-from support import script
+from support import Fifos, Harness, fake_collector, script
 
 from taipe_perf.cgroup import Cgroup
 from taipe_perf.exit import Exit
 from taipe_perf.machine import Mount
+from taipe_perf.rundir import RunDirectory
 
 CGROUP = os.environ.get("TAIPE_PERF_CGROUP")
 BINARIES = os.environ.get("TAIPE_PERF_BINARIES")
@@ -77,10 +79,12 @@ def run(
     *extra: str,
     server: Path | None = None,
     settings: str = 'resources.memory = "2GiB"',
+    tasks: str = "",
+    stop: str = "",
 ) -> tuple[int, str, Path]:
     scenario = scratch / "scenario.toml"
     scenario.write_text(
-        f'[server]\n{settings}\n[corpus]\npath = "{corpus}"\n[run]\ndata = "{scratch}"\n'
+        f'[server]\n{settings}\n[corpus]\npath = "{corpus}"\n{tasks}[run]\ndata = "{scratch}"\n{stop}'
     )
     run_dir = scratch / "run"
     output = scratch / "output"
@@ -116,6 +120,7 @@ def test_a_run_starts_the_server_in_its_cgroup_and_stops_it_cleanly(
     assert code == Exit.VALID, said
     assert json.loads((run_dir / "state.json").read_text()) == {
         "state": "completed",
+        "marker": None,
     }
     manifest = json.loads((run_dir / "manifest.json").read_text())
     for name in ("taipe-server", "taipe-collector", "taipe-bench"):
@@ -213,3 +218,142 @@ def test_a_setting_the_server_refuses_is_a_usage_error_that_makes_nothing(
     assert not run_dir.exists()
     assert not list(scratch.glob("taipe-perf-*"))
     assert not [name for name in Cgroup.CHILDREN if (cgroup / name).exists()]
+
+
+BACKFILL = '[[task]]\nname = "backfill"\nkind = "collector"\nstart = "run"\n'
+
+
+def series(run_dir: Path, name: str) -> list[dict]:
+    with open(run_dir / name, "rb") as file:
+        return [json.loads(line) for line in file.read(64 << 20).splitlines()]
+
+
+def series_of(scrape: dict, name: str) -> list:
+    return scrape["metrics"][name]
+
+
+def test_a_backfill_is_ingested_and_indexed_and_recorded_throughout(
+    scratch: Path, cgroup: Path, corpus: Path
+) -> None:
+    code, said, run_dir = run(
+        scratch, cgroup, corpus, tasks=BACKFILL, stop='stop_after = "index"\n'
+    )
+    assert code == Exit.VALID, said
+    expected = json.loads((corpus / "manifest.json").read_text())["entries"]
+    markers = series(run_dir, "markers.jsonl")
+    names = [m["marker"] for m in markers]
+    assert names[0] == "task-start"
+    assert sorted(names) == ["index-complete", "ingest-complete", "task-end", "task-start"]
+    assert names.index("ingest-complete") < names.index("task-end")
+    assert names.index("ingest-complete") < names.index("index-complete")
+    at = {m["marker"]: m["tick"] for m in markers}
+    assert at["task-end"] == at["ingest-complete"] <= at["index-complete"]
+    assert [m["seq"] for m in markers] == list(range(4))
+    assert all(m["peak_reset"] for m in markers)
+    state = json.loads((run_dir / "state.json").read_text())
+    assert state == {"state": "completed", "marker": markers[-1]}
+
+    scrapes = {s["tick"]: s for s in series(run_dir, "metrics.jsonl")}
+    at_index = scrapes[at["index-complete"]]
+    assert series_of(at_index, "taipe_ingest_entries_total") == [
+        [{"process": "ingest-worker"}, expected]
+    ]
+    assert series_of(at_index, "taipe_index_entries_total") == [[{"process": "indexer"}, expected]]
+    before = scrapes[at["task-start"]]
+    assert series_of(before, "taipe_ingest_entries_total") == [[{"process": "ingest-worker"}, 0]]
+    at_ingest = scrapes[at["ingest-complete"]]
+    assert series_of(at_ingest, "taipe_ingest_entries_total")[0][1] == expected
+    assert all(
+        series_of(scrapes[tick], "taipe_ingest_entries_total")[0][1] < expected
+        for tick in scrapes
+        if tick < at["ingest-complete"]
+    )
+
+    samples = series(run_dir, "samples.jsonl")
+    during = [s for s in samples if not s.get("after_stop")]
+    assert [s["tick"] for s in during] == sorted(scrapes)
+    assert during[0]["tasks"] == []
+    assert any(s["tasks"] == ["backfill"] for s in during)
+    last = during[-1]
+    assert {"starter", "ingest-worker", "indexer", "query-worker", "metrics"} <= set(
+        last["processes"]
+    )
+    assert [[{"process": "verifier"}, 0]] == [
+        series
+        for series in series_of(at_index, "taipe_starter_process_starts_total")
+        if series[0]["process"] == "verifier"
+    ]
+    assert last["processes"]["ingest-worker"]["cpu"]["usage_usec"] > 0
+    assert last["processes"]["indexer"]["memory"]["anon"] > 0
+    assert last["clients"]["collector"]["cpu"]["usage_usec"] > 0
+    assert last["server"]["memory"]["peak"] > 0
+    assert "nr_throttled" in last["server"]["cpu"]
+    assert last["server"]["io"]
+    assert any(name.endswith("log.db") for name in last["data"]["logs"])
+    [stopped] = [s for s in samples if s.get("after_stop")]
+    [log] = [name for name in stopped["tables"]["logs"]]
+    assert stopped["tables"]["logs"][log]["entries"] > 0
+    assert set(stopped["tables"]) == {"logs", "indexes", "control"}
+
+    manifest = json.loads((run_dir / "manifest.json").read_text())
+    assert manifest["config"]["verifier"]["enabled"] is False
+    assert manifest["steadied"]["collector.rescan"] == "1s"
+    collector = [r.get("fields", {}).get("message") for r in series(run_dir, "collector.jsonl")]
+    assert {"sandboxed", "connected", "stopping"} <= set(collector)
+    assert f"the corpus's {expected} entries" in said
+    assert not list(scratch.glob("taipe-perf-*"))
+
+
+@pytest.fixture
+def fifos(scratch: Path) -> Iterator[Fifos]:
+    made = Fifos(scratch / "fifos", "collect")
+    yield made
+    Harness.kill_all()
+    made.close()
+
+
+def test_an_interrupted_backfill_leaves_a_readable_run_directory(
+    scratch: Path, cgroup: Path, corpus: Path, fifos: Fifos
+) -> None:
+    scenario = scratch / "scenario.toml"
+    scenario.write_text(
+        f'[corpus]\npath = "{corpus}"\n{BACKFILL}[run]\ndata = "{scratch}"\nstop_after = "index"\n'
+    )
+    harness = Harness(
+        scratch,
+        {
+            "scenario": scenario,
+            "cgroup": cgroup,
+            "server": binary("taipe-server"),
+            "collector": fake_collector(scratch / "taipe-collector"),
+            "bench": binary("taipe-bench"),
+        },
+        env={"FAKE_FIFOS": str(fifos.directory)},
+    )
+    fifos.reached("collect")
+    harness.process.send_signal(signal.SIGINT)
+    code, said = harness.finish()
+    assert code == Exit.STOPPED, said
+    run_dir = harness.run_dir
+    markers = series(run_dir, "markers.jsonl")
+    assert [(m["marker"], m["task"]) for m in markers] == [
+        ("task-start", "backfill"),
+        ("interrupt", None),
+        ("task-end", "backfill"),
+    ]
+    assert RunDirectory.state_of(run_dir) == {"state": "stopped_early", "marker": markers[-1]}
+    scrapes = series(run_dir, "metrics.jsonl")
+    assert scrapes[-1]["tick"] == markers[1]["tick"]
+    assert series_of(scrapes[-1], "taipe_ingest_entries_total") == [
+        [{"process": "ingest-worker"}, 0]
+    ]
+    samples = series(run_dir, "samples.jsonl")
+    assert samples[-2]["tick"] == markers[1]["tick"]
+    assert samples[-2]["tasks"] == ["backfill"]
+    assert "ingest-worker" in samples[-2]["processes"]
+    assert samples[-1]["after_stop"] is True
+    assert set(samples[-1]["tables"]) == {"logs", "indexes", "control"}
+    assert messages(run_dir, "stopped")
+    collector = [r["fields"]["message"] for r in series(run_dir, "collector.jsonl")]
+    assert collector == ["connected", "stopping"]
+    assert not list(scratch.glob("taipe-perf-*"))

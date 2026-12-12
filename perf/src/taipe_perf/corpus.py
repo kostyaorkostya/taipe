@@ -12,6 +12,7 @@ class Corpus:
 
     path: Path
     root: Path
+    harness: str
     sha256: str
     bytes: int
     entries: int
@@ -31,6 +32,7 @@ class Corpus:
             return cls(
                 path=path,
                 root=path / table["root"],
+                harness=table["harness"],
                 sha256=table["sha256"],
                 bytes=table["bytes"],
                 entries=table["entries"],
