@@ -123,7 +123,7 @@ table! {
         "Searches, shows and lists the query front read from query CLIs, by method.";
     pub QUERY_REQUESTS_FAILED: counter<(QueryMethod, QueryFailure)>
         "taipe_query_requests_failed_total" ["query-front"]
-        "Searches, shows and lists the query front read that got no answer of the query worker running them, by method and reason: refused as busy, because its identity's or its topic's queue was full or too little of its budget was left at its turn; run past its budget (`deadline`); denied; answered unavailable; or left unanswered, those whose connection ended before their answer included. An answer of the query worker running the request counts as no failure, one refusing it as invalid, not indexed, stale or ambiguous included. A request counts by its own answer even if the query CLI never receives it.";
+        "Searches, shows and lists the query front read that got no answer of the query worker running them, by method and reason: `busy`, refused because the request's identity's or topic's queue was full or too little of its budget, `query.front.search_budget` for a search and `query.front.show_budget` for a show or a list, was left at its turn; `deadline`, run past that budget; `denied`, denied by the ACL server and answered by the query worker under the denial voucher, an `INVALID` answer included; `unavailable`, answered unavailable; or `unanswered`, left unanswered, those whose connection ended before their answer included. An answer of the query worker running the request counts as no failure, one refusing it as invalid, not indexed, stale or ambiguous included. A request counts by its own answer even if the query CLI never receives it.";
     pub QUERY_WAIT_DURATION: histogram(Buckets::micros(4, 24)) "taipe_query_wait_duration_seconds"
         ["query-front"]
         "From the query front queueing a request for the query worker to handing it to the worker, for each request handed over, denials included.";
@@ -160,11 +160,12 @@ impl Label for QueryMethod {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum QueryFailure {
     /// Refused as busy: its identity's or its topic's queue was full, or too
-    /// little of its budget was left at its turn.
+    /// little of its search or show budget was left at its turn.
     Busy,
-    /// Run past its budget.
+    /// Run past its search or show budget.
     Deadline,
-    /// Denied by the ACL server, and answered by the query worker's denial.
+    /// Denied by the ACL server, and answered by the query worker under the
+    /// denial voucher, `DENIED` or `INVALID`.
     Denied,
     /// Answered unavailable.
     Unavailable,

@@ -329,8 +329,9 @@ from the walk back below. The `Plan` counts:
 
 What each implementation feeds:
 
-- Neither feeds a doc past the page's position, and each stops once the
-  page is full and another hit follows, or `RELEVANCE_CAP` docs matched.
+- Neither feeds a doc past the page's position. Under a time order each
+  stops once the page is full and another hit follows; under `Relevance`,
+  once `RELEVANCE_CAP` docs matched or the docs run out.
 - The SQLite search, with terms, feeds only candidates its index proposes,
   so `candidates` counts the candidates it took. In a time order its main
   walk feeds none before the cursor and, with exactly one session kept,
@@ -348,8 +349,9 @@ of a query with terms or excluded terms was checked. The two
 implementations count alike on a first page that keeps no single session,
 without terms or when every doc is a candidate; otherwise only their pages
 must agree. The query worker exports both counts and the hits of the pages
-it returns ([operations.md](../operations.md#list-of-metrics)); no answer
-carries them.
+its searches return to it, before it answers
+([operations.md](../operations.md#list-of-metrics)); no answer carries
+them.
 
 ## Query CLI
 

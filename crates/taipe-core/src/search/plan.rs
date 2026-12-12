@@ -82,7 +82,8 @@ impl<'q> Plan<'q> {
     /// the sessions `index` holds, and opens its cursor with `seal`, which
     /// also seals the page's. `index` must read as of one state for the
     /// whole search. Adds to `counts` each doc fed to it by a search with
-    /// terms and each doc whose text it reads back and matches.
+    /// terms and each doc whose text it reads back to match against the
+    /// terms and excluded terms.
     ///
     /// # Errors
     ///
