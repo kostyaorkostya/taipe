@@ -61,14 +61,13 @@ class Interrupted(Exception):
                 signal.signal(each, signal.SIG_IGN)
             raise cls
 
-        handlers = {
-            signum: signal.signal(signum, interrupt)
-            for signum in cls.SIGNALS
-            if signal.getsignal(signum) is not signal.SIG_IGN
-        }
-        cls.stops = tuple(handlers)
+        cls.stops = tuple(
+            signum for signum in cls.SIGNALS if signal.getsignal(signum) is not signal.SIG_IGN
+        )
         mask = signal.pthread_sigmask(signal.SIG_BLOCK, cls.stops)
+        handlers = {}
         try:
+            handlers = {signum: signal.signal(signum, interrupt) for signum in cls.stops}
             yield
         finally:
             if not cls.pending():

@@ -41,17 +41,17 @@ def parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = parser().parse_args(argv)
-    given = Given(
-        scenario=args.scenario,
-        run_dir=args.run_dir,
-        cgroup=args.cgroup,
-        server=args.server,
-        collector=args.collector,
-        bench=args.bench,
-        keep_data=args.keep_data,
-    )
     with Interrupted.held():
+        args = parser().parse_args(argv)
+        given = Given(
+            scenario=args.scenario,
+            run_dir=args.run_dir,
+            cgroup=args.cgroup,
+            server=args.server,
+            collector=args.collector,
+            bench=args.bench,
+            keep_data=args.keep_data,
+        )
         return run(given)
 
 
