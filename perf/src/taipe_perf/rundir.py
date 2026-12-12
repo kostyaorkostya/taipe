@@ -56,14 +56,23 @@ class RunDirectory:
     @classmethod
     def state_of(cls, path: Path) -> dict[str, Any]:
         """Returns what `state.json` in the run directory at `path` says, with the state
-        `cut_off` when it is missing or says `running` and no perf harness holds the directory."""
-        try:
-            state = json.loads((path / cls.STATE).read_text())
-        except FileNotFoundError:
-            state = {"state": State.RUNNING.value}
+        `cut_off` when it is missing or says `running` and no perf harness holds the directory.
+        The state is read again once the lock is found free, since a run writes its last state
+        before it lets the lock go."""
+        state = cls.written_state(path)
         if state["state"] != State.RUNNING or cls.held_by_a_run(path):
             return state
+        state = cls.written_state(path)
+        if state["state"] != State.RUNNING:
+            return state
         return {**state, "state": State.CUT_OFF.value}
+
+    @classmethod
+    def written_state(cls, path: Path) -> dict[str, Any]:
+        try:
+            return json.loads((path / cls.STATE).read_text())
+        except FileNotFoundError:
+            return {"state": State.RUNNING.value}
 
     @staticmethod
     def held_by_a_run(path: Path) -> bool:

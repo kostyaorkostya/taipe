@@ -203,3 +203,18 @@ def test_disk_use_counts_the_blocks_files_take_not_their_sizes(tmp_path: Path) -
         sparse.truncate(1 << 30)
     used = Run.disk_use(tmp_path / "tree")
     assert 64 << 10 <= used < 1 << 20
+
+
+def test_a_run_that_ends_while_its_state_is_read_reads_as_it_ended(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_dir = RunDirectory.make(tmp_path / "run")
+    run_dir.write_state(State.RUNNING)
+
+    def ends_first(path: Path) -> bool:
+        run_dir.write_state(State.COMPLETED)
+        run_dir.release()
+        return False
+
+    monkeypatch.setattr(RunDirectory, "held_by_a_run", staticmethod(ends_first))
+    assert RunDirectory.state_of(run_dir.path) == {"state": "completed"}
