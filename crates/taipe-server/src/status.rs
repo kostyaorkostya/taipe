@@ -396,14 +396,13 @@ impl ProcessStatus {
             {
                 continue;
             }
-            let labels =
-                Self::labels(labels).ok_or_else(|| format!("a malformed sample: {line}"))?;
-            let value: u64 = value
-                .parse()
-                .map_err(|_| format!("a malformed sample: {line}"))?;
+            let sample = Self::quoted(&line[name.len()..]);
+            let malformed = || format!("a malformed sample of {name}: {sample}");
+            let labels = Self::labels(labels).ok_or_else(malformed)?;
+            let value: u64 = value.parse().map_err(|_| malformed())?;
             let process = labels
                 .get(<taipe_metrics::table::Process as Label>::NAME)
-                .ok_or_else(|| format!("a sample without its process: {line}"))?;
+                .ok_or_else(|| format!("a sample of {name} without its process: {sample}"))?;
             let at = named
                 .iter()
                 .position(|(named, _)| named == process)
@@ -423,7 +422,7 @@ impl ProcessStatus {
             } else {
                 let reason = labels
                     .get(ExitReason::NAME)
-                    .ok_or_else(|| format!("a sample without its reason: {line}"))?;
+                    .ok_or_else(|| format!("a sample of {name} without its reason: {sample}"))?;
                 series.last_exit_failed.insert((*reason).to_owned(), value);
             }
         }
@@ -431,6 +430,20 @@ impl ProcessStatus {
             .into_iter()
             .map(|(name, series)| Self::of(name, &series))
             .collect()
+    }
+
+    /// Returns the start of `text`, a sample the peer sent, short enough to
+    /// quote in an error.
+    fn quoted(text: &str) -> String {
+        const SHOWN: usize = 32;
+        if text.len() <= SHOWN {
+            return text.to_owned();
+        }
+        let mut end = SHOWN;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...", &text[..end])
     }
 
     /// Returns the labels of a sample, from what follows the `{` of its name.
@@ -717,24 +730,33 @@ mod tests {
             bad.extend_from_slice(format!("{sample}\n").as_bytes());
             assert_eq!(
                 ProcessStatus::parse(&bad).unwrap_err(),
-                format!("a malformed sample: {sample}")
+                format!("a malformed sample of {name}: {}", &sample[name.len()..])
             );
         }
-        for (sample, missing) in [
-            (format!("{name} 1"), "process"),
-            (format!("{name}{{}} 1"), "process"),
-            (
-                format!("{}{{process=\"admin\"}} 1", LAST_EXIT_FAILED.name()),
-                "reason",
-            ),
+        for (metric, labels, missing) in [
+            (name, "", "process"),
+            (name, "{}", "process"),
+            (LAST_EXIT_FAILED.name(), "{process=\"admin\"}", "reason"),
         ] {
             let mut bad = answer(&recorded(), "");
-            bad.extend_from_slice(format!("{sample}\n").as_bytes());
+            bad.extend_from_slice(format!("{metric}{labels} 1\n").as_bytes());
             assert_eq!(
                 ProcessStatus::parse(&bad).unwrap_err(),
-                format!("a sample without its {missing}: {sample}")
+                format!("a sample of {metric} without its {missing}: {labels} 1")
             );
         }
+    }
+
+    #[test]
+    fn an_error_quotes_no_more_than_the_start_of_a_sample() {
+        let name = STARTS.name();
+        let mut bad = answer(&recorded(), "");
+        let sample = format!("{{process=\"x{}\"}} x", "é".repeat(4096));
+        bad.extend_from_slice(format!("{name}{sample}\n").as_bytes());
+        assert_eq!(
+            ProcessStatus::parse(&bad).unwrap_err(),
+            format!("a malformed sample of {name}: {}...", &sample[..31])
+        );
     }
 
     /// Serves one connection on a socket in `dir`, reading the request and
