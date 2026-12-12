@@ -49,6 +49,23 @@ def test_a_cgroup_is_checked_for_its_controllers_and_emptiness(tmp_path: Path) -
         Cgroup.given(tmp_path)
 
 
+@pytest.mark.parametrize("attempt", range(5))
+def test_a_process_is_started_once_it_has_entered_its_cgroup(tmp_path: Path, attempt: int) -> None:
+    cgroup = tmp_path / "collector"
+    cgroup.mkdir()
+    process = Cgroup.start(cgroup, ["true"])
+    entered = (cgroup / "cgroup.procs").exists()
+    process.communicate(timeout=60)
+    assert entered
+    assert process.returncode == 0
+
+
+def test_a_process_that_cannot_enter_its_cgroup_is_started_all_the_same(tmp_path: Path) -> None:
+    process = Cgroup.start(tmp_path / "missing", ["true"])
+    process.communicate(timeout=60)
+    assert process.returncode != 0
+
+
 def test_a_corpus_is_read_from_its_manifest(tmp_path: Path) -> None:
     read = Corpus.open(corpus(tmp_path / "c"))
     assert read.root == tmp_path / "c" / "projects"

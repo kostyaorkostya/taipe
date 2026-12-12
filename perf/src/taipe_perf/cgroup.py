@@ -22,7 +22,7 @@ class Cgroup:
     CHILDREN = (SERVER, COLLECTOR, DRIVER)
     DELEGATED = "user.delegate"
     KILL_WAIT = 10.0
-    ENTER = 'echo 0 > "$1/cgroup.procs" && shift && exec "$@"'
+    ENTER = 'echo 0 > "$1/cgroup.procs" && shift && exec "$@" > /dev/null'
 
     @classmethod
     def entering(cls, cgroup: Path, command: list[str | Path]) -> list[str | Path]:
@@ -57,21 +57,27 @@ class Cgroup:
     def start(cls, cgroup: Path, command: list[str | Path]) -> subprocess.Popen[bytes]:
         """Starts `command` in `cgroup` and in a session of its own, its standard error piped,
         without the descriptors or the journal a service manager may have handed the perf
-        harness."""
+        harness. Returns once the process is in `cgroup`, or has ended: `sh` holds its standard
+        output until it execs the command with standard output on `/dev/null`, so that the stop
+        signals stay blocked until killing the cgroup kills the process."""
         environment = {
             name: value
             for name, value in os.environ.items()
             if not name.startswith("LISTEN_") and name != "JOURNAL_STREAM"
         }
         with Interrupted.spawning():
-            return subprocess.Popen(
+            process = subprocess.Popen(
                 cls.entering(cgroup, command),
                 stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 env=environment,
                 start_new_session=True,
             )
+            assert process.stdout is not None
+            with process.stdout:
+                process.stdout.read()
+        return process
 
     def child(self, name: str) -> Path:
         return self.path / name
