@@ -369,11 +369,11 @@ fn the_cells_left_short_are_reported() {
     );
 }
 
-/// Each cell fills to 8 here only after more draws than three quarters of
-/// the attempts the draw has: 50 docs hold the spans of every cell,
-/// and the 1000 two-character docs hold none.
+/// Each seed fills every cell to 8 only after more draws than the 2060 that
+/// an attempt budget cut to `(64 * 8 + 3) * 4` allows: 50 docs hold the
+/// spans of every cell, and the 1000 two-character docs hold no span.
 #[test]
-fn every_cell_fills_where_most_docs_are_too_short_to_draw_from() {
+fn every_cell_fills_where_most_docs_are_too_short_for_a_span() {
     let dir = TempDir::new().unwrap();
     let symbol = |n: u32| char::from_digit(n % 36, 36).unwrap();
     let texts: Vec<String> = (1..=50u64)
@@ -590,8 +590,8 @@ fn the_binary_names_an_index_it_cannot_open() {
 
 fn damaging(index: &Path) -> rusqlite::Connection {
     let damaging = rusqlite::Connection::open(index).unwrap();
-    // A write fails as read-only if a reader opened the index before any
-    // connection read it.
+    // Connections in one process share the WAL index the first one mapped,
+    // and a reader maps it read-only: reading first maps it writable.
     damaging.execute_batch("SELECT count(*) FROM docs").unwrap();
     damaging
 }
