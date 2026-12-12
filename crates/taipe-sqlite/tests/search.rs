@@ -9,7 +9,8 @@ use taipe_core::index::{
 };
 use taipe_core::log::Lsn;
 use taipe_core::search::{
-    Collapse, Filter, GrepSearch, Interrupt, Order, Page, PlainSeal, Query, Search, SearchError,
+    Collapse, Counts, Filter, GrepSearch, Interrupt, Order, Page, PlainSeal, Query, Search,
+    SearchError,
 };
 use taipe_sqlite::SqliteIndex;
 
@@ -205,7 +206,7 @@ fn pages(index: &dyn Search, query: &Query) -> Result<Vec<Page>, String> {
     let mut query = query.clone();
     let mut pages = Vec::new();
     loop {
-        match index.search(&query, &PlainSeal, &Interrupt::NEVER) {
+        match index.search(&query, &PlainSeal, &Interrupt::NEVER, &Counts::default()) {
             Ok(page) => {
                 let next = page.next.clone();
                 pages.push(page);

@@ -259,6 +259,7 @@ impl Child {
                     self.incarnation,
                     ServerConfig::CHANNEL_FRAME,
                     &(Arc::new(SystemClock) as Arc<dyn Clock + Send + Sync>),
+                    &(Arc::new(self.metrics) as Arc<dyn MetricsWrite + Send + Sync>),
                 )?;
                 Ok(())
             }
@@ -524,6 +525,7 @@ impl Child {
                     Ok((worker, self.take_cancels(lane)?))
                 })
                 .collect::<Result<Vec<_>, ChildError>>()?;
+            let metrics: Rc<dyn MetricsWrite> = Rc::new(self.metrics);
             runtime.block_on(async {
                 let channels = QueryFrontChannels {
                     workers: workers
@@ -546,6 +548,7 @@ impl Child {
                     stopped,
                     Rc::new(OsRandom),
                     Rc::new(SystemClock),
+                    metrics,
                 )
                 .await?;
                 Ok(())

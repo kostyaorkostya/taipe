@@ -5,11 +5,13 @@ use taipe_core::clock::{Clock, Instant};
 use taipe_core::index::{Checkpoint, EntryResolution, RefPrefix};
 use taipe_core::log::{ReadLimit, StorageError, TopicId};
 use taipe_core::search::{
-    self, Ambiguous, CursorSeal, Input, Interrupt, MAX_READ_AROUND, MAX_READ_PAST, Page, Readers,
-    Shown,
+    self, Ambiguous, Counts, CursorSeal, Input, Interrupt, MAX_READ_AROUND, MAX_READ_PAST, Page,
+    Readers, Shown,
 };
 use taipe_ipc::{Cancels, IncarnationId, serve};
-use taipe_wire::auth::{Authenticated, ConnectionId, Method, WorkerKeys};
+use taipe_metrics::MetricsWrite;
+use taipe_metrics::table::{self, QueryMethod};
+use taipe_wire::auth::{Authenticated, ConnectionId, Forwarded, ListVoucher, Method, WorkerKeys};
 use taipe_wire::noise::HASH_LEN;
 use taipe_wire::query::{self as wire, Answer, ShowArgs};
 use tracing::{debug, error};
@@ -22,12 +24,13 @@ use super::{
 use crate::Unchecked;
 
 /// Searches and reads every topic in `readers`, one request at a time,
-/// sealing and opening cursors with `seal` and telling a search's deadline
-/// by `clock`.
+/// sealing and opening cursors with `seal`, telling a search's deadline
+/// by `clock`, and recording into `metrics`.
 pub struct Worker<'a> {
     readers: &'a mut dyn Readers,
     seal: &'a dyn CursorSeal,
     clock: Arc<dyn Clock + Send + Sync>,
+    metrics: Arc<dyn MetricsWrite + Send + Sync>,
 }
 
 impl<'a> Worker<'a> {
@@ -35,12 +38,21 @@ impl<'a> Worker<'a> {
         readers: &'a mut dyn Readers,
         seal: &'a dyn CursorSeal,
         clock: Arc<dyn Clock + Send + Sync>,
+        metrics: Arc<dyn MetricsWrite + Send + Sync>,
     ) -> Self {
         Self {
             readers,
             seal,
             clock,
+            metrics,
         }
+    }
+
+    /// Records the run of a request of `method` taken at `taken`.
+    fn ran(&self, method: QueryMethod, taken: Instant) {
+        let took = self.clock.now().saturating_duration_since(taken);
+        self.metrics
+            .time(table::QUERY_RUN_DURATION.at(method), took);
     }
 
     /// Answers the query front's requests on `stream` until it closes, as
@@ -132,7 +144,50 @@ impl Service for Serving<'_, '_> {
         Search { forwarded }: Search,
         interrupt: &Interrupt,
     ) -> Result<Answered, Unchecked> {
-        let search = wire::open_search(self.keys, &forwarded, self.worker.clock.now().as_nanos())
+        let taken = self.worker.clock.now();
+        let answered = self.run_search(&forwarded, interrupt);
+        self.worker.ran(QueryMethod::Search, taken);
+        answered
+    }
+
+    fn show(&mut self, Show { forwarded }: Show) -> Result<Answered, Unchecked> {
+        let taken = self.worker.clock.now();
+        let answered = self.run_show(&forwarded);
+        self.worker.ran(QueryMethod::Show, taken);
+        answered
+    }
+
+    fn list(&mut self, List { listed }: List) -> Result<Answered, Unchecked> {
+        let taken = self.worker.clock.now();
+        let answered = self.run_list(&listed);
+        self.worker.ran(QueryMethod::List, taken);
+        answered
+    }
+
+    fn deny(&mut self, Deny { denied }: Deny) -> Option<Authenticated> {
+        let voucher = denied.voucher;
+        let answer = match wire::open_denied(self.keys, &denied) {
+            Ok(answer) => answer,
+            Err(rejection) => {
+                Unchecked::report(&rejection.into(), voucher.method);
+                return None;
+            }
+        };
+        let key = self.keys.response_key(voucher.connection);
+        let answered = answer
+            .authenticate(&key, voucher.id, &voucher.hash)
+            .expect("a denial fits a message");
+        Some(answered)
+    }
+}
+
+impl Serving<'_, '_> {
+    fn run_search(
+        &mut self,
+        forwarded: &Forwarded,
+        interrupt: &Interrupt,
+    ) -> Result<Answered, Unchecked> {
+        let search = wire::open_search(self.keys, forwarded, self.worker.clock.now().as_nanos())
             .map_err(|error| Unchecked::of(&error, Method::Search))?;
         let authorized = forwarded.voucher.authorized;
         let topic = authorized.topic;
@@ -162,8 +217,8 @@ impl Service for Serving<'_, '_> {
         ))
     }
 
-    fn show(&mut self, Show { forwarded }: Show) -> Result<Answered, Unchecked> {
-        let show = wire::open_show(self.keys, &forwarded, self.worker.clock.now().as_nanos())
+    fn run_show(&mut self, forwarded: &Forwarded) -> Result<Answered, Unchecked> {
+        let show = wire::open_show(self.keys, forwarded, self.worker.clock.now().as_nanos())
             .map_err(|error| Unchecked::of(&error, Method::Show))?;
         let authorized = forwarded.voucher.authorized;
         let topic = authorized.topic;
@@ -182,8 +237,8 @@ impl Service for Serving<'_, '_> {
         ))
     }
 
-    fn list(&mut self, List { listed }: List) -> Result<Answered, Unchecked> {
-        let page = wire::open_list(self.keys, &listed, self.worker.clock.now().as_nanos())
+    fn run_list(&self, listed: &Forwarded<ListVoucher>) -> Result<Answered, Unchecked> {
+        let page = wire::open_list(self.keys, listed, self.worker.clock.now().as_nanos())
             .map_err(|error| Unchecked::of(&error, Method::List))?;
         let voucher = &listed.voucher;
         Ok(self.answered(
@@ -191,22 +246,6 @@ impl Service for Serving<'_, '_> {
             None,
             Ok(Answer::List(page)),
         ))
-    }
-
-    fn deny(&mut self, Deny { denied }: Deny) -> Option<Authenticated> {
-        let voucher = denied.voucher;
-        let answer = match wire::open_denied(self.keys, &denied) {
-            Ok(answer) => answer,
-            Err(rejection) => {
-                Unchecked::report(&rejection.into(), voucher.method);
-                return None;
-            }
-        };
-        let key = self.keys.response_key(voucher.connection);
-        let answered = answer
-            .authenticate(&key, voucher.id, &voucher.hash)
-            .expect("a denial fits a message");
-        Some(answered)
     }
 }
 
@@ -256,7 +295,16 @@ impl Worker<'_> {
             .index(topic)
             .map_err(ReadError::from)?
             .ok_or(SearchError::NotIndexed)?;
-        Ok(search.search(query, self.seal, interrupt)?)
+        let counts = Counts::default();
+        let page = search.search(query, self.seal, interrupt, &counts);
+        self.metrics
+            .add(table::QUERY_CANDIDATES, counts.candidates());
+        self.metrics
+            .add(table::QUERY_DOCS_CHECKED, counts.checked());
+        if let Ok(page) = &page {
+            self.metrics.add(table::QUERY_HITS, page.hits.len() as u64);
+        }
+        Ok(page?)
     }
 
     fn show_entry(&mut self, topic: TopicId, request: &ShowArgs) -> Result<Shown, ShowError> {

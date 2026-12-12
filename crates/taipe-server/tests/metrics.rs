@@ -401,6 +401,78 @@ async fn a_scrape_shows_what_the_ingest_front_the_ingest_worker_and_the_indexer_
     stop_and_wait(server);
 }
 
+/// Searches until the indexer has indexed the one doc, so only the last
+/// search has a candidate, a doc checked and a hit.
+#[compio::test]
+async fn a_scrape_shows_what_the_query_front_and_the_query_worker_did() {
+    let dir = TempDir::new().unwrap();
+    data(&dir);
+    support::register(dir.path());
+    let server = started(dir.path(), "");
+    let issued = support::ran(support::admin(dir.path()).args([
+        "identity",
+        "issue",
+        "agent",
+        "--allow",
+        "topic=read,search",
+    ]));
+    support::succeeded(&issued);
+    let credential = dir.path().join("agent.json");
+    std::fs::write(&credential, &issued.stdout).unwrap();
+    let mut collector = support::Collector::connect(&server).await;
+    let line = support::prompt("u-1", "2026-01-01T00:00:00Z", "a needle here");
+    collector
+        .append(taipe_core::log::Head::empty(0), &line)
+        .await;
+    collector.finish().await;
+
+    let address = server.address("query");
+    let mut dial = support::Polling::new(
+        taipe::TcpDial {
+            server: address.to_string(),
+            addresses: vec![address],
+            credential: taipe_client::Credential::load(&credential).unwrap(),
+            random: Arc::new(taipe_wire::OsRandom),
+            clock: std::rc::Rc::new(SystemClock),
+        },
+        &credential,
+    );
+    let deadline = SystemClock.now() + WITHIN;
+    let mut searches = 0;
+    loop {
+        searches += 1;
+        let (ok, out, err) = support::query_cli(&mut dial, &["search", "needle"]);
+        if ok && out.contains("needle") {
+            break;
+        }
+        assert!(SystemClock.now() < deadline, "never found: {out}{err}");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+
+    let body = scrape(dir.path());
+    for line in [
+        format!(
+            "taipe_query_requests_total{{process=\"query-front\",method=\"search\"}} {searches}"
+        ),
+        format!("taipe_query_wait_duration_seconds_count{{process=\"query-front\"}} {searches}"),
+        format!(
+            "taipe_query_run_duration_seconds_count{{process=\"query-worker\",method=\"search\"}} {searches}"
+        ),
+        "taipe_query_candidates_total{process=\"query-worker\"} 1".to_owned(),
+        "taipe_query_docs_checked_total{process=\"query-worker\"} 1".to_owned(),
+        "taipe_query_hits_total{process=\"query-worker\"} 1".to_owned(),
+    ] {
+        assert!(has(&body, &line), "{line} in {body}");
+    }
+    let failed: Vec<&str> = body
+        .lines()
+        .filter(|sample| sample.starts_with("taipe_query_requests_failed_total{"))
+        .filter(|sample| !sample.ends_with(" 0"))
+        .collect();
+    assert!(failed.is_empty(), "{failed:?}");
+    stop_and_wait(server);
+}
+
 #[test]
 fn in_restore_mode_the_metrics_server_runs_with_its_socket() {
     let dir = TempDir::new().unwrap();

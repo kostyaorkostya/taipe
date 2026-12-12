@@ -11,6 +11,7 @@ mod readers;
 mod show;
 mod snippet;
 
+use std::cell::Cell;
 use std::ops::Range;
 
 #[cfg(any(test, feature = "conformance"))]
@@ -42,7 +43,8 @@ pub trait Search {
     /// Returns the page of docs that `query` selects, as of the index's
     /// position for a first page and as of the cursor's for later ones,
     /// unless `interrupt` stops it first. `seal` opens the query's cursor
-    /// and seals the page's.
+    /// and seals the page's. Adds to `counts` as it runs, whether it then
+    /// returns a page or fails.
     ///
     /// # Errors
     ///
@@ -55,7 +57,37 @@ pub trait Search {
         query: &Query,
         seal: &dyn CursorSeal,
         interrupt: &Interrupt,
+        counts: &Counts,
     ) -> Result<Page, SearchError>;
+}
+
+/// What searches added up as they ran: the docs fed to their
+/// [`Plan`](backend::Plan) by a search with terms, and the docs whose text
+/// was read back and matched against the terms and excluded terms.
+#[derive(Default, Debug)]
+pub struct Counts {
+    candidates: Cell<u64>,
+    checked: Cell<u64>,
+}
+
+impl Counts {
+    #[must_use]
+    pub fn candidates(&self) -> u64 {
+        self.candidates.get()
+    }
+
+    #[must_use]
+    pub fn checked(&self) -> u64 {
+        self.checked.get()
+    }
+
+    fn add_candidate(&self) {
+        self.candidates.set(self.candidates.get() + 1);
+    }
+
+    fn add_checked(&self) {
+        self.checked.set(self.checked.get() + 1);
+    }
 }
 
 /// Most terms and excluded terms a query can hold, together.

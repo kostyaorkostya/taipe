@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::collections::HashSet;
 
 use super::{
-    After, Ambiguous, Candidate, Collapse, Cursor, CursorAd, CursorSeal, Filter, Hit, Input,
-    Interrupt, MAX_CANDIDATES, MAX_CURSOR, Order, Page, PlainSeal, Query, SNIPPET_BYTES,
+    After, Ambiguous, Candidate, Collapse, Counts, Cursor, CursorAd, CursorSeal, Filter, Hit,
+    Input, Interrupt, MAX_CANDIDATES, MAX_CURSOR, Order, Page, PlainSeal, Query, SNIPPET_BYTES,
     SealedCursor, Search, SearchError, TimeKey,
 };
 use crate::index::conformance::{
@@ -69,6 +69,7 @@ macro_rules! search_conformance {
             an_interrupted_search_does_not_start,
             a_search_stops_once_interrupted,
             an_interrupted_search_leaves_nothing_behind,
+            a_search_counts_the_docs_it_takes_and_checks,
         );
     };
     (@tests $new:expr; $($name:ident),* $(,)?) => {
@@ -175,7 +176,7 @@ fn lsns(page: &Page) -> Vec<u64> {
 fn found(index: &dyn Searchable, query: &Query) -> Vec<u64> {
     let mut found = lsns(
         &index
-            .search(query, &PlainSeal, &Interrupt::NEVER)
+            .search(query, &PlainSeal, &Interrupt::NEVER, &Counts::default())
             .expect("search"),
     );
     found.sort_unstable();
@@ -188,7 +189,7 @@ fn pages(index: &dyn Searchable, query: &Query) -> Vec<Vec<u64>> {
     let mut pages = Vec::new();
     loop {
         let page = index
-            .search(&query, &PlainSeal, &Interrupt::NEVER)
+            .search(&query, &PlainSeal, &Interrupt::NEVER, &Counts::default())
             .expect("search");
         pages.push(lsns(&page));
         assert!(
@@ -263,7 +264,7 @@ pub fn malformed_queries_are_refused(index: &mut dyn Searchable) {
     load(index, &[text(1, "abc")]);
     let refused = |query: &Query| {
         index
-            .search(query, &PlainSeal, &Interrupt::NEVER)
+            .search(query, &PlainSeal, &Interrupt::NEVER, &Counts::default())
             .expect_err("refused")
     };
     assert!(matches!(
@@ -359,7 +360,12 @@ pub fn no_terms_lists_newest_first(index: &mut dyn Searchable) {
         ],
     );
     let page = index
-        .search(&Query::default(), &PlainSeal, &Interrupt::NEVER)
+        .search(
+            &Query::default(),
+            &PlainSeal,
+            &Interrupt::NEVER,
+            &Counts::default(),
+        )
         .unwrap();
     assert_eq!(lsns(&page), [1, 3, 2]);
 }
@@ -496,7 +502,12 @@ pub fn relevance_ranks_and_pages(index: &mut dyn Searchable) {
         ],
     );
     let all = index
-        .search(&query(&["needle"]), &PlainSeal, &Interrupt::NEVER)
+        .search(
+            &query(&["needle"]),
+            &PlainSeal,
+            &Interrupt::NEVER,
+            &Counts::default(),
+        )
         .unwrap();
     assert_eq!(lsns(&all), [2, 5, 4, 1]);
     let paged = pages(
@@ -579,7 +590,12 @@ pub fn collapse_keeps_one_hit_per_session(index: &mut dyn Searchable) {
         let mut seen = Vec::new();
         let best: Vec<u64> = lsns(
             &index
-                .search(&query(&["word"]), &PlainSeal, &Interrupt::NEVER)
+                .search(
+                    &query(&["word"]),
+                    &PlainSeal,
+                    &Interrupt::NEVER,
+                    &Counts::default(),
+                )
                 .unwrap(),
         )
         .into_iter()
@@ -656,7 +672,7 @@ pub fn a_session_prefix_of_any_length_resolves(index: &mut dyn Searchable) {
                 .filter(|other| hex::encode(handle(other).0).starts_with(&digits[..len]))
                 .count();
             let mut query = sessions_query(vec![prefix(session, len)], Vec::new());
-            let searched = index.search(&query, &PlainSeal, &Interrupt::NEVER);
+            let searched = index.search(&query, &PlainSeal, &Interrupt::NEVER, &Counts::default());
             if shared == 1 {
                 assert_eq!(
                     lsns(&searched.expect("search")),
@@ -665,7 +681,11 @@ pub fn a_session_prefix_of_any_length_resolves(index: &mut dyn Searchable) {
                 );
                 query.filter.sessions[0] = digits[..len].to_ascii_uppercase().parse().unwrap();
                 assert_eq!(
-                    lsns(&index.search(&query, &PlainSeal, &Interrupt::NEVER).unwrap()),
+                    lsns(
+                        &index
+                            .search(&query, &PlainSeal, &Interrupt::NEVER, &Counts::default())
+                            .unwrap()
+                    ),
                     [2 * i + 2, 2 * i + 1]
                 );
                 let excluded = sessions_query(Vec::new(), vec![prefix(session, len)]);
@@ -684,7 +704,12 @@ pub fn a_session_prefix_of_any_length_resolves(index: &mut dyn Searchable) {
 
 pub fn an_ambiguous_prefix_offers_at_most_five_sessions(index: &mut dyn Searchable) {
     let (zeros, ones) = crowded(index);
-    let ambiguous = |query: &Query| match index.search(query, &PlainSeal, &Interrupt::NEVER) {
+    let ambiguous = |query: &Query| match index.search(
+        query,
+        &PlainSeal,
+        &Interrupt::NEVER,
+        &Counts::default(),
+    ) {
         Err(SearchError::Ambiguous(ambiguous)) => ambiguous,
         other => panic!("{query:?}: {other:?}"),
     };
@@ -771,7 +796,7 @@ pub fn a_prefix_of_six_sessions_has_more_and_of_five_has_not(index: &mut dyn Sea
         load(index, &docs);
         let query = sessions_query(vec!["0".parse().unwrap()], Vec::new());
         let Err(SearchError::Ambiguous(ambiguous)) =
-            index.search(&query, &PlainSeal, &Interrupt::NEVER)
+            index.search(&query, &PlainSeal, &Interrupt::NEVER, &Counts::default())
         else {
             panic!("{count} sessions start with 0");
         };
@@ -814,6 +839,7 @@ pub fn crowded_handles_print_one_digit_past_what_they_share(index: &mut dyn Sear
             },
             &PlainSeal,
             &Interrupt::NEVER,
+            &Counts::default(),
         )
         .unwrap();
     let hits: Vec<_> = page
@@ -842,7 +868,7 @@ pub fn an_unknown_prefix_is_stale(index: &mut dyn Searchable) {
     let unknown: HandlePrefix = "2".parse().unwrap();
     let refused = |query: &Query| {
         index
-            .search(query, &PlainSeal, &Interrupt::NEVER)
+            .search(query, &PlainSeal, &Interrupt::NEVER, &Counts::default())
             .expect_err("refused")
     };
     assert!(matches!(
@@ -867,7 +893,8 @@ pub fn an_unknown_prefix_is_stale(index: &mut dyn Searchable) {
             .search(
                 &sessions_query(vec![whole(&zeros[1])], Vec::new()),
                 &PlainSeal,
-                &Interrupt::NEVER
+                &Interrupt::NEVER,
+                &Counts::default()
             )
             .expect_err("refused"),
         SearchError::UnknownSession(Input::Session(0))
@@ -881,7 +908,7 @@ pub fn the_first_input_that_fails_is_named(index: &mut dyn Searchable) {
     let known = whole(&zeros[0]);
     let refused = |query: &Query| {
         index
-            .search(query, &PlainSeal, &Interrupt::NEVER)
+            .search(query, &PlainSeal, &Interrupt::NEVER, &Counts::default())
             .expect_err("refused")
     };
     assert!(matches!(
@@ -910,6 +937,7 @@ pub fn the_first_input_that_fails_is_named(index: &mut dyn Searchable) {
             },
             &PlainSeal,
             &Interrupt::NEVER,
+            &Counts::default(),
         )
         .unwrap();
     let forged = Cursor {
@@ -948,6 +976,7 @@ pub fn hits_carry_their_handles_as_printed(index: &mut dyn Searchable) {
             },
             &PlainSeal,
             &Interrupt::NEVER,
+            &Counts::default(),
         )
         .unwrap();
     let printed = |name: &str| {
@@ -997,6 +1026,7 @@ pub fn crowded_references_print_one_letter_past_what_they_share(index: &mut dyn 
             },
             &PlainSeal,
             &Interrupt::NEVER,
+            &Counts::default(),
         )
         .unwrap();
     let references: Vec<&str> = page
@@ -1054,6 +1084,7 @@ pub fn hits_carry_their_doc_and_entry(index: &mut dyn Searchable) {
             },
             &PlainSeal,
             &Interrupt::NEVER,
+            &Counts::default(),
         )
         .unwrap();
     let [first, second] = &page.hits[..] else {
@@ -1110,6 +1141,7 @@ pub fn later_pages_see_the_index_as_the_first(index: &mut dyn Searchable) {
                 },
                 &PlainSeal,
                 &Interrupt::NEVER,
+                &Counts::default(),
             )
             .unwrap();
         apply(index, at + 1, [dated(at + 1, Some(99), None, "event")]);
@@ -1119,7 +1151,9 @@ pub fn later_pages_see_the_index_as_the_first(index: &mut dyn Searchable) {
             after: first.next,
             ..query(&["event"])
         };
-        let rest = index.search(&later, &PlainSeal, &Interrupt::NEVER).unwrap();
+        let rest = index
+            .search(&later, &PlainSeal, &Interrupt::NEVER, &Counts::default())
+            .unwrap();
         assert_eq!(
             first.hits.len() + rest.hits.len(),
             usize::try_from(at).unwrap(),
@@ -1127,7 +1161,9 @@ pub fn later_pages_see_the_index_as_the_first(index: &mut dyn Searchable) {
         );
         assert!(lsns(&rest).iter().all(|&lsn| lsn <= at));
         later.after = None;
-        let fresh = index.search(&later, &PlainSeal, &Interrupt::NEVER).unwrap();
+        let fresh = index
+            .search(&later, &PlainSeal, &Interrupt::NEVER, &Counts::default())
+            .unwrap();
         assert!(lsns(&fresh).contains(&(at + 1)), "{order:?}");
     }
 }
@@ -1142,8 +1178,9 @@ fn oldest(limit: u16) -> Query {
 
 pub fn cursors_go_stale_with_the_index(index: &mut dyn Searchable) {
     load(index, &timeline());
-    let search =
-        |index: &dyn Searchable, query: &Query| index.search(query, &PlainSeal, &Interrupt::NEVER);
+    let search = |index: &dyn Searchable, query: &Query| {
+        index.search(query, &PlainSeal, &Interrupt::NEVER, &Counts::default())
+    };
     let next = search(index, &oldest(2)).unwrap().next.expect("more pages");
     let later = Query {
         after: Some(next.clone()),
@@ -1198,7 +1235,7 @@ fn sessions_timeline() -> Vec<Parsed> {
 /// Returns `query`'s first page's cursor.
 fn first_cursor(index: &dyn Searchable, query: &Query) -> SealedCursor {
     index
-        .search(query, &PlainSeal, &Interrupt::NEVER)
+        .search(query, &PlainSeal, &Interrupt::NEVER, &Counts::default())
         .expect("search")
         .next
         .expect("more pages")
@@ -1281,6 +1318,7 @@ pub fn cursors_belong_to_their_search(index: &mut dyn Searchable) {
             },
             &PlainSeal,
             &Interrupt::NEVER,
+            &Counts::default(),
         );
         assert!(
             matches!(refused, Err(SearchError::CursorUnopened)),
@@ -1297,7 +1335,12 @@ pub fn cursors_belong_to_their_search(index: &mut dyn Searchable) {
         ..newest
     };
     assert!(matches!(
-        index.search(&relevance, &PlainSeal, &Interrupt::NEVER),
+        index.search(
+            &relevance,
+            &PlainSeal,
+            &Interrupt::NEVER,
+            &Counts::default()
+        ),
         Err(SearchError::CursorUnopened)
     ));
     let next = first_cursor(index, &oldest(2));
@@ -1313,7 +1356,12 @@ pub fn cursors_belong_to_their_search(index: &mut dyn Searchable) {
         ..oldest(2)
     };
     assert!(matches!(
-        index.search(&elsewhere, &PlainSeal, &Interrupt::NEVER),
+        index.search(
+            &elsewhere,
+            &PlainSeal,
+            &Interrupt::NEVER,
+            &Counts::default()
+        ),
         Err(SearchError::CursorUnopened)
     ));
 }
@@ -1344,7 +1392,9 @@ pub fn cursors_page_on_with_the_same_search(index: &mut dyn Searchable) {
     };
     let expected = ranked_hits(index, &base);
     assert_eq!(expected.len(), 6);
-    let first = index.search(&base, &PlainSeal, &Interrupt::NEVER).unwrap();
+    let first = index
+        .search(&base, &PlainSeal, &Interrupt::NEVER, &Counts::default())
+        .unwrap();
     let pages_on = |change: &dyn Fn(&mut Query)| {
         let mut later = Query {
             after: first.next.clone(),
@@ -1377,7 +1427,7 @@ pub fn the_first_pages_time_range_holds(index: &mut dyn Searchable) {
         ..oldest(1)
     };
     let first = index
-        .search(&ranged, &PlainSeal, &Interrupt::NEVER)
+        .search(&ranged, &PlainSeal, &Interrupt::NEVER, &Counts::default())
         .unwrap();
     assert_eq!(lsns(&first), [3]);
     let later = Query {
@@ -1392,7 +1442,8 @@ pub fn the_first_pages_time_range_holds(index: &mut dyn Searchable) {
                 ..ranged
             },
             &PlainSeal,
-            &Interrupt::NEVER
+            &Interrupt::NEVER,
+            &Counts::default()
         ),
         Err(SearchError::TimeWithCursor)
     ));
@@ -1400,7 +1451,12 @@ pub fn the_first_pages_time_range_holds(index: &mut dyn Searchable) {
 
 pub fn a_search_without_a_header_fails(index: &mut dyn Searchable) {
     assert!(matches!(
-        index.search(&Query::default(), &PlainSeal, &Interrupt::NEVER),
+        index.search(
+            &Query::default(),
+            &PlainSeal,
+            &Interrupt::NEVER,
+            &Counts::default()
+        ),
         Err(SearchError::Storage(_))
     ));
 }
@@ -1480,8 +1536,9 @@ pub fn an_ambiguous_session_on_a_later_page_flags_the_cursors_session(index: &mu
     let rest = ranked_hits(index, &named);
     assert_eq!(rest.len(), 2);
     add_session(index, 7, second);
-    let search =
-        |index: &dyn Searchable, query: &Query| index.search(query, &PlainSeal, &Interrupt::NEVER);
+    let search = |index: &dyn Searchable, query: &Query| {
+        index.search(query, &PlainSeal, &Interrupt::NEVER, &Counts::default())
+    };
     let later = Query {
         after: Some(next.clone()),
         ..base.clone()
@@ -1544,7 +1601,8 @@ pub fn an_ambiguous_excluded_session_flags_the_cursors_session(index: &mut dyn S
         after: Some(next),
         ..base
     };
-    let (input, offered, _) = offered(index.search(&later, &PlainSeal, &Interrupt::NEVER));
+    let (input, offered, _) =
+        offered(index.search(&later, &PlainSeal, &Interrupt::NEVER, &Counts::default()));
     assert_eq!(input, Input::ExcludedSession(0));
     let printed_first = index.printed_session(handle(&pair[0])).unwrap();
     assert_eq!(flagged(&offered), [printed_first]);
@@ -1584,7 +1642,8 @@ pub fn a_session_past_the_candidates_shown_is_not_flagged(index: &mut dyn Search
         ..base
     };
     let opens = CountingOpens::default();
-    let (_, offered, more) = offered(index.search(&later, &opens, &Interrupt::NEVER));
+    let (_, offered, more) =
+        offered(index.search(&later, &opens, &Interrupt::NEVER, &Counts::default()));
     assert!(more);
     assert_eq!(offered.len(), MAX_CANDIDATES);
     assert!(flagged(&offered).is_empty(), "{offered:?}");
@@ -1614,7 +1673,8 @@ pub fn a_cursor_rewound_past_flags_no_session(index: &mut dyn Searchable) {
         after: Some(next),
         ..base
     };
-    let (_, offered, _) = offered(index.search(&later, &PlainSeal, &Interrupt::NEVER));
+    let (_, offered, _) =
+        offered(index.search(&later, &PlainSeal, &Interrupt::NEVER, &Counts::default()));
     assert_eq!(offered.len(), 2);
     assert!(flagged(&offered).is_empty(), "{offered:?}");
 }
@@ -1634,7 +1694,8 @@ pub fn every_session_the_cursor_pages_on_with_is_flagged(index: &mut dyn Searcha
         after: Some(next),
         ..both(zero())
     };
-    let (input, offered, _) = offered(index.search(&later, &PlainSeal, &Interrupt::NEVER));
+    let (input, offered, _) =
+        offered(index.search(&later, &PlainSeal, &Interrupt::NEVER, &Counts::default()));
     assert_eq!(input, Input::Session(2));
     assert_eq!(flagged(&offered).len(), 2, "{offered:?}");
 }
@@ -1680,12 +1741,63 @@ pub fn an_interrupted_search_does_not_start(index: &mut dyn Searchable) {
     for query in thorough() {
         assert!(
             matches!(
-                index.search(&query, &PlainSeal, &interrupt),
+                index.search(&query, &PlainSeal, &interrupt, &Counts::default()),
                 Err(SearchError::Interrupted)
             ),
             "{query:?}"
         );
     }
+}
+
+/// Every doc holds the term, so both implementations feed the same docs:
+/// each one up to where the page ends.
+pub fn a_search_counts_the_docs_it_takes_and_checks(index: &mut dyn Searchable) {
+    let docs: Vec<Parsed> = (1..=6)
+        .map(|lsn| Parsed {
+            kind: if lsn % 2 == 0 {
+                Kind::Prompt
+            } else {
+                Kind::Response
+            },
+            ..text(lsn, &format!("needle {lsn}"))
+        })
+        .collect();
+    load(index, &docs);
+    let counted = |query: Query| {
+        let counts = Counts::default();
+        let page = index
+            .search(&query, &PlainSeal, &Interrupt::NEVER, &counts)
+            .expect("search");
+        (counts.candidates(), counts.checked(), page.hits.len())
+    };
+    let newest = |query: Query| Query {
+        order: Order::Newest,
+        limit: 2,
+        ..query
+    };
+    assert_eq!(
+        counted(Query {
+            limit: 2,
+            ..query(&["needle"])
+        }),
+        (6, 6, 2)
+    );
+    assert_eq!(counted(newest(query(&["needle"]))), (3, 3, 2));
+    let prompts = Query {
+        filter: Filter {
+            kinds: vec![Kind::Prompt],
+            ..Filter::default()
+        },
+        limit: 40,
+        ..newest(query(&["needle"]))
+    };
+    assert_eq!(counted(prompts), (6, 3, 3));
+    assert_eq!(counted(newest(Query::default())), (0, 0, 2));
+    let excluding = Query {
+        exclude: vec!["zzz".to_owned()],
+        ..Query::default()
+    };
+    assert_eq!(counted(newest(excluding)), (0, 3, 2));
 }
 
 pub fn a_search_stops_once_interrupted(index: &mut dyn Searchable) {
@@ -1694,7 +1806,7 @@ pub fn a_search_stops_once_interrupted(index: &mut dyn Searchable) {
         let (interrupt, asked) = interrupt_after(10);
         assert!(
             matches!(
-                index.search(&query, &PlainSeal, &interrupt),
+                index.search(&query, &PlainSeal, &interrupt, &Counts::default()),
                 Err(SearchError::Interrupted)
             ),
             "{query:?}"
@@ -1711,16 +1823,21 @@ pub fn an_interrupted_search_leaves_nothing_behind(index: &mut dyn Searchable) {
     for query in thorough() {
         load(index, &needles());
         let whole = index
-            .search(&query, &PlainSeal, &Interrupt::NEVER)
+            .search(&query, &PlainSeal, &Interrupt::NEVER, &Counts::default())
             .expect("search");
         assert!(matches!(
-            index.search(&query, &PlainSeal, &interrupt_after(10).0),
+            index.search(
+                &query,
+                &PlainSeal,
+                &interrupt_after(10).0,
+                &Counts::default()
+            ),
             Err(SearchError::Interrupted)
         ));
         load(index, &needles());
         assert_eq!(
             index
-                .search(&query, &PlainSeal, &Interrupt::NEVER)
+                .search(&query, &PlainSeal, &Interrupt::NEVER, &Counts::default())
                 .expect("search"),
             whole
         );

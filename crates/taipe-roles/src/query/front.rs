@@ -17,6 +17,8 @@ use local_event::Event;
 use serde::Deserialize;
 use taipe_core::log::{IdentityId, TopicId};
 use taipe_ipc::{Client, Method, Unanswered};
+use taipe_metrics::MetricsWrite;
+use taipe_metrics::table::{self, QueryFailure, QueryMethod};
 use taipe_wire::auth::{
     Authenticated, ConnectionId, DenialVoucher, Forwarded, ListVoucher, Sent, Voucher,
 };
@@ -256,7 +258,8 @@ struct Work {
     retry_after: RetryAfter,
     random: Rc<dyn Random>,
     clock: Rc<dyn Clock>,
-    scheduler: RefCell<Scheduler<Job>>,
+    metrics: Rc<dyn MetricsWrite>,
+    scheduler: RefCell<Scheduler<Queued>>,
     /// Notified when a request is queued or done.
     changed: Event,
 }
@@ -271,10 +274,18 @@ enum Job {
     Deny(Deny, oneshot::Sender<Option<Given>>),
 }
 
+/// A job in the scheduler's queue since `at`.
+struct Queued {
+    job: Job,
+    at: Instant,
+}
+
 /// What answers a request.
 enum Given {
     /// A response its worker MAC'd.
     Authenticated(Authenticated),
+    /// A denial its worker MAC'd.
+    Denied(Authenticated),
     /// A failure sent without a `Mac`.
     Unauthenticated(Unauthenticated),
 }
@@ -371,9 +382,9 @@ impl Front {
     /// Serves hellos to the server's keys whose public keys are `keys`, the
     /// primary key first, which `key_holder` answers, asking `acl` about
     /// each ticket and request, and running requests on `workers`, one at a
-    /// time on each. `connection_ttl` is the one `key_holder` draws lifetimes
-    /// from. Starts the task that dispatches requests, so it must be called
-    /// on a compio runtime.
+    /// time on each, and recording into `metrics`. `connection_ttl` is the
+    /// one `key_holder` draws lifetimes from. Starts the task that dispatches
+    /// requests, so it must be called on a compio runtime.
     ///
     /// # Errors
     ///
@@ -392,6 +403,7 @@ impl Front {
         workers: Vec<Client<Queries>>,
         random: Rc<dyn Random>,
         clock: Rc<dyn Clock>,
+        metrics: Rc<dyn MetricsWrite>,
     ) -> Result<Self, ConfigError> {
         if workers.is_empty() {
             return Err(ConfigError::NoWorker);
@@ -403,6 +415,7 @@ impl Front {
             retry_after: RetryAfter::new(config.retry_after),
             random: Rc::clone(&random),
             clock: Rc::clone(&clock),
+            metrics,
             scheduler: RefCell::new(scheduler),
             changed: Event::new(),
         });
@@ -472,8 +485,13 @@ impl Front {
                             active.set(self.gate.clock().now());
                             let acl =
                                 Self::authorize(&self.gate, identity, id, lifetime_end, &request);
-                            let _ =
-                                requests.unbounded_send((request, self.gate.clock().now(), acl));
+                            let outstanding = Outstanding::new(&*self.work.metrics, &request);
+                            let _ = requests.unbounded_send((
+                                request,
+                                self.gate.clock().now(),
+                                acl,
+                                outstanding,
+                            ));
                         }
                         Ok(None) => break,
                         Err(error) => {
@@ -485,9 +503,11 @@ impl Front {
             });
             let handle = async {
                 received
-                    .for_each_concurrent(None, |(request, read, acl)| async move {
-                        self.answer(identity, connection, request, read, acl, expired)
+                    .for_each_concurrent(None, |(request, read, acl, outstanding)| async move {
+                        let failed = self
+                            .answer(identity, connection, request, read, acl, expired)
                             .await;
+                        outstanding.answered(failed);
                         active.set(self.gate.clock().now());
                     })
                     .await;
@@ -519,7 +539,8 @@ impl Front {
     /// Answers one request once `acl` gives the ACL server's answer about
     /// it: queues it for the worker, and gives the server its answer, which
     /// the server sends in its turn, or `UNAVAILABLE` once `expired` is
-    /// cancelled, dropping the worker's call.
+    /// cancelled, dropping the worker's call. Returns why it got no answer of
+    /// the worker running it, if it did not.
     async fn answer(
         &self,
         identity: IdentityId,
@@ -528,7 +549,7 @@ impl Front {
         read: Instant,
         acl: Authorizing,
         expired: &CancelToken,
-    ) {
+    ) -> Option<QueryFailure> {
         let (sent, reply, budget) = match request {
             Request::Search { sent, reply, .. } => (sent, reply, self.config.search_budget),
             Request::Show { sent, reply, .. } | Request::List { sent, reply } => {
@@ -540,14 +561,18 @@ impl Front {
             Either::Left((given, _)) => given,
             Either::Right(((), _)) => Some(Given::Unauthenticated(Unauthenticated::Unavailable)),
         };
+        let failed = Given::failure(given.as_ref());
         let mut server = connection.server.borrow_mut();
         match given {
-            Some(Given::Authenticated(answer)) => server.answer(reply, answer),
+            Some(Given::Authenticated(answer) | Given::Denied(answer)) => {
+                server.answer(reply, answer);
+            }
             Some(Given::Unauthenticated(failure)) => server.fail(reply, failure),
             None => server.abandon(reply),
         }
         drop(server);
         connection.wake();
+        failed
     }
 
     /// Queues the job of `sent` under what `acl` resolves to, a voucher or
@@ -628,14 +653,18 @@ impl Front {
     /// Queues `job` for the worker, or answers it as busy if its identity or
     /// topic has as many requests queued as it may.
     fn queue(&self, topic: TopicId, identity: IdentityId, deadline: Instant, job: Job) {
+        let queued = Queued {
+            job,
+            at: self.work.clock.now(),
+        };
         let pushed = self
             .work
             .scheduler
             .borrow_mut()
-            .push(topic, identity, deadline, job);
+            .push(topic, identity, deadline, queued);
         match pushed {
             Ok(_) => self.work.changed.notify_all(),
-            Err(job) => {
+            Err(Queued { job, .. }) => {
                 debug!(?topic, ?identity, "request refused as busy");
                 job.fail(Unauthenticated::Busy {
                     retry_after_ms: self.work.retry_after_ms(),
@@ -730,7 +759,7 @@ impl Work {
             let changed = self.changed.listen();
             let next = self.scheduler.borrow_mut().next(self.clock.now());
             match next {
-                Next::Run { turn, item, .. } if item.is_abandoned() => {
+                Next::Run { turn, item, .. } if item.job.is_abandoned() => {
                     self.scheduler.borrow_mut().skipped(turn);
                 }
                 Next::Run {
@@ -739,10 +768,14 @@ impl Work {
                     deadline,
                     item,
                 } => {
+                    self.metrics.time(
+                        table::QUERY_WAIT_DURATION,
+                        self.clock.now().saturating_duration_since(item.at),
+                    );
                     let work = Rc::clone(&self);
                     compio::runtime::spawn(async move {
                         let started = work.clock.now();
-                        item.run(&work.workers[lane], deadline).await;
+                        item.job.run(&work.workers[lane], deadline).await;
                         work.scheduler
                             .borrow_mut()
                             .done(turn, work.clock.now().saturating_duration_since(started));
@@ -750,7 +783,7 @@ impl Work {
                     })
                     .detach();
                 }
-                Next::Late(job) => job.fail(Unauthenticated::Busy {
+                Next::Late(Queued { job, .. }) => job.fail(Unauthenticated::Busy {
                     retry_after_ms: self.retry_after_ms(),
                 }),
                 Next::Wait { until: None } => changed.await,
@@ -834,7 +867,7 @@ impl Job {
     /// request decide, or nothing for a request that failed its checks.
     fn denied(answered: Result<Option<Authenticated>, taipe_ipc::Error>) -> Option<Given> {
         let failure = match answered {
-            Ok(denied) => return denied.map(Given::Authenticated),
+            Ok(denied) => return denied.map(Given::Denied),
             Err(taipe_ipc::Error::Unanswered(Unanswered::Expired)) => Unauthenticated::Deadline,
             Err(taipe_ipc::Error::Unanswered(Unanswered::Cancelled)) => {
                 Unauthenticated::Unavailable
@@ -869,6 +902,69 @@ impl Job {
             }
         };
         Some(Given::Unauthenticated(failure))
+    }
+}
+
+impl Given {
+    /// Returns why `given`, `None` for nothing, is no answer of the worker
+    /// running its request, if it is not.
+    fn failure(given: Option<&Self>) -> Option<QueryFailure> {
+        match given {
+            Some(Self::Authenticated(_)) => None,
+            Some(Self::Denied(_)) => Some(QueryFailure::Denied),
+            Some(Self::Unauthenticated(Unauthenticated::Busy { .. })) => Some(QueryFailure::Busy),
+            Some(Self::Unauthenticated(Unauthenticated::Deadline)) => Some(QueryFailure::Deadline),
+            Some(Self::Unauthenticated(Unauthenticated::Unavailable)) => {
+                Some(QueryFailure::Unavailable)
+            }
+            None => Some(QueryFailure::Unanswered),
+        }
+    }
+}
+
+/// A request read and not yet answered, counted into `metrics` as it is
+/// read; counted as left unanswered if dropped before
+/// [`answered`](Self::answered).
+struct Outstanding<'m> {
+    metrics: &'m dyn MetricsWrite,
+    method: QueryMethod,
+    answered: bool,
+}
+
+impl<'m> Outstanding<'m> {
+    fn new(metrics: &'m dyn MetricsWrite, request: &Request) -> Self {
+        let method = match request {
+            Request::Search { .. } => QueryMethod::Search,
+            Request::Show { .. } => QueryMethod::Show,
+            Request::List { .. } => QueryMethod::List,
+        };
+        metrics.add(table::QUERY_REQUESTS.at(method), 1);
+        Self {
+            metrics,
+            method,
+            answered: false,
+        }
+    }
+
+    /// Counts the request as answered, a failure if `failed` says why.
+    fn answered(mut self, failed: Option<QueryFailure>) {
+        self.answered = true;
+        if let Some(failure) = failed {
+            self.fail(failure);
+        }
+    }
+
+    fn fail(&self, failure: QueryFailure) {
+        self.metrics
+            .add(table::QUERY_REQUESTS_FAILED.at((self.method, failure)), 1);
+    }
+}
+
+impl Drop for Outstanding<'_> {
+    fn drop(&mut self) {
+        if !self.answered {
+            self.fail(QueryFailure::Unanswered);
+        }
     }
 }
 

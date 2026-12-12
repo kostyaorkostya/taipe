@@ -20,7 +20,7 @@ use taipe_core::log::Harness;
 use taipe_core::log::{
     Digest, IdentityId, Lsn, StorageError, StreamId, TopicId, TrainError, Trainable, Trained,
 };
-use taipe_core::search::{CursorSeal, Interrupt, Page, Query, Search, SearchError};
+use taipe_core::search::{Counts, CursorSeal, Interrupt, Page, Query, Search, SearchError};
 use tracing::warn;
 
 use crate::checkpoint::{self, CheckpointMode, WalCheckpoint};
@@ -401,8 +401,9 @@ impl Search for SqliteIndexReader {
         query: &Query,
         seal: &dyn CursorSeal,
         interrupt: &Interrupt,
+        counts: &Counts,
     ) -> Result<Page, SearchError> {
-        retry_recovery(|| self.db.search(query, seal, interrupt))
+        retry_recovery(|| self.db.search(query, seal, interrupt, counts))
     }
 }
 
@@ -1231,8 +1232,9 @@ macro_rules! read_through_db {
                 query: &Query,
                 seal: &dyn CursorSeal,
                 interrupt: &Interrupt,
+                counts: &Counts,
             ) -> Result<Page, SearchError> {
-                self.db.search(query, seal, interrupt)
+                self.db.search(query, seal, interrupt, counts)
             }
         }
     };
@@ -2419,7 +2421,7 @@ mod tests {
         use taipe_core::index::{DocId, IndexRead, IndexWrite, SessionHandle};
         use taipe_core::log::{Digest, Lsn, StorageError, TrainError, Trained};
         use taipe_core::search::conformance::interrupt_after;
-        use taipe_core::search::{Order, PlainSeal, Query, Search};
+        use taipe_core::search::{Counts, Order, PlainSeal, Query, Search};
         use tempfile::TempDir;
 
         use super::super::{DICTIONARY, SqliteIndex, SqliteIndexReader};
@@ -2635,7 +2637,12 @@ mod tests {
                 ..Query::default()
             };
             let search = |index: &SqliteIndex| {
-                index.search(&query, &PlainSeal, &interrupt_after(usize::MAX).0)
+                index.search(
+                    &query,
+                    &PlainSeal,
+                    &interrupt_after(usize::MAX).0,
+                    &Counts::default(),
+                )
             };
             for sql in DAMAGES {
                 let dir = TempDir::new().unwrap();
@@ -2877,7 +2884,12 @@ mod tests {
             };
             let search = || {
                 index
-                    .search(&query, &PlainSeal, &interrupt_after(usize::MAX).0)
+                    .search(
+                        &query,
+                        &PlainSeal,
+                        &interrupt_after(usize::MAX).0,
+                        &Counts::default(),
+                    )
                     .unwrap()
             };
             let before = dictionary_loads(&index);

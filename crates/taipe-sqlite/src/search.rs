@@ -9,7 +9,9 @@ use taipe_core::index::{
 };
 use taipe_core::log::{Lsn, StorageError};
 use taipe_core::search::backend::{Chosen, DocView, Plan, Scratch};
-use taipe_core::search::{CursorSeal, Interrupt, Order, Page, Query, Search, SearchError, TimeKey};
+use taipe_core::search::{
+    Counts, CursorSeal, Interrupt, Order, Page, Query, Search, SearchError, TimeKey,
+};
 
 use crate::codec::Decoders;
 use crate::error::Error;
@@ -76,13 +78,14 @@ impl Search for IndexDb {
         query: &Query,
         seal: &dyn CursorSeal,
         interrupt: &Interrupt,
+        counts: &Counts,
     ) -> Result<Page, SearchError> {
         // One read transaction, so that the page sees one state of the index
         // even if the indexer rewinds it meanwhile.
         let tx = self.conn.unchecked_transaction().map_err(storage)?;
         let page = self.decoding(|| {
             self.interruptible(interrupt, || {
-                let plan = Plan::new(self, query, seal, interrupt)?;
+                let plan = Plan::new(self, query, seal, interrupt, counts)?;
                 let mut terms = String::new();
                 match_expression(query.terms.iter().map(String::as_str), &mut terms)?;
                 let terms = (!terms.is_empty()).then_some(terms.as_str());
@@ -484,7 +487,7 @@ mod tests {
     use taipe_core::log::Lsn;
     use taipe_core::search::conformance::interrupt_after;
     use taipe_core::search::{
-        Collapse, Filter, Order, Page, PlainSeal, Query, Search, SearchError,
+        Collapse, Counts, Filter, Interrupt, Order, Page, PlainSeal, Query, Search, SearchError,
     };
 
     use super::{BY_ID, Direction, HIT, RELEVANCE, SESSION_ID, Select, storage, walk_sql};
@@ -749,7 +752,12 @@ mod tests {
     }
 
     fn search(index: &SqliteIndex, query: &Query) -> Result<Page, SearchError> {
-        index.search(query, &PlainSeal, &interrupt_after(usize::MAX).0)
+        index.search(
+            query,
+            &PlainSeal,
+            &interrupt_after(usize::MAX).0,
+            &Counts::default(),
+        )
     }
 
     fn terms(order: Order) -> Query {
@@ -926,6 +934,55 @@ mod tests {
         }
     }
 
+    fn holding(texts: &[&str]) -> SqliteIndex {
+        let mut index = SqliteIndex::open_in_memory(1 << 20).unwrap();
+        index.reset(HEADER).unwrap();
+        let docs: Vec<Parsed> = (1..)
+            .zip(texts)
+            .map(|(lsn, text)| doc(lsn, 0, &format!("r{lsn}"), text))
+            .collect();
+        apply(&mut index, texts.len() as u64, docs);
+        index
+    }
+
+    fn needle(order: Order, limit: u16) -> Query {
+        Query {
+            terms: vec!["needle".to_owned()],
+            order,
+            limit,
+            ..Query::default()
+        }
+    }
+
+    #[test]
+    fn a_search_counts_the_candidates_its_index_proposes_and_no_other_doc() {
+        let index = holding(&["needle", "nee eed edl dle", "xyz"]);
+        for order in [Order::Relevance, Order::Newest] {
+            let counts = Counts::default();
+            let page = index
+                .search(&needle(order, 20), &PlainSeal, &Interrupt::NEVER, &counts)
+                .unwrap();
+            assert_eq!(page.hits.len(), 1, "{order:?}");
+            assert_eq!((counts.candidates(), counts.checked()), (2, 2), "{order:?}");
+        }
+    }
+
+    #[test]
+    fn a_later_page_in_a_time_order_counts_no_candidate_before_its_cursor() {
+        let index = holding(&["needle"; 5]);
+        let first = search(&index, &needle(Order::Newest, 2)).unwrap();
+        let counts = Counts::default();
+        let later = Query {
+            after: first.next,
+            ..needle(Order::Newest, 2)
+        };
+        let page = index
+            .search(&later, &PlainSeal, &Interrupt::NEVER, &counts)
+            .unwrap();
+        assert_eq!(page.hits.len(), 2);
+        assert_eq!((counts.candidates(), counts.checked()), (3, 3));
+    }
+
     /// The plan alone checks the interrupt four times for this page: once
     /// as it starts, for each of the two docs it is fed, and for the hit.
     #[test]
@@ -938,12 +995,19 @@ mod tests {
             ..Query::default()
         };
         let (counting, asked) = interrupt_after(usize::MAX);
-        let page = index.search(&query, &PlainSeal, &counting).unwrap();
+        let page = index
+            .search(&query, &PlainSeal, &counting, &Counts::default())
+            .unwrap();
         assert_eq!(page.hits.len(), 1);
         let asked = asked.load(Ordering::Relaxed);
         assert!(asked > 8, "{asked} checks");
         assert!(matches!(
-            index.search(&query, &PlainSeal, &interrupt_after(4).0),
+            index.search(
+                &query,
+                &PlainSeal,
+                &interrupt_after(4).0,
+                &Counts::default()
+            ),
             Err(SearchError::Interrupted)
         ));
     }

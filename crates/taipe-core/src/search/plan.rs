@@ -7,7 +7,7 @@ use super::matcher::Matcher;
 use super::rank::{Match, rank};
 use super::snippet::snippet;
 use super::{
-    After, Ambiguous, Candidate, Cursor, CursorAd, CursorSeal, Hit, Input, Interrupt,
+    After, Ambiguous, Candidate, Counts, Cursor, CursorAd, CursorSeal, Hit, Input, Interrupt,
     MAX_CANDIDATES, Order, Page, Query, RELEVANCE_CAP, SNIPPET_BYTES, SealedCursor, SearchError,
     TimeKey,
 };
@@ -28,6 +28,7 @@ pub struct Plan<'q> {
     query: &'q Query,
     seal: &'q dyn CursorSeal,
     interrupt: &'q Interrupt,
+    counts: &'q Counts,
     matcher: Matcher,
     order: Order,
     sessions: HashSet<SessionHandle>,
@@ -80,7 +81,8 @@ impl<'q> Plan<'q> {
     /// Checks `query` against `index`, resolves its session prefixes to
     /// the sessions `index` holds, and opens its cursor with `seal`, which
     /// also seals the page's. `index` must read as of one state for the
-    /// whole search.
+    /// whole search. Adds to `counts` each doc fed to it by a search with
+    /// terms and each doc whose text it reads back and matches.
     ///
     /// # Errors
     ///
@@ -99,6 +101,7 @@ impl<'q> Plan<'q> {
         query: &'q Query,
         seal: &'q dyn CursorSeal,
         interrupt: &'q Interrupt,
+        counts: &'q Counts,
     ) -> Result<Self, SearchError> {
         query.check()?;
         interrupt.check()?;
@@ -173,6 +176,7 @@ impl<'q> Plan<'q> {
             query,
             seal,
             interrupt,
+            counts,
             matcher: Matcher::new(&terms, &query.exclude),
             order,
             sessions,
@@ -246,6 +250,7 @@ impl<'q> Plan<'q> {
         text: impl FnOnce() -> Result<Option<T>, SearchError>,
         scratch: &mut Scratch,
     ) -> Result<bool, SearchError> {
+        self.fed();
         if !self.matcher.reads_text() {
             return Ok(self.filters(doc));
         }
@@ -259,7 +264,7 @@ impl<'q> Plan<'q> {
             plan: self,
             bump,
             scratch: Scratch::default(),
-            candidates: Vec::new(),
+            matches: Vec::new(),
         }
     }
 
@@ -343,9 +348,17 @@ impl<'q> Plan<'q> {
         let Some(text) = text()? else {
             return Ok(None);
         };
+        self.counts.add_checked();
         Ok(self
             .matcher
             .matches(text.as_ref(), &mut scratch.folded, &mut scratch.tf))
+    }
+
+    /// Counts a doc fed to it as a candidate if the query has terms.
+    fn fed(&self) {
+        if !self.query.terms.is_empty() {
+            self.counts.add_candidate();
+        }
     }
 
     fn filters(&self, doc: &DocView<'_>) -> bool {
@@ -528,7 +541,7 @@ pub struct Ranked<'a> {
     plan: &'a Plan<'a>,
     bump: &'a Bump,
     scratch: Scratch,
-    candidates: Vec<Match<'a>>,
+    matches: Vec<Match<'a>>,
 }
 
 impl Ranked<'_> {
@@ -545,14 +558,15 @@ impl Ranked<'_> {
         text: impl FnOnce() -> Result<Option<T>, SearchError>,
     ) -> Result<ControlFlow<()>, SearchError> {
         self.plan.interrupt.check()?;
+        self.plan.fed();
         if let Some(chars) = self.plan.check(doc, text, &mut self.scratch)? {
-            self.candidates.push(Match {
+            self.matches.push(Match {
                 key: TimeKey::new(doc.ts, doc.id),
                 session: doc.session,
                 tf: self.bump.alloc_slice_copy(&self.scratch.tf),
                 chars,
             });
-            if self.candidates.len() == RELEVANCE_CAP {
+            if self.matches.len() == RELEVANCE_CAP {
                 return Ok(ControlFlow::Break(()));
             }
         }
@@ -569,9 +583,9 @@ impl Ranked<'_> {
             _ => 0,
         };
         let mut seen = HashSet::new();
-        let mut ranked = rank(&self.candidates).into_iter().filter(|&(i, _)| {
+        let mut ranked = rank(&self.matches).into_iter().filter(|&(i, _)| {
             !self.plan.collapses()
-                || self.candidates[i]
+                || self.matches[i]
                     .session
                     .is_none_or(|session| seen.insert(session))
         });
@@ -579,7 +593,7 @@ impl Ranked<'_> {
             .by_ref()
             .skip(shown)
             .take(self.plan.limit())
-            .map(|(i, _)| self.candidates[i].key.doc)
+            .map(|(i, _)| self.matches[i].key.doc)
             .collect();
         let more = ranked.next().is_some();
         Ok(Chosen {
@@ -677,7 +691,7 @@ mod tests {
     use crate::index::{Doc, IndexRead, IndexWrite, Kind, MemoryIndex};
     use crate::log::Lsn;
     use crate::search::conformance::interrupt_after;
-    use crate::search::{Filter, Interrupt, Order, PlainSeal, Query, SearchError};
+    use crate::search::{Counts, Filter, Interrupt, Order, PlainSeal, Query, SearchError};
 
     fn index() -> MemoryIndex {
         let mut index = MemoryIndex::new();
@@ -709,7 +723,8 @@ mod tests {
     fn read_texts(query: &Query) -> Vec<u64> {
         let index = index();
         let docs = index.scan(None, Lsn(6), 6).unwrap();
-        let plan = Plan::new(&index, query, &PlainSeal, &Interrupt::NEVER).unwrap();
+        let counts = Counts::default();
+        let plan = Plan::new(&index, query, &PlainSeal, &Interrupt::NEVER, &counts).unwrap();
         let read = RefCell::new(Vec::new());
         let text = |doc: &Doc| {
             let read = &read;
@@ -809,7 +824,8 @@ mod tests {
             next: None,
         };
         let query = Query::default();
-        let plan = Plan::new(&index, &query, &PlainSeal, &Interrupt::NEVER).unwrap();
+        let counts = Counts::default();
+        let plan = Plan::new(&index, &query, &PlainSeal, &Interrupt::NEVER, &counts).unwrap();
         let page = plan
             .page(chosen(), |id| {
                 let entry = index.checkpoint_at_or_before(id.lsn)?;
@@ -827,7 +843,8 @@ mod tests {
         assert_eq!(read, ["needle 2", "needle 4", "needle 6"]);
 
         let (interrupt, _) = interrupt_after(1);
-        let plan = Plan::new(&index, &query, &PlainSeal, &interrupt).unwrap();
+        let counts = Counts::default();
+        let plan = Plan::new(&index, &query, &PlainSeal, &interrupt, &counts).unwrap();
         let stopped = plan.page(chosen(), |_| -> Result<Option<(Doc, _)>, _> {
             panic!("read after the interrupt")
         });
@@ -847,14 +864,24 @@ mod tests {
         let without_terms = prompts(Query::default());
         let mut scratch = Scratch::default();
         for query in [&with_terms, &without_terms] {
-            let plan = Plan::new(&index, query, &PlainSeal, &Interrupt::NEVER).unwrap();
+            let counts = Counts::default();
+            let plan = Plan::new(&index, query, &PlainSeal, &Interrupt::NEVER, &counts).unwrap();
             let admitted = plan.admits(&DocView::from(response), unread, &mut scratch);
             assert!(!admitted.unwrap());
         }
-        let plan = Plan::new(&index, &without_terms, &PlainSeal, &Interrupt::NEVER).unwrap();
+        let counts = Counts::default();
+        let plan = Plan::new(
+            &index,
+            &without_terms,
+            &PlainSeal,
+            &Interrupt::NEVER,
+            &counts,
+        )
+        .unwrap();
         let admitted = plan.admits(&DocView::from(prompt), unread, &mut scratch);
         assert!(admitted.unwrap());
-        let plan = Plan::new(&index, &with_terms, &PlainSeal, &Interrupt::NEVER).unwrap();
+        let counts = Counts::default();
+        let plan = Plan::new(&index, &with_terms, &PlainSeal, &Interrupt::NEVER, &counts).unwrap();
         let text = || Ok(Some(prompt.text.as_str()));
         assert!(
             plan.admits(&DocView::from(prompt), text, &mut scratch)

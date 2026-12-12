@@ -316,11 +316,16 @@ impl ingest::RestoreMarker for RestoringMarker {
 /// thread for each of `channels` with readers of its own, until the query
 /// front closes them all, stopping the requests it marks in each channel's
 /// cancels table. It checks the front's requests with `keys`, seals and
-/// opens cursors with `seal`, and tells searches' deadlines by `clock`.
+/// opens cursors with `seal`, tells searches' deadlines by `clock`, and
+/// records into `metrics`.
 ///
 /// # Errors
 ///
 /// Returns the first channel's error, once every thread has ended.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each is a part its process hands the query worker"
+)]
 pub fn query(
     config: &QueryConfig,
     channels: Vec<(UnixStream, Cancels)>,
@@ -329,6 +334,7 @@ pub fn query(
     incarnation: IncarnationId,
     max_frame: usize,
     clock: &Arc<dyn Clock + Send + Sync>,
+    metrics: &Arc<dyn MetricsWrite + Send + Sync>,
 ) -> Result<(), taipe_ipc::Error> {
     thread::scope(|scope| {
         let threads: Vec<_> = channels
@@ -339,7 +345,7 @@ pub fn query(
                 scope.spawn(move || {
                     let _span = info_span!("query", lane).entered();
                     let mut readers = SqliteReaders::new(&config.data, config.line_ceiling);
-                    query::Worker::new(&mut readers, seal, clock).serve(
+                    query::Worker::new(&mut readers, seal, clock, Arc::clone(metrics)).serve(
                         &mut stream,
                         Some(&cancels),
                         keys,
@@ -498,6 +504,7 @@ pub async fn ingest_front(
 /// `channels`, until `stop` resolves. Then it ends
 /// every connection as the server shuts down, and returns once they have
 /// drained, or the drain timeout dropped them, and every channel has closed.
+/// Records what it reads, queues and answers into `metrics`.
 ///
 /// # Errors
 ///
@@ -516,6 +523,7 @@ pub async fn query_front(
     stop: impl Future<Output = ()>,
     random: Rc<dyn Random>,
     clock: Rc<dyn Clock>,
+    metrics: Rc<dyn MetricsWrite>,
 ) -> Result<(), FrontError> {
     let mut workers = Vec::new();
     let mut drivers = Vec::new();
@@ -539,6 +547,7 @@ pub async fn query_front(
         workers,
         random,
         clock,
+        metrics,
     )?);
     front.run(listener, stop).await;
     drop(front);

@@ -154,7 +154,7 @@ mod tests {
     };
     use taipe_core::log::conformance::{push, stream};
     use taipe_core::log::{Harness, Logs, Lsn, ReadLimit, TopicId};
-    use taipe_core::search::{Interrupt, PlainSeal, Query, Readers};
+    use taipe_core::search::{Counts, Interrupt, PlainSeal, Query, Readers};
     use tempfile::TempDir;
 
     use super::SqliteReaders;
@@ -401,6 +401,7 @@ mod tests {
                 },
                 &PlainSeal,
                 &Interrupt::NEVER,
+                &Counts::default(),
             )
             .unwrap();
         assert_eq!(page.hits.len(), 1);

@@ -25,10 +25,12 @@ use taipe_core::registry::{
     TopicPage,
 };
 use taipe_core::search::{
-    CursorSeal, Filter, GrepSearch, Interrupt, Page, PlainSeal, Query, Readers, Search,
+    Counts, CursorSeal, Filter, GrepSearch, Interrupt, Page, PlainSeal, Query, Readers, Search,
     SearchError, SearchIndex,
 };
 use taipe_ipc::{Cancels, Client, IncarnationId};
+use taipe_metrics::table::{self, QueryFailure, QueryMethod};
+use taipe_metrics::{MemoryMetrics, MetricsRead as _};
 use taipe_roles::acl::{self, Acl, Unauthorized};
 use taipe_roles::key_holder::KeyHolder;
 use taipe_roles::query::front::{Accepting, Config, Front};
@@ -301,6 +303,7 @@ impl Search for Slow {
         query: &Query,
         seal: &dyn CursorSeal,
         interrupt: &Interrupt,
+        counts: &Counts,
     ) -> Result<Page, SearchError> {
         let terms = query.terms.join(" ");
         self.searched.lock().unwrap().started.push(terms);
@@ -313,7 +316,7 @@ impl Search for Slow {
                 thread::sleep(Duration::from_millis(1));
             }
         }
-        self.grep.search(query, seal, interrupt)
+        self.grep.search(query, seal, interrupt, counts)
     }
 }
 
@@ -372,6 +375,7 @@ async fn workers(lanes: usize, searched: &Searched) -> Vec<Client<Queries>> {
                 &mut readers,
                 &PlainSeal,
                 std::sync::Arc::new(taipe_core::clock::SystemClock),
+                Arc::new(MemoryMetrics::new()),
             )
             .serve(
                 &mut theirs,
@@ -401,6 +405,7 @@ struct Listening {
     front: Rc<Front>,
     arrivals: Arrivals,
     searched: Searched,
+    metrics: Rc<MemoryMetrics>,
 }
 
 async fn front_with(config: Config, lanes: usize) -> Listening {
@@ -436,6 +441,7 @@ async fn front_lasting(
     ttl: Duration,
 ) -> Listening {
     let key_holder = key_holder(config.limits(), ttl).await;
+    let metrics = Rc::new(MemoryMetrics::new());
     let front = Rc::new(
         Front::new(
             config,
@@ -446,6 +452,7 @@ async fn front_lasting(
             workers,
             std::rc::Rc::new(taipe_wire::OsRandom),
             std::rc::Rc::new(taipe_core::clock::SystemClock),
+            Rc::clone(&metrics) as Rc<dyn taipe_metrics::MetricsWrite>,
         )
         .unwrap(),
     );
@@ -458,6 +465,7 @@ async fn front_lasting(
         front,
         arrivals,
         searched,
+        metrics,
     }
 }
 
@@ -487,6 +495,41 @@ impl Listening {
     /// `Authorize`.
     async fn settle(&self) {
         connect(self, SEARCHER).await;
+    }
+}
+
+impl Listening {
+    fn requests(&self, method: QueryMethod) -> u64 {
+        self.metrics.counter(table::QUERY_REQUESTS.at(method))
+    }
+
+    fn failed(&self, method: QueryMethod, failure: QueryFailure) -> u64 {
+        self.metrics
+            .counter(table::QUERY_REQUESTS_FAILED.at((method, failure)))
+    }
+
+    /// Returns every request counted as failed, by method and reason.
+    fn failures(&self) -> Vec<(QueryMethod, QueryFailure, u64)> {
+        let methods = [QueryMethod::Search, QueryMethod::Show, QueryMethod::List];
+        let failures = [
+            QueryFailure::Busy,
+            QueryFailure::Deadline,
+            QueryFailure::Denied,
+            QueryFailure::Unavailable,
+            QueryFailure::Unanswered,
+        ];
+        methods
+            .into_iter()
+            .flat_map(|method| failures.map(|failure| (method, failure)))
+            .map(|(method, failure)| (method, failure, self.failed(method, failure)))
+            .filter(|&(.., failed)| failed > 0)
+            .collect()
+    }
+
+    /// Returns how many requests the front handed to its worker.
+    fn handed(&self) -> u64 {
+        let waited = self.metrics.histogram(table::QUERY_WAIT_DURATION);
+        waited.buckets.iter().sum::<u64>() + waited.above
     }
 }
 
@@ -853,6 +896,16 @@ async fn a_request_past_its_identitys_queue_is_busy_and_a_later_one_on_its_conne
     };
     assert!(drawn_from(retry_after).contains(&retry_after_ms));
     assert!(cli.page("gamma").await.is_ok());
+    assert_eq!(front.requests(QueryMethod::Search), 4);
+    assert_eq!(front.requests(QueryMethod::Show), 1);
+    assert_eq!(
+        front.failures(),
+        [
+            (QueryMethod::Search, QueryFailure::Deadline, 1),
+            (QueryMethod::Show, QueryFailure::Busy, 1),
+        ]
+    );
+    assert_eq!(front.handed(), 4);
 }
 
 /// Returns the waits a front draws from a configured `retry_after`: from
@@ -879,6 +932,11 @@ async fn a_search_past_its_budget_fails_and_the_next_is_answered() {
     ));
     assert!((SystemClock.now() - started) < Duration::from_millis(2500));
     assert!(cli.page("alpha").await.is_ok());
+    assert_eq!(front.requests(QueryMethod::Search), 2);
+    assert_eq!(
+        front.failures(),
+        [(QueryMethod::Search, QueryFailure::Deadline, 1)]
+    );
 }
 
 #[compio::test]
@@ -992,6 +1050,11 @@ async fn a_request_the_registry_cannot_be_read_for_is_unavailable_and_the_connec
     let front = front_asking(|| Asked::Refuse(Unauthorized::Unavailable)).await;
     let mut cli = connect(&front, READER).await;
     assert_eq!(cli.page("alpha").await, Err(Failure::Unavailable));
+    assert_eq!(
+        front.failures(),
+        [(QueryMethod::Search, QueryFailure::Unavailable, 1)]
+    );
+    assert_eq!(front.handed(), 0);
     cli.client.finish();
     cli.flush().await;
     assert_eq!(cli.event().await, Some(Event::End(Reason::Done)));
@@ -1003,6 +1066,10 @@ async fn a_request_the_acl_server_refuses_goes_unanswered_and_ends_the_connectio
     let mut cli = connect(&front, READER).await;
     cli.search("alpha").await;
     assert_eq!(cli.event().await, Some(Event::End(Reason::Protocol)));
+    assert_eq!(
+        front.failures(),
+        [(QueryMethod::Search, QueryFailure::Unanswered, 1)]
+    );
 }
 
 #[compio::test]
@@ -1011,6 +1078,11 @@ async fn a_request_the_registry_denies_is_denied_and_the_connection_stays_open()
     let mut cli = connect(&front, READER).await;
     assert_eq!(cli.page("alpha").await, Err(Failure::Denied));
     assert_eq!(cli.page("beta").await, Err(Failure::Denied));
+    assert_eq!(
+        front.failures(),
+        [(QueryMethod::Search, QueryFailure::Denied, 2)]
+    );
+    assert_eq!(front.handed(), 2);
     cli.client.finish();
     cli.flush().await;
     assert_eq!(cli.event().await, Some(Event::End(Reason::Done)));
@@ -1187,6 +1259,10 @@ async fn a_frame_that_fails_ends_the_connection_without_awaiting_its_answers() {
         "waited {:?}",
         (SystemClock.now() - started)
     );
+    assert_eq!(
+        front.failures(),
+        [(QueryMethod::Search, QueryFailure::Unanswered, 1)]
+    );
 }
 
 #[compio::test]
@@ -1288,7 +1364,8 @@ async fn budgets_too_short_to_run_are_refused() {
             acl,
             workers(1, &Searched::default()).await,
             std::rc::Rc::new(taipe_wire::OsRandom),
-            std::rc::Rc::new(taipe_core::clock::SystemClock)
+            std::rc::Rc::new(taipe_core::clock::SystemClock),
+            Rc::new(MemoryMetrics::new()),
         )
         .is_err()
     );
@@ -1464,6 +1541,7 @@ async fn recording_worker(asks: &Asks, searched: &Searched) -> (Client<Queries>,
             &mut readers,
             &PlainSeal,
             std::sync::Arc::new(taipe_core::clock::SystemClock),
+            Arc::new(MemoryMetrics::new()),
         );
         let keys = support::worker_keys();
         let mut serving = worker.serving(&keys);

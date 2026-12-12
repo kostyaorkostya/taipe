@@ -28,7 +28,7 @@ use taipe_core::log::{
 use taipe_core::registry::{
     Capabilities, Capability, Change, Operation, OperationId, PublicKey, RegistryWrite,
 };
-use taipe_core::search::{Interrupt, PlainSeal, Query, Search as _};
+use taipe_core::search::{Counts, Interrupt, PlainSeal, Query, Search as _};
 use taipe_ipc::frame::{FrameReader, write_frame, write_message};
 use taipe_ipc::{CANCEL_SLOTS, Cancels, Client, IncarnationId, PollClient, Protocol, Stream};
 use taipe_redact::Rule;
@@ -846,6 +846,7 @@ async fn query_searches_and_shows_from_sqlite() {
             INCARNATION,
             MAX_FRAME,
             &shared_clock(),
+            &unread_metrics(),
         )
     });
     let mut clients = Vec::new();
@@ -1114,6 +1115,7 @@ fn the_indexer_indexes_claude_code_transcripts_until_stopped() {
             },
             &PlainSeal,
             &Interrupt::NEVER,
+            &Counts::default(),
         )
         .unwrap();
     assert_eq!(page.hits.len(), 1);
@@ -2071,6 +2073,7 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
             INCARNATION,
             MAX_FRAME,
             &shared_clock(),
+            &unread_metrics(),
         )
     });
     let (acl_ours, mut acl_theirs) = net::UnixStream::pair().unwrap();
@@ -2113,6 +2116,7 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
         },
         std::rc::Rc::new(taipe_wire::OsRandom),
         std::rc::Rc::new(taipe_core::clock::SystemClock),
+        std::rc::Rc::new(taipe_metrics::MemoryMetrics::new()),
     ));
 
     arrivals.listening().await;
@@ -2275,6 +2279,7 @@ async fn front_beside(
                 INCARNATION,
                 MAX_FRAME,
                 &shared_clock(),
+                &unread_metrics(),
             )
         });
         let channels = QueryFrontChannels {
@@ -2282,14 +2287,13 @@ async fn front_beside(
             acl,
             key_holder,
         };
-        let config = query::front::Config::default();
         let config = query::front::Config {
             show_budget: if refused {
                 Duration::ZERO
             } else {
-                config.show_budget
+                query::front::Config::default().show_budget
             },
-            ..config
+            ..query::front::Config::default()
         };
         let ended = query_front(
             front_config(config),
@@ -2301,6 +2305,7 @@ async fn front_beside(
             stop,
             std::rc::Rc::new(taipe_wire::OsRandom),
             std::rc::Rc::new(taipe_core::clock::SystemClock),
+            std::rc::Rc::new(taipe_metrics::MemoryMetrics::new()),
         )
         .await;
         joined(worker).await.unwrap();
