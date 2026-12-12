@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use argh::FromArgs;
 use taipe_core::clock::SystemClock;
 use taipe_roles::Mode;
-use taipe_server::{AdminArgs, PrintArgs, Process, child, starter};
+use taipe_server::{AdminArgs, PrintArgs, Process, StatusArgs, child, starter};
 use taipe_sys::Inherited;
 use taipe_wire::OsRandom;
 
@@ -25,6 +25,7 @@ enum Command {
     Admin(AdminArgs),
     PublicKey(PublicKey),
     Print(PrintArgs),
+    Status(StatusArgs),
     Process(ProcessArgs),
 }
 
@@ -84,6 +85,7 @@ fn main() -> ExitCode {
         Command::Admin(admin) => admin.run(&SystemClock),
         Command::PublicKey(public) => starter::print_public_key(&public.key),
         Command::Print(print) => print.run(),
+        Command::Status(status) => status.run(&SystemClock),
         Command::Process(process) => {
             #[allow(unsafe_code)]
             // SAFETY: as for `run`.

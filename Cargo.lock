@@ -2655,6 +2655,7 @@ dependencies = [
  "fastrand",
  "futures-channel",
  "hex",
+ "httparse",
  "jiff",
  "mimalloc",
  "prost",

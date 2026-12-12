@@ -17,6 +17,7 @@ mod resources;
 mod role;
 mod scrapes;
 pub mod starter;
+mod status;
 mod temp;
 mod watchdog;
 
@@ -60,6 +61,7 @@ pub use config::{
 pub use print::PrintArgs;
 pub use role::{Process, Role};
 pub use scrapes::{Served, serve_metrics};
+pub use status::StatusArgs;
 pub use taipe_log::{LogConfig, LogError, LogFormat, LogLevel};
 
 /// How a process that writes databases checkpoints them.

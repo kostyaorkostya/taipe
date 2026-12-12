@@ -1,0 +1,444 @@
+//! `taipe-server status` over data directories made by hand and over a
+//! server started from the binary.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::process::Command;
+
+use curve25519_dalek::MontgomeryPoint;
+use rustix::process::{Pid, Signal, kill_process};
+use serde_json::{Value, json};
+use taipe_core::index::Timestamp;
+use taipe_core::index::conformance::Lines;
+use taipe_core::index::{Indexer, Parsers, Step, Watch};
+use taipe_core::log::conformance::push;
+use taipe_core::log::{Harness, IdentityId, ReadLimit, StreamId, TopicId};
+use taipe_core::registry::{Change, PublicKey, RegistryWrite};
+use taipe_sqlite::{SqliteLogs, SqliteReader, SqliteRegistry, create_index, index_path, log_path};
+use tempfile::TempDir;
+
+mod support;
+
+use support::{BIN, Server, TOPIC, register, wait_for};
+
+const ALPHA: TopicId = TopicId([1; 16]);
+const BETA: TopicId = TopicId([2; 16]);
+const GAMMA: TopicId = TopicId([3; 16]);
+const CEILING: u64 = 1 << 20;
+
+/// Runs `status` on the configuration in `dir`, and returns its exit code
+/// and the records it printed.
+fn status(dir: &Path) -> (i32, Vec<Value>) {
+    let output = Command::new(BIN)
+        .args(["status", "--config"])
+        .arg(dir.join("server.toml"))
+        .output()
+        .unwrap();
+    let records = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    (output.status.code().unwrap(), records)
+}
+
+/// Returns the records of `kind`.
+fn of(records: &[Value], kind: &str) -> Vec<Value> {
+    records
+        .iter()
+        .filter(|record| record["kind"] == kind)
+        .cloned()
+        .collect()
+}
+
+/// Writes a configuration in `dir` whose data directory is `data` under
+/// it, with no metrics socket.
+fn configure(dir: &Path) {
+    std::fs::write(
+        dir.join("server.toml"),
+        format!(
+            "data = \"{}\"\nkey = \"server.key\"\n\n[ingest.worker]\nrules = []\n",
+            dir.join("data").display()
+        ),
+    )
+    .unwrap();
+}
+
+/// Records in the control database under `data` the topics alpha and beta,
+/// gamma deleted, and an identity writing each of alpha and beta and one
+/// writing none.
+fn registry(data: &Path) {
+    let mut registry = SqliteRegistry::open(data).unwrap();
+    let mut apply = |change| registry.apply(change, Timestamp(0)).unwrap();
+    for (id, name) in [(ALPHA, "alpha"), (BETA, "beta"), (GAMMA, "gamma")] {
+        apply(Change::CreateTopic {
+            id,
+            name: name.into(),
+        });
+    }
+    apply(Change::DeleteTopic { id: GAMMA });
+    for (byte, name, write_topic) in [
+        (7, "alpha-writer", Some(ALPHA)),
+        (8, "beta-writer", Some(BETA)),
+        (9, "reader", None),
+    ] {
+        apply(Change::AddIdentity {
+            id: IdentityId([byte; 16]),
+            name: name.into(),
+            key: PublicKey(MontgomeryPoint::mul_base_clamped([byte; 32]).to_bytes()),
+            write_topic,
+            allowances: BTreeMap::new(),
+            list: write_topic.is_none(),
+        });
+    }
+}
+
+fn stream(identity: u8, path: &str) -> StreamId {
+    StreamId::new(IdentityId([identity; 16]), path.to_owned())
+}
+
+/// Makes the log of `topic` under `data`, holding `lines` on each of
+/// `streams`.
+fn log(data: &Path, topic: TopicId, streams: &[StreamId], lines: &[&str]) {
+    let mut logs = SqliteLogs::new(data);
+    let log = logs.create(topic).unwrap();
+    for stream in streams {
+        push(log, stream, "lines", lines);
+    }
+}
+
+/// Makes the index of `topic` under `data` and indexes its log, `entries`
+/// at a time, `steps` times.
+fn index(data: &Path, topic: TopicId, entries: usize, steps: usize) {
+    let indexer = Indexer::new(
+        Parsers::new(1, CEILING).with(Harness::from("lines"), Box::new(Lines)),
+        ReadLimit::entries(entries),
+    );
+    let log = SqliteReader::open(log_path(data, topic)).unwrap();
+    let mut index = create_index(data, topic, CEILING).unwrap();
+    indexer.recover(&log, &mut index).unwrap();
+    for _ in 0..steps {
+        assert!(matches!(
+            indexer.step(&log, &mut index, Watch::NONE).unwrap(),
+            Step::Indexed(_)
+        ));
+    }
+}
+
+/// Returns the `topic` record status prints of `topic` named `name`, live,
+/// with `read` added.
+fn topic(topic: TopicId, name: &str, read: &Value) -> Value {
+    let mut record = json!({
+        "kind": "topic",
+        "id": hex::encode(topic.0),
+        "name": name,
+        "state": "live",
+        "log_error": null,
+        "index_error": null,
+    });
+    record
+        .as_object_mut()
+        .unwrap()
+        .extend(read.as_object().unwrap().clone());
+    record
+}
+
+fn identity(byte: u8, name: &str, write_topic: Option<TopicId>, streams: &Value) -> Value {
+    json!({
+        "kind": "identity",
+        "id": hex::encode([byte; 16]),
+        "name": name,
+        "write_topic": write_topic.map(|topic| hex::encode(topic.0)),
+        "streams": streams,
+    })
+}
+
+fn no_socket() -> Value {
+    json!({
+        "kind": "server",
+        "processes": false,
+        "reason": "no_socket",
+        "error": null,
+        "socket": null,
+    })
+}
+
+#[test]
+fn a_topic_behind_its_log_is_told_from_one_indexed_whole() {
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    registry(&data);
+    log(
+        &data,
+        ALPHA,
+        &[stream(7, "a"), stream(7, "b")],
+        &["1\n", "2\n"],
+    );
+    index(&data, ALPHA, 16, 1);
+    log(&data, BETA, &[stream(8, "x")], &["1\n", "2\n", "3\n"]);
+    index(&data, BETA, 1, 1);
+    configure(dir.path());
+
+    let (code, records) = status(dir.path());
+
+    assert_eq!(code, 0);
+    assert_eq!(
+        records,
+        [
+            topic(
+                ALPHA,
+                "alpha",
+                &json!({ "log_end": 4, "streams": 2, "index_position": 4, "entries_behind": 0 })
+            ),
+            topic(
+                BETA,
+                "beta",
+                &json!({ "log_end": 3, "streams": 1, "index_position": 1, "entries_behind": 2 })
+            ),
+            json!({
+                "kind": "topic",
+                "id": hex::encode(GAMMA.0),
+                "name": "gamma",
+                "state": "deleted",
+                "log_end": null,
+                "streams": null,
+                "index_position": null,
+                "entries_behind": null,
+                "log_error": null,
+                "index_error": null,
+            }),
+            identity(7, "alpha-writer", Some(ALPHA), &json!(2)),
+            identity(8, "beta-writer", Some(BETA), &json!(1)),
+            identity(9, "reader", None, &Value::Null),
+            no_socket(),
+        ]
+    );
+}
+
+#[test]
+fn a_topic_with_no_index_yet_is_behind_by_its_whole_log() {
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    registry(&data);
+    log(&data, ALPHA, &[stream(7, "a")], &["1\n", "2\n"]);
+    let index = create_index(&data, BETA, CEILING).unwrap();
+    drop(index);
+    configure(dir.path());
+
+    let (code, records) = status(dir.path());
+
+    assert_eq!(code, 0);
+    let topics = of(&records, "topic");
+    assert_eq!(
+        topics[0],
+        topic(
+            ALPHA,
+            "alpha",
+            &json!({ "log_end": 2, "streams": 1, "index_position": null, "entries_behind": 2 })
+        )
+    );
+    assert_eq!(
+        topics[1],
+        topic(
+            BETA,
+            "beta",
+            &json!({ "log_end": null, "streams": null, "index_position": 0, "entries_behind": null })
+        )
+    );
+    assert_eq!(
+        of(&records, "identity")[1],
+        identity(8, "beta-writer", Some(BETA), &Value::Null)
+    );
+}
+
+#[test]
+fn a_topic_whose_database_is_broken_is_reported_and_the_others_still_are() {
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    registry(&data);
+    log(&data, ALPHA, &[stream(7, "a")], &["1\n"]);
+    index(&data, ALPHA, 16, 1);
+    let broken = log_path(&data, BETA);
+    std::fs::create_dir_all(broken.parent().unwrap()).unwrap();
+    std::fs::write(&broken, b"not a database, and longer than a header").unwrap();
+    log(&data, GAMMA, &[stream(7, "c")], &["1\n"]);
+    let broken = index_path(&data, GAMMA);
+    std::fs::create_dir_all(broken.parent().unwrap()).unwrap();
+    std::fs::write(&broken, b"not a database, and longer than a header").unwrap();
+    let mut registry = SqliteRegistry::open(&data).unwrap();
+    registry
+        .apply(
+            Change::CreateTopic {
+                id: TopicId([4; 16]),
+                name: "delta".into(),
+            },
+            Timestamp(0),
+        )
+        .unwrap();
+    drop(registry);
+    configure(dir.path());
+
+    let (code, records) = status(dir.path());
+
+    assert_eq!(code, 1);
+    let topics = of(&records, "topic");
+    assert_eq!(topics.len(), 4);
+    assert_eq!(
+        topics[0],
+        topic(
+            ALPHA,
+            "alpha",
+            &json!({ "log_end": 1, "streams": 1, "index_position": 1, "entries_behind": 0 })
+        )
+    );
+    assert_eq!(topics[1]["name"], "beta");
+    assert!(topics[1]["log_error"].is_string(), "{}", topics[1]);
+    assert_eq!(topics[1]["index_error"], Value::Null);
+    for field in ["log_end", "streams", "index_position", "entries_behind"] {
+        assert_eq!(topics[1][field], Value::Null, "{field}");
+    }
+    assert_eq!(topics[2]["name"], "gamma");
+    assert_eq!(topics[2]["state"], "deleted");
+    assert_eq!(topics[2]["log_error"], Value::Null);
+    assert_eq!(topics[2]["index_error"], Value::Null);
+    assert_eq!(
+        topics[3],
+        topic(
+            TopicId([4; 16]),
+            "delta",
+            &json!({ "log_end": null, "streams": null, "index_position": null, "entries_behind": null })
+        )
+    );
+    assert_eq!(
+        of(&records, "identity")[1],
+        identity(8, "beta-writer", Some(BETA), &Value::Null)
+    );
+    assert_eq!(of(&records, "server"), [no_socket()]);
+}
+
+#[test]
+fn a_broken_index_leaves_its_topic_without_a_lag() {
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    registry(&data);
+    log(&data, ALPHA, &[stream(7, "a")], &["1\n", "2\n"]);
+    let broken = index_path(&data, ALPHA);
+    std::fs::create_dir_all(broken.parent().unwrap()).unwrap();
+    std::fs::write(&broken, b"not a database, and longer than a header").unwrap();
+    configure(dir.path());
+
+    let (code, records) = status(dir.path());
+
+    assert_eq!(code, 1);
+    let alpha = &of(&records, "topic")[0];
+    assert!(alpha["index_error"].is_string(), "{alpha}");
+    assert_eq!(alpha["log_error"], Value::Null);
+    assert_eq!(alpha["log_end"], 2);
+    assert_eq!(alpha["streams"], 1);
+    assert_eq!(alpha["index_position"], Value::Null);
+    assert_eq!(alpha["entries_behind"], Value::Null);
+}
+
+#[test]
+fn a_data_directory_without_a_control_database_holds_nothing() {
+    let dir = TempDir::new().unwrap();
+    configure(dir.path());
+
+    let (code, records) = status(dir.path());
+
+    assert_eq!(code, 0);
+    assert_eq!(records, [no_socket()]);
+}
+
+#[test]
+fn a_configuration_that_cannot_be_read_prints_nothing() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("server.toml"), "data = \"relative\"\n").unwrap();
+
+    let (code, records) = status(dir.path());
+
+    assert_eq!(code, 1);
+    assert_eq!(records, Vec::<Value>::new());
+}
+
+#[test]
+fn a_running_server_without_a_metrics_socket_is_read_without_its_processes() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    register(dir.path());
+    let server = Server::start(dir.path(), "");
+    server.reported("starting", 1);
+
+    let (code, records) = status(dir.path());
+
+    assert_eq!(code, 0);
+    let topics = of(&records, "topic");
+    assert_eq!(topics.len(), 1);
+    assert_eq!(topics[0]["id"], hex::encode(TOPIC.0));
+    assert_eq!(topics[0]["log_error"], Value::Null);
+    assert_eq!(topics[0]["index_error"], Value::Null);
+    assert_eq!(of(&records, "identity").len(), 1);
+    assert_eq!(records.last().unwrap(), &no_socket());
+    assert_eq!(of(&records, "process"), Vec::<Value>::new());
+}
+
+#[test]
+fn a_server_is_read_with_its_processes_and_once_stopped_without() {
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    register(dir.path());
+    log(&data, TOPIC, &[stream(7, "a")], &["1\n", "2\n"]);
+    let server = Server::start_with_metrics(dir.path(), "");
+    server.reported("starting", 1);
+    let indexed = json!({
+        "log_end": 2,
+        "streams": 1,
+        "index_position": 2,
+        "entries_behind": 0,
+    });
+    let mut running = Vec::new();
+    wait_for(
+        || {
+            let (code, records) = status(dir.path());
+            assert_eq!(code, 0);
+            running = records;
+            of(&running, "topic")[0] == topic(TOPIC, "topic", &indexed)
+        },
+        "status of the topic indexed",
+    );
+    assert_eq!(
+        of(&running, "server"),
+        [json!({ "kind": "server", "processes": true })]
+    );
+    let processes = of(&running, "process");
+    assert_eq!(processes.len(), 13);
+    for name in ["metrics", "indexer"] {
+        let process = processes
+            .iter()
+            .find(|process| process["name"] == name)
+            .unwrap();
+        assert_eq!(process["running"], true, "{process}");
+        assert!(process["starts"].as_u64().unwrap() >= 1, "{process}");
+        assert!(process["last_start"].is_string(), "{process}");
+    }
+
+    kill_process(
+        Pid::from_raw(i32::try_from(server.starter.id()).unwrap()).unwrap(),
+        Signal::TERM,
+    )
+    .unwrap();
+    assert!(server.wait().success());
+    let (code, stopped) = status(dir.path());
+
+    assert_eq!(code, 0);
+    assert_eq!(of(&stopped, "topic"), [topic(TOPIC, "topic", &indexed)]);
+    let server = &of(&stopped, "server")[0];
+    assert_eq!(server["processes"], false);
+    assert_eq!(server["reason"], "unreachable");
+    assert_eq!(
+        server["socket"],
+        dir.path().join("metrics.sock").display().to_string()
+    );
+    assert_eq!(of(&stopped, "process"), Vec::<Value>::new());
+}

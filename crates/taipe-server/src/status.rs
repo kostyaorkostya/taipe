@@ -1,0 +1,894 @@
+//! `taipe-server status`: what the data directory holds and what the metrics
+//! socket serves of the processes, as JSON lines.
+
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::io::{self, BufWriter, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+
+use argh::FromArgs;
+use rustix::net::sockopt::{Timeout, set_socket_timeout};
+use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with};
+use serde_json::{Value, json};
+use taipe_core::clock::Clock;
+use taipe_core::index::IndexRead;
+use taipe_core::log::{IdentityId, LogRead, Lsn, StorageError, TopicId};
+use taipe_core::registry::{RegistryRead, Topic};
+use taipe_core::search::started;
+use taipe_metrics::Label;
+use taipe_metrics::table::{EXITS, ExitReason, LAST_EXIT_FAILED, RUNNING, START_TIMESTAMP, STARTS};
+use taipe_sqlite::{SqliteIndexReader, SqliteReader, SqliteRegistryReader, index_path, log_path};
+
+use crate::ServerConfig;
+use crate::admin_cli::{TIMEOUT, topic_json};
+
+/// Prints each topic's log end and index position, each identity's streams,
+/// and the state of each process as the metrics socket serves it, as JSON
+/// lines.
+#[derive(FromArgs)]
+#[argh(subcommand, name = "status")]
+pub struct StatusArgs {
+    /// the server's configuration file
+    #[argh(option)]
+    config: PathBuf,
+    /// the metrics socket, listen.metrics unless given
+    #[argh(option)]
+    metrics_socket: Option<PathBuf>,
+}
+
+impl StatusArgs {
+    pub fn run(self, clock: &dyn Clock) -> ExitCode {
+        match self.print(&mut BufWriter::new(io::stdout().lock()), clock) {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => ExitCode::FAILURE,
+            Err(error) => {
+                eprintln!("taipe-server status: {error}");
+                ExitCode::FAILURE
+            }
+        }
+    }
+
+    /// Prints every record, and returns whether every topic's log and index
+    /// that it opened could be read.
+    fn print(
+        &self,
+        out: &mut impl Write,
+        clock: &dyn Clock,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        let config = self.config()?;
+        let registry = SqliteRegistryReader::new(&config.data)
+            .refresh()?
+            .unwrap_or_default();
+        let ceiling = config.ingest.front.line_ceiling.get();
+        let mut whole = true;
+        let mut read = HashSet::new();
+        let mut written = BTreeMap::new();
+        for topic in registry.topics() {
+            let status = TopicStatus::read(&config.data, topic, ceiling);
+            whole &= status.log_error.is_none() && status.index_error.is_none();
+            if let Some(streams) = &status.streams {
+                read.insert(topic.id);
+                written.extend(streams.iter().copied().filter(|&(identity, _)| {
+                    registry
+                        .identity(identity)
+                        .is_some_and(|identity| identity.write_topic == Some(topic.id))
+                }));
+            }
+            writeln!(out, "{}", status.json(topic))?;
+        }
+        for identity in registry.identities() {
+            let streams = identity
+                .write_topic
+                .filter(|topic| read.contains(topic))
+                .map(|_| written.get(&identity.id).copied().unwrap_or(0));
+            let line = json!({
+                "kind": "identity",
+                "id": hex::encode(identity.id.0),
+                "name": identity.name,
+                "write_topic": identity.write_topic.map(|topic| hex::encode(topic.0)),
+                "streams": streams,
+            });
+            writeln!(out, "{line}")?;
+        }
+        let socket = self
+            .metrics_socket
+            .clone()
+            .or_else(|| config.listen.metrics.clone());
+        let (server, processes) = Scraped::of(socket.as_deref(), Limits::SCRAPED, clock).json();
+        writeln!(out, "{server}")?;
+        for process in processes {
+            writeln!(out, "{process}")?;
+        }
+        out.flush()?;
+        Ok(whole)
+    }
+
+    /// Reads and checks the configuration file as the starter does, but for
+    /// the key, which it does not read.
+    fn config(&self) -> Result<ServerConfig, Box<dyn std::error::Error>> {
+        let path = self.config.display();
+        let text = fs::read_to_string(&self.config).map_err(|error| format!("{path}: {error}"))?;
+        let config: ServerConfig =
+            toml::from_str(&text).map_err(|error| format!("{path}: {error}"))?;
+        config
+            .validate()
+            .map_err(|error| format!("{path}: {error}"))?;
+        Ok(config)
+    }
+}
+
+/// What `status` read of a topic's databases; `None` where it read nothing.
+#[derive(Default)]
+struct TopicStatus {
+    index_position: Option<Lsn>,
+    index_error: Option<StorageError>,
+    log_end: Option<Lsn>,
+    streams: Option<Vec<(IdentityId, u64)>>,
+    log_error: Option<StorageError>,
+}
+
+impl TopicStatus {
+    /// Reads a live topic's index position, then its log's end and streams,
+    /// each database opened read-only and closed before the next; reads
+    /// nothing of a topic that is not live.
+    fn read(data: &Path, topic: &Topic, ceiling: u64) -> Self {
+        let mut status = Self::default();
+        if !topic.is_live() {
+            return status;
+        }
+        status.index_error = status
+            .read_index(&index_path(data, topic.id), topic.id, ceiling)
+            .err();
+        status.log_error = status.read_log(&log_path(data, topic.id), topic.id).err();
+        status
+    }
+
+    /// Reads the position of the index at `path`, if there is one.
+    fn read_index(
+        &mut self,
+        path: &Path,
+        topic: TopicId,
+        ceiling: u64,
+    ) -> Result<(), StorageError> {
+        if Self::exists(path)? {
+            let index = SqliteIndexReader::open(path, ceiling)?;
+            started(&index, topic)?;
+            self.index_position = Some(index.position()?.lsn);
+        }
+        Ok(())
+    }
+
+    /// Reads where the log at `path` ends and how many streams it holds of
+    /// each identity, if there is one.
+    fn read_log(&mut self, path: &Path, topic: TopicId) -> Result<(), StorageError> {
+        if Self::exists(path)? {
+            let log = SqliteReader::open_for(path, topic)?;
+            let end = log.end()?.lsn;
+            self.streams = Some(log.streams()?);
+            self.log_end = Some(end);
+        }
+        Ok(())
+    }
+
+    /// Returns whether anything is at `path`, telling a missing file from one
+    /// that cannot be reached.
+    fn exists(path: &Path) -> Result<bool, StorageError> {
+        path.try_exists()
+            .map_err(|error| StorageError::new(format!("{}: {error}", path.display())))
+    }
+
+    fn json(&self, topic: &Topic) -> Value {
+        let mut json = topic_json(topic);
+        json["kind"] = json!("topic");
+        let behind = match (self.log_end, &self.index_error) {
+            (Some(end), None) => Some(
+                end.0
+                    .saturating_sub(self.index_position.map_or(0, |at| at.0)),
+            ),
+            _ => None,
+        };
+        json["log_end"] = json!(self.log_end.map(|end| end.0));
+        json["streams"] = json!(
+            self.streams
+                .as_ref()
+                .map(|streams| streams.iter().map(|&(_, n)| n).sum::<u64>())
+        );
+        json["index_position"] = json!(self.index_position.map(|at| at.0));
+        json["entries_behind"] = json!(behind);
+        json["log_error"] = json!(self.log_error.as_ref().map(ToString::to_string));
+        json["index_error"] = json!(self.index_error.as_ref().map(ToString::to_string));
+        json
+    }
+}
+
+/// How much of the metrics server's answer `status` reads, and how long
+/// after it begins to connect it has the whole answer.
+#[derive(Clone, Copy)]
+struct Limits {
+    bytes: usize,
+    within: Duration,
+}
+
+impl Limits {
+    const SCRAPED: Self = Self {
+        bytes: 4 << 20,
+        within: TIMEOUT,
+    };
+}
+
+/// What `status` learned of the processes from the metrics socket.
+#[derive(Debug, PartialEq, Eq)]
+enum Scraped {
+    Processes(Vec<ProcessStatus>),
+    NoSocket,
+    Unreachable { socket: PathBuf, error: String },
+    Failed { socket: PathBuf, error: String },
+}
+
+impl Scraped {
+    /// Scrapes the metrics socket at `socket`, if there is one.
+    fn of(socket: Option<&Path>, limits: Limits, clock: &dyn Clock) -> Self {
+        let Some(socket) = socket else {
+            return Self::NoSocket;
+        };
+        let failed = |error: String| Self::Failed {
+            socket: socket.to_owned(),
+            error,
+        };
+        let deadline = clock.now() + limits.within;
+        let left = || {
+            deadline
+                .checked_duration_since(clock.now())
+                .filter(|left| !left.is_zero())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "no whole answer in time"))
+        };
+        let stream = match Self::connect(socket, left) {
+            Ok(stream) => stream,
+            Err(error) => {
+                return Self::Unreachable {
+                    socket: socket.to_owned(),
+                    error: error.to_string(),
+                };
+            }
+        };
+        let answer = match Self::exchange(stream, limits.bytes, left) {
+            Ok(answer) => answer,
+            Err(error) => return failed(error.to_string()),
+        };
+        match ProcessStatus::parse(&answer) {
+            Ok(processes) => Self::Processes(processes),
+            Err(error) => failed(error),
+        }
+    }
+
+    /// Connects to `socket` within the time `left` gives.
+    fn connect(socket: &Path, left: impl Fn() -> io::Result<Duration>) -> io::Result<UnixStream> {
+        let fd = socket_with(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )?;
+        set_socket_timeout(&fd, Timeout::Send, Some(left()?))?;
+        connect(&fd, &SocketAddrUnix::new(socket)?)?;
+        Ok(UnixStream::from(fd))
+    }
+
+    /// Sends the request on `stream` and returns the whole answer, refusing
+    /// one longer than `bytes` or not whole within the time `left` gives.
+    fn exchange(
+        mut stream: UnixStream,
+        bytes: usize,
+        left: impl Fn() -> io::Result<Duration>,
+    ) -> io::Result<Vec<u8>> {
+        stream.set_write_timeout(Some(left()?))?;
+        stream.write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")?;
+        let mut answer = Vec::new();
+        let mut chunk = [0; 16 << 10];
+        loop {
+            stream.set_read_timeout(Some(left()?))?;
+            let read = match stream.read(&mut chunk) {
+                Ok(0) => return Ok(answer),
+                Ok(read) => read,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "no whole answer in time",
+                    ));
+                }
+                Err(error) => return Err(error),
+            };
+            if answer.len() + read > bytes {
+                return Err(io::Error::other(format!(
+                    "the answer is longer than {bytes} bytes"
+                )));
+            }
+            answer.extend_from_slice(&chunk[..read]);
+        }
+    }
+
+    /// Returns the `server` record and the `process` records.
+    fn json(&self) -> (Value, Vec<Value>) {
+        let (reason, socket, error) = match self {
+            Self::Processes(processes) => {
+                let server = json!({ "kind": "server", "processes": true });
+                return (server, processes.iter().map(ProcessStatus::json).collect());
+            }
+            Self::NoSocket => ("no_socket", None, None),
+            Self::Unreachable { socket, error } => ("unreachable", Some(socket), Some(error)),
+            Self::Failed { socket, error } => ("failed", Some(socket), Some(error)),
+        };
+        let server = json!({
+            "kind": "server",
+            "processes": false,
+            "reason": reason,
+            "error": error,
+            "socket": socket.map(|socket| socket.display().to_string()),
+        });
+        (server, Vec::new())
+    }
+}
+
+/// The state of a process, as the starter's metrics give it.
+#[derive(Debug, PartialEq, Eq)]
+struct ProcessStatus {
+    name: String,
+    running: bool,
+    starts: u64,
+    last_start: u64,
+    /// `None` if no exit was reaped, else the reason the last one failed,
+    /// or `success`.
+    last_exit: Option<&'static str>,
+}
+
+/// The starter's metrics of one process, as far as a scrape gave them.
+#[derive(Default)]
+struct Series {
+    starts: Option<u64>,
+    running: Option<u64>,
+    last_start: Option<u64>,
+    exits: Option<u64>,
+    last_exit_failed: BTreeMap<String, u64>,
+}
+
+impl ProcessStatus {
+    /// Returns the state of every process the starter's metrics name in the
+    /// metrics server's whole `answer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the answer is not an HTTP 200 holding every metric of
+    /// the starter for every process it names.
+    fn parse(answer: &[u8]) -> Result<Vec<Self>, String> {
+        let mut fields = [httparse::EMPTY_HEADER; 16];
+        let mut response = httparse::Response::new(&mut fields);
+        let head = match response.parse(answer) {
+            Ok(httparse::Status::Complete(head)) => head,
+            Ok(httparse::Status::Partial) => return Err("the answer's head is cut short".into()),
+            Err(error) => return Err(format!("the answer's head: {error}")),
+        };
+        if response.code != Some(200) {
+            return Err(format!(
+                "the metrics server answered {}",
+                response.code.unwrap_or_default()
+            ));
+        }
+        let body = std::str::from_utf8(&answer[head..])
+            .map_err(|error| format!("the answer is not UTF-8: {error}"))?;
+        let mut named: Vec<(String, Series)> = Vec::new();
+        for line in body.lines().filter(|line| !line.starts_with('#')) {
+            let Some((series, value)) = line.rsplit_once(' ') else {
+                continue;
+            };
+            let (name, labels) = series.split_once('{').unwrap_or((series, "}"));
+            if ![
+                STARTS.name(),
+                RUNNING.name(),
+                START_TIMESTAMP.name(),
+                EXITS.name(),
+                LAST_EXIT_FAILED.name(),
+            ]
+            .contains(&name)
+            {
+                continue;
+            }
+            let labels =
+                Self::labels(labels).ok_or_else(|| format!("a malformed sample: {line}"))?;
+            let value: u64 = value
+                .parse()
+                .map_err(|_| format!("a malformed sample: {line}"))?;
+            let process = labels
+                .get(<taipe_metrics::table::Process as Label>::NAME)
+                .ok_or_else(|| format!("a sample without its process: {line}"))?;
+            let at = named
+                .iter()
+                .position(|(named, _)| named == process)
+                .unwrap_or_else(|| {
+                    named.push(((*process).to_owned(), Series::default()));
+                    named.len() - 1
+                });
+            let series = &mut named[at].1;
+            if name == STARTS.name() {
+                series.starts = Some(value);
+            } else if name == RUNNING.name() {
+                series.running = Some(value);
+            } else if name == START_TIMESTAMP.name() {
+                series.last_start = Some(value);
+            } else if name == EXITS.name() {
+                series.exits = Some(value);
+            } else {
+                let reason = labels
+                    .get(ExitReason::NAME)
+                    .ok_or_else(|| format!("a sample without its reason: {line}"))?;
+                series.last_exit_failed.insert((*reason).to_owned(), value);
+            }
+        }
+        named
+            .into_iter()
+            .map(|(name, series)| Self::of(name, &series))
+            .collect()
+    }
+
+    /// Returns the labels of a sample, from what follows the `{` of its name.
+    fn labels(labels: &str) -> Option<BTreeMap<&str, &str>> {
+        let labels = labels.strip_suffix('}')?;
+        if labels.is_empty() {
+            return Some(BTreeMap::new());
+        }
+        labels
+            .split(',')
+            .map(|label| {
+                let (name, value) = label.split_once('=')?;
+                Some((name, value.strip_prefix('"')?.strip_suffix('"')?))
+            })
+            .collect()
+    }
+
+    fn of(name: String, series: &Series) -> Result<Self, String> {
+        let missing = || format!("the starter's metrics of {name} are not all there");
+        let (Some(starts), Some(running), Some(last_start), Some(exits)) = (
+            series.starts,
+            series.running,
+            series.last_start,
+            series.exits,
+        ) else {
+            return Err(missing());
+        };
+        let mut failed = None;
+        for &reason in ExitReason::VALUES {
+            match series.last_exit_failed.get(reason) {
+                None => return Err(missing()),
+                Some(&0) => {}
+                Some(_) => failed = failed.or(Some(reason)),
+            }
+        }
+        let last_exit = (exits > 0).then_some(failed.unwrap_or("success"));
+        Ok(Self {
+            name,
+            running: running != 0,
+            starts,
+            last_start,
+            last_exit,
+        })
+    }
+
+    fn json(&self) -> Value {
+        let last_start = (self.starts > 0)
+            .then(|| i64::try_from(self.last_start).ok())
+            .flatten()
+            .and_then(|seconds| jiff::Timestamp::from_second(seconds).ok())
+            .map(|at| at.to_string());
+        json!({
+            "kind": "process",
+            "name": self.name,
+            "running": self.running,
+            "starts": self.starts,
+            "last_start": last_start,
+            "last_exit": self.last_exit,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read as _, Write as _};
+    use std::os::unix::net::UnixListener;
+    use std::thread;
+    use std::time::Duration;
+
+    use serde_json::json;
+    use taipe_core::clock::SystemClock;
+    use taipe_metrics::table::{
+        EXITS, ExitReason, LAST_EXIT_FAILED, Process, RUNNING, START_TIMESTAMP, STARTS, TABLE,
+    };
+    use taipe_metrics::{
+        Asked, BuildInfo, Counter, Gauge, Histogram, Label, MemoryMetrics, MetricsRead,
+        MetricsWrite, Observed,
+    };
+    use tempfile::TempDir;
+
+    use super::{Limits, ProcessStatus, Scraped};
+
+    /// Every slot at its largest value.
+    struct Full;
+
+    impl MetricsRead for Full {
+        fn counter(&self, _: Counter) -> u64 {
+            u64::MAX
+        }
+
+        fn gauge(&self, _: Gauge) -> u64 {
+            u64::MAX
+        }
+
+        fn histogram(&self, histogram: Histogram) -> Observed {
+            Observed {
+                buckets: vec![u64::MAX; histogram.buckets().bounds()],
+                above: u64::MAX,
+                sum: u64::MAX,
+            }
+        }
+    }
+
+    /// Returns the metrics server's answer, `starter` read as the starter's
+    /// page and `label` as the build label.
+    fn answer(starter: &dyn MetricsRead, label: &str) -> Vec<u8> {
+        Asked::Metrics.response(|out| {
+            BuildInfo {
+                sha256: [0xab; 32],
+                label,
+            }
+            .render(out);
+            TABLE.render(&[("starter", starter)], out);
+        })
+    }
+
+    /// The starter's page after the indexer started twice, last at
+    /// 1,700,000,000 s, and was killed by the out-of-memory killer, and the
+    /// admin server started once and exited with success.
+    fn recorded() -> MemoryMetrics {
+        let page = MemoryMetrics::new();
+        page.add(STARTS.at(Process::Indexer), 2);
+        page.set(START_TIMESTAMP.at(Process::Indexer), 1_700_000_000);
+        page.set(RUNNING.at(Process::Indexer), 1);
+        page.add(EXITS.at(Process::Indexer), 1);
+        page.set(LAST_EXIT_FAILED.at((Process::Indexer, ExitReason::Oom)), 1);
+        page.add(STARTS.at(Process::Admin), 1);
+        page.set(START_TIMESTAMP.at(Process::Admin), 1);
+        page.add(EXITS.at(Process::Admin), 1);
+        page
+    }
+
+    fn status(name: &str) -> ProcessStatus {
+        ProcessStatus::parse(&answer(&recorded(), "label"))
+            .unwrap()
+            .into_iter()
+            .find(|process| process.name == name)
+            .unwrap()
+    }
+
+    #[test]
+    fn the_largest_answer_the_table_can_make_fits_what_status_reads() {
+        let mut processes: Vec<&str> = TABLE
+            .metrics()
+            .iter()
+            .flat_map(|metric| metric.processes.iter().copied())
+            .chain(Process::VALUES.iter().copied())
+            .collect();
+        processes.sort_unstable();
+        processes.dedup();
+        let pages: Vec<(&str, &dyn MetricsRead)> = processes
+            .iter()
+            .map(|&process| (process, &Full as &dyn MetricsRead))
+            .collect();
+        let answer = Asked::Metrics.response(|out| {
+            BuildInfo {
+                sha256: [0xff; 32],
+                label: &"\"".repeat(4096),
+            }
+            .render(out);
+            TABLE.render(&pages, out);
+        });
+        assert!(answer.len() <= Limits::SCRAPED.bytes, "{}", answer.len());
+    }
+
+    #[test]
+    fn each_process_the_starters_metrics_name_is_read_in_their_order() {
+        let processes = ProcessStatus::parse(&answer(&recorded(), "a \"label\"\n")).unwrap();
+        let names: Vec<&str> = processes.iter().map(|process| &*process.name).collect();
+        assert_eq!(names, Process::VALUES);
+    }
+
+    #[test]
+    fn a_process_reads_as_its_starters_metrics_say() {
+        assert_eq!(
+            status("indexer"),
+            ProcessStatus {
+                name: "indexer".into(),
+                running: true,
+                starts: 2,
+                last_start: 1_700_000_000,
+                last_exit: Some("oom"),
+            }
+        );
+        assert_eq!(
+            status("indexer").json(),
+            json!({
+                "kind": "process",
+                "name": "indexer",
+                "running": true,
+                "starts": 2,
+                "last_start": "2023-11-14T22:13:20Z",
+                "last_exit": "oom",
+            })
+        );
+    }
+
+    #[test]
+    fn an_exit_that_failed_for_no_reason_is_a_success() {
+        let admin = status("admin");
+        assert_eq!(admin.last_exit, Some("success"));
+        assert!(!admin.running);
+        assert_eq!(admin.json()["last_start"], "1970-01-01T00:00:01Z");
+    }
+
+    #[test]
+    fn a_process_never_started_has_no_last_start_and_no_last_exit() {
+        assert_eq!(
+            status("verifier").json(),
+            json!({
+                "kind": "process",
+                "name": "verifier",
+                "running": false,
+                "starts": 0,
+                "last_start": null,
+                "last_exit": null,
+            })
+        );
+    }
+
+    #[test]
+    fn an_answer_other_than_a_200_is_refused() {
+        let error = ProcessStatus::parse(&Asked::NotFound.response(|_| {})).unwrap_err();
+        assert_eq!(error, "the metrics server answered 404");
+    }
+
+    #[test]
+    fn an_answer_cut_short_in_its_head_is_refused() {
+        let error = ProcessStatus::parse(b"HTTP/1.1 200 OK\r\nContent-Le").unwrap_err();
+        assert_eq!(error, "the answer's head is cut short");
+        let error = ProcessStatus::parse(b"HTTP/1.1 2x0 OK\r\n\r\n").unwrap_err();
+        assert!(error.starts_with("the answer's head: "), "{error}");
+    }
+
+    #[test]
+    fn an_answer_that_is_not_utf8_is_refused() {
+        let error = ProcessStatus::parse(b"HTTP/1.1 200 OK\r\n\r\n\xff\n").unwrap_err();
+        assert!(error.starts_with("the answer is not UTF-8"), "{error}");
+    }
+
+    /// Returns `answer` without its lines that hold `needle`.
+    fn without(answer: &[u8], needle: &str) -> Vec<u8> {
+        let text = String::from_utf8(answer.to_vec()).unwrap();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        let mut kept = format!("{head}\r\n\r\n");
+        for line in body.lines().filter(|line| !line.contains(needle)) {
+            kept.push_str(line);
+            kept.push('\n');
+        }
+        kept.into_bytes()
+    }
+
+    #[test]
+    fn a_process_missing_any_of_the_starters_metrics_is_refused() {
+        let whole = answer(&recorded(), "");
+        for needle in [
+            format!("{}{{process=\"backup\"}}", STARTS.name()),
+            format!("{}{{process=\"backup\"}}", RUNNING.name()),
+            format!("{}{{process=\"backup\"}}", START_TIMESTAMP.name()),
+            format!("{}{{process=\"backup\"}}", EXITS.name()),
+            format!(
+                "{}{{process=\"backup\",reason=\"signal\"}}",
+                LAST_EXIT_FAILED.name()
+            ),
+        ] {
+            let error = ProcessStatus::parse(&without(&whole, &needle)).unwrap_err();
+            assert_eq!(
+                error, "the starter's metrics of backup are not all there",
+                "{needle}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_malformed_sample_of_the_starters_metrics_is_refused() {
+        let name = STARTS.name();
+        for sample in [
+            format!("{name}{{process=\"admin\"}} x"),
+            format!("{name}{{process=admin}} 1"),
+            format!("{name}{{process=\"admin\" 1"),
+            format!("{name}{{processes}} 1"),
+        ] {
+            let mut bad = answer(&recorded(), "");
+            bad.extend_from_slice(format!("{sample}\n").as_bytes());
+            assert_eq!(
+                ProcessStatus::parse(&bad).unwrap_err(),
+                format!("a malformed sample: {sample}")
+            );
+        }
+        for (sample, missing) in [
+            (format!("{name} 1"), "process"),
+            (format!("{name}{{}} 1"), "process"),
+            (
+                format!("{}{{process=\"admin\"}} 1", LAST_EXIT_FAILED.name()),
+                "reason",
+            ),
+        ] {
+            let mut bad = answer(&recorded(), "");
+            bad.extend_from_slice(format!("{sample}\n").as_bytes());
+            assert_eq!(
+                ProcessStatus::parse(&bad).unwrap_err(),
+                format!("a sample without its {missing}: {sample}")
+            );
+        }
+    }
+
+    /// Serves one connection on a socket in `dir`, reading the request and
+    /// answering with `answer`, then, if `hold`, keeping the connection
+    /// open until the peer closes it.
+    fn peer(dir: &TempDir, answer: Vec<u8>, hold: bool) -> thread::JoinHandle<Vec<u8>> {
+        let listener = UnixListener::bind(dir.path().join("metrics.sock")).unwrap();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = vec![0; 4096];
+            let read = stream.read(&mut request).unwrap();
+            request.truncate(read);
+            let _ = stream.write_all(&answer);
+            if hold {
+                let _ = stream.read(&mut [0; 1]);
+            }
+            request
+        })
+    }
+
+    #[test]
+    fn a_scrape_asks_for_the_metrics_and_reads_the_processes() {
+        let dir = TempDir::new().unwrap();
+        let asked = peer(&dir, answer(&recorded(), ""), false);
+        let scraped = Scraped::of(
+            Some(&dir.path().join("metrics.sock")),
+            Limits::SCRAPED,
+            &SystemClock,
+        );
+        assert_eq!(
+            asked.join().unwrap(),
+            b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        );
+        let (server, records) = scraped.json();
+        assert_eq!(server, json!({ "kind": "server", "processes": true }));
+        let names: Vec<&str> = records
+            .iter()
+            .map(|record| record["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, Process::VALUES);
+        assert_eq!(records[8], status("indexer").json());
+    }
+
+    #[test]
+    fn an_answer_past_the_bytes_read_is_a_failed_scrape() {
+        let dir = TempDir::new().unwrap();
+        let socket = dir.path().join("metrics.sock");
+        let whole = answer(&recorded(), "");
+        let served = peer(&dir, whole.clone(), false);
+        let limits = Limits {
+            bytes: whole.len() - 1,
+            within: Duration::from_secs(20),
+        };
+        assert_eq!(
+            Scraped::of(Some(&socket), limits, &SystemClock),
+            Scraped::Failed {
+                socket,
+                error: format!("the answer is longer than {} bytes", whole.len() - 1),
+            }
+        );
+        served.join().unwrap();
+    }
+
+    #[test]
+    fn an_answer_of_exactly_the_bytes_read_is_read() {
+        let dir = TempDir::new().unwrap();
+        let socket = dir.path().join("metrics.sock");
+        let whole = answer(&recorded(), "");
+        let served = peer(&dir, whole.clone(), false);
+        let limits = Limits {
+            bytes: whole.len(),
+            within: Duration::from_secs(20),
+        };
+        let scraped = Scraped::of(Some(&socket), limits, &SystemClock);
+        assert!(matches!(scraped, Scraped::Processes(_)), "{scraped:?}");
+        served.join().unwrap();
+    }
+
+    #[test]
+    fn an_answer_not_whole_within_the_deadline_is_a_failed_scrape() {
+        let dir = TempDir::new().unwrap();
+        let socket = dir.path().join("metrics.sock");
+        let served = peer(&dir, b"HTTP/1.1 200 OK\r\n".to_vec(), true);
+        let limits = Limits {
+            bytes: 1 << 20,
+            within: Duration::from_millis(200),
+        };
+        assert_eq!(
+            Scraped::of(Some(&socket), limits, &SystemClock),
+            Scraped::Failed {
+                socket,
+                error: "no whole answer in time".into(),
+            }
+        );
+        served.join().unwrap();
+    }
+
+    #[test]
+    fn a_socket_nobody_listens_on_is_unreachable() {
+        let dir = TempDir::new().unwrap();
+        let socket = dir.path().join("metrics.sock");
+        let scraped = Scraped::of(Some(&socket), Limits::SCRAPED, &SystemClock);
+        let Scraped::Unreachable { error, .. } = &scraped else {
+            panic!("{scraped:?}");
+        };
+        assert!(error.contains("No such file or directory"), "{error}");
+        let (server, records) = scraped.json();
+        assert_eq!(
+            server,
+            json!({
+                "kind": "server",
+                "processes": false,
+                "reason": "unreachable",
+                "error": error,
+                "socket": socket.display().to_string(),
+            })
+        );
+        assert_eq!(records, Vec::<serde_json::Value>::new());
+    }
+
+    #[test]
+    fn an_answer_that_is_not_the_metrics_is_a_failed_scrape() {
+        let dir = TempDir::new().unwrap();
+        let socket = dir.path().join("metrics.sock");
+        let served = peer(&dir, Asked::NotFound.response(|_| {}), false);
+        let scraped = Scraped::of(Some(&socket), Limits::SCRAPED, &SystemClock);
+        served.join().unwrap();
+        assert_eq!(
+            scraped.json().0,
+            json!({
+                "kind": "server",
+                "processes": false,
+                "reason": "failed",
+                "error": "the metrics server answered 404",
+                "socket": socket.display().to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn no_socket_is_said_so() {
+        let scraped = Scraped::of(None, Limits::SCRAPED, &SystemClock);
+        assert_eq!(
+            scraped.json(),
+            (
+                json!({
+                    "kind": "server",
+                    "processes": false,
+                    "reason": "no_socket",
+                    "error": null,
+                    "socket": null,
+                }),
+                Vec::new()
+            )
+        );
+    }
+}
