@@ -259,7 +259,8 @@ class Fifos:
             os.close(fd)
 
     def close(self) -> None:
-        """Kills every fake server that ran with these fifos and still runs."""
+        """Kills every fake server that ran with these fifos and still runs. One that has ended,
+        but not been reaped yet, has an environment no one may read."""
         pids = self.directory / "pids"
         if not pids.exists():
             return
@@ -268,7 +269,7 @@ class Fifos:
             try:
                 if mark in Path(f"/proc/{pid}/environ").read_bytes().split(b"\0"):
                     os.kill(pid, signal.SIGKILL)
-            except (FileNotFoundError, ProcessLookupError):
+            except (FileNotFoundError, PermissionError, ProcessLookupError):
                 pass
 
     def go(self, step: str) -> None:
