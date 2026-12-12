@@ -53,3 +53,11 @@ def test_a_process_is_started_with_the_stop_signals_blocked() -> None:
     blocked = int(said.split()[1], 16)
     assert all(blocked & 1 << (signum - 1) for signum in Interrupted.SIGNALS)
     assert not signal.pthread_sigmask(signal.SIG_BLOCK, []) & set(Interrupted.SIGNALS)
+
+
+def test_the_signals_a_command_took_are_not_counted_after_it() -> None:
+    with Interrupted.held(), Interrupted.stopping():
+        interrupt()
+    assert (Interrupted.received, Interrupted.in_order) == (0, False)
+    with Interrupted.waiting():
+        pass

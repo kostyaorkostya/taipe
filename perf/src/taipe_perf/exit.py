@@ -91,8 +91,9 @@ class Interrupted(Exception):
             signal.pthread_sigmask(signal.SIG_SETMASK, mask)
             yield
         finally:
-            cls.raising = cls.killable = False
+            cls.raising = cls.in_order = cls.killable = False
             signal.pthread_sigmask(signal.SIG_BLOCK, cls.stops)
+            cls.received = 0
             if not cls.pending():
                 for signum, handler in handlers.items():
                     signal.signal(signum, handler)
