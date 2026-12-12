@@ -1061,6 +1061,80 @@ fn a_server_no_one_can_connect_to_fails_each_request() {
     }
 }
 
+#[test]
+fn a_connection_that_fails_after_its_search_was_sent_fails_the_request() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let driver = fake_driver(listener.local_addr().unwrap(), 1, Arc::new(SystemClock));
+    let served = AtomicUsize::new(0);
+    let dropped = |mut stream: TcpStream| {
+        let answer = testing::hello(&mut stream, &fake_key()).unwrap();
+        let mut front = testing::Server::accept(stream, answer);
+        let Some(Request::Search { .. }) = front.request() else {
+            panic!("no search");
+        };
+        served.fetch_add(1, Ordering::SeqCst);
+    };
+    let plan = [
+        planned(0.0, 4, Mode::Fresh),
+        planned(0.0, 4, Mode::Pooled),
+        planned(0.0, 4, Mode::Pooled),
+    ];
+    let (records, connections) = while_serving(&listener, dropped, || {
+        drive(&driver, &plan, &fake_searches())
+    });
+    assert_eq!(connections, 3);
+    assert_eq!(served.load(Ordering::SeqCst), 3);
+    assert_eq!(records.len(), 3, "{records:#?}");
+    for record in &records {
+        assert_eq!(record["outcome"], "failed", "{record}");
+        assert!(record["connected"].is_f64(), "{record}");
+        assert_eq!(record["answered"], Value::Null, "{record}");
+        assert!(
+            record["error"]
+                .as_str()
+                .is_some_and(|error| !error.is_empty()),
+            "{record}"
+        );
+    }
+}
+
+/// The listener moves the driver's clock past its wait for the answer once
+/// the search arrives, then sends a byte, less than a frame, to end the
+/// driver's read.
+#[test]
+fn an_answer_that_does_not_arrive_in_time_fails_the_request() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let clock = Shifted::new();
+    let driver = fake_driver(
+        listener.local_addr().unwrap(),
+        1,
+        Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>,
+    );
+    let late = |stream: TcpStream| {
+        let answer = testing::hello(&mut &stream, &fake_key()).unwrap();
+        let mut server = testing::Server::accept(&stream, answer);
+        let Some(Request::Search { .. }) = server.request() else {
+            panic!("no search");
+        };
+        clock.shift(Duration::from_secs(31));
+        (&stream).write_all(&[0]).unwrap();
+        server.drain();
+    };
+    let plan = [planned(0.0, 4, Mode::Fresh)];
+    let (records, connections) =
+        while_serving(&listener, late, || drive(&driver, &plan, &fake_searches()));
+    assert_eq!(connections, 1);
+    assert_eq!(records.len(), 1, "{records:#?}");
+    let record = &records[0];
+    assert_eq!(record["outcome"], "failed", "{record}");
+    assert!(record["connected"].is_f64(), "{record}");
+    assert_eq!(record["answered"], Value::Null, "{record}");
+    assert_eq!(
+        record["error"], "the server did not answer in time",
+        "{record}"
+    );
+}
+
 /// Returns whether the client of `stream` has not closed it yet, reading
 /// and discarding what it sent.
 fn still_open(stream: &TcpStream) -> bool {
