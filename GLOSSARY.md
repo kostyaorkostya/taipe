@@ -79,7 +79,9 @@ which holds only within the backup file format, and
 [spec/search.md](docs/spec/search.md#terms-of-the-json-output) another,
 which holds only within the query CLI's JSON output, and
 [operations.md](docs/operations.md#terms-of-the-output-of-status) a
-third, which holds only within the output of status.
+third, which holds only within the output of status. The perf harness's
+record of a request, a line `taipe-bench drive` writes for each request of
+a query plan, is a fourth.
 _Avoid_: entry, line
 
 **LSN**:
