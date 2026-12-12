@@ -23,7 +23,7 @@ use taipe_metrics::table::{EXITS, ExitReason, LAST_EXIT_FAILED, RUNNING, START_T
 use taipe_sqlite::{SqliteIndexReader, SqliteReader, SqliteRegistryReader, index_path, log_path};
 
 use crate::ServerConfig;
-use crate::admin_cli::{TIMEOUT, topic_json};
+use crate::admin_cli::topic_json;
 
 /// Prints each topic's log end and index position, each identity's streams,
 /// and the state of each process as the metrics socket serves it, as JSON
@@ -97,7 +97,7 @@ impl StatusArgs {
             .metrics_socket
             .clone()
             .or_else(|| config.listen.metrics.clone());
-        let (server, processes) = Scraped::of(socket.as_deref(), Limits::SCRAPED, clock).json();
+        let (server, processes) = Scraped::of(socket.as_deref(), Limits::SCRAPE, clock).json();
         writeln!(out, "{server}")?;
         for process in processes {
             writeln!(out, "{process}")?;
@@ -213,9 +213,11 @@ struct Limits {
 }
 
 impl Limits {
-    const SCRAPED: Self = Self {
+    /// At most 4 MiB of the answer, whole within 60 s of beginning to
+    /// connect, as operations.md "Status" states.
+    const SCRAPE: Self = Self {
         bytes: 4 << 20,
-        within: TIMEOUT,
+        within: Duration::from_secs(60),
     };
 }
 
@@ -638,7 +640,7 @@ mod tests {
             .render(out);
             TABLE.render(&pages, out);
         });
-        assert!(answer.len() <= Limits::SCRAPED.bytes, "{}", answer.len());
+        assert!(answer.len() <= Limits::SCRAPE.bytes, "{}", answer.len());
     }
 
     #[test]
@@ -851,7 +853,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let asked = peer(&dir, answer(&recorded(), ""), false);
         let socket = dir.path().join("metrics.sock");
-        let scraped = Scraped::of(Some(&socket), Limits::SCRAPED, &SystemClock);
+        let scraped = Scraped::of(Some(&socket), Limits::SCRAPE, &SystemClock);
         assert_eq!(
             asked.join().unwrap(),
             b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n"
@@ -973,7 +975,7 @@ mod tests {
     fn a_socket_nobody_listens_on_is_unreachable() {
         let dir = TempDir::new().unwrap();
         let socket = dir.path().join("metrics.sock");
-        let scraped = Scraped::of(Some(&socket), Limits::SCRAPED, &SystemClock);
+        let scraped = Scraped::of(Some(&socket), Limits::SCRAPE, &SystemClock);
         let Scraped::Unreachable { error, .. } = &scraped else {
             panic!("{scraped:?}");
         };
@@ -997,7 +999,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let socket = dir.path().join("metrics.sock");
         let served = peer(&dir, Asked::NotFound.response(|_| {}), false);
-        let scraped = Scraped::of(Some(&socket), Limits::SCRAPED, &SystemClock);
+        let scraped = Scraped::of(Some(&socket), Limits::SCRAPE, &SystemClock);
         served.join().unwrap();
         assert_eq!(
             scraped.json().0,
@@ -1013,7 +1015,7 @@ mod tests {
 
     #[test]
     fn no_socket_is_said_so() {
-        let scraped = Scraped::of(None, Limits::SCRAPED, &SystemClock);
+        let scraped = Scraped::of(None, Limits::SCRAPE, &SystemClock);
         assert_eq!(
             scraped.json(),
             (
