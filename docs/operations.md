@@ -567,10 +567,11 @@ service, or fails after 60 s.
 
 For each topic the registry holds, deleted and archived ones included, it
 prints, for a live topic whose log it reads, a `stream` record for each
-stream of that log, then the topic's `topic` record. Then it prints an `identity` record for each
-identity, then one `server` record, then a `process` record for each
-process, if it could read their state. Ids are in lowercase hex, and times
-in UTC as RFC 3339 to the millisecond (`2026-11-29T09:00:00.000Z`).
+stream of that log, then the topic's `topic` record. Then it prints an
+`identity` record for each identity, then one `server` record, then a
+`process` record for each process, if it could read their state. Ids are
+in lowercase hex, and times in UTC as RFC 3339 to the millisecond
+(`2026-11-29T09:00:00.000Z`).
 
 | Record | Fields |
 |---|---|
@@ -596,19 +597,19 @@ in UTC as RFC 3339 to the millisecond (`2026-11-29T09:00:00.000Z`).
   fields its log gives, so a stream's `last_append` can be newer than its
   topic's or its identity's, and on a running server a stream created
   while they are read may have no record, or one that the topic's and
-  its identity's `streams` do not count. If the log fails while they are read, the
-  `stream` records printed stay, the `topic` record's `log_error` says
-  why, and its fields from the log, and the `streams` and `last_append`
-  of the identities whose write topic it is, are null as for a log that
-  could not be read. A
-  restore or an unarchive sets the append times of what it stores
+  its identity's `streams` do not count. If the log fails while they are
+  read, the `stream` records printed stay, the `topic` record's
+  `log_error` says why, and its fields from the log, and the `streams`
+  and `last_append` of the identities whose write topic it is, are null
+  as for a log that could not be read. A restore or an unarchive sets the
+  append times of what it stores
   ([spec/log.md](spec/log.md#streams-and-generations)).
 - A topic whose log or index cannot be read is reported in its record and
   does not stop the others.
 - Its output is for the operator who ran it: besides the ids and names of
   topics and identities, it names the path of each stream it prints and
-  the metrics socket's path, and its error texts may name the configuration
-  file and the data directory's files.
+  the metrics socket's path, and its error texts may name the
+  configuration file and the data directory's files.
 - The `process` records are what the metrics socket serves of the
   starter's metrics, `taipe_starter_*`, which only the starter's page
   holds ([Metrics](#metrics)): one for each process the starter can run,
