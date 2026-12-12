@@ -24,6 +24,10 @@ not a series
 """
 
 
+OK = b"HTTP/1.1 200 OK\r\nContent-Length: %s\r\nConnection: close\r\n\r\n"
+LINE = b'taipe_ingest_entries_total{process="ingest-worker"} 97\n'
+
+
 def test_a_scrape_is_read_by_metric_with_each_series_labels_and_value() -> None:
     metrics = Scrape.parse(EXPOSITION)
     assert metrics["taipe_build_info"] == [
@@ -44,7 +48,7 @@ def test_a_scrape_is_read_by_metric_with_each_series_labels_and_value() -> None:
 
 
 def test_a_scrape_fetches_the_body_of_the_answer_to_get_metrics(metrics_peer: MetricsPeer) -> None:
-    metrics_peer.answer(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" + EXPOSITION.encode())
+    metrics_peer.answer(MetricsPeer.ok(EXPOSITION.encode()))
     assert Scrape.fetch(metrics_peer.path) == EXPOSITION
     metrics_peer.close()
     assert metrics_peer.asked[0].startswith(b"GET /metrics HTTP/1.1\r\n")
@@ -56,8 +60,11 @@ def test_a_scrape_fetches_the_body_of_the_answer_to_get_metrics(metrics_peer: Me
         (b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n", "the answer was"),
         (b"HTTP/1.1 200 OK\r\nConnection: cl", "the answer was"),
         (b"", "the answer was"),
+        (OK % b"40" + LINE, "the answer holds 55 bytes of the 40 it gives"),
+        (OK % b"4096" + LINE, "the answer holds 55 bytes of the 4096 it gives"),
+        (b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nx\n", "the answer gives no Content-Length"),
         (
-            b"HTTP/1.1 200 OK\r\n\r\n" + b"x" * Scrape.BYTES,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n" + b"x" * Scrape.BYTES,
             f"the answer passed {Scrape.BYTES} bytes",
         ),
     ],

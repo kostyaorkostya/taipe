@@ -205,10 +205,11 @@ def test_a_sample_reads_each_cgroup_the_data_and_every_metric(
     database(data / "logs" / "t1" / "log.db", wal=False)
     run_dir = RunDirectory.make(tmp_path / "run")
     metrics_peer.answer(
-        b"HTTP/1.1 200 OK\r\n\r\n"
-        b'taipe_ingest_entries_total{process="ingest-worker"} 40\n'
-        b'taipe_ingest_line_bytes_total{process="ingest-worker"} 4000\n'
-        b'taipe_index_entries_total{process="indexer"} 12\n'
+        MetricsPeer.ok(
+            b'taipe_ingest_entries_total{process="ingest-worker"} 40\n'
+            b'taipe_ingest_line_bytes_total{process="ingest-worker"} 4000\n'
+            b'taipe_index_entries_total{process="indexer"} 12\n'
+        )
     )
     sampler = Sampler(Cgroup(root), data, metrics_peer.path, run_dir, FixedClock())
     assert sampler.take(3, 2.5, ["backfill"]) == Progress(40, 4000, 12)

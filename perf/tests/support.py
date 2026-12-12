@@ -37,6 +37,14 @@ class MetricsPeer:
         self.answering.append(threading.Thread(target=once, daemon=True))
         self.answering[-1].start()
 
+    @staticmethod
+    def ok(body: bytes) -> bytes:
+        """Returns the answer the metrics server gives with `body`."""
+        return b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s" % (
+            len(body),
+            body,
+        )
+
     def close(self) -> None:
         """Waits for every answer it was told to give, then stops listening."""
         for thread in self.answering:

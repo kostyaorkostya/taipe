@@ -41,9 +41,20 @@ class Scrape:
                     raise ScrapeError(f"the answer passed {cls.BYTES} bytes")
                 peer.settimeout(max(deadline - time.monotonic(), 0.001))
         head, found, body = bytes(answer).partition(b"\r\n\r\n")
-        status = head.split(b"\r\n", 1)[0].split()
-        if not found or len(status) < 2 or status[1] != b"200":
+        status, *fields = head.split(b"\r\n")
+        if not found or status.split()[1:2] != [b"200"]:
             raise ScrapeError(f"the answer was {head[:80]!r}")
+        lengths = [
+            value.strip()
+            for name, _, value in (field.partition(b":") for field in fields)
+            if name.strip().lower() == b"content-length"
+        ]
+        if len(lengths) != 1 or not lengths[0].isdigit():
+            raise ScrapeError("the answer gives no Content-Length")
+        if len(body) != int(lengths[0]):
+            raise ScrapeError(
+                f"the answer holds {len(body)} bytes of the {int(lengths[0])} it gives"
+            )
         return body.decode(errors="replace")
 
     @classmethod
