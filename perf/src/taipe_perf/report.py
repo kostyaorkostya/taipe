@@ -246,6 +246,13 @@ class Requests:
             queries={query["id"]: query for query in query_set["queries"]},
         )
 
+    @staticmethod
+    def rate_of(times: list[float]) -> float | None:
+        """Returns the requests a second that `times` hold from the first to the last, or `None`
+        for fewer than two apart."""
+        span = max(times, default=0.0) - min(times, default=0.0)
+        return (len(times) - 1) / span if span > 0 else None
+
     def placed(self, line: Record) -> float:
         """Returns the time on the run's clock a plan line, or the record of its request, was
         planned for."""
@@ -727,8 +734,9 @@ class Validity:
 
     def query_load(self) -> list[Record]:
         """States, for the queries task, the requests of the whole plan, whether or not the run
-        reached them, and those the driver recorded, the rate asked and the rate the sends
-        achieved, the gap between latency and service time, which is how late a request was
+        reached them, and those the driver recorded, the rate asked, the rate of the plan, from
+        its first line to its last, which Poisson arrivals leave near the rate asked, and the
+        rate the sends achieved, the gap between latency and service time, which is how late a request was
         sent, and the driver's CPU use. For fresh connections a large gap means the driver, not
         the server, set the pace; for pooled ones the gap also holds the wait for one of the
         pool's connections, which a slow server makes long."""
@@ -736,8 +744,7 @@ class Validity:
         ticks = self.intervals.samples
         if requests is None or not ticks:
             return []
-        sent = sorted(r["sent"] for r in requests.records)
-        span = sent[-1] - sent[0] if sent else 0.0
+        sent = [r["sent"] for r in requests.records]
         end = self.recorded.marker(Marker.TASK_END, requests.task)
         first, last, seconds = self.intervals.span(
             requests.start["tick"], end["tick"] if end else max(ticks)
@@ -752,9 +759,10 @@ class Validity:
                 "planned": NumberClass.DETERMINISTIC.of(len(requests.plan), "requests"),
                 "recorded": NumberClass.TIMING.of(len(sent), "requests"),
                 "rate_asked": NumberClass.TIMING.of(requests.rate, "requests/second"),
-                "rate_achieved": NumberClass.TIMING.of(
-                    (len(sent) - 1) / span if span > 0 else None, "requests/second"
+                "rate_planned": NumberClass.TIMING.of(
+                    Requests.rate_of([line["at"] for line in requests.plan]), "requests/second"
                 ),
+                "rate_achieved": NumberClass.TIMING.of(Requests.rate_of(sent), "requests/second"),
                 "send_lag": Percentiles.of([r["sent"] - r["at"] for r in requests.records]),
                 "driver_cores": NumberClass.RESOURCE.of(
                     cpu / seconds if seconds else None, "cores"
@@ -1201,8 +1209,8 @@ class Show:
         return (
             f"{load['task']}: {cls.number(load['recorded'])} of the plan's "
             f"{cls.number(load['planned'])} requests recorded, sent at "
-            f"{cls.number(load['rate_achieved'])} of the "
-            f"{cls.number(load['rate_asked'])} asked; sent late, the gap between latency and "
+            f"{cls.number(load['rate_achieved'])} of the {cls.number(load['rate_planned'])} "
+            f"planned and the {cls.number(load['rate_asked'])} asked; sent late, the gap between latency and "
             f"service time, by {cls.points(lag)}; the driver used "
             f"{cls.number(load['driver_cores'])} cores"
         )
