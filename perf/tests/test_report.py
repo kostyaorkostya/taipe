@@ -562,15 +562,15 @@ def test_a_kill_the_starter_reported_is_checked_without_a_scrape(tmp_path: Path)
 
 
 @pytest.mark.parametrize("series", ["server.jsonl", "collector.jsonl"])
-def test_a_report_at_error_level_fails_the_validity(tmp_path: Path, series: str) -> None:
+def test_an_event_at_error_level_fails_the_validity(tmp_path: Path, series: str) -> None:
     run_dir = fixture(tmp_path, "complete")
     error = {"level": "ERROR", "fields": {"message": "it broke", "error": f"in {TOPIC}"}}
-    rewrite(run_dir / series, lambda reports: [*reports, error])
+    rewrite(run_dir / series, lambda events: [*events, error])
     report = report_of(run_dir)
     assert report["validity"]["valid"] is False
     [failed] = [c for c in report["validity"]["checks"] if c["status"] == "failed"]
     assert failed["name"] == "errors"
-    assert failed["detail"] == f"reports at error level: {series.split('.')[0]}: it broke"
+    assert failed["detail"] == f"events at error level: {series.split('.')[0]}: it broke"
     assert TOPIC not in json.dumps(report)
 
 
@@ -580,7 +580,7 @@ def test_a_skipped_entry_fails_the_validity(tmp_path: Path) -> None:
         "level": "WARN",
         "fields": {"message": "skipping the entry, which failed the indexer twice"},
     }
-    rewrite(run_dir / "server.jsonl", lambda reports: [*reports, skipped])
+    rewrite(run_dir / "server.jsonl", lambda events: [*events, skipped])
     report = report_of(run_dir)
     assert checks(report)["skipped"] == "failed"
     assert report["validity"]["valid"] is False

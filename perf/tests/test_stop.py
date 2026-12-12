@@ -374,6 +374,6 @@ def test_a_completed_run_whose_server_reported_an_error_ends_invalid(
     [errors] = [c for c in report["validity"]["checks"] if c["name"] == "errors"]
     assert (errors["status"], errors["detail"]) == (
         "failed",
-        "reports at error level: server: it broke",
+        "events at error level: server: it broke",
     )
     assert not data_directories(scratch)

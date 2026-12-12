@@ -283,7 +283,8 @@ intervals come the sizes of each database and of its tables once the
 server stopped, and what the numbers do not control.
 
 Validity: a run is invalid when one check fails. A check that cannot be
-made is listed as not made, which does not make the run invalid.
+made is listed as not made, which does not make the run invalid. An event
+is one of the reports in `server.jsonl` or `collector.jsonl`.
 
 | Check | Fails when | Not made when |
 |---|---|---|
@@ -292,8 +293,8 @@ made is listed as not made, which does not make the run invalid.
 | `ingest` | the entries stored, the log ends of `status`, differ from those the corpus gives, a log could not be read, or `status` was not read on a run not stopped early or cut off | the run backfills nothing, or it stopped early or cut off before ingest complete or without `status` |
 | `index` | an index position differs from its log's end, a log or an index could not be read, no topic was read, or `status` was not read on a run not stopped early or cut off | the run does not stop at index complete and did not reach it, or it stopped early or cut off before index complete or without `status` |
 | `restarts` | the last scrape counts more than one start of a process, a kill under memory pressure or a failed exit; a process's `oom_kill` events grew; or the starter reported a process killed, killed under memory pressure or for a system call, exited with a failure, or killed at the stop timeout, at any time, while the server stopped included | no scrape held the starter's metrics and the starter reported none of these |
-| `skipped` | the server reported skipping an entry that failed the indexer twice | the server wrote no reports |
-| `errors` | the server or the collector reported at error level; the report names only the messages | |
+| `skipped` | the server reported skipping an entry that failed the indexer twice | the server wrote no events |
+| `errors` | the server or the collector wrote an event at error level; the report quotes only the events' messages | |
 
 It also states, for the backfill, the collector's cores and the ingest
 front's busy refusals while it ran, and that the collector set the pace

@@ -54,8 +54,8 @@ class Recorded:
     samples: list[Record]
     after_stop: Record | None
     scrapes: dict[int, Metrics | None]
-    server_reports: list[Record] | None
-    collector_reports: list[Record] | None
+    server_events: list[Record] | None
+    collector_events: list[Record] | None
     status: list[Record] | None
 
     @classmethod
@@ -84,8 +84,8 @@ class Recorded:
                 scrape["tick"]: scrape.get("metrics")
                 for scrape in cls.series(path / RunDirectory.METRICS) or []
             },
-            server_reports=cls.series(path / RunDirectory.SERVER_REPORTS),
-            collector_reports=cls.series(path / RunDirectory.COLLECTOR_REPORTS),
+            server_events=cls.series(path / RunDirectory.SERVER_REPORTS),
+            collector_events=cls.series(path / RunDirectory.COLLECTOR_REPORTS),
             status=cls.series(path / RunDirectory.STATUS),
         )
 
@@ -542,7 +542,7 @@ class Validity:
         reported = sorted(
             {
                 f"{event.get('fields', {}).get('role', 'starter')} {self.message(event)}"
-                for event in self.recorded.server_reports or []
+                for event in self.recorded.server_events or []
                 if self.message(event) in self.KILLS
             }
         )
@@ -581,10 +581,10 @@ class Validity:
         return self.check("restarts", Check.PASSED, "no process restarted or was killed")
 
     def skipped(self) -> Record:
-        reports = self.recorded.server_reports
-        if reports is None:
-            return self.check("skipped", Check.NOT_MADE, "the server wrote no reports")
-        skipped = sum(self.message(r) == self.SKIPPED for r in reports)
+        events = self.recorded.server_events
+        if events is None:
+            return self.check("skipped", Check.NOT_MADE, "the server wrote no events")
+        skipped = sum(self.message(event) == self.SKIPPED for event in events)
         if skipped:
             return self.check(
                 "skipped",
@@ -595,25 +595,26 @@ class Validity:
         return self.check("skipped", Check.PASSED, "no entry was skipped")
 
     @staticmethod
-    def message(report: Record) -> str | None:
-        """Returns a report's message alone: its other fields may name a topic or a path."""
-        return report.get("fields", {}).get("message")
+    def message(event: Record) -> str | None:
+        """Returns the message alone of an event a process wrote: its other fields may name a
+        topic or a path."""
+        return event.get("fields", {}).get("message")
 
     def errors(self) -> Record:
         found = {
-            f"{name}: {self.message(r)}"
-            for name, reports in (
-                ("server", self.recorded.server_reports),
-                ("collector", self.recorded.collector_reports),
+            f"{name}: {self.message(event)}"
+            for name, events in (
+                ("server", self.recorded.server_events),
+                ("collector", self.recorded.collector_events),
             )
-            for r in reports or []
-            if r.get("level") == self.ERROR
+            for event in events or []
+            if event.get("level") == self.ERROR
         }
         if found:
             return self.check(
-                "errors", Check.FAILED, "reports at error level: " + "; ".join(sorted(found))
+                "errors", Check.FAILED, "events at error level: " + "; ".join(sorted(found))
             )
-        return self.check("errors", Check.PASSED, "no report is at error level")
+        return self.check("errors", Check.PASSED, "no event is at error level")
 
     def load(self) -> list[Record]:
         """States, for each backfill, the collector's CPU use and the ingest front's busy
