@@ -54,12 +54,14 @@ class Run:
     COLLECTOR = "collector"
     DRIVER = "driver"
     KEY_BYTES = 32
-    SOCKET_PATH = 107
+    SOCKET_PATH_MAX = 107
+    NAME_BYTES = 4
 
     @classmethod
     def prepare(cls, given: Given, random: Callable[[int], bytes]) -> Self:
         """Checks what the run is given, then makes its run directory and its data directory,
-        writes the server's key, configuration and the manifest.
+        and writes the server's key, its configuration and the manifest. A failure leaves
+        neither directory.
 
         Raises `UsageError` or `Unusable` for what it was given.
         """
@@ -70,11 +72,7 @@ class Run:
         root = scenario.data or Path(tempfile.gettempdir())
         if not root.is_dir():
             raise Unusable(f"the scenario's data directory's place {root} is not a directory")
-        run_dir = RunDirectory.make(given.run_dir)
-        try:
-            data = Path(tempfile.mkdtemp(prefix="taipe-perf-", dir=root)).absolute()
-        except OSError as error:
-            raise Unusable(f"cannot make a data directory in {root}: {error.strerror}") from error
+        data = root.absolute() / f"taipe-perf-{random(cls.NAME_BYTES).hex()}"
         places = Places(
             data=data / "data",
             key=data / "server.key",
@@ -82,11 +80,11 @@ class Run:
             metrics=data / "metrics.sock",
         )
         for socket in (places.admin, places.metrics):
-            if len(os.fsencode(socket)) > cls.SOCKET_PATH:
-                shutil.rmtree(data)
+            if len(os.fsencode(socket)) > cls.SOCKET_PATH_MAX:
                 raise Unusable(f"the socket path {socket} is too long for a Unix socket")
-        write_secret(places.key, random(cls.KEY_BYTES))
+        RunDirectory.check(given.run_dir)
         config = ServerConfig.of(scenario.settings, places)
+        run_dir = RunDirectory.make(given.run_dir)
         run = cls(
             scenario=scenario,
             binaries=binaries,
@@ -98,9 +96,21 @@ class Run:
             config=config,
             keep_data=given.keep_data,
         )
-        run_dir.file(RunDirectory.CONFIG).write_text(ServerConfig.render(config))
-        mount = Mount.of(data, Path("/proc/self/mountinfo").read_text())
-        run_dir.write_json(RunDirectory.MANIFEST, run.manifest(Machine.probe(), mount))
+        try:
+            try:
+                data.mkdir(0o700)
+            except OSError as error:
+                raise Unusable(
+                    f"cannot make a data directory in {root}: {error.strerror}"
+                ) from error
+            write_secret(places.key, random(cls.KEY_BYTES))
+            run_dir.file(RunDirectory.CONFIG).write_text(ServerConfig.render(config))
+            mount = Mount.of(data, Path("/proc/self/mountinfo").read_text())
+            run_dir.write_json(RunDirectory.MANIFEST, run.manifest(Machine.probe(), mount))
+        except BaseException:
+            shutil.rmtree(run_dir.path, ignore_errors=True)
+            shutil.rmtree(data, ignore_errors=True)
+            raise
         return run
 
     def manifest(self, machine: Machine, mount: Mount | None) -> dict[str, Any]:

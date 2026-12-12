@@ -40,6 +40,14 @@ class RunDirectory:
             raise UsageError(f"cannot make the run directory {path}: {error.strerror}") from error
         return cls(path.absolute())
 
+    @staticmethod
+    def check(path: Path) -> None:
+        """Raises `UsageError` unless a run directory can be made at `path`."""
+        if path.exists() or path.is_symlink():
+            raise UsageError(f"cannot make the run directory {path}: it exists")
+        if not path.absolute().parent.is_dir():
+            raise UsageError(f"cannot make the run directory {path}: its parent is no directory")
+
     def file(self, name: str) -> Path:
         return self.path / name
 

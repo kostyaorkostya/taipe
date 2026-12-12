@@ -22,6 +22,12 @@ def given(tmp_path: Path) -> dict[str, Path]:
     }
 
 
+def data_place(given: dict[str, Path], name: str, mode: int) -> None:
+    place = given["scenario"].parent / name
+    place.mkdir(mode)
+    given["scenario"].write_text(f'[corpus]\npath = "corpus"\n[run]\ndata = "{name}"\n')
+
+
 def argv(given: dict[str, Path]) -> list[str]:
     return [
         "run",
@@ -91,6 +97,8 @@ def test_a_run_directory_that_exists_is_a_usage_error(
             ),
             "nowhere is not a directory",
         ),
+        (lambda given: data_place(given, "d" * 100, 0o700), "too long for a Unix socket"),
+        (lambda given: data_place(given, "shut", 0o500), "cannot make a data directory"),
     ],
 )
 def test_an_environment_the_perf_harness_cannot_use_says_what_it_lacks_and_makes_nothing(
@@ -100,3 +108,5 @@ def test_an_environment_the_perf_harness_cannot_use_says_what_it_lacks_and_makes
     assert main(argv(given)) == Exit.UNUSABLE
     assert said in capsys.readouterr().err
     assert not given["run_dir"].exists()
+    for place in given["scenario"].parent.iterdir():
+        assert not place.is_dir() or not any(place.glob("taipe-perf-*"))
