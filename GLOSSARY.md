@@ -16,7 +16,7 @@ _Avoid_: harness (the name of an agent program, not a running one), client
 **Harness**:
 The name of the agent program that writes a root's files, such as
 `claude-code`. Every entry carries the harness that wrote it.
-_Avoid_: agent, format, source
+_Avoid_: agent, format, source, harness alone for the perf harness
 
 **Operator**:
 The person who runs taipe: creates topics, issues identities and gives the
@@ -665,6 +665,21 @@ _Avoid_: watcher, scanner
 The part of the collector that decides what a changed file means for its
 stream and sends appends.
 _Avoid_: ingestion for the ingest service
+
+### Perf harness
+
+**Perf harness**:
+The tool that runs a scenario against a server it is given, under set
+limits, and records what each process used.
+_Avoid_: harness alone
+
+**Scenario**:
+What one run of the perf harness does: the server's configuration and
+limits, and the corpus.
+
+**Corpus**:
+Session logs a run of the perf harness backfills, with a manifest of their
+files and of the entries the server is expected to store from them.
 
 ## Relationships
 
