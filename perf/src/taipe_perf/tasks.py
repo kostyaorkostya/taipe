@@ -1,5 +1,8 @@
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import Self
+
+from taipe_perf.metrics import Metrics, Scrape
 
 
 class Completion(StrEnum):
@@ -16,6 +19,18 @@ class Progress:
     ingested_entries: int
     ingested_line_bytes: int
     indexed_entries: int
+
+    INGESTED_ENTRIES = "taipe_ingest_entries_total"
+    INGESTED_LINE_BYTES = "taipe_ingest_line_bytes_total"
+    INDEXED_ENTRIES = "taipe_index_entries_total"
+
+    @classmethod
+    def of(cls, metrics: Metrics) -> Self:
+        return cls(
+            ingested_entries=Scrape.total(metrics, cls.INGESTED_ENTRIES),
+            ingested_line_bytes=Scrape.total(metrics, cls.INGESTED_LINE_BYTES),
+            indexed_entries=Scrape.total(metrics, cls.INDEXED_ENTRIES),
+        )
 
 
 @dataclass(frozen=True)

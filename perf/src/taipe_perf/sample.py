@@ -151,9 +151,6 @@ class Sampler:
 
     SERVER = Path("server", "server")
     STARTER = Path("server", "supervisor")
-    INGESTED_ENTRIES = "taipe_ingest_entries_total"
-    INGESTED_LINE_BYTES = "taipe_ingest_line_bytes_total"
-    INDEXED_ENTRIES = "taipe_index_entries_total"
 
     def __init__(
         self, cgroup: Cgroup, data: Path, metrics: Path, run_dir: RunDirectory, clock: Clock
@@ -197,11 +194,7 @@ class Sampler:
             self.metrics.append(record | {"error": str(error)})
             return None
         self.metrics.append(record | {"metrics": metrics})
-        return Progress(
-            ingested_entries=Scrape.total(metrics, self.INGESTED_ENTRIES),
-            ingested_line_bytes=Scrape.total(metrics, self.INGESTED_LINE_BYTES),
-            indexed_entries=Scrape.total(metrics, self.INDEXED_ENTRIES),
-        )
+        return Progress.of(metrics)
 
     def peak_memory(self) -> int | None:
         if self.peak is None:
