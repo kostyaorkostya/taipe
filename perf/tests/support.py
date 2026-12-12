@@ -144,7 +144,12 @@ class Harness:
     """The perf harness run as a process of its own."""
 
     def __init__(
-        self, scratch: Path, given: dict[str, Path], *extra: str, env: dict[str, str] | None = None
+        self,
+        scratch: Path,
+        given: dict[str, Path],
+        *extra: str,
+        env: dict[str, str] | None = None,
+        stderr: int = subprocess.STDOUT,
     ) -> None:
         self.run_dir = scratch / "run"
         self.output = scratch / "output"
@@ -155,7 +160,7 @@ class Harness:
                 + [f"--{name}={given[name]}" for name in ("server", "collector", "bench")],
                 stdin=subprocess.DEVNULL,
                 stdout=out,
-                stderr=subprocess.STDOUT,
+                stderr=stderr,
                 env={**os.environ, **(env or {})},
             )
 

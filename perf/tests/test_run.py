@@ -139,7 +139,7 @@ def test_a_run_starts_the_server_in_its_cgroup_and_stops_it_cleanly(
     }
     assert manifest["machine"]["cores"] == os.cpu_count()
     assert manifest["machine"]["memory"] > 0
-    [taken] = re.findall(r"the server's data takes (\d+) bytes on disk", said)
+    [taken] = re.findall(r"the server's data took (\d+) bytes on disk", said)
     assert int(taken) > 0
     assert f"under {data}, removed after the run" in said
 

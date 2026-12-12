@@ -185,3 +185,43 @@ def test_a_server_that_stops_with_a_failure_ends_the_run_invalid(
     assert code == Exit.INVALID, said
     assert harness.state() == {"state": "failed", "error": "the server stopped with 3"}
     assert not data_directories(scratch)
+
+
+def gone_pipe() -> int:
+    read, write = os.pipe()
+    os.close(read)
+    return write
+
+
+def hung_up_tty() -> int:
+    master, slave = os.openpty()
+    os.close(master)
+    return slave
+
+
+@needs_cgroup
+@pytest.mark.parametrize("gone", [gone_pipe, hung_up_tty])
+@pytest.mark.parametrize(("interrupt", "state"), [(False, "completed"), (True, "stopped_early")])
+def test_a_run_whose_output_is_gone_ends_as_it_did_all_the_same(
+    scratch: Path,
+    cgroup: Path,
+    hold: Callable[..., Fifos],
+    gone: Callable[[], int],
+    interrupt: bool,
+    state: str,
+) -> None:
+    fifos = hold("admin") if interrupt else hold()
+    stderr = gone()
+    try:
+        harness = Harness(
+            scratch, given(scratch, cgroup), env={"FAKE_FIFOS": str(fifos.directory)}, stderr=stderr
+        )
+    finally:
+        os.close(stderr)
+    if interrupt:
+        fifos.reached("admin")
+        harness.process.send_signal(signal.SIGHUP)
+    code, _ = harness.finish()
+    assert code == (Exit.STOPPED if interrupt else Exit.VALID), harness.state()
+    assert harness.state() == {"state": state}
+    assert not data_directories(scratch)

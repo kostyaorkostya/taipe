@@ -128,22 +128,23 @@ class Run:
             "profiled": False,
         }
 
-    def carry_out(self) -> State:
+    def carry_out(self) -> tuple[State, int]:
         """Runs the server in its cgroup, registers the topic and identities, stops the server,
         and removes the cgroup's children, and the data directory unless kept.
 
-        Returns `State.STOPPED_EARLY` when a stop signal arrived; raises `RunFailed` when the
-        server fails to start, register or stop.
+        Returns how the run ended, `State.STOPPED_EARLY` when a stop signal arrived, and the
+        bytes the server's data took on disk; raises `RunFailed` when the server fails to start,
+        register or stop.
         """
         try:
-            state = self.serve()
+            ended = self.serve()
         except BaseException:
             if cleanup := self.clean_up():
                 Run.say(str(cleanup))
             raise
         if cleanup := self.clean_up():
             raise cleanup
-        return state
+        return ended
 
     def clean_up(self) -> RunFailed | None:
         """Removes the cgroup's children, and the data directory unless kept, and returns why the
@@ -157,7 +158,7 @@ class Run:
                 shutil.rmtree(self.data, ignore_errors=True)
         return None
 
-    def serve(self) -> State:
+    def serve(self) -> tuple[State, int]:
         self.run_dir.write_state(State.RUNNING)
         Run.say(
             f"expected to write: the server's databases, without entries, under {self.data}"
@@ -191,10 +192,10 @@ class Run:
             raise failure
         if code != 0:
             raise RunFailed(f"the server stopped with {code}")
-        Run.say(f"the server's data takes {Run.disk_use(self.places.data)} bytes on disk")
+        used = self.disk_use(self.places.data)
         if interrupted or Interrupted.pending():
-            return State.STOPPED_EARLY
-        return State.COMPLETED
+            return State.STOPPED_EARLY, used
+        return State.COMPLETED, used
 
     def register(self, server: Server) -> None:
         """Creates the topic, and issues the collector an identity that writes it and the driver
@@ -212,7 +213,13 @@ class Run:
 
     @staticmethod
     def say(message: str) -> None:
-        print(f"taipe-perf: {message}", file=sys.stderr, flush=True)
+        """Tells the operator `message` on standard error, and from the first write that fails,
+        such as to a hung-up terminal or a closed pipe, tells nothing more: the run directory,
+        not the output, records the run."""
+        try:
+            print(f"taipe-perf: {message}", file=sys.stderr, flush=True)
+        except OSError:
+            sys.stderr = open(os.devnull, "w")  # noqa: SIM115
 
     @staticmethod
     def disk_use(path: Path) -> int:

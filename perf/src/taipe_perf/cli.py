@@ -66,7 +66,7 @@ def run(given: Given) -> int:
         return Exit.STOPPED
     try:
         try:
-            state = prepared.carry_out()
+            state, used = prepared.carry_out()
         except Failure as error:
             prepared.run_dir.write_state(State.FAILED, error=str(error))
             Run.say(str(error))
@@ -74,6 +74,7 @@ def run(given: Given) -> int:
         prepared.run_dir.write_state(state)
     finally:
         prepared.run_dir.release()
+    Run.say(f"the server's data took {used} bytes on disk")
     if state is State.STOPPED_EARLY:
         Run.say("stopped early")
         return Exit.STOPPED
