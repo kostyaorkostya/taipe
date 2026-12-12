@@ -74,7 +74,11 @@ class Interrupted(Exception):
             before = cls.received
             cls.received += cls.woken()
             if before == 0 < cls.received:
-                cls.tell(b"stopping; a second interrupt kills the run's processes at once")
+                cls.tell(
+                    b"stopping; a second interrupt kills the run's processes at once"
+                    if cls.killable
+                    else b"stopping"
+                )
             if before < 2 <= cls.received and cls.killable:
                 cls.killable = False
                 cls.tell(b"stopping at once")

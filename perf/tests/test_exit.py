@@ -48,6 +48,19 @@ def test_two_signals_before_the_processes_run_stop_the_run_at_once_as_they_would
         assert Interrupted.received == 3
 
 
+def test_the_first_signal_promises_a_kill_only_while_a_second_would_kill(
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    with Interrupted.held():
+        interrupt()
+    assert capfd.readouterr().err == "taipe-perf: stopping\n"
+    with Interrupted.held(), Interrupted.killing():
+        interrupt()
+    assert capfd.readouterr().err == (
+        "taipe-perf: stopping; a second interrupt kills the run's processes at once\n"
+    )
+
+
 def test_two_signals_during_one_long_c_call_are_two() -> None:
     database = sqlite3.connect(":memory:")
     inside = threading.Event()
