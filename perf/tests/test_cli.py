@@ -5,7 +5,8 @@ import pytest
 from support import corpus, fake_cgroup, script
 
 from taipe_perf.cli import main
-from taipe_perf.exit import Exit, Interrupted
+from taipe_perf.exit import Exit, Interrupted, Unusable
+from taipe_perf.run import Given, Run
 
 
 @pytest.fixture
@@ -138,3 +139,20 @@ def test_a_cgroup_the_perf_harness_cannot_write_is_unusable_and_makes_nothing(
         "cgroup.controllers",
         "cgroup.procs",
     ]
+
+
+def test_a_data_directory_of_the_same_name_is_left_alone(given: dict[str, Path]) -> None:
+    taken = given["scenario"].parent / "taipe-perf-00000000"
+    taken.mkdir()
+    (taken / "kept").write_text("")
+    run = Given(
+        **{name: given[name] for name in ("scenario", "run_dir", "cgroup")},
+        server=given["server"],
+        collector=given["collector"],
+        bench=given["bench"],
+        keep_data=False,
+    )
+    with pytest.raises(Unusable, match="cannot make a data directory"):
+        Run.prepare(run, lambda count: bytes(count))
+    assert (taken / "kept").exists()
+    assert not given["run_dir"].exists()

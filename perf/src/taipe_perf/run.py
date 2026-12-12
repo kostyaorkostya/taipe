@@ -99,6 +99,7 @@ class Run:
             config=config,
             keep_data=given.keep_data,
         )
+        made_data = False
         try:
             try:
                 data.mkdir(0o700)
@@ -106,6 +107,7 @@ class Run:
                 raise Unusable(
                     f"cannot make a data directory in {root}: {error.strerror}"
                 ) from error
+            made_data = True
             Run.write_secret(places.key, random(cls.KEY_BYTES))
             run_dir.file(RunDirectory.CONFIG).write_text(ServerConfig.render(config))
             with Interrupted.waiting():
@@ -115,7 +117,8 @@ class Run:
         except BaseException:
             run_dir.release()
             shutil.rmtree(run_dir.path, ignore_errors=True)
-            shutil.rmtree(data, ignore_errors=True)
+            if made_data:
+                shutil.rmtree(data, ignore_errors=True)
             with contextlib.suppress(Failure, OSError):
                 cgroup.remove_children()
             raise
