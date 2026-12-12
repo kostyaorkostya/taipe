@@ -214,6 +214,6 @@ impl CorpusFile {
     }
 }
 
-fn at(path: &Path) -> impl FnOnce(io::Error) -> io::Error {
+pub(crate) fn at(path: &Path) -> impl FnOnce(io::Error) -> io::Error {
     move |error| io::Error::new(error.kind(), format!("{}: {error}", path.display()))
 }

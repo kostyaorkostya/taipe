@@ -1,0 +1,398 @@
+#![allow(clippy::unwrap_used, clippy::indexing_slicing, reason = "a test")]
+
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::fs;
+use std::io::Read;
+use std::num::NonZeroU64;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
+use serde_json::Value;
+use taipe_bench::{Corpus, QuerySet, Survey};
+use taipe_core::index::conformance::Lines;
+use taipe_core::index::{IndexRead, Parsers};
+use taipe_core::log::conformance::{push, stream};
+use taipe_core::log::{Harness, Lsn, TopicId};
+use taipe_core::search::{Counts, GrepSearch, Interrupt, Order, PlainSeal, Query, Search, fold};
+use taipe_sqlite::{SqliteIndex, SqliteIndexReader, SqliteLog, SqliteReader};
+use tempfile::TempDir;
+
+const BIN: &str = env!("CARGO_BIN_EXE_taipe-bench");
+const TOPIC: TopicId = TopicId([1; 16]);
+const CEILING: u64 = 1 << 20;
+
+fn seed(seed: u64) -> NonZeroU64 {
+    NonZeroU64::new(seed).unwrap()
+}
+
+/// Logs and indexes `lines` lines of the synthetic corpus of seed 1 under
+/// `dir`, and returns the index's path.
+fn synthetic(dir: &Path, lines: usize) -> PathBuf {
+    let log = dir.join("topic.sqlite");
+    let index = dir.join("topic.index.sqlite");
+    Corpus::synthetic(lines, seed(1)).load(&mut SqliteLog::create(&log, TOPIC).unwrap());
+    let reader = SqliteReader::open(&log).unwrap();
+    let mut writer = SqliteIndex::open(&index, CEILING).unwrap();
+    let parsers = taipe_parsers::parsers(CEILING);
+    taipe_bench::reset(&parsers, &reader, &mut writer);
+    taipe_bench::index_all(&parsers, &reader, &mut writer);
+    index
+}
+
+/// Logs and indexes `lines`, each a doc of the `lines` test harness, under
+/// `dir`, and returns the index's path.
+fn lines(dir: &Path, lines: &[String]) -> PathBuf {
+    let log = dir.join("topic.sqlite");
+    let index = dir.join("topic.index.sqlite");
+    let mut writer = SqliteLog::create(&log, TOPIC).unwrap();
+    for chunk in lines.chunks(100) {
+        let chunk: Vec<String> = chunk.iter().map(|line| format!("{line}\n")).collect();
+        push(&mut writer, &stream(1, "a"), "lines", &chunk);
+    }
+    let reader = SqliteReader::open(&log).unwrap();
+    let mut writer = SqliteIndex::open(&index, CEILING).unwrap();
+    let parsers = Parsers::new(1, CEILING).with(Harness::from("lines"), Box::new(Lines));
+    taipe_bench::reset(&parsers, &reader, &mut writer);
+    taipe_bench::index_all(&parsers, &reader, &mut writer);
+    index
+}
+
+fn reader(index: &Path) -> SqliteIndexReader {
+    SqliteIndexReader::open(index, CEILING).unwrap()
+}
+
+fn draw(index: &Path, seed: NonZeroU64, per_cell: usize) -> QuerySet {
+    QuerySet::draw(&Survey::of(&reader(index)).unwrap(), seed, per_cell)
+}
+
+/// Returns the candidates `search` takes for `query`'s first page and the
+/// hits on it.
+fn first_page(search: &dyn Search, query: &Query) -> (u64, usize) {
+    let counts = Counts::default();
+    let page = search
+        .search(query, &PlainSeal, &Interrupt::NEVER, &counts)
+        .unwrap();
+    (counts.candidates(), page.hits.len())
+}
+
+/// Returns the hits of every page of `query` in the newest order.
+fn every_hit(search: &dyn Search, query: &Query) -> u64 {
+    let mut query = Query {
+        order: Order::Newest,
+        limit: 40,
+        ..query.clone()
+    };
+    let mut hits = 0;
+    loop {
+        let page = search
+            .search(&query, &PlainSeal, &Interrupt::NEVER, &Counts::default())
+            .unwrap();
+        hits += page.hits.len() as u64;
+        let Some(next) = page.next else { return hits };
+        query.after = Some(next);
+    }
+}
+
+fn tagged(set: &QuerySet, tag: &str) -> usize {
+    set.queries
+        .iter()
+        .filter(|query| query.tags.contains(&tag))
+        .count()
+}
+
+#[test]
+fn each_query_gets_the_candidates_and_first_page_a_search_finds() {
+    let dir = TempDir::new().unwrap();
+    let index = synthetic(dir.path(), 400);
+    let set = draw(&index, seed(1), 3);
+    for tag in [
+        "span",
+        "word-start",
+        "mid-word",
+        "near-miss",
+        "absent",
+        "order:newest",
+        "order:oldest",
+        "two-terms",
+        "exclude",
+    ] {
+        assert!(tagged(&set, tag) > 0, "{tag}");
+    }
+    assert!(
+        set.queries
+            .iter()
+            .any(|query| query.tags.contains(&"near-miss") && query.candidates > 0),
+        "a near-miss whose trigrams occur"
+    );
+
+    let reader = reader(&index);
+    for query in &set.queries {
+        let limit = usize::from(query.limit);
+        let found = first_page(&reader, &query.query());
+        assert_eq!(
+            found,
+            (
+                query.candidates,
+                usize::try_from(query.hits).unwrap().min(limit)
+            ),
+            "{query:?}"
+        );
+    }
+}
+
+#[test]
+fn each_query_records_the_hits_of_the_reference_search() {
+    let dir = TempDir::new().unwrap();
+    let index = synthetic(dir.path(), 400);
+    let set = draw(&index, seed(2), 3);
+    let grep = GrepSearch::new(reader(&index));
+    let sqlite = reader(&index);
+    for query in &set.queries {
+        assert_eq!(every_hit(&grep, &query.query()), query.hits, "{query:?}");
+        assert_eq!(every_hit(&sqlite, &query.query()), query.hits, "{query:?}");
+    }
+}
+
+#[test]
+fn each_span_is_text_of_a_doc_and_starts_where_its_tag_says() {
+    let dir = TempDir::new().unwrap();
+    let index = synthetic(dir.path(), 400);
+    let set = draw(&index, seed(3), 3);
+    let texts: Vec<String> = reader(&index)
+        .scan(None, Lsn::MAX, 1 << 20)
+        .unwrap()
+        .into_iter()
+        .map(|doc| doc.text.chars().map(fold).collect())
+        .collect();
+    let starts = |term: &str, word_start: bool| {
+        texts.iter().any(|text| {
+            text.match_indices(term).any(|(at, _)| {
+                let after_word = text[..at]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_alphanumeric);
+                after_word != word_start
+            })
+        })
+    };
+    for query in set.queries.iter().filter(|query| query.tags[0] == "span") {
+        let term = &query.terms[0];
+        assert!(term.chars().next().unwrap().is_alphanumeric(), "{query:?}");
+        assert!(!term.chars().any(char::is_control), "{query:?}");
+        let word_start = query.tags[1] == "word-start";
+        assert!(starts(term, word_start), "{query:?}");
+        assert!(query.hits > 0, "{query:?}");
+    }
+    for query in set.queries.iter().filter(|query| query.tags[0] != "span") {
+        assert_eq!(query.hits, 0, "{query:?}");
+    }
+}
+
+#[test]
+fn one_seed_and_index_give_the_same_set() {
+    let (a, b) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let (a, b) = (synthetic(a.path(), 200), synthetic(b.path(), 200));
+
+    let set = draw(&a, seed(4), 2);
+    assert_ne!(set.queries.len(), 0);
+    assert_eq!(draw(&b, seed(4), 2), set);
+    let other = draw(&a, seed(5), 2);
+    assert_ne!(other.queries, set.queries);
+}
+
+#[test]
+fn the_cells_left_short_are_reported() {
+    let dir = TempDir::new().unwrap();
+    let index = synthetic(dir.path(), 200);
+    let per_cell = 50;
+    let set = draw(&index, seed(6), per_cell);
+
+    let mut held: HashMap<(&str, &str), usize> = HashMap::new();
+    for query in &set.queries {
+        let variant = query
+            .tags
+            .iter()
+            .any(|tag| tag.starts_with("order:") || ["two-terms", "exclude"].contains(tag));
+        if !variant {
+            let len = query
+                .tags
+                .iter()
+                .find(|tag| tag.starts_with("len:"))
+                .unwrap();
+            let hits = query
+                .tags
+                .iter()
+                .find(|tag| tag.starts_with("hits:"))
+                .unwrap();
+            *held.entry((hits, len)).or_default() += 1;
+        }
+    }
+    assert_eq!(
+        set.cells.len(),
+        QuerySet::HITS.len() * QuerySet::LENGTHS.len()
+    );
+    for cell in &set.cells {
+        let queries = held.get(&(cell.hits, cell.len)).copied().unwrap_or(0);
+        assert_eq!(cell.queries, queries, "{cell:?}");
+        assert!(queries <= per_cell, "{cell:?}");
+    }
+    let unfilled: Vec<_> = set.unfilled().collect();
+    assert_ne!(unfilled.len(), 0);
+    assert!(unfilled.len() < set.cells.len());
+    assert_eq!(
+        unfilled,
+        set.cells
+            .iter()
+            .filter(|cell| cell.queries < per_cell)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn an_index_with_no_doc_leaves_every_cell_empty() {
+    let dir = TempDir::new().unwrap();
+    let index = lines(dir.path(), &[]);
+    let set = draw(&index, seed(1), 2);
+    assert_eq!(set.queries, []);
+    assert_eq!(set.unfilled().count(), set.cells.len());
+}
+
+#[test]
+fn candidates_stop_where_the_search_stops_taking_them() {
+    let dir = TempDir::new().unwrap();
+    let texts: Vec<String> = (0..2600)
+        .map(|n| {
+            if n % 7 == 0 {
+                format!("eedle need {n}")
+            } else {
+                format!("Needle {n}")
+            }
+        })
+        .collect();
+    let index = lines(dir.path(), &texts);
+    let survey = Survey::of(&reader(&index)).unwrap();
+    let sqlite = reader(&index);
+    for (order, limit) in [
+        (Order::Relevance, 20),
+        (Order::Newest, 20),
+        (Order::Oldest, 5),
+        (Order::Oldest, 40),
+    ] {
+        for exclude in [vec![], vec!["9".to_owned()]] {
+            let query = Query {
+                terms: vec!["needle".to_owned()],
+                exclude,
+                order,
+                limit,
+                ..Query::default()
+            };
+            let measured = survey.measure(&query);
+            let (candidates, _) = first_page(&sqlite, &query);
+            assert_eq!(measured.candidates, candidates, "{query:?}");
+            assert_eq!(measured.hits, every_hit(&sqlite, &query), "{query:?}");
+        }
+    }
+    let relevance = survey.measure(&Query {
+        terms: vec!["needle".to_owned()],
+        ..Query::default()
+    });
+    assert_eq!(relevance.hits, 2600 - 372);
+    assert!(relevance.candidates < 2600, "{relevance:?}");
+    let absent = survey.measure(&Query {
+        terms: vec!["needlex".to_owned()],
+        ..Query::default()
+    });
+    assert_eq!((absent.hits, absent.candidates), (0, 0));
+}
+
+/// Runs the binary with `args` and returns its exit status and the start
+/// of its standard error.
+fn run(args: &[&OsStr]) -> (ExitStatus, String) {
+    let mut child = Command::new(BIN)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let (send, receive) = mpsc::channel();
+    thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stderr.take(64 << 10).read_to_string(&mut text);
+        let _ = send.send(text);
+    });
+    let Ok(stderr) = receive.recv_timeout(Duration::from_mins(1)) else {
+        child.kill().unwrap();
+        child.wait().unwrap();
+        panic!("taipe-bench did not exit within a minute");
+    };
+    (child.wait().unwrap(), stderr)
+}
+
+#[test]
+fn the_binary_writes_a_query_set_and_names_the_cells_left_short() {
+    let dir = TempDir::new().unwrap();
+    let index = synthetic(dir.path(), 200);
+    let file = dir.path().join("queries.jsonl");
+    let args: [&OsStr; 7] = [
+        "queries".as_ref(),
+        index.as_ref(),
+        file.as_ref(),
+        "--seed".as_ref(),
+        "7".as_ref(),
+        "--per-cell".as_ref(),
+        "2".as_ref(),
+    ];
+
+    let (status, stderr) = run(&args);
+    assert!(status.success(), "{status}: {stderr}");
+    assert_eq!(
+        fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let set = draw(&index, seed(7), 2);
+    let lines: Vec<Value> = fs::read_to_string(&file)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), set.queries.len());
+    for (line, query) in lines.iter().zip(&set.queries) {
+        assert_eq!(line, &serde_json::to_value(query).unwrap());
+        assert_eq!(line["id"], query.id);
+        assert_eq!(line["order"], query.order.name());
+    }
+    assert_eq!(lines[0]["id"], 1);
+    let short: Vec<String> = set
+        .unfilled()
+        .map(|cell| format!("{} {}: {} of 2", cell.hits, cell.len, cell.queries))
+        .collect();
+    assert_eq!(stderr.lines().collect::<Vec<_>>(), short);
+
+    let (status, stderr) = run(&args);
+    assert_eq!(status.code(), Some(1));
+    assert!(stderr.starts_with(&file.display().to_string()), "{stderr}");
+}
+
+#[test]
+fn the_binary_names_an_index_it_cannot_open() {
+    let dir = TempDir::new().unwrap();
+    let index = dir.path().join("missing.sqlite");
+    let (status, stderr) = run(&[
+        "queries".as_ref(),
+        index.as_ref(),
+        dir.path().join("queries.jsonl").as_ref(),
+        "--seed".as_ref(),
+        "1".as_ref(),
+        "--per-cell".as_ref(),
+        "1".as_ref(),
+    ]);
+    assert_eq!(status.code(), Some(1));
+    assert!(stderr.starts_with(&index.display().to_string()), "{stderr}");
+}

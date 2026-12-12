@@ -12,6 +12,7 @@
 )]
 
 mod manifest;
+mod queries;
 
 use std::fs;
 use std::io::{self, Write};
@@ -28,6 +29,7 @@ use taipe_core::log::{
 use taipe_sqlite::{SqliteIndex, SqliteLog, SqliteReader};
 
 pub use manifest::{CorpusFile, Manifest, Origin};
+pub use queries::{Cell, Measured, QuerySet, SetQuery, Survey};
 
 /// The batch size the indexer starts with.
 pub const BATCH: ReadLimit = ReadLimit {

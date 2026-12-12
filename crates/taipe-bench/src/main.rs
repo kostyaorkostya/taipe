@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use argh::FromArgs;
-use taipe_bench::Manifest;
+use taipe_bench::{Manifest, QuerySet};
 
 /// taipe's benchmark tools.
 #[derive(FromArgs)]
@@ -16,6 +16,7 @@ struct Args {
 #[argh(subcommand)]
 enum Command {
     Corpus(CorpusArgs),
+    Queries(Queries),
 }
 
 /// Makes a corpus directory: a corpus and its manifest, or the manifest of
@@ -63,17 +64,58 @@ struct Describe {
     dir: PathBuf,
 }
 
+/// Draws a query set from a topic's index into a new file, a query a line,
+/// the same for the same seed and index, and names on stderr each cell of
+/// hits by length that holds fewer than `--per-cell` queries.
+#[derive(FromArgs)]
+#[argh(subcommand, name = "queries")]
+struct Queries {
+    /// the index database to read
+    #[argh(positional)]
+    index: PathBuf,
+    /// the file to write
+    #[argh(positional)]
+    file: PathBuf,
+    /// the seed
+    #[argh(option)]
+    seed: NonZeroU64,
+    /// the queries to draw for each cell
+    #[argh(option)]
+    per_cell: usize,
+    /// the server's `ingest.front.line_ceiling`, in bytes; 1 MiB by default
+    #[argh(option, default = "1 << 20")]
+    line_ceiling: u64,
+}
+
 fn main() -> ExitCode {
     let args: Args = argh::from_env();
-    let Command::Corpus(corpus) = args.command;
-    let made = match corpus.command {
-        CorpusCommand::Generate(generate) => {
-            Manifest::generate(&generate.dir, generate.seed, generate.bytes)
-        }
-        CorpusCommand::Describe(describe) => Manifest::describe(&describe.dir, &describe.root),
+    let made = match args.command {
+        Command::Corpus(corpus) => match corpus.command {
+            CorpusCommand::Generate(generate) => {
+                Manifest::generate(&generate.dir, generate.seed, generate.bytes).map(drop)
+            }
+            CorpusCommand::Describe(describe) => {
+                Manifest::describe(&describe.dir, &describe.root).map(drop)
+            }
+        },
+        Command::Queries(queries) => QuerySet::build(
+            &queries.index,
+            &queries.file,
+            queries.seed,
+            queries.per_cell,
+            queries.line_ceiling,
+        )
+        .map(|set| {
+            for cell in set.unfilled() {
+                eprintln!(
+                    "{} {}: {} of {}",
+                    cell.hits, cell.len, cell.queries, set.per_cell
+                );
+            }
+        }),
     };
     match made {
-        Ok(_) => ExitCode::SUCCESS,
+        Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");
             ExitCode::FAILURE

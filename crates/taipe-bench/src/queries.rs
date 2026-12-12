@@ -1,0 +1,532 @@
+use std::collections::{HashMap, HashSet};
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufWriter, Write};
+use std::num::NonZeroU64;
+use std::ops::RangeInclusive;
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::Path;
+
+use serde::{Serialize, Serializer};
+use taipe_core::index::IndexRead;
+use taipe_core::log::StorageError;
+use taipe_core::search::{MAX_LIMIT, Order, Query, RELEVANCE_CAP, TimeKey, fold};
+use taipe_sqlite::SqliteIndexReader;
+
+use crate::Xorshift;
+use crate::manifest::at;
+
+/// An index read once: each doc's text with its case folded, its place in
+/// the time orders, and the docs that hold each trigram.
+pub struct Survey {
+    texts: Vec<String>,
+    keys: Vec<TimeKey>,
+    trigrams: HashMap<[char; 3], Vec<u32>>,
+}
+
+/// What a search finds for a query in a surveyed index.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Measured {
+    /// The docs the query matches, on all its pages.
+    pub hits: u64,
+    /// The candidates the index proposes that the SQLite search takes for
+    /// the query's first page, as `docs/spec/search.md` "Counts" states.
+    pub candidates: u64,
+}
+
+impl Survey {
+    const SCAN: usize = 4096;
+
+    /// Reads every doc up to `index`'s position.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of reading `index`.
+    pub fn of(index: &dyn IndexRead) -> Result<Self, StorageError> {
+        let upto = index.position()?.lsn;
+        let mut survey = Self {
+            texts: Vec::new(),
+            keys: Vec::new(),
+            trigrams: HashMap::new(),
+        };
+        let mut after = None;
+        loop {
+            let docs = index.scan(after, upto, Self::SCAN)?;
+            let Some(last) = docs.last() else {
+                return Ok(survey);
+            };
+            after = Some(last.id);
+            for doc in docs {
+                let n = u32::try_from(survey.texts.len()).expect("fewer than 2^32 docs");
+                let chars: Vec<char> = doc.text.chars().map(fold).collect();
+                let mut trigrams: Vec<[char; 3]> =
+                    chars.windows(3).map(|w| [w[0], w[1], w[2]]).collect();
+                trigrams.sort_unstable();
+                trigrams.dedup();
+                for trigram in trigrams {
+                    survey.trigrams.entry(trigram).or_default().push(n);
+                }
+                survey.texts.push(chars.into_iter().collect());
+                survey.keys.push(TimeKey::new(doc.ts, doc.id));
+            }
+        }
+    }
+
+    /// Returns what a search for `query`, which has terms, finds: its
+    /// terms, excluded terms, order and limit count, and nothing else.
+    #[must_use]
+    pub fn measure(&self, query: &Query) -> Measured {
+        let candidates = self.candidates(&query.terms);
+        let matched: Vec<bool> = {
+            let terms = folded(&query.terms);
+            let exclude = folded(&query.exclude);
+            candidates
+                .iter()
+                .map(|&doc| {
+                    let text = &self.texts[doc as usize];
+                    terms.iter().all(|term| text.contains(term.as_str()))
+                        && !exclude.iter().any(|term| text.contains(term.as_str()))
+                })
+                .collect()
+        };
+        let hits = matched.iter().filter(|&&matched| matched).count();
+        let taken = match query.order {
+            Order::Relevance => {
+                let mut found = 0;
+                matched
+                    .iter()
+                    .rev()
+                    .take_while(|&&matched| {
+                        let more = found < RELEVANCE_CAP;
+                        found += usize::from(matched);
+                        more
+                    })
+                    .count()
+            }
+            Order::Newest | Order::Oldest => {
+                let mut order: Vec<usize> = (0..candidates.len()).collect();
+                order.sort_unstable_by_key(|&at| self.keys[candidates[at] as usize]);
+                if query.order == Order::Newest {
+                    order.reverse();
+                }
+                let mut shown = 0;
+                order
+                    .iter()
+                    .take_while(|&&at| {
+                        let more = shown <= usize::from(query.limit);
+                        shown += usize::from(matched[at]);
+                        more
+                    })
+                    .count()
+            }
+        };
+        Measured {
+            hits: hits as u64,
+            candidates: taken as u64,
+        }
+    }
+
+    /// Returns the docs that hold every trigram of every term, in the
+    /// index's order.
+    fn candidates(&self, terms: &[String]) -> Vec<u32> {
+        let mut postings = Vec::new();
+        for term in folded(terms) {
+            let chars: Vec<char> = term.chars().collect();
+            for w in chars.windows(3) {
+                let Some(docs) = self.trigrams.get(&[w[0], w[1], w[2]]) else {
+                    return Vec::new();
+                };
+                postings.push(docs);
+            }
+        }
+        postings.sort_unstable_by_key(|docs| docs.len());
+        let Some((first, rest)) = postings.split_first() else {
+            return (0..self.texts.len() as u32).collect();
+        };
+        first
+            .iter()
+            .copied()
+            .filter(|doc| rest.iter().all(|docs| docs.binary_search(doc).is_ok()))
+            .collect()
+    }
+
+    /// Returns the docs that hold every one of `terms`.
+    fn holding(&self, terms: &[String]) -> Vec<u32> {
+        let folded = folded(terms);
+        self.candidates(terms)
+            .into_iter()
+            .filter(|&doc| {
+                let text = &self.texts[doc as usize];
+                folded.iter().all(|term| text.contains(term.as_str()))
+            })
+            .collect()
+    }
+}
+
+fn folded(terms: &[String]) -> Vec<String> {
+    terms
+        .iter()
+        .map(|term| term.chars().map(fold).collect())
+        .collect()
+}
+
+/// A query set: queries drawn from an index with a seed, the same for the
+/// same seed and index, each with its tags and what a search for it finds.
+///
+/// The queries fill a grid of hits by the length of their term, a cell a
+/// pair of a `hits:` and a `len:` tag, with up to a fixed number per cell.
+/// Each is a span of a doc's text, starting on a word or within one; a
+/// near-miss, two spans of one doc joined, that no doc holds; or a string
+/// of letters that no doc holds. A sample of the spans comes again in
+/// variants: in each time order, with a second term, and with an excluded
+/// term, each from a doc the span matches. Terms are drawn from folded
+/// text, so they are in lower case.
+#[derive(PartialEq, Eq, Debug)]
+pub struct QuerySet {
+    pub queries: Vec<SetQuery>,
+    /// Every cell of the grid, with how many queries it holds.
+    pub cells: Vec<Cell>,
+    pub per_cell: usize,
+}
+
+/// A query of a [`QuerySet`], as a line of its file.
+#[derive(Serialize, Clone, PartialEq, Eq, Debug)]
+pub struct SetQuery {
+    pub id: usize,
+    pub terms: Vec<String>,
+    pub exclude: Vec<String>,
+    #[serde(serialize_with = "order_name")]
+    pub order: Order,
+    pub limit: u16,
+    /// How it was drawn (`span` with `word-start` or `mid-word`,
+    /// `near-miss`, `absent`), its cell (`hits:`, and `len:` of its first
+    /// term), and its variant if it is one (`order:newest`, `order:oldest`,
+    /// `two-terms`, `exclude`).
+    pub tags: Vec<&'static str>,
+    /// As [`Measured::hits`].
+    pub hits: u64,
+    /// As [`Measured::candidates`].
+    pub candidates: u64,
+}
+
+/// A cell of a [`QuerySet`]'s grid.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Cell {
+    pub hits: &'static str,
+    pub len: &'static str,
+    pub queries: usize,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's serialize_with passes a reference"
+)]
+fn order_name<S: Serializer>(order: &Order, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(order.name())
+}
+
+impl SetQuery {
+    /// Returns the search for the query's first page.
+    #[must_use]
+    pub fn query(&self) -> Query {
+        Query {
+            terms: self.terms.clone(),
+            exclude: self.exclude.clone(),
+            order: self.order,
+            limit: self.limit,
+            ..Query::default()
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Draw {
+    Span,
+    NearMiss,
+    Absent,
+}
+
+impl QuerySet {
+    /// The `hits:` tags, by the hits they hold.
+    pub const HITS: [(&str, RangeInclusive<u64>); 3] = [
+        ("hits:0", 0..=0),
+        ("hits:1-40", 1..=MAX_LIMIT as u64),
+        ("hits:41+", MAX_LIMIT as u64 + 1..=u64::MAX),
+    ];
+
+    /// The `len:` tags, by the characters of a query's first term.
+    pub const LENGTHS: [(&str, RangeInclusive<usize>); 4] = [
+        ("len:3-4", 3..=4),
+        ("len:5-8", 5..=8),
+        ("len:9-16", 9..=16),
+        ("len:17-32", 17..=32),
+    ];
+
+    /// How many terms are drawn, at most, for each query the grid holds.
+    const ATTEMPTS: usize = 64;
+
+    /// Opens the index at `index`, reading no doc's text longer than
+    /// `line_ceiling`, draws a query set from it and writes it to the new
+    /// file `file`, open to its owner alone, a query a line.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of making `file`, which must not exist, of reading
+    /// the index, or of writing.
+    pub fn build(
+        index: &Path,
+        file: &Path,
+        seed: NonZeroU64,
+        per_cell: usize,
+        line_ceiling: u64,
+    ) -> io::Result<Self> {
+        let read = |error: StorageError| io::Error::other(format!("{}: {error}", index.display()));
+        let reader = SqliteIndexReader::open(index, line_ceiling).map_err(read)?;
+        let set = Self::draw(&Survey::of(&reader).map_err(read)?, seed, per_cell);
+        let out = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(file)
+            .map_err(at(file))?;
+        set.write(out).map_err(at(file))?;
+        Ok(set)
+    }
+
+    /// Draws up to `per_cell` queries for each cell from `survey`, and the
+    /// variants of up to `per_cell` of them.
+    #[must_use]
+    pub fn draw(survey: &Survey, seed: NonZeroU64, per_cell: usize) -> Self {
+        let mut drawing = Drawing {
+            survey,
+            random: Xorshift::new(seed),
+            per_cell,
+            fill: [[0; Self::LENGTHS.len()]; Self::HITS.len()],
+            seen: HashSet::new(),
+            queries: Vec::new(),
+        };
+        if !survey.texts.is_empty() {
+            drawing.grid();
+            drawing.variants();
+        }
+        let cells = (Self::HITS.iter().zip(drawing.fill))
+            .flat_map(|(&(hits, _), fill)| {
+                (Self::LENGTHS.iter().zip(fill)).map(move |(&(len, _), queries)| Cell {
+                    hits,
+                    len,
+                    queries,
+                })
+            })
+            .collect();
+        let queries = (1..)
+            .zip(drawing.queries)
+            .map(|(id, query)| SetQuery { id, ..query })
+            .collect();
+        Self {
+            queries,
+            cells,
+            per_cell,
+        }
+    }
+
+    /// Returns the cells that hold fewer than `per_cell` queries.
+    pub fn unfilled(&self) -> impl Iterator<Item = &Cell> {
+        self.cells
+            .iter()
+            .filter(|cell| cell.queries < self.per_cell)
+    }
+
+    fn write(&self, file: File) -> io::Result<()> {
+        let mut out = BufWriter::new(file);
+        for query in &self.queries {
+            serde_json::to_writer(&mut out, query)?;
+            out.write_all(b"\n")?;
+        }
+        out.flush()
+    }
+}
+
+struct Drawing<'a> {
+    survey: &'a Survey,
+    random: Xorshift,
+    per_cell: usize,
+    fill: [[usize; QuerySet::LENGTHS.len()]; QuerySet::HITS.len()],
+    seen: HashSet<(Vec<String>, Vec<String>, Order)>,
+    queries: Vec<SetQuery>,
+}
+
+impl Drawing<'_> {
+    fn grid(&mut self) {
+        let attempts = QuerySet::ATTEMPTS * self.per_cell * self.fill.len() * self.fill[0].len();
+        for _ in 0..attempts {
+            let open: Vec<usize> = (0..QuerySet::LENGTHS.len())
+                .filter(|&len| self.fill.iter().any(|fill| fill[len] < self.per_cell))
+                .collect();
+            if open.is_empty() {
+                return;
+            }
+            let length = open[self.pick(open.len())];
+            let chars = self.within(&QuerySet::LENGTHS[length].1);
+            let mut draws = Vec::new();
+            if self.fill[1..]
+                .iter()
+                .any(|fill| fill[length] < self.per_cell)
+            {
+                draws.push(Draw::Span);
+            }
+            if self.fill[0][length] < self.per_cell {
+                draws.extend([Draw::NearMiss, Draw::Absent]);
+            }
+            let draw = draws[self.pick(draws.len())];
+            let Some((term, how)) = self.term(draw, chars) else {
+                continue;
+            };
+            let query = Query {
+                terms: vec![term],
+                ..Query::default()
+            };
+            let measured = self.survey.measure(&query);
+            if draw != Draw::Span && measured.hits > 0 {
+                continue;
+            }
+            let hits = QuerySet::HITS
+                .iter()
+                .position(|(_, range)| range.contains(&measured.hits))
+                .expect("the hits tags cover every count");
+            let mut tags = how;
+            tags.push(QuerySet::LENGTHS[length].0);
+            if self.fill[hits][length] < self.per_cell && self.add(query, measured, tags) {
+                self.fill[hits][length] += 1;
+            }
+        }
+    }
+
+    fn variants(&mut self) {
+        let mut spans: Vec<usize> = (0..self.queries.len())
+            .filter(|&at| self.queries[at].tags[0] == "span")
+            .collect();
+        for _ in 0..self.per_cell.min(spans.len()) {
+            let base = spans.swap_remove(self.pick(spans.len()));
+            let SetQuery { terms, tags, .. } = self.queries[base].clone();
+            let tags: Vec<&'static str> = tags[..tags.len() - 1].to_vec();
+            for (order, variant) in [
+                (Order::Newest, "order:newest"),
+                (Order::Oldest, "order:oldest"),
+            ] {
+                let query = Query {
+                    terms: terms.clone(),
+                    order,
+                    ..Query::default()
+                };
+                let measured = self.survey.measure(&query);
+                self.add(query, measured, [&tags[..], &[variant]].concat());
+            }
+            let holding = self.survey.holding(&terms);
+            let chars = terms[0].chars().count();
+            let (_, length) = QuerySet::LENGTHS
+                .iter()
+                .find(|(_, range)| range.contains(&chars))
+                .expect("a span of the grid has a len: tag");
+            for variant in ["two-terms", "exclude"] {
+                let doc = holding[self.pick(holding.len())];
+                let chars = self.within(length);
+                let Some(other) = self.span(doc, chars, true) else {
+                    continue;
+                };
+                let query = if variant == "two-terms" {
+                    Query {
+                        terms: vec![terms[0].clone(), other],
+                        ..Query::default()
+                    }
+                } else {
+                    Query {
+                        terms: terms.clone(),
+                        exclude: vec![other],
+                        ..Query::default()
+                    }
+                };
+                let measured = self.survey.measure(&query);
+                self.add(query, measured, [&tags[..], &[variant]].concat());
+            }
+        }
+    }
+
+    /// Adds `query` with `tags` and its `hits:` tag, unless a query
+    /// that searches the same was added before.
+    fn add(&mut self, query: Query, measured: Measured, mut tags: Vec<&'static str>) -> bool {
+        let key = (folded(&query.terms), folded(&query.exclude), query.order);
+        if !self.seen.insert(key) {
+            return false;
+        }
+        let hits = QuerySet::HITS
+            .iter()
+            .find(|(_, range)| range.contains(&measured.hits))
+            .expect("the hits tags cover every count");
+        tags.push(hits.0);
+        self.queries.push(SetQuery {
+            id: 0,
+            terms: query.terms,
+            exclude: query.exclude,
+            order: query.order,
+            limit: query.limit,
+            tags,
+            hits: measured.hits,
+            candidates: measured.candidates,
+        });
+        true
+    }
+
+    /// Returns a term of `chars` characters drawn as `draw` says, with the
+    /// tags that say how, or `None` if the doc drawn is too short.
+    fn term(&mut self, draw: Draw, chars: usize) -> Option<(String, Vec<&'static str>)> {
+        match draw {
+            Draw::Span => {
+                let doc = self.pick(self.survey.texts.len()) as u32;
+                let word_start = self.pick(2) == 0;
+                let term = self.span(doc, chars, word_start)?;
+                let how = if word_start { "word-start" } else { "mid-word" };
+                Some((term, vec!["span", how]))
+            }
+            Draw::NearMiss => {
+                let doc = self.pick(self.survey.texts.len()) as u32;
+                let text: Vec<char> = self.survey.texts[doc as usize].chars().collect();
+                let first = chars / 2;
+                let mut term = String::new();
+                for part in [first, chars - first] {
+                    let from = self.pick(text.len().checked_sub(part)? + 1);
+                    term.extend(&text[from..from + part]);
+                }
+                (!term.chars().any(char::is_control)).then_some((term, vec!["near-miss"]))
+            }
+            Draw::Absent => {
+                let term = (0..chars)
+                    .map(|_| char::from(b'a' + self.pick(26) as u8))
+                    .collect();
+                Some((term, vec!["absent"]))
+            }
+        }
+    }
+
+    /// Returns `chars` characters of `doc`'s text from the first place, at
+    /// or after one drawn, where a word starts or, unless `word_start`,
+    /// goes on; `None` if there is none or the span holds a control
+    /// character.
+    fn span(&mut self, doc: u32, chars: usize, word_start: bool) -> Option<String> {
+        let text: Vec<char> = self.survey.texts[doc as usize].chars().collect();
+        let last = text.len().checked_sub(chars)?;
+        let from = self.pick(last + 1);
+        let start = (from..=last).find(|&at| {
+            let after_word = at > 0 && text[at - 1].is_alphanumeric();
+            text[at].is_alphanumeric() && after_word != word_start
+        })?;
+        let span = &text[start..start + chars];
+        (!span.iter().any(|c| c.is_control())).then(|| span.iter().collect())
+    }
+
+    fn within(&mut self, range: &RangeInclusive<usize>) -> usize {
+        range.start() + self.pick(range.end() - range.start() + 1)
+    }
+
+    fn pick(&mut self, n: usize) -> usize {
+        self.random.below(n as u64) as usize
+    }
+}
