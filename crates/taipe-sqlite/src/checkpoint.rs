@@ -106,9 +106,8 @@ fn tick(
                 continue;
             }
         };
-        let started = clock.now();
-        match checkpoint_past(&path, file, wal_limit, conns) {
-            Ok(()) => on_checkpoint(clock.now().saturating_duration_since(started)),
+        match checkpoint_past(&path, file, wal_limit, conns, clock) {
+            Ok(took) => on_checkpoint(took),
             Err(error) => {
                 conns.remove(&path);
                 on_error(&path, error.into());
@@ -126,12 +125,16 @@ struct Held {
     file: (u64, u64),
 }
 
+/// Checkpoints the database at `path`, opening a connection to it unless
+/// `conns` holds one to the same file, and returns how long the checkpoint
+/// took by `clock`, from when the connection is in hand.
 fn checkpoint_past(
     path: &Path,
     file: (u64, u64),
     wal_limit: u64,
     conns: &mut HashMap<PathBuf, Held>,
-) -> Result<()> {
+    clock: &dyn Clock,
+) -> Result<Duration> {
     if conns.get(path).is_some_and(|held| held.file != file) {
         conns.remove(path);
     }
@@ -145,6 +148,7 @@ fn checkpoint_past(
             &entry.insert(Held { conn, file }).conn
         }
     };
+    let started = clock.now();
     checkpoint(conn, CheckpointMode::Passive)?;
     let mut wal = path.as_os_str().to_owned();
     wal.push("-wal");
@@ -153,7 +157,7 @@ fn checkpoint_past(
     {
         debug!(path = %path.display(), "truncating the WAL gave up waiting for readers");
     }
-    Ok(())
+    Ok(clock.now().saturating_duration_since(started))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -518,7 +522,7 @@ mod tests {
 
         impl Clock for Stepped {
             fn now(&self) -> taipe_core::clock::Instant {
-                let now = self.0.get() + 3_000_000;
+                let now = self.0.get() + u64::try_from(Self::STEP.as_nanos()).unwrap();
                 self.0.set(now);
                 taipe_core::clock::Instant::from_nanos(now)
             }
