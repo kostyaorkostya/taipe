@@ -73,13 +73,14 @@ def test_an_interrupt_while_the_binaries_are_checked_makes_nothing(scratch: Path
 
 
 @needs_cgroup
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
 def test_an_interrupt_while_registering_stops_the_server_cleanly(
-    scratch: Path, cgroup: Path
+    scratch: Path, cgroup: Path, signum: int
 ) -> None:
     fifos = Fifos(scratch / "fifos", "admin")
     harness = Harness(scratch, given(scratch, cgroup), env={"FAKE_FIFOS": str(fifos.directory)})
     fifos.reached("admin")
-    harness.process.send_signal(signal.SIGTERM)
+    harness.process.send_signal(signum)
     code, said = harness.finish()
     assert code == Exit.STOPPED, said
     assert harness.state()["state"] == "stopped_early"

@@ -45,11 +45,11 @@ class Interrupted(Exception):
     While `held`, the stop signals are blocked but in `waiting` regions, so the first one raises
     `Interrupted` there and nowhere else: one that arrives outside them stays pending, for
     `pending` to tell. Later signals are ignored. Processes started outside a `waiting` region
-    inherit the signals blocked; taipe's own binaries block them anyway, to read them from a
-    signalfd.
+    inherit the signals blocked: the server blocks SIGINT and SIGTERM anyway, to read them from
+    a signalfd, and runs in a session of its own, which no hangup reaches.
     """
 
-    SIGNALS = (signal.SIGINT, signal.SIGTERM)
+    SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
     @classmethod
     @contextmanager

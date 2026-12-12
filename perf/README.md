@@ -84,7 +84,7 @@ TAIPE_PERF_CGROUP=/sys/fs/cgroup/perf TAIPE_PERF_BINARIES=target/profiling \
 | 2 | a usage error: the command line or the scenario is wrong, or the run directory exists |
 | 3 | an environment the perf harness cannot use: a binary that does not run, a cgroup or a corpus it cannot use |
 | 4 | an invalid run: the server failed to start, register or stop |
-| 5 | a run stopped early by SIGINT or SIGTERM |
+| 5 | a run stopped early by SIGINT, SIGTERM or SIGHUP |
 
 ## Scenario
 
@@ -130,10 +130,10 @@ the scenario sets it.
 6. Stops the server by SIGTERM and prints what the data directory holds.
 7. Removes the cgroup's children, and the data directory unless kept.
 
-The first SIGINT or SIGTERM stops the run in order, wherever it arrives:
-before step 2 nothing is made; later the server is stopped as in step 6,
-waited for if its stop has begun, and the run ends `stopped_early`. Later
-signals are ignored.
+The first SIGINT, SIGTERM or SIGHUP stops the run in order, wherever it
+arrives: before step 2 nothing is made; later the server is stopped as in
+step 6, waited for if its stop has begun, and the run ends `stopped_early`.
+Later signals are ignored.
 
 ## Run directory
 
