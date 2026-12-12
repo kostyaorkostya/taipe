@@ -269,13 +269,14 @@ def test_every_load_outcome_leaves_a_run_valid(tmp_path: Path) -> None:
     requests = [request(0.25 * n, 1, outcome=o, hits=0) for n, o in enumerate(outcomes)]
     report = report_of(run_dir(tmp_path, requests))
     assert check(report, "queries")["status"] == "passed"
+    assert report["validity"]["valid"] is True
 
 
 def test_not_indexed_is_load_before_index_complete_and_wrong_after_it(tmp_path: Path) -> None:
     before = [request(0.5, 1, hits=3), request(1.0, 1, outcome="not_indexed")]
     report = report_of(run_dir(tmp_path / "before", before))
     assert check(report, "queries")["status"] == "passed"
-    after = [request(0.5, 1, hits=3), request(3.0, 1, outcome="not_indexed")]
+    after = [request(0.5, 1, hits=3), request(2.5, 1, sent=3.0, outcome="not_indexed")]
     report = report_of(run_dir(tmp_path / "after", after))
     assert check(report, "queries")["status"] == "failed"
     assert check(report, "queries")["detail"].startswith(
@@ -432,7 +433,7 @@ def test_a_run_stopped_mid_plan_tells_the_requests_planned_from_those_recorded(
 ) -> None:
     markers = [*DURING[:3], marker(3, "interrupt", None, 3), marker(4, "task-end", "search", 3)]
     requests = [request(0.0, 1, hits=1), request(0.5, 1, hits=1)]
-    unrecorded = (1.0, 1.5, 2.0, 2.5)
+    unrecorded = (1.0, 1.5, 2.0, 2.75)
     report = report_of(
         run_dir(tmp_path, requests, markers, state="stopped_early", unrecorded=unrecorded)
     )
@@ -443,6 +444,9 @@ def test_a_run_stopped_mid_plan_tells_the_requests_planned_from_those_recorded(
     assert "  queries: 2 requests planned, 0 of them recorded; 0 answered" in Text.render(report)
     [load] = report["validity"]["query_load"]
     assert (load["planned"]["value"], load["recorded"]["value"]) == (6, 2)
+    assert load["rate_planned"]["value"] == pytest.approx(5 / 2.75)
+    assert "| 4 | 2 | 0 |" in Summary.render(report)
+    assert "| 2 | 0 | 0 |" in Summary.render(report)
 
 
 def test_the_driver_cores_are_its_cpu_over_the_task(tmp_path: Path) -> None:
