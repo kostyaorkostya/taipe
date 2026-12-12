@@ -98,12 +98,14 @@ def run_dir(
     (path / "markers.jsonl").write_text("".join(json.dumps(m) + "\n" for m in markers))
     (path / "state.json").write_text(json.dumps({"state": state, "marker": markers[-1]}))
     if requests is not None:
-        lines = "".join(json.dumps(r) + "\n" for r in requests)
-        (path / "requests.jsonl").write_text(lines)
         planned = [{"at": r["at"], "query": r["query"], "connection": "fresh"} for r in requests]
         planned += [{"at": at, "query": 1, "connection": "fresh"} for at in unrecorded]
         planned.sort(key=lambda line: line["at"])
+        for record in requests:
+            record["line"] = 1 + next(n for n, p in enumerate(planned) if p["at"] == record["at"])
         (path / "plan.jsonl").write_text("".join(json.dumps(p) + "\n" for p in planned))
+        lines = "".join(json.dumps(r) + "\n" for r in requests)
+        (path / "requests.jsonl").write_text(lines)
     return path
 
 
@@ -487,3 +489,13 @@ def test_the_send_lag_counts_refused_requests_and_an_edge_falls_in_the_later_int
     first, second = report["intervals"]
     assert first["queries"]["planned"]["value"] == 1
     assert second["queries"]["planned"]["value"] == 1
+
+
+def test_a_record_is_placed_by_the_time_of_its_plan_line(tmp_path: Path) -> None:
+    path = run_dir(tmp_path, [request(0.0, 1, hits=3), request(2.0, 1, hits=3)])
+    records = [json.loads(line) for line in (path / "requests.jsonl").read_text().splitlines()]
+    records[1]["at"] = 1.9999999999999998
+    (path / "requests.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
+    first, second = report_of(path)["intervals"]
+    assert (first["queries"]["planned"]["value"], first["queries"]["recorded"]["value"]) == (1, 1)
+    assert (second["queries"]["planned"]["value"], second["queries"]["recorded"]["value"]) == (1, 1)

@@ -364,8 +364,9 @@ from the first sample or to the last where no marker is there. Of each:
   percentile of latency.
 
 A request's times count from the driver's start, which follows its task's
-start marker; a request is placed on the run's clock at the marker's time
-plus its own, which is at or before the time it names.
+start marker; a request is placed in an interval at the marker's time plus
+the time of its plan line, which is at or before the time it names, and its
+record with it.
 
 A run's last interval is partial unless the run completed. After the
 intervals come the device bytes the server wrote from the first sample to

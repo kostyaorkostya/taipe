@@ -265,9 +265,13 @@ class Requests:
         return (len(times) - 1) / span if span > 0 else None
 
     def placed(self, line: Record) -> float:
-        """Returns the time on the run's clock a plan line, or the record of its request, was
-        planned for."""
+        """Returns the time on the run's clock a plan line was planned for."""
         return self.start["time"] + line["at"]
+
+    def line_of(self, record: Record) -> Record:
+        """Returns the plan line a record carries out, by its number, whose time is the plan's
+        own where the record's may differ in its last digit."""
+        return self.plan[record["line"] - 1]
 
     @classmethod
     def outcome(cls, record: Record) -> str:
@@ -463,10 +467,14 @@ class Intervals:
             return None
         begin, until = self.samples[start]["time"], self.samples[end]["time"]
 
-        def within(lines: list[Record]) -> list[Record]:
-            return [line for line in lines if begin <= self.requests.placed(line) < until]
+        def within(line: Record) -> bool:
+            return begin <= self.requests.placed(line) < until
 
-        return self.requests.timed(within(self.requests.plan), within(self.requests.records))
+        requests = self.requests
+        return requests.timed(
+            [line for line in requests.plan if within(line)],
+            [record for record in requests.records if within(requests.line_of(record))],
+        )
 
     @classmethod
     def slowest(cls, queries: Record | None) -> list[str]:
