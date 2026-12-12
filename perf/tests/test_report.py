@@ -214,6 +214,18 @@ def test_a_complete_run_passes_its_checks_and_states_its_load_and_limits(
     assert RunReport.exit(report) == Exit.VALID
 
 
+def test_the_device_bytes_the_run_wrote_are_reported_whole(tmp_path: Path) -> None:
+    run_dir = fixture(tmp_path, "complete")
+    report = RunReport.write(run_dir)
+    assert report["written"] == {"value": 6000000, "unit": "bytes", "class": "resource"}
+    written = (
+        "6.0 MB of device bytes from the first sample to the last, without the server's start "
+        "and stop"
+    )
+    assert f"Written: {written}\n" in (run_dir / "report.txt").read_text()
+    assert f"- Written: {written}\n" in (run_dir / "summary.md").read_text()
+
+
 def test_the_disk_after_the_stop_is_reported_by_database_and_table(tmp_path: Path) -> None:
     disk = report_of(fixture(tmp_path, "complete"))["disk"]
     assert values(disk["file_bytes"]) == {

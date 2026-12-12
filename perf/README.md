@@ -280,7 +280,9 @@ from the first sample or to the last where no marker is there. Of each:
   one stalled longest.
 
 A run's last interval is partial unless the run completed. After the
-intervals come the sizes of each database once the server stopped, and of
+intervals come the device bytes the server wrote from the first sample to
+the last, which leave out its start and its stop; the sizes of each
+database once the server stopped, and of
 its tables in the database's file, without what its WAL holds, whose size
 is beside them; and what the numbers do not control.
 

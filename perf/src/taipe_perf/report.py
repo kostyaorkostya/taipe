@@ -750,12 +750,22 @@ class RunReport:
             },
             "validity": Validity(recorded, intervals).of(),
             "intervals": intervals.all(),
+            "written": cls.written(recorded.samples),
             "disk": cls.disk(recorded.after_stop),
             "not_controlled": [
                 *cls.NOT_CONTROLLED,
                 *(cls.GENERATOR_GAPS if corpus["origin"]["kind"] == "synthetic" else ()),
             ],
         }
+
+    @staticmethod
+    def written(samples: list[Record]) -> Number | None:
+        """Returns the device bytes the server wrote from the run's first sample to its last,
+        which leaves out what it wrote as it started and as it stopped."""
+        if not samples:
+            return None
+        written = Intervals.device(samples[0]["server"], samples[-1]["server"], "wbytes")
+        return NumberClass.RESOURCE.of(written, "bytes")
 
     @staticmethod
     def disk(after_stop: Record | None) -> Record | None:
@@ -826,6 +836,13 @@ class Show:
             case "entries/second" | "docs/second":
                 return f"{value:.0f}/s"
         return f"{value}"
+
+    @classmethod
+    def written(cls, written: Number | None) -> str:
+        return (
+            f"{cls.number(written)} of device bytes from the first sample to the last, without "
+            "the server's start and stop"
+        )
 
     @staticmethod
     def share(number: Number | None) -> str:
@@ -932,7 +949,12 @@ class Text:
         lines += ["Limits:"] + [f"  {line}" for line in Show.limits(validity["limits"])]
         for number, interval in enumerate(report["intervals"], 1):
             lines += ["", Show.interval(number, interval), *cls.interval(interval)]
-        lines += ["", "Disk after the server stopped:", *cls.disk(report["disk"])]
+        lines += [
+            "",
+            f"Written: {Show.written(report['written'])}",
+            "Disk after the server stopped:",
+            *cls.disk(report["disk"]),
+        ]
         lines += ["", "Not controlled:"] + [f"  {item}" for item in report["not_controlled"]]
         return "\n".join(lines) + "\n"
 
@@ -1048,6 +1070,7 @@ class Summary:
         if validity["load"]:
             lines += [""] + [f"- Load: {cls.cell(Show.load(load))}" for load in validity["load"]]
         lines += [""] + [f"- Limits: {line}" for line in Show.limits(validity["limits"])]
+        lines.append(f"- Written: {Show.written(report['written'])}")
         if report["intervals"]:
             lines += [
                 "",
