@@ -96,6 +96,8 @@ table! {
         "From the ingest worker handing an append to its topic's log to the log's return, for each append the log committed: checks, redaction, compression and the transaction.";
     pub INDEX_ENTRIES: counter "taipe_index_entries_total" ["indexer"]
         "Entries the indexer indexed.";
+    pub INDEX_LINE_BYTES: counter "taipe_index_line_bytes_total" ["indexer"]
+        "Line bytes of the entries the indexer indexed.";
     pub INDEX_DOCS: counter "taipe_index_docs_total" ["indexer"]
         "Docs the indexer wrote for the entries it indexed, placeholder docs of skipped entries included.";
     pub INDEX_DOC_TEXT_BYTES: counter "taipe_index_doc_text_bytes_total" ["indexer"]

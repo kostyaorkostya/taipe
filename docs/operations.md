@@ -585,6 +585,7 @@ Byte counts say which bytes they count:
 | `taipe_ingest_stored_bytes_total` | counter | ingest-worker |  | Stored bytes of the entries the ingest worker's appends committed. |
 | `taipe_ingest_commit_duration_seconds` | histogram, `le` 0.000016 to 16.777216 | ingest-worker |  | From the ingest worker handing an append to its topic's log to the log's return, for each append the log committed: checks, redaction, compression and the transaction. |
 | `taipe_index_entries_total` | counter | indexer |  | Entries the indexer indexed. |
+| `taipe_index_line_bytes_total` | counter | indexer |  | Line bytes of the entries the indexer indexed. |
 | `taipe_index_docs_total` | counter | indexer |  | Docs the indexer wrote for the entries it indexed, placeholder docs of skipped entries included. |
 | `taipe_index_doc_text_bytes_total` | counter | indexer |  | Doc text bytes of the docs the indexer wrote. |
 | `taipe_index_batch_duration_seconds` | histogram, `le` 0.000064 to 67.108864 | indexer |  | From the indexer reading a batch of a topic's entries from its log to the index holding them, for each batch that indexed an entry. |

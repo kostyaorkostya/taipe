@@ -32,13 +32,14 @@ pub enum Step {
     CaughtUp(Lsn),
 }
 
-/// A batch [`Indexer::step`] applied: the LSN it indexed up to, its entries,
-/// the docs they yielded, placeholder docs of skipped entries included, and
-/// those docs' doc text bytes.
+/// A batch [`Indexer::step`] applied: the LSN it indexed up to, its entries
+/// and their line bytes, the docs they yielded, placeholder docs of skipped
+/// entries included, and those docs' doc text bytes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Indexed {
     pub lsn: Lsn,
     pub entries: u64,
+    pub line_bytes: u64,
     pub docs: u64,
     pub doc_text_bytes: u64,
 }
@@ -174,6 +175,7 @@ impl Indexer {
         let indexed = Indexed {
             lsn: upto.lsn,
             entries: chains.len() as u64,
+            line_bytes: entries.iter().map(|entry| entry.len).sum(),
             docs: docs.len() as u64,
             doc_text_bytes: docs.iter().map(|doc| doc.text.len() as u64).sum(),
         };
@@ -229,10 +231,13 @@ mod tests {
         }
     }
 
-    fn indexed(lsn: u64, entries: u64, texts: &[&str]) -> Step {
+    /// Returns the step that indexes `lines` up to `lsn`, yielding a doc of
+    /// each of `texts`.
+    fn indexed(lsn: u64, lines: &[&str], texts: &[&str]) -> Step {
         Step::Indexed(Indexed {
             lsn: Lsn(lsn),
-            entries,
+            entries: lines.len() as u64,
+            line_bytes: lines.iter().map(|line| line.len() as u64 + 1).sum(),
             docs: texts.len() as u64,
             doc_text_bytes: texts.iter().map(|text| text.len() as u64).sum(),
         })
@@ -270,15 +275,15 @@ mod tests {
 
         assert_eq!(
             indexer.step(&log, &mut index, Watch::NONE).unwrap(),
-            indexed(2, 2, &["one", "two"])
+            indexed(2, &LINES[..2], &["one", "two"])
         );
         assert_eq!(
             indexer.step(&log, &mut index, Watch::NONE).unwrap(),
-            indexed(4, 2, &["three", "four"])
+            indexed(4, &LINES[2..4], &["three", "four"])
         );
         assert_eq!(
             indexer.step(&log, &mut index, Watch::NONE).unwrap(),
-            indexed(5, 1, &["five"])
+            indexed(5, &LINES[4..], &["five"])
         );
         assert_eq!(
             indexer.step(&log, &mut index, Watch::NONE).unwrap(),
@@ -307,15 +312,15 @@ mod tests {
 
         assert_eq!(
             indexer.step(&log, &mut index, Watch::NONE).unwrap(),
-            indexed(2, 2, &["one", "two"])
+            indexed(2, &LINES[..2], &["one", "two"])
         );
         assert_eq!(
             indexer.step(&log, &mut index, Watch::NONE).unwrap(),
-            indexed(4, 2, &["three", "four"])
+            indexed(4, &LINES[2..4], &["three", "four"])
         );
         assert_eq!(
             indexer.step(&log, &mut index, Watch::NONE).unwrap(),
-            indexed(5, 1, &["five"])
+            indexed(5, &LINES[4..], &["five"])
         );
     }
 
@@ -696,7 +701,7 @@ mod tests {
 
         assert_eq!(
             indexer.step(&log, &mut index, watch).unwrap(),
-            indexed(5, 5, &["one", "two", "[SKPPD]", "four", "five"])
+            indexed(5, &lines, &["one", "two", "[SKPPD]", "four", "five"])
         );
         let skipped = &docs(&index)[2];
         assert_eq!(skipped.id, DocId { lsn: Lsn(3), n: 0 });
@@ -719,7 +724,7 @@ mod tests {
 
         assert_eq!(
             indexer.step(&log, &mut index, watch).unwrap(),
-            indexed(5, 5, &["one", "two", "[SKPPD]", "four", "five"])
+            indexed(5, &LINES, &["one", "two", "[SKPPD]", "four", "five"])
         );
         let entry = log.read(Lsn(3), ReadLimit::entries(1)).unwrap().remove(0);
         assert!(entry.kept.is_lost());

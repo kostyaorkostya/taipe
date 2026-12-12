@@ -372,6 +372,10 @@ async fn a_scrape_shows_what_the_ingest_front_the_ingest_worker_and_the_indexer_
             line.len()
         ),
         "taipe_index_entries_total{process=\"indexer\"} 1".to_owned(),
+        format!(
+            "taipe_index_line_bytes_total{{process=\"indexer\"}} {}",
+            line.len()
+        ),
         "taipe_index_docs_total{process=\"indexer\"} 1".to_owned(),
     ];
     let checkpoints = "taipe_storage_checkpoint_duration_seconds";

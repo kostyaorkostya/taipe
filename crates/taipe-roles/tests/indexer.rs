@@ -238,10 +238,12 @@ fn lag(metrics: &MemoryMetrics) -> [u64; 3] {
     .map(|gauge| metrics.gauge(gauge))
 }
 
-/// Returns the entries indexed, the docs written and their doc text bytes.
-fn indexed(metrics: &MemoryMetrics) -> [u64; 3] {
+/// Returns the entries indexed, their line bytes, the docs written and
+/// their doc text bytes.
+fn indexed(metrics: &MemoryMetrics) -> [u64; 4] {
     [
         table::INDEX_ENTRIES,
+        table::INDEX_LINE_BYTES,
         table::INDEX_DOCS,
         table::INDEX_DOC_TEXT_BYTES,
     ]
@@ -258,11 +260,11 @@ fn indexing_counts_entries_and_docs_and_the_lag_reads_zero_once_caught_up() {
     scheduler.discover(&mut topics);
 
     assert!(scheduler.round(&mut topics, &Unwatched).worked);
-    assert_eq!(indexed(&metrics), [4, 4, 8]);
+    assert_eq!(indexed(&metrics), [4, 4 * 3, 4, 8]);
     assert_eq!(lag(&metrics), [2, 4, 3]);
 
     assert!(settle(&mut scheduler, &mut topics, &Unwatched).is_empty());
-    assert_eq!(indexed(&metrics), [8, 8, 16]);
+    assert_eq!(indexed(&metrics), [8, 8 * 3, 8, 16]);
     assert_eq!(lag(&metrics), [0, 0, 0]);
     let batches = metrics.histogram(table::INDEX_BATCH_DURATION);
     assert_eq!(batches.buckets.iter().sum::<u64>() + batches.above, 3 + 2);

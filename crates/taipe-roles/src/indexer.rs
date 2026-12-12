@@ -437,6 +437,7 @@ fn turn(
                 clock.now().saturating_duration_since(started),
             );
             metrics.add(table::INDEX_ENTRIES, batch.entries);
+            metrics.add(table::INDEX_LINE_BYTES, batch.line_bytes);
             metrics.add(table::INDEX_DOCS, batch.docs);
             metrics.add(table::INDEX_DOC_TEXT_BYTES, batch.doc_text_bytes);
             debug!(?topic, lsn = ?batch.lsn, "indexed");
