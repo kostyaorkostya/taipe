@@ -369,6 +369,42 @@ fn the_cells_left_short_are_reported() {
     );
 }
 
+/// Each cell fills to 8 here only after more draws than three quarters of
+/// the attempts the draw has: 50 docs hold the spans of every cell,
+/// and the 1000 two-character docs hold none.
+#[test]
+fn every_cell_fills_where_most_docs_are_too_short_to_draw_from() {
+    let dir = TempDir::new().unwrap();
+    let symbol = |n: u32| char::from_digit(n % 36, 36).unwrap();
+    let texts: Vec<String> = (1..=50u64)
+        .map(|n| {
+            let (a, b) = (
+                n.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+                n.wrapping_mul(0xc2b2_ae3d_27d4_eb4f),
+            );
+            format!("the shared phrase that every doc of this index holds {a:016x}{b:016x}")
+        })
+        .chain((0..1000).map(|n| [symbol(n / 36), symbol(n)].iter().collect()))
+        .collect();
+    let index = lines(dir.path(), &texts);
+    for n in 1..=4 {
+        let set = draw(&index, seed(n), 8);
+        assert_eq!(set.unfilled().count(), 0, "{:?}", set.cells);
+        assert!(
+            set.cells.iter().all(|cell| cell.queries == 8),
+            "{:?}",
+            set.cells
+        );
+        assert_eq!(
+            set.queries
+                .iter()
+                .filter(|query| query.tags.len() > 1)
+                .count(),
+            96
+        );
+    }
+}
+
 #[test]
 fn an_index_with_no_doc_leaves_every_cell_empty() {
     let dir = TempDir::new().unwrap();
