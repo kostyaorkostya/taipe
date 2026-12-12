@@ -24,13 +24,19 @@ class Server:
     ADMIN_WAIT = 90.0
     ENTER = 'echo 0 > "$1/cgroup.procs" && shift && exec "$@"'
 
-    def __init__(self, process: subprocess.Popen[bytes], binary: Path, admin: Path) -> None:
+    def __init__(
+        self, process: subprocess.Popen[bytes], binary: Path, admin: Path, reports: Path
+    ) -> None:
         self.process = process
         self.binary = binary
         self.admin_socket = admin
         self.reported: queue.Queue[Report | None] = queue.Queue()
-        self.pumping: threading.Thread | None = None
         self.last: Report | None = None
+        assert process.stderr is not None
+        self.pumping = threading.Thread(
+            target=self.pump, args=(process.stderr, reports), daemon=True
+        )
+        self.pumping.start()
 
     @classmethod
     def start(cls, binary: Path, config: Path, cgroup: Path, admin: Path, reports: Path) -> Self:
@@ -49,13 +55,7 @@ class Server:
             env=environment,
             start_new_session=True,
         )
-        server = cls(process, binary, admin)
-        assert process.stderr is not None
-        server.pumping = threading.Thread(
-            target=server.pump, args=(process.stderr, reports), daemon=True
-        )
-        server.pumping.start()
-        return server
+        return cls(process, binary, admin, reports)
 
     @classmethod
     def check(cls, binary: Path, config: Path) -> None:
@@ -132,8 +132,7 @@ class Server:
             code = self.process.wait(timeout=self.STOP_WAIT)
         except subprocess.TimeoutExpired:
             raise RunFailed("the server did not stop in time") from None
-        if self.pumping is not None:
-            self.pumping.join(self.STOP_WAIT)
+        self.pumping.join(self.STOP_WAIT)
         return code
 
     @staticmethod

@@ -112,7 +112,7 @@ class Run:
             raise
         return run
 
-    def manifest(self, machine: Machine, mount: Mount | None) -> dict[str, Any]:
+    def manifest(self, machine: Machine, mount: Mount) -> dict[str, Any]:
         return {
             "scenario": self.scenario.to_json(),
             "config": self.config,
@@ -120,8 +120,8 @@ class Run:
             "machine": machine.to_json(),
             "data": {
                 "path": str(self.data),
-                "filesystem": mount and mount.filesystem,
-                "device": mount and mount.device,
+                "filesystem": mount.filesystem,
+                "device": mount.device,
             },
             "corpus": self.corpus.to_json(),
             "cgroup": str(self.cgroup.path),

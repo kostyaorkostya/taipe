@@ -88,7 +88,6 @@ def test_a_path_lies_on_its_deepest_mount() -> None:
         "/mnt/a disk", "ext4", "/dev/sd\\b"
     )
     assert Mount.of(Path("/home/x"), MOUNTINFO) == Mount("/", "xfs", "/dev/vda3")
-    assert Mount.of(Path("/home/x"), "") is None
 
 
 def test_a_run_directory_is_made_once_and_written_whole(tmp_path: Path) -> None:

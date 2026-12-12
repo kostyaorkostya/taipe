@@ -14,20 +14,18 @@ class Mount:
     device: str
 
     @classmethod
-    def of(cls, path: Path, mountinfo: str) -> Self | None:
-        """Returns the mount of `path` among those `mountinfo` lists: the deepest whose point
-        holds it."""
+    def of(cls, path: Path, mountinfo: str) -> Self:
+        """Returns the mount of the absolute `path` among those `mountinfo` lists, which always
+        holds `/`: the deepest whose point holds it, the last listed of equals."""
         path = path.resolve()
-        found: Self | None = None
+        holding = []
         for line in mountinfo.splitlines():
             fields, _, rest = line.partition(" - ")
-            point = Mount.unescape(fields.split()[4])
-            if not path.is_relative_to(point):
-                continue
-            filesystem, device, *_ = rest.split()
-            if found is None or len(point) >= len(found.point):
-                found = cls(point, filesystem, Mount.unescape(device))
-        return found
+            point = cls.unescape(fields.split()[4])
+            if path.is_relative_to(point):
+                filesystem, device, *_ = rest.split()
+                holding.append(cls(point, filesystem, cls.unescape(device)))
+        return max(reversed(holding), key=lambda mount: len(mount.point))
 
     @staticmethod
     def unescape(field: str) -> str:
@@ -54,21 +52,14 @@ class Machine:
     def probe(cls, proc: Path = Path("/proc")) -> Self:
         return cls(
             architecture=platform.machine(),
-            cpu_model=Machine.model_name(Machine.read(proc / "cpuinfo")),
+            cpu_model=cls.model_name((proc / "cpuinfo").read_text()),
             cores=os.cpu_count(),
-            memory=Machine.mem_total(Machine.read(proc / "meminfo")),
+            memory=cls.mem_total((proc / "meminfo").read_text()),
             kernel=platform.release(),
         )
 
     def to_json(self) -> dict[str, Any]:
         return asdict(self)
-
-    @staticmethod
-    def read(path: Path) -> str:
-        try:
-            return path.read_text()
-        except OSError:
-            return ""
 
     @staticmethod
     def model_name(cpuinfo: str) -> str | None:

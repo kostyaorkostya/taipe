@@ -1,6 +1,5 @@
 import argparse
 import os
-import sys
 from pathlib import Path
 
 from taipe_perf.exit import Exit, Failure, Interrupted
@@ -80,7 +79,3 @@ def run(given: Given) -> int:
         return Exit.STOPPED
     Run.say(f"completed: {prepared.run_dir.path}")
     return Exit.VALID
-
-
-if __name__ == "__main__":
-    sys.exit(main())
