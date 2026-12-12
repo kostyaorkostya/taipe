@@ -365,8 +365,9 @@ this contract, except for training:
   seq, without the bytes they keep.
 - `topic` returns the id of the topic the log was made for, whose seed
   `topic_chain` gives at LSN 0.
-- `streams` returns the streams after a given one, in order of identity
-  and then path, at most a given count, each with its append time.
+- `streams` returns the streams after a given one, or from the first,
+  in byte order of identity and then path, at most a given count, each
+  with its append time.
 - `identities` returns, for each identity with a stream in the log, how
   many streams it has there and its last append: the newest of its
   streams' append times.
