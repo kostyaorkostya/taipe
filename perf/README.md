@@ -81,7 +81,7 @@ TAIPE_PERF_CGROUP=/sys/fs/cgroup/perf TAIPE_PERF_BINARIES=target/profiling \
 |---|---|
 | 0 | a completed valid run |
 | 1 | the perf harness failed |
-| 2 | a usage error: the command line or the scenario is wrong, or the run directory exists |
+| 2 | a usage error: the command line or the scenario is wrong, the server refuses the configuration it renders, or the run directory exists |
 | 3 | an environment the perf harness cannot use: a binary that does not run, a cgroup or a corpus it cannot use |
 | 4 | an invalid run: the server failed to start, register or stop |
 | 5 | a run stopped early by SIGINT, SIGTERM or SIGHUP |
@@ -89,7 +89,7 @@ TAIPE_PERF_CGROUP=/sys/fs/cgroup/perf TAIPE_PERF_BINARIES=target/profiling \
 ## Scenario
 
 A TOML file. A relative path in it is taken from the file's directory.
-Unknown keys are refused.
+Unknown keys are refused, and so is a configuration the server refuses.
 
 ```toml
 [server]
@@ -120,6 +120,9 @@ the scenario sets it.
 2. Makes the run directory, and a data directory `taipe-perf-*` in
    `run.data`, open to its owner alone, holding the server's key, its
    `data`, its admin and metrics sockets and the identities' credentials.
+   Renders the server's configuration and has `taipe-server status
+   --config` read it, which checks it as the starter does; a refusal
+   removes both directories.
 3. Makes the children `server`, `collector` and `driver` of the cgroup,
    with the `cpu`, `memory` and `io` controllers, and marks `server`
    delegated (`user.delegate`).

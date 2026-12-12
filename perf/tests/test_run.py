@@ -69,12 +69,16 @@ def corpus() -> Iterator[Path]:
 
 
 def run(
-    scratch: Path, cgroup: Path, corpus: Path, *extra: str, server: Path | None = None
+    scratch: Path,
+    cgroup: Path,
+    corpus: Path,
+    *extra: str,
+    server: Path | None = None,
+    settings: str = 'resources.memory = "2GiB"',
 ) -> tuple[int, str, Path]:
     scenario = scratch / "scenario.toml"
     scenario.write_text(
-        f'[server]\nresources.memory = "2GiB"\n[corpus]\npath = "{corpus}"\n'
-        f'[run]\ndata = "{scratch}"\n'
+        f'[server]\n{settings}\n[corpus]\npath = "{corpus}"\n[run]\ndata = "{scratch}"\n'
     )
     run_dir = scratch / "run"
     output = scratch / "output"
@@ -156,7 +160,8 @@ def test_a_server_that_fails_to_start_ends_the_run_invalid_and_leaves_nothing(
     scratch: Path, cgroup: Path, corpus: Path
 ) -> None:
     server = script(
-        scratch / "taipe-server", '[ "$1" = --help ] && exit 0; echo refused >&2; exit 1'
+        scratch / "taipe-server",
+        "case $1 in --help | status) exit 0 ;; esac; echo refused >&2; exit 1",
     )
     code, said, run_dir = run(scratch, cgroup, corpus, server=server)
     assert code == Exit.INVALID, said
@@ -167,3 +172,23 @@ def test_a_server_that_fails_to_start_ends_the_run_invalid_and_leaves_nothing(
     assert reports(run_dir) == [{"text": "refused"}]
     data = Path(json.loads((run_dir / "manifest.json").read_text())["data"]["path"])
     assert not data.exists()
+
+
+@pytest.mark.parametrize(
+    ("settings", "refusal"),
+    [
+        ('config."query.worker.lane" = 2', "unknown field `lane`"),
+        ('config."query.worker.lanes" = "two"', "query.worker.lanes"),
+        ("resources.memory = 1000", "below the"),
+    ],
+)
+def test_a_setting_the_server_refuses_is_a_usage_error_that_makes_nothing(
+    scratch: Path, cgroup: Path, corpus: Path, settings: str, refusal: str
+) -> None:
+    code, said, run_dir = run(scratch, cgroup, corpus, settings=settings)
+    assert code == Exit.USAGE, said
+    assert "the server refuses the scenario's configuration" in said
+    assert refusal in said
+    assert not run_dir.exists()
+    assert not list(scratch.glob("taipe-perf-*"))
+    assert not [name for name in Cgroup.CHILDREN if (cgroup / name).exists()]

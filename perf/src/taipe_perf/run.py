@@ -106,6 +106,8 @@ class Run:
                 ) from error
             write_secret(places.key, random(cls.KEY_BYTES))
             run_dir.file(RunDirectory.CONFIG).write_text(ServerConfig.render(config))
+            with Interrupted.waiting():
+                Server.check(binaries.server.path, run_dir.file(RunDirectory.CONFIG))
             mount = Mount.of(data, Path("/proc/self/mountinfo").read_text())
             run_dir.write_json(RunDirectory.MANIFEST, run.manifest(Machine.probe(), mount))
         except BaseException:

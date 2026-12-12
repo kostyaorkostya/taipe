@@ -7,7 +7,7 @@ import threading
 from pathlib import Path
 from typing import IO, Any, Self
 
-from taipe_perf.exit import RunFailed
+from taipe_perf.exit import RunFailed, Unusable, UsageError
 
 type Report = dict[str, Any]
 
@@ -56,6 +56,28 @@ class Server:
         )
         server.pumping.start()
         return server
+
+    @classmethod
+    def check(cls, binary: Path, config: Path) -> None:
+        """Has `taipe-server status` read the configuration, which it checks as the starter does
+        but for the key, before the run makes the server's cgroup or starts it.
+
+        Raises `UsageError` with the server's refusal, `Unusable` when the check cannot run.
+        """
+        try:
+            done = subprocess.run(
+                [binary, "status", "--config", config],
+                capture_output=True,
+                timeout=cls.ADMIN_WAIT,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise Unusable(f"cannot check the server's configuration: {error}") from error
+        said = done.stderr.decode(errors="replace").strip()
+        if done.returncode == 1:
+            raise UsageError(f"the server refuses the scenario's configuration: {said}")
+        if done.returncode != 0:
+            raise Unusable(f"cannot check the server's configuration: {said}")
 
     def pump(self, stderr: IO[bytes], reports: Path) -> None:
         with open(reports, "ab") as out:
