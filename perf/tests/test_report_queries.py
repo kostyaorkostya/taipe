@@ -384,6 +384,7 @@ def test_the_query_load_states_the_rate_achieved_and_how_late_requests_were_sent
     assert load["rate_asked"] == {"value": 2.0, "unit": "requests/second", "class": "timing"}
     assert load["rate_achieved"]["value"] == pytest.approx(1.5)
     assert load["rate_planned"]["value"] == pytest.approx(2.0)
+    assert load["rate_planned"]["class"] == "deterministic"
     assert values(load["send_lag"]) == pytest.approx(
         {"p50": 0.01, "p90": 0.51, "p99": 0.51, "max": 0.51}
     )

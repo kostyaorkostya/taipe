@@ -769,7 +769,7 @@ class Validity:
                 "planned": NumberClass.DETERMINISTIC.of(len(requests.plan), "requests"),
                 "recorded": NumberClass.TIMING.of(len(sent), "requests"),
                 "rate_asked": NumberClass.TIMING.of(requests.rate, "requests/second"),
-                "rate_planned": NumberClass.TIMING.of(
+                "rate_planned": NumberClass.DETERMINISTIC.of(
                     Requests.rate_of([line["at"] for line in requests.plan]), "requests/second"
                 ),
                 "rate_achieved": NumberClass.TIMING.of(Requests.rate_of(sent), "requests/second"),

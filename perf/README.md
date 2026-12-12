@@ -322,8 +322,9 @@ and the ones after that a second apart.
 `report.json` carries `schema_version`. Each number in it is an object of
 its `value`, its `unit` and its `class`: `deterministic`, decided by the
 corpus, the queries and the code (the entries the corpus gives, those
-stored and indexed at the end, entries skipped, the requests planned, and
-those whose hits differ from or pass what their queries predict);
+stored and indexed at the end, entries skipped, the requests planned and
+the plan's own rate, and those whose hits differ from or pass what their
+queries predict);
 `resource` (CPU, memory, stalls, memory events, throttling, bytes written
 and read, sizes on disk); or `timing` (times, latencies, rates, what was
 ingested and indexed in an interval, since where a marker falls depends on
