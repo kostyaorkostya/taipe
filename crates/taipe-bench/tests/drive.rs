@@ -1170,6 +1170,47 @@ fn driving_returns_the_error_of_writing_a_record() {
     }
 }
 
+#[test]
+fn a_query_set_or_plan_the_driver_cannot_use_fails_the_run_before_writing() {
+    let dir = TempDir::new().unwrap();
+    let address = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let driver = fake_driver(address, 1, Arc::new(SystemClock));
+    let plan = dir.path().join("plan.jsonl");
+    write_lines(
+        &plan,
+        &[json!({"at": 0.0, "query": 9, "connection": "fresh"})],
+    );
+    let set = dir.path().join("queries.jsonl");
+    let out = dir.path().join("requests.jsonl");
+
+    let failed = driver.run(&plan, &set, &out).unwrap_err();
+    assert_eq!(failed.kind(), std::io::ErrorKind::NotFound, "{failed}");
+    assert!(
+        failed
+            .to_string()
+            .starts_with(&format!("{}: ", set.display())),
+        "{failed}"
+    );
+    assert!(!out.exists());
+
+    write_lines(&set, &query_set());
+    let said = "plan line 1: the query set holds no query 9";
+    let failed = driver.run(&plan, &set, &out).unwrap_err();
+    assert_eq!(failed.kind(), std::io::ErrorKind::InvalidInput, "{failed}");
+    assert_eq!(failed.to_string(), said);
+    assert!(!out.exists());
+
+    let mut written = Vec::new();
+    let failed = driver
+        .drive(&[planned(0.0, 9, Mode::Fresh)], &searches(), &mut written)
+        .unwrap_err();
+    assert_eq!(failed.to_string(), said);
+    assert_eq!(written, b"");
+}
+
 /// Returns whether the client of `stream` has not closed it yet, reading
 /// and discarding what it sent.
 fn still_open(stream: &TcpStream) -> bool {
