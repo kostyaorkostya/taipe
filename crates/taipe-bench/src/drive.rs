@@ -91,12 +91,18 @@ fn outcome_name<S: Serializer>(outcome: &Outcome, serializer: S) -> Result<S::Ok
     serializer.serialize_str(outcome.name())
 }
 
-/// The record of a request, as a line of its file: its plan line, then the
-/// times, in seconds from the start of the plan, it was sent, its handshake
-/// was done and its answer arrived, what came of it and the hits its first
-/// page held.
+/// The record of a request, as a line of its file: the number of the plan
+/// line it carries out and that line's fields, then the times, in seconds
+/// from the start of the plan, it was sent, its handshake was done and its
+/// answer arrived, what came of it and the hits its first page held.
+///
+/// `line` names the plan line; `at` is that line's time as the driver read
+/// it, which may differ from the plan's text in form and in its last digit.
+/// Records are not in the plan's order.
 #[derive(Serialize, Clone, PartialEq, Debug)]
 pub struct Record {
+    /// The plan line's number, counted from 1.
+    pub line: usize,
     #[serde(flatten)]
     pub planned: Planned,
     /// When the driver began the request: began to connect, or for a
@@ -117,9 +123,10 @@ pub struct Record {
 }
 
 impl Record {
-    fn sent(planned: &Planned, sent: f64) -> Self {
+    fn sent(request: &Request<'_>, sent: f64) -> Self {
         Self {
-            planned: planned.clone(),
+            line: request.line,
+            planned: request.planned.clone(),
             sent,
             connected: None,
             answered: None,
@@ -138,6 +145,7 @@ impl Record {
 
 /// A request of a query plan, checked against the query set.
 struct Request<'a> {
+    line: usize,
     due: Duration,
     planned: &'a Planned,
     query: &'a Query,
@@ -260,6 +268,7 @@ impl Driver {
                     invalid(format!("the query set holds no query {}", planned.query))
                 })?;
                 Ok(Request {
+                    line,
                     due,
                     planned,
                     query,
@@ -316,7 +325,7 @@ impl Driver {
     }
 
     fn fresh(&self, start: Instant, request: &Request<'_>) -> Record {
-        let record = Record::sent(request.planned, self.since(start));
+        let record = Record::sent(request, self.since(start));
         match self.connect() {
             Err(error) => record.unconnected(&error),
             Ok(mut connection) => {
@@ -350,7 +359,7 @@ impl Driver {
             {
                 self.close(stale);
             }
-            let mut record = Record::sent(request.planned, self.since(start));
+            let mut record = Record::sent(request, self.since(start));
             let mut connection = match held.take() {
                 Some(connection) => connection,
                 None => match self.connect() {

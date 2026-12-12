@@ -628,10 +628,14 @@ fn a_plan_yields_a_record_a_line_with_the_hits_a_direct_search_finds() {
 
     let mut records = records(&fs::read(&out).unwrap());
     assert_eq!(records.len(), plan.len());
-    records.sort_by(|a, b| seconds(a, "at").total_cmp(&seconds(b, "at")));
+    records.sort_by_key(|record| record["line"].as_u64().unwrap());
     let mut handshakes = 0;
-    for (record, planned) in records.iter().zip(&plan) {
-        assert_eq!(record["at"], json!(planned.at), "{record}");
+    for ((record, planned), line) in records.iter().zip(&plan).zip(1..) {
+        assert_eq!(record["line"], line, "{record}");
+        assert!(
+            (seconds(record, "at") - planned.at).abs() < 1e-9,
+            "{record}"
+        );
         assert_eq!(record["query"], json!(planned.query), "{record}");
         assert_eq!(record["connection"], json!(planned.connection), "{record}");
         assert_eq!(record["outcome"], "answered", "{record}");
@@ -689,11 +693,12 @@ fn a_request_sent_late_keeps_its_planned_time() {
     ];
     let records = drive(&driver, &plan, &searches());
     assert_eq!(records.len(), 3, "{records:#?}");
-    for planned in &plan {
+    for (planned, line) in plan.iter().zip(1..) {
         let record = records
             .iter()
-            .find(|record| record["query"] == json!(planned.query))
+            .find(|record| record["line"] == line)
             .unwrap();
+        assert_eq!(record["query"], json!(planned.query), "{record}");
         assert_eq!(record["at"], json!(planned.at), "{record}");
         assert_eq!(record["outcome"], "answered", "{record}");
         assert!(seconds(record, "sent") >= 5.0, "{record}");
@@ -708,7 +713,8 @@ fn a_pooled_request_waits_for_a_free_connection_and_reuses_it() {
     let plan = [planned(0.0, 1, Mode::Pooled), planned(0.0, 4, Mode::Pooled)];
     let records = by_sent(drive(&driver, &plan, &searches()));
     assert_eq!(records.len(), 2, "{records:#?}");
-    for (record, query) in records.iter().zip([1, 4]) {
+    for ((record, query), line) in records.iter().zip([1, 4]).zip(1..) {
+        assert_eq!(record["line"], line, "{record}");
         assert_eq!(record["query"], query, "{record}");
         assert_eq!(record["at"], 0.0, "{record}");
         assert_eq!(record["outcome"], "answered", "{record}");
