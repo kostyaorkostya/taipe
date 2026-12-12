@@ -418,8 +418,9 @@ class Validity:
         Completion.INGEST: Marker.INGEST,
         Completion.INDEX: Marker.INDEX,
     }
-    KILLS = frozenset(
+    UNHEALTHY = frozenset(
         {
+            "restarting",
             "killed by a signal",
             "exited with a failure",
             "killed by the out-of-memory killer",
@@ -549,17 +550,23 @@ class Validity:
         detail = f"the index position is the log end, {end}"
         return self.check("index", Check.PASSED, detail, **numbers)
 
+    @staticmethod
+    def subject(event: Record) -> str:
+        """Returns the process or the group a starter's event tells of, or the starter."""
+        fields = event.get("fields", {})
+        return fields.get("role") or fields.get("group") or "starter"
+
     def restarts(self) -> Record:
         """Fails a run whose last scrape counts a restart, a kill under memory pressure or a
-        failed exit, whose processes' `oom_kill` events grew, or whose starter reported a kill or
-        a failed exit at any time, those while the server stopped, after the last scrape,
-        included."""
+        failed exit, whose processes' `oom_kill` events grew, or whose starter reported a kill, a
+        failed exit or a group's restart at any time, those while the server stopped, after the
+        last scrape, included."""
         metrics = self.recorded.last_scrape() or {}
         reported = sorted(
             {
-                f"{event.get('fields', {}).get('role', 'starter')} {self.message(event)}"
+                f"{self.subject(event)} {self.message(event)}"
                 for event in self.recorded.server_events or []
-                if self.message(event) in self.KILLS
+                if self.message(event) in self.UNHEALTHY
             }
         )
         if self.STARTS not in metrics and not reported:

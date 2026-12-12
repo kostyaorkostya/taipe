@@ -557,6 +557,10 @@ def test_a_restarted_or_killed_process_fails_the_validity(
             {"message": "killing the processes still running past the stop timeout"},
             "starter killing the processes still running past the stop timeout",
         ),
+        (
+            {"message": "restarting", "group": "query", "after": "512ms"},
+            "query restarting",
+        ),
     ],
 )
 def test_a_process_killed_or_failed_as_the_server_stops_fails_the_validity(
