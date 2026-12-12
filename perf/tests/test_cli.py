@@ -122,3 +122,19 @@ def test_an_environment_the_perf_harness_cannot_use_says_what_it_lacks_and_makes
     assert not given["run_dir"].exists()
     for place in given["scenario"].parent.iterdir():
         assert not place.is_dir() or not any(place.glob("taipe-perf-*"))
+
+
+def test_a_cgroup_the_perf_harness_cannot_write_is_unusable_and_makes_nothing(
+    given: dict[str, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    given["cgroup"].chmod(0o500)
+    try:
+        assert main(argv(given)) == Exit.UNUSABLE
+    finally:
+        given["cgroup"].chmod(0o700)
+    assert "cannot set up the cgroup" in capsys.readouterr().err
+    assert not given["run_dir"].exists()
+    assert sorted(path.name for path in given["cgroup"].iterdir()) == [
+        "cgroup.controllers",
+        "cgroup.procs",
+    ]

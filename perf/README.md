@@ -117,17 +117,18 @@ the scenario sets it.
 
 ## A run
 
-1. Checks the scenario, that each binary runs (`--help`), the cgroup and
-   the corpus's manifest, and makes nothing if one fails.
-2. Makes the run directory, and a data directory `taipe-perf-*` in
+1. Checks the scenario, that each binary runs (`--help`), that the cgroup
+   has the controllers and holds no process, the corpus's manifest, and the
+   places of the run and data directories, and makes nothing if one fails.
+2. Makes the children `server`, `collector` and `driver` of the cgroup,
+   with the `cpu`, `memory` and `io` controllers, and marks `server`
+   delegated (`user.delegate`); a cgroup it cannot write is refused here.
+3. Makes the run directory, and a data directory `taipe-perf-*` in
    `run.data`, open to its owner alone, holding the server's key, its
    `data`, its admin and metrics sockets and the identities' credentials.
    Renders the server's configuration and has `taipe-server status
-   --config` read it, which checks it as the starter does; a refusal
-   removes both directories.
-3. Makes the children `server`, `collector` and `driver` of the cgroup,
-   with the `cpu`, `memory` and `io` controllers, and marks `server`
-   delegated (`user.delegate`).
+   --config` read it, which checks it as the starter does. A failure in
+   steps 2 and 3 removes what they made.
 4. Starts the server in `server`, on its rendered configuration. Its
    starter makes its own cgroups inside.
 5. Creates the topic `perf`, and issues the identity `collector`, which
@@ -136,7 +137,7 @@ the scenario sets it.
 7. Removes the cgroup's children, and the data directory unless kept.
 
 The first SIGINT, SIGTERM or SIGHUP stops the run in order, wherever it
-arrives: before step 2 nothing is made; later the server is stopped as in
+arrives: before step 4 nothing is left; later the server is stopped as in
 step 6, waited for if its stop has begun, and the run ends `stopped_early`.
 Later signals are ignored.
 

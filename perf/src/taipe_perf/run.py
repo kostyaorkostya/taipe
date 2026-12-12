@@ -1,3 +1,4 @@
+import contextlib
 import json
 import os
 import shutil
@@ -54,9 +55,9 @@ class Run:
 
     @classmethod
     def prepare(cls, given: Given, random: Callable[[int], bytes]) -> Self:
-        """Checks what the run is given, then makes its run directory and its data directory,
-        and writes the server's key, its configuration and the manifest. A failure leaves
-        neither directory.
+        """Checks what the run is given, then makes the cgroup's children, its run directory and
+        its data directory, and writes the server's key, its configuration and the manifest. A
+        failure leaves none of them.
 
         Raises `UsageError` or `Unusable` for what it was given.
         """
@@ -80,7 +81,13 @@ class Run:
                 raise Unusable(f"the socket path {socket} is too long for a Unix socket")
         RunDirectory.check(given.run_dir)
         config = ServerConfig.of(scenario.settings, places)
-        run_dir = RunDirectory.make(given.run_dir)
+        try:
+            cgroup.make_children()
+            run_dir = RunDirectory.make(given.run_dir)
+        except BaseException:
+            with contextlib.suppress(Failure, OSError):
+                cgroup.remove_children()
+            raise
         run = cls(
             scenario=scenario,
             binaries=binaries,
@@ -109,6 +116,8 @@ class Run:
             run_dir.release()
             shutil.rmtree(run_dir.path, ignore_errors=True)
             shutil.rmtree(data, ignore_errors=True)
+            with contextlib.suppress(Failure, OSError):
+                cgroup.remove_children()
             raise
         return run
 
@@ -164,7 +173,6 @@ class Run:
             f"expected to write: the server's databases, without entries, under {self.data}"
             + ("" if self.keep_data else ", removed after the run")
         )
-        self.cgroup.make_children()
         server = Server.start(
             self.binaries.server.path,
             self.run_dir.file(RunDirectory.CONFIG),
