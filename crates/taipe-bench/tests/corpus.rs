@@ -283,6 +283,47 @@ fn a_missing_root_is_named() {
     );
 }
 
+/// A file whose permissions are taken away until this is dropped.
+struct Unreadable<'a>(&'a Path);
+
+impl<'a> Unreadable<'a> {
+    fn new(file: &'a Path) -> Self {
+        fs::set_permissions(file, fs::Permissions::from_mode(0o000)).unwrap();
+        Self(file)
+    }
+}
+
+impl Drop for Unreadable<'_> {
+    fn drop(&mut self) {
+        let _ = fs::set_permissions(self.0, fs::Permissions::from_mode(0o600));
+    }
+}
+
+#[test]
+fn a_collected_file_that_cannot_be_read_is_named() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("projects");
+    let file = root.join("p/s.jsonl");
+    write(&file, b"{}\n");
+    let privileged = rustix::process::geteuid().is_root();
+
+    let read = {
+        let _unreadable = Unreadable::new(&file);
+        Manifest::read(dir.path(), root, Origin::SessionLogs)
+    };
+
+    if privileged {
+        assert_eq!(read.unwrap().entries, 1);
+        return;
+    }
+    let error = read.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert!(
+        error.to_string().starts_with(&file.display().to_string()),
+        "{error}"
+    );
+}
+
 /// Runs the binary with `args` and returns its exit status and the start
 /// of its standard error.
 fn run(args: &[&OsStr]) -> (ExitStatus, String) {

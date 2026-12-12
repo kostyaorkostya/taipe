@@ -24,6 +24,7 @@ compio = { workspace = true, features = ["net"] }
 dhat.workspace = true
 divan.workspace = true
 mimalloc.workspace = true
+rustix = { workspace = true, features = ["process"] }
 taipe-ipc.workspace = true
 taipe-redact.workspace = true
 taipe-roles.workspace = true
