@@ -138,11 +138,11 @@ the scenario sets it.
 
 The first SIGINT, SIGTERM or SIGHUP stops the run in order, unless it was
 ignored as the command started, as under `nohup`. One that arrives before
-step 4 leaves nothing behind. One that arrives once the server is started,
-until its disk use is measured after the stop, has the server stopped as in
-step 6, waited for if its stop has begun, and the run ends `stopped_early`.
-One that arrives after that leaves the run `completed`. Later signals are
-ignored.
+the configuration has been checked (step 3) leaves nothing behind. One that
+arrives after that, until the disk use is measured after the stop, has the
+server stopped as in step 6, waited for if its stop has begun, and the run
+ends `stopped_early`. One that arrives later leaves the run `completed`.
+Later signals are ignored.
 
 ## Run directory
 
