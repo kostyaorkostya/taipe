@@ -191,7 +191,7 @@ class Run:
             raise failure
         if code != 0:
             raise RunFailed(f"the server stopped with {code}")
-        Run.say(f"the data directory holds {Run.disk_use(self.places.data)} bytes")
+        Run.say(f"the server's data takes {Run.disk_use(self.places.data)} bytes on disk")
         if interrupted or Interrupted.pending():
             return State.STOPPED_EARLY
         return State.COMPLETED

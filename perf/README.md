@@ -28,9 +28,11 @@ target/profiling/taipe-bench corpus generate perf/corpora/smoke --seed 1 --bytes
 ```
 
 Give the run a cgroup: a cgroup v2 with the `cpu`, `memory` and `io`
-controllers, which holds no process and which the perf harness's user can
-write. Where the cgroup root is delegated to that user, as in the
-development sandbox:
+controllers, which holds no process of its own nor a child named `server`,
+`collector` or `driver`. The perf harness's user must be able to write it
+and to move its own processes into it, so it and the perf harness's own
+cgroup lie below one cgroup that user can write. Where the cgroup root is
+delegated to that user, as in the development sandbox:
 
 ```sh
 mkdir /sys/fs/cgroup/perf
@@ -64,15 +66,15 @@ Check and test the perf harness:
 ```sh
 ruff check perf
 ruff format --check perf
-uv run --project perf pytest
+uv run --directory perf pytest
 ```
 
 The tests that start a real server run only when given a cgroup, as above,
 and the directory of the binaries:
 
 ```sh
-TAIPE_PERF_CGROUP=/sys/fs/cgroup/perf TAIPE_PERF_BINARIES=target/profiling \
-  uv run --project perf pytest
+TAIPE_PERF_CGROUP=/sys/fs/cgroup/perf TAIPE_PERF_BINARIES=$PWD/target/profiling \
+  uv run --directory perf pytest
 ```
 
 ## Exit status
@@ -130,7 +132,7 @@ the scenario sets it.
    starter makes its own cgroups inside.
 5. Creates the topic `perf`, and issues the identity `collector`, which
    writes it, and `driver`, which reads and searches it.
-6. Stops the server by SIGTERM and prints what the data directory holds.
+6. Stops the server by SIGTERM and prints what its `data` takes on disk.
 7. Removes the cgroup's children, and the data directory unless kept.
 
 The first SIGINT, SIGTERM or SIGHUP stops the run in order, wherever it
@@ -142,7 +144,7 @@ Later signals are ignored.
 
 | File | Holds |
 |---|---|
-| `manifest.json` | the scenario, the rendered configuration, each binary's path and SHA-256, the machine (architecture, CPU model, cores, memory, kernel), the data directory's path, filesystem and device, the corpus by its manifest's hash, the cgroup, and whether the run was profiled |
+| `manifest.json` | the scenario, the rendered configuration, each binary's path and SHA-256, the machine (architecture, CPU model, cores, memory, kernel), the data directory's path, filesystem and device, the corpus by the SHA-256 its manifest gives, the cgroup, and whether the run was profiled |
 | `server.toml` | the server's configuration |
 | `server.jsonl` | the server's reports, a JSON object a line; a line it wrote that is not one is kept as `{"text": ...}` |
 | `state.json` | `state`: `running`, `completed`, `stopped_early` or `failed`, with `error` for the last. The perf harness holds an `flock` on the run directory until it has written its last state, so a run that says `running` while nobody holds the lock was cut off; `RunDirectory.state_of` reads it as `cut_off`. |
