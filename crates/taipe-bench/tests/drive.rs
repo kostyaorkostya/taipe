@@ -834,6 +834,18 @@ fn fake_driver(address: SocketAddr, pool: usize, clock: Arc<dyn Clock + Send + S
     }
 }
 
+/// A driver with no address, whose every connection fails at once.
+fn addressless_driver() -> Driver {
+    Driver {
+        addresses: Vec::new(),
+        ..fake_driver(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            1,
+            Arc::new(SystemClock),
+        )
+    }
+}
+
 /// The searches of the fake listener's tests: the term says how it
 /// answers.
 fn fake_searches() -> HashMap<usize, Query> {
@@ -1041,11 +1053,7 @@ fn a_connection_the_server_ends_before_answering_is_recorded_as_ended() {
 
 #[test]
 fn a_server_no_one_can_connect_to_fails_each_request() {
-    let address = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
-    let driver = fake_driver(address, 1, Arc::new(SystemClock));
+    let driver = addressless_driver();
     let plan = [planned(0.0, 4, Mode::Fresh), planned(0.0, 4, Mode::Pooled)];
     let records = drive(&driver, &plan, &fake_searches());
     assert_eq!(records.len(), 2, "{records:#?}");
@@ -1156,11 +1164,7 @@ impl Write for Failing {
 
 #[test]
 fn driving_returns_the_error_of_writing_a_record() {
-    let address = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
-    let driver = fake_driver(address, 1, Arc::new(SystemClock));
+    let driver = addressless_driver();
     let plan = [planned(0.0, 4, Mode::Fresh)];
     for (write, said) in [(true, "cannot write"), (false, "cannot flush")] {
         let failed = driver
@@ -1173,11 +1177,7 @@ fn driving_returns_the_error_of_writing_a_record() {
 #[test]
 fn a_query_set_or_plan_the_driver_cannot_use_fails_the_run_before_writing() {
     let dir = TempDir::new().unwrap();
-    let address = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
-    let driver = fake_driver(address, 1, Arc::new(SystemClock));
+    let driver = addressless_driver();
     let plan = dir.path().join("plan.jsonl");
     write_lines(
         &plan,
