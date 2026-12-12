@@ -134,3 +134,24 @@ impl Indexes for MemoryIndexes {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Indexes, MemoryIndexes};
+    use crate::log::{Lsn, MemoryLog, TopicId};
+
+    const TOPIC: TopicId = TopicId([1; 16]);
+
+    #[test]
+    fn the_end_of_a_topic_without_a_log_is_an_error() {
+        let mut indexes = MemoryIndexes::default();
+        assert_eq!(
+            indexes.end(TOPIC).unwrap_err().to_string(),
+            "the topic has no log"
+        );
+        indexes.insert(TOPIC, MemoryLog::new(TOPIC));
+        assert_eq!(indexes.end(TOPIC).unwrap(), Lsn(0));
+        indexes.remove_log(TOPIC);
+        assert!(indexes.end(TOPIC).is_err());
+    }
+}
