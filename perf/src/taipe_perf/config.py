@@ -34,10 +34,16 @@ class ServerConfig:
         ("log", "format"),
         ("starter", "cgroups"),
     )
-    STEADY: ClassVar[Settings] = {
-        ("verifier", "enabled"): False,
-        ("query", "front", "accepting", "max_handshakes_per_source"): 128,
-        ("query", "front", "max_connections_per_identity"): 128,
+    STEADY: ClassVar[Settings] = {("verifier", "enabled"): False}
+    RAISED: ClassVar[dict[Key, tuple[Key, int]]] = {
+        ("query", "front", "accepting", "max_handshakes_per_source"): (
+            ("query", "front", "accepting", "max_handshakes"),
+            128,
+        ),
+        ("query", "front", "max_connections_per_identity"): (
+            ("query", "front", "max_connections"),
+            128,
+        ),
     }
 
     @classmethod
@@ -70,9 +76,10 @@ class ServerConfig:
 
         The perf harness listens on free ports of the loopback, and requires cgroups: the server
         would otherwise run without them and only report it, and nothing would be sampled. Unless
-        the scenario sets them, it renders `STEADY`, which makes runs alike: the verifier off,
-        and the query front's limits of handshakes from one source and connections of one
-        identity raised to its limits of all handshakes and connections.
+        the scenario sets them, it renders `STEADY` and `RAISED`, which make runs alike: the
+        verifier off, and the query front's limits of handshakes from one source and connections
+        of one identity raised to its limits of all handshakes and connections, as rendered, so
+        that only those limit a query plan's requests, all from one source and identity.
         """
         leaves: Settings = {
             ("data",): str(places.data),
@@ -88,6 +95,8 @@ class ServerConfig:
         leaves.setdefault(("ingest", "worker", "rules"), [])
         for key, value in ServerConfig.STEADY.items():
             leaves.setdefault(key, value)
+        for key, (overall, default) in ServerConfig.RAISED.items():
+            leaves.setdefault(key, leaves.get(overall, default))
         table: Table = {}
         for key, value in leaves.items():
             place = table
@@ -98,10 +107,11 @@ class ServerConfig:
 
     @classmethod
     def steadied(cls, table: Table) -> dict[str, Any]:
-        """Returns the value `table` gives each key of `STEADY`, by its dotted name."""
+        """Returns the value `table` gives each key of `STEADY` and `RAISED`, by its dotted
+        name."""
         leaves: Settings = {}
         Toml.flatten((), table, leaves)
-        return {cls.dotted(key): leaves[key] for key in cls.STEADY}
+        return {cls.dotted(key): leaves[key] for key in (*cls.STEADY, *cls.RAISED)}
 
     @staticmethod
     def dotted(key: Key) -> str:

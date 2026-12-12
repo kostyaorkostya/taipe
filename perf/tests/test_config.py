@@ -53,6 +53,21 @@ def test_the_settings_that_keep_runs_alike_yield_to_the_scenarios() -> None:
     }
 
 
+def test_the_query_fronts_limits_of_one_source_and_identity_follow_its_overall_limits() -> None:
+    table = ServerConfig.of(
+        {
+            ("query", "front", "max_connections"): 512,
+            ("query", "front", "accepting", "max_handshakes"): 300,
+        },
+        PLACES,
+    )
+    assert ServerConfig.steadied(table) == {
+        "verifier.enabled": False,
+        "query.front.accepting.max_handshakes_per_source": 300,
+        "query.front.max_connections_per_identity": 512,
+    }
+
+
 def test_the_scenarios_redaction_rules_replace_none() -> None:
     rules = [{"name": "token", "pattern": "tok_[a-z]+"}]
     table = ServerConfig.of({("ingest", "worker", "rules"): rules}, PLACES)

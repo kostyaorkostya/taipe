@@ -153,7 +153,9 @@ the scenario sets it.
 So that runs behave alike, the perf harness also renders, unless the
 scenario sets them, `verifier.enabled = false`, and the query front's
 `accepting.max_handshakes_per_source` and `max_connections_per_identity`
-raised to its limits of all handshakes and all connections, 128 each. The
+raised to its limits of all handshakes and all connections, `max_handshakes`
+and `max_connections` as rendered, 128 each by default: the driver sends
+every request from one source as one identity. The
 collector rescans its root every second, so that write-once files, sent once
 two scans agree, do not hold up the backfill. The manifest's `steadied`
 says what each of these was.
