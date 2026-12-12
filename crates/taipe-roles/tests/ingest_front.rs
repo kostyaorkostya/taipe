@@ -1485,7 +1485,7 @@ async fn stopping_ends_each_connection_once_it_has_answered() {
 }
 
 /// Returns a front whose worker reads requests but never answers them.
-async fn stalled_front(config: Config) -> Rc<Front> {
+async fn stalled_front(config: Config, metrics: Rc<MemoryMetrics>) -> Rc<Front> {
     let registry = registry();
     let acl = acl_server_with(&registry, caps(&config)).await;
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
@@ -1519,7 +1519,7 @@ async fn stalled_front(config: Config) -> Rc<Front> {
             client,
             std::rc::Rc::new(taipe_wire::OsRandom),
             std::rc::Rc::new(taipe_core::clock::SystemClock),
-            std::rc::Rc::new(MemoryMetrics::new()),
+            metrics,
         )
         .unwrap(),
     )
@@ -1534,12 +1534,14 @@ async fn connections_still_open_past_the_drain_timeout_are_dropped() {
         },
         ..CONFIG
     };
-    let front = stalled_front(config).await;
+    let metrics = Rc::new(MemoryMetrics::new());
+    let front = stalled_front(config, Rc::clone(&metrics)).await;
     let (arrivals, stop, running) = listen_until(&front);
     let mut collector = shake(arrivals.arrive(1), WRITER).await;
     collector.client.head(b"/never").unwrap();
     collector.flush().await;
     settle().await;
+    assert!(metrics.gauge(table::INGEST_IN_FLIGHT) > 0);
     let stopped = SystemClock.now();
     stop.send(()).unwrap();
     within_limit(running).await.unwrap();
@@ -1550,6 +1552,9 @@ async fn connections_still_open_past_the_drain_timeout_are_dropped() {
     );
     assert_eq!(collector.event().await, None);
     assert_eq!(front.connections(), 0);
+    assert_eq!(metrics.counter(table::INGEST_REQUESTS), 1);
+    assert_eq!(failures(&metrics), [0, 0, 0, 1]);
+    assert_eq!(metrics.gauge(table::INGEST_IN_FLIGHT), 0);
 }
 
 #[compio::test]

@@ -304,12 +304,14 @@ impl Front {
     }
 
     /// Serves `connection`, recorded as `recorded` for `identity`, until it
-    /// ends, closing it as expired at the end of its lifetime.
+    /// ends, closing it as expired at the end of its lifetime, and keeps
+    /// `outstanding` at its requests read and not yet answered.
     async fn drive(
         &self,
         identity: IdentityId,
         recorded: &Recorded,
         connection: &Connection<IngestServer>,
+        outstanding: &Outstanding<'_>,
         reader: impl AsyncRead,
         writer: impl AsyncWrite,
     ) -> io::Result<()> {
@@ -319,12 +321,13 @@ impl Front {
         let (id, lifetime_end) = (recorded.connection(), recorded.lifetime_end());
         let work = async {
             let read = connection.read(identity, reader, move || {
-                self.take_requests(identity, id, lifetime_end, connection, &authorizing);
+                let read = self.take_requests(identity, id, lifetime_end, connection, &authorizing);
+                outstanding.read(read);
             });
             let serving = join3(
                 read,
                 self.call_worker(identity, authorized, answering),
-                connection.answer(answers, &*self.metrics, &self.budget),
+                connection.answer(answers, outstanding),
             );
             let expiring = connection.close_at(lifetime_end, Reason::Expired, &**self.gate.clock());
             match select(pin!(serving), pin!(expiring)).await {
@@ -342,7 +345,7 @@ impl Front {
 
     /// Takes every request the server has read whole, asking the ACL server
     /// for a voucher for each as it arrives, in the order read, so the
-    /// questions overlap.
+    /// questions overlap. Returns how many it took.
     fn take_requests(
         &self,
         identity: IdentityId,
@@ -350,7 +353,7 @@ impl Front {
         lifetime_end: Instant,
         connection: &Connection<IngestServer>,
         authorizing: &mpsc::UnboundedSender<Authorizing>,
-    ) {
+    ) -> u64 {
         let mut server = connection.server.borrow_mut();
         let mut read = 0;
         loop {
@@ -380,10 +383,12 @@ impl Front {
             }
         }
         Self::record_read(&*self.metrics, &mut server, read, &self.budget);
+        read
     }
 
     /// Records into `metrics` the `read` requests `server` handed out and
-    /// those it refused as busy since, and the bytes `budget` holds.
+    /// those it refused as busy since the last call, and the bytes `budget`
+    /// holds.
     fn record_read(
         metrics: &dyn MetricsWrite,
         server: &mut IngestServer,
@@ -659,12 +664,20 @@ impl shared::Front for Front {
         reader: impl AsyncRead,
         mut writer: impl AsyncWrite,
     ) -> io::Result<()> {
+        let outstanding = Outstanding::new(self);
         let session = IngestServer::new(self.limits, Rc::clone(&self.budget));
         let connection = Rc::new(Connection::new(session, transport, reply));
         if self.gate.is_stopping() {
             connection.close(Reason::Shutdown);
             return self
-                .drive(identity, &recorded, &connection, reader, writer)
+                .drive(
+                    identity,
+                    &recorded,
+                    &connection,
+                    &outstanding,
+                    reader,
+                    writer,
+                )
                 .await;
         }
         let _listed = Counted::new(
@@ -672,7 +685,14 @@ impl shared::Front for Front {
             Listed::new(&self.connections, recorded.connection(), &connection),
         );
         let cut = {
-            let driven = pin!(self.drive(identity, &recorded, &connection, reader, &mut writer));
+            let driven = pin!(self.drive(
+                identity,
+                &recorded,
+                &connection,
+                &outstanding,
+                reader,
+                &mut writer
+            ));
             match select(pin!(recorded.fenced()), driven).await {
                 Either::Left((voucher, _)) if self.draining.get() >= self.max_connections => {
                     voucher
@@ -743,6 +763,50 @@ impl Drop for Counted<'_> {
     }
 }
 
+/// The requests of one connection read and not yet answered. Dropped once
+/// the connection is, it counts those left as unanswered, their work dropped
+/// with the connection, and records the bytes the budget holds once the
+/// connection gave its own back.
+struct Outstanding<'a> {
+    front: &'a Front,
+    requests: Cell<u64>,
+}
+
+impl<'a> Outstanding<'a> {
+    fn new(front: &'a Front) -> Self {
+        Self {
+            front,
+            requests: Cell::new(0),
+        }
+    }
+
+    fn read(&self, requests: u64) {
+        self.requests.set(self.requests.get() + requests);
+    }
+
+    /// Takes off one request given its answer, recording why it got no
+    /// outcome of the log if it got none, and the bytes in flight after it.
+    fn answered(&self, failure: Option<IngestFailure>) {
+        self.requests.set(self.requests.get() - 1);
+        let metrics = &*self.front.metrics;
+        if let Some(failure) = failure {
+            metrics.add(table::INGEST_REQUESTS_FAILED.at(failure), 1);
+        }
+        metrics.set(table::INGEST_IN_FLIGHT, self.front.budget.used());
+    }
+}
+
+impl Drop for Outstanding<'_> {
+    fn drop(&mut self) {
+        let metrics = &*self.front.metrics;
+        metrics.add(
+            table::INGEST_REQUESTS_FAILED.at(IngestFailure::Unanswered),
+            self.requests.get(),
+        );
+        metrics.set(table::INGEST_IN_FLIGHT, self.front.budget.used());
+    }
+}
+
 /// Counts a fenced connection as draining until it is dropped.
 struct Draining<'a>(&'a Cell<usize>);
 
@@ -790,21 +854,18 @@ impl Session for IngestServer {
 type IngestConnection = Connection<IngestServer>;
 
 impl IngestConnection {
-    /// Gives the server each answer in the order of the requests, recording
-    /// into `metrics` each that failed and the bytes `budget` holds after it.
+    /// Gives the server each answer in the order of the requests, taking it
+    /// off `outstanding`.
     async fn answer(
         &self,
         mut answers: mpsc::UnboundedReceiver<Pending>,
-        metrics: &dyn MetricsWrite,
-        budget: &Budget,
+        outstanding: &Outstanding<'_>,
     ) {
         while let Some(pending) = answers.next().await {
             let answer = pending.await;
-            if let Some(failure) = answer.failure() {
-                metrics.add(table::INGEST_REQUESTS_FAILED.at(failure), 1);
-            }
+            let failure = answer.failure();
             answer.give(&mut self.server.borrow_mut());
-            metrics.set(table::INGEST_IN_FLIGHT, budget.used());
+            outstanding.answered(failure);
             self.wake();
         }
     }

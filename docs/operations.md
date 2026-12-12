@@ -574,9 +574,9 @@ Byte counts say which bytes they count:
 | `taipe_starter_memory_pressure_kills_total` | counter | starter | `process` | Times the starter killed the process to relieve memory pressure. |
 | `taipe_starter_chaos_injections_total` | counter | starter | `process`; `fault`: `kill`, `stop`, `slow`, `squeeze` | Faults the starter injected into the process, by fault; not those chaos only reports when leashed. |
 | `taipe_ingest_requests_total` | counter | ingest-front |  | Heads and appends the ingest front read from collectors, those it refused as busy included. |
-| `taipe_ingest_requests_failed_total` | counter | ingest-front | `reason`: `busy`, `denied`, `unavailable`, `unanswered` | Requests the ingest front read and gave no outcome of the log, by reason: refused as busy, denied, answered unavailable, or left unanswered. |
+| `taipe_ingest_requests_failed_total` | counter | ingest-front | `reason`: `busy`, `denied`, `unavailable`, `unanswered` | Requests the ingest front read and gave no outcome of the log, by reason: refused as busy, denied, answered unavailable, or left unanswered, those whose connection ended before their answer included; not one whose answer came after an earlier request of its connection was denied, which the collector does not receive. |
 | `taipe_ingest_connections` | gauge | ingest-front |  | Connections the ingest front serves past their handshake, fenced ones still draining included. |
-| `taipe_ingest_in_flight_bytes` | gauge | ingest-front |  | Bytes of ingest.front.memory_budget held for requests read and not yet answered, as of the front's last read or answer. |
+| `taipe_ingest_in_flight_bytes` | gauge | ingest-front |  | Bytes of `ingest.front.memory_budget` held for requests read and not yet answered, as of the front's last read, answer or end of a connection. |
 | `taipe_ingest_appends_total` | counter | ingest-worker |  | Appends the ingest worker committed, empty ones included; not a duplicate or a conflict. |
 | `taipe_ingest_entries_total` | counter | ingest-worker |  | Entries the ingest worker's appends committed. |
 | `taipe_ingest_line_bytes_total` | counter | ingest-worker |  | Line bytes of the entries the ingest worker's appends committed. |

@@ -78,11 +78,11 @@ table! {
         "Heads and appends the ingest front read from collectors, those it refused as busy included.";
     pub INGEST_REQUESTS_FAILED: counter<IngestFailure> "taipe_ingest_requests_failed_total"
         ["ingest-front"]
-        "Requests the ingest front read and gave no outcome of the log, by reason: refused as busy, denied, answered unavailable, or left unanswered.";
+        "Requests the ingest front read and gave no outcome of the log, by reason: refused as busy, denied, answered unavailable, or left unanswered, those whose connection ended before their answer included; not one whose answer came after an earlier request of its connection was denied, which the collector does not receive.";
     pub INGEST_CONNECTIONS: gauge "taipe_ingest_connections" ["ingest-front"]
         "Connections the ingest front serves past their handshake, fenced ones still draining included.";
     pub INGEST_IN_FLIGHT: gauge "taipe_ingest_in_flight_bytes" ["ingest-front"]
-        "Bytes of ingest.front.memory_budget held for requests read and not yet answered, as of the front's last read or answer.";
+        "Bytes of `ingest.front.memory_budget` held for requests read and not yet answered, as of the front's last read, answer or end of a connection.";
     pub APPENDS: counter "taipe_ingest_appends_total" ["ingest-worker"]
         "Appends the ingest worker committed, empty ones included; not a duplicate or a conflict.";
     pub ENTRIES: counter "taipe_ingest_entries_total" ["ingest-worker"]
