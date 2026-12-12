@@ -56,8 +56,8 @@ class Live:
         self.markers = run_dir.series(RunDirectory.MARKERS)
         self.recorded = 0
         self.tick = 0
-        self.binary = collector
-        self.credential = credential
+        self.collector_binary = collector
+        self.collector_credential = credential
         self.bench = bench
         self.driver_credential = driver_credential
         self.collector: Collector | None = None
@@ -152,11 +152,13 @@ class Live:
             config = self.run_dir.file(RunDirectory.COLLECTOR_CONFIG)
             config.write_text(
                 Toml.render(
-                    Collector.config(self.started["fields"]["ingest"], self.credential, self.corpus)
+                    Collector.config(
+                        self.started["fields"]["ingest"], self.collector_credential, self.corpus
+                    )
                 )
             )
             self.collector = Collector.start(
-                self.binary,
+                self.collector_binary,
                 config,
                 self.cgroup.child(Cgroup.COLLECTOR),
                 self.run_dir.file(RunDirectory.COLLECTOR_REPORTS),
