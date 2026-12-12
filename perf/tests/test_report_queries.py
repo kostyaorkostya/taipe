@@ -235,10 +235,10 @@ def test_what_came_of_each_request_is_stated_as_its_share(tmp_path: Path) -> Non
             "requests came to outcomes no load causes, denied: 1 denied, 1 found",
         ),
         (
-            ["answered", "invalid", "stale", "unavailable"],
+            ["answered", "invalid", "stale", "ambiguous"],
             (
-                "requests came to outcomes no load causes, invalid, stale, unavailable: "
-                "1 found, 1 invalid, 1 stale, 1 unavailable"
+                "requests came to outcomes no load causes, ambiguous, invalid, stale: "
+                "1 ambiguous, 1 found, 1 invalid, 1 stale"
             ),
         ),
     ],
@@ -254,7 +254,16 @@ def test_a_run_whose_requests_none_answered_or_some_came_to_no_load_outcome_is_i
 
 
 def test_every_load_outcome_leaves_a_run_valid(tmp_path: Path) -> None:
-    outcomes = ["answered", "busy", "deadline", "closed", "turned_away", "failed", "ended"]
+    outcomes = [
+        "answered",
+        "busy",
+        "deadline",
+        "unavailable",
+        "closed",
+        "turned_away",
+        "failed",
+        "ended",
+    ]
     requests = [request(0.25 * n, 1, outcome=o, hits=0) for n, o in enumerate(outcomes)]
     report = report_of(run_dir(tmp_path, requests))
     assert check(report, "queries")["status"] == "passed"
