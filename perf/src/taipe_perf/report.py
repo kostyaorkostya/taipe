@@ -400,8 +400,14 @@ class Cgroups:
 
 class Intervals:
     """The intervals of a run: between each two ticks that hold a marker, and from the run's
-    first sample and to its last where no marker is there. The last interval of a run that did
-    not complete is partial. A request is in the interval its planned time falls in."""
+    first sample and to its last where no marker is there. A request is in the interval its
+    planned time falls in.
+
+    An interval is partial where the run's stop or its failure may have cut it: the last, when
+    its end holds the interrupt or no marker, or the run failed; and any with a request planned
+    in it that has no record. A marker is decided from its sample before anything at its tick is
+    stopped, and the driver is killed before the server, so a request a stop cuts has no record.
+    """
 
     SLOWEST = 3
 
@@ -421,8 +427,14 @@ class Intervals:
     def all(self) -> list[Record]:
         bounds = self.bounds()
         intervals = [self.interval(start, end) for start, end in itertools.pairwise(bounds)]
-        if intervals and self.recorded.state["state"] != State.COMPLETED:
-            intervals[-1]["partial"] = True
+        for interval in intervals:
+            queries = interval["queries"]
+            if queries and queries["recorded"]["value"] < queries["planned"]["value"]:
+                interval["partial"] = True
+        if intervals:
+            end = {marker["marker"] for marker in intervals[-1]["to"]["markers"]}
+            if not end or Marker.INTERRUPT in end or self.recorded.failed():
+                intervals[-1]["partial"] = True
         return intervals
 
     def bound(self, tick: int) -> Record:

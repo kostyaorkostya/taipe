@@ -457,6 +457,40 @@ def test_a_run_that_failed_fails_its_run_check_whatever_state_it_ended_in(
     assert report["validity"]["valid"] is False
     assert RunReport.ran(report).startswith(ran)
     assert RunReport.exit(report) == Exit.STOPPED
+    assert [i["partial"] for i in report["intervals"]] == [False, True]
+
+
+def test_a_run_stopped_in_order_only_after_its_schedule_ended_has_no_interval_partial(
+    tmp_path: Path,
+) -> None:
+    run_dir = fixture(tmp_path, "stopped")
+    rewrite(run_dir / "markers.jsonl", lambda markers: [markers[0], markers[2] | {"seq": 1}])
+    report = report_of(run_dir)
+    assert report["run"]["state"] == "stopped_early"
+    assert [i["partial"] for i in report["intervals"]] == [False]
+
+
+@pytest.mark.parametrize(
+    "state", [{"state": "stopped_early", "at_once": True, "marker": None}, None]
+)
+def test_a_run_stopped_at_once_or_cut_off_is_partial_only_past_its_last_marker(
+    tmp_path: Path, state: dict[str, Any] | None
+) -> None:
+    run_dir = fixture(tmp_path, "complete")
+    if state:
+        (run_dir / "state.json").write_text(json.dumps(state))
+    else:
+        (run_dir / "state.json").unlink()
+    report = report_of(run_dir)
+    assert report["run"]["state"] == ("stopped_early" if state else "cut_off")
+    assert [i["partial"] for i in report["intervals"]] == [False, False]
+
+    def one_more(samples: list[dict]) -> list[dict]:
+        during = [s for s in samples if not s.get("after_stop")]
+        return [*during, during[-1] | {"tick": 4, "time": 4.0}]
+
+    rewrite(run_dir / "samples.jsonl", one_more)
+    assert [i["partial"] for i in report_of(run_dir)["intervals"]] == [False, False, True]
 
 
 def test_a_peak_not_reset_at_an_intervals_start_is_told_as_such(tmp_path: Path) -> None:

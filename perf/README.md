@@ -421,7 +421,7 @@ from the first sample or to the last where no marker is there. Of each:
   by tree and file name, such as `logs/log.db`;
 - for the queries task: the lines of its plan planned in the interval, and
   how many of them the driver recorded, which is fewer where the run stopped
-  before their answers; and the latency, from a request's planned time to
+  before their answers, and then the interval is partial; and the latency, from a request's planned time to
   its answer, and the
   service time, from its sending to its answer, as the 50th, 90th and 99th
   percentiles by nearest rank and the highest, of those answered with a page
@@ -442,8 +442,15 @@ A profiled run's report also says whether its profile was made, and how many
 samples it placed in no interval or process; each report says whether the
 run was profiled.
 
-A run's last interval is partial unless the run completed. After the
-intervals come the device bytes the server wrote from the first sample to
+An interval is partial where the run's stop or its failure may have cut it:
+the last interval when the run failed, or when it ends at the interrupt or
+at a sample that holds no marker, as where the run was stopped at once or
+cut off before it recorded any of that sample's markers; and any interval
+with a request planned in it that the driver did not record, killed at the
+stop before it finished it. A run stopped at once or cut off after some of a
+sample's markers and before its interrupt has its last interval end at the
+last marker it recorded, and that interval is complete unless a request
+planned in it has no record. After the intervals come the device bytes the server wrote from the first sample to
 the last, which leave out its start and its stop; the sizes of each
 database once the server stopped, and of its tables in the database's
 file, without what its WAL holds, whose size is beside them; and what the

@@ -440,6 +440,7 @@ def test_a_run_stopped_mid_plan_tells_the_requests_planned_from_those_recorded(
     first, second = report["intervals"]
     assert (first["queries"]["planned"]["value"], first["queries"]["recorded"]["value"]) == (4, 2)
     assert (second["queries"]["planned"]["value"], second["queries"]["recorded"]["value"]) == (2, 0)
+    assert (first["partial"], second["partial"]) == (True, True)
     assert second["queries"]["latency"] is None
     assert "  queries: 2 requests planned, 0 of them recorded; 0 answered" in Text.render(report)
     [load] = report["validity"]["query_load"]
@@ -447,6 +448,18 @@ def test_a_run_stopped_mid_plan_tells_the_requests_planned_from_those_recorded(
     assert load["rate_planned"]["value"] == pytest.approx(5 / 2.75)
     assert "| 4 | 2 | 0 |" in Summary.render(report)
     assert "| 2 | 0 | 0 |" in Summary.render(report)
+
+
+@pytest.mark.parametrize("state", ["completed", "stopped_early"])
+def test_an_interval_with_a_request_planned_and_not_recorded_is_partial(
+    tmp_path: Path, state: str
+) -> None:
+    requests = [request(0.0, 1, hits=1), request(2.5, 1, hits=1)]
+    report = report_of(run_dir(tmp_path, requests, state=state, unrecorded=(1.0,)))
+    assert [i["partial"] for i in report["intervals"]] == [True, False]
+    requests = [request(0.0, 1, hits=1), request(1.0, 1, hits=1), request(2.5, 1, hits=1)]
+    report = report_of(run_dir(tmp_path / "all", requests, state=state))
+    assert [i["partial"] for i in report["intervals"]] == [False, False]
 
 
 def test_the_driver_cores_are_its_cpu_over_the_task(tmp_path: Path) -> None:
