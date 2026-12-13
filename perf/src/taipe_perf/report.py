@@ -1091,6 +1091,12 @@ class RunReport:
             "Markers are found by polling, so an interval's edges are good to about the sampling "
             f"period, {Live.EVERY:g} s."
         ),
+        (
+            "Device bytes, and so write amplification and the whole run's bytes written, sum "
+            "every device in the server's cgroup's io.stat: a stacked device, such as dm, LVM, "
+            "dm-crypt or md, counts its bytes once for each layer, and swap-out of the server's "
+            "pages counts too."
+        ),
         "Device bytes written lag writeback, and leave out the filesystem's own journal.",
     )
     GENERATOR_GAPS = (

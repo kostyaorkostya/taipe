@@ -445,6 +445,11 @@ database once the server stopped, and of its tables in the database's
 file, without what its WAL holds, whose size is beside them; and what the
 numbers do not control.
 
+Device bytes, and so write amplification and the whole run's bytes
+written, sum every device in `server`'s `io.stat`: a stacked device, such
+as dm, LVM, dm-crypt or md, counts its bytes once for each layer, and
+swap-out of the server's pages counts too.
+
 Validity: a run is invalid when one check fails. A check that cannot be
 made is listed as not made, which does not make the run invalid. An event
 is one of the reports in `server.jsonl` or `collector.jsonl`.
