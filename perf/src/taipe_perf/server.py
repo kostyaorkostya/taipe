@@ -18,8 +18,10 @@ class Server:
     The starter is started through `sh`, which moves itself into the cgroup and then becomes the
     starter, so that the starter takes over a cgroup holding no other process. A recorded server
     is started under `perf record`, which stays outside the cgroup: `process` is then `perf`, and
-    `starter` a pidfd of the starter, which is signalled directly, since `perf` exits with the
-    starter's status once it ends.
+    `starter_pidfd` a pidfd of the starter, which is signalled directly. `perf` exits with the
+    starter's status once the starter has ended, unless `perf` itself fails: it then stops the
+    starter with SIGTERM and exits with its own error. Only when the starter ended before its pid
+    was known is `perf` signalled instead.
     """
 
     START_WAIT = 60.0
@@ -32,10 +34,10 @@ class Server:
         binary: Path,
         admin: Path,
         reports: Path,
-        starter: int | None = None,
+        starter_pidfd: int | None = None,
     ) -> None:
         self.process = process
-        self.starter = starter
+        self.starter_pidfd = starter_pidfd
         self.binary = binary
         self.admin_socket = admin
         assert process.stderr is not None
@@ -60,8 +62,8 @@ class Server:
         command: list[str | Path] = [binary, "run", "--config", config]
         if recorder is None:
             return cls(Cgroup.start(cgroup, command), binary, admin, reports)
-        process, starter = Cgroup.start_under(cgroup, command, recorder)
-        return cls(process, binary, admin, reports, starter)
+        process, starter_pidfd = Cgroup.start_under(cgroup, command, recorder)
+        return cls(process, binary, admin, reports, starter_pidfd)
 
     @classmethod
     def check(cls, binary: Path, config: Path) -> None:
@@ -142,17 +144,17 @@ class Server:
         status, or raises `RunFailed` when it does not exit in time. A recorded server's starter
         is then killed, and `perf` waited for, so that its recording is whole."""
         if self.process.poll() is None:
-            if self.starter is None:
+            if self.starter_pidfd is None:
                 self.process.send_signal(signal.SIGTERM)
             else:
                 with contextlib.suppress(ProcessLookupError):
-                    signal.pidfd_send_signal(self.starter, signal.SIGTERM)
+                    signal.pidfd_send_signal(self.starter_pidfd, signal.SIGTERM)
         try:
             code = self.process.wait(timeout=self.STOP_WAIT)
         except subprocess.TimeoutExpired:
-            if self.starter is not None:
+            if self.starter_pidfd is not None:
                 with contextlib.suppress(ProcessLookupError):
-                    signal.pidfd_send_signal(self.starter, signal.SIGKILL)
+                    signal.pidfd_send_signal(self.starter_pidfd, signal.SIGKILL)
                 with contextlib.suppress(subprocess.TimeoutExpired):
                     self.process.wait(timeout=self.STOP_WAIT)
             raise RunFailed("the server did not stop in time") from None
@@ -162,6 +164,6 @@ class Server:
         return code
 
     def close(self) -> None:
-        if self.starter is not None:
-            os.close(self.starter)
-            self.starter = None
+        if self.starter_pidfd is not None:
+            os.close(self.starter_pidfd)
+            self.starter_pidfd = None

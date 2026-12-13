@@ -123,9 +123,9 @@ class Recorder:
 
 
 @dataclass(frozen=True)
-class Span:
-    """An interval of the report, from the sample at the tick `start` to the one at `end`, on
-    the monotonic clock."""
+class Interval:
+    """An interval of the report, from the sample at the tick `start` to the one at `end`, with
+    the times of those samples on the monotonic clock."""
 
     start: int
     end: int
@@ -142,9 +142,9 @@ class Placement:
     belongs to. A pid is the process of the cgroup it was last seen in, of those `pids.jsonl`
     lists; an interval holds the times from its first sample up to, not including, its last."""
 
-    def __init__(self, spans: list[Span], processes: dict[int, str]) -> None:
-        self.spans = spans
-        self.begins = [span.begin for span in spans]
+    def __init__(self, intervals: list[Interval], processes: dict[int, str]) -> None:
+        self.intervals = intervals
+        self.begins = [interval.begin for interval in intervals]
         self.processes = processes
 
     @classmethod
@@ -152,8 +152,8 @@ class Placement:
         """Returns the placement in the intervals between the ticks `bounds`, as the report
         makes them, of the pids each line of `pids.jsonl` lists."""
         times = {record["tick"]: record["monotonic"] for record in pids}
-        spans = [
-            Span(start, end, times[start], times[end])
+        intervals = [
+            Interval(start, end, times[start], times[end])
             for start, end in itertools.pairwise(bounds)
             if start in times and end in times
         ]
@@ -163,36 +163,36 @@ class Placement:
             for name, held in record["processes"].items()
             for pid in held
         }
-        return cls(spans, processes)
+        return cls(intervals, processes)
 
-    def place(self, pid: int, time: float) -> tuple[Span, str] | None:
+    def place(self, pid: int, time: float) -> tuple[Interval, str] | None:
         process = self.processes.get(pid)
         index = bisect.bisect_right(self.begins, time) - 1
-        if process is None or index < 0 or time >= self.spans[index].until:
+        if process is None or index < 0 or time >= self.intervals[index].until:
             return None
-        return self.spans[index], process
+        return self.intervals[index], process
 
-    def spread(self, pid: int, begin: float, until: float) -> list[tuple[Span, str, float]]:
+    def divide(self, pid: int, begin: float, until: float) -> list[tuple[Interval, str, float]]:
         """Returns the seconds of the time from `begin` to `until` of the process of `pid` that
         fall in each interval."""
         process = self.processes.get(pid)
         if process is None:
             return []
-        spread = []
-        for span in self.spans[max(bisect.bisect_right(self.begins, begin) - 1, 0) :]:
-            if span.begin >= until:
+        divided = []
+        for interval in self.intervals[max(bisect.bisect_right(self.begins, begin) - 1, 0) :]:
+            if interval.begin >= until:
                 break
-            seconds = min(until, span.until) - max(begin, span.begin)
+            seconds = min(until, interval.until) - max(begin, interval.begin)
             if seconds > 0:
-                spread.append((span, process, seconds))
-        return spread
+                divided.append((interval, process, seconds))
+        return divided
 
 
 class Profile:
     """What a recording says of each process in each interval: the samples of its call stacks,
     and the time its threads were on and off CPU between their context switches, summed over its
-    threads. It reads `perf script` output, and hands each sample it places on, its command name
-    replaced by its interval and process, for `inferno-collapse-perf` to collapse."""
+    threads. It reads `perf script` output, and hands on each sample it places, its command name
+    replaced by its interval and process, to be demangled and collapsed."""
 
     HEADER = re.compile(
         r"^\s*(?P<comm>.*?)\s+(?P<pid>\d+)/(?P<tid>\d+)\s+(?P<time>\d+\.\d+):\s*(?P<rest>.*)$"
@@ -204,15 +204,15 @@ class Profile:
 
     def __init__(self, placement: Placement) -> None:
         self.placement = placement
-        self.samples: dict[tuple[Span, str], int] = defaultdict(int)
-        self.on: dict[tuple[Span, str], float] = defaultdict(float)
-        self.off: dict[tuple[Span, str], float] = defaultdict(float)
+        self.samples: dict[tuple[Interval, str], int] = defaultdict(int)
+        self.on: dict[tuple[Interval, str], float] = defaultdict(float)
+        self.off: dict[tuple[Interval, str], float] = defaultdict(float)
         self.unplaced = 0
         self.last: dict[int, tuple[bool, float]] = {}
 
     @staticmethod
-    def label(span: Span, process: str) -> str:
-        return f"{span.name}:{process}"
+    def label(interval: Interval, process: str) -> str:
+        return f"{interval.name}:{process}"
 
     def read(self, lines: Iterable[str], out: Callable[[str], None]) -> None:
         """Reads the lines of `perf script --show-switch-events`, and writes to `out` those of
@@ -246,41 +246,41 @@ class Profile:
         if (last := self.last.get(tid)) is not None:
             was_on, since = last
             times = self.on if was_on else self.off
-            for span, process, seconds in self.placement.spread(pid, since, time):
-                times[span, process] += seconds
+            for interval, process, seconds in self.placement.divide(pid, since, time):
+                times[interval, process] += seconds
         self.last[tid] = (into, time)
 
-    def folded(self, collapsed: Iterable[str]) -> dict[tuple[Span, str], list[str]]:
+    def folded(self, collapsed: Iterable[str]) -> dict[tuple[Interval, str], list[str]]:
         """Returns the collapsed stacks of each interval and process, each rooted at the
         process's name, from what `inferno-collapse-perf` made of the samples handed it, without
         the crate disambiguators of demangled Rust names."""
-        spans = {span.name: span for span in self.placement.spans}
-        folded: dict[tuple[Span, str], list[str]] = defaultdict(list)
+        intervals = {interval.name: interval for interval in self.placement.intervals}
+        folded: dict[tuple[Interval, str], list[str]] = defaultdict(list)
         for line in collapsed:
-            span, _, stack = line.partition(":")
+            interval, _, stack = line.partition(":")
             process = re.split("[; ]", stack, maxsplit=1)[0]
-            folded[spans[span], process].append(self.DISAMBIGUATOR.sub("", stack))
+            folded[intervals[interval], process].append(self.DISAMBIGUATOR.sub("", stack))
         return folded
 
-    def to_json(self, files: dict[tuple[Span, str], dict[str, str]]) -> Record:
+    def to_json(self, files: dict[tuple[Interval, str], dict[str, str]]) -> Record:
         keys = set(self.samples) | set(self.on) | set(self.off)
         return {
             "unplaced": self.unplaced,
             "intervals": [
                 {
-                    "from": span.start,
-                    "to": span.end,
+                    "from": interval.start,
+                    "to": interval.end,
                     "processes": {
                         process: {
-                            "samples": self.samples.get((span, process), 0),
-                            "on_cpu": self.on.get((span, process), 0.0),
-                            "off_cpu": self.off.get((span, process), 0.0),
-                            **files.get((span, process), {"folded": None, "flamegraph": None}),
+                            "samples": self.samples.get((interval, process), 0),
+                            "on_cpu": self.on.get((interval, process), 0.0),
+                            "off_cpu": self.off.get((interval, process), 0.0),
+                            **files.get((interval, process), {"folded": None, "flamegraph": None}),
                         }
-                        for process in sorted(p for s, p in keys if s == span)
+                        for process in sorted(p for s, p in keys if s == interval)
                     },
                 }
-                for span in self.placement.spans
+                for interval in self.placement.intervals
             ],
         }
 
@@ -309,8 +309,10 @@ class Profile:
             collapsed.seek(0)
             folded = profile.folded(collapsed)
         files = {}
-        for (span, process), stacks in sorted(folded.items(), key=lambda item: cls.label(*item[0])):
-            name = Path(RunDirectory.PROFILE, span.name, process)
+        for (interval, process), stacks in sorted(
+            folded.items(), key=lambda item: cls.label(*item[0])
+        ):
+            name = Path(RunDirectory.PROFILE, interval.name, process)
             (path / name.parent).mkdir(exist_ok=True)
             stacks_file = path / name.with_suffix(".folded")
             stacks_file.write_text("".join(stacks))
@@ -321,12 +323,12 @@ class Profile:
                         recorder.flamegraph,
                         "--deterministic",
                         "--title",
-                        f"{process}, ticks {span.start} to {span.end}",
+                        f"{process}, ticks {interval.start} to {interval.end}",
                         stacks_file,
                     ],
                     out,
                 )
-            files[span, process] = {
+            files[interval, process] = {
                 "folded": str(name.with_suffix(".folded")),
                 "flamegraph": str(graph),
             }

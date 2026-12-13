@@ -15,7 +15,7 @@ from taipe_perf.binaries import Binary
 from taipe_perf.cgroup import Cgroup
 from taipe_perf.cli import profiled
 from taipe_perf.exit import RunFailed, Unusable
-from taipe_perf.profile import Placement, Profile, ProfileFailed, Recorder, Span
+from taipe_perf.profile import Interval, Placement, Profile, ProfileFailed, Recorder
 from taipe_perf.server import Server
 
 PIDS = [
@@ -93,8 +93,8 @@ def placement() -> Placement:
 
 def test_a_sample_is_placed_by_its_pid_and_time_in_an_interval_and_a_process() -> None:
     placed = placement()
-    first, second = placed.spans
-    assert (first, second) == (Span(0, 1, 10.0, 11.0), Span(1, 3, 11.0, 13.0))
+    first, second = placed.intervals
+    assert (first, second) == (Interval(0, 1, 10.0, 11.0), Interval(1, 3, 11.0, 13.0))
     assert placed.place(100, 10.0) == (first, "indexer")
     assert placed.place(100, 10.999) == (first, "indexer")
     assert placed.place(100, 11.0) == (second, "indexer")
@@ -107,17 +107,17 @@ def test_a_sample_is_placed_by_its_pid_and_time_in_an_interval_and_a_process() -
 
 def test_a_time_is_spread_over_the_intervals_it_overlaps() -> None:
     placed = placement()
-    first, second = placed.spans
-    assert placed.spread(100, 9.0, 9.5) == []
-    assert placed.spread(100, 9.5, 10.25) == [(first, "indexer", 0.25)]
-    assert placed.spread(100, 10.5, 12.0) == [(first, "indexer", 0.5), (second, "indexer", 1.0)]
-    assert placed.spread(50, 12.5, 14.0) == [(second, "starter", 0.5)]
-    assert placed.spread(999, 10.0, 12.0) == []
+    first, second = placed.intervals
+    assert placed.divide(100, 9.0, 9.5) == []
+    assert placed.divide(100, 9.5, 10.25) == [(first, "indexer", 0.25)]
+    assert placed.divide(100, 10.5, 12.0) == [(first, "indexer", 0.5), (second, "indexer", 1.0)]
+    assert placed.divide(50, 12.5, 14.0) == [(second, "starter", 0.5)]
+    assert placed.divide(999, 10.0, 12.0) == []
 
 
 def test_intervals_without_pids_at_their_ticks_are_not_placed() -> None:
     placed = Placement.of([0, 1, 5], PIDS)
-    assert placed.spans == [Span(0, 1, 10.0, 11.0)]
+    assert placed.intervals == [Interval(0, 1, 10.0, 11.0)]
     assert placed.place(100, 12.0) is None
 
 
@@ -125,7 +125,7 @@ def test_a_recorded_script_is_read_into_samples_and_cpu_times_by_interval_and_pr
     profile = Profile(placement())
     handed: list[str] = []
     profile.read(SCRIPT.splitlines(keepends=True), handed.append)
-    first, second = profile.placement.spans
+    first, second = profile.placement.intervals
     assert "".join(handed) == (
         "0-1:indexer 100/101 10.200000: cpu-clock:u: \n"
         "\t    5601 taipe_core::search::run (/srv/taipe-server)\n"
@@ -156,7 +156,7 @@ def test_a_recorded_script_is_read_into_samples_and_cpu_times_by_interval_and_pr
 
 def test_collapsed_stacks_are_split_by_interval_and_rooted_at_their_process() -> None:
     profile = Profile(placement())
-    first, second = profile.placement.spans
+    first, second = profile.placement.intervals
     folded = profile.folded(
         [
             "0-1:indexer;main;<taipe_core[0123456789abcdef]::search::Search>::run 3\n",
@@ -341,9 +341,9 @@ def recorded_server(tmp_path: Path) -> tuple[Server, Path]:
 
 def removed(server: Server) -> None:
     """Kills the starter, while its pidfd is open, and the recorder."""
-    if server.starter is not None:
+    if server.starter_pidfd is not None:
         with contextlib.suppress(ProcessLookupError):
-            signal.pidfd_send_signal(server.starter, signal.SIGKILL)
+            signal.pidfd_send_signal(server.starter_pidfd, signal.SIGKILL)
         server.close()
     server.process.kill()
     server.process.wait(60)
@@ -357,15 +357,15 @@ def test_a_server_started_under_a_recorder_enters_its_cgroup_and_is_stopped_itse
     try:
         assert server.started()["fields"]["message"] == "starting"
         assert (cgroup / "cgroup.procs").read_text() == "0\n"
-        assert server.starter is not None
-        fdinfo = Path(f"/proc/self/fdinfo/{server.starter}").read_text()
+        assert server.starter_pidfd is not None
+        fdinfo = Path(f"/proc/self/fdinfo/{server.starter_pidfd}").read_text()
         pid = int(next(line for line in fdinfo.splitlines() if line.startswith("Pid:")).split()[1])
         status = Path(f"/proc/{pid}/status").read_text()
         assert f"PPid:\t{server.process.pid}\n" in status
         assert server.stop() == 7
     finally:
         removed(server)
-    assert server.starter is None
+    assert server.starter_pidfd is None
     said = [json.loads(line) for line in (tmp_path / "server.jsonl").read_text().splitlines()]
     assert [line["fields"]["message"] for line in said] == ["starting", "stopped"]
 
