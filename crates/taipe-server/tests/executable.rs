@@ -20,6 +20,10 @@ fn a_server_binary_its_user_cannot_read_stops_the_starter_saying_so() {
         .unwrap();
     assert!(!run.status.success());
     let stderr = String::from_utf8_lossy(&run.stderr);
+    if rustix::process::geteuid().is_root() {
+        assert!(!stderr.contains("must be readable"), "{stderr}");
+        return;
+    }
     assert_eq!(
         stderr.trim_end(),
         format!(
