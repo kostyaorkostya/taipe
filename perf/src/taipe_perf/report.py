@@ -1031,7 +1031,7 @@ class Validity:
                     "task": task,
                     "seconds": NumberClass.TIMING.of(seconds, "seconds"),
                     "collector_cores": NumberClass.RESOURCE.of(cores, "cores"),
-                    "busy_refusals": NumberClass.RESOURCE.of(busy, "requests"),
+                    "busy_refusals": NumberClass.TIMING.of(busy, "requests"),
                     "collector_set_the_pace": cores is not None
                     and cores >= self.COLLECTOR_PACE
                     and busy == 0,

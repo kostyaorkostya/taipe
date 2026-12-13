@@ -217,7 +217,7 @@ def test_a_complete_run_passes_its_checks_and_states_its_load_and_limits(
     [load] = validity["load"]
     assert load["task"] == "backfill"
     assert load["collector_cores"]["value"] == pytest.approx(0.95)
-    assert load["busy_refusals"]["value"] == 0
+    assert load["busy_refusals"] == {"value": 0, "unit": "requests", "class": "timing"}
     assert load["collector_set_the_pace"] is True
     limits = validity["limits"]
     assert limits["throttled_periods"]["value"] == 3
