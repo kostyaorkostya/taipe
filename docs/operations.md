@@ -177,6 +177,9 @@ issued again.
 `docs/taipe-server.service` is an example unit. Its main process is the
 starter.
 
+- The binary. The user the server runs as must be able to read the
+  server's executable, not only run it: the starter reads it for its
+  SHA-256, and stops at once, naming it, when it cannot.
 - Sockets. The starter takes its listening sockets by socket activation,
   named `ingest`, `query`, `admin`, `backup` and `metrics`
   (`LISTEN_FDNAMES`), or unnamed in that order, as systemfd passes them.
@@ -427,8 +430,7 @@ text or a query's terms. Keeping reports off the disk is the journal's
 configuration (`Storage=volatile`, or a `LogNamespace=` of its own).
 
 The starter reports `build` as it starts, with the SHA-256 of the
-server's executable and `starter.build_label`, and does not start if it
-cannot read its executable.
+server's executable and `starter.build_label`.
 
 Events an operator acts on:
 

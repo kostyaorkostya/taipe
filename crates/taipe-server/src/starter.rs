@@ -3,7 +3,7 @@
 
 use std::env;
 use std::fs::{self, File};
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Read, Write as _};
 use std::iter;
 use std::net::TcpListener;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -126,6 +126,11 @@ pub enum StartError {
     Resources(#[from] ResourcesError),
     #[error(transparent)]
     Storage(#[from] StorageError),
+    #[error(
+        "the server's executable {} must be readable by the user the server runs as: {error}",
+        .path.display()
+    )]
+    UnreadableExecutable { path: PathBuf, error: io::Error },
     #[error("cannot read the server's executable: {0}")]
     Executable(io::Error),
     #[error(transparent)]
@@ -143,6 +148,13 @@ pub fn run(
     random: Box<dyn Random>,
     clock: Box<dyn Clock>,
 ) -> ExitCode {
+    let executable = match Starter::open_executable() {
+        Ok(executable) => executable,
+        Err(error) => {
+            report_failure(Role::Starter.name(), "the server did not start", &error);
+            return ExitCode::FAILURE;
+        }
+    };
     if let Err(error) = forbid_core_dumps() {
         report_failure(Role::Starter.name(), "cannot forbid core dumps", &error);
         return ExitCode::FAILURE;
@@ -154,10 +166,9 @@ pub fn run(
             return ExitCode::FAILURE;
         }
     };
-    match activated
-        .map_err(StartError::from)
-        .and_then(|activated| Starter::new(path, signals, activated, mode, random, clock))
-    {
+    match activated.map_err(StartError::from).and_then(|activated| {
+        Starter::new(path, executable, signals, activated, mode, random, clock)
+    }) {
         Ok(starter) => starter.run(),
         Err(error) => {
             report_failure(Role::Starter.name(), "the server did not start", &error);
@@ -333,6 +344,7 @@ impl Lasting {
 impl Starter {
     fn new(
         path: &Path,
+        executable: File,
         signals: SignalFd,
         mut activated: Inherited,
         mode: Mode,
@@ -357,7 +369,7 @@ impl Starter {
             warn!(%error, "cannot keep the processes off transparent huge pages");
         }
         config.validate()?;
-        let sha256 = Self::report_build(&config.starter.build_label)?;
+        let sha256 = Self::report_build(executable, &config.starter.build_label)?;
         Self::check_mode(&config.data, mode)?;
         Trees::of(&config.data).create()?;
         if restore {
@@ -440,18 +452,31 @@ impl Starter {
         })
     }
 
-    /// Reports the SHA-256 of the server's executable and the operator's
-    /// `label` as `build`, and returns the SHA-256.
-    fn report_build(label: &str) -> Result<[u8; 32], StartError> {
-        let executable =
-            Self::digest(Path::new("/proc/self/exe")).map_err(StartError::Executable)?;
-        info!(sha256 = hex::encode(executable), label, "build");
-        Ok(executable)
+    /// Opens the server's executable, before anything else is set up: the
+    /// kernel makes a process whose user cannot read its executable
+    /// undumpable, and its `/proc/self` files root's, so forbidding core
+    /// dumps would fail first, with an error that names neither.
+    fn open_executable() -> Result<File, StartError> {
+        let executable = Path::new("/proc/self/exe");
+        match File::open(executable) {
+            Ok(file) => Ok(file),
+            Err(error) => Err(StartError::UnreadableExecutable {
+                path: fs::read_link(executable)?,
+                error,
+            }),
+        }
     }
 
-    /// Returns the SHA-256 of the file at `path`.
-    fn digest(path: &Path) -> io::Result<[u8; 32]> {
-        let mut file = File::open(path)?;
+    /// Reports the SHA-256 of the server's `executable` and the operator's
+    /// `label` as `build`, and returns the SHA-256.
+    fn report_build(executable: File, label: &str) -> Result<[u8; 32], StartError> {
+        let sha256 = Self::digest(executable).map_err(StartError::Executable)?;
+        info!(sha256 = hex::encode(sha256), label, "build");
+        Ok(sha256)
+    }
+
+    /// Returns the SHA-256 of what `file` reads.
+    fn digest(mut file: impl Read) -> io::Result<[u8; 32]> {
         let mut hasher = Sha256::new();
         let mut buffer = vec![0; 1 << 16];
         loop {
@@ -2197,19 +2222,17 @@ mod tests {
 
     #[test]
     fn a_files_digest_is_its_sha256() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join("executable");
-        fs::write(&path, b"abc").unwrap();
         assert_eq!(
-            hex::encode(Starter::digest(&path).unwrap()),
+            hex::encode(Starter::digest(&b"abc"[..]).unwrap()),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
-        fs::write(&path, vec![7; 200_000]).unwrap();
         assert_eq!(
-            Starter::digest(&path).unwrap(),
+            Starter::digest(&vec![7; 200_000][..]).unwrap(),
             <[u8; 32]>::from(Sha256::digest(vec![7; 200_000]))
         );
-        assert!(Starter::digest(&dir.path().join("missing")).is_err());
+        let dir = tempfile::TempDir::new().unwrap();
+        let unreadable = File::open(dir.path()).unwrap();
+        assert!(Starter::digest(unreadable).is_err());
         assert_eq!(ServerConfig::for_test("").starter.build_label, "");
     }
 
