@@ -1093,9 +1093,8 @@ class RunReport:
         ),
         (
             "Device bytes, and so write amplification and the whole run's bytes written, sum "
-            "every device in the server's cgroup's io.stat: a stacked device, such as dm, LVM, "
-            "dm-crypt or md, counts its bytes once for each layer, and swap-out of the server's "
-            "pages counts too."
+            "every device in the server's cgroup's io.stat: a stacked device may count its bytes "
+            "once for each layer, and swap-out and swap-in of the server's pages count too."
         ),
         "Device bytes written lag writeback, and leave out the filesystem's own journal.",
     )
