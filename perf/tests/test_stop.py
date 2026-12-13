@@ -1,6 +1,7 @@
 import json
 import os
 import signal
+import sys
 import tempfile
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -382,4 +383,76 @@ def test_a_completed_run_whose_server_reported_an_error_ends_invalid(
         "failed",
         "events at error level: server: it broke",
     )
+    assert not data_directories(scratch)
+
+
+WATCHING_BENCH = """\
+import json, os, select, sys
+
+if sys.argv[1] == "--help":
+    sys.exit(0)
+with open(os.environ["FAKE_SERVER_EVENTS"], "rb", buffering=0) as events:
+    poller = select.poll()
+    poller.register(events, select.POLLPRI)
+    with open(f"{os.environ['FAKE_FIFOS']}/bench.reached", "w") as reached:
+        reached.write(str(os.getpid()))
+    while b"populated 0" not in events.read():
+        poller.poll()
+        events.seek(0)
+with open(sys.argv[4], "a") as records:
+    records.write(json.dumps({"line": 1, "outcome": "failed"}) + "\\n")
+"""
+
+
+def watching_bench(path: Path) -> Path:
+    """Writes a stand-in for `taipe-bench` that tells a `Fifos` holding `bench` it has started,
+    then records a failed request once the cgroup whose `cgroup.events` `FAKE_SERVER_EVENTS`
+    names holds no process, as a driver would whose server is gone."""
+    path.write_text(f"#!{sys.executable}\n{WATCHING_BENCH}")
+    path.chmod(0o755)
+    return path
+
+
+@needs_cgroup
+def test_a_stop_at_once_during_the_tasks_kills_the_driver_before_the_server(
+    scratch: Path, cgroup: Path, hold: Callable[..., Fifos]
+) -> None:
+    fifos = hold("scrape", "bench")
+    run = given(scratch, cgroup)
+    query = {"id": 1, "terms": ["x"], "exclude": [], "order": "relevance", "limit": 20}
+    query |= {"tags": ["span"], "hits": 2, "candidates": 2}
+    (scratch / "queries.jsonl").write_text(json.dumps(query) + "\n")
+    run["scenario"].write_text(
+        f'[corpus]\npath = "corpus"\nqueries = "queries.jsonl"\n[run]\ndata = "{scratch}"\n'
+        '[[task]]\nname = "search"\nkind = "queries"\nstart = "run"\nduration = "1h"\n'
+        'arrival = "constant"\nrate = 1\nmix = { span = 1 }\nseed = 1\n'
+    )
+    run["bench"] = watching_bench(scratch / "taipe-bench")
+    said = Said()
+    try:
+        perf_harness = PerfHarness(
+            scratch,
+            run,
+            env={
+                "FAKE_FIFOS": str(fifos.directory),
+                "FAKE_SERVER_EVENTS": str(cgroup / Cgroup.SERVER / "cgroup.events"),
+            },
+            stderr=said.write,
+        )
+    finally:
+        os.close(said.write)
+    fifos.reached("scrape")
+    fifos.go("scrape")
+    fifos.reached("bench")
+    fifos.reached("scrape")
+    perf_harness.process.send_signal(signal.SIGINT)
+    said.wait_for(b"a second interrupt kills")
+    perf_harness.process.send_signal(signal.SIGINT)
+    fifos.go("scrape")
+    code, _ = perf_harness.finish()
+    told = said.rest().decode()
+    assert code == Exit.STOPPED, told
+    assert "stopped at once" in told
+    assert perf_harness.state()["at_once"] is True
+    assert not (perf_harness.run_dir / "requests.jsonl").exists()
     assert not data_directories(scratch)

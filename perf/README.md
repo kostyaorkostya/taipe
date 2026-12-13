@@ -325,7 +325,8 @@ complete, is stopped in order and ends invalid.
    SIGTERM, samples the data directory and its databases' tables once more,
    prints what its `data` takes on disk, and has `taipe-server status` read
    the data.
-8. Removes the cgroup's children, and the data directory unless kept.
+8. Removes the cgroup's children, killing what each still holds, the
+   driver's first and the server's last, and the data directory unless kept.
 9. With `--profile`, makes the profile, unless the run was stopped at once;
    if a tool fails, it says so, and the run ends as it would have.
 10. Writes the run's report, unless the run was stopped at once.
@@ -342,9 +343,11 @@ statement included, and the perf harness says when it took the first, and
 when a second stops the run at once. A second one from the server's start
 (step 4) until the disk use is measured, or two that came before the
 server's start, stop the run at once: the processes in the cgroup's children
-are killed, nothing more is measured, and the run ends `stopped_early` with
-`at_once`. It acts as soon as the work under way gets back from a system
-call or a SQLite statement, such as a `dbstat` scan in step 7. Two of the
+are killed, the driver's first and the server's last, so that a request the
+stop cut is left without a record rather than recorded as failed; nothing
+more is measured, and the run ends `stopped_early` with `at_once`. It acts
+as soon as the work under way gets back from a system call or a SQLite
+statement, such as a `dbstat` scan in step 7. Two of the
 same signal sent while the server (with `--profile`, `perf record` and the
 server under it) or the collector is being started, and its reports' reader
 with it, or the driver, or within the microseconds the perf harness takes to

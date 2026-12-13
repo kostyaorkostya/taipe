@@ -167,7 +167,7 @@ def test_a_failed_setup_removes_only_the_children_it_made(
     given: dict[str, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     checked = Cgroup.given(given["cgroup"])
-    (given["cgroup"] / Cgroup.DRIVER).mkdir()
+    (given["cgroup"] / Cgroup.SERVER).mkdir()
     monkeypatch.setattr(Cgroup, "given", staticmethod(lambda path: checked))
     run = Given(
         **{name: given[name] for name in ("scenario", "run_dir", "cgroup")},
@@ -178,8 +178,8 @@ def test_a_failed_setup_removes_only_the_children_it_made(
     )
     with pytest.raises(Unusable, match="cannot set up the cgroup"):
         Run.prepare(run, os.urandom)
-    assert sorted(path.name for path in given["cgroup"].iterdir() if path.is_dir()) == ["driver"]
-    assert not any((given["cgroup"] / Cgroup.DRIVER).iterdir())
+    assert sorted(path.name for path in given["cgroup"].iterdir() if path.is_dir()) == ["server"]
+    assert not any((given["cgroup"] / Cgroup.SERVER).iterdir())
     assert not given["run_dir"].exists()
 
 

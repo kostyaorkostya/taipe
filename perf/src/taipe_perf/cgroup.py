@@ -19,7 +19,7 @@ class Cgroup:
     SERVER = "server"
     COLLECTOR = "collector"
     DRIVER = "driver"
-    CHILDREN = (SERVER, COLLECTOR, DRIVER)
+    CHILDREN = (DRIVER, COLLECTOR, SERVER)
     DELEGATED = "user.delegate"
     KILL_WAIT = 10.0
     ENTER = 'echo 0 > "$1/cgroup.procs" && shift && exec "$@" > /dev/null'
@@ -131,7 +131,9 @@ class Cgroup:
             raise Unusable(f"cannot set up the cgroup {self.path}: {error}") from error
 
     def remove_children(self) -> None:
-        """Kills what the children hold and removes them and everything below them.
+        """Kills what the children hold, the driver's first and the server's last, and removes
+        them and everything below them. The driver never outlives the server, so that a request a
+        stop cuts is left without a record rather than recorded as failed.
 
         Raises `RunFailed` when a child does not empty in time.
         """
