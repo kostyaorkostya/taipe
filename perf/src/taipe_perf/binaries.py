@@ -1,8 +1,9 @@
 import hashlib
+import struct
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Self
+from typing import Any, BinaryIO, Self
 
 from taipe_perf.exit import Unusable
 
@@ -15,6 +16,9 @@ class Binary:
     sha256: str
 
     RUN_WAIT = 10.0
+    ELF = b"\x7fELF"
+    ELF_HEAD = 64
+    SYMTAB = 2
 
     @classmethod
     def given(cls, path: Path) -> Self:
@@ -34,6 +38,33 @@ class Binary:
         if done.returncode != 0:
             raise Unusable(f"{path} does not run: `--help` exited with {done.returncode}")
         return cls(path, sha256)
+
+    def has_symbols(self) -> bool:
+        """Tells whether the binary is an ELF file whose section headers list a symbol table,
+        which `strip` removes."""
+        with open(self.path, "rb") as file:
+            return self.lists_symbols(file)
+
+    @classmethod
+    def lists_symbols(cls, file: BinaryIO) -> bool:
+        """Tells whether `file`, read from its start, is an ELF file with a section of the type
+        `SHT_SYMTAB`."""
+        head = file.read(cls.ELF_HEAD)
+        if len(head) < cls.ELF_HEAD or head[:4] != cls.ELF or head[4] not in (1, 2):
+            return False
+        order = "<" if head[5] == 1 else ">"
+        if head[4] == 2:
+            (offset,) = struct.unpack_from(f"{order}Q", head, 0x28)
+            size, count = struct.unpack_from(f"{order}HH", head, 0x3A)
+        else:
+            (offset,) = struct.unpack_from(f"{order}I", head, 0x20)
+            size, count = struct.unpack_from(f"{order}HH", head, 0x2E)
+        file.seek(offset)
+        headers = file.read(size * count)
+        return any(
+            struct.unpack_from(f"{order}I", headers, index * size + 4)[0] == cls.SYMTAB
+            for index in range(count)
+        )
 
     def to_json(self) -> dict[str, Any]:
         return {"path": str(self.path), "sha256": self.sha256}

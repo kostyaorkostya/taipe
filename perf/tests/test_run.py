@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import signal
 import stat
 import subprocess
@@ -16,6 +17,7 @@ from support import Fifos, Harness, fake_collector, script
 from taipe_perf.cgroup import Cgroup
 from taipe_perf.exit import Exit
 from taipe_perf.machine import Mount
+from taipe_perf.profile import Recorder
 from taipe_perf.rundir import RunDirectory
 
 CGROUP = os.environ.get("TAIPE_PERF_CGROUP")
@@ -446,3 +448,37 @@ def test_an_interrupted_backfill_leaves_a_readable_run_directory(
     assert report["intervals"][-1]["partial"] is True
     assert report["run"]["at_marker"]["marker"] == "interrupt"
     assert not list(scratch.glob("taipe-perf-*"))
+
+
+def test_a_profiled_backfill_makes_flame_graphs_naming_the_servers_functions(
+    scratch: Path, cgroup: Path, corpus: Path
+) -> None:
+    if not all(shutil.which(tool) for tool in Recorder.TOOLS) or not Recorder.allowed()["perf"]:
+        pytest.skip("needs perf permitted to record, and inferno and c++filt, on PATH")
+    code, said, run_dir = run(
+        scratch, cgroup, corpus, "--profile", tasks=BACKFILL, stop='stop_after = "index"\n'
+    )
+    assert code == Exit.VALID, said
+    assert f"flame graphs in {run_dir / 'profile'}" in said
+    manifest = json.loads((run_dir / "manifest.json").read_text())
+    assert manifest["profiled"] is True
+    assert manifest["profile"]["symbols"] is True
+    assert manifest["environment"]["perf"] is True
+    [taken] = messages(run_dir, "running the processes in cgroups")
+    assert taken["fields"]["cgroup"] == str(cgroup.absolute() / Cgroup.SERVER)
+    pids = series(run_dir, "pids.jsonl")
+    assert all(record["processes"]["indexer"] for record in pids)
+    profile = json.loads((run_dir / "profile" / "profile.json").read_text())
+    graphs = [
+        process
+        for interval in profile["intervals"]
+        for process in interval["processes"].values()
+        if process["flamegraph"]
+    ]
+    assert graphs
+    folded = "".join((run_dir / process["folded"]).read_text() for process in graphs)
+    assert "taipe_" in folded
+    assert any("taipe_" in (run_dir / process["flamegraph"]).read_text() for process in graphs)
+    report = json.loads((run_dir / "report.json").read_text())
+    assert report["profile"]["made"] is True
+    assert all(interval["profile"] is not None for interval in report["intervals"])

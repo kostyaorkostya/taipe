@@ -1,3 +1,4 @@
+import dataclasses
 import hashlib
 import json
 import os
@@ -15,6 +16,7 @@ from taipe_perf.config import Places, ServerConfig
 from taipe_perf.corpus import Corpus
 from taipe_perf.exit import Interrupted, StoppedAtOnce, Unusable, UsageError
 from taipe_perf.machine import Machine, Mount
+from taipe_perf.profile import Recorder
 from taipe_perf.run import Run
 from taipe_perf.rundir import RunDirectory, State
 from taipe_perf.scenario import Scenario
@@ -192,6 +194,9 @@ def test_the_manifest_records_what_the_run_was_given_and_where_it_ran(tmp_path: 
         places=places,
         config=config,
         keep_data=False,
+        recorder=None,
+        environment={"perf": True, "hardware_counters": False},
+        symbols=None,
     )
     machine = Machine("x86_64", "Some CPU", 8, 1 << 34, "6.12.0")
     manifest = run.manifest(machine, Mount("/", "xfs", "/dev/vda3"))
@@ -237,10 +242,19 @@ def test_the_manifest_records_what_the_run_was_given_and_where_it_ran(tmp_path: 
         "corpus": run.corpus.to_json(),
         "query_set": None,
         "cgroup": "/sys/fs/cgroup/perf",
+        "environment": {"perf": True, "hardware_counters": False},
         "profiled": False,
+        "profile": None,
     }
     assert config["starter"]["cgroups"] == "require"
     assert config["resources"]["memory"] == 1 << 30
+    json.dumps(manifest)
+    recorded = dataclasses.replace(
+        run, recorder=Recorder("perf", "collapse", "graph", "demangle"), symbols=False
+    )
+    manifest = recorded.manifest(machine, Mount("/", "xfs", "/dev/vda3"))
+    assert manifest["profiled"] is True
+    assert manifest["profile"] == {"options": list(Recorder.OPTIONS), "symbols": False}
     json.dumps(manifest)
 
 

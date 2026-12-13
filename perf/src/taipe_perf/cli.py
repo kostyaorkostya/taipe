@@ -1,12 +1,14 @@
 import argparse
 import os
+import subprocess
 from pathlib import Path
 
 from taipe_perf.clock import SystemClock
 from taipe_perf.exit import Exit, Failure, Interrupted, UsageError
+from taipe_perf.profile import Profile, ProfileFailed, Recorder
 from taipe_perf.report import Check, RunReport
 from taipe_perf.run import Given, Run
-from taipe_perf.rundir import State
+from taipe_perf.rundir import RunDirectory, State
 
 
 def parser() -> argparse.ArgumentParser:
@@ -39,6 +41,16 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--keep-data", action="store_true", help="keep the data directory after the run"
     )
+    run.add_argument(
+        "--profile",
+        action="store_true",
+        help="record the server with perf, and make a flame graph of each process and interval",
+    )
+    run.add_argument(
+        "--allow-stripped",
+        action="store_true",
+        help="with --profile, profile a server binary without a symbol table",
+    )
     report = commands.add_parser(
         "report",
         help="report a run",
@@ -50,7 +62,10 @@ def parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = parser().parse_args(argv)
+    commands = parser()
+    args = commands.parse_args(argv)
+    if args.command == "run" and args.allow_stripped and not args.profile:
+        commands.error("--allow-stripped needs --profile")
     if args.command == "report":
         return reported(args.run_dir)
     with Interrupted.held():
@@ -62,6 +77,8 @@ def main(argv: list[str] | None = None) -> int:
             collector=args.collector,
             bench=args.bench,
             keep_data=args.keep_data,
+            profile=args.profile,
+            allow_stripped=args.allow_stripped,
         )
         return run(given)
 
@@ -90,6 +107,8 @@ def run(given: Given) -> int:
         prepared.run_dir.release()
     if failure:
         Run.say(str(failure))
+        if prepared.recorder:
+            profiled(prepared.run_dir.path, prepared.recorder)
         reported(prepared.run_dir.path)
         return failure.exit
     if ended.used is not None:
@@ -97,12 +116,25 @@ def run(given: Given) -> int:
     if ended.at_once:
         Run.say(f"stopped at once; `taipe-perf report {prepared.run_dir.path}` reports it")
         return Exit.STOPPED
+    if prepared.recorder:
+        profiled(prepared.run_dir.path, prepared.recorder)
     code = reported(prepared.run_dir.path)
     if ended.state is State.STOPPED_EARLY:
         Run.say("stopped early")
     elif code == Exit.VALID:
         Run.say(f"completed: {prepared.run_dir.path}")
     return code
+
+
+def profiled(path: Path, recorder: Recorder) -> None:
+    """Makes the profile of the recorded run at `path`, and says where it is, or why there is
+    none."""
+    try:
+        Profile.make(path, recorder)
+    except (Failure, ProfileFailed, OSError, subprocess.SubprocessError) as error:
+        Run.say(f"no profile was made: {error}")
+    else:
+        Run.say(f"flame graphs in {path / RunDirectory.PROFILE}")
 
 
 def reported(path: Path) -> int:

@@ -1,0 +1,412 @@
+import bisect
+import itertools
+import json
+import re
+import shutil
+import subprocess
+import tempfile
+from collections import defaultdict
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import IO, Any, Self
+
+from taipe_perf.exit import Unusable
+from taipe_perf.report import Intervals, Recorded
+from taipe_perf.rundir import RunDirectory
+
+type Record = dict[str, Any]
+
+
+@dataclass(frozen=True)
+class Recorder:
+    """The tools a recorded run is given, found on `PATH`: `perf`, which records the server;
+    `inferno`'s `inferno-collapse-perf` and `inferno-flamegraph`, which make its flame graphs; and
+    binutils' `c++filt`, which demangles the names of Rust's v0 mangling, which `perf` leaves as
+    they are.
+
+    `perf` samples user-space call stacks by frame pointers, on a clock of CPU time, with
+    context-switch events, its times on `CLOCK_MONOTONIC`, the clock the run's samples are
+    timed on. It neither collects build ids nor copies binaries into a cache: a profile is made
+    from the binaries the run was given, which stay where they are.
+    """
+
+    perf: str
+    collapse: str
+    flamegraph: str
+    demangle: str
+
+    EVENT = "cpu-clock:u"
+    FREQUENCY = 999
+    OPTIONS = (
+        "-q",
+        "-e",
+        EVENT,
+        "-F",
+        str(FREQUENCY),
+        "--call-graph",
+        "fp",
+        "--user-callchains",
+        "--switch-events",
+        "-k",
+        "CLOCK_MONOTONIC",
+        "--no-buildid",
+        "--no-buildid-cache",
+    )
+    TOOLS = ("perf", "inferno-collapse-perf", "inferno-flamegraph", "c++filt")
+    PROBE_WAIT = 30.0
+    SAID = 4096
+
+    @classmethod
+    def given(cls) -> Self:
+        """Finds the tools and checks that `perf` may record here as a recorded run does.
+
+        Raises `Unusable` naming a tool missing, or what `perf` said when it refused.
+        """
+        found = {name: shutil.which(name) for name in cls.TOOLS}
+        missing = [name for name, path in found.items() if path is None]
+        if missing:
+            raise Unusable(f"--profile needs {', '.join(missing)} on PATH")
+        perf, collapse, flamegraph, demangle = (p for p in found.values() if p is not None)
+        if (refused := cls.refused(perf)) is not None:
+            raise Unusable(f"--profile: perf may not record here: {refused}")
+        return cls(perf, collapse, flamegraph, demangle)
+
+    def command(self, recording: Path) -> list[str | Path]:
+        """Returns the command that records the command put after it into `recording`."""
+        return [self.perf, "record", *self.OPTIONS, "-o", recording, "--"]
+
+    @classmethod
+    def refused(cls, perf: str) -> str | None:
+        """Records `true` as a recorded run records the server, writing the recording nowhere,
+        and returns what `perf` said if it failed, or `None`."""
+        try:
+            done = subprocess.run(
+                [perf, "record", *cls.OPTIONS, "-o", "-", "--", "true"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                timeout=cls.PROBE_WAIT,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            return str(error)
+        if done.returncode == 0:
+            return None
+        said = done.stderr[: cls.SAID].decode(errors="replace").strip()
+        return said.splitlines()[0] if said else f"it exited with {done.returncode}"
+
+    @classmethod
+    def counts_hardware(cls, perf: str) -> bool:
+        """Tells whether `perf stat` counts CPU cycles of user space, a hardware counter."""
+        try:
+            done = subprocess.run(
+                [perf, "stat", "-x", ",", "-e", "cycles:u", "--", "true"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                timeout=cls.PROBE_WAIT,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        counted = done.stderr[: cls.SAID].decode(errors="replace").strip().splitlines()
+        return done.returncode == 0 and bool(counted) and counted[-1].split(",")[0].isdigit()
+
+    @classmethod
+    def allowed(cls) -> Record:
+        """Returns what the environment allows: `perf` recording as a recorded run does, and
+        hardware counters, `None` where there is no `perf` to tell."""
+        perf = shutil.which("perf")
+        if perf is None:
+            return {"perf": False, "hardware_counters": None}
+        return {"perf": cls.refused(perf) is None, "hardware_counters": cls.counts_hardware(perf)}
+
+
+@dataclass(frozen=True)
+class Span:
+    """An interval of the report, from the sample at the tick `start` to the one at `end`, on
+    the monotonic clock."""
+
+    start: int
+    end: int
+    begin: float
+    until: float
+
+    @property
+    def name(self) -> str:
+        return f"{self.start}-{self.end}"
+
+
+class Placement:
+    """Tells a sample of the recording, by its pid and time, to the interval and the process it
+    belongs to. A pid is the process of the cgroup it was last seen in, of those `pids.jsonl`
+    lists; an interval holds the times from its first sample up to, not including, its last."""
+
+    def __init__(self, spans: list[Span], processes: dict[int, str]) -> None:
+        self.spans = spans
+        self.begins = [span.begin for span in spans]
+        self.processes = processes
+
+    @classmethod
+    def of(cls, bounds: list[int], pids: list[Record]) -> Self:
+        """Returns the placement in the intervals between the ticks `bounds`, as the report
+        makes them, of the pids each line of `pids.jsonl` lists."""
+        times = {record["tick"]: record["monotonic"] for record in pids}
+        spans = [
+            Span(start, end, times[start], times[end])
+            for start, end in itertools.pairwise(bounds)
+            if start in times and end in times
+        ]
+        processes = {
+            pid: name
+            for record in sorted(pids, key=lambda record: record["tick"])
+            for name, held in record["processes"].items()
+            for pid in held
+        }
+        return cls(spans, processes)
+
+    def place(self, pid: int, time: float) -> tuple[Span, str] | None:
+        process = self.processes.get(pid)
+        index = bisect.bisect_right(self.begins, time) - 1
+        if process is None or index < 0 or time >= self.spans[index].until:
+            return None
+        return self.spans[index], process
+
+    def spread(self, pid: int, begin: float, until: float) -> list[tuple[Span, str, float]]:
+        """Returns the seconds of the time from `begin` to `until` of the process of `pid` that
+        fall in each interval."""
+        process = self.processes.get(pid)
+        if process is None:
+            return []
+        spread = []
+        for span in self.spans[max(bisect.bisect_right(self.begins, begin) - 1, 0) :]:
+            if span.begin >= until:
+                break
+            seconds = min(until, span.until) - max(begin, span.begin)
+            if seconds > 0:
+                spread.append((span, process, seconds))
+        return spread
+
+
+class Profile:
+    """What a recording says of each process in each interval: the samples of its call stacks,
+    and the time its threads were on and off CPU between their context switches, summed over its
+    threads. It reads `perf script` output, and hands each sample it places on, its command name
+    replaced by its interval and process, for `inferno-collapse-perf` to collapse."""
+
+    HEADER = re.compile(
+        r"^\s*(?P<comm>.*?)\s+(?P<pid>\d+)/(?P<tid>\d+)\s+(?P<time>\d+\.\d+):\s*(?P<rest>.*)$"
+    )
+    SWITCH = "PERF_RECORD_SWITCH"
+    DISAMBIGUATOR = re.compile(r"\[[0-9a-f]{16}\]")
+    FIELDS = "comm,pid,tid,time,event,ip,sym,dso"
+    JSON = "profile.json"
+    TOOL_WAIT = 600.0
+
+    def __init__(self, placement: Placement) -> None:
+        self.placement = placement
+        self.samples: dict[tuple[Span, str], int] = defaultdict(int)
+        self.on: dict[tuple[Span, str], float] = defaultdict(float)
+        self.off: dict[tuple[Span, str], float] = defaultdict(float)
+        self.unplaced = 0
+        self.last: dict[int, tuple[bool, float]] = {}
+
+    @staticmethod
+    def label(span: Span, process: str) -> str:
+        return f"{span.name}:{process}"
+
+    def read(self, lines: Iterable[str], out: Callable[[str], None]) -> None:
+        """Reads the lines of `perf script --show-switch-events`, and writes to `out` those of
+        each sample placed in an interval."""
+        placed = False
+        for line in lines:
+            if not line.strip():
+                if placed:
+                    out("\n")
+                placed = False
+                continue
+            header = self.HEADER.match(line)
+            if header is None:
+                if placed:
+                    out(line)
+                continue
+            pid, tid, time = int(header["pid"]), int(header["tid"]), float(header["time"])
+            rest = header["rest"]
+            if rest.startswith(self.SWITCH):
+                self.switch(pid, tid, time, rest.split()[1] == "IN")
+                continue
+            where = self.placement.place(pid, time)
+            placed = where is not None
+            if where is None:
+                self.unplaced += 1
+                continue
+            self.samples[where] += 1
+            out(f"{self.label(*where)} {pid}/{tid} {header['time']}: {rest}\n")
+
+    def switch(self, pid: int, tid: int, time: float, into: bool) -> None:
+        if (last := self.last.get(tid)) is not None:
+            was_on, since = last
+            times = self.on if was_on else self.off
+            for span, process, seconds in self.placement.spread(pid, since, time):
+                times[span, process] += seconds
+        self.last[tid] = (into, time)
+
+    def folded(self, collapsed: Iterable[str]) -> dict[tuple[Span, str], list[str]]:
+        """Returns the collapsed stacks of each interval and process, each rooted at the
+        process's name, from what `inferno-collapse-perf` made of the samples handed it, without
+        the crate disambiguators of demangled Rust names."""
+        spans = {span.name: span for span in self.placement.spans}
+        folded: dict[tuple[Span, str], list[str]] = defaultdict(list)
+        for line in collapsed:
+            span, _, stack = line.partition(":")
+            process = re.split("[; ]", stack, maxsplit=1)[0]
+            folded[spans[span], process].append(self.DISAMBIGUATOR.sub("", stack))
+        return folded
+
+    def to_json(self, files: dict[tuple[Span, str], dict[str, str]]) -> Record:
+        keys = set(self.samples) | set(self.on) | set(self.off)
+        return {
+            "unplaced": self.unplaced,
+            "intervals": [
+                {
+                    "from": span.start,
+                    "to": span.end,
+                    "processes": {
+                        process: {
+                            "samples": self.samples.get((span, process), 0),
+                            "on_cpu": self.on.get((span, process), 0.0),
+                            "off_cpu": self.off.get((span, process), 0.0),
+                            **files.get((span, process), {"folded": None, "flamegraph": None}),
+                        }
+                        for process in sorted(p for s, p in keys if s == span)
+                    },
+                }
+                for span in self.placement.spans
+            ],
+        }
+
+    @classmethod
+    def make(cls, path: Path, recorder: Recorder) -> None:
+        """Makes the profile of the recorded run in the run directory at `path`, in its
+        `profile` directory: the collapsed stacks and the flame graph of each process in each
+        interval, and `profile.json`.
+
+        Raises `ProfileFailed` with what a tool said when one fails.
+        """
+        recorded = Recorded.read(path)
+        placement = Placement.of(
+            Intervals(recorded).bounds(), Recorded.series(path / RunDirectory.PIDS) or []
+        )
+        profile = cls(placement)
+        directory = path / RunDirectory.PROFILE
+        directory.mkdir()
+        with tempfile.TemporaryFile("w+") as collapsed:
+            profile.collapse(path / RunDirectory.RECORDING, recorder, collapsed)
+            collapsed.seek(0)
+            folded = profile.folded(collapsed)
+        files = {}
+        for (span, process), stacks in sorted(folded.items(), key=lambda item: cls.label(*item[0])):
+            name = Path(RunDirectory.PROFILE, span.name, process)
+            (path / name.parent).mkdir(exist_ok=True)
+            stacks_file = path / name.with_suffix(".folded")
+            stacks_file.write_text("".join(stacks))
+            graph = name.with_suffix(".svg")
+            with open(path / graph, "wb") as out:
+                cls.ran(
+                    [
+                        recorder.flamegraph,
+                        "--deterministic",
+                        "--title",
+                        f"{process}, ticks {span.start} to {span.end}",
+                        stacks_file,
+                    ],
+                    out,
+                )
+            files[span, process] = {
+                "folded": str(name.with_suffix(".folded")),
+                "flamegraph": str(graph),
+            }
+        (directory / cls.JSON).write_text(json.dumps(profile.to_json(files), indent=2) + "\n")
+
+    def collapse(self, recording: Path, recorder: Recorder, collapsed: IO[str]) -> None:
+        """Reads `recording` through `perf script`, and has `inferno-collapse-perf` collapse the
+        samples placed and `c++filt` demangle their names into `collapsed`.
+
+        Raises `ProfileFailed` with what the first tool that failed said.
+        """
+        script_command = [
+            recorder.perf,
+            "script",
+            "-i",
+            recording,
+            "--show-switch-events",
+            "-F",
+            self.FIELDS,
+        ]
+        with tempfile.TemporaryFile() as said:
+            tools = {
+                "perf script": subprocess.Popen(
+                    script_command,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=said,
+                    encoding="utf-8",
+                    errors="replace",
+                    start_new_session=True,
+                ),
+                "inferno-collapse-perf": subprocess.Popen(
+                    [recorder.collapse, "-q"],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=said,
+                    encoding="utf-8",
+                    errors="replace",
+                    start_new_session=True,
+                ),
+            }
+            script, collapse = tools.values()
+            assert script.stdout and collapse.stdin and collapse.stdout
+            with collapse.stdout:
+                tools["c++filt"] = subprocess.Popen(
+                    [recorder.demangle],
+                    stdin=collapse.stdout,
+                    stdout=collapsed,
+                    stderr=said,
+                    start_new_session=True,
+                )
+            try:
+                with script.stdout, collapse.stdin:
+                    self.read(script.stdout, collapse.stdin.write)
+            finally:
+                codes = {name: tool.wait(self.TOOL_WAIT) for name, tool in tools.items()}
+            for name, code in codes.items():
+                if code != 0:
+                    said.seek(0)
+                    raise ProfileFailed(
+                        f"{name} exited with {code}: "
+                        + said.read(Recorder.SAID).decode(errors="replace").strip()
+                    )
+
+    @classmethod
+    def ran(cls, command: list[str | Path], out: IO[bytes]) -> None:
+        with tempfile.TemporaryFile() as said:
+            done = subprocess.run(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=out,
+                stderr=said,
+                timeout=cls.TOOL_WAIT,
+                check=False,
+                start_new_session=True,
+            )
+            if done.returncode != 0:
+                said.seek(0)
+                raise ProfileFailed(
+                    f"{Path(command[0]).name} exited with {done.returncode}: "
+                    + said.read(Recorder.SAID).decode(errors="replace").strip()
+                )
+
+
+class ProfileFailed(Exception):
+    """A tool failed as the profile of a recorded run was made."""

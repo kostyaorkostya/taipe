@@ -59,6 +59,9 @@ class Recorded:
     status: list[Record] | None
     plan: list[Record] | None
     requests: list[Record] | None
+    profile: Record | None
+
+    PROFILE = Path(RunDirectory.PROFILE, "profile.json")
 
     @classmethod
     def read(cls, path: Path) -> Self:
@@ -91,7 +94,16 @@ class Recorded:
             status=cls.series(path / RunDirectory.STATUS),
             plan=cls.series(path / RunDirectory.PLAN),
             requests=cls.series(path / RunDirectory.REQUESTS),
+            profile=cls.profiled(path / cls.PROFILE),
         )
+
+    @staticmethod
+    def profiled(path: Path) -> Record | None:
+        """Returns what the profile of a recorded run says, or `None` when none was made."""
+        try:
+            return json.loads(path.read_text())
+        except FileNotFoundError:
+            return None
 
     @staticmethod
     def series(path: Path) -> list[Record] | None:
@@ -457,7 +469,33 @@ class Intervals:
             "clients": clients,
             "server": self.server(start, end, seconds, within),
             "queries": queries,
+            "profile": self.profile(start, end),
             "pointers": self.pointers(processes) | {"query_tags": self.slowest(queries)},
+        }
+
+    def profile(self, start: int, end: int) -> Record | None:
+        """Returns, for each process the recording saw in the interval from `start` to `end`,
+        its samples, its threads' time on and off CPU between their context switches, and its
+        collapsed stacks and flame graph, or `None` without a profile."""
+        if self.recorded.profile is None:
+            return None
+        made = next(
+            (
+                interval["processes"]
+                for interval in self.recorded.profile["intervals"]
+                if (interval["from"], interval["to"]) == (start, end)
+            ),
+            {},
+        )
+        return {
+            name: {
+                "samples": NumberClass.RESOURCE.of(process["samples"], "samples"),
+                "on_cpu": NumberClass.RESOURCE.of(process["on_cpu"], "seconds"),
+                "off_cpu": NumberClass.TIMING.of(process["off_cpu"], "seconds"),
+                "folded": process["folded"],
+                "flamegraph": process["flamegraph"],
+            }
+            for name, process in made.items()
         }
 
     def queries(self, start: int, end: int) -> Record | None:
@@ -1089,12 +1127,28 @@ class RunReport:
             },
             "validity": Validity(recorded, intervals).of(),
             "intervals": intervals.all(),
+            "profile": cls.profile(recorded),
             "written": cls.written(recorded.samples),
             "disk": cls.disk(recorded.after_stop),
             "not_controlled": [
                 *cls.NOT_CONTROLLED,
                 *(cls.GENERATOR_GAPS if corpus["origin"]["kind"] == "synthetic" else ()),
             ],
+        }
+
+    @staticmethod
+    def profile(recorded: Recorded) -> Record | None:
+        """Returns whether the profile of a recorded run was made, and the samples of its
+        recording it could not place in an interval and a process, or `None` for a run not
+        recorded."""
+        if not recorded.manifest["profiled"]:
+            return None
+        made = recorded.profile
+        return {
+            "made": made is not None,
+            "unplaced_samples": NumberClass.RESOURCE.of(
+                made["unplaced"] if made else None, "samples"
+            ),
         }
 
     @staticmethod
@@ -1183,6 +1237,17 @@ class Show:
         return (
             f"{cls.number(written)} of device bytes from the first sample to the last, without "
             "the server's start and stop"
+        )
+
+    @classmethod
+    def profile(cls, profile: Record | None) -> str:
+        if profile is None:
+            return "not recorded"
+        if not profile["made"]:
+            return "recorded, but no profile was made"
+        return (
+            f"flame graphs of each process and interval under {RunDirectory.PROFILE}/; "
+            f"{cls.number(profile['unplaced_samples'])} samples placed in no interval or process"
         )
 
     @staticmethod
@@ -1300,6 +1365,7 @@ class Text:
         lines += [
             "",
             f"Run: {RunReport.ran(report)}",
+            f"Profile: {Show.profile(report['profile'])}",
             (
                 f"Corpus: {corpus['origin']}, sha256 {corpus['sha256']}, "
                 f"{Show.number(corpus['entries'])} entries in {Show.number(corpus['bytes'])}"
@@ -1399,6 +1465,13 @@ class Text:
                 f"{Show.number(queries['recorded'])} of them recorded; " + Show.timed(queries)
             )
             lines += [f"    {tag}: {Show.timed(timed)}" for tag, timed in queries["tags"].items()]
+        if (profile := interval["profile"]) is not None:
+            lines += [
+                f"  profile: {name}: {Show.number(process['samples'])} samples, on CPU "
+                f"{Show.number(process['on_cpu'])}, off CPU {Show.number(process['off_cpu'])}"
+                + (f", {process['flamegraph']}" if process["flamegraph"] else "")
+                for name, process in profile.items()
+            ] or ["  profile: no samples"]
         pointers = interval["pointers"]
         lines.append(
             f"  look at: the largest CPU share, {pointers['cpu_share'] or '-'}; the most stall, "
@@ -1448,6 +1521,8 @@ class Summary:
         ]
         lines += [""] + [f"- Limits: {line}" for line in Show.limits(validity["limits"])]
         lines.append(f"- Written: {Show.written(report['written'])}")
+        if report["profile"] is not None:
+            lines.append(f"- Profile: {Show.profile(report['profile'])}")
         if report["intervals"]:
             lines += [
                 "",

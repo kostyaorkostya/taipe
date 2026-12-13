@@ -12,6 +12,8 @@ import time
 from pathlib import Path
 from typing import ClassVar
 
+import pytest
+
 WITHIN = 240
 OUTPUT = 64 << 10
 STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
@@ -364,3 +366,39 @@ class Harness:
 
     def state(self) -> dict:
         return json.loads((self.run_dir / "state.json").read_text())
+
+
+FAKE_PERF = """\
+case "$1" in
+record) [ -z "$FAKE_PERF_REFUSES" ] && exit 0; printf '%s\\nmore\\n' "$FAKE_PERF_REFUSES" >&2; exit 255 ;;
+stat) echo "$FAKE_PERF_CYCLES,,cycles:u,1,100.00,," >&2 ;;
+script) [ -z "$FAKE_SCRIPT_FAILS" ] && exec /bin/cat "$FAKE_SCRIPT"; echo "$FAKE_SCRIPT_FAILS" >&2; exit 1 ;;
+esac
+"""
+
+FAKE_COLLAPSE = """\
+/bin/cat > "$FAKE_HANDED"
+printf '0-1:indexer;main;run 3\\n1-3:query-worker;search 2\\n1-3:indexer;write 1\\n'
+"""
+
+
+def fake_tools(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *names: str) -> Path:
+    """Puts fakes of the recorder's tools named on a `PATH` of their own: `perf` records when
+    `FAKE_PERF_REFUSES` is empty, says `FAKE_PERF_CYCLES` cycles, and prints `FAKE_SCRIPT` as its
+    script; the collapser keeps what it is handed in `FAKE_HANDED` and prints three stacks;
+    `c++filt` passes them on; the flame graph is its arguments and its input."""
+    bodies = {
+        "perf": FAKE_PERF,
+        "inferno-collapse-perf": FAKE_COLLAPSE,
+        "c++filt": "exec /bin/cat",
+        "inferno-flamegraph": 'echo "<svg $1 $2 $3>"; /bin/cat "$4"',
+    }
+    directory = tmp_path / "tools"
+    directory.mkdir()
+    for name in names or bodies:
+        script(directory / name, bodies[name])
+    monkeypatch.setenv("PATH", str(directory))
+    for name in ("FAKE_PERF_REFUSES", "FAKE_SCRIPT_FAILS"):
+        monkeypatch.setenv(name, "")
+    monkeypatch.setenv("FAKE_PERF_CYCLES", "1234")
+    return directory

@@ -10,8 +10,9 @@ repository's root.
 registers a topic and two identities, backfills the corpus through the
 collector, carries out a query plan through `taipe-bench drive`, records
 markers and samples until the run stops, stops the server, removes the data
-directory and writes the run's report. `report` writes the report of any run
-directory.
+directory and writes the run's report. With `--profile` it records the server
+with `perf` and makes a flame graph of each of its processes in each
+interval. `report` writes the report of any run directory.
 
 ## Commands
 
@@ -91,6 +92,29 @@ perf/.venv/bin/taipe-perf run perf/scenarios/smoke.toml \
 `--keep-data` keeps the data directory after the run; `taipe-server status
 --config perf/runs/smoke-1/server.toml` then reads it.
 
+Profile the same run with `--profile`:
+
+```sh
+perf/.venv/bin/taipe-perf run perf/scenarios/smoke.toml \
+  --run-dir perf/runs/smoke-profiled \
+  --cgroup /sys/fs/cgroup/perf \
+  --server target/profiling/taipe-server \
+  --collector target/profiling/taipe-collector \
+  --bench target/profiling/taipe-bench \
+  --profile
+```
+
+A profiled run needs `perf`, `inferno-collapse-perf` and `inferno-flamegraph`
+(`cargo install inferno`) and binutils' `c++filt` on `PATH`; the perf
+harness installs none of them. `perf` must be allowed to record the
+processes its user starts, which `kernel.perf_event_paranoid` up to 2
+allows; it records user space only. The server's binary must have a symbol
+table, which the `profiling` profile and `scripts/release-build.sh
+--keep-symbols` keep; `--allow-stripped` profiles one without, and its
+flame graphs then name addresses. A run without `--profile` needs none of
+this. A profiled run's numbers are not to be compared with an unprofiled
+run's.
+
 The larger scenario, `large.toml`, backfills a corpus of 200 MB and sends
 queries from once 50 MB are stored, so that they overlap ingest and
 indexing, for two minutes. Its corpus and query set are made as the smoke
@@ -136,8 +160,8 @@ TAIPE_PERF_CGROUP=/sys/fs/cgroup/perf TAIPE_PERF_BINARIES=$PWD/target/profiling 
 |---|---|
 | 0 | a completed valid run |
 | 1 | the perf harness failed |
-| 2 | a usage error: the command line or the scenario is wrong, its query plan is empty or its mix names a tag no query holds, the server refuses the configuration it renders, or the run directory exists; for `report`, a directory that holds no manifest or whose run is still running |
-| 3 | an environment the perf harness cannot use: a binary that does not run, a cgroup, a corpus or a query set it cannot use |
+| 2 | a usage error: the command line or the scenario is wrong, `--allow-stripped` is given without `--profile`, its query plan is empty or its mix names a tag no query holds, the server refuses the configuration it renders, or the run directory exists; for `report`, a directory that holds no manifest or whose run is still running |
+| 3 | an environment the perf harness cannot use: a binary that does not run, a cgroup, a corpus or a query set it cannot use; with `--profile`, a tool missing from `PATH`, `perf` not allowed to record, or a server binary without a symbol table and no `--allow-stripped` |
 | 4 | an invalid run: the server failed to start, register or stop, the collector or the driver failed, the run made no progress, or a check of its report failed |
 | 5 | a run stopped early by SIGINT, SIGTERM or SIGHUP, or, for `report`, one whose perf harness ended without stopping it |
 
@@ -242,10 +266,14 @@ complete, is stopped in order and ends invalid.
 
 ## A run
 
-1. Checks the scenario, that each binary runs (`--help`), that the cgroup
-   has the controllers and holds no process, the corpus's manifest and the
-   query set, and draws the query plan; then checks the places of the run
-   and data directories. It makes nothing if one fails.
+1. Checks the scenario, that each binary runs (`--help`), with `--profile`
+   that the tools are on `PATH`, that `perf` records a command as it will
+   record the server, and that the server's binary has a symbol table, then
+   that the cgroup has the controllers and holds no process, the corpus's
+   manifest and the query set, and draws the query plan; then checks the
+   places of the run and data directories. It makes nothing if one fails.
+   It also asks `perf`, where it finds it, whether it may record and count
+   CPU cycles, for the manifest.
 2. Makes the children `server`, `collector` and `driver` of the cgroup,
    with the `cpu`, `memory` and `io` controllers, and marks `server`
    delegated (`user.delegate`); a cgroup it cannot write is refused here.
@@ -256,7 +284,11 @@ complete, is stopped in order and ends invalid.
    `taipe-server status --config` read it, which checks it as the starter
    does. A failure in steps 2 and 3 removes what they made.
 4. Starts the server in `server`, on its rendered configuration. Its
-   starter makes its own cgroups inside.
+   starter makes its own cgroups inside. With `--profile`, `perf record`
+   starts it, through `sh`, which moves itself into `server` and then
+   becomes the starter, so that `perf` stays outside the server's cgroups;
+   the perf harness signals the starter itself to stop it, and `perf` exits
+   with the starter's status once it has.
 5. Creates the topic `perf`, and issues the identity `collector`, which
    writes it, and `driver`, which reads and searches it.
 6. Samples the run every second, starts and ends the tasks as their starts
@@ -268,7 +300,9 @@ complete, is stopped in order and ends invalid.
    prints what its `data` takes on disk, and has `taipe-server status` read
    the data.
 8. Removes the cgroup's children, and the data directory unless kept.
-9. Writes the run's report, unless the run was stopped at once.
+9. With `--profile`, makes the profile, unless the run was stopped at once;
+   if a tool fails, it says so, and the run ends as it would have.
+10. Writes the run's report, unless the run was stopped at once.
 
 The first SIGINT, SIGTERM or SIGHUP stops the run in order, unless it was
 ignored as the command started, as under `nohup`. One that arrives before
@@ -304,7 +338,7 @@ and the ones after that a second apart.
 
 | File | Holds |
 |---|---|
-| `manifest.json` | the scenario, the rendered configuration, what was rendered so that runs behave alike (`steadied`), each binary's path and SHA-256, the machine (architecture, CPU model, cores, memory, kernel), the data directory's path, filesystem and device, the corpus by the SHA-256 its manifest gives, the query set (`query_set`, or `null` without one) by its path and SHA-256 with each query's `id`, `tags`, `hits` and `limit` but not its terms, the cgroup, and whether the run was profiled |
+| `manifest.json` | the scenario, the rendered configuration, what was rendered so that runs behave alike (`steadied`), each binary's path and SHA-256, the machine (architecture, CPU model, cores, memory, kernel), the data directory's path, filesystem and device, the corpus by the SHA-256 its manifest gives, the query set (`query_set`, or `null` without one) by its path and SHA-256 with each query's `id`, `tags`, `hits` and `limit` but not its terms, the cgroup, what the environment allowed (`environment`: whether `perf` may record as a profiled run does, and whether it counts CPU cycles, a hardware counter, `null` without `perf`), whether the run was profiled (`profiled`), and for a profiled run `perf record`'s options and whether the server's binary had a symbol table (`profile`, else `null`) |
 | `plan.jsonl` | the query plan of the queries task, as the scenario section says, written before the run starts |
 | `requests.jsonl` | the record of each request of the plan that the driver finished, a line each, in the order they finished: the plan line's number (`line`) and fields, the times it was `sent`, its handshake done (`connected`, `null` on an open pooled connection) and `answered`, in seconds from the driver's start, its `outcome` (`answered`, a refusal's reason such as `busy`, `deadline` or `denied`, `turned_away`, `closed`, `ended` or `failed`), the `hits` its first page held and the `error` |
 | `server.toml` | the server's configuration |
@@ -314,6 +348,9 @@ and the ones after that a second apart.
 | `samples.jsonl` | a sample a line: `tick`, `time`, `wall`, the `tasks` running; in `server`, CPU time and throttling (`cpu.stat`), anonymous and kernel memory, file cache, current memory and peak memory, memory events and pressure stall totals of `server/server`, the cgroup the starter puts the server's limits on, and bytes read and written per device (`io.stat`) of `server`, the cgroup delegated to the server, which also holds the starter; in `processes`, for each cgroup below `server/server` and for the starter's, `server/supervisor`, which lies outside `server/server`, so outside the CPU and memory of the `server` record, CPU time, anonymous and kernel memory, memory events and pressure stall totals; the same in `clients` for the collector's and the driver's cgroups; and the size of each file of the data directory's trees `logs`, `indexes` and `control`. The peak is the peak since the last marker where that marker's `peak_reset` is true, else since the cgroup was made. `server`'s memory events count those of each process's own limit too. A last line, `after_stop`, has the sizes after the server stopped and in `tables` each database's tables and indexes by SQLite's `dbstat`: the pages of the database's file, without what its WAL holds, whose size is in the sizes beside them |
 | `metrics.jsonl` | a scrape of the metrics socket a line: `tick`, `time`, `wall`, `tasks`, and `metrics`, each metric's series as their labels and value, or `error` when the scrape failed |
 | `state.json` | `state`: `running`, `completed`, `stopped_early` or `failed`, with `error` for the last and `at_once` for a run stopped at once, and `marker`, the last marker recorded. The perf harness holds an `flock` on the run directory until it has written its last state: a run that says `running`, or has no `state.json`, while no perf harness holds that lock was cut off. |
+| `pids.jsonl` | with `--profile`, a line a sample: its `tick`, the `monotonic` clock's time, in seconds, that `perf` stamps its samples with too, and in `processes` the pids each of the server's cgroups held, as `samples.jsonl` names them, the starter included; every process has the command name `exe`, so a pid is told to a process by the cgroup it was last seen in |
+| `perf.data` | with `--profile`, the recording of the server: user-space call stacks by frame pointers at 999 samples a second of CPU time (`cpu-clock:u`), and context switches; `perf script -i perf.data` reads it while the binaries stay where they were |
+| `profile/` | with `--profile`, for each interval of the report, a directory named by its ticks, such as `2-62`, holding for each process with a sample its collapsed stacks (`indexer.folded`), rooted at the process's name, with Rust's names demangled and without their crates' disambiguators, and its flame graph (`indexer.svg`); and `profile.json`, which lists for each interval (`from` and `to` ticks) each process seen: its `samples`, its threads' time `on_cpu` and `off_cpu` from each context switch to the next, in seconds, and its `folded` and `flamegraph` files, or `null` without a sample; and the samples placed in no interval or process (`unplaced`): before the first sample, after the last, or of a pid no sample saw. `inferno-flamegraph profile/2-62/indexer.folded` makes a graph again, and `inferno-diff-folded` compares two |
 | `status.jsonl` | the `topic` records `taipe-server status` printed once the server stopped cleanly, each with the topic's id and name; its other records are left out, its `stream` records naming the corpus's paths |
 | `report.json`, `report.txt`, `summary.md` | the report |
 
@@ -325,8 +362,8 @@ corpus, the queries and the code (the entries the corpus gives, those
 stored and indexed at the end, entries skipped, the requests the plan
 holds and its own rate, and those whose hits differ from or pass what their
 queries predict); `resource` (CPU, memory, stalls, memory events,
-throttling, bytes written and read, sizes on disk); or `timing` (times,
-latencies, rates, what was ingested and indexed and the requests planned
+throttling, bytes written and read, sizes on disk, a profile's samples and
+time on CPU); or `timing` (times, time off CPU included, latencies, rates, what was ingested and indexed and the requests planned
 and recorded in an interval, since where a marker falls depends on the
 sampling, what came of requests, which depends on the load, and how many
 were answered before and after index complete). A tick or a
@@ -359,6 +396,9 @@ from the first sample or to the last where no marker is there. Of each:
   service time, from its sending to its answer, as the 50th, 90th and 99th
   percentiles by nearest rank and the highest, of those answered with a page
   and planned past the warm-up, overall and by each tag of their queries;
+- for a profiled run, for each process the recording saw in the interval:
+  its samples, its time on and off CPU, summed over its threads, and its
+  collapsed stacks and flame graph, from `profile/profile.json`;
 - where to look: the process with the largest share of the CPU, the one
   stalled longest, and the three query tags with the highest 99th
   percentile of latency.
@@ -367,6 +407,10 @@ A request's times count from the driver's start, which follows its task's
 start marker; a request is placed in an interval at the marker's time plus
 the time of its plan line, which is at or before the time it names, and its
 record with it.
+
+A profiled run's report also says whether its profile was made, and how many
+samples it placed in no interval or process; each report says whether the
+run was profiled.
 
 A run's last interval is partial unless the run completed. After the
 intervals come the device bytes the server wrote from the first sample to

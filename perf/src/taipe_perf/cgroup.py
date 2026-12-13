@@ -23,6 +23,8 @@ class Cgroup:
     DELEGATED = "user.delegate"
     KILL_WAIT = 10.0
     ENTER = 'echo 0 > "$1/cgroup.procs" && shift && exec "$@" > /dev/null'
+    TELL = 'echo 0 > "$1/cgroup.procs" && shift && echo $$ && exec "$@" > /dev/null'
+    PID_LINE = 32
 
     @classmethod
     def entering(cls, cgroup: Path, command: list[str | Path]) -> list[str | Path]:
@@ -61,24 +63,48 @@ class Cgroup:
         output until it execs the command with standard output on `/dev/null`, so that a stop
         signal, which only the main thread takes, is taken only once killing the cgroup kills
         the process."""
+        with Interrupted.spawning():
+            process = cls.spawn(cls.entering(cgroup, command))
+            assert process.stdout is not None
+            with process.stdout:
+                process.stdout.read()
+        return process
+
+    @classmethod
+    def start_under(
+        cls, cgroup: Path, command: list[str | Path], wrapper: list[str | Path]
+    ) -> tuple[subprocess.Popen[bytes], int | None]:
+        """Starts `command` in `cgroup` as `start` does, but as the child of `wrapper`, a command
+        that runs the command it is given after it, such as `perf record --`, and stays outside
+        `cgroup`. Returns the wrapper's process and a pidfd of the command's, once the command's
+        process is in `cgroup`, or `None` for one that ended first."""
+        with Interrupted.spawning():
+            process = cls.spawn([*wrapper, "/bin/sh", "-c", cls.TELL, "sh", cgroup, *command])
+            assert process.stdout is not None
+            with process.stdout:
+                told = process.stdout.readline(cls.PID_LINE)
+        if not told:
+            return process, None
+        try:
+            return process, os.pidfd_open(int(told))
+        except ProcessLookupError:
+            return process, None
+
+    @staticmethod
+    def spawn(command: list[str | Path]) -> subprocess.Popen[bytes]:
         environment = {
             name: value
             for name, value in os.environ.items()
             if not name.startswith("LISTEN_") and name != "JOURNAL_STREAM"
         }
-        with Interrupted.spawning():
-            process = subprocess.Popen(
-                cls.entering(cgroup, command),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                env=environment,
-                start_new_session=True,
-            )
-            assert process.stdout is not None
-            with process.stdout:
-                process.stdout.read()
-        return process
+        return subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=environment,
+            start_new_session=True,
+        )
 
     def child(self, name: str) -> Path:
         return self.path / name

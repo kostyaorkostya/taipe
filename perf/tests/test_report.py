@@ -13,7 +13,7 @@ from support import script
 from taipe_perf.cli import main
 from taipe_perf.exit import Exit, Interrupted, UsageError
 from taipe_perf.live import Live
-from taipe_perf.report import Recorded, RunReport
+from taipe_perf.report import Recorded, RunReport, Summary, Text
 from taipe_perf.server import Server
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -1008,3 +1008,86 @@ def test_status_that_printed_nothing_and_failed_is_not_kept(tmp_path: Path) -> N
     assert Server.topics(tmp_path / "missing", tmp_path / "server.toml") is None
     printed_none = script(tmp_path / "quiet", "exit 0")
     assert Server.topics(printed_none, tmp_path / "server.toml") == []
+
+
+def profiled(path: Path) -> Path:
+    manifest = json.loads((path / "manifest.json").read_text())
+    (path / "manifest.json").write_text(json.dumps(manifest | {"profiled": True}))
+    return path
+
+
+def test_a_profiled_run_reports_each_process_of_each_interval_from_its_profile(
+    tmp_path: Path,
+) -> None:
+    run = profiled(fixture(tmp_path, "complete"))
+    (run / "profile").mkdir()
+    indexer = {
+        "samples": 1500,
+        "on_cpu": 1.5,
+        "off_cpu": 4.5,
+        "folded": "profile/0-2/indexer.folded",
+        "flamegraph": "profile/0-2/indexer.svg",
+    }
+    starter = {
+        "samples": 0,
+        "on_cpu": 0.0,
+        "off_cpu": 2.0,
+        "folded": None,
+        "flamegraph": None,
+    }
+    (run / "profile" / "profile.json").write_text(
+        json.dumps(
+            {
+                "unplaced": 7,
+                "intervals": [
+                    {"from": 0, "to": 2, "processes": {"indexer": indexer, "starter": starter}},
+                    {"from": 2, "to": 3, "processes": {}},
+                ],
+            }
+        )
+    )
+    RunReport.write(run)
+    report = json.loads((run / "report.json").read_text())
+    assert report["run"]["profiled"] is True
+    assert report["profile"] == {
+        "made": True,
+        "unplaced_samples": {"value": 7, "unit": "samples", "class": "resource"},
+    }
+    first, second = report["intervals"]
+    assert first["profile"]["indexer"] == {
+        "samples": {"value": 1500, "unit": "samples", "class": "resource"},
+        "on_cpu": {"value": 1.5, "unit": "seconds", "class": "resource"},
+        "off_cpu": {"value": 4.5, "unit": "seconds", "class": "timing"},
+        "folded": "profile/0-2/indexer.folded",
+        "flamegraph": "profile/0-2/indexer.svg",
+    }
+    assert first["profile"]["starter"]["flamegraph"] is None
+    assert second["profile"] == {}
+    text = (run / "report.txt").read_text()
+    assert (
+        "Profile: flame graphs of each process and interval under profile/; 7 samples placed in "
+        "no interval or process\n"
+    ) in text
+    assert (
+        "  profile: indexer: 1500 samples, on CPU 1.500 s, off CPU 4.500 s, "
+        "profile/0-2/indexer.svg\n"
+        "  profile: starter: 0 samples, on CPU 0.000 s, off CPU 2.000 s\n"
+    ) in text
+    assert "  profile: no samples\n" in text
+    assert (
+        "- Profile: flame graphs of each process and interval under profile/"
+        in (run / "summary.md").read_text()
+    )
+
+
+def test_a_run_profiled_without_a_profile_made_says_so_and_one_not_profiled_has_none(
+    tmp_path: Path,
+) -> None:
+    report = report_of(profiled(fixture(tmp_path, "complete")))
+    assert report["profile"] == {"made": False, "unplaced_samples": None}
+    assert [interval["profile"] for interval in report["intervals"]] == [None, None]
+    assert "Profile: recorded, but no profile was made\n" in Text.render(report)
+    report = report_of(fixture(tmp_path, "stopped"))
+    assert report["profile"] is None
+    assert "Profile: not recorded\n" in Text.render(report)
+    assert "Profile" not in Summary.render(report)

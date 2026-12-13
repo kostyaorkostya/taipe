@@ -1,4 +1,6 @@
+import contextlib
 import json
+import os
 import queue
 import signal
 import subprocess
@@ -14,7 +16,10 @@ class Server:
     """A server started from its binary in a cgroup, its reports appended to a file as they come.
 
     The starter is started through `sh`, which moves itself into the cgroup and then becomes the
-    starter, so that the starter takes over a cgroup holding no other process.
+    starter, so that the starter takes over a cgroup holding no other process. A recorded server
+    is started under `perf record`, which stays outside the cgroup: `process` is then `perf`, and
+    `starter` a pidfd of the starter, which is signalled directly, since `perf` exits with the
+    starter's status once it ends.
     """
 
     START_WAIT = 60.0
@@ -22,9 +27,15 @@ class Server:
     COMMAND_WAIT = 90.0
 
     def __init__(
-        self, process: subprocess.Popen[bytes], binary: Path, admin: Path, reports: Path
+        self,
+        process: subprocess.Popen[bytes],
+        binary: Path,
+        admin: Path,
+        reports: Path,
+        starter: int | None = None,
     ) -> None:
         self.process = process
+        self.starter = starter
         self.binary = binary
         self.admin_socket = admin
         assert process.stderr is not None
@@ -35,11 +46,22 @@ class Server:
         )
 
     @classmethod
-    def start(cls, binary: Path, config: Path, cgroup: Path, admin: Path, reports: Path) -> Self:
-        """Starts the starter in `cgroup` on `config`, appending each line it writes on standard
-        error to `reports`, as JSON."""
-        process = Cgroup.start(cgroup, [binary, "run", "--config", config])
-        return cls(process, binary, admin, reports)
+    def start(
+        cls,
+        binary: Path,
+        config: Path,
+        cgroup: Path,
+        admin: Path,
+        reports: Path,
+        recorder: list[str | Path] | None = None,
+    ) -> Self:
+        """Starts the starter in `cgroup` on `config`, under `recorder` when given, appending
+        each line it writes on standard error to `reports`, as JSON."""
+        command: list[str | Path] = [binary, "run", "--config", config]
+        if recorder is None:
+            return cls(Cgroup.start(cgroup, command), binary, admin, reports)
+        process, starter = Cgroup.start_under(cgroup, command, recorder)
+        return cls(process, binary, admin, reports, starter)
 
     @classmethod
     def check(cls, binary: Path, config: Path) -> None:
@@ -119,10 +141,21 @@ class Server:
         """Stops the server as its operator would, by SIGTERM, and returns the starter's exit
         status, or raises `RunFailed` when it does not exit in time."""
         if self.process.poll() is None:
-            self.process.send_signal(signal.SIGTERM)
+            if self.starter is None:
+                self.process.send_signal(signal.SIGTERM)
+            else:
+                with contextlib.suppress(ProcessLookupError):
+                    signal.pidfd_send_signal(self.starter, signal.SIGTERM)
         try:
             code = self.process.wait(timeout=self.STOP_WAIT)
         except subprocess.TimeoutExpired:
             raise RunFailed("the server did not stop in time") from None
+        finally:
+            self.close()
         self.reports.pumping.join(self.STOP_WAIT)
         return code
+
+    def close(self) -> None:
+        if self.starter is not None:
+            os.close(self.starter)
+            self.starter = None

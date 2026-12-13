@@ -87,6 +87,11 @@ class Reading:
             reading["io"] = cls.io(io)
         return reading
 
+    @staticmethod
+    def pids(cgroup: Path) -> list[int]:
+        """Returns the pids of the processes `cgroup` holds, none for a cgroup gone."""
+        return [int(pid) for pid in (Reading.read(cgroup, "cgroup.procs") or "").split()]
+
     @classmethod
     def pressures(cls, cgroup: Path) -> dict[str, dict[str, int]]:
         return {
@@ -147,13 +152,23 @@ class Sampler:
     delegated to it, which gives only the bytes read and written; the starter's own is sampled as
     the process `starter`. The peak memory of the server is read through one descriptor of its
     `memory.peak`, which a write resets for that descriptor alone, so that a marker can reset it.
+
+    For a recorded server it also records, in `pids.jsonl`, the pids each of the server's
+    cgroups holds, with the monotonic time of the sample, so that a sample of the recording can
+    be told to a process and an interval.
     """
 
     SERVER = Path("server", "server")
     STARTER = Path("server", "supervisor")
 
     def __init__(
-        self, cgroup: Cgroup, data: Path, metrics: Path, run_dir: RunDirectory, clock: Clock
+        self,
+        cgroup: Cgroup,
+        data: Path,
+        metrics: Path,
+        run_dir: RunDirectory,
+        clock: Clock,
+        pids: bool = False,
     ) -> None:
         self.cgroup = cgroup
         self.data = DataDirectory(data)
@@ -161,6 +176,7 @@ class Sampler:
         self.clock = clock
         self.samples = run_dir.series(RunDirectory.SAMPLES)
         self.metrics = run_dir.series(RunDirectory.METRICS)
+        self.pids = run_dir.series(RunDirectory.PIDS) if pids else None
         self.peak: int | None = None
         self.resettable = False
 
@@ -168,11 +184,20 @@ class Sampler:
         """Samples the run and scrapes its metrics, and returns the counters of ingest and
         indexing the scrape read, or `None` when it read none."""
         server = self.cgroup.path / self.SERVER
-        processes = {"starter": Reading.process(self.cgroup.path / self.STARTER)}
+        cgroups = {"starter": self.cgroup.path / self.STARTER}
         with contextlib.suppress(FileNotFoundError):
             for child in sorted(server.iterdir()):
                 if child.is_dir():
-                    processes[child.name] = Reading.process(child)
+                    cgroups[child.name] = child
+        if self.pids:
+            self.pids.append(
+                {
+                    "tick": tick,
+                    "monotonic": self.clock.monotonic(),
+                    "processes": {name: Reading.pids(path) for name, path in cgroups.items()},
+                }
+            )
+        processes = {name: Reading.process(path) for name, path in cgroups.items()}
         record = {"tick": tick, "time": now, "wall": self.clock.wall(), "tasks": tasks}
         self.samples.append(
             record
@@ -236,5 +261,7 @@ class Sampler:
     def close(self) -> None:
         self.samples.close()
         self.metrics.close()
+        if self.pids:
+            self.pids.close()
         if self.peak is not None:
             os.close(self.peak)

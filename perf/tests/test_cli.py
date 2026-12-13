@@ -4,11 +4,12 @@ import signal
 from pathlib import Path
 
 import pytest
-from support import corpus, fake_cgroup, script
+from support import corpus, fake_cgroup, fake_tools, script
 
 from taipe_perf.cgroup import Cgroup
 from taipe_perf.cli import main
 from taipe_perf.exit import Exit, Interrupted, Unusable
+from taipe_perf.profile import Recorder
 from taipe_perf.run import Given, Run
 
 
@@ -233,3 +234,68 @@ def test_a_query_set_that_cannot_be_read_is_unusable(
     assert main(argv(given)) == Exit.UNUSABLE
     assert "cannot read the query set" in capsys.readouterr().err
     assert not given["run_dir"].exists()
+
+
+def test_allowing_a_stripped_server_without_profiling_is_a_usage_error(
+    given: dict[str, Path],
+) -> None:
+    with pytest.raises(SystemExit) as exited:
+        main([*argv(given), "--allow-stripped"])
+    assert exited.value.code == Exit.USAGE
+
+
+def test_profiling_a_server_without_symbols_is_refused_and_makes_nothing(
+    given: dict[str, Path],
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_tools(tmp_path, monkeypatch)
+    assert main([*argv(given), "--profile"]) == Exit.UNUSABLE
+    assert f"{given['server']} has no symbol table to profile with" in capsys.readouterr().err
+    assert not given["run_dir"].exists()
+    assert not list(given["scenario"].parent.glob("taipe-perf-*"))
+    assert not [path for path in given["cgroup"].iterdir() if path.is_dir()]
+
+
+def prepared(given: dict[str, Path], **profile: bool) -> dict:
+    """Prepares a run of `given` and returns its manifest."""
+    run = Run.prepare(
+        Given(
+            **{name: given[name] for name in ("scenario", "run_dir", "cgroup")},
+            server=given["server"],
+            collector=given["collector"],
+            bench=given["bench"],
+            keep_data=False,
+            **profile,
+        ),
+        os.urandom,
+    )
+    run.run_dir.release()
+    return json.loads((given["run_dir"] / "manifest.json").read_text())
+
+
+def test_a_server_without_symbols_is_profiled_when_allowed_and_the_run_is_marked(
+    given: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_tools(tmp_path, monkeypatch)
+    manifest = prepared(given, profile=True, allow_stripped=True)
+    assert manifest["profiled"] is True
+    assert manifest["profile"] == {"options": list(Recorder.OPTIONS), "symbols": False}
+    assert manifest["environment"] == {"perf": True, "hardware_counters": True}
+
+
+def test_a_missing_tool_fails_only_a_profiled_run(
+    given: dict[str, Path],
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_tools(tmp_path, monkeypatch, "inferno-collapse-perf", "inferno-flamegraph", "c++filt")
+    assert main([*argv(given), "--profile", "--allow-stripped"]) == Exit.UNUSABLE
+    assert "--profile needs perf on PATH" in capsys.readouterr().err
+    assert not given["run_dir"].exists()
+    manifest = prepared(given)
+    assert manifest["profiled"] is False
+    assert manifest["profile"] is None
+    assert manifest["environment"] == {"perf": False, "hardware_counters": None}

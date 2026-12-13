@@ -67,6 +67,9 @@ class RunDirectory:
     STATUS = "status.jsonl"
     PLAN = "plan.jsonl"
     REQUESTS = "requests.jsonl"
+    PIDS = "pids.jsonl"
+    RECORDING = "perf.data"
+    PROFILE = "profile"
 
     @classmethod
     def make(cls, path: Path) -> Self:

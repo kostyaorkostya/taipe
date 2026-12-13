@@ -26,6 +26,7 @@ from taipe_perf.exit import (
 from taipe_perf.live import Live
 from taipe_perf.machine import Machine, Mount
 from taipe_perf.plan import Planned, QueryPlan, QuerySet
+from taipe_perf.profile import Recorder
 from taipe_perf.rundir import RunDirectory, Series, State
 from taipe_perf.sample import Sampler
 from taipe_perf.scenario import Scenario
@@ -54,6 +55,8 @@ class Given:
     collector: Path
     bench: Path
     keep_data: bool
+    profile: bool = False
+    allow_stripped: bool = False
 
 
 @dataclass(frozen=True)
@@ -70,6 +73,9 @@ class Run:
     places: Places
     config: Table
     keep_data: bool
+    recorder: Recorder | None
+    environment: dict[str, Any]
+    symbols: bool | None
 
     TOPIC = "perf"
     COLLECTOR = "collector"
@@ -89,6 +95,17 @@ class Run:
         with Interrupted.waiting():
             scenario = Scenario.load(given.scenario)
             binaries = Binaries.given(given.server, given.collector, given.bench)
+            recorder = symbols = None
+            if given.profile:
+                recorder = Recorder.given()
+                symbols = binaries.server.has_symbols()
+                if not symbols and not given.allow_stripped:
+                    raise Unusable(
+                        f"{binaries.server.path} has no symbol table to profile with; "
+                        "--allow-stripped profiles it all the same, its flame graphs naming "
+                        "addresses"
+                    )
+            environment = Recorder.allowed()
             cgroup = Cgroup.given(given.cgroup)
             corpus = Corpus.open(scenario.corpus)
             query_set = QuerySet.load(scenario.queries) if scenario.queries else None
@@ -133,6 +150,9 @@ class Run:
             places=places,
             config=config,
             keep_data=given.keep_data,
+            recorder=recorder,
+            environment=environment,
+            symbols=symbols,
         )
         made_data = False
         try:
@@ -178,7 +198,13 @@ class Run:
             "corpus": self.corpus.to_json(),
             "query_set": self.query_set.to_json() if self.query_set else None,
             "cgroup": str(self.cgroup.path),
-            "profiled": False,
+            "environment": self.environment,
+            "profiled": self.recorder is not None,
+            "profile": (
+                {"options": list(Recorder.OPTIONS), "symbols": self.symbols}
+                if self.recorder
+                else None
+            ),
         }
 
     def carry_out(self, clock: Clock) -> Ended:
@@ -236,7 +262,14 @@ class Run:
             self.corpus,
             self.cgroup,
             self.run_dir,
-            Sampler(self.cgroup, self.places.data, self.places.metrics, self.run_dir, clock),
+            Sampler(
+                self.cgroup,
+                self.places.data,
+                self.places.metrics,
+                self.run_dir,
+                clock,
+                pids=self.recorder is not None,
+            ),
             self.binaries.collector.path,
             self.credential(self.COLLECTOR),
             self.binaries.bench.path,
@@ -253,6 +286,9 @@ class Run:
                     self.cgroup.child(Cgroup.SERVER),
                     self.places.admin,
                     self.run_dir.file(RunDirectory.SERVER_REPORTS),
+                    self.recorder.command(self.run_dir.file(RunDirectory.RECORDING))
+                    if self.recorder
+                    else None,
                 )
                 try:
                     with Interrupted.waiting():

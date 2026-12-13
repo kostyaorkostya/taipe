@@ -257,3 +257,47 @@ def test_the_servers_peak_memory_is_reset_through_the_descriptor_it_is_read_by(
     assert sampler.reset_peak() is True
     assert (root / "server" / "server" / "memory.peak").read_text().startswith("reset")
     sampler.close()
+
+
+class SteppingClock(FixedClock):
+    def __init__(self) -> None:
+        self.now = 100.0
+
+    def monotonic(self) -> float:
+        self.now += 0.5
+        return self.now
+
+
+def test_a_recorded_servers_sample_records_the_pids_of_each_of_its_cgroups(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "cgroup"
+    cgroup(root / "server" / "server", *SERVER_FILES)
+    (cgroup(root / "server" / "server" / "indexer") / "cgroup.procs").write_text("300\n301\n")
+    (cgroup(root / "server" / "server" / "metrics") / "cgroup.procs").write_text("")
+    (cgroup(root / "server" / "supervisor") / "cgroup.procs").write_text("200\n")
+    run_dir = RunDirectory.make(tmp_path / "run")
+    clock = SteppingClock()
+    sampler = Sampler(Cgroup(root), tmp_path / "data", tmp_path / "none.sock", run_dir, clock, True)
+    sampler.take(0, 0.0, [])
+    (root / "server" / "server" / "indexer" / "cgroup.procs").write_text("301\n")
+    sampler.take(1, 1.0, [])
+    sampler.close()
+    pids = [json.loads(line) for line in run_dir.file("pids.jsonl").read_text().splitlines()]
+    assert pids == [
+        {
+            "tick": 0,
+            "monotonic": 100.5,
+            "processes": {"starter": [200], "indexer": [300, 301], "metrics": []},
+        },
+        {
+            "tick": 1,
+            "monotonic": 101.0,
+            "processes": {"starter": [200], "indexer": [301], "metrics": []},
+        },
+    ]
+    unrecorded = RunDirectory.make(tmp_path / "unrecorded")
+    sampler = Sampler(Cgroup(root), tmp_path / "data", tmp_path / "none.sock", unrecorded, clock)
+    sampler.take(0, 0.0, [])
+    sampler.close()
+    assert not unrecorded.file("pids.jsonl").exists()
