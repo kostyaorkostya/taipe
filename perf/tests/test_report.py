@@ -1091,3 +1091,13 @@ def test_a_run_profiled_without_a_profile_made_says_so_and_one_not_profiled_has_
     assert report["profile"] is None
     assert "Profile: not recorded\n" in Text.render(report)
     assert "Profile" not in Summary.render(report)
+
+
+def test_a_profile_cut_short_is_reported_as_not_made(tmp_path: Path) -> None:
+    run = profiled(fixture(tmp_path, "complete"))
+    (run / "profile").mkdir()
+    (run / "profile" / "profile.json").write_text('{"unplaced": 7, "interv')
+    RunReport.write(run)
+    report = json.loads((run / "report.json").read_text())
+    assert report["profile"] == {"made": False, "unplaced_samples": None}
+    assert [interval["profile"] for interval in report["intervals"]] == [None, None]

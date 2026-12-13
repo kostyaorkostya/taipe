@@ -403,3 +403,22 @@ def test_a_server_without_symbols_has_its_frames_named_by_address(
     run = recorded_run(tmp_path / "run", symbols=False)
     Profile.make(run, Recorder(*(str(directory / name) for name in Recorder.TOOLS)))
     assert (tmp_path / "handed.args").read_text() == "-q --addrs\n"
+
+
+def test_a_profile_whose_write_fails_leaves_no_profile_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = fake_tools(tmp_path, monkeypatch)
+    (tmp_path / "script").write_text(SCRIPT)
+    monkeypatch.setenv("FAKE_SCRIPT", str(tmp_path / "script"))
+    monkeypatch.setenv("FAKE_HANDED", str(tmp_path / "handed"))
+    run = recorded_run(tmp_path / "run")
+
+    def full(fd: int) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(os, "fsync", full)
+    with pytest.raises(OSError, match="No space left"):
+        Profile.make(run, Recorder(*(str(directory / name) for name in Recorder.TOOLS)))
+    assert not (run / "profile" / "profile.json").exists()
+    assert (run / "profile" / "0-1" / "indexer.svg").exists()

@@ -61,8 +61,6 @@ class Recorded:
     requests: list[Record] | None
     profile: Record | None
 
-    PROFILE = Path(RunDirectory.PROFILE, "profile.json")
-
     @classmethod
     def read(cls, path: Path) -> Self:
         """Reads the run directory at `path`.
@@ -94,15 +92,16 @@ class Recorded:
             status=cls.series(path / RunDirectory.STATUS),
             plan=cls.series(path / RunDirectory.PLAN),
             requests=cls.series(path / RunDirectory.REQUESTS),
-            profile=cls.profiled(path / cls.PROFILE),
+            profile=cls.profiled(path / RunDirectory.PROFILE_JSON),
         )
 
     @staticmethod
     def profiled(path: Path) -> Record | None:
-        """Returns what the profile of a recorded run says, or `None` when none was made."""
+        """Returns what the profile of a recorded run says, or `None` when none was made or it
+        cannot be read."""
         try:
             return json.loads(path.read_text())
-        except FileNotFoundError:
+        except (OSError, ValueError):
             return None
 
     @staticmethod

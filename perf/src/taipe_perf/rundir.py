@@ -70,6 +70,7 @@ class RunDirectory:
     PIDS = "pids.jsonl"
     RECORDING = "perf.data"
     PROFILE = "profile"
+    PROFILE_JSON = "profile/profile.json"
 
     @classmethod
     def make(cls, path: Path) -> Self:
@@ -133,13 +134,18 @@ class RunDirectory:
 
     def write_json(self, name: str, value: Any) -> None:
         """Writes `value` to the file `name` whole or not at all, replacing what it held."""
-        partial = self.file(f".{name}.partial")
+        self.write_whole(self.file(name), value)
+
+    @staticmethod
+    def write_whole(path: Path, value: Any) -> None:
+        """Writes `value` as JSON to `path` whole or not at all, replacing what it held."""
+        partial = path.with_name(f".{path.name}.partial")
         with open(partial, "w") as out:
             json.dump(value, out, indent=2)
             out.write("\n")
             out.flush()
             os.fsync(out.fileno())
-        partial.replace(self.file(name))
+        partial.replace(path)
 
     def write_state(self, state: State, **details: Any) -> None:
         self.write_json(self.STATE, {"state": state.value, "marker": self.marker, **details})

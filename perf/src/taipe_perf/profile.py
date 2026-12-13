@@ -1,6 +1,5 @@
 import bisect
 import itertools
-import json
 import re
 import shutil
 import subprocess
@@ -201,7 +200,6 @@ class Profile:
     SWITCH = "PERF_RECORD_SWITCH"
     DISAMBIGUATOR = re.compile(r"(?<=\w)\[[0-9a-f]{1,16}\]")
     FIELDS = "comm,pid,tid,time,event,ip,sym,dso"
-    JSON = "profile.json"
     TOOL_WAIT = 600.0
 
     def __init__(self, placement: Placement) -> None:
@@ -332,7 +330,7 @@ class Profile:
                 "folded": str(name.with_suffix(".folded")),
                 "flamegraph": str(graph),
             }
-        (directory / cls.JSON).write_text(json.dumps(profile.to_json(files), indent=2) + "\n")
+        RunDirectory.write_whole(path / RunDirectory.PROFILE_JSON, profile.to_json(files))
 
     def collapse(
         self, recording: Path, recorder: Recorder, collapsed: IO[str], symbols: bool
