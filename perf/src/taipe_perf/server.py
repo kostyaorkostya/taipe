@@ -28,6 +28,7 @@ class Server:
     START_WAIT = 60.0
     STOP_WAIT = 60.0
     COMMAND_WAIT = 90.0
+    AGAIN = "asked again to stop, killing the processes"
 
     def __init__(
         self,
@@ -139,6 +140,12 @@ class Server:
             said = done.stderr.decode(errors="replace").strip()
             raise RunFailed(f"`admin {' '.join(args)}` failed: {said}")
         return json.loads(done.stdout)
+
+    def asked_again(self) -> bool:
+        """Tells whether the starter reported a second request to stop, in the reports read so
+        far: the perf harness asks once, so its own was the second, and the first another's."""
+        with open(self.reports.path, "rb") as reports:
+            return any(Reports.message(Reports.parse(line)) == self.AGAIN for line in reports)
 
     def exited(self) -> bool:
         """Tells whether the starter has exited: under `perf record`, by its pidfd, since `perf`

@@ -479,16 +479,16 @@ def watching_bench(path: Path) -> Path:
     return path
 
 
-def searching(scratch: Path, cgroup: Path) -> dict[str, Path]:
-    """Returns what a run is given whose one task sends queries from the run's start through
-    `watching_bench`, which watches the server's cgroup."""
+def searching(scratch: Path, cgroup: Path, tasks: str = "") -> dict[str, Path]:
+    """Returns what a run is given whose task `search`, beside `tasks`, sends queries from the
+    run's start through `watching_bench`, which watches the server's cgroup."""
     run = given(scratch, cgroup)
     query = {"id": 1, "terms": ["x"], "exclude": [], "order": "relevance", "limit": 20}
     query |= {"tags": ["span"], "hits": 2, "candidates": 2}
     (scratch / "queries.jsonl").write_text(json.dumps(query) + "\n")
     run["scenario"].write_text(
         f'[corpus]\npath = "corpus"\nqueries = "queries.jsonl"\n[run]\ndata = "{scratch}"\n'
-        '[[task]]\nname = "search"\nkind = "queries"\nstart = "run"\nduration = "1h"\n'
+        f'{tasks}[[task]]\nname = "search"\nkind = "queries"\nstart = "run"\nduration = "1h"\n'
         'arrival = "constant"\nrate = 1\nmix = { span = 1 }\nseed = 1\n'
     )
     run["bench"] = watching_bench(scratch / "taipe-bench")
@@ -582,3 +582,46 @@ def test_a_child_that_does_not_empty_in_time_leaves_the_others_killed_and_remove
     assert [name for name in Cgroup.CHILDREN if made.child(name).exists()] == [Cgroup.DRIVER]
     monkeypatch.undo()
     made.remove_children()
+
+
+@needs_cgroup
+def test_a_server_stopped_from_outside_while_the_collector_stops_fails_the_run(
+    scratch: Path, cgroup: Path, hold: Callable[..., Fifos]
+) -> None:
+    fifos = hold("bench", "unstop")
+    perf_harness = PerfHarness(
+        scratch,
+        searching(scratch, cgroup, BACKFILL),
+        env={
+            "FAKE_FIFOS": str(fifos.directory),
+            "FAKE_SERVER_EVENTS": str(cgroup / Cgroup.SERVER / "cgroup.events"),
+        },
+    )
+    fifos.reached("bench")
+    perf_harness.process.send_signal(signal.SIGINT)
+    fifos.reached("unstop")
+    [server] = (cgroup / Cgroup.SERVER / "cgroup.procs").read_text().split()
+    os.kill(int(server), signal.SIGTERM)
+    Cgroup.empty(cgroup / Cgroup.DRIVER, WITHIN)
+    fifos.go("unstop")
+    code, said = perf_harness.finish()
+    assert code == Exit.INVALID, said
+    state = perf_harness.state()
+    unasked = "the server stopped before the perf harness stopped it"
+    assert (state["state"], state["error"]) == ("failed", unasked)
+    assert series(perf_harness, "requests.jsonl") == [FAILED]
+
+
+@needs_cgroup
+def test_a_server_that_reports_a_second_request_to_stop_fails_the_run(
+    scratch: Path, cgroup: Path
+) -> None:
+    perf_harness = PerfHarness(scratch, given(scratch, cgroup), env={"FAKE_STOP_AGAIN": "1"})
+    code, said = perf_harness.finish()
+    assert code == Exit.INVALID, said
+    assert perf_harness.state() == {
+        "state": "failed",
+        "marker": None,
+        "error": "the server stopped before the perf harness stopped it",
+    }
+    assert {"text": "stopped cleanly"} in server_said(perf_harness)

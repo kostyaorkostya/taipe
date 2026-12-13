@@ -318,6 +318,8 @@ class Run:
                     except RunFailed as error:
                         failed(error)
                         raise failure from None
+                    if server.asked_again():
+                        failed(RunFailed(self.UNASKED))
                     used = None
                     if code == 0:
                         live.after_stop()

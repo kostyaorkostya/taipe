@@ -407,7 +407,9 @@ class Intervals:
     its end holds the interrupt or no marker, or the run failed; and any with a request planned
     in it that has no record. A marker is decided from its sample before anything at its tick is
     stopped. On a stop the perf harness makes, the driver is killed before the server, so a
-    request the stop cuts has no record; a server stopped otherwise fails the run.
+    request the stop cuts has no record. A server found exited before the perf harness stopped
+    it, or whose starter took the perf harness's one request to stop as its second, fails the
+    run; two requests the starter reads at once count as one.
     """
 
     SLOWEST = 3

@@ -165,6 +165,10 @@ elif command == "admin":
 elif command == "run":
     def stop(signum, frame):
         hold("stop")
+        if os.environ.get("FAKE_STOP_AGAIN"):
+            again = "asked again to stop, killing the processes"
+            report = {"role": "starter", "level": "WARN", "fields": {"message": again}}
+            print(json.dumps(report), file=sys.stderr, flush=True)
         print("stopped cleanly", file=sys.stderr, flush=True)
         sys.exit(int(os.environ.get("FAKE_STOP_EXIT", "0")))
 
@@ -202,7 +206,8 @@ def fake_server(path: Path) -> Path:
     status in `FAKE_ADMIN_EXIT`, and `status` with nothing. For `run` it reports `starting`, and
     then an error-level report with the message in `FAKE_ERROR` if set; it answers scrapes of its
     metrics socket with no metric, and exits on SIGTERM with the status in `FAKE_STOP_EXIT`, or
-    never for `never`. It holds at each step a `Fifos` names, and at `exit` exits 0 once let go,
+    never for `never`, having reported the starter's second request to stop if `FAKE_STOP_AGAIN`
+    is set. It holds at each step a `Fifos` names, and at `exit` exits 0 once let go,
     unasked."""
     path.write_text(f"#!{sys.executable}\n{FAKE_SERVER}")
     path.chmod(0o755)
@@ -229,6 +234,11 @@ if os.environ.get("FAKE_COLLECTOR_STOP") == "never":
     while True:
         signal.pause()
 signal.sigwait((signal.SIGTERM,))
+if fifos and os.path.exists(f"{fifos}/unstop.reached"):
+    go = os.open(f"{fifos}/unstop.go", os.O_RDWR)
+    with open(f"{fifos}/unstop.reached", "w") as reached:
+        reached.write(str(os.getpid()))
+    os.read(go, 1)
 print(json.dumps({"fields": {"message": "stopping"}}), file=sys.stderr, flush=True)
 sys.exit(int(os.environ.get("FAKE_COLLECTOR_STOP", "0")))
 """
@@ -238,7 +248,8 @@ def fake_collector(path: Path) -> Path:
     """Writes a stand-in for the collector: it answers `--help`, and otherwise reports
     `connected` and exits with the status in `FAKE_COLLECTOR_EXIT`, or sends nothing until
     SIGTERM, then reports `stopping` and exits with the status in `FAKE_COLLECTOR_STOP`, 0 by
-    default, or never stops for `never`. It takes SIGTERM as the collector does, from
+    default, or never stops for `never`; with a `Fifos` holding `unstop`, it holds there once
+    asked to stop. It takes SIGTERM as the collector does, from
     the mask it is started with, which must block it. With a `Fifos` holding `collect`, it tells
     it has started there, without holding."""
     path.write_text(f"#!{sys.executable}\n{FAKE_COLLECTOR}")
