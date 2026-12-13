@@ -363,10 +363,10 @@ more is measured, and the run ends `stopped_early` with `at_once`. A run
 whose failure was written by then (see `state.json` below) keeps its error,
 and is invalid. It acts as soon as the work under way gets back from a
 system call or a SQLite statement, such as a `dbstat` scan in step 7. Two of
-the same signal sent while the server (with `--profile`, `perf record` and the
-server under it) or the collector is being started, and its reports' reader
-with it, or the driver, or within the microseconds the perf harness takes to
-count a signal, are taken as one. Later signals are ignored.
+the same signal sent while the server (with `--profile`, `perf record` and
+the server under it) or the collector is being started, and its reports'
+reader with it, or the driver, or within the microseconds the perf harness
+takes to count a signal, are taken as one. Later signals are ignored.
 
 ## Run directory
 
@@ -435,11 +435,11 @@ from the first sample or to the last where no marker is there. Of each:
   by tree and file name, such as `logs/log.db`;
 - for the queries task: the lines of its plan planned in the interval, and
   how many of them the driver recorded, which is fewer where the run stopped
-  before their answers, and then the interval is partial; and the latency, from a request's planned time to
-  its answer, and the
-  service time, from its sending to its answer, as the 50th, 90th and 99th
-  percentiles by nearest rank and the highest, of those answered with a page
-  and planned past the warm-up, overall and by each tag of their queries;
+  before their answers, and then the interval is partial; and the latency,
+  from a request's planned time to its answer, and the service time, from
+  its sending to its answer, as the 50th, 90th and 99th percentiles by
+  nearest rank and the highest, of those answered with a page and planned
+  past the warm-up, overall and by each tag of their queries;
 - for a profiled run, for each process the recording saw in the interval:
   its samples, its time on and off CPU, summed over its threads, and its
   collapsed stacks and flame graph, from `profile/profile.json`;
@@ -464,11 +464,11 @@ with a request planned in it that the driver did not record, killed at the
 stop before it finished it. A run stopped at once or cut off after some of a
 sample's markers and before its interrupt has its last interval end at the
 last marker it recorded, and that interval is complete unless a request
-planned in it has no record. After the intervals come the device bytes the server wrote from the first sample to
-the last, which leave out its start and its stop; the sizes of each
-database once the server stopped, and of its tables in the database's
-file, without what its WAL holds, whose size is beside them; and what the
-numbers do not control.
+planned in it has no record. After the intervals come the device bytes the
+server wrote from the first sample to the last, which leave out its start
+and its stop; the sizes of each database once the server stopped, and of its
+tables in the database's file, without what its WAL holds, whose size is
+beside them; and what the numbers do not control.
 
 Device bytes, and so write amplification and the whole run's bytes
 written, sum every device in `server`'s `io.stat`: a stacked device may
