@@ -9,7 +9,7 @@ use tempfile::TempDir;
 
 #[test]
 fn a_server_binary_its_user_cannot_read_stops_the_starter_saying_so() {
-    let dir = TempDir::new().unwrap();
+    let dir = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let binary = dir.path().join("taipe-server");
     std::fs::copy(env!("CARGO_BIN_EXE_taipe-server"), &binary).unwrap();
     std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o111)).unwrap();
