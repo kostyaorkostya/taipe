@@ -14,7 +14,7 @@ from taipe_perf.collector import Collector
 from taipe_perf.corpus import Corpus
 from taipe_perf.exit import Interrupted, RunFailed
 from taipe_perf.live import Live
-from taipe_perf.rundir import RunDirectory
+from taipe_perf.rundir import RunDirectory, State
 from taipe_perf.scenario import Scenario
 from taipe_perf.tasks import Progress
 
@@ -468,3 +468,45 @@ def test_an_interrupt_kills_the_driver_and_keeps_what_it_recorded(
     assert driver.process.returncode == -signal.SIGKILL
     assert lines(run_dir.path / "requests.jsonl") == [{"line": 1}]
     run.close()
+
+
+class Failing:
+    """A task's process whose stop fails with `error`."""
+
+    def __init__(self, error: str) -> None:
+        self.error = error
+        self.stopped = False
+
+    def stop(self) -> None:
+        self.stopped = True
+        raise RunFailed(self.error)
+
+
+def test_tasks_that_both_fail_to_stop_fail_the_run_by_the_collectors_failure(
+    tmp_path: Path,
+) -> None:
+    run, _, _ = live(tmp_path, Sampler(Progress(0, 0, 0)), Clock())
+    collector, driver = Failing("the collector stopped with 3"), Failing("the driver exited with 4")
+    run.collector, run.driver = collector, driver  # type: ignore[assignment]
+    with pytest.raises(RunFailed, match="the collector stopped with 3"):
+        run.stop_tasks()
+    assert driver.stopped
+    assert (run.collector, run.driver) == (None, None)
+    run.close()
+
+
+def test_a_run_that_fails_twice_keeps_its_first_failure(tmp_path: Path) -> None:
+    run_dir = RunDirectory.make(tmp_path / "run")
+    run_dir.fail("the collector stopped with 3")
+    run_dir.fail("the driver exited with 4")
+    state = json.loads(run_dir.file(RunDirectory.STATE).read_text())
+    assert (state["state"], state["error"]) == ("running", "the collector stopped with 3")
+    run_dir.write_state(State.STOPPED_EARLY, at_once=True)
+    state = json.loads(run_dir.file(RunDirectory.STATE).read_text())
+    assert state == {
+        "state": "stopped_early",
+        "marker": None,
+        "error": "the collector stopped with 3",
+        "at_once": True,
+    }
+    run_dir.release()

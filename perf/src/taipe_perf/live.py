@@ -212,16 +212,26 @@ class Live:
         """Stops the tasks still running, as the run stops: the collector in order, the driver
         at once.
 
-        Raises `RunFailed` when one fails to stop, or the driver had failed.
+        Raises `RunFailed` when one fails to stop, or the driver had failed: the collector's
+        failure when both failed.
         """
+        failure: RunFailed | None = None
         try:
             if self.collector:
                 collector, self.collector = self.collector, None
-                collector.stop()
+                try:
+                    collector.stop()
+                except RunFailed as error:
+                    failure = error
         finally:
             if self.driver:
                 driver, self.driver = self.driver, None
-                driver.stop()
+                try:
+                    driver.stop()
+                except RunFailed as error:
+                    failure = failure or error
+        if failure:
+            raise failure
 
     def after_stop(self) -> None:
         self.sampler.after_stop(self.tick, self.now())
