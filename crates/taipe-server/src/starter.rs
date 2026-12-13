@@ -461,7 +461,7 @@ impl Starter {
         match File::open(executable) {
             Ok(file) => Ok(file),
             Err(error) => Err(StartError::UnreadableExecutable {
-                path: fs::read_link(executable)?,
+                path: fs::read_link(executable).unwrap_or_else(|_| executable.to_owned()),
                 error,
             }),
         }
