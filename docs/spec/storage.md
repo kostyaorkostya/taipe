@@ -160,8 +160,9 @@ exactly one writing process
 - A stream's append time ([log.md](log.md#streams-and-generations)) is
   the `appended` column of its head's row in `heads`, the row of its
   newest generation, which each store into the stream writes in its
-  transaction, with the time the ingest worker's wall clock reads. A row of an older generation keeps the time of the last
-  store into that generation.
+  transaction, with the time the ingest worker's wall clock reads. A row
+  of an older generation keeps the time of the last store into that
+  generation.
 - The log of a topic being archived records the LSN and topic chain at
   which its writer stopped, and the id of the operation it stopped for.
   While the log holds that record the writer stores nothing and trains no

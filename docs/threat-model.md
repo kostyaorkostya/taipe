@@ -392,22 +392,22 @@ a read-only mapping, with no descriptor for any page. Besides the pages
 it holds what every process is handed: the configuration, which names
 the server's paths and settings and holds no key, the incarnation id and
 the server's public key, and, handed to it alone, the SHA-256 of the
-server's executable ([spec/processes.md](spec/processes.md#starting-a-process)). It can serve
-any of these to every reader of the metrics socket, and anything as any
-process's metrics, the starter's included, and so make `status` print
-any state of any process; `status`, which runs as the server's user or as
-root, reads a bounded answer within a deadline
+server's executable
+([spec/processes.md](spec/processes.md#starting-a-process)). It can
+serve any of these to every reader of the metrics socket, and anything
+as any process's metrics, the starter's included, and so make `status`
+print any state of any process; `status`, which runs as the server's
+user or as root, reads a bounded answer within a deadline
 ([operations.md](operations.md#status)), so the metrics server cannot
 make it hold more than 4 MiB of its answer or wait more than 60 s. Its
-filter lets it open
-nothing and send or receive no descriptor, so it cannot reopen a page for
-writing, hand a page, its listener or any other descriptor to a peer of
-the metrics socket, nor reach a database, a log or a key, and it writes
-no page but its own; Landlock grants it no path but the journal's socket
-when it reports there, and it has no channel but its control channel, so
-it reaches no other process. What it serves ends with its restart, but
-for the counters of its own page and its exits, as for every process.
-The starter acts on nothing a page holds
+filter lets it open nothing and send or receive no descriptor, so it
+cannot reopen a page for writing, hand a page, its listener or any other
+descriptor to a peer of the metrics socket, nor reach a database, a log
+or a key, and it writes no page but its own; Landlock grants it no path
+but the journal's socket when it reports there, and it has no channel
+but its control channel, so it reaches no other process. What it serves
+ends with its restart, but for the counters of its own page and its
+exits, as for every process. The starter acts on nothing a page holds
 ([spec/processes.md](spec/processes.md#metrics-pages)).
 
 It can also make the metrics socket serve nothing past its own restarts,
