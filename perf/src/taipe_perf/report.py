@@ -146,6 +146,10 @@ class Recorded:
     def stopped(self) -> bool:
         return self.state["state"] in (State.STOPPED_EARLY, State.CUT_OFF)
 
+    def failed(self) -> bool:
+        """Tells whether the run failed: its state names an error, whatever state it ended in."""
+        return self.state.get("error") is not None
+
     def at_marker(self) -> Record | None:
         """Returns the marker the run stopped at: its interrupt, or else its last marker."""
         stops = [m for m in self.markers if m["marker"] == Marker.INTERRUPT] or self.markers
@@ -846,8 +850,8 @@ class Validity:
 
     def run(self) -> Record:
         state = self.recorded.state
-        if state["state"] == State.FAILED:
-            return self.check("run", Check.FAILED, f"the run failed: {state.get('error')}")
+        if self.recorded.failed():
+            return self.check("run", Check.FAILED, f"the run failed: {state['error']}")
         return self.check("run", Check.PASSED, f"the run ended {state['state'].replace('_', ' ')}")
 
     def topics(self) -> list[Record] | None:

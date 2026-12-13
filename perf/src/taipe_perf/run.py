@@ -278,6 +278,12 @@ class Run:
             self.say,
         )
         failure: Failure | None = None
+
+        def failed(error: Failure) -> None:
+            nonlocal failure
+            failure = failure or error
+            self.run_dir.fail(str(error))
+
         try:
             with Interrupted.killing():
                 server = Server.start(
@@ -298,30 +304,29 @@ class Run:
                 except Interrupted:
                     pass
                 except Failure as error:
-                    failure = error
+                    failed(error)
                 with Interrupted.stopping():
                     try:
                         live.stop_tasks()
                     except Failure as error:
-                        failure = failure or error
+                        failed(error)
                     try:
                         code = server.stop()
-                    except RunFailed:
-                        if failure:
-                            raise failure from None
-                        raise
+                    except RunFailed as error:
+                        failed(error)
+                        raise failure from None
                     used = None
                     if code == 0:
                         live.after_stop()
                         used = self.disk_use(self.places.data)
                         self.record_status()
+                    else:
+                        failed(RunFailed(f"the server stopped with {code}"))
                     stopped = Interrupted.stopped()
         finally:
             live.close()
         if failure:
             raise failure
-        if used is None:
-            raise RunFailed(f"the server stopped with {code}")
         return Ended(State.STOPPED_EARLY if stopped else State.COMPLETED, used)
 
     def record_status(self) -> None:

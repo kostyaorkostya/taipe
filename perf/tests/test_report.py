@@ -438,6 +438,27 @@ def test_a_run_stopped_at_once_says_so(tmp_path: Path) -> None:
     assert RunReport.exit(report) == Exit.STOPPED
 
 
+@pytest.mark.parametrize(
+    ("state", "ran"),
+    [
+        ({"state": "stopped_early", "at_once": True}, "stopped at once"),
+        ({"state": "running"}, "cut off"),
+    ],
+)
+def test_a_run_that_failed_fails_its_run_check_whatever_state_it_ended_in(
+    tmp_path: Path, state: dict[str, Any], ran: str
+) -> None:
+    run_dir = fixture(tmp_path, "complete")
+    error = "no progress toward index complete in 1 s"
+    (run_dir / "state.json").write_text(json.dumps(state | {"marker": None, "error": error}))
+    report = report_of(run_dir)
+    [run] = [c for c in report["validity"]["checks"] if c["name"] == "run"]
+    assert (run["status"], run["detail"]) == ("failed", f"the run failed: {error}")
+    assert report["validity"]["valid"] is False
+    assert RunReport.ran(report).startswith(ran)
+    assert RunReport.exit(report) == Exit.STOPPED
+
+
 def test_a_peak_not_reset_at_an_intervals_start_is_told_as_such(tmp_path: Path) -> None:
     run_dir = fixture(tmp_path, "complete")
     rewrite(

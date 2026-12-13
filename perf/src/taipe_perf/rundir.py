@@ -48,12 +48,14 @@ class RunDirectory:
 
     The perf harness holds a lock on it while the run goes on, which the kernel drops when the
     perf harness ends however it ends, so that a reader tells a run cut off from one running.
-    `marker` is the last marker recorded, which the state names.
+    `marker` is the last marker recorded, which the state names, and `error` the run's failure,
+    which every state written after it names.
     """
 
     path: Path
     held: int
     marker: dict[str, Any] | None = None
+    error: str | None = None
 
     MANIFEST = "manifest.json"
     STATE = "state.json"
@@ -148,7 +150,17 @@ class RunDirectory:
         partial.replace(path)
 
     def write_state(self, state: State, **details: Any) -> None:
-        self.write_json(self.STATE, {"state": state.value, "marker": self.marker, **details})
+        failed = {"error": self.error} if self.error else {}
+        self.write_json(
+            self.STATE, {"state": state.value, "marker": self.marker, **failed, **details}
+        )
+
+    def fail(self, error: str) -> None:
+        """Writes the state `running` naming `error` as the run's failure, so that the run is
+        invalid however it ends; a run that had failed before keeps its first failure."""
+        if self.error is None:
+            self.error = error
+            self.write_state(State.RUNNING)
 
     def series(self, name: str) -> Series:
         return Series(self.file(name))

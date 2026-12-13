@@ -386,6 +386,56 @@ def test_a_completed_run_whose_server_reported_an_error_ends_invalid(
     assert not data_directories(scratch)
 
 
+@needs_cgroup
+@pytest.mark.parametrize(
+    ("run", "env", "signals", "error"),
+    [
+        (
+            'no_progress = "1s"\n',
+            {},
+            {"stop": (signal.SIGINT, signal.SIGTERM)},
+            "no progress toward ingest complete in 1 s",
+        ),
+        (
+            "",
+            {"FAKE_COLLECTOR_STOP": "3"},
+            {"collect": (signal.SIGINT,), "stop": (signal.SIGTERM,)},
+            "the collector stopped with 3: stopping (see collector.jsonl)",
+        ),
+    ],
+)
+def test_a_run_that_failed_and_was_then_stopped_at_once_keeps_its_failure(
+    scratch: Path,
+    cgroup: Path,
+    hold: Callable[..., Fifos],
+    capfd: pytest.CaptureFixture[str],
+    run: str,
+    env: dict[str, str],
+    signals: dict[str, tuple[int, ...]],
+    error: str,
+) -> None:
+    fifos = hold(*signals)
+    perf_harness = PerfHarness(
+        scratch,
+        given(scratch, cgroup, BACKFILL, run),
+        env={"FAKE_FIFOS": str(fifos.directory), **env},
+    )
+    for step, sent in signals.items():
+        fifos.reached(step)
+        for signum in sent:
+            perf_harness.process.send_signal(signum)
+    code, said = perf_harness.finish()
+    assert code == Exit.STOPPED, said
+    assert "stopped at once" in said
+    state = perf_harness.state()
+    assert (state["state"], state["at_once"], state["error"]) == ("stopped_early", True, error)
+    assert main(["report", str(perf_harness.run_dir)]) == Exit.STOPPED
+    assert "invalid, failing run" in capfd.readouterr().err
+    report = json.loads((perf_harness.run_dir / "report.json").read_text())
+    [failed] = [c for c in report["validity"]["checks"] if c["name"] == "run"]
+    assert (failed["status"], failed["detail"]) == ("failed", f"the run failed: {error}")
+
+
 WATCHING_BENCH = """\
 import json, os, select, sys
 

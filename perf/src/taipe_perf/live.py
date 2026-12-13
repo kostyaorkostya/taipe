@@ -1,5 +1,6 @@
 from collections.abc import Callable
 from pathlib import Path
+from typing import NoReturn
 
 from taipe_perf.cgroup import Cgroup
 from taipe_perf.clock import Clock
@@ -83,23 +84,37 @@ class Live:
         while True:
             tick, now, progress = self.sample()
             if self.collector and (code := self.collector.exited()) is not None:
-                self.record(self.schedule.abandon(), tick, now)
-                raise RunFailed(
-                    f"the collector exited with {code} before ingest completed"
-                    + self.collector.said()
+                self.fail(
+                    RunFailed(
+                        f"the collector exited with {code} before ingest completed"
+                        + self.collector.said()
+                    ),
+                    self.schedule.abandon(),
+                    tick,
+                    now,
                 )
             finished = []
             if self.driver and (code := self.driver.exited()) is not None:
                 if code != 0:
-                    self.record(self.schedule.abandon(), tick, now)
-                    raise RunFailed(f"the driver exited with {code}{self.driver.said()}")
+                    self.fail(
+                        RunFailed(f"the driver exited with {code}{self.driver.said()}"),
+                        self.schedule.abandon(),
+                        tick,
+                        now,
+                    )
                 finished = [t.name for t in self.scenario.tasks if t.kind is Kind.QUERIES]
-            self.record(self.schedule.step(now, progress, finished), tick, now)
+            events = self.schedule.step(now, progress, finished)
             if self.schedule.stalled:
                 waited = "index" if Completion.INGEST in self.schedule.reached else "ingest"
-                raise RunFailed(
-                    f"no progress toward {waited} complete in {self.scenario.no_progress:g} s"
+                self.fail(
+                    RunFailed(
+                        f"no progress toward {waited} complete in {self.scenario.no_progress:g} s"
+                    ),
+                    events,
+                    tick,
+                    now,
                 )
+            self.record(events, tick, now)
             due = max(due + self.EVERY, self.clock.monotonic())
             try:
                 with Interrupted.waiting():
@@ -110,6 +125,13 @@ class Live:
                 tick, now, progress = self.sample()
                 self.record(self.schedule.interrupt(now, progress), tick, now)
                 raise
+
+    def fail(self, failure: RunFailed, events: list[Event], tick: int, now: float) -> NoReturn:
+        """Writes `failure` into the run's state, then records the events it leads to, and
+        raises it: a run stopped at once or cut off from then on stays failed."""
+        self.run_dir.fail(str(failure))
+        self.record(events, tick, now)
+        raise failure
 
     def sample(self) -> tuple[int, float, Progress | None]:
         """Samples the run at the next tick, and returns the tick, its time and the progress its

@@ -198,13 +198,32 @@ def test_a_backfill_is_marked_from_its_start_to_index_complete(tmp_path: Path) -
     run.close()
 
 
+def errors_at_markers(run: Live) -> list[tuple[str, str | None]]:
+    """Returns, filled in as the run records each marker, the marker and the error `state.json`
+    names just before the marker is appended."""
+    seen: list[tuple[str, str | None]] = []
+    append = run.markers.append
+
+    def appending(marker: dict) -> None:
+        state = run.run_dir.file(RunDirectory.STATE)
+        error = json.loads(state.read_text()).get("error") if state.exists() else None
+        seen.append((marker["marker"], error))
+        append(marker)
+
+    run.markers.append = appending  # type: ignore[method-assign]
+    return seen
+
+
 def test_a_run_that_makes_no_progress_ends_stalled_and_leaves_its_tasks_to_the_stop(
     tmp_path: Path,
 ) -> None:
     sampler = Sampler(Progress(0, 0, 0), None, Progress(0, 0, 0))
     run, run_dir, _ = live(tmp_path, sampler, Clock())
+    seen = errors_at_markers(run)
     with pytest.raises(RunFailed, match="no progress toward ingest complete in 3 s"):
         run.carry_out(STARTED, TOPIC)
+    stalled = "no progress toward ingest complete in 3 s"
+    assert seen == [("task-start", None), ("no-progress", stalled), ("task-end", stalled)]
     assert markers(run_dir.path) == [
         (0, "task-start", "backfill", 0, 0.0),
         (1, "no-progress", None, 3, 3.0),
@@ -234,8 +253,13 @@ def test_a_collector_that_exits_before_ingest_completes_fails_the_run(
     monkeypatch.setenv("FAKE_COLLECTOR_EXIT", "3")
     clock = Clock(meanwhile=lambda: run.collector and run.collector.process.wait(60))
     run, run_dir, _ = live(tmp_path, Sampler(Progress(0, 0, 0)), clock)
+    seen = errors_at_markers(run)
     with pytest.raises(RunFailed, match="the collector exited with 3 before ingest completed"):
         run.carry_out(STARTED, TOPIC)
+    assert seen[-1] == (
+        "task-end",
+        "the collector exited with 3 before ingest completed: connected (see collector.jsonl)",
+    )
     assert [m[1:3] for m in markers(run_dir.path)] == [
         ("task-start", "backfill"),
         ("task-end", "backfill"),
@@ -405,9 +429,11 @@ def test_a_driver_that_exits_with_a_failure_fails_the_run(
     made: list[Live] = []
     run, run_dir, _ = live(tmp_path, sampler, waits_for_the_driver(made), SEARCHED, SEARCH)
     made.append(run)
+    seen = errors_at_markers(run)
     with pytest.raises(RunFailed, match="the driver exited with 3: drive failed"):
         run.carry_out(STARTED, TOPIC)
     assert [m[1:3] for m in markers(run_dir.path)][-1] == ("task-end", "search")
+    assert seen[-1] == ("task-end", "the driver exited with 3: drive failed")
     run.close()
 
 
