@@ -191,7 +191,7 @@ TAIPE_PERF_CGROUP=/sys/fs/cgroup/perf TAIPE_PERF_BINARIES=$PWD/target/profiling 
 | 1 | the perf harness failed |
 | 2 | a usage error: the command line or the scenario is wrong, `--allow-stripped` is given without `--profile`, its query plan is empty or its mix names a tag no query holds, the server refuses the configuration it renders, or the run directory exists; for `report` and `compare`, a directory that holds no manifest or whose run is still running; for `compare`, runs it refuses |
 | 3 | an environment the perf harness cannot use: a binary that does not run, a cgroup, a corpus or a query set it cannot use; with `--profile`, a tool missing from `PATH`, `perf` not allowed to record, or a server binary without a symbol table and no `--allow-stripped` |
-| 4 | an invalid run: the server failed to start, register or stop, the collector or the driver failed, the run made no progress, or a check of its report failed |
+| 4 | an invalid run: the server failed to start, register or stop, or stopped before the perf harness stopped it, the collector or the driver failed, the run made no progress, or a check of its report failed |
 | 5 | a run stopped early by SIGINT, SIGTERM or SIGHUP, or, for `report`, one whose perf harness ended without stopping it |
 
 `report` exits with the status of the run it reports: 5 for a run stopped
@@ -334,7 +334,9 @@ complete, is stopped in order and ends invalid.
    by SIGKILL, which keeps the records it wrote, stops the server by
    SIGTERM, samples the data directory and its databases' tables once more,
    prints what its `data` takes on disk, and has `taipe-server status` read
-   the data.
+   the data. A server that has exited before it is stopped here fails the
+   run: something else stopped it, and the driver may have recorded the
+   requests that stop cut.
 8. Removes the cgroup's children, killing what each still holds, the
    driver's first and the server's last, and the data directory unless kept.
 9. With `--profile`, makes the profile, unless the run was stopped at once;

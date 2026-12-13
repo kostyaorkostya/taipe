@@ -139,6 +139,9 @@ class Server:
             raise RunFailed(f"`admin {' '.join(args)}` failed: {said}")
         return json.loads(done.stdout)
 
+    def exited(self) -> int | None:
+        return self.process.poll()
+
     def stop(self) -> int:
         """Stops the server as its operator would, by SIGTERM, and returns the starter's exit
         status, or raises `RunFailed` when it does not exit in time. A recorded server's starter

@@ -436,7 +436,21 @@ def test_a_run_that_failed_and_was_then_stopped_at_once_keeps_its_failure(
     assert (failed["status"], failed["detail"]) == ("failed", f"the run failed: {error}")
 
 
-WATCHING_BENCH = """\
+FAILED = {
+    "line": 1,
+    "at": 0.0,
+    "query": 1,
+    "connection": "fresh",
+    "sent": 0.0,
+    "connected": None,
+    "answered": None,
+    "outcome": "failed",
+    "hits": None,
+    "error": "connection refused",
+}
+WATCHING_BENCH = (
+    f"FAILED = {FAILED!r}\n"
+    + """\
 import json, os, select, sys
 
 if sys.argv[1] == "--help":
@@ -450,8 +464,9 @@ with open(os.environ["FAKE_SERVER_EVENTS"], "rb", buffering=0) as events:
         poller.poll()
         events.seek(0)
 with open(sys.argv[4], "a") as records:
-    records.write(json.dumps({"line": 1, "outcome": "failed"}) + "\\n")
+    records.write(json.dumps(FAILED) + "\\n")
 """
+)
 
 
 def watching_bench(path: Path) -> Path:
@@ -463,11 +478,9 @@ def watching_bench(path: Path) -> Path:
     return path
 
 
-@needs_cgroup
-def test_a_stop_at_once_during_the_tasks_kills_the_driver_before_the_server(
-    scratch: Path, cgroup: Path, hold: Callable[..., Fifos]
-) -> None:
-    fifos = hold("scrape", "bench")
+def searching(scratch: Path, cgroup: Path) -> dict[str, Path]:
+    """Returns what a run is given whose one task sends queries from the run's start through
+    `watching_bench`, which watches the server's cgroup."""
     run = given(scratch, cgroup)
     query = {"id": 1, "terms": ["x"], "exclude": [], "order": "relevance", "limit": 20}
     query |= {"tags": ["span"], "hits": 2, "candidates": 2}
@@ -478,6 +491,15 @@ def test_a_stop_at_once_during_the_tasks_kills_the_driver_before_the_server(
         'arrival = "constant"\nrate = 1\nmix = { span = 1 }\nseed = 1\n'
     )
     run["bench"] = watching_bench(scratch / "taipe-bench")
+    return run
+
+
+@needs_cgroup
+def test_a_stop_at_once_during_the_tasks_kills_the_driver_before_the_server(
+    scratch: Path, cgroup: Path, hold: Callable[..., Fifos]
+) -> None:
+    fifos = hold("scrape", "bench")
+    run = searching(scratch, cgroup)
     said = Said()
     try:
         perf_harness = PerfHarness(
@@ -506,3 +528,33 @@ def test_a_stop_at_once_during_the_tasks_kills_the_driver_before_the_server(
     assert perf_harness.state()["at_once"] is True
     assert not (perf_harness.run_dir / "requests.jsonl").exists()
     assert not data_directories(scratch)
+
+
+@needs_cgroup
+def test_a_server_that_stops_before_it_was_asked_to_fails_the_run_and_is_not_compared(
+    scratch: Path, cgroup: Path, hold: Callable[..., Fifos], capsys: pytest.CaptureFixture[str]
+) -> None:
+    fifos = hold("bench", "exit")
+    perf_harness = PerfHarness(
+        scratch,
+        searching(scratch, cgroup),
+        env={
+            "FAKE_FIFOS": str(fifos.directory),
+            "FAKE_SERVER_EVENTS": str(cgroup / Cgroup.SERVER / "cgroup.events"),
+        },
+    )
+    fifos.reached("bench")
+    fifos.reached("exit")
+    fifos.go("exit")
+    code, said = perf_harness.finish()
+    assert code == Exit.INVALID, said
+    state = perf_harness.state()
+    unasked = "the server stopped before the perf harness stopped it"
+    assert (state["state"], state["error"]) == ("failed", unasked)
+    assert series(perf_harness, "requests.jsonl") == [FAILED]
+    run_dir = str(perf_harness.run_dir)
+    capsys.readouterr()
+    assert main(["compare", run_dir, run_dir]) == Exit.USAGE
+    assert capsys.readouterr().err == (
+        f"taipe-perf: cannot compare: the run in {run_dir} is invalid, failing run, queries\n"
+    )

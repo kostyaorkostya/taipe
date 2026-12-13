@@ -83,6 +83,7 @@ class Run:
     KEY_BYTES = 32
     SOCKET_PATH_MAX = 107
     NAME_BYTES = 4
+    UNASKED = "the server stopped before the perf harness stopped it"
 
     @classmethod
     def prepare(cls, given: Given, random: Callable[[int], bytes]) -> Self:
@@ -310,6 +311,8 @@ class Run:
                         live.stop_tasks()
                     except Failure as error:
                         failed(error)
+                    if server.exited() is not None:
+                        failed(RunFailed(self.UNASKED))
                     try:
                         code = server.stop()
                     except RunFailed as error:

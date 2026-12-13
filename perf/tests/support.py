@@ -189,6 +189,9 @@ elif command == "run":
     if os.environ.get("FAKE_ERROR"):
         error = {"level": "ERROR", "fields": {"message": os.environ["FAKE_ERROR"]}}
         print(json.dumps(error), file=sys.stderr, flush=True)
+    if fifos and os.path.exists(f"{fifos}/exit.reached"):
+        hold("exit")
+        sys.exit(0)
     while True:
         signal.pause()
 """
@@ -199,7 +202,8 @@ def fake_server(path: Path) -> Path:
     status in `FAKE_ADMIN_EXIT`, and `status` with nothing. For `run` it reports `starting`, and
     then an error-level report with the message in `FAKE_ERROR` if set; it answers scrapes of its
     metrics socket with no metric, and exits on SIGTERM with the status in `FAKE_STOP_EXIT`, or
-    never for `never`. It holds at each step a `Fifos` names."""
+    never for `never`. It holds at each step a `Fifos` names, and at `exit` exits 0 once let go,
+    unasked."""
     path.write_text(f"#!{sys.executable}\n{FAKE_SERVER}")
     path.chmod(0o755)
     return path
