@@ -408,8 +408,9 @@ class Intervals:
     in it that has no record. A marker is decided from its sample before anything at its tick is
     stopped. On a stop the perf harness makes, the driver is killed before the server, so a
     request the stop cuts has no record. A run whose server the perf harness finds exited when
-    it comes to ask it to stop, or whose starter reports that request as a second one, fails:
-    another party also asked the server to stop. A run stopped from outside the perf harness
+    it comes to ask it to stop fails: the server exited before it was asked, on its own or asked
+    by another party. A run whose server's starter reports that request as a second one fails
+    too: another party also asked the server to stop. A run stopped from outside the perf harness
     otherwise, as by a systemd scope's stop, a session's end or a shutdown, may end valid with
     an interval holding requests that stop cut.
     """

@@ -311,13 +311,19 @@ class Run:
                         live.stop_tasks()
                     except Failure as error:
                         failed(error)
-                    if server.exited():
-                        failed(RunFailed(self.UNASKED))
+                    exited = server.exited()
                     try:
                         code = server.stop()
                     except RunFailed as error:
                         failed(error)
                         raise failure from None
+                    if exited:
+                        failed(
+                            RunFailed(
+                                "the server exited before the perf harness asked it to stop, "
+                                f"with {code}"
+                            )
+                        )
                     if server.asked_again():
                         failed(RunFailed(self.UNASKED))
                     used = None

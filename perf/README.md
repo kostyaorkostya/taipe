@@ -195,7 +195,7 @@ TAIPE_PERF_CGROUP=/sys/fs/cgroup/perf TAIPE_PERF_BINARIES=$PWD/target/profiling 
 | 1 | the perf harness failed |
 | 2 | a usage error: the command line or the scenario is wrong, `--allow-stripped` is given without `--profile`, its query plan is empty or its mix names a tag no query holds, the server refuses the configuration it renders, or the run directory exists; for `report` and `compare`, a directory that holds no manifest or whose run is still running; for `compare`, runs it refuses |
 | 3 | an environment the perf harness cannot use: a binary that does not run, a cgroup, a corpus or a query set it cannot use; with `--profile`, a tool missing from `PATH`, `perf` not allowed to record, or a server binary without a symbol table and no `--allow-stripped` |
-| 4 | an invalid run: the server failed to start, register or stop, or another party also asked it to stop (it was found exited when the perf harness came to ask it, or its starter reported that request as a second one), the collector or the driver failed, the run made no progress, or a check of its report failed |
+| 4 | an invalid run: the server failed to start, register or stop, exited before the perf harness asked it to stop (it was found exited when the perf harness came to ask it), or its starter reported that request as a second one (another party also asked it to stop), the collector or the driver failed, the run made no progress, or a check of its report failed |
 | 5 | a run stopped early by SIGINT, SIGTERM or SIGHUP, or, for `report`, one whose perf harness ended without stopping it |
 
 `report` exits with the status of the run it reports: 5 for a run stopped
@@ -339,12 +339,14 @@ complete, is stopped in order and ends invalid.
    SIGTERM, samples the data directory and its databases' tables once more,
    prints what its `data` takes on disk, and has `taipe-server status` read
    the data. The perf harness asks the server to stop once. A server found
-   exited when the perf harness comes to ask it, or whose starter reports
-   that request as a second one ("asked again to stop"), fails the run:
-   another party also asked the server to stop, and the driver may have
-   recorded the requests that stop cut. A run stopped from outside the perf
-   harness otherwise, as by a systemd scope's stop, a session's end or a
-   shutdown, may end valid with those requests recorded.
+   exited when the perf harness comes to ask it fails the run, with its
+   exit status: it exited before the perf harness asked it to stop, on its
+   own or asked by another party. A server whose starter reports that
+   request as a second one ("asked again to stop") fails the run too:
+   another party also asked it to stop. In both cases the driver may have
+   recorded the requests the server's stop cut. A run stopped from outside
+   the perf harness otherwise, as by a systemd scope's stop, a session's end
+   or a shutdown, may end valid with those requests recorded.
 8. Removes the cgroup's children, killing what each still holds, the
    driver's first and the server's last, and the data directory unless kept.
 9. With `--profile`, makes the profile, unless the run was stopped at once;

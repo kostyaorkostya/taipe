@@ -554,6 +554,7 @@ def test_a_server_that_stops_before_it_was_asked_to_fails_the_run_and_is_not_com
         env={
             "FAKE_FIFOS": str(fifos.directory),
             "FAKE_SERVER_EVENTS": str(cgroup / Cgroup.SERVER / "cgroup.events"),
+            "FAKE_EXIT": "3",
         },
     )
     fifos.reached("bench")
@@ -562,8 +563,8 @@ def test_a_server_that_stops_before_it_was_asked_to_fails_the_run_and_is_not_com
     code, said = perf_harness.finish()
     assert code == Exit.INVALID, said
     state = perf_harness.state()
-    unasked = "another party also asked the server to stop"
-    assert (state["state"], state["error"]) == ("failed", unasked)
+    exited = "the server exited before the perf harness asked it to stop, with 3"
+    assert (state["state"], state["error"]) == ("failed", exited)
     assert series(perf_harness, "requests.jsonl") == [FAILED]
     run_dir = str(perf_harness.run_dir)
     capsys.readouterr()
@@ -620,8 +621,8 @@ def test_a_server_stopped_from_outside_while_the_collector_stops_fails_the_run(
     code, said = perf_harness.finish()
     assert code == Exit.INVALID, said
     state = perf_harness.state()
-    unasked = "another party also asked the server to stop"
-    assert (state["state"], state["error"]) == ("failed", unasked)
+    exited = "the server exited before the perf harness asked it to stop, with 0"
+    assert (state["state"], state["error"]) == ("failed", exited)
     assert series(perf_harness, "requests.jsonl") == [FAILED]
 
 
