@@ -179,7 +179,7 @@ starter.
 
 - The binary. The user the server runs as must be able to read the
   server's executable, not only run it: the starter reads it for its
-  SHA-256, and stops at once, naming it, when it cannot.
+  SHA-256, and stops at once, naming it, when it cannot open it.
 - Sockets. The starter takes its listening sockets by socket activation,
   named `ingest`, `query`, `admin`, `backup` and `metrics`
   (`LISTEN_FDNAMES`), or unnamed in that order, as systemfd passes them.
