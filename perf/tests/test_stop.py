@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from support import (
     Fifos,
-    Harness,
+    PerfHarness,
     Said,
     blocks_the_stop_signals,
     corpus,
@@ -35,7 +35,7 @@ needs_cgroup = pytest.mark.skipif(
 def scratch() -> Iterator[Path]:
     with tempfile.TemporaryDirectory(prefix="taipe-perf-test-") as path:
         yield Path(path)
-        Harness.kill_all()
+        PerfHarness.kill_all()
 
 
 BACKFILL = '[[task]]\nname = "backfill"\nkind = "collector"\nstart = "run"\n'
@@ -64,7 +64,7 @@ def hold(scratch: Path) -> Iterator[Callable[..., Fifos]]:
         return made[-1]
 
     yield fifos
-    Harness.kill_all()
+    PerfHarness.kill_all()
     for each in made:
         each.close()
 
@@ -79,8 +79,8 @@ def cgroup() -> Iterator[Path]:
     assert not left, f"the run left {left} in its cgroup"
 
 
-def server_said(harness: Harness) -> list[dict]:
-    lines = (harness.run_dir / "server.jsonl").read_bytes()[: 1 << 20].splitlines()
+def server_said(perf_harness: PerfHarness) -> list[dict]:
+    lines = (perf_harness.run_dir / "server.jsonl").read_bytes()[: 1 << 20].splitlines()
     return [json.loads(line) for line in lines]
 
 
@@ -92,17 +92,17 @@ def test_an_interrupt_while_the_binaries_are_checked_makes_nothing(
     scratch: Path, hold: Callable[..., Fifos]
 ) -> None:
     fifos = hold("help")
-    harness = Harness(
+    perf_harness = PerfHarness(
         scratch,
         given(scratch, fake_cgroup(scratch / "cgroup", "cpu memory io")),
         env={"FAKE_FIFOS": str(fifos.directory)},
     )
     fifos.reached("help")
-    harness.process.send_signal(signal.SIGINT)
-    code, said = harness.finish()
+    perf_harness.process.send_signal(signal.SIGINT)
+    code, said = perf_harness.finish()
     assert code == Exit.STOPPED, said
     assert "stopped early" in said
-    assert not harness.run_dir.exists()
+    assert not perf_harness.run_dir.exists()
     assert not data_directories(scratch)
 
 
@@ -112,13 +112,15 @@ def test_an_interrupt_while_registering_stops_the_server_cleanly(
     scratch: Path, cgroup: Path, signum: int, hold: Callable[..., Fifos]
 ) -> None:
     fifos = hold("admin")
-    harness = Harness(scratch, given(scratch, cgroup), env={"FAKE_FIFOS": str(fifos.directory)})
+    perf_harness = PerfHarness(
+        scratch, given(scratch, cgroup), env={"FAKE_FIFOS": str(fifos.directory)}
+    )
     fifos.reached("admin")
-    harness.process.send_signal(signum)
-    code, said = harness.finish()
+    perf_harness.process.send_signal(signum)
+    code, said = perf_harness.finish()
     assert code == Exit.STOPPED, said
-    assert harness.state()["state"] == "stopped_early"
-    assert {"text": "stopped cleanly"} in server_said(harness)
+    assert perf_harness.state()["state"] == "stopped_early"
+    assert {"text": "stopped cleanly"} in server_said(perf_harness)
     assert not data_directories(scratch)
 
 
@@ -127,14 +129,16 @@ def test_an_interrupt_while_the_server_stops_waits_for_its_clean_stop(
     scratch: Path, cgroup: Path, hold: Callable[..., Fifos]
 ) -> None:
     fifos = hold("stop")
-    harness = Harness(scratch, given(scratch, cgroup), env={"FAKE_FIFOS": str(fifos.directory)})
+    perf_harness = PerfHarness(
+        scratch, given(scratch, cgroup), env={"FAKE_FIFOS": str(fifos.directory)}
+    )
     fifos.reached("stop")
-    harness.process.send_signal(signal.SIGINT)
+    perf_harness.process.send_signal(signal.SIGINT)
     fifos.go("stop")
-    code, said = harness.finish()
+    code, said = perf_harness.finish()
     assert code == Exit.STOPPED, said
-    assert harness.state()["state"] == "stopped_early"
-    assert {"text": "stopped cleanly"} in server_said(harness)
+    assert perf_harness.state()["state"] == "stopped_early"
+    assert {"text": "stopped cleanly"} in server_said(perf_harness)
     assert not data_directories(scratch)
 
 
@@ -183,12 +187,14 @@ def test_a_run_whose_perf_harness_was_killed_reads_as_cut_off(
     scratch: Path, cgroup: Path, hold: Callable[..., Fifos]
 ) -> None:
     fifos = hold("admin")
-    harness = Harness(scratch, given(scratch, cgroup), env={"FAKE_FIFOS": str(fifos.directory)})
+    perf_harness = PerfHarness(
+        scratch, given(scratch, cgroup), env={"FAKE_FIFOS": str(fifos.directory)}
+    )
     fifos.reached("admin")
-    assert RunDirectory.state_of(harness.run_dir)["state"] == "running"
-    harness.process.kill()
-    harness.finish()
-    assert RunDirectory.state_of(harness.run_dir)["state"] == "cut_off"
+    assert RunDirectory.state_of(perf_harness.run_dir)["state"] == "running"
+    perf_harness.process.kill()
+    perf_harness.finish()
+    assert RunDirectory.state_of(perf_harness.run_dir)["state"] == "cut_off"
     Cgroup(cgroup).remove_children()
 
 
@@ -196,10 +202,10 @@ def test_a_run_whose_perf_harness_was_killed_reads_as_cut_off(
 def test_a_server_that_stops_with_a_failure_ends_the_run_invalid(
     scratch: Path, cgroup: Path
 ) -> None:
-    harness = Harness(scratch, given(scratch, cgroup), env={"FAKE_STOP_EXIT": "3"})
-    code, said = harness.finish()
+    perf_harness = PerfHarness(scratch, given(scratch, cgroup), env={"FAKE_STOP_EXIT": "3"})
+    code, said = perf_harness.finish()
     assert code == Exit.INVALID, said
-    assert harness.state() == {
+    assert perf_harness.state() == {
         "state": "failed",
         "marker": None,
         "error": "the server stopped with 3",
@@ -233,17 +239,17 @@ def test_a_run_whose_output_is_gone_ends_as_it_did_all_the_same(
     fifos = hold("admin") if interrupt else hold()
     stderr = gone()
     try:
-        harness = Harness(
+        perf_harness = PerfHarness(
             scratch, given(scratch, cgroup), env={"FAKE_FIFOS": str(fifos.directory)}, stderr=stderr
         )
     finally:
         os.close(stderr)
     if interrupt:
         fifos.reached("admin")
-        harness.process.send_signal(signal.SIGHUP)
-    code, _ = harness.finish()
-    assert code == (Exit.STOPPED if interrupt else Exit.INVALID), harness.state()
-    assert harness.state() == {"state": state, "marker": None}
+        perf_harness.process.send_signal(signal.SIGHUP)
+    code, _ = perf_harness.finish()
+    assert code == (Exit.STOPPED if interrupt else Exit.INVALID), perf_harness.state()
+    assert perf_harness.state() == {"state": state, "marker": None}
     assert not data_directories(scratch)
 
 
@@ -252,7 +258,7 @@ def test_a_hangup_ignored_as_the_run_starts_stays_ignored(
     scratch: Path, cgroup: Path, hold: Callable[..., Fifos]
 ) -> None:
     fifos = hold("admin", "stop")
-    harness = Harness(
+    perf_harness = PerfHarness(
         scratch,
         given(scratch, cgroup),
         env={"FAKE_FIFOS": str(fifos.directory)},
@@ -260,16 +266,16 @@ def test_a_hangup_ignored_as_the_run_starts_stays_ignored(
     )
     for step in ["admin"] * 3 + ["stop"]:
         fifos.reached(step)
-        harness.process.send_signal(signal.SIGHUP)
+        perf_harness.process.send_signal(signal.SIGHUP)
         fifos.go(step)
-    code, said = harness.finish()
+    code, said = perf_harness.finish()
     assert code == Exit.INVALID, said
     assert "invalid, failing measured" in said
-    assert harness.state() == {"state": "completed", "marker": None}
+    assert perf_harness.state() == {"state": "completed", "marker": None}
 
 
-def series(harness: Harness, name: str) -> list[dict]:
-    return [json.loads(line) for line in (harness.run_dir / name).read_text().splitlines()]
+def series(perf_harness: PerfHarness, name: str) -> list[dict]:
+    return [json.loads(line) for line in (perf_harness.run_dir / name).read_text().splitlines()]
 
 
 @needs_cgroup
@@ -280,7 +286,7 @@ def test_the_same_signal_twice_while_a_scrape_waits_stops_the_run_at_once(
     fifos = hold("scrape")
     said = Said()
     try:
-        harness = Harness(
+        perf_harness = PerfHarness(
             scratch,
             given(scratch, cgroup, BACKFILL),
             env={"FAKE_FIFOS": str(fifos.directory)},
@@ -289,20 +295,20 @@ def test_the_same_signal_twice_while_a_scrape_waits_stops_the_run_at_once(
     finally:
         os.close(said.write)
     fifos.reached("scrape")
-    threads = other_threads(harness.process.pid)
+    threads = other_threads(perf_harness.process.pid)
     assert threads
     assert all(blocks_the_stop_signals(thread) for thread in threads)
-    harness.process.send_signal(signum)
+    perf_harness.process.send_signal(signum)
     said.wait_for(b"a second interrupt kills", wait=2)
-    harness.process.send_signal(signum)
+    perf_harness.process.send_signal(signum)
     fifos.go("scrape")
-    code, _ = harness.finish()
+    code, _ = perf_harness.finish()
     told = said.rest().decode()
     assert code == Exit.STOPPED, told
     assert "stopped at once" in told
-    assert harness.state()["at_once"] is True
-    assert not [s for s in series(harness, "samples.jsonl") if s.get("after_stop")]
-    assert not (harness.run_dir / "report.json").exists()
+    assert perf_harness.state()["at_once"] is True
+    assert not [s for s in series(perf_harness, "samples.jsonl") if s.get("after_stop")]
+    assert not (perf_harness.run_dir / "report.json").exists()
     assert not data_directories(scratch)
 
 
@@ -311,27 +317,27 @@ def test_a_second_interrupt_kills_the_run_at_once_and_measures_nothing_more(
     scratch: Path, cgroup: Path, hold: Callable[..., Fifos]
 ) -> None:
     fifos = hold("collect", "stop")
-    harness = Harness(
+    perf_harness = PerfHarness(
         scratch, given(scratch, cgroup, BACKFILL), env={"FAKE_FIFOS": str(fifos.directory)}
     )
     fifos.reached("collect")
-    harness.process.send_signal(signal.SIGINT)
+    perf_harness.process.send_signal(signal.SIGINT)
     fifos.reached("stop")
-    harness.process.send_signal(signal.SIGTERM)
-    code, said = harness.finish()
+    perf_harness.process.send_signal(signal.SIGTERM)
+    code, said = perf_harness.finish()
     assert code == Exit.STOPPED, said
     assert "stopped at once" in said
-    state = harness.state()
+    state = perf_harness.state()
     assert (state["state"], state["at_once"]) == ("stopped_early", True)
-    assert [m["marker"] for m in series(harness, "markers.jsonl")] == [
+    assert [m["marker"] for m in series(perf_harness, "markers.jsonl")] == [
         "task-start",
         "interrupt",
         "task-end",
     ]
-    assert state["marker"] == series(harness, "markers.jsonl")[-1]
-    assert {"text": "stopped cleanly"} not in server_said(harness)
-    assert not [s for s in series(harness, "samples.jsonl") if s.get("after_stop")]
-    assert not (harness.run_dir / "report.json").exists()
+    assert state["marker"] == series(perf_harness, "markers.jsonl")[-1]
+    assert {"text": "stopped cleanly"} not in server_said(perf_harness)
+    assert not [s for s in series(perf_harness, "samples.jsonl") if s.get("after_stop")]
+    assert not (perf_harness.run_dir / "report.json").exists()
     assert "the server's data took" not in said
     assert not data_directories(scratch)
 
@@ -340,22 +346,22 @@ def test_a_second_interrupt_kills_the_run_at_once_and_measures_nothing_more(
 def test_a_run_that_makes_no_progress_is_stopped_in_order_and_ends_invalid(
     scratch: Path, cgroup: Path
 ) -> None:
-    harness = Harness(scratch, given(scratch, cgroup, BACKFILL, 'no_progress = "1s"\n'))
-    code, said = harness.finish()
+    perf_harness = PerfHarness(scratch, given(scratch, cgroup, BACKFILL, 'no_progress = "1s"\n'))
+    code, said = perf_harness.finish()
     assert code == Exit.INVALID, said
-    state = harness.state()
+    state = perf_harness.state()
     assert state["state"] == "failed"
     assert state["error"] == "no progress toward ingest complete in 1 s"
-    assert [m["marker"] for m in series(harness, "markers.jsonl")] == [
+    assert [m["marker"] for m in series(perf_harness, "markers.jsonl")] == [
         "task-start",
         "no-progress",
         "task-end",
     ]
-    assert {"text": "stopped cleanly"} in server_said(harness)
-    collector = [r["fields"]["message"] for r in series(harness, "collector.jsonl")]
+    assert {"text": "stopped cleanly"} in server_said(perf_harness)
+    collector = [r["fields"]["message"] for r in series(perf_harness, "collector.jsonl")]
     assert collector == ["connected", "stopping"]
-    assert [s for s in series(harness, "samples.jsonl") if s.get("after_stop")]
-    report = json.loads((harness.run_dir / "report.json").read_text())
+    assert [s for s in series(perf_harness, "samples.jsonl") if s.get("after_stop")]
+    report = json.loads((perf_harness.run_dir / "report.json").read_text())
     assert report["validity"]["valid"] is False
     assert "reported in" in said
     assert not data_directories(scratch)
@@ -365,12 +371,12 @@ def test_a_run_that_makes_no_progress_is_stopped_in_order_and_ends_invalid(
 def test_a_completed_run_whose_server_reported_an_error_ends_invalid(
     scratch: Path, cgroup: Path
 ) -> None:
-    harness = Harness(scratch, given(scratch, cgroup), env={"FAKE_ERROR": "it broke"})
-    code, said = harness.finish()
+    perf_harness = PerfHarness(scratch, given(scratch, cgroup), env={"FAKE_ERROR": "it broke"})
+    code, said = perf_harness.finish()
     assert code == Exit.INVALID, said
-    assert harness.state() == {"state": "completed", "marker": None}
+    assert perf_harness.state() == {"state": "completed", "marker": None}
     assert "invalid, failing measured, errors" in said
-    report = json.loads((harness.run_dir / "report.json").read_text())
+    report = json.loads((perf_harness.run_dir / "report.json").read_text())
     [errors] = [c for c in report["validity"]["checks"] if c["name"] == "errors"]
     assert (errors["status"], errors["detail"]) == (
         "failed",

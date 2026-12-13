@@ -321,10 +321,10 @@ class Fifos:
             os.close(fd)
 
 
-class Harness:
+class PerfHarness:
     """The perf harness run as a process of its own. `kill_all` kills every one started."""
 
-    started: ClassVar[list["Harness"]] = []
+    started: ClassVar[list["PerfHarness"]] = []
 
     def __init__(
         self,
@@ -347,7 +347,7 @@ class Harness:
                 stderr=stderr,
                 env={**os.environ, **(env or {})},
             )
-        Harness.started.append(self)
+        PerfHarness.started.append(self)
 
     @classmethod
     def kill_all(cls) -> None:

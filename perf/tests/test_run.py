@@ -12,7 +12,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
-from support import Fifos, Harness, fake_collector, script
+from support import Fifos, PerfHarness, fake_collector, script
 
 from taipe_perf.cgroup import Cgroup
 from taipe_perf.exit import Exit
@@ -394,7 +394,7 @@ def test_a_queries_task_carries_out_its_plan_after_indexing_and_is_reported(
 def fifos(scratch: Path) -> Iterator[Fifos]:
     made = Fifos(scratch / "fifos", "collect")
     yield made
-    Harness.kill_all()
+    PerfHarness.kill_all()
     made.close()
 
 
@@ -405,7 +405,7 @@ def test_an_interrupted_backfill_leaves_a_readable_run_directory(
     scenario.write_text(
         f'[corpus]\npath = "{corpus}"\n{BACKFILL}[run]\ndata = "{scratch}"\nstop_after = "index"\n'
     )
-    harness = Harness(
+    perf_harness = PerfHarness(
         scratch,
         {
             "scenario": scenario,
@@ -417,10 +417,10 @@ def test_an_interrupted_backfill_leaves_a_readable_run_directory(
         env={"FAKE_FIFOS": str(fifos.directory)},
     )
     fifos.reached("collect")
-    harness.process.send_signal(signal.SIGINT)
-    code, said = harness.finish()
+    perf_harness.process.send_signal(signal.SIGINT)
+    code, said = perf_harness.finish()
     assert code == Exit.STOPPED, said
-    run_dir = harness.run_dir
+    run_dir = perf_harness.run_dir
     markers = series(run_dir, "markers.jsonl")
     assert [(m["marker"], m["task"]) for m in markers] == [
         ("task-start", "backfill"),
