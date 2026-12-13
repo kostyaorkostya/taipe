@@ -1,9 +1,11 @@
 import argparse
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 from taipe_perf.clock import SystemClock
+from taipe_perf.compare import Comparison
 from taipe_perf.exit import Exit, Failure, Interrupted, UsageError
 from taipe_perf.profile import Profile, ProfileFailed, Recorder
 from taipe_perf.report import Check, RunReport
@@ -58,6 +60,15 @@ def parser() -> argparse.ArgumentParser:
         "however its run ended.",
     )
     report.add_argument("run_dir", type=Path, help="the run directory")
+    compare = commands.add_parser(
+        "compare",
+        help="compare two runs",
+        description="Prints the reports of two runs side by side, with the change in each "
+        "number, over the intervals complete in both. Refuses an invalid or a profiled run, and "
+        "runs whose scenario, corpus, query set or machine differ.",
+    )
+    compare.add_argument("a", type=Path, metavar="A", help="the first run directory")
+    compare.add_argument("b", type=Path, metavar="B", help="the second run directory")
     return parser
 
 
@@ -68,6 +79,8 @@ def main(argv: list[str] | None = None) -> int:
         commands.error("--allow-stripped needs --profile")
     if args.command == "report":
         return reported(args.run_dir)
+    if args.command == "compare":
+        return compared(args.a, args.b)
     with Interrupted.held():
         given = Given(
             scenario=args.scenario,
@@ -151,3 +164,14 @@ def reported(path: Path) -> int:
         + (f"invalid, failing {', '.join(failed)}" if failed else "valid")
     )
     return RunReport.exit(report)
+
+
+def compared(a: Path, b: Path) -> int:
+    """Prints the comparison of the runs at `a` and `b`, or says why they cannot be compared."""
+    try:
+        comparison = Comparison.of(a, b)
+    except UsageError as error:
+        Run.say(str(error))
+        return error.exit
+    sys.stdout.write(comparison.render())
+    return Exit.VALID
