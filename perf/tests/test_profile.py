@@ -466,3 +466,16 @@ def test_a_profile_whose_write_fails_leaves_no_profile_json(
         Profile.make(run, Recorder(*(str(directory / name) for name in Recorder.TOOLS)))
     assert not (run / "profile" / "profile.json").exists()
     assert (run / "profile" / "0-1" / "indexer.svg").exists()
+
+
+def test_a_collapser_that_ends_early_is_told_with_what_it_said(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = fake_tools(tmp_path, monkeypatch)
+    script(directory / "inferno-collapse-perf", "echo bad input >&2; exit 3")
+    (tmp_path / "script").write_text(SCRIPT * 4000)
+    monkeypatch.setenv("FAKE_SCRIPT", str(tmp_path / "script"))
+    run = recorded_run(tmp_path / "run")
+    with pytest.raises(ProfileFailed) as failed:
+        Profile.make(run, Recorder(*(str(directory / name) for name in Recorder.TOOLS)))
+    assert str(failed.value) == "inferno-collapse-perf exited with 3: bad input"

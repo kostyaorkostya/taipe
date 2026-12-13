@@ -341,7 +341,8 @@ class Profile:
         replaces with a `:` and would otherwise take for the end of a frame. Without `symbols`,
         a frame is named by its address.
 
-        Raises `ProfileFailed` with what the first tool that failed said.
+        Raises `ProfileFailed` with what the last tool of the pipeline that failed said: one
+        that ends early has those before it fail on a broken pipe.
         """
         script_command = [
             recorder.perf,
@@ -384,9 +385,11 @@ class Profile:
             try:
                 with script.stdout, demangle.stdin:
                     self.read(script.stdout, demangle.stdin.write)
+            except BrokenPipeError:
+                pass
             finally:
                 codes = {name: tool.wait(self.TOOL_WAIT) for name, tool in tools.items()}
-            for name, code in codes.items():
+            for name, code in reversed(codes.items()):
                 if code != 0:
                     said.seek(0)
                     raise ProfileFailed(
