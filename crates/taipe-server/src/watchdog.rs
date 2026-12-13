@@ -319,8 +319,8 @@ impl Supervisor {
         self.injected = false;
     }
 
-    /// Records that the starter injected a fault into the running indexer,
-    /// before it does: whatever its last beat named, its failure is no
+    /// Records that the starter injects, or has just injected, a fault into
+    /// the running indexer: whatever its last beat named, its failure is no
     /// suspect's and leaves the account of failures in a row as it was.
     pub fn injected(&mut self) {
         self.injected = true;
