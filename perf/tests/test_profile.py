@@ -5,6 +5,7 @@ import os
 import shutil
 import signal
 import struct
+import subprocess
 import sys
 from pathlib import Path
 
@@ -494,3 +495,42 @@ def test_a_collapser_that_ends_early_is_told_with_what_it_said(
     with pytest.raises(ProfileFailed) as failed:
         Profile.make(run, Recorder(*(str(directory / name) for name in Recorder.TOOLS)))
     assert str(failed.value) == "inferno-collapse-perf exited with 3: bad input"
+
+
+MAKE = """\
+import sys
+from pathlib import Path
+
+from taipe_perf.profile import Profile, Recorder
+
+Profile.make(Path(sys.argv[1]), Recorder(*sys.argv[2:]))
+"""
+
+
+def test_collapsed_stacks_are_read_and_kept_as_utf8_under_any_locale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = fake_tools(tmp_path, monkeypatch)
+    script(
+        directory / "inferno-collapse-perf",
+        "/bin/cat > /dev/null; printf '0-1:indexer;<fn() \\342\\206\\222 T> 3\\n'",
+    )
+    (tmp_path / "script").write_text(SCRIPT)
+    run = recorded_run(tmp_path / "run")
+    environment = {
+        "PATH": os.environ["PATH"],
+        "FAKE_SCRIPT": str(tmp_path / "script"),
+        "FAKE_SCRIPT_FAILS": "",
+        "LC_ALL": "C",
+        "PYTHONUTF8": "0",
+        "PYTHONCOERCECLOCALE": "0",
+    }
+    done = subprocess.run(
+        [sys.executable, "-c", MAKE, run, *(directory / name for name in Recorder.TOOLS)],
+        env=environment,
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr[-4096:]
+    assert (run / "profile/0-1/indexer.folded").read_bytes() == ("indexer;<fn() → T> 3\n".encode())

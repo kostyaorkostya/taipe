@@ -303,7 +303,7 @@ class Profile:
         profile = cls(placement)
         directory = path / RunDirectory.PROFILE
         directory.mkdir()
-        with tempfile.TemporaryFile("w+") as collapsed:
+        with tempfile.TemporaryFile("w+", encoding="utf-8") as collapsed:
             profile.collapse(
                 path / RunDirectory.RECORDING,
                 recorder,
@@ -319,7 +319,7 @@ class Profile:
             name = Path(RunDirectory.PROFILE, interval.name, process)
             (path / name.parent).mkdir(exist_ok=True)
             stacks_file = path / name.with_suffix(".folded")
-            stacks_file.write_text("".join(stacks))
+            stacks_file.write_text("".join(stacks), encoding="utf-8")
             graph = name.with_suffix(".svg")
             with open(path / graph, "wb") as out:
                 cls.ran(
