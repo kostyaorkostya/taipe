@@ -407,9 +407,11 @@ class Intervals:
     its end holds the interrupt or no marker, or the run failed; and any with a request planned
     in it that has no record. A marker is decided from its sample before anything at its tick is
     stopped. On a stop the perf harness makes, the driver is killed before the server, so a
-    request the stop cuts has no record. A server found exited before the perf harness stopped
-    it, or whose starter took the perf harness's one request to stop as its second, fails the
-    run; two requests the starter reads at once count as one.
+    request the stop cuts has no record. A run whose server the perf harness finds exited when
+    it comes to ask it to stop, or whose starter reports that request as a second one, fails:
+    another party also asked the server to stop. A run stopped from outside the perf harness
+    otherwise, as by a systemd scope's stop, a session's end or a shutdown, may end valid with
+    an interval holding requests that stop cut.
     """
 
     SLOWEST = 3

@@ -562,7 +562,7 @@ def test_a_server_that_stops_before_it_was_asked_to_fails_the_run_and_is_not_com
     code, said = perf_harness.finish()
     assert code == Exit.INVALID, said
     state = perf_harness.state()
-    unasked = "the server stopped before the perf harness stopped it"
+    unasked = "another party also asked the server to stop"
     assert (state["state"], state["error"]) == ("failed", unasked)
     assert series(perf_harness, "requests.jsonl") == [FAILED]
     run_dir = str(perf_harness.run_dir)
@@ -620,7 +620,7 @@ def test_a_server_stopped_from_outside_while_the_collector_stops_fails_the_run(
     code, said = perf_harness.finish()
     assert code == Exit.INVALID, said
     state = perf_harness.state()
-    unasked = "the server stopped before the perf harness stopped it"
+    unasked = "another party also asked the server to stop"
     assert (state["state"], state["error"]) == ("failed", unasked)
     assert series(perf_harness, "requests.jsonl") == [FAILED]
 
@@ -635,6 +635,6 @@ def test_a_server_that_reports_a_second_request_to_stop_fails_the_run(
     assert perf_harness.state() == {
         "state": "failed",
         "marker": None,
-        "error": "the server stopped before the perf harness stopped it",
+        "error": "another party also asked the server to stop",
     }
     assert {"text": "stopped cleanly"} in server_said(perf_harness)

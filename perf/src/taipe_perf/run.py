@@ -83,7 +83,7 @@ class Run:
     KEY_BYTES = 32
     SOCKET_PATH_MAX = 107
     NAME_BYTES = 4
-    UNASKED = "the server stopped before the perf harness stopped it"
+    UNASKED = "another party also asked the server to stop"
 
     @classmethod
     def prepare(cls, given: Given, random: Callable[[int], bytes]) -> Self:

@@ -143,7 +143,7 @@ class Server:
 
     def asked_again(self) -> bool:
         """Tells whether the starter reported a second request to stop, in the reports read so
-        far: the perf harness asks once, so its own was the second, and the first another's."""
+        far: the perf harness asks once, so another party also asked, first or second."""
         with open(self.reports.path, "rb") as reports:
             return any(Reports.message(Reports.parse(line)) == self.AGAIN for line in reports)
 
