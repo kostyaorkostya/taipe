@@ -199,7 +199,7 @@ class Profile:
         r"^\s*(?P<comm>.*?)\s+(?P<pid>\d+)/(?P<tid>\d+)\s+(?P<time>\d+\.\d+):\s*(?P<rest>.*)$"
     )
     SWITCH = "PERF_RECORD_SWITCH"
-    DISAMBIGUATOR = re.compile(r"\[[0-9a-f]{16}\]")
+    DISAMBIGUATOR = re.compile(r"(?<=\w)\[[0-9a-f]{1,16}\]")
     FIELDS = "comm,pid,tid,time,event,ip,sym,dso"
     JSON = "profile.json"
     TOOL_WAIT = 600.0

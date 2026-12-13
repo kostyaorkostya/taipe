@@ -159,7 +159,7 @@ def test_collapsed_stacks_are_split_by_interval_and_rooted_at_their_process() ->
         [
             "0-1:indexer;main;<taipe_core[0123456789abcdef]::search::Search>::run 3\n",
             "1-3:indexer;main 1\n",
-            "1-3:query-worker 2\n",
+            "1-3:query-worker;<bytes[4d7094508aeec7b]::Bytes>::len;<[f32]>::iter 2\n",
             "0-1:indexer;main 4\n",
         ]
     )
@@ -169,7 +169,7 @@ def test_collapsed_stacks_are_split_by_interval_and_rooted_at_their_process() ->
             "indexer;main 4\n",
         ],
         (second, "indexer"): ["indexer;main 1\n"],
-        (second, "query-worker"): ["query-worker 2\n"],
+        (second, "query-worker"): ["query-worker;<bytes::Bytes>::len;<[f32]>::iter 2\n"],
     }
 
 
