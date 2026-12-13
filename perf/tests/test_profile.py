@@ -219,9 +219,14 @@ def test_perf_refusing_to_record_is_unusable_with_what_it_said(
     )
 
 
-def recorded_run(path: Path) -> Path:
+def recorded_run(path: Path, symbols: bool = True) -> Path:
     path.mkdir()
-    manifest = {"scenario": {"table": {}}, "config": {}, "profiled": True}
+    manifest = {
+        "scenario": {"table": {}},
+        "config": {},
+        "profiled": True,
+        "profile": {"symbols": symbols},
+    }
     (path / "manifest.json").write_text(json.dumps(manifest))
     (path / "state.json").write_text(json.dumps({"state": "completed", "marker": None}))
     (path / "samples.jsonl").write_text(
@@ -245,6 +250,7 @@ def test_a_profile_is_made_of_each_process_and_interval_with_its_stacks_kept(
     run = recorded_run(tmp_path / "run")
     Profile.make(run, Recorder(*(str(directory / name) for name in Recorder.TOOLS)))
     assert (tmp_path / "handed").read_text().count("\n\n") == 3
+    assert (tmp_path / "handed.args").read_text() == "-q\n"
     profile = json.loads((run / "profile" / "profile.json").read_text())
     assert profile["unplaced"] == 3
     first, second = profile["intervals"]
@@ -385,3 +391,15 @@ def test_a_demangled_name_holding_a_semicolon_stays_one_frame(
     assert (run / "profile/0-1/indexer.folded").read_text() == (
         "indexer;main;<[u8: 4] as Read>::read 1\n"
     )
+
+
+def test_a_server_without_symbols_has_its_frames_named_by_address(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = fake_tools(tmp_path, monkeypatch)
+    (tmp_path / "script").write_text(SCRIPT)
+    monkeypatch.setenv("FAKE_SCRIPT", str(tmp_path / "script"))
+    monkeypatch.setenv("FAKE_HANDED", str(tmp_path / "handed"))
+    run = recorded_run(tmp_path / "run", symbols=False)
+    Profile.make(run, Recorder(*(str(directory / name) for name in Recorder.TOOLS)))
+    assert (tmp_path / "handed.args").read_text() == "-q --addrs\n"

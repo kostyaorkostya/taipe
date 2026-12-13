@@ -302,7 +302,12 @@ class Profile:
         directory = path / RunDirectory.PROFILE
         directory.mkdir()
         with tempfile.TemporaryFile("w+") as collapsed:
-            profile.collapse(path / RunDirectory.RECORDING, recorder, collapsed)
+            profile.collapse(
+                path / RunDirectory.RECORDING,
+                recorder,
+                collapsed,
+                recorded.manifest["profile"]["symbols"],
+            )
             collapsed.seek(0)
             folded = profile.folded(collapsed)
         files = {}
@@ -329,11 +334,14 @@ class Profile:
             }
         (directory / cls.JSON).write_text(json.dumps(profile.to_json(files), indent=2) + "\n")
 
-    def collapse(self, recording: Path, recorder: Recorder, collapsed: IO[str]) -> None:
+    def collapse(
+        self, recording: Path, recorder: Recorder, collapsed: IO[str], symbols: bool
+    ) -> None:
         """Reads `recording` through `perf script`, and has `c++filt` demangle the names of the
         samples placed and `inferno-collapse-perf` collapse them into `collapsed`. Names are
         demangled first, since a demangled name may hold a `;`, which `inferno-collapse-perf`
-        replaces with a `:` and would otherwise take for the end of a frame.
+        replaces with a `:` and would otherwise take for the end of a frame. Without `symbols`,
+        a frame is named by its address.
 
         Raises `ProfileFailed` with what the first tool that failed said.
         """
@@ -368,7 +376,7 @@ class Profile:
             assert script.stdout and demangle.stdin and demangle.stdout
             with demangle.stdout:
                 collapse = subprocess.Popen(
-                    [recorder.collapse, "-q"],
+                    [recorder.collapse, "-q", *(() if symbols else ("--addrs",))],
                     stdin=demangle.stdout,
                     stdout=collapsed,
                     stderr=said,

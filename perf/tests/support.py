@@ -377,6 +377,7 @@ esac
 """
 
 FAKE_COLLAPSE = """\
+echo "$@" > "$FAKE_HANDED.args"
 /bin/cat > "$FAKE_HANDED"
 printf '0-1:indexer;main;run 3\\n1-3:query-worker;search 2\\n1-3:indexer;write 1\\n'
 """
