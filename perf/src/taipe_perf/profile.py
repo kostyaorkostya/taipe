@@ -330,8 +330,10 @@ class Profile:
         (directory / cls.JSON).write_text(json.dumps(profile.to_json(files), indent=2) + "\n")
 
     def collapse(self, recording: Path, recorder: Recorder, collapsed: IO[str]) -> None:
-        """Reads `recording` through `perf script`, and has `inferno-collapse-perf` collapse the
-        samples placed and `c++filt` demangle their names into `collapsed`.
+        """Reads `recording` through `perf script`, and has `c++filt` demangle the names of the
+        samples placed and `inferno-collapse-perf` collapse them into `collapsed`. Names are
+        demangled first, since a demangled name may hold a `;`, which `inferno-collapse-perf`
+        replaces with a `:` and would otherwise take for the end of a frame.
 
         Raises `ProfileFailed` with what the first tool that failed said.
         """
@@ -345,39 +347,37 @@ class Profile:
             self.FIELDS,
         ]
         with tempfile.TemporaryFile() as said:
-            tools = {
-                "perf script": subprocess.Popen(
-                    script_command,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=said,
-                    encoding="utf-8",
-                    errors="replace",
-                    start_new_session=True,
-                ),
-                "inferno-collapse-perf": subprocess.Popen(
+            script = subprocess.Popen(
+                script_command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=said,
+                encoding="utf-8",
+                errors="replace",
+                start_new_session=True,
+            )
+            demangle = subprocess.Popen(
+                [recorder.demangle],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=said,
+                encoding="utf-8",
+                errors="replace",
+                start_new_session=True,
+            )
+            assert script.stdout and demangle.stdin and demangle.stdout
+            with demangle.stdout:
+                collapse = subprocess.Popen(
                     [recorder.collapse, "-q"],
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=said,
-                    encoding="utf-8",
-                    errors="replace",
-                    start_new_session=True,
-                ),
-            }
-            script, collapse = tools.values()
-            assert script.stdout and collapse.stdin and collapse.stdout
-            with collapse.stdout:
-                tools["c++filt"] = subprocess.Popen(
-                    [recorder.demangle],
-                    stdin=collapse.stdout,
+                    stdin=demangle.stdout,
                     stdout=collapsed,
                     stderr=said,
                     start_new_session=True,
                 )
+            tools = {"perf script": script, "c++filt": demangle, "inferno-collapse-perf": collapse}
             try:
-                with script.stdout, collapse.stdin:
-                    self.read(script.stdout, collapse.stdin.write)
+                with script.stdout, demangle.stdin:
+                    self.read(script.stdout, demangle.stdin.write)
             finally:
                 codes = {name: tool.wait(self.TOOL_WAIT) for name, tool in tools.items()}
             for name, code in codes.items():

@@ -364,3 +364,24 @@ def test_the_operator_is_told_where_the_profile_is_or_why_none_was_made(
     monkeypatch.setenv("FAKE_SCRIPT", str(tmp_path / "script"))
     profiled(run, recorder)
     assert capsys.readouterr().err == f"taipe-perf: flame graphs in {run / 'profile'}\n"
+
+
+COLLAPSE = shutil.which("inferno-collapse-perf")
+
+
+@pytest.mark.skipif(COLLAPSE is None, reason="needs inferno-collapse-perf on PATH")
+def test_a_demangled_name_holding_a_semicolon_stays_one_frame(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert COLLAPSE is not None
+    directory = fake_tools(tmp_path, monkeypatch)
+    script(directory / "c++filt", "exec /bin/sed 's/_RMANGLED/<[u8; 4] as Read>::read/'")
+    (tmp_path / "script").write_text(SCRIPT.replace("taipe_core::search::run", "_RMANGLED"))
+    monkeypatch.setenv("FAKE_SCRIPT", str(tmp_path / "script"))
+    run = recorded_run(tmp_path / "run")
+    tools = [str(directory / name) for name in Recorder.TOOLS]
+    tools[Recorder.TOOLS.index("inferno-collapse-perf")] = COLLAPSE
+    Profile.make(run, Recorder(*tools))
+    assert (run / "profile/0-1/indexer.folded").read_text() == (
+        "indexer;main;<[u8: 4] as Read>::read 1\n"
+    )
