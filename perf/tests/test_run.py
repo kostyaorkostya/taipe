@@ -8,6 +8,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -18,7 +19,9 @@ from taipe_perf.cgroup import Cgroup
 from taipe_perf.exit import Exit
 from taipe_perf.machine import Mount
 from taipe_perf.profile import Recorder
+from taipe_perf.run import Given, Run
 from taipe_perf.rundir import RunDirectory
+from taipe_perf.server import Server
 
 CGROUP = os.environ.get("TAIPE_PERF_CGROUP")
 BINARIES = os.environ.get("TAIPE_PERF_BINARIES")
@@ -489,3 +492,43 @@ def test_a_profiled_backfill_makes_flame_graphs_naming_the_servers_functions(
     report = json.loads((run_dir / "report.json").read_text())
     assert report["profile"]["made"] is True
     assert all(interval["profile"] is not None for interval in report["intervals"])
+
+
+def test_the_starter_reports_a_second_request_to_stop_as_the_perf_harness_reads_it(
+    scratch: Path, cgroup: Path, corpus: Path
+) -> None:
+    scenario = scratch / "scenario.toml"
+    scenario.write_text(
+        f'[server]\nresources.memory = "2GiB"\n[corpus]\npath = "{corpus}"\n'
+        f'[run]\ndata = "{scratch}"\n'
+    )
+    given = Given(
+        scenario=scenario,
+        run_dir=scratch / "run",
+        cgroup=cgroup,
+        server=binary("taipe-server"),
+        collector=binary("taipe-collector"),
+        bench=binary("taipe-bench"),
+        keep_data=False,
+    )
+    prepared = Run.prepare(given, os.urandom)
+    try:
+        server = Server.start(
+            prepared.binaries.server.path,
+            prepared.run_dir.file(RunDirectory.CONFIG),
+            prepared.cgroup.child(Cgroup.SERVER),
+            prepared.places.admin,
+            prepared.run_dir.file(RunDirectory.SERVER_REPORTS),
+        )
+        server.started()
+        server.process.send_signal(signal.SIGTERM)
+        deadline = time.monotonic() + WITHIN
+        while not messages(prepared.run_dir.path, "stopping"):
+            assert time.monotonic() < deadline, "the starter never said it was stopping"
+            os.sched_yield()
+        assert not server.asked_again()
+        assert server.stop() == 0
+        assert server.asked_again()
+    finally:
+        assert prepared.clean_up() is None
+        prepared.run_dir.release()
