@@ -112,7 +112,8 @@ def run(given: Given) -> int:
             ended = prepared.carry_out(SystemClock())
         except Failure as error:
             failure = error
-            prepared.run_dir.write_state(State.FAILED, error=str(error))
+            prepared.run_dir.fail(str(error))
+            prepared.run_dir.write_state(State.FAILED)
         else:
             prepared.run_dir.write_state(
                 ended.state, **({"at_once": True} if ended.at_once else {})
@@ -159,7 +160,7 @@ def reported(path: Path) -> int:
     except UsageError as error:
         Run.say(str(error))
         return error.exit
-    failed = RunReport.failed(report)
+    failed = RunReport.failing(report)
     Run.say(
         f"reported in {path / RunReport.TEXT}: "
         + (f"invalid, failing {', '.join(failed)}" if failed else "valid")

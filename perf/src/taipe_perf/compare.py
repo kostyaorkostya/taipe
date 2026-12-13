@@ -32,7 +32,7 @@ class Compared:
     def refusal(self) -> str | None:
         """Returns why the run must not be compared, or `None` when it may be."""
         if not self.report["validity"]["valid"]:
-            failed = ", ".join(RunReport.failed(self.report))
+            failed = ", ".join(RunReport.failing(self.report))
             return f"the run in {self.path} is invalid, failing {failed}"
         if self.manifest["profiled"]:
             return f"the run in {self.path} was profiled"
@@ -50,9 +50,14 @@ class Compared:
         cuts: dict[Markers, int] = {}
         point: Markers = frozenset()
         for number, bound in enumerate(self.bounds()):
-            point |= Comparison.markers(bound) & shared
+            point |= self.marked(bound) & shared
             cuts.setdefault(point, number)
         return cuts
+
+    @staticmethod
+    def marked(bound: Record) -> Markers:
+        """Returns the markers at `bound`, as (marker, task) pairs."""
+        return frozenset((m["marker"], m["task"]) for m in bound["markers"])
 
     def partial(self, taken: range) -> bool:
         return any(self.report["intervals"][i]["partial"] for i in taken)
@@ -87,8 +92,8 @@ class Row:
 class Comparison:
     """`compare`: two runs' reports side by side, with the change in each number.
 
-    It takes the stretches complete in both runs and bounded alike in both, by the markers both
-    runs recorded, and the numbers of the whole run only when both runs completed. A number zero
+    It takes the spans complete in both runs, each bounded alike in both by the markers both runs
+    recorded, and the numbers of the whole run only when both runs completed. A number zero
     in both is left out.
 
     A run's point at a bound is the set of markers both runs recorded that it had recorded by
@@ -122,7 +127,7 @@ class Comparison:
         """Reads the runs at `a` and `b`.
 
         Raises `UsageError` for runs that must not be compared: an invalid or a profiled run,
-        runs whose scenario, corpus, query set or machine differ, or runs with no stretch
+        runs whose scenario, corpus, query set or machine differ, or runs with no span
         bounded alike in both and complete in both; and as `Recorded.read` does.
         """
         comparison = cls(Compared.read(a), Compared.read(b))
@@ -156,16 +161,12 @@ class Comparison:
             )
         return f"{first} against {second}"
 
-    @staticmethod
-    def markers(bound: Record) -> Markers:
-        return frozenset((m["marker"], m["task"]) for m in bound["markers"])
-
     def matched(self) -> list[Span]:
         """Returns the runs' spans in order: the intervals before the first point common to both
         runs, those between each two common points, and those after the last, leaving out an
         empty one."""
-        shared = frozenset().union(*map(self.markers, self.a.bounds())) & frozenset().union(
-            *map(self.markers, self.b.bounds())
+        shared = frozenset().union(*map(Compared.marked, self.a.bounds())) & frozenset().union(
+            *map(Compared.marked, self.b.bounds())
         )
         cuts_a, cuts_b = self.a.cuts(shared), self.b.cuts(shared)
         edges: list[tuple[Markers | None, int, int]] = [

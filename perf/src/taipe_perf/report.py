@@ -1192,7 +1192,7 @@ class RunReport:
         }
 
     @staticmethod
-    def failed(report: Record) -> list[str]:
+    def failing(report: Record) -> list[str]:
         """Returns the names of the checks the run failed."""
         return [c["name"] for c in report["validity"]["checks"] if c["status"] == Check.FAILED]
 
