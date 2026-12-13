@@ -155,14 +155,14 @@ intervals before the first bound both runs share and after the last. Each
 one left out is named, with why: partial in A, in B or in both, or not in
 the other run. A line before them counts the intervals of each run the
 compared stretches hold, of those complete, and the stretches. The numbers
-of the whole run (the validity's, the device
-bytes written and the disk after the stop) are compared only when both runs
-completed. A number zero in both runs is left out. It refuses an invalid
-run, a profiled run, two runs whose scenario, corpus, query set or machine
-differ, by their SHA-256 in the manifest and its `machine`, and two runs
-with no stretch complete in both. A run stopped from outside the perf
-harness that the perf harness did not catch (step 7 below) may end valid,
-and `compare` may then take an interval holding requests that stop cut.
+of the whole run (the validity's, the device bytes written and the disk
+after the stop) are compared only when both runs completed. A number zero
+in both runs is left out. It refuses an invalid run, a profiled run, two
+runs whose scenario, corpus, query set or machine differ, by their SHA-256
+in the manifest and its `machine`, and two runs with no stretch complete in
+both. A run stopped from outside the perf harness that the perf harness did
+not catch (step 7 below) may end valid, and `compare` may then take an
+interval holding requests that stop cut.
 
 Remove the cgroup once no run uses it; the perf harness removes the
 children it made in it:
