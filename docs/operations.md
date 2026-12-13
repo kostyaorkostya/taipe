@@ -177,7 +177,7 @@ issued again.
 `docs/taipe-server.service` is an example unit. Its main process is the
 starter.
 
-- The binary. The user the server runs as must be able to read the
+- The executable. The user the server runs as must be able to read the
   server's executable, not only run it: the starter reads it for its
   SHA-256, and stops at once, naming it, when it cannot open it.
 - Sockets. The starter takes its listening sockets by socket activation,
