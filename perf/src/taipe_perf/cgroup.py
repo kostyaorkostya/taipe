@@ -135,16 +135,24 @@ class Cgroup:
         them and everything below them. The driver never outlives the server, so that a request a
         stop cuts is left without a record rather than recorded as failed.
 
-        Raises `RunFailed` when a child does not empty in time.
+        Raises `RunFailed` for the first child that does not empty in time, once it has killed
+        and waited on every child.
         """
+        stuck: list[RunFailed] = []
         for name in self.CHILDREN:
             child = self.child(name)
             if not child.exists():
                 continue
             (child / "cgroup.kill").write_text("1")
-            self.empty(child, self.KILL_WAIT)
+            try:
+                self.empty(child, self.KILL_WAIT)
+            except RunFailed as error:
+                stuck.append(error)
+                continue
             for below, _, _ in sorted(os.walk(child), key=lambda walked: -len(walked[0])):
                 os.rmdir(below)
+        if stuck:
+            raise stuck[0]
 
     @staticmethod
     def empty(cgroup: Path, wait: float) -> None:

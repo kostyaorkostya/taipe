@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 from support import (
+    WITHIN,
     Fifos,
     PerfHarness,
     Said,
@@ -22,7 +23,7 @@ from support import (
 
 from taipe_perf.cgroup import Cgroup
 from taipe_perf.cli import main
-from taipe_perf.exit import Exit
+from taipe_perf.exit import Exit, RunFailed
 from taipe_perf.rundir import RunDirectory
 from taipe_perf.server import Server
 
@@ -558,3 +559,26 @@ def test_a_server_that_stops_before_it_was_asked_to_fails_the_run_and_is_not_com
     assert capsys.readouterr().err == (
         f"taipe-perf: cannot compare: the run in {run_dir} is invalid, failing run, queries\n"
     )
+
+
+@needs_cgroup
+def test_a_child_that_does_not_empty_in_time_leaves_the_others_killed_and_removed(
+    cgroup: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    made = Cgroup(cgroup)
+    made.make_children()
+    server = Cgroup.start(made.child(Cgroup.SERVER), ["sleep", "600"])
+    empty = Cgroup.empty
+
+    def driver_stuck(child: Path, wait: float) -> None:
+        if child.name == Cgroup.DRIVER:
+            raise RunFailed(f"the cgroup {child} still holds processes")
+        empty(child, wait)
+
+    monkeypatch.setattr(Cgroup, "empty", staticmethod(driver_stuck))
+    with pytest.raises(RunFailed, match=f"the cgroup {made.child(Cgroup.DRIVER)} still holds"):
+        made.remove_children()
+    assert server.wait(WITHIN) == -signal.SIGKILL
+    assert [name for name in Cgroup.CHILDREN if made.child(name).exists()] == [Cgroup.DRIVER]
+    monkeypatch.undo()
+    made.remove_children()
