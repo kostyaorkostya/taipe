@@ -317,9 +317,11 @@ sys.exit(7)
 """
 
 
-def recorded_server(tmp_path: Path) -> tuple[Server, Path]:
-    """Starts the fake starter under the fake recorder, in a cgroup directory of its own. The
-    starter takes SIGTERM from the mask it is started with, as the starter does."""
+def recorded_server(tmp_path: Path) -> tuple[Server, Path, int]:
+    """Starts the fake starter under the fake recorder, in a cgroup directory of its own, and
+    returns the server, the cgroup and a pidfd of the starter the test holds itself, which
+    `Server.stop` does not close. The starter takes SIGTERM from the mask it is started with, as
+    the starter does."""
     starter = tmp_path / "taipe-server"
     starter.write_text(FAKE_STARTER)
     starter.chmod(0o755)
@@ -336,15 +338,21 @@ def recorded_server(tmp_path: Path) -> tuple[Server, Path]:
         tmp_path / "server.jsonl",
         [recorder, "record", "--"],
     )
-    return server, cgroup
+    assert server.starter_pidfd is not None
+    return server, cgroup, os.pidfd_open(starter_pid(server.starter_pidfd))
 
 
-def removed(server: Server) -> None:
-    """Kills the starter, while its pidfd is open, and the recorder."""
-    if server.starter_pidfd is not None:
-        with contextlib.suppress(ProcessLookupError):
-            signal.pidfd_send_signal(server.starter_pidfd, signal.SIGKILL)
-        server.close()
+def starter_pid(pidfd: int) -> int:
+    fdinfo = Path(f"/proc/self/fdinfo/{pidfd}").read_text()
+    return int(next(line for line in fdinfo.splitlines() if line.startswith("Pid:")).split()[1])
+
+
+def removed(server: Server, starter: int) -> None:
+    """Kills the starter through the test's own pidfd of it, and the recorder."""
+    with contextlib.suppress(ProcessLookupError):
+        signal.pidfd_send_signal(starter, signal.SIGKILL)
+    os.close(starter)
+    server.close()
     server.process.kill()
     server.process.wait(60)
 
@@ -353,18 +361,15 @@ def test_a_server_started_under_a_recorder_enters_its_cgroup_and_is_stopped_itse
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(Server, "STOP_WAIT", 10.0)
-    server, cgroup = recorded_server(tmp_path)
+    server, cgroup, starter = recorded_server(tmp_path)
     try:
         assert server.started()["fields"]["message"] == "starting"
         assert (cgroup / "cgroup.procs").read_text() == "0\n"
-        assert server.starter_pidfd is not None
-        fdinfo = Path(f"/proc/self/fdinfo/{server.starter_pidfd}").read_text()
-        pid = int(next(line for line in fdinfo.splitlines() if line.startswith("Pid:")).split()[1])
-        status = Path(f"/proc/{pid}/status").read_text()
+        status = Path(f"/proc/{starter_pid(starter)}/status").read_text()
         assert f"PPid:\t{server.process.pid}\n" in status
         assert server.stop() == 7
     finally:
-        removed(server)
+        removed(server, starter)
     assert server.starter_pidfd is None
     said = [json.loads(line) for line in (tmp_path / "server.jsonl").read_text().splitlines()]
     assert [line["fields"]["message"] for line in said] == ["starting", "stopped"]
@@ -375,14 +380,14 @@ def test_a_recorded_server_that_does_not_stop_in_time_is_killed_and_its_recorder
 ) -> None:
     monkeypatch.setattr(Server, "STOP_WAIT", 1.0)
     monkeypatch.setenv("FAKE_STARTER_STAYS", "1")
-    server, _ = recorded_server(tmp_path)
+    server, _, starter = recorded_server(tmp_path)
     try:
         assert server.started()["fields"]["message"] == "starting"
         with pytest.raises(RunFailed, match="did not stop in time"):
             server.stop()
         assert server.process.returncode == -signal.SIGKILL % 256
     finally:
-        removed(server)
+        removed(server, starter)
 
 
 def test_a_command_that_cannot_enter_its_cgroup_under_a_recorder_is_told_as_gone(
