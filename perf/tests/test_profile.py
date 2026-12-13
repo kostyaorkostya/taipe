@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 import os
+import select
 import shutil
 import signal
 import struct
@@ -299,10 +300,13 @@ def test_a_tool_that_fails_as_the_profile_is_made_says_why(
 
 
 FAKE_RECORDER = f"""#!{sys.executable}
-import subprocess, sys
+import os, signal, subprocess, sys
 
 command = sys.argv[sys.argv.index("--") + 1 :]
-sys.exit(subprocess.run(command).returncode)
+code = subprocess.run(command).returncode
+while os.environ.get("FAKE_RECORDER_STAYS"):
+    signal.pause()
+sys.exit(code)
 """
 
 FAKE_STARTER = f"""#!{sys.executable}
@@ -374,6 +378,22 @@ def test_a_server_started_under_a_recorder_enters_its_cgroup_and_is_stopped_itse
     assert server.starter_pidfd is None
     said = [json.loads(line) for line in (tmp_path / "server.jsonl").read_text().splitlines()]
     assert [line["fields"]["message"] for line in said] == ["starting", "stopped"]
+
+
+def test_a_recorded_server_whose_starter_exited_is_told_exited_while_its_recorder_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_RECORDER_STAYS", "1")
+    server, _, starter = recorded_server(tmp_path)
+    try:
+        server.started()
+        assert not server.exited()
+        signal.pidfd_send_signal(starter, signal.SIGTERM)
+        assert select.select([starter], [], [], 60)[0], "the starter never exited"
+        assert server.exited()
+        assert server.process.poll() is None
+    finally:
+        removed(server, starter)
 
 
 def test_a_recorded_server_that_does_not_stop_in_time_is_killed_and_its_recorder_waited_for(

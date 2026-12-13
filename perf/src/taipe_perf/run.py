@@ -311,7 +311,7 @@ class Run:
                         live.stop_tasks()
                     except Failure as error:
                         failed(error)
-                    if server.exited() is not None:
+                    if server.exited():
                         failed(RunFailed(self.UNASKED))
                     try:
                         code = server.stop()

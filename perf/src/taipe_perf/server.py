@@ -2,6 +2,7 @@ import contextlib
 import json
 import os
 import queue
+import select
 import signal
 import subprocess
 from pathlib import Path
@@ -139,8 +140,12 @@ class Server:
             raise RunFailed(f"`admin {' '.join(args)}` failed: {said}")
         return json.loads(done.stdout)
 
-    def exited(self) -> int | None:
-        return self.process.poll()
+    def exited(self) -> bool:
+        """Tells whether the starter has exited: under `perf record`, by its pidfd, since `perf`
+        outlives it a little."""
+        if self.starter_pidfd is None:
+            return self.process.poll() is not None
+        return bool(select.select([self.starter_pidfd], [], [], 0)[0])
 
     def stop(self) -> int:
         """Stops the server as its operator would, by SIGTERM, and returns the starter's exit
