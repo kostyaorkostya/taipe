@@ -638,3 +638,38 @@ def test_a_server_that_reports_a_second_request_to_stop_fails_the_run(
         "error": "another party also asked the server to stop",
     }
     assert {"text": "stopped cleanly"} in server_said(perf_harness)
+
+
+LATE_STARTER = """\
+import json, os, select, signal, sys, time
+
+print(json.dumps({"fields": {"message": "starting"}}), file=sys.stderr, flush=True)
+signal.sigwait((signal.SIGTERM,))
+starter = os.pidfd_open(os.getpid())
+if os.fork() == 0:
+    select.select([starter], [], [])
+    time.sleep(0.5)
+    again = {"fields": {"message": "asked again to stop, killing the processes"}}
+    print(json.dumps(again), file=sys.stderr, flush=True)
+    os._exit(0)
+sys.exit(0)
+"""
+
+
+def test_a_report_written_as_the_starter_exits_is_read_before_the_stop_returns(
+    scratch: Path,
+) -> None:
+    starter = scratch / "taipe-server"
+    starter.write_text(f"#!{sys.executable}\n{LATE_STARTER}")
+    starter.chmod(0o755)
+    (scratch / "server").mkdir()
+    server = Server.start(
+        starter,
+        scratch / "server.toml",
+        scratch / "server",
+        scratch / "admin.sock",
+        scratch / "server.jsonl",
+    )
+    server.started()
+    assert server.stop() == 0
+    assert server.asked_again()
