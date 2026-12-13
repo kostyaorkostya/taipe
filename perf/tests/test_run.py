@@ -494,6 +494,21 @@ def test_a_profiled_backfill_makes_flame_graphs_naming_the_servers_functions(
     assert all(interval["profile"] is not None for interval in report["intervals"])
 
 
+def reported(run_dir: Path, message: str, role: str | None = None) -> list[dict]:
+    """Returns the server's reports of `message`, of `role` where given, once there is one."""
+    deadline = time.monotonic() + WITHIN
+    while True:
+        found = [
+            report
+            for report in messages(run_dir, message)
+            if role is None or report["fields"].get("role") == role
+        ]
+        if found:
+            return found
+        assert time.monotonic() < deadline, f"the server never reported {message} {role}"
+        os.sched_yield()
+
+
 def test_the_starter_reports_a_second_request_to_stop_as_the_perf_harness_reads_it(
     scratch: Path, cgroup: Path, corpus: Path
 ) -> None:
@@ -521,11 +536,12 @@ def test_the_starter_reports_a_second_request_to_stop_as_the_perf_harness_reads_
             prepared.run_dir.file(RunDirectory.SERVER_REPORTS),
         )
         server.started()
+        [front] = reported(prepared.run_dir.path, "spawned", "ingest-front")
+        # A stopped front holds the starter's stop open until its deadline, the drain timeout
+        # plus 10 s, so `stop()`'s SIGTERM always lands as a second request.
+        os.kill(front["fields"]["pid"], signal.SIGSTOP)
         server.process.send_signal(signal.SIGTERM)
-        deadline = time.monotonic() + WITHIN
-        while not messages(prepared.run_dir.path, "stopping"):
-            assert time.monotonic() < deadline, "the starter never said it was stopping"
-            os.sched_yield()
+        reported(prepared.run_dir.path, "stopping")
         assert not server.asked_again()
         assert server.stop() == 0
         assert server.asked_again()
