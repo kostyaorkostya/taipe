@@ -1,10 +1,11 @@
+import itertools
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar, Self
 
 from taipe_perf.exit import UsageError
-from taipe_perf.report import Check, Number, Record, Recorded, RunReport, Show
+from taipe_perf.report import Intervals, Number, Record, Recorded, RunReport, Show
 from taipe_perf.rundir import State
 
 type Markers = frozenset[tuple[str, str | None]]
@@ -12,11 +13,12 @@ type Markers = frozenset[tuple[str, str | None]]
 
 @dataclass(frozen=True)
 class Compared:
-    """A run as `compare` reads it: its directory, its manifest and its report."""
+    """A run as `compare` reads it: its directory, its manifest, its report and its intervals."""
 
     path: Path
     manifest: Record
     report: Record
+    intervals: Intervals
 
     @classmethod
     def read(cls, path: Path) -> Self:
@@ -25,17 +27,52 @@ class Compared:
         Raises `UsageError` as `Recorded.read` does.
         """
         recorded = Recorded.read(path)
-        return cls(path, recorded.manifest, RunReport.of(recorded))
+        return cls(path, recorded.manifest, RunReport.of(recorded), Intervals(recorded))
 
     def refusal(self) -> str | None:
         """Returns why the run must not be compared, or `None` when it may be."""
-        validity = self.report["validity"]
-        if not validity["valid"]:
-            failed = [c["name"] for c in validity["checks"] if c["status"] == Check.FAILED]
-            return f"the run in {self.path} is invalid, failing {', '.join(failed)}"
+        if not self.report["validity"]["valid"]:
+            failed = ", ".join(RunReport.failed(self.report))
+            return f"the run in {self.path} is invalid, failing {failed}"
         if self.manifest["profiled"]:
             return f"the run in {self.path} was profiled"
         return None
+
+    def bounds(self) -> list[Record]:
+        """Returns the bounds of the run's intervals: the start of each and the end of the
+        last."""
+        intervals = self.report["intervals"]
+        return [interval["from"] for interval in intervals] + [i["to"] for i in intervals[-1:]]
+
+    def cuts(self, shared: Markers) -> dict[Markers, int]:
+        """Returns each point of the run, the markers of `shared` it recorded by one of its
+        bounds, with the index of the first bound that reaches it."""
+        cuts: dict[Markers, int] = {}
+        point: Markers = frozenset()
+        for number, bound in enumerate(self.bounds()):
+            point |= Comparison.markers(bound) & shared
+            cuts.setdefault(point, number)
+        return cuts
+
+    def partial(self, taken: range) -> bool:
+        return any(self.report["intervals"][i]["partial"] for i in taken)
+
+    def ticks(self, taken: range) -> tuple[int, int]:
+        """Returns the first tick and the last of the run's intervals `taken`."""
+        intervals = self.report["intervals"]
+        return intervals[taken.start]["from"]["tick"], intervals[taken.stop - 1]["to"]["tick"]
+
+
+@dataclass(frozen=True)
+class Span:
+    """Consecutive intervals of each run, by their indexes in its report, from one point common
+    to both runs to the next. A start of `None` is the first sample, before the first common
+    point, and an end of `None` the last sample, after the last."""
+
+    a: range
+    b: range
+    start: Markers | None
+    end: Markers | None
 
 
 @dataclass(frozen=True)
@@ -50,8 +87,16 @@ class Row:
 class Comparison:
     """`compare`: two runs' reports side by side, with the change in each number.
 
-    It takes the intervals complete in both runs, matched by the markers at their ends, and the
-    numbers of the whole run only when both runs completed. A number zero in both is left out.
+    It takes the stretches complete in both runs and bounded alike in both, by the markers both
+    runs recorded, and the numbers of the whole run only when both runs completed. A number zero
+    in both is left out.
+
+    A run's point at a bound is the set of markers both runs recorded that it had recorded by
+    that bound. Every marker is recorded once in a run, so a run's points only grow; the points
+    a bound of each run reaches first are common to both runs in the same order. Between two
+    common points lies a span: the intervals of each run from the bound that reached the first
+    to the bound that reached the second, compared over their ticks unless one of them is
+    partial.
     """
 
     SAME: ClassVar[tuple[tuple[str, Callable[[Record], Any]], ...]] = (
@@ -60,7 +105,7 @@ class Comparison:
         ("query sets", lambda manifest: (manifest["query_set"] or {}).get("sha256")),
         ("machines", lambda manifest: manifest["machine"]),
     )
-    BOUNDS = ("from", "to", "partial")
+    UNCOMPARED = ("from", "to", "partial")
     FIRST = ("seconds", "tasks", "server", "queries", "pointers")
     WHOLE = ("validity", "written", "disk")
     PROSE = ("detail",)
@@ -70,25 +115,35 @@ class Comparison:
     def __init__(self, a: Compared, b: Compared) -> None:
         self.a = a
         self.b = b
+        self.spans = self.matched()
 
     @classmethod
     def of(cls, a: Path, b: Path) -> Self:
         """Reads the runs at `a` and `b`.
 
         Raises `UsageError` for runs that must not be compared: an invalid or a profiled run,
-        or runs whose scenario, corpus, query set or machine differ; and as `Recorded.read`
-        does.
+        runs whose scenario, corpus, query set or machine differ, or runs with no stretch
+        bounded alike in both and complete in both; and as `Recorded.read` does.
         """
         comparison = cls(Compared.read(a), Compared.read(b))
         for run in (comparison.a, comparison.b):
             if refusal := run.refusal():
                 raise UsageError(f"cannot compare: {refusal}")
-        for what, of in cls.SAME:
-            first, second = of(comparison.a.manifest), of(comparison.b.manifest)
+        for what, value in cls.SAME:
+            first, second = value(comparison.a.manifest), value(comparison.b.manifest)
             if first != second:
                 raise UsageError(
                     f"cannot compare: the runs' {what} differ: {cls.differing(first, second)}"
                 )
+        if not any(map(comparison.compared, comparison.spans)):
+            raise UsageError(
+                "\n".join(
+                    [
+                        "cannot compare: no stretch bounded alike in both runs is complete in both",
+                        *comparison.left_out(),
+                    ]
+                )
+            )
         return comparison
 
     @staticmethod
@@ -102,26 +157,81 @@ class Comparison:
         return f"{first} against {second}"
 
     @staticmethod
-    def key(interval: Record) -> tuple[Markers, Markers]:
-        def markers(bound: Record) -> Markers:
-            return frozenset((m["marker"], m["task"]) for m in bound["markers"])
+    def markers(bound: Record) -> Markers:
+        return frozenset((m["marker"], m["task"]) for m in bound["markers"])
 
-        return markers(interval["from"]), markers(interval["to"])
-
-    def intervals(self) -> list[tuple[int, int]]:
-        """Returns the intervals complete in both runs, as pairs of their indexes in A's report
-        and in B's: neither partial, and with the same markers at their start and at their
-        end."""
-        complete = {
-            self.key(interval): number
-            for number, interval in enumerate(self.b.report["intervals"])
-            if not interval["partial"]
-        }
-        return [
-            (number, complete[self.key(interval)])
-            for number, interval in enumerate(self.a.report["intervals"])
-            if not interval["partial"] and self.key(interval) in complete
+    def matched(self) -> list[Span]:
+        """Returns the runs' spans in order: the intervals before the first point common to both
+        runs, those between each two common points, and those after the last, leaving out an
+        empty one."""
+        shared = frozenset().union(*map(self.markers, self.a.bounds())) & frozenset().union(
+            *map(self.markers, self.b.bounds())
+        )
+        cuts_a, cuts_b = self.a.cuts(shared), self.b.cuts(shared)
+        edges: list[tuple[Markers | None, int, int]] = [
+            (None, 0, 0),
+            *((point, cuts_a[point], cuts_b[point]) for point in cuts_a if point in cuts_b),
+            (None, len(self.a.report["intervals"]), len(self.b.report["intervals"])),
         ]
+        spans = [
+            Span(range(from_a, to_a), range(from_b, to_b), start, end)
+            for (start, from_a, from_b), (end, to_a, to_b) in itertools.pairwise(edges)
+        ]
+        return [span for span in spans if span.a or span.b]
+
+    def partial_in(self, span: Span) -> list[str]:
+        """Returns the names of the runs with a partial interval in `span`."""
+        return [name for name, run, taken in self.sides(span) if run.partial(taken)]
+
+    def sides(self, span: Span) -> tuple[tuple[str, Compared, range], ...]:
+        return (("A", self.a, span.a), ("B", self.b, span.b))
+
+    def compared(self, span: Span) -> bool:
+        return None not in (span.start, span.end) and not self.partial_in(span)
+
+    def left_out(self) -> list[str]:
+        """Returns a line for each span not compared, with why, naming each run's intervals in
+        it."""
+        lines = []
+        for span in self.spans:
+            if self.compared(span):
+                continue
+            partial = self.partial_in(span)
+            reason = (
+                f"partial in {'both' if len(partial) == 2 else partial[0]}"
+                if partial
+                else "not in the other run"
+            )
+            sides = [
+                "; ".join(
+                    f"{name}'s interval {i + 1}, {self.label(run.report['intervals'][i])}"
+                    for i in taken
+                )
+                or f"none of {name}'s"
+                for name, run, taken in self.sides(span)
+            ]
+            lines.append(f"  left out, {reason}: {'; '.join(sides)}")
+        return lines
+
+    def new_at(self, point: Markers | None, before: Markers | None) -> str:
+        """Returns the markers of `point` not in `before`, in the order A recorded them, or `the
+        first sample` for none."""
+        new = (point or frozenset()) - (before or frozenset())
+        return (
+            ", ".join(
+                Show.marker(m)
+                for bound in self.a.bounds()
+                for m in bound["markers"]
+                if (m["marker"], m["task"]) in new
+            )
+            or "the first sample"
+        )
+
+    @staticmethod
+    def numbered(name: str, taken: range) -> str:
+        if len(taken) == 1:
+            return f"{name}'s interval {taken.start + 1}"
+        return f"{name}'s intervals {taken.start + 1}-{taken.stop}"
 
     @classmethod
     def rows(cls, a: Any, b: Any, path: tuple[str, ...] = ()) -> Iterator[Row]:
@@ -212,21 +322,17 @@ class Comparison:
         return isinstance(value, dict) and value["value"] == 0
 
     @staticmethod
-    def edge(bound: Record, otherwise: str) -> str:
-        return ", ".join(Show.marker(m) for m in bound["markers"]) or otherwise
-
-    @classmethod
-    def label(cls, interval: Record) -> str:
+    def label(interval: Record) -> str:
         return (
-            f"{cls.edge(interval['from'], 'the first sample')} to "
-            f"{cls.edge(interval['to'], 'the last sample')}"
+            f"{Show.markers(interval['from']) or 'the first sample'} to "
+            f"{Show.markers(interval['to']) or 'the last sample'}"
         )
 
     @classmethod
     def ordered(cls, interval: Record) -> Record:
-        """Returns the parts of `interval` to compare, the server's and the queries' first."""
+        """Returns the parts of `interval` to compare, in `FIRST`'s order, then the rest."""
         keys = dict.fromkeys([*cls.FIRST, *interval])
-        return {k: interval[k] for k in keys if k in interval and k not in cls.BOUNDS}
+        return {k: interval[k] for k in keys if k in interval and k not in cls.UNCOMPARED}
 
     def render(self) -> str:
         a, b = self.a.report, self.b.report
@@ -247,32 +353,36 @@ class Comparison:
             f"Query set {f'sha256 {query_set}' if query_set else 'none'}",
             "Machine: " + ", ".join(f"{k} {v}" for k, v in manifest["machine"].items()),
         ]
-        pairs = self.intervals()
+        complete = [sum(not i["partial"] for i in report["intervals"]) for report in (a, b)]
         lines += [
             "",
-            f"Intervals complete in both: {len(pairs)}. A number zero in both runs is left out.",
+            (
+                f"Intervals compared: {sum(map(self.compared, self.spans))}, of A's "
+                f"{complete[0]} and B's {complete[1]} complete. A number zero in both runs is "
+                "left out."
+            ),
+            *self.left_out(),
         ]
-        for run, name, taken in (
-            (a, "A", {i for i, _ in pairs}),
-            (b, "B", {j for _, j in pairs}),
-        ):
-            lines += [
-                f"  left out, {name}'s interval {number + 1}: {self.label(interval)}"
-                + (", partial" if interval["partial"] else ", not in the other run")
-                for number, interval in enumerate(run["intervals"])
-                if number not in taken
-            ]
-        for i, j in pairs:
-            first, second = a["intervals"][i], b["intervals"][j]
-            lines += [
-                "",
-                f"A's interval {i + 1}, B's interval {j + 1}: {self.label(first)}",
-                (
-                    f"  ticks: A {first['from']['tick']} to {first['to']['tick']}, "
-                    f"B {second['from']['tick']} to {second['to']['tick']}"
-                ),
-                *self.table(self.rows(self.ordered(first), self.ordered(second))),
-            ]
+        before: Markers | None = None
+        for span in self.spans:
+            if self.compared(span):
+                (from_a, to_a), (from_b, to_b) = self.a.ticks(span.a), self.b.ticks(span.b)
+                lines += [
+                    "",
+                    (
+                        f"{self.numbered('A', span.a)}, {self.numbered('B', span.b)}: "
+                        f"{self.new_at(span.start, before)} to "
+                        f"{self.new_at(span.end, span.start)}"
+                    ),
+                    f"  ticks: A {from_a} to {to_a}, B {from_b} to {to_b}",
+                    *self.table(
+                        self.rows(
+                            self.ordered(self.a.intervals.interval(from_a, to_a)),
+                            self.ordered(self.b.intervals.interval(from_b, to_b)),
+                        )
+                    ),
+                ]
+            before = span.start
         lines += ["", "Whole run:"]
         if a["run"]["state"] == b["run"]["state"] == State.COMPLETED:
             lines += self.table(

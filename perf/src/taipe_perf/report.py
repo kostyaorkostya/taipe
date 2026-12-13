@@ -1191,6 +1191,11 @@ class RunReport:
         }
 
     @staticmethod
+    def failed(report: Record) -> list[str]:
+        """Returns the names of the checks the run failed."""
+        return [c["name"] for c in report["validity"]["checks"] if c["status"] == Check.FAILED]
+
+    @staticmethod
     def exit(report: Record) -> Exit:
         """Returns the perf harness's exit status for the run `report` tells of."""
         if report["run"]["state"] in (State.STOPPED_EARLY, State.CUT_OFF):
@@ -1279,8 +1284,12 @@ class Show:
         return f"{marker['marker']} {marker['task']}" if marker["task"] else marker["marker"]
 
     @classmethod
+    def markers(cls, bound: Record) -> str:
+        return ", ".join(cls.marker(m) for m in bound["markers"])
+
+    @classmethod
     def bound(cls, bound: Record) -> str:
-        markers = ", ".join(cls.marker(m) for m in bound["markers"])
+        markers = cls.markers(bound)
         return f"tick {bound['tick']} ({markers})" if markers else f"tick {bound['tick']}"
 
     @classmethod

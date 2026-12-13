@@ -114,7 +114,7 @@ table, which the `profiling` profile and `scripts/release-build.sh
 --keep-symbols` keep; `--allow-stripped` profiles one without, and its
 flame graphs then name addresses. A run without `--profile` needs none of
 this. A profiled run's numbers are not to be compared with an unprofiled
-run's, and `compare` refuses one.
+run's, and `compare` refuses any profiled run.
 
 The larger scenario, `large.toml`, backfills a corpus of 200 MB and sends
 queries from once 50 MB are stored, so that they overlap ingest and
@@ -139,18 +139,26 @@ perf/.venv/bin/taipe-perf compare perf/runs/smoke-1 perf/runs/smoke-2
 ```
 
 `compare` makes the report of each run directory, as `report` does, without
-writing it, and prints them side by side on standard output: the digest of
-each binary in each run, then, for each interval complete in both runs,
-each number of A, of B, and B's less A's in the number's unit and as a
-share of A's, and each other value, such as the pointers, beside its
-counterpart. Two intervals are the same interval when the same markers lie
-at their start and at their end; an interval partial in either run, or whose
-markers the other run has at no interval's ends, is named and left out. The
-numbers of the whole run, the validity's, the device bytes written and the
-disk after the stop, are compared only when both runs completed. A number
-zero in both runs is left out. It refuses an invalid run, a profiled run,
-and two runs whose scenario, corpus, query set or machine differ, by their
-digests in the manifest and its `machine`.
+writing it, and prints them side by side on standard output: the SHA-256 of
+each binary in each run, then, for each stretch complete in both runs, each
+number of A, of B, and B's less A's in the number's unit and as a share of
+A's, and each other value, such as the pointers, beside its counterpart. A
+stretch is bounded alike in both runs when the markers both runs recorded
+are the same at its start and at its end. Where markers that share a tick in
+one run fall on several ticks in the other, the consecutive intervals of a
+run between two such bounds are compared as one, over the ticks from the
+first's start to the last's end, with the numbers `report` would give an
+interval between them. What happens between the bounds may differ, as when
+a task starts before ingest completes in one run and after it in the other.
+A stretch with a partial interval in either run is left out, and so are the
+intervals before the first bound both runs share and after the last. Each
+one left out is named, with why: partial in A, in B or in both, or not in
+the other run. The numbers of the whole run (the validity's, the device
+bytes written and the disk after the stop) are compared only when both runs
+completed. A number zero in both runs is left out. It refuses an invalid
+run, a profiled run, two runs whose scenario, corpus, query set or machine
+differ, by their SHA-256 in the manifest and its `machine`, and two runs
+with no stretch complete in both.
 
 Remove the cgroup once no run uses it; the perf harness removes the
 children it made in it:
@@ -188,7 +196,9 @@ TAIPE_PERF_CGROUP=/sys/fs/cgroup/perf TAIPE_PERF_BINARIES=$PWD/target/profiling 
 
 `report` exits with the status of the run it reports: 5 for a run stopped
 early or cut off, else 4 for an invalid run, else 0. `compare` exits 0 once
-it has printed the comparison, and 2 otherwise.
+it has printed the comparison, and 2 for runs it refuses, or for a directory
+that holds no manifest or whose run is still running. Like `report`, it
+stops at once on an interrupt.
 
 ## Scenario
 

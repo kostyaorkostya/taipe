@@ -5,11 +5,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from test_report_queries import request
+from test_report_queries import run_dir as queries_run
 
 from taipe_perf.cli import main
 from taipe_perf.compare import Comparison, Row
 from taipe_perf.exit import Exit
-from taipe_perf.report import NumberClass
+from taipe_perf.report import Intervals, NumberClass, Recorded, Show
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -102,7 +104,10 @@ def test_two_runs_are_compared_side_by_side_by_interval_with_the_change_in_each_
     assert f"Scenario sha256 {'5c' * 32}" in lines
     assert f"Corpus sha256 {'cc' * 32}" in lines
     assert "Query set none" in lines
-    assert "Intervals complete in both: 2. A number zero in both runs is left out." in lines
+    assert (
+        "Intervals compared: 2, of A's 2 and B's 2 complete. A number zero in both runs is "
+        "left out."
+    ) in lines
     first = (
         "A's interval 1, B's interval 1: task-start backfill to ingest-complete, task-end backfill"
     )
@@ -182,13 +187,13 @@ def test_a_run_stopped_early_is_compared_over_the_intervals_complete_in_both(
     out = compared(complete, stopped, capsys)
     lines = lines_of(out)
     assert f"B: {stopped}, stopped early at marker 3 (interrupt)" in lines
-    assert "Intervals complete in both: 1. A number zero in both runs is left out." in lines
     assert (
-        "  left out, A's interval 2: ingest-complete, task-end backfill to index-complete, "
-        "not in the other run"
+        "Intervals compared: 1, of A's 2 and B's 1 complete. A number zero in both runs is left "
+        "out."
     ) in lines
     assert (
-        "  left out, B's interval 2: ingest-complete, task-end backfill to interrupt, partial"
+        "  left out, partial in B: A's interval 2, ingest-complete, task-end backfill to "
+        "index-complete; B's interval 2, ingest-complete, task-end backfill to interrupt"
     ) in lines
     assert [line for line in lines if line.startswith("A's interval")] == [
         "A's interval 1, B's interval 1: task-start backfill to ingest-complete, task-end backfill"
@@ -199,24 +204,172 @@ def test_a_run_stopped_early_is_compared_over_the_intervals_complete_in_both(
 
     out = compared(stopped, complete, capsys)
     lines = lines_of(out)
-    assert "Intervals complete in both: 1. A number zero in both runs is left out." in lines
     assert (
-        "  left out, A's interval 2: ingest-complete, task-end backfill to interrupt, partial"
-        in lines
-    )
+        "Intervals compared: 1, of A's 1 and B's 2 complete. A number zero in both runs is left "
+        "out."
+    ) in lines
+    assert (
+        "  left out, partial in A: A's interval 2, ingest-complete, task-end backfill to "
+        "interrupt; B's interval 2, ingest-complete, task-end backfill to index-complete"
+    ) in lines
+    whole = lines.index("Whole run:")
+    assert lines[whole + 1] == "  left out: a run did not complete"
 
 
-def test_runs_without_an_interval_complete_in_both_are_compared_over_none(
+def test_runs_with_no_stretch_complete_in_both_are_refused(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     complete = fixture(tmp_path, "complete", "complete")
     stopped = fixture(tmp_path, "stopped", "stopped")
-    lines = lines_of(compared(complete, stopped, capsys))
-    assert "Intervals complete in both: 0. A number zero in both runs is left out." in lines
-    assert not any(line.startswith("A's interval") for line in lines)
+    assert main(["compare", str(complete), str(stopped)]) == Exit.USAGE
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert err == (
+        "taipe-perf: cannot compare: no stretch bounded alike in both runs is complete in both\n"
+        "  left out, partial in B: A's interval 1, task-start backfill to ingest-complete, "
+        "task-end backfill; B's interval 1, task-start backfill to interrupt, task-end backfill\n"
+        "  left out, not in the other run: A's interval 2, ingest-complete, task-end backfill to "
+        "index-complete; none of B's\n"
+    )
+
+
+def faster_index(run_dir: Path) -> None:
+    """Makes index complete in the sample ingest completes in, the run ending there."""
+    rewrite(
+        run_dir / "markers.jsonl",
+        lambda markers: [m | {"tick": 2, "time": 2.0} if m["tick"] == 3 else m for m in markers],
+    )
+    rewrite(run_dir / "samples.jsonl", lambda samples: [s for s in samples if s["tick"] != 3])
+    rewrite(run_dir / "metrics.jsonl", lambda scrapes: [s for s in scrapes if s["tick"] != 3])
+
+
+def test_intervals_whose_markers_share_a_tick_in_the_other_run_are_compared_as_one(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    complete = fixture(tmp_path, "complete", "complete")
+    faster = fixture(tmp_path, "complete", "faster")
+    faster_index(faster)
+    out = compared(complete, faster, capsys)
+    lines = lines_of(out)
     assert (
-        "  left out, B's interval 1: task-start backfill to interrupt, task-end backfill, partial"
+        "Intervals compared: 1, of A's 2 and B's 1 complete. A number zero in both runs is left "
+        "out."
     ) in lines
+    assert not [line for line in lines if line.startswith("  left out")]
+    heading = (
+        "A's intervals 1-2, B's interval 1: task-start backfill to ingest-complete, "
+        "task-end backfill, index-complete"
+    )
+    assert lines[lines.index(heading) + 1] == "  ticks: A 0 to 3, B 0 to 2"
+    merged = Intervals(Recorded.read(complete)).interval(0, 3)
+    assert row(out, "seconds", heading)[2] == Show.number(merged["seconds"]) == "3.000 s"
+    cpu = Show.number(merged["server"]["cpu_seconds"])
+    assert row(out, "server.cpu_seconds", heading)[2] == cpu
+
+    lines = lines_of(compared(faster, complete, capsys))
+    assert (
+        "A's interval 1, B's intervals 1-2: task-start backfill to ingest-complete, "
+        "task-end backfill, index-complete"
+    ) in lines
+    assert not [line for line in lines if line.startswith("  left out")]
+
+
+def test_a_marker_only_one_run_recorded_does_not_split_a_span(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def stops_after_ingest(manifest: dict) -> None:
+        manifest["scenario"]["table"]["run"]["stop_after"] = "ingest"
+
+    indexed = fixture(tmp_path, "complete", "indexed")
+    faster_index(indexed)
+    edit_manifest(indexed, stops_after_ingest)
+    ingested = fixture(tmp_path, "complete", "ingested")
+    faster_index(ingested)
+    rewrite(ingested / "markers.jsonl", lambda markers: markers[:3])
+    edit_manifest(ingested, stops_after_ingest)
+    lines = lines_of(compared(indexed, ingested, capsys))
+    assert not [line for line in lines if line.startswith("  left out")]
+    assert (
+        "A's interval 1, B's interval 1: task-start backfill to ingest-complete, task-end backfill"
+    ) in lines
+
+
+def cut_off_before_index(run_dir: Path) -> None:
+    """Makes the run one whose perf harness died after the sample at tick 3, before it recorded
+    that sample's index-complete."""
+    rewrite(run_dir / "markers.jsonl", lambda markers: markers[:3])
+    (run_dir / "state.json").unlink()
+
+
+def test_a_complete_interval_beside_one_cut_off_is_left_out_as_partial_in_the_other_run(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    complete = fixture(tmp_path, "complete", "complete")
+    cut = fixture(tmp_path, "complete", "cut")
+    cut_off_before_index(cut)
+    lines = lines_of(compared(complete, cut, capsys))
+    assert f"B: {cut}, cut off at marker 2 (task-end backfill): its perf harness ended" in " ".join(
+        lines
+    )
+    assert (
+        "  left out, partial in B: A's interval 2, ingest-complete, task-end backfill to "
+        "index-complete; B's interval 2, ingest-complete, task-end backfill to the last sample"
+    ) in lines
+    lines = lines_of(compared(cut, complete, capsys))
+    assert (
+        "  left out, partial in A: A's interval 2, ingest-complete, task-end backfill to the "
+        "last sample; B's interval 2, ingest-complete, task-end backfill to index-complete"
+    ) in lines
+
+
+def test_a_span_with_requests_a_stop_cut_is_left_out_and_the_others_compared(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    requests = [request(0.0, 1, hits=1), request(1.0, 1, hits=1), request(2.5, 1, hits=1)]
+    whole = queries_run(tmp_path / "whole", requests)
+    cut = queries_run(tmp_path / "cut", requests[::2], unrecorded=(1.0,))
+    for a, b, partial in ((whole, cut, "B"), (cut, whole, "A")):
+        lines = lines_of(compared(a, b, capsys))
+        assert (
+            f"  left out, partial in {partial}: A's interval 1, task-start backfill, task-start "
+            "search to ingest-complete, index-complete, task-end backfill; B's interval 1, "
+            "task-start backfill, task-start search to ingest-complete, index-complete, "
+            "task-end backfill"
+        ) in lines
+        assert [line for line in lines if line.startswith("A's interval")] == [
+            (
+                "A's interval 2, B's interval 2: ingest-complete, index-complete, task-end "
+                "backfill to task-end search"
+            )
+        ]
+
+
+def test_the_parts_of_an_interval_come_in_firsts_order_then_the_rest(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    requests = [request(0.0, 1, hits=1), request(1.0, 1, hits=1), request(2.5, 1, hits=1)]
+    run = queries_run(tmp_path, requests)
+    names = [line[1].strip() for line in compared(run, run, capsys) if line[1:]]
+    start = names.index("number") + 1
+    parts = [
+        name.split(".")[0]
+        for name in names[start : names.index("number", start)]
+        if " " not in name
+    ]
+    assert list(dict.fromkeys(parts)) == [*Comparison.FIRST, "processes", "clients"]
+
+
+def test_a_run_that_failed_and_was_then_stopped_at_once_is_refused(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    complete = fixture(tmp_path, "complete", "complete")
+    failed = fixture(tmp_path, "complete", "failed")
+    state = {"state": "stopped_early", "at_once": True, "marker": None, "error": "it stalled"}
+    (failed / "state.json").write_text(json.dumps(state))
+    assert main(["compare", str(complete), str(failed)]) == Exit.USAGE
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert err == f"taipe-perf: cannot compare: the run in {failed} is invalid, failing run\n"
 
 
 def profiled(manifest: dict) -> None:

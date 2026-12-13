@@ -8,7 +8,7 @@ from taipe_perf.clock import SystemClock
 from taipe_perf.compare import Comparison
 from taipe_perf.exit import Exit, Failure, Interrupted, UsageError
 from taipe_perf.profile import Profile, ProfileFailed, Recorder
-from taipe_perf.report import Check, RunReport
+from taipe_perf.report import RunReport
 from taipe_perf.run import Given, Run
 from taipe_perf.rundir import RunDirectory, State
 
@@ -64,8 +64,9 @@ def parser() -> argparse.ArgumentParser:
         "compare",
         help="compare two runs",
         description="Prints the reports of two runs side by side, with the change in each "
-        "number, over the intervals complete in both. Refuses an invalid or a profiled run, and "
-        "runs whose scenario, corpus, query set or machine differ.",
+        "number, over the stretches bounded alike and complete in both. Refuses an invalid or a "
+        "profiled run, runs whose scenario, corpus, query set or machine differ, and runs with "
+        "no such stretch.",
     )
     compare.add_argument("a", type=Path, metavar="A", help="the first run directory")
     compare.add_argument("b", type=Path, metavar="B", help="the second run directory")
@@ -158,7 +159,7 @@ def reported(path: Path) -> int:
     except UsageError as error:
         Run.say(str(error))
         return error.exit
-    failed = [c["name"] for c in report["validity"]["checks"] if c["status"] == Check.FAILED]
+    failed = RunReport.failed(report)
     Run.say(
         f"reported in {path / RunReport.TEXT}: "
         + (f"invalid, failing {', '.join(failed)}" if failed else "valid")
