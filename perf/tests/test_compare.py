@@ -105,8 +105,8 @@ def test_two_runs_are_compared_side_by_side_by_interval_with_the_change_in_each_
     assert f"Corpus sha256 {'cc' * 32}" in lines
     assert "Query set none" in lines
     assert (
-        "Intervals compared: 2, of A's 2 and B's 2 complete. A number zero in both runs is "
-        "left out."
+        "Intervals compared: A's 2 of 2 and B's 2 of 2 complete, in 2 stretches. "
+        "A number zero in both runs is left out."
     ) in lines
     first = (
         "A's interval 1, B's interval 1: task-start backfill to ingest-complete, task-end backfill"
@@ -188,8 +188,8 @@ def test_a_run_stopped_early_is_compared_over_the_intervals_complete_in_both(
     lines = lines_of(out)
     assert f"B: {stopped}, stopped early at marker 3 (interrupt)" in lines
     assert (
-        "Intervals compared: 1, of A's 2 and B's 1 complete. A number zero in both runs is left "
-        "out."
+        "Intervals compared: A's 1 of 2 and B's 1 of 1 complete, in 1 stretch. "
+        "A number zero in both runs is left out."
     ) in lines
     assert (
         "  left out, partial in B: A's interval 2, ingest-complete, task-end backfill to "
@@ -205,8 +205,8 @@ def test_a_run_stopped_early_is_compared_over_the_intervals_complete_in_both(
     out = compared(stopped, complete, capsys)
     lines = lines_of(out)
     assert (
-        "Intervals compared: 1, of A's 1 and B's 2 complete. A number zero in both runs is left "
-        "out."
+        "Intervals compared: A's 1 of 1 and B's 1 of 2 complete, in 1 stretch. "
+        "A number zero in both runs is left out."
     ) in lines
     assert (
         "  left out, partial in A: A's interval 2, ingest-complete, task-end backfill to "
@@ -252,8 +252,8 @@ def test_intervals_whose_markers_share_a_tick_in_the_other_run_are_compared_as_o
     out = compared(complete, faster, capsys)
     lines = lines_of(out)
     assert (
-        "Intervals compared: 1, of A's 2 and B's 1 complete. A number zero in both runs is left "
-        "out."
+        "Intervals compared: A's 2 of 2 and B's 1 of 1 complete, in 1 stretch. A number zero in "
+        "both runs is left out."
     ) in lines
     assert not [line for line in lines if line.startswith("  left out")]
     heading = (

@@ -153,7 +153,9 @@ a task starts before ingest completes in one run and after it in the other.
 A stretch with a partial interval in either run is left out, and so are the
 intervals before the first bound both runs share and after the last. Each
 one left out is named, with why: partial in A, in B or in both, or not in
-the other run. The numbers of the whole run (the validity's, the device
+the other run. A line before them counts the intervals of each run the
+compared stretches hold, of those complete, and the stretches. The numbers
+of the whole run (the validity's, the device
 bytes written and the disk after the stop) are compared only when both runs
 completed. A number zero in both runs is left out. It refuses an invalid
 run, a profiled run, two runs whose scenario, corpus, query set or machine

@@ -353,13 +353,21 @@ class Comparison:
             f"Query set {f'sha256 {query_set}' if query_set else 'none'}",
             "Machine: " + ", ".join(f"{k} {v}" for k, v in manifest["machine"].items()),
         ]
-        complete = [sum(not i["partial"] for i in report["intervals"]) for report in (a, b)]
+        taken = [span for span in self.spans if self.compared(span)]
+        counts = [
+            f"{name}'s {sum(len(span_of(span)) for span in taken)} of "
+            f"{sum(not i['partial'] for i in report['intervals'])}"
+            for name, report, span_of in (
+                ("A", a, lambda span: span.a),
+                ("B", b, lambda span: span.b),
+            )
+        ]
         lines += [
             "",
             (
-                f"Intervals compared: {sum(map(self.compared, self.spans))}, of A's "
-                f"{complete[0]} and B's {complete[1]} complete. A number zero in both runs is "
-                "left out."
+                f"Intervals compared: {counts[0]} and {counts[1]} complete, in {len(taken)} "
+                f"{'stretch' if len(taken) == 1 else 'stretches'}. A number zero in both runs "
+                "is left out."
             ),
             *self.left_out(),
         ]
