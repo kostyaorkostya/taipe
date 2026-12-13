@@ -191,8 +191,9 @@ class Placement:
 class Profile:
     """What a recording says of each process in each interval: the samples of its call stacks,
     and the time its threads were on and off CPU between their context switches, summed over its
-    threads. It reads `perf script` output, and hands on each sample it places, its command name
-    replaced by its interval and process, to be demangled and collapsed."""
+    threads. It reads `perf script` output as `c++filt` demangled it, and hands on each sample it
+    places, its command name replaced by its interval and process, to `inferno-collapse-perf` to
+    be collapsed."""
 
     HEADER = re.compile(
         r"^\s*(?P<comm>.*?)\s+(?P<pid>\d+)/(?P<tid>\d+)\s+(?P<time>\d+\.\d+):\s*(?P<rest>.*)$"
@@ -217,8 +218,9 @@ class Profile:
         return f"{interval.name}:{process}"
 
     def read(self, lines: Iterable[str], out: Callable[[str], None]) -> None:
-        """Reads the lines of `perf script --show-switch-events`, and writes to `out` those of
-        each sample placed in an interval, with each `->` in its frames written `→`."""
+        """Reads the lines of `perf script --show-switch-events`, demangled by `c++filt`, and
+        writes to `out` those of each sample placed in an interval, with each `->` in its frames
+        written `→`."""
         placed = False
         for line in lines:
             if not line.strip():
