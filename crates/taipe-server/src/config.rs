@@ -178,6 +178,24 @@ pub struct Listen {
     pub metrics: Option<PathBuf>,
 }
 
+impl Listen {
+    /// Returns the keys of the first two sockets set to the same path.
+    fn shared_path(&self) -> Option<(&'static str, &'static str)> {
+        let paths = [
+            ("admin", &self.admin),
+            ("backup", &self.backup),
+            ("metrics", &self.metrics),
+        ];
+        paths.iter().enumerate().find_map(|(at, &(first, path))| {
+            let path = path.as_ref()?;
+            paths[at + 1..]
+                .iter()
+                .find(|&&(_, other)| other.as_ref() == Some(path))
+                .map(|&(second, _)| (first, second))
+        })
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IngestSection {
@@ -268,6 +286,8 @@ pub enum ConfigError {
     RelativeTemp,
     #[error("temp.spill must be at most {}", i32::MAX)]
     SpillPastInt,
+    #[error("listen.{1} must be a path other than listen.{0}, as each is a socket of its own")]
+    SharedSocketPath(&'static str, &'static str),
     #[error("ingest.worker.sync must be longer than zero")]
     ZeroSync,
     #[error(
@@ -346,6 +366,9 @@ impl ServerConfig {
         }
         if i32::try_from(self.temp.spill).is_err() {
             return Err(ConfigError::SpillPastInt);
+        }
+        if let Some((first, second)) = self.listen.shared_path() {
+            return Err(ConfigError::SharedSocketPath(first, second));
         }
         for (service, ttl) in [
             ("ingest", self.ingest.connection_ttl),
@@ -793,6 +816,40 @@ mod tests {
         let past = most.cast_unsigned() + 1;
         let config = ServerConfig::for_test(&format!("[temp]\nspill = {past}\n"));
         assert!(matches!(config.validate(), Err(ConfigError::SpillPastInt)));
+    }
+
+    #[test]
+    fn two_sockets_listening_at_one_path_are_refused() {
+        let validated = |admin: &str, backup: &str, metrics: &str| {
+            ServerConfig::for_test(&format!(
+                "[listen]\nadmin = \"{admin}\"\nbackup = \"{backup}\"\nmetrics = \"{metrics}\"\n"
+            ))
+            .validate()
+        };
+        assert!(validated("/run/a", "/run/b", "/run/c").is_ok());
+        for (admin, backup, metrics, first, second) in [
+            ("/run/a", "/run/a", "/run/c", "admin", "backup"),
+            ("/run/a", "/run/b", "/run/a", "admin", "metrics"),
+            ("/run/a", "/run/b", "/run//b", "backup", "metrics"),
+            ("/run/a", "/run/a", "/run/a", "admin", "backup"),
+        ] {
+            let refused = validated(admin, backup, metrics).unwrap_err();
+            assert!(
+                matches!(refused, ConfigError::SharedSocketPath(a, b) if (a, b) == (first, second)),
+                "{refused}"
+            );
+        }
+        assert_eq!(
+            validated("/run/a", "/run/a", "/run/c")
+                .unwrap_err()
+                .to_string(),
+            "listen.backup must be a path other than listen.admin, as each is a socket of its own"
+        );
+        assert!(
+            ServerConfig::for_test("[listen]\nadmin = \"/run/a\"\n")
+                .validate()
+                .is_ok()
+        );
     }
 
     #[test]
