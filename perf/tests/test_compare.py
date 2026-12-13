@@ -490,3 +490,20 @@ def test_a_value_only_one_run_holds_is_compared_with_none_and_zero_in_both_left_
         ["zero.one", "resource", "0", "2", "+2"],
         ["extra.search.planned", "resource", "-", "5"],
     ]
+
+
+def test_a_stretch_partial_in_both_runs_is_left_out_as_such(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    a = fixture(tmp_path, "complete", "a")
+    b = fixture(tmp_path, "complete", "b")
+    cut_off_before_index(a)
+    cut_off_before_index(b)
+    lines = lines_of(compared(a, b, capsys))
+    assert (
+        "  left out, partial in both: A's interval 2, ingest-complete, task-end backfill to the "
+        "last sample; B's interval 2, ingest-complete, task-end backfill to the last sample"
+    ) in lines
+    assert [line for line in lines if line.startswith("A's interval")] == [
+        "A's interval 1, B's interval 1: task-start backfill to ingest-complete, task-end backfill"
+    ]
