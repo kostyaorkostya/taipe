@@ -286,9 +286,13 @@ complete, is stopped in order and ends invalid.
 4. Starts the server in `server`, on its rendered configuration. Its
    starter makes its own cgroups inside. With `--profile`, `perf record`
    starts it, through `sh`, which moves itself into `server` and then
-   becomes the starter, so that `perf` stays outside the server's cgroups;
-   the perf harness signals the starter itself to stop it, and `perf` exits
-   with the starter's status once it has.
+   becomes the starter, so that `perf` stays outside the server's cgroups.
+   The perf harness signals the starter itself to stop it, and `perf` exits
+   with the starter's status once the starter has ended, unless `perf`
+   itself fails, which stops the starter and exits with `perf`'s error. Only
+   when the starter ended before its pid was known is `perf` signalled
+   instead. A starter that does not stop in time is killed, and `perf`
+   waited for, so that the recording is whole.
 5. Creates the topic `perf`, and issues the identity `collector`, which
    writes it, and `driver`, which reads and searches it.
 6. Samples the run every second, starts and ends the tasks as their starts
@@ -319,10 +323,10 @@ before the server's start, stop the run at once: the processes in the
 cgroup's children are killed, nothing more is measured, and the run ends
 `stopped_early` with `at_once`. It acts as soon as the work under way gets
 back from a system call or a SQLite statement, such as a `dbstat` scan in
-step 7. Two of the same signal sent within the few milliseconds the server
-or the collector is being started, and its reports' reader with it, or the
-driver, or within the microseconds the perf harness takes to count a
-signal, are taken as one. Later signals are ignored.
+step 7. Two of the same signal sent within the moment the server (with
+`--profile`, `perf record` and the server) or the collector is being
+started, and its reports' reader with it, or the driver, or within the
+microseconds the perf harness takes to count a signal, are taken as one. Later signals are ignored.
 
 ## Run directory
 
@@ -349,7 +353,7 @@ and the ones after that a second apart.
 | `metrics.jsonl` | a scrape of the metrics socket a line: `tick`, `time`, `wall`, `tasks`, and `metrics`, each metric's series as their labels and value, or `error` when the scrape failed |
 | `state.json` | `state`: `running`, `completed`, `stopped_early` or `failed`, with `error` for the last and `at_once` for a run stopped at once, and `marker`, the last marker recorded. The perf harness holds an `flock` on the run directory until it has written its last state: a run that says `running`, or has no `state.json`, while no perf harness holds that lock was cut off. |
 | `pids.jsonl` | with `--profile`, a line a sample: its `tick`, the `monotonic` clock's time, in seconds, that `perf` stamps its samples with too, and in `processes` the pids each of the server's cgroups held, as `samples.jsonl` names them, the starter included; every process has the command name `exe`, so a pid is told to a process by the cgroup it was last seen in |
-| `perf.data` | with `--profile`, the recording of the server: user-space call stacks by frame pointers at 999 samples a second of CPU time (`cpu-clock:u`), and context switches; `perf script -i perf.data` reads it while the binaries stay where they were |
+| `perf.data` | with `--profile`, the recording of the server: user-space call stacks by frame pointers at 999 samples a second of user CPU time (`cpu-clock:u`), and context switches; `perf script -i perf.data` reads it while the binaries stay where they were |
 | `profile/` | with `--profile`, for each interval of the report, a directory named by its ticks, such as `2-62`, holding for each process with a sample its collapsed stacks (`indexer.folded`), rooted at the process's name, with Rust's names demangled and without their crates' disambiguators, and its flame graph (`indexer.svg`); and `profile.json`, which lists for each interval (`from` and `to` ticks) each process seen: its `samples`, its threads' time `on_cpu` and `off_cpu` from each context switch to the next, in seconds, and its `folded` and `flamegraph` files, or `null` without a sample; and the samples placed in no interval or process (`unplaced`): before the first sample, after the last, or of a pid no sample saw. `inferno-flamegraph profile/2-62/indexer.folded` makes a graph again, and `inferno-diff-folded` compares two |
 | `status.jsonl` | the `topic` records `taipe-server status` printed once the server stopped cleanly, each with the topic's id and name; its other records are left out, its `stream` records naming the corpus's paths |
 | `report.json`, `report.txt`, `summary.md` | the report |
@@ -363,9 +367,10 @@ stored and indexed at the end, entries skipped, the requests the plan
 holds and its own rate, and those whose hits differ from or pass what their
 queries predict); `resource` (CPU, memory, stalls, memory events,
 throttling, bytes written and read, sizes on disk, a profile's samples and
-time on CPU); or `timing` (times, time off CPU included, latencies, rates, what was ingested and indexed and the requests planned
-and recorded in an interval, since where a marker falls depends on the
-sampling, what came of requests, which depends on the load, and how many
+time on CPU); or `timing` (times, time off CPU included, latencies, rates,
+what was ingested and indexed and the requests planned and recorded in an
+interval, since where a marker falls depends on the sampling, what came of
+requests, which depends on the load, and how many
 were answered before and after index complete). A tick or a
 marker's `seq` is an identifier, not a number of the run. The classes are a
 first guess. `report.txt` holds the same numbers as words, and `summary.md`
