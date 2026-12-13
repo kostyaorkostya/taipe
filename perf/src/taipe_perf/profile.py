@@ -198,7 +198,8 @@ class Profile:
         r"^\s*(?P<comm>.*?)\s+(?P<pid>\d+)/(?P<tid>\d+)\s+(?P<time>\d+\.\d+):\s*(?P<rest>.*)$"
     )
     SWITCH = "PERF_RECORD_SWITCH"
-    FRAME_SEPARATORS = ((";", ":"), ("->", "→"))
+    INLINING = "->"
+    ARROW = "→"
     DISAMBIGUATOR = re.compile(r"(?<=\w)\[[0-9a-f]{1,16}\]")
     FIELDS = "comm,pid,tid,time,event,ip,sym,dso"
     TOOL_WAIT = 600.0
@@ -217,7 +218,7 @@ class Profile:
 
     def read(self, lines: Iterable[str], out: Callable[[str], None]) -> None:
         """Reads the lines of `perf script --show-switch-events`, and writes to `out` those of
-        each sample placed in an interval, with `FRAME_SEPARATORS` in its frames replaced."""
+        each sample placed in an interval, with each `->` in its frames written `→`."""
         placed = False
         for line in lines:
             if not line.strip():
@@ -228,7 +229,7 @@ class Profile:
             header = self.HEADER.match(line)
             if header is None:
                 if placed:
-                    out(self.frame(line))
+                    out(line.replace(self.INLINING, self.ARROW))
                 continue
             pid, tid, time = int(header["pid"]), int(header["tid"]), float(header["time"])
             rest = header["rest"]
@@ -242,12 +243,6 @@ class Profile:
                 continue
             self.samples[where] += 1
             out(f"{self.label(*where)} {pid}/{tid} {header['time']}: {rest}\n")
-
-    @classmethod
-    def frame(cls, line: str) -> str:
-        for separator, kept in cls.FRAME_SEPARATORS:
-            line = line.replace(separator, kept)
-        return line
 
     def switch(self, pid: int, tid: int, time: float, into: bool) -> None:
         if (last := self.last.get(tid)) is not None:
@@ -346,9 +341,8 @@ class Profile:
     ) -> None:
         """Reads `recording` through `perf script` and `c++filt`, which demangles its names, and
         has `inferno-collapse-perf` collapse the samples placed into `collapsed`. A demangled
-        name may hold a `;`, which the collapser takes for the end of a frame, or a `->`, at
-        which it splits a frame in two as Java's inlining: `read` replaces both. Without
-        `symbols`, a frame is named by its address.
+        name may hold a `->`, at which the collapser splits a frame in two as Java's inlining:
+        `read` writes it `→`. Without `symbols`, a frame is named by its address.
 
         Raises `ProfileFailed` with what the last tool of the pipeline that failed said: one
         that ends early has those before it fail on a broken pipe.
