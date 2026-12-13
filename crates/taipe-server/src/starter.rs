@@ -148,6 +148,9 @@ pub fn run(
     random: Box<dyn Random>,
     clock: Box<dyn Clock>,
 ) -> ExitCode {
+    // Before forbidding core dumps: a process whose user cannot read its
+    // executable is undumpable, its `/proc/self` files are root's, and that
+    // write would fail with a bare EACCES.
     let executable = match Starter::open_executable() {
         Ok(executable) => executable,
         Err(error) => {
@@ -452,10 +455,7 @@ impl Starter {
         })
     }
 
-    /// Opens the server's executable, before anything else is set up: the
-    /// kernel makes a process whose user cannot read its executable
-    /// undumpable, and its `/proc/self` files root's, so forbidding core
-    /// dumps would fail first, with an error that names neither.
+    /// Opens the server's executable, naming it when its user cannot read it.
     fn open_executable() -> Result<File, StartError> {
         let executable = Path::new("/proc/self/exe");
         match File::open(executable) {
