@@ -213,8 +213,9 @@ class Run:
         stops the server, and removes the cgroup's children, and the data directory unless kept.
 
         Returns how the run ended, `State.STOPPED_EARLY` when a stop signal arrived; raises
-        `RunFailed` when the server fails to start, register or stop, or a task fails, or the run
-        makes no progress.
+        `RunFailed` when the server fails to start, register or stop, exits before it is asked to
+        stop, or its starter reports a second request to stop, or a task fails, or the run makes
+        no progress.
         """
         try:
             ended = self.serve(clock)
