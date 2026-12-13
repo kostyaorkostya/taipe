@@ -574,7 +574,7 @@ def test_a_server_that_stops_before_it_was_asked_to_fails_the_run_and_is_not_com
 
 
 @needs_cgroup
-def test_a_child_that_does_not_empty_in_time_leaves_the_others_killed_and_removed(
+def test_children_that_do_not_empty_in_time_leave_the_others_killed_and_removed(
     cgroup: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     made = Cgroup(cgroup)
@@ -582,16 +582,17 @@ def test_a_child_that_does_not_empty_in_time_leaves_the_others_killed_and_remove
     server = Cgroup.start(made.child(Cgroup.SERVER), ["sleep", "600"])
     empty = Cgroup.empty
 
-    def driver_stuck(child: Path, wait: float) -> None:
-        if child.name == Cgroup.DRIVER:
+    def stuck(child: Path, wait: float) -> None:
+        if child.name in (Cgroup.DRIVER, Cgroup.COLLECTOR):
             raise RunFailed(f"the cgroup {child} still holds processes")
         empty(child, wait)
 
-    monkeypatch.setattr(Cgroup, "empty", staticmethod(driver_stuck))
+    monkeypatch.setattr(Cgroup, "empty", staticmethod(stuck))
     with pytest.raises(RunFailed, match=f"the cgroup {made.child(Cgroup.DRIVER)} still holds"):
         made.remove_children()
     assert server.wait(WITHIN) == -signal.SIGKILL
-    assert [name for name in Cgroup.CHILDREN if made.child(name).exists()] == [Cgroup.DRIVER]
+    left = [name for name in Cgroup.CHILDREN if made.child(name).exists()]
+    assert left == [Cgroup.DRIVER, Cgroup.COLLECTOR]
     monkeypatch.undo()
     made.remove_children()
 
