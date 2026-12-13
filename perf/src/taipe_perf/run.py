@@ -57,6 +57,7 @@ class Given:
     keep_data: bool
     profile: bool = False
     allow_stripped: bool = False
+    profile_frequency: int = Recorder.FREQUENCY
 
 
 @dataclass(frozen=True)
@@ -98,7 +99,7 @@ class Run:
             binaries = Binaries.given(given.server, given.collector, given.bench)
             recorder = symbols = None
             if given.profile:
-                recorder = Recorder.given()
+                recorder = Recorder.given(given.profile_frequency)
                 symbols = binaries.server.has_symbols()
                 if not symbols and not given.allow_stripped:
                     raise Unusable(
@@ -202,7 +203,7 @@ class Run:
             "environment": self.environment,
             "profiled": self.recorder is not None,
             "profile": (
-                {"options": list(Recorder.OPTIONS), "symbols": self.symbols}
+                {"options": Recorder.options(self.recorder.frequency), "symbols": self.symbols}
                 if self.recorder
                 else None
             ),

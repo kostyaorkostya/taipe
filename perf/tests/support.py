@@ -385,7 +385,7 @@ class PerfHarness:
 
 FAKE_PERF = """\
 case "$1" in
-record) [ -z "$FAKE_PERF_REFUSES" ] && exit 0; printf '%s\\nmore\\n' "$FAKE_PERF_REFUSES" >&2; exit 255 ;;
+record) echo "$@" > "$FAKE_PERF_RECORDED"; [ -z "$FAKE_PERF_REFUSES" ] && exit 0; printf '%s\\nmore\\n' "$FAKE_PERF_REFUSES" >&2; exit 255 ;;
 stat) echo "$FAKE_PERF_CYCLES,,cycles:u,1,100.00,," >&2 ;;
 script) [ -z "$FAKE_SCRIPT_FAILS" ] && exec /bin/cat "$FAKE_SCRIPT"; echo "$FAKE_SCRIPT_FAILS" >&2; exit 1 ;;
 esac
@@ -399,8 +399,9 @@ printf '0-1:indexer;main;run 3\\n1-3:query-worker;search 2\\n1-3:indexer;write 1
 
 
 def fake_tools(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *names: str) -> Path:
-    """Puts fakes of the recorder's tools named on a `PATH` of their own: `perf` records when
-    `FAKE_PERF_REFUSES` is empty, says `FAKE_PERF_CYCLES` cycles, and prints `FAKE_SCRIPT` as its
+    """Puts fakes of the recorder's tools named on a `PATH` of their own: `perf` keeps the
+    arguments it last recorded with in `tools/recorded`, records when `FAKE_PERF_REFUSES` is
+    empty, says `FAKE_PERF_CYCLES` cycles, and prints `FAKE_SCRIPT` as its
     script; the collapser keeps what it is handed in `FAKE_HANDED` and prints three stacks;
     `c++filt` passes them on; the flame graph is its arguments and its input."""
     bodies = {
@@ -417,4 +418,5 @@ def fake_tools(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *names: str) -> 
     for name in ("FAKE_PERF_REFUSES", "FAKE_SCRIPT_FAILS"):
         monkeypatch.setenv(name, "")
     monkeypatch.setenv("FAKE_PERF_CYCLES", "1234")
+    monkeypatch.setenv("FAKE_PERF_RECORDED", str(directory / "recorded"))
     return directory

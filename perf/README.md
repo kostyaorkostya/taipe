@@ -112,9 +112,12 @@ processes its user starts, which `kernel.perf_event_paranoid` up to 2
 allows; it records user space only. The server's binary must have a symbol
 table, which the `profiling` profile and `scripts/release-build.sh
 --keep-symbols` keep; `--allow-stripped` profiles one without, and its
-flame graphs then name addresses. A run without `--profile` needs none of
-this. A profiled run's numbers are not to be compared with an unprofiled
-run's, and `compare` refuses any profiled run.
+flame graphs then name addresses. `perf` samples 999 times a second of
+the server's user CPU time, or `--profile-frequency N` times; it refuses a
+frequency above `kernel.perf_event_max_sample_rate`, which the kernel
+lowers on its own when sampling takes too long. A run without `--profile`
+needs none of this. A profiled run's numbers are not to be compared with an
+unprofiled run's, and `compare` refuses any profiled run.
 
 The larger scenario, `large.toml`, backfills a corpus of 200 MB and sends
 queries from once 50 MB are stored, so that they overlap ingest and
@@ -193,8 +196,8 @@ TAIPE_PERF_CGROUP=/sys/fs/cgroup/perf TAIPE_PERF_BINARIES=$PWD/target/profiling 
 |---|---|
 | 0 | a completed valid run |
 | 1 | the perf harness failed |
-| 2 | a usage error: the command line or the scenario is wrong, `--allow-stripped` is given without `--profile`, its query plan is empty or its mix names a tag no query holds, the server refuses the configuration it renders, or the run directory exists; for `report` and `compare`, a directory that holds no manifest or whose run is still running; for `compare`, runs it refuses |
-| 3 | an environment the perf harness cannot use: a binary that does not run, a cgroup, a corpus or a query set it cannot use; with `--profile`, a tool missing from `PATH`, `perf` not allowed to record, or a server binary without a symbol table and no `--allow-stripped` |
+| 2 | a usage error: the command line or the scenario is wrong, `--allow-stripped` or `--profile-frequency` is given without `--profile`, a `--profile-frequency` that is not a whole number above 0, its query plan is empty or its mix names a tag no query holds, the server refuses the configuration it renders, or the run directory exists; for `report` and `compare`, a directory that holds no manifest or whose run is still running; for `compare`, runs it refuses |
+| 3 | an environment the perf harness cannot use: a binary that does not run, a cgroup, a corpus or a query set it cannot use; with `--profile`, a tool missing from `PATH`, `perf` not allowed to record (at the frequency given too), or a server binary without a symbol table and no `--allow-stripped` |
 | 4 | an invalid run: the server failed to start, register or stop, exited before the perf harness asked it to stop (it was found exited when the perf harness came to ask it), or its starter reported that request as a second one (another party also asked it to stop), the collector or the driver failed, the run made no progress, or a check of its report failed |
 | 5 | a run stopped early by SIGINT, SIGTERM or SIGHUP, or, for `report`, one whose perf harness ended without stopping it |
 
@@ -390,7 +393,7 @@ and the ones after that a second apart.
 
 | File | Holds |
 |---|---|
-| `manifest.json` | the scenario, the rendered configuration, what was rendered so that runs behave alike (`steadied`), each binary's path and SHA-256, the machine (architecture, CPU model, cores, memory, kernel), the data directory's path, filesystem and device, the corpus by the SHA-256 its manifest gives, the query set (`query_set`, or `null` without one) by its path and SHA-256 with each query's `id`, `tags`, `hits` and `limit` but not its terms, the cgroup, what the environment allowed (`environment`: whether `perf` may record as a profiled run does, and whether it counts CPU cycles, a hardware counter, `null` without `perf`), whether the run was profiled (`profiled`), and for a profiled run `perf record`'s options and whether the server's binary had a symbol table (`profile`, else `null`) |
+| `manifest.json` | the scenario, the rendered configuration, what was rendered so that runs behave alike (`steadied`), each binary's path and SHA-256, the machine (architecture, CPU model, cores, memory, kernel), the data directory's path, filesystem and device, the corpus by the SHA-256 its manifest gives, the query set (`query_set`, or `null` without one) by its path and SHA-256 with each query's `id`, `tags`, `hits` and `limit` but not its terms, the cgroup, what the environment allowed (`environment`: whether `perf` may record as a profiled run does, and whether it counts CPU cycles, a hardware counter, `null` without `perf`), whether the run was profiled (`profiled`), and for a profiled run `perf record`'s options, its frequency (`-F`) among them, and whether the server's binary had a symbol table (`profile`, else `null`) |
 | `plan.jsonl` | the query plan of the queries task, as the scenario section says, written before the run starts |
 | `requests.jsonl` | the record of each request of the plan that the driver finished, a line each, in the order they finished: the plan line's number (`line`) and fields, the times it was `sent`, its handshake done (`connected`, `null` on an open pooled connection) and `answered`, in seconds from the driver's start, its `outcome` (`answered`, a refusal's reason such as `busy`, `deadline` or `denied`, `turned_away`, `closed`, `ended` or `failed`), the `hits` its first page held and the `error` |
 | `server.toml` | the server's configuration |
@@ -401,7 +404,7 @@ and the ones after that a second apart.
 | `metrics.jsonl` | a scrape of the metrics socket a line: `tick`, `time`, `wall`, `tasks`, and `metrics`, each metric's series as their labels and value, or `error` when the scrape failed |
 | `state.json` | `state`: `running`, `completed`, `stopped_early` or `failed`, with `at_once` for a run stopped at once, and `marker`, the last marker recorded; and `error`, once the run has failed. The perf harness writes a failure during the tasks as it finds it, before the markers it leads to, and a server's exit with a failure once it has read the server's last output, which can take up to a minute; a run stopped at once, or whose perf harness dies, after a failure was written keeps it. The perf harness holds an `flock` on the run directory until it has written its last state: a run that says `running`, or has no `state.json`, while no perf harness holds that lock was cut off. |
 | `pids.jsonl` | with `--profile`, a line a sample: its `tick`, the `monotonic` clock's time, in seconds, that `perf` stamps its samples with too, and in `processes` the pids each of the server's cgroups held, as `samples.jsonl` names them, the starter included; every process has the command name `exe`, so a pid is told to a process by the cgroup it was last seen in |
-| `perf.data` | with `--profile`, the recording of the server: user-space call stacks by frame pointers at 999 samples a second of user CPU time (`cpu-clock:u`), and context switches; `perf script -i perf.data` reads it while the binaries stay where they were |
+| `perf.data` | with `--profile`, the recording of the server: user-space call stacks by frame pointers at `--profile-frequency` samples a second of user CPU time (`cpu-clock:u`; 999 unless given), and context switches; `perf script -i perf.data` reads it while the binaries stay where they were |
 | `profile/` | with `--profile`, for each interval of the report, a directory named by its ticks, such as `2-62`, holding for each process with a sample its collapsed stacks (`indexer.folded`), rooted at the process's name, with Rust's names demangled and without their crates' disambiguators, a `->` in a name written `→`, at which `inferno-collapse-perf` would split a frame in two, and a `;` written `:` by `inferno-collapse-perf`, and its flame graph (`indexer.svg`); and `profile.json`, which lists for each interval (`from` and `to` ticks) each process seen: its `samples`, its threads' time `on_cpu` and `off_cpu` from each context switch to the next, in seconds, and its `folded` and `flamegraph` files, or `null` without a sample; and the samples placed in no interval or process (`unplaced`): before the first sample, after the last, or of a pid no sample saw. `inferno-flamegraph profile/2-62/indexer.folded` makes a graph again, and `inferno-diff-folded` compares two |
 | `status.jsonl` | the `topic` records `taipe-server status` printed once the server stopped cleanly, each with the topic's id and name; its other records are left out, its `stream` records naming the corpus's paths |
 | `report.json`, `report.txt`, `summary.md` | the report |

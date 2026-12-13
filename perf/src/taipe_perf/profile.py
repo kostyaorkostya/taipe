@@ -26,23 +26,26 @@ class Recorder:
 
     `perf` samples user-space call stacks by frame pointers, on a clock of CPU time, with
     context-switch events, its times on `CLOCK_MONOTONIC`, the clock the run's samples are
-    timed on. It neither collects build ids nor copies binaries into a cache: a profile is made
-    from the binaries the run was given, which stay where they are.
+    timed on, `frequency` times a second of CPU time; `perf` refuses a frequency above the
+    kernel's `perf_event_max_sample_rate` rather than lower it. It neither collects build ids
+    nor copies binaries into a cache: a profile is made from the binaries the run was given,
+    which stay where they are.
     """
+
+    FREQUENCY = 999
 
     perf: str
     collapse: str
     flamegraph: str
     demangle: str
+    frequency: int = FREQUENCY
 
     EVENT = "cpu-clock:u"
-    FREQUENCY = 999
+    QUIET = "-q"
     OPTIONS = (
-        "-q",
         "-e",
         EVENT,
-        "-F",
-        str(FREQUENCY),
+        "--strict-freq",
         "--call-graph",
         "fp",
         "--user-callchains",
@@ -57,8 +60,9 @@ class Recorder:
     SAID = 4096
 
     @classmethod
-    def given(cls) -> Self:
-        """Finds the tools and checks that `perf` may record here as a recorded run does.
+    def given(cls, frequency: int = FREQUENCY) -> Self:
+        """Finds the tools and checks that `perf` may record here as a recorded run at
+        `frequency` does.
 
         Raises `Unusable` naming a tool missing, or what `perf` said when it refused.
         """
@@ -67,21 +71,27 @@ class Recorder:
         if missing:
             raise Unusable(f"--profile needs {', '.join(missing)} on PATH")
         perf, collapse, flamegraph, demangle = (p for p in found.values() if p is not None)
-        if (refused := cls.refused(perf)) is not None:
+        if (refused := cls.refused(perf, frequency)) is not None:
             raise Unusable(f"--profile: perf may not record here: {refused}")
-        return cls(perf, collapse, flamegraph, demangle)
+        return cls(perf, collapse, flamegraph, demangle, frequency)
+
+    @classmethod
+    def options(cls, frequency: int) -> list[str]:
+        """Returns `perf record`'s options for a recording at `frequency`."""
+        return [cls.QUIET, *cls.OPTIONS, "-F", str(frequency)]
 
     def command(self, recording: Path) -> list[str | Path]:
         """Returns the command that records the command put after it into `recording`."""
-        return [self.perf, "record", *self.OPTIONS, "-o", recording, "--"]
+        return [self.perf, "record", *self.options(self.frequency), "-o", recording, "--"]
 
     @classmethod
-    def refused(cls, perf: str) -> str | None:
-        """Records `true` as a recorded run records the server, writing the recording nowhere,
-        and returns what `perf` said if it failed, or `None`."""
+    def refused(cls, perf: str, frequency: int = FREQUENCY) -> str | None:
+        """Records `true` as a recorded run at `frequency` records the server, writing the
+        recording nowhere, and returns what `perf` said if it failed, or `None`. It leaves out
+        `-q`, with which `perf` refuses a frequency without a word."""
         try:
             done = subprocess.run(
-                [perf, "record", *cls.OPTIONS, "-o", "-", "--", "true"],
+                [perf, "record", *cls.OPTIONS, "-F", str(frequency), "-o", "-", "--", "true"],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,

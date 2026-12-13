@@ -259,7 +259,7 @@ def test_profiling_a_server_without_symbols_is_refused_and_makes_nothing(
     assert not [path for path in given["cgroup"].iterdir() if path.is_dir()]
 
 
-def prepared(given: dict[str, Path], **profile: bool) -> dict:
+def prepared(given: dict[str, Path], **profile: bool | int) -> dict:
     """Prepares a run of `given` and returns its manifest."""
     run = Run.prepare(
         Given(
@@ -282,8 +282,37 @@ def test_a_server_without_symbols_is_profiled_when_allowed_and_the_run_is_marked
     fake_tools(tmp_path, monkeypatch)
     manifest = prepared(given, profile=True, allow_stripped=True)
     assert manifest["profiled"] is True
-    assert manifest["profile"] == {"options": list(Recorder.OPTIONS), "symbols": False}
+    assert manifest["profile"] == {"options": Recorder.options(999), "symbols": False}
     assert manifest["environment"] == {"perf": True, "hardware_counters": True}
+
+
+@pytest.mark.parametrize(
+    "given_frequency",
+    [["--profile-frequency", "4999"], ["--profile", "--profile-frequency", "0"]],
+)
+def test_a_profile_frequency_without_profiling_or_not_above_zero_is_a_usage_error(
+    given: dict[str, Path], given_frequency: list[str]
+) -> None:
+    with pytest.raises(SystemExit) as exited:
+        main([*argv(given), *given_frequency])
+    assert exited.value.code == Exit.USAGE
+    assert not given["run_dir"].exists()
+
+
+def test_the_profile_frequency_given_is_the_one_perf_is_probed_and_recorded_at(
+    given: dict[str, Path],
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    directory = fake_tools(tmp_path, monkeypatch)
+    monkeypatch.setenv("FAKE_PERF_REFUSES", "Maximum frequency rate (30500 Hz) exceeded.")
+    assert main([*argv(given), "--profile", "--profile-frequency", "40000"]) == Exit.UNUSABLE
+    assert "Maximum frequency rate (30500 Hz) exceeded." in capsys.readouterr().err
+    assert "-F 40000" in (directory / "recorded").read_text()
+    monkeypatch.setenv("FAKE_PERF_REFUSES", "")
+    manifest = prepared(given, profile=True, allow_stripped=True, profile_frequency=4999)
+    assert manifest["profile"]["options"] == Recorder.options(4999)
 
 
 def test_a_missing_tool_fails_only_a_profiled_run(

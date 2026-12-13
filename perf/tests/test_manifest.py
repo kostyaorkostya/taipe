@@ -250,11 +250,12 @@ def test_the_manifest_records_what_the_run_was_given_and_where_it_ran(tmp_path: 
     assert config["resources"]["memory"] == 1 << 30
     json.dumps(manifest)
     recorded = dataclasses.replace(
-        run, recorder=Recorder("perf", "collapse", "graph", "demangle"), symbols=False
+        run, recorder=Recorder("perf", "collapse", "graph", "demangle", 4999), symbols=False
     )
     manifest = recorded.manifest(machine, Mount("/", "xfs", "/dev/vda3"))
     assert manifest["profiled"] is True
-    assert manifest["profile"] == {"options": list(Recorder.OPTIONS), "symbols": False}
+    assert manifest["profile"] == {"options": Recorder.options(4999), "symbols": False}
+    assert manifest["profile"]["options"][-2:] == ["-F", "4999"]
     json.dumps(manifest)
 
 

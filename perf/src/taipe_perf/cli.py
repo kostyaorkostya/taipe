@@ -53,6 +53,12 @@ def parser() -> argparse.ArgumentParser:
         action="store_true",
         help="with --profile, profile a server binary without a symbol table",
     )
+    run.add_argument(
+        "--profile-frequency",
+        type=frequency,
+        metavar="N",
+        help=f"with --profile, sample N times a second of CPU time (default {Recorder.FREQUENCY})",
+    )
     report = commands.add_parser(
         "report",
         help="report a run",
@@ -73,11 +79,20 @@ def parser() -> argparse.ArgumentParser:
     return parser
 
 
+def frequency(text: str) -> int:
+    """Reads a sampling frequency, a whole number of times a second above 0."""
+    if not text.isdigit() or int(text) == 0:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a whole number above 0")
+    return int(text)
+
+
 def main(argv: list[str] | None = None) -> int:
     commands = parser()
     args = commands.parse_args(argv)
     if args.command == "run" and args.allow_stripped and not args.profile:
         commands.error("--allow-stripped needs --profile")
+    if args.command == "run" and args.profile_frequency is not None and not args.profile:
+        commands.error("--profile-frequency needs --profile")
     if args.command == "report":
         return reported(args.run_dir)
     if args.command == "compare":
@@ -93,6 +108,7 @@ def main(argv: list[str] | None = None) -> int:
             keep_data=args.keep_data,
             profile=args.profile,
             allow_stripped=args.allow_stripped,
+            profile_frequency=args.profile_frequency or Recorder.FREQUENCY,
         )
         return run(given)
 

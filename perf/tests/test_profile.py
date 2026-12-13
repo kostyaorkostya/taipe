@@ -183,12 +183,15 @@ def test_the_recorder_is_given_its_tools_from_the_path(
     directory = fake_tools(tmp_path, monkeypatch)
     recorder = Recorder.given()
     assert recorder == Recorder(
-        *(str(directory / name) for name in Recorder.TOOLS),
+        *(str(directory / name) for name in Recorder.TOOLS), Recorder.FREQUENCY
     )
     assert recorder.command(tmp_path / "perf.data") == [
         str(directory / "perf"),
         "record",
+        "-q",
         *Recorder.OPTIONS,
+        "-F",
+        "999",
         "-o",
         tmp_path / "perf.data",
         "--",
@@ -554,3 +557,28 @@ def test_collapsed_stacks_are_read_and_kept_as_utf8_under_any_locale(
     )
     assert done.returncode == 0, done.stderr[-4096:]
     assert (run / "profile/0-1/indexer.folded").read_bytes() == ("indexer;<fn() → T> 3\n".encode())
+
+
+def test_the_recorder_samples_at_the_frequency_given_and_probes_perf_at_it_aloud(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = fake_tools(tmp_path, monkeypatch)
+    recorder = Recorder.given(4999)
+    assert recorder.frequency == 4999
+    assert (directory / "recorded").read_text().split() == [
+        "record",
+        *Recorder.OPTIONS,
+        "-F",
+        "4999",
+        "-o",
+        "-",
+        "--",
+        "true",
+    ]
+    assert recorder.command(tmp_path / "perf.data")[-5:] == [
+        "-F",
+        "4999",
+        "-o",
+        tmp_path / "perf.data",
+        "--",
+    ]
