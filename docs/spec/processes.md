@@ -1068,7 +1068,11 @@ injected into each process is on the starter's own page
     `chaos.slow.duration`;
   - `squeeze`: the process's `memory.high` at its floor for
     `chaos.squeeze.duration`, so the kernel reclaims and throttles it
-    without killing it.
+    without killing it. A process whose memory limit is its floor, by
+    default every process but the indexer, the query worker and the ingest
+    worker ([operations.md](../operations.md#memory)), is not squeezed: its
+    `memory.high` at its floor equals its `memory.max`. The injection is
+    still counted.
 - `slow` and `squeeze` need the cpu and the memory controller. Without one,
   the starter never draws that fault.
 - A fault that lasts ends when its duration passes, when its group
