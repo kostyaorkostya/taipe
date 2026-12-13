@@ -507,3 +507,25 @@ def test_a_stretch_partial_in_both_runs_is_left_out_as_such(
     assert [line for line in lines if line.startswith("A's interval")] == [
         "A's interval 1, B's interval 1: task-start backfill to ingest-complete, task-end backfill"
     ]
+
+
+def test_a_heading_names_the_markers_in_the_order_a_recorded_them(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    complete = fixture(tmp_path, "complete", "complete")
+    swapped = fixture(tmp_path, "complete", "swapped")
+    rewrite(
+        swapped / "markers.jsonl",
+        lambda markers: [
+            markers[0],
+            markers[2] | {"seq": 1},
+            markers[1] | {"seq": 2},
+            markers[3],
+        ],
+    )
+    for a, b, order in (
+        (complete, swapped, "ingest-complete, task-end backfill"),
+        (swapped, complete, "task-end backfill, ingest-complete"),
+    ):
+        lines = lines_of(compared(a, b, capsys))
+        assert f"A's interval 1, B's interval 1: task-start backfill to {order}" in lines
