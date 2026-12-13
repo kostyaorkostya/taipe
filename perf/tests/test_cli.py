@@ -8,9 +8,10 @@ from support import corpus, fake_cgroup, fake_tools, script
 
 from taipe_perf.cgroup import Cgroup
 from taipe_perf.cli import main
-from taipe_perf.exit import Exit, Interrupted, Unusable
+from taipe_perf.exit import Exit, Interrupted, RunFailed, Unusable
 from taipe_perf.profile import Recorder
-from taipe_perf.run import Given, Run
+from taipe_perf.run import Ended, Given, Run
+from taipe_perf.rundir import State
 
 
 @pytest.fixture
@@ -299,3 +300,48 @@ def test_a_missing_tool_fails_only_a_profiled_run(
     assert manifest["profiled"] is False
     assert manifest["profile"] is None
     assert manifest["environment"] == {"perf": False, "hardware_counters": None}
+
+
+def test_an_unprofiled_run_records_what_perf_allows(
+    given: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_tools(tmp_path, monkeypatch)
+    manifest = prepared(given)
+    assert manifest["profiled"] is False
+    assert manifest["environment"] == {"perf": True, "hardware_counters": True}
+
+
+@pytest.mark.parametrize(
+    ("ended", "said"),
+    [
+        (RunFailed("the server exited with 1 as it started"), "no profile was made"),
+        (Ended(State.STOPPED_EARLY, None, at_once=True), None),
+    ],
+)
+def test_a_failed_profiled_run_is_profiled_and_one_stopped_at_once_is_not(
+    given: dict[str, Path],
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    ended: RunFailed | Ended,
+    said: str | None,
+) -> None:
+    fake_tools(tmp_path, monkeypatch)
+    monkeypatch.setenv("FAKE_SCRIPT_FAILS", "no recording here")
+    monkeypatch.setenv("FAKE_HANDED", str(tmp_path / "handed"))
+
+    def carry_out(self: Run, clock: object) -> Ended:
+        if isinstance(ended, RunFailed):
+            raise ended
+        return ended
+
+    monkeypatch.setattr(Run, "carry_out", carry_out)
+    code = main([*argv(given), "--profile", "--allow-stripped"])
+    told = capsys.readouterr().err
+    if said is None:
+        assert code == Exit.STOPPED
+        assert "no profile was made" not in told
+        assert "flame graphs in" not in told
+    else:
+        assert code == Exit.INVALID
+        assert "no profile was made: perf script exited with 1: no recording here" in told

@@ -453,8 +453,9 @@ def test_an_interrupted_backfill_leaves_a_readable_run_directory(
 def test_a_profiled_backfill_makes_flame_graphs_naming_the_servers_functions(
     scratch: Path, cgroup: Path, corpus: Path
 ) -> None:
-    if not all(shutil.which(tool) for tool in Recorder.TOOLS) or not Recorder.allowed()["perf"]:
-        pytest.skip("needs perf permitted to record, and inferno and c++filt, on PATH")
+    paranoid = Path("/proc/sys/kernel/perf_event_paranoid")
+    if not all(shutil.which(tool) for tool in Recorder.TOOLS) or int(paranoid.read_text()) > 2:
+        pytest.skip("needs perf, inferno and c++filt on PATH and perf_event_paranoid at most 2")
     code, said, run_dir = run(
         scratch, cgroup, corpus, "--profile", tasks=BACKFILL, stop='stop_after = "index"\n'
     )
@@ -476,8 +477,14 @@ def test_a_profiled_backfill_makes_flame_graphs_naming_the_servers_functions(
         if process["flamegraph"]
     ]
     assert graphs
+    times = [
+        process for interval in profile["intervals"] for process in interval["processes"].values()
+    ]
+    assert any(process["on_cpu"] > 0 for process in times)
+    assert any(process["off_cpu"] > 0 for process in times)
     folded = "".join((run_dir / process["folded"]).read_text() for process in graphs)
-    assert "taipe_" in folded
+    assert "taipe_server::" in folded
+    assert "_RNv" not in folded
     assert any("taipe_" in (run_dir / process["flamegraph"]).read_text() for process in graphs)
     report = json.loads((run_dir / "report.json").read_text())
     assert report["profile"]["made"] is True

@@ -26,27 +26,27 @@ PIDS = [
 ]
 
 SCRIPT = """\
-exe  100/100  9.500000: cpu-clock:u:
+sh  100/100  9.500000: cpu-clock:u:
 \t    5600 before (/srv/taipe-server)
 
-exe  100/101  10.200000: cpu-clock:u:
+taipe-server  100/101  10.200000: cpu-clock:u:
 \t    5601 taipe_core::search::run (/srv/taipe-server)
 \t    5602 main (/srv/taipe-server)
 
-exe  100/101  10.500000: PERF_RECORD_SWITCH IN
-exe  100/101  10.700000: PERF_RECORD_SWITCH OUT
-exe  200/200  11.000000: cpu-clock:u:
+taipe-server  100/101  10.500000: PERF_RECORD_SWITCH IN
+taipe-server  100/101  10.700000: PERF_RECORD_SWITCH OUT
+taipe-server  200/200  11.000000: cpu-clock:u:
 \t    5603 taipe_roles::query::search (/srv/taipe-server)
 
-exe  999/999  11.200000: cpu-clock:u:
+taipe-server  999/999  11.200000: cpu-clock:u:
 \t    5604 elsewhere (/srv/other)
 
-exe  100/101  11.500000: PERF_RECORD_SWITCH IN
-exe  100/101  11.600000: PERF_RECORD_SWITCH OUT
-exe  300/300  12.500000: cpu-clock:u:
+taipe-server  100/101  11.500000: PERF_RECORD_SWITCH IN
+taipe-server  100/101  11.600000: PERF_RECORD_SWITCH OUT
+taipe-server  300/300  12.500000: cpu-clock:u:
 \t    5605 taipe_sqlite::index::write (/srv/taipe-server)
 
-exe  100/101  13.000000: cpu-clock:u:
+taipe-server  100/101  13.000000: cpu-clock:u:
 \t    5606 after (/srv/taipe-server)
 
 """.replace(":u:\n", ":u: \n")
