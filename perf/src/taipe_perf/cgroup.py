@@ -132,8 +132,8 @@ class Cgroup:
 
     def remove_children(self) -> None:
         """Kills what the children hold, the driver's first and the server's last, and removes
-        them and everything below them. The driver never outlives the server, so that a request a
-        stop cuts is left without a record rather than recorded as failed.
+        them and everything below them. On this stop the driver dies before the server, so that a
+        request the stop cuts is left without a record rather than recorded as failed.
 
         Raises `RunFailed` for the first child that does not empty in time, once it has killed
         and waited on every child.
