@@ -158,6 +158,18 @@ def test_a_failed_cleanup_still_removes_the_data_directory_and_reports_the_first
     assert not data_directories(scratch)
 
 
+def test_a_run_whose_cleanup_fails_after_a_clean_stop_writes_that_failure(
+    scratch: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    run = given(scratch, fake_cgroup(scratch / "cgroup", "cpu memory io"))
+    assert main(argv(scratch, run)) == Exit.INVALID
+    assert "cannot remove the cgroup's children" in capsys.readouterr().err
+    state = json.loads((scratch / "run" / "state.json").read_text())
+    assert state["state"] == "failed"
+    assert state["error"].startswith("cannot remove the cgroup's children")
+    assert not data_directories(scratch)
+
+
 @needs_cgroup
 def test_a_server_that_fails_and_does_not_stop_is_reported_by_its_first_failure(
     scratch: Path, cgroup: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
