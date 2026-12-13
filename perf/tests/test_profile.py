@@ -1,7 +1,9 @@
+import contextlib
 import io
 import json
 import os
 import shutil
+import signal
 import struct
 import sys
 from pathlib import Path
@@ -12,7 +14,7 @@ from support import fake_tools, script
 from taipe_perf.binaries import Binary
 from taipe_perf.cgroup import Cgroup
 from taipe_perf.cli import profiled
-from taipe_perf.exit import Unusable
+from taipe_perf.exit import RunFailed, Unusable
 from taipe_perf.profile import Placement, Profile, ProfileFailed, Recorder, Span
 from taipe_perf.server import Server
 
@@ -295,27 +297,37 @@ def test_a_tool_that_fails_as_the_profile_is_made_says_why(
         Profile.make(run, Recorder(*(str(directory / name) for name in Recorder.TOOLS)))
 
 
-FAKE_STARTER = f"""#!{sys.executable}
-import signal, sys
+FAKE_RECORDER = f"""#!{sys.executable}
+import subprocess, sys
 
-signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGTERM,))
+command = sys.argv[sys.argv.index("--") + 1 :]
+sys.exit(subprocess.run(command).returncode)
+"""
+
+FAKE_STARTER = f"""#!{sys.executable}
+import os, signal, sys
+
 print('{{"fields": {{"message": "starting"}}}}', file=sys.stderr, flush=True)
+if os.environ.get("FAKE_STARTER_STAYS"):
+    while True:
+        signal.pause()
 signal.sigwait((signal.SIGTERM,))
 print('{{"fields": {{"message": "stopped"}}}}', file=sys.stderr, flush=True)
 sys.exit(7)
 """
 
 
-def test_a_server_started_under_a_recorder_enters_its_cgroup_and_is_stopped_itself(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    recorder = script(tmp_path / "perf", 'while [ "$1" != -- ]; do shift; done; shift; "$@"')
+def recorded_server(tmp_path: Path) -> tuple[Server, Path]:
+    """Starts the fake starter under the fake recorder, in a cgroup directory of its own. The
+    starter takes SIGTERM from the mask it is started with, as the starter does."""
     starter = tmp_path / "taipe-server"
     starter.write_text(FAKE_STARTER)
     starter.chmod(0o755)
+    recorder = tmp_path / "perf"
+    recorder.write_text(FAKE_RECORDER)
+    recorder.chmod(0o755)
     cgroup = tmp_path / "server"
     cgroup.mkdir()
-    monkeypatch.setattr(Server, "STOP_WAIT", 10.0)
     server = Server.start(
         starter,
         tmp_path / "server.toml",
@@ -324,6 +336,24 @@ def test_a_server_started_under_a_recorder_enters_its_cgroup_and_is_stopped_itse
         tmp_path / "server.jsonl",
         [recorder, "record", "--"],
     )
+    return server, cgroup
+
+
+def removed(server: Server) -> None:
+    """Kills the starter, while its pidfd is open, and the recorder."""
+    if server.starter is not None:
+        with contextlib.suppress(ProcessLookupError):
+            signal.pidfd_send_signal(server.starter, signal.SIGKILL)
+        server.close()
+    server.process.kill()
+    server.process.wait(60)
+
+
+def test_a_server_started_under_a_recorder_enters_its_cgroup_and_is_stopped_itself(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(Server, "STOP_WAIT", 10.0)
+    server, cgroup = recorded_server(tmp_path)
     try:
         assert server.started()["fields"]["message"] == "starting"
         assert (cgroup / "cgroup.procs").read_text() == "0\n"
@@ -334,11 +364,25 @@ def test_a_server_started_under_a_recorder_enters_its_cgroup_and_is_stopped_itse
         assert f"PPid:\t{server.process.pid}\n" in status
         assert server.stop() == 7
     finally:
-        server.process.kill()
-        server.process.wait()
+        removed(server)
     assert server.starter is None
     said = [json.loads(line) for line in (tmp_path / "server.jsonl").read_text().splitlines()]
     assert [line["fields"]["message"] for line in said] == ["starting", "stopped"]
+
+
+def test_a_recorded_server_that_does_not_stop_in_time_is_killed_and_its_recorder_waited_for(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(Server, "STOP_WAIT", 1.0)
+    monkeypatch.setenv("FAKE_STARTER_STAYS", "1")
+    server, _ = recorded_server(tmp_path)
+    try:
+        assert server.started()["fields"]["message"] == "starting"
+        with pytest.raises(RunFailed, match="did not stop in time"):
+            server.stop()
+        assert server.process.returncode == -signal.SIGKILL % 256
+    finally:
+        removed(server)
 
 
 def test_a_command_that_cannot_enter_its_cgroup_under_a_recorder_is_told_as_gone(

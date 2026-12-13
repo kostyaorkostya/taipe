@@ -139,7 +139,8 @@ class Server:
 
     def stop(self) -> int:
         """Stops the server as its operator would, by SIGTERM, and returns the starter's exit
-        status, or raises `RunFailed` when it does not exit in time."""
+        status, or raises `RunFailed` when it does not exit in time. A recorded server's starter
+        is then killed, and `perf` waited for, so that its recording is whole."""
         if self.process.poll() is None:
             if self.starter is None:
                 self.process.send_signal(signal.SIGTERM)
@@ -149,6 +150,11 @@ class Server:
         try:
             code = self.process.wait(timeout=self.STOP_WAIT)
         except subprocess.TimeoutExpired:
+            if self.starter is not None:
+                with contextlib.suppress(ProcessLookupError):
+                    signal.pidfd_send_signal(self.starter, signal.SIGKILL)
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    self.process.wait(timeout=self.STOP_WAIT)
             raise RunFailed("the server did not stop in time") from None
         finally:
             self.close()
