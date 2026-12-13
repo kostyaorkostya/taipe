@@ -198,6 +198,7 @@ class Profile:
         r"^\s*(?P<comm>.*?)\s+(?P<pid>\d+)/(?P<tid>\d+)\s+(?P<time>\d+\.\d+):\s*(?P<rest>.*)$"
     )
     SWITCH = "PERF_RECORD_SWITCH"
+    FRAME_SEPARATORS = ((";", ":"), ("->", "→"))
     DISAMBIGUATOR = re.compile(r"(?<=\w)\[[0-9a-f]{1,16}\]")
     FIELDS = "comm,pid,tid,time,event,ip,sym,dso"
     TOOL_WAIT = 600.0
@@ -216,7 +217,7 @@ class Profile:
 
     def read(self, lines: Iterable[str], out: Callable[[str], None]) -> None:
         """Reads the lines of `perf script --show-switch-events`, and writes to `out` those of
-        each sample placed in an interval."""
+        each sample placed in an interval, with `FRAME_SEPARATORS` in its frames replaced."""
         placed = False
         for line in lines:
             if not line.strip():
@@ -227,7 +228,7 @@ class Profile:
             header = self.HEADER.match(line)
             if header is None:
                 if placed:
-                    out(line)
+                    out(self.frame(line))
                 continue
             pid, tid, time = int(header["pid"]), int(header["tid"]), float(header["time"])
             rest = header["rest"]
@@ -241,6 +242,12 @@ class Profile:
                 continue
             self.samples[where] += 1
             out(f"{self.label(*where)} {pid}/{tid} {header['time']}: {rest}\n")
+
+    @classmethod
+    def frame(cls, line: str) -> str:
+        for separator, kept in cls.FRAME_SEPARATORS:
+            line = line.replace(separator, kept)
+        return line
 
     def switch(self, pid: int, tid: int, time: float, into: bool) -> None:
         if (last := self.last.get(tid)) is not None:
@@ -337,11 +344,11 @@ class Profile:
     def collapse(
         self, recording: Path, recorder: Recorder, collapsed: IO[str], symbols: bool
     ) -> None:
-        """Reads `recording` through `perf script`, and has `c++filt` demangle the names of the
-        samples placed and `inferno-collapse-perf` collapse them into `collapsed`. Names are
-        demangled first, since a demangled name may hold a `;`, which `inferno-collapse-perf`
-        replaces with a `:` and would otherwise take for the end of a frame. Without `symbols`,
-        a frame is named by its address.
+        """Reads `recording` through `perf script` and `c++filt`, which demangles its names, and
+        has `inferno-collapse-perf` collapse the samples placed into `collapsed`. A demangled
+        name may hold a `;`, which the collapser takes for the end of a frame, or a `->`, at
+        which it splits a frame in two as Java's inlining: `read` replaces both. Without
+        `symbols`, a frame is named by its address.
 
         Raises `ProfileFailed` with what the last tool of the pipeline that failed said: one
         that ends early has those before it fail on a broken pipe.
@@ -361,32 +368,33 @@ class Profile:
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=said,
-                encoding="utf-8",
-                errors="replace",
                 start_new_session=True,
             )
-            demangle = subprocess.Popen(
-                [recorder.demangle],
+            assert script.stdout
+            with script.stdout:
+                demangle = subprocess.Popen(
+                    [recorder.demangle],
+                    stdin=script.stdout,
+                    stdout=subprocess.PIPE,
+                    stderr=said,
+                    encoding="utf-8",
+                    errors="replace",
+                    start_new_session=True,
+                )
+            collapse = subprocess.Popen(
+                [recorder.collapse, "-q", *(() if symbols else ("--addrs",))],
                 stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
+                stdout=collapsed,
                 stderr=said,
                 encoding="utf-8",
                 errors="replace",
                 start_new_session=True,
             )
-            assert script.stdout and demangle.stdin and demangle.stdout
-            with demangle.stdout:
-                collapse = subprocess.Popen(
-                    [recorder.collapse, "-q", *(() if symbols else ("--addrs",))],
-                    stdin=demangle.stdout,
-                    stdout=collapsed,
-                    stderr=said,
-                    start_new_session=True,
-                )
+            assert demangle.stdout and collapse.stdin
             tools = {"perf script": script, "c++filt": demangle, "inferno-collapse-perf": collapse}
             try:
-                with script.stdout, demangle.stdin:
-                    self.read(script.stdout, demangle.stdin.write)
+                with demangle.stdout, collapse.stdin:
+                    self.read(demangle.stdout, collapse.stdin.write)
             except BrokenPipeError:
                 pass
             finally:

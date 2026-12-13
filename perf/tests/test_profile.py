@@ -416,25 +416,35 @@ def test_the_operator_is_told_where_the_profile_is_or_why_none_was_made(
     assert capsys.readouterr().err == f"taipe-perf: flame graphs in {run / 'profile'}\n"
 
 
-COLLAPSE = shutil.which("inferno-collapse-perf")
+REAL_TOOLS = {name: shutil.which(name) for name in ("inferno-collapse-perf", "c++filt")}
+RETURNS = (
+    "_RINvNtNtCs6dJFaLZZr4u_3std3sys9backtrace28___rust_begin_short_backtraceFENtNtB6_7process8"
+    "ExitCodeB19_ECs8pjZ84quwHK_12taipe_server"
+)
+ARRAY = "_RNvXsa_NtCsiNekjdl96nZ_4core5arrayAhj8_NtNtB7_3fmt5Debug3fmtCs6dJFaLZZr4u_3std"
 
 
-@pytest.mark.skipif(COLLAPSE is None, reason="needs inferno-collapse-perf on PATH")
-def test_a_demangled_name_holding_a_semicolon_stays_one_frame(
+@pytest.mark.skipif(
+    not all(REAL_TOOLS.values()), reason="needs inferno-collapse-perf and c++filt on PATH"
+)
+def test_a_demangled_name_holding_an_arrow_or_a_semicolon_stays_one_frame(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert COLLAPSE is not None
     directory = fake_tools(tmp_path, monkeypatch)
-    script(directory / "c++filt", "exec /bin/sed 's/_RMANGLED/<[u8; 4] as Read>::read/'")
-    (tmp_path / "script").write_text(SCRIPT.replace("taipe_core::search::run", "_RMANGLED"))
+    (tmp_path / "script").write_text(
+        SCRIPT.replace("taipe_core::search::run", ARRAY).replace(" main ", f" {RETURNS} ")
+    )
     monkeypatch.setenv("FAKE_SCRIPT", str(tmp_path / "script"))
     run = recorded_run(tmp_path / "run")
-    tools = [str(directory / name) for name in Recorder.TOOLS]
-    tools[Recorder.TOOLS.index("inferno-collapse-perf")] = COLLAPSE
-    Profile.make(run, Recorder(*tools))
-    assert (run / "profile/0-1/indexer.folded").read_text() == (
-        "indexer;main;<[u8: 4] as Read>::read 1\n"
+    tools = {name: str(directory / name) for name in Recorder.TOOLS} | REAL_TOOLS
+    Profile.make(run, Recorder(*(tools[name] for name in Recorder.TOOLS)))
+    folded = (run / "profile/0-1/indexer.folded").read_text()
+    assert folded == (
+        "indexer;std::sys::backtrace::__rust_begin_short_backtrace::"
+        "<fn() → std::process::ExitCode, std::process::ExitCode>;"
+        "<[u8: 8: usize] as core::fmt::Debug>::fmt 1\n"
     )
+    assert "_[i]" not in folded
 
 
 def test_a_server_without_symbols_has_its_frames_named_by_address(
