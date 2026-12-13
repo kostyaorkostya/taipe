@@ -773,8 +773,9 @@ impl Starter {
         Ok(())
     }
 
-    /// Reports an injection, and marks the indexer for its watchdog, before
-    /// making it.
+    /// Reports an injection and makes it. The indexer's watchdog mark comes
+    /// after the cgroup write of a `slow` or `squeeze`, and before the kill
+    /// or SIGSTOP of a `kill` or `stop`.
     fn inject_due(&mut self, now: Instant) {
         if self.stopping {
             return;
