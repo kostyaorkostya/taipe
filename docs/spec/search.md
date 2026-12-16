@@ -96,16 +96,17 @@ Matching is `grep -F -i` per term
 
 ## Sessions
 
-A session handle and a subagent handle
+A session handle
 ([ADR 0036](../decisions/0036-sessions-and-subagents-named-by-derived-handles.md);
-their derivation is in [index.md](index.md)) are printed as hex digits,
-and a session is taken back as the start of its handle.
+its derivation is in [index.md](index.md#session-handles)) is printed as
+hex digits, and a session is taken back as the start of its handle. The
+sessions the index holds are those it holds a row for, subagents
+included.
 
 - The server prints a handle in lowercase hex: the shortest start that no
-  other session handle the index holds in that read begins with, or no
-  other subagent handle for a subagent handle, whatever the page's
-  position, never under 8 digits nor over the handle's 32. It is computed
-  in the read that fetches the doc or session it is printed for, so a
+  other session handle the index holds in that read begins with,
+  whatever the page's position, never under 8 digits nor over the
+  handle's 32. It is computed in the read that fetches the doc or session it is printed for, so a
   handle may print longer later than earlier.
 - A search names a session by the start of its handle, in the form the
   proto's `SearchRequest.sessions` states; any other value is refused as
@@ -119,7 +120,8 @@ and a session is taken back as the start of its handle.
   one session more than it offers.
 - A session the log holds but the index has not folded yet, as while it is
   rebuilt, is refused as stale too: only a parse of its entries finds it.
-- Each session offered for an ambiguous start is given by its newest doc:
+- Each session offered for an ambiguous start is given by its newest doc,
+  or, when no doc is its own, by the newest doc whose main session it is:
   its printed handle, that doc's time and kind, the start of its text, at
   most `SNIPPET_BYTES` cut at a character boundary, and the length of its
   text. The answer fits one wire message.
@@ -227,8 +229,8 @@ docs are never named, and never make another entry's reference longer.
 - A hit carries the entry reference of its entry, printed as [Entry
   references](#entry-references) states.
 - A hit carries its kind and tool, which is how it says what produced it,
-  its session and subagent as their printed handles, and the length of its
-  doc's text. So do `show`'s docs.
+  its own session as its printed handle, and the length of its doc's
+  text. So do `show`'s docs.
 - A `ToolOutput` stored without a tool is printed with the tool of the
   first `ToolCall`, in id order, with its session and `call`
   ([index.md](index.md#docs)), whenever it was stored, if the index holds
@@ -459,11 +461,10 @@ What it promises beyond the help text:
     the reference named and a space for every other, then a space and the
     entry's printed reference, once for each entry, its docs beneath it.
   - The header: the doc's kind, and a space and its tool if it has one;
-    then, each after ` · `, its session's printed handle, its time in UTC
-    to the minute (`2026-11-29 09:00Z`), and `agent`, a space and its
-    subagent's printed handle; then ` (cut)` for a doc of a line's two
-    ends, which lacks its middle, and under `show` ` (redacted)` for a doc
-    of a redacted entry. Under `session` the header has no session.
+    then, each after ` · `, its session's printed handle and its time in
+    UTC to the minute (`2026-11-29 09:00Z`); then ` (cut)` for a doc of a
+    line's two ends, which lacks its middle, and under `show`
+    ` (redacted)` for a doc of a redacted entry. Under `session` the header has no session.
   - The text: a hit's snippet with each match between `[[` and `]]`, or
     under `show` the part of the doc's text the answer holds. A text that
     starts after its doc's start begins with `…`, and one that ends before
@@ -502,9 +503,8 @@ What it promises beyond the help text:
   doc of each entry, in the order human-readable output prints them. Its
   keys:
   - `ref`, its entry's printed reference; `kind`; `tool`; `session`, its
-    session's printed handle, under `session` too; `agent`, its
-    subagent's printed handle; `time`, in UTC as RFC 3339 to the
-    millisecond (`2026-11-29T09:00:00.000Z`).
+    session's printed handle, under `session` too; `time`, in UTC as RFC
+    3339 to the millisecond (`2026-11-29T09:00:00.000Z`).
   - `text`, the hit's snippet or the part of the doc's text the answer
     holds, and `excerpt`, true when that text starts after its doc's start
     or ends before its doc's end.

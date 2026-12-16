@@ -145,8 +145,8 @@ message Hit {
   // The text is of the line's two ends and lacks its middle.
   bool truncated = 5;
   optional int64 ts_ms = 6;
-  // The session's handle as the server prints it, 8 to 32 lowercase hex
-  // digits.
+  // The handle of the doc's own session as the server prints it, 8 to 32
+  // lowercase hex digits.
   optional string session = 7;
   // The handle of the subagent that wrote it, printed as `session` is; its
   // session is its parent's.
@@ -261,8 +261,8 @@ message ShownEntry {
 message Doc {
   Kind kind = 2;
   optional int64 ts_ms = 4;
-  // The session's handle as the server prints it, 8 to 32 lowercase hex
-  // digits.
+  // The handle of the doc's own session as the server prints it, 8 to 32
+  // lowercase hex digits.
   optional string session = 5;
   // The handle of the subagent that wrote it, printed as `session` is; its
   // session is its parent's.
