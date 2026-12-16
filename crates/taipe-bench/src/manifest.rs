@@ -113,12 +113,12 @@ impl Manifest {
         Ok(manifest)
     }
 
-    /// Reads the files a Claude Code collector reads under `dir.join(&root)`,
-    /// by the collector's rule: symlinks, what is not a regular file or a
-    /// directory, and paths the root's patterns do not match, a path that is
-    /// not UTF-8 among them, are skipped; a transcript gives an entry for
-    /// each newline-terminated line, and a write-once file gives one unless
-    /// it is empty.
+    /// Reads the files a collector reads under `dir.join(&root)` with the
+    /// Claude Code root's patterns, by the collector's rule: symlinks, what
+    /// is not a regular file or a directory, and paths the patterns do not
+    /// match, a path that is not UTF-8 among them, are skipped; a transcript
+    /// gives an entry for each newline-terminated line, and a write-once file
+    /// gives one unless it is empty.
     ///
     /// # Errors
     ///
