@@ -151,8 +151,8 @@ stored with the doc.
 Indexing is a fold over the log
 ([ADR 0007](../decisions/0007-index-is-a-deterministic-fold-in-its-own-database.md)).
 The indexer reads the entries after the index's position, parses each with
-the parser for its harness, and applies a batch: the docs, and a checkpoint
-at every entry the batch covers, all at once. The last checkpoint becomes
+the parser for its harness, and applies a batch: the docs, the parent
+links, and a checkpoint at every entry the batch covers, all at once. The last checkpoint becomes
 the position.
 
 - A parser sees one entry and nothing else; which entries are parsed,
@@ -255,9 +255,9 @@ its entries ([log.md](log.md#dictionaries)):
 
 ## Parsers
 
-A parser turns one entry of one harness into docs. Agents' log formats are
-undocumented and change between releases, so a parser assumes as little as
-it can
+A parser turns one entry of one harness into docs and parent links.
+Agents' log formats are undocumented and change between releases, so a
+parser assumes as little as it can
 ([ADR 0009](../decisions/0009-parsers-anchor-on-the-documented-api-format.md)):
 
 - It anchors on the documented API format inside each record, not on the

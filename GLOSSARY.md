@@ -181,8 +181,8 @@ up to a position.
 _Avoid_: search database, FTS
 
 **Parser**:
-What turns one entry of one harness into docs, seeing nothing but that
-entry.
+What turns one entry of one harness into docs and parent links, seeing
+nothing but that entry.
 _Avoid_: extractor, indexer
 
 **Parsers' version**:
