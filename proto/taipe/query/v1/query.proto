@@ -369,8 +369,8 @@ message Input {
 }
 
 // A session or an entry an ambiguous input could name: a session by the
-// newest doc whose session or whose stored main session it is, an entry by
-// its first doc.
+// newest doc whose session or main session it is, an entry by its first
+// doc.
 message Candidate {
   // The session's handle or the entry's reference as the server prints it,
   // to send in place of the input.

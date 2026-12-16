@@ -121,10 +121,10 @@ included.
 - A session the log holds but the index has not folded yet, as while it is
   rebuilt, is refused as stale too: only a parse of its entries finds it.
 - Each session offered for an ambiguous start is given by the newest doc
-  whose session or whose stored main session it is: its printed handle,
-  that doc's time and kind, the start of its text, at most
-  `SNIPPET_BYTES` cut at a character boundary, and the length of its text.
-  The answer fits one wire message.
+  whose session or main session it is: its printed handle, that doc's
+  time and kind, the start of its text, at most `SNIPPET_BYTES` cut at a
+  character boundary, and the length of its text. The answer fits one
+  wire message.
 - A search refused as stale or ambiguous names the one input it refuses,
   the first that fails, in this order: the sessions kept, each in order,
   then those excluded, then the cursor. A search refused as invalid is
