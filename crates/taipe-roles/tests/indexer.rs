@@ -1228,6 +1228,17 @@ fn the_recovery_that_finds_a_log_disagreeing_with_itself_trains_a_due_index_firs
     assert!(worked);
     assert!(failed.is_empty(), "{failed:?}");
     assert_eq!(topics.trainer.trained(A), [(88 * KIB, true)]);
+
+    let Round { worked, failed, .. } = scheduler.round(&mut topics, &Unwatched);
+    assert!(worked);
+    assert!(failed.is_empty(), "{failed:?}");
+
+    let Round { worked, failed, .. } = scheduler.round(&mut topics, &Unwatched);
+    assert!(!worked);
+    let [(Some(A), error)] = &failed[..] else {
+        panic!("{failed:?}")
+    };
+    assert!(matches!(error, IndexError::Damaged(Lsn(13))), "{error}");
 }
 
 #[test]
