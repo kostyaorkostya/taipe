@@ -30,8 +30,9 @@ that runs a collector are in [operations.md](../operations.md).
   path beneath. A leading `.` needs no special syntax:
   `*/.system_generated/*` matches `s/.system_generated/x`. A path that is
   not UTF-8 matches no pattern.
-- A root with no pattern, or with a pattern that does not parse, is a
-  configuration the collector refuses at start.
+- Either list may be left out, and is then empty. A root with no
+  pattern, or with a pattern that does not parse, is a configuration the
+  collector refuses at start.
 - A stream's path is its root's name followed by the file's path under the
   root, such as `claude/<project>/<session>.jsonl`, so a root that moves on
   disk keeps its streams.
