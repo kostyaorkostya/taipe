@@ -37,10 +37,13 @@ A doc is one part of a conversation, parsed from one entry. `Doc` in
 - `tool` is the tool's name on `ToolCall` and `ToolOutput` docs, spelled as
   the agent spells it: `Bash`, `WebFetch`, `mcp__<server>__<tool>`. Tool
   names are not normalised across harnesses.
-- `call` names the invocation a `ToolCall` or `ToolOutput` belongs to. A
-  tool result names only its invocation, so applying a `ToolOutput` without
-  a tool takes the tool of the first stored `ToolCall` with the same
-  `call`. If none is stored yet, the tool stays unknown.
+- `call` names the invocation a `ToolCall` or `ToolOutput` belongs to,
+  within the doc's session. A tool result may name only its invocation, so
+  applying a `ToolOutput` without a tool takes the tool of the first stored
+  `ToolCall`, in id order, with the same session and the same `call`. If
+  none is stored yet, or the `ToolOutput` has no session, it is stored
+  without a tool; what a hit or `show` then prints for it is in
+  [search.md](search.md#hits).
 - `session` is the session handle of the session the doc belongs to, and
   `subagent` the subagent handle of the subagent that wrote it. A
   subagent's docs carry its parent's session. A doc without a session has
@@ -108,7 +111,9 @@ kept, and later ones are skipped. The doc key (`DocKey`) is
 Docs are never changed after they are applied, and only a rewind removes
 any. The docs up to a position therefore stay the same while the index
 grows, which is what lets a cursor page consistently (see
-[search.md](search.md)).
+[search.md](search.md)). The tool a hit or `show` prints for a
+`ToolOutput` stored without one is read from the index, not stored with
+the doc.
 
 ## The fold
 
