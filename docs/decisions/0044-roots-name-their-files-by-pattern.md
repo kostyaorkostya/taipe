@@ -20,4 +20,5 @@ gives the root to configure for its harness.
   it: its entries are stored and yield no docs until one exists
   ([spec/index.md](../spec/index.md)).
 - A pattern that does not suit its harness is the operator's mistake.
-  The collector checks only that patterns parse.
+  The collector checks only that patterns parse, not that they suit the
+  harness.
