@@ -34,7 +34,7 @@ fn entry(len: usize) -> Record {
         body: Some(record::Body::Entry(v1::Entry {
             identity: Bytes::from(vec![1; 16]),
             path: Bytes::from_static(b"/a"),
-            harness: "claude-code".into(),
+            harness: "claude-code-cli".into(),
             generation: 0,
             len: len as u64,
             digest: Bytes::from(vec![2; 32]),

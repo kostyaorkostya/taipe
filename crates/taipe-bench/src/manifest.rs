@@ -117,7 +117,7 @@ impl Manifest {
         found.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
         let mut manifest = Self {
             root,
-            harness: harness.name(),
+            harness: "claude-code",
             origin,
             bytes: 0,
             lines: 0,

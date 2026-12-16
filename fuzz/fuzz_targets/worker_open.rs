@@ -121,7 +121,7 @@ fn sent(method: Method, input: &[u8]) -> Sent {
                 line.push(b'\n');
                 let append = log::Append::continuing(
                     log::Head::empty(0),
-                    Harness::from("claude-code"),
+                    Harness::from("claude-code-cli"),
                     vec![Line::Whole(Bytes::from(line))],
                 );
                 client.append(path, &append).unwrap();

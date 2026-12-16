@@ -499,7 +499,7 @@ impl Head {
     }
 }
 
-/// Agent harness that wrote an entry, such as `claude-code`.
+/// Agent harness that wrote an entry, such as `claude-code-cli`.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Harness(pub String);

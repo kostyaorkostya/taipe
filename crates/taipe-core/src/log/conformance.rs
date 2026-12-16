@@ -1485,14 +1485,14 @@ pub fn a_second_stop_names_the_later_operation(log: &mut dyn Log) {
 pub fn source() -> MemoryLog {
     let mut log = MemoryLog::new(TopicId([0x5; 16]));
     let (a, b) = (stream(1, "a"), stream(2, "b"));
-    let head = push(&mut log, &a, "claude-code", &["one\n", "two\n"]);
+    let head = push(&mut log, &a, "claude-code-cli", &["one\n", "two\n"]);
     push(&mut log, &b, "other", &[format!("key {SECRET} here\n")]);
     commit(
         &mut log,
         &a,
         append_lines(head, vec![Line::Stub(stub(&long_line()))]),
     );
-    restart(&mut log, &a, "claude-code", &["three\n"]);
+    restart(&mut log, &a, "claude-code-cli", &["three\n"]);
     push(&mut log, &b, "other", &["four\n"]);
     log
 }

@@ -40,7 +40,7 @@ fn entry(n: usize, len: usize) -> section::Entry {
             IdentityId([u8::try_from(n % 256).unwrap(); 16]),
             format!("/s/{n}"),
         ),
-        harness: Harness::from("claude-code"),
+        harness: Harness::from("claude-code-cli"),
         generation: 0,
         len: len as u64,
         digest: Digest::of(&line),

@@ -634,7 +634,7 @@ mod tests {
     fn the_schema_refuses_chaining_values_that_do_not_fit_their_row() {
         let mut log = in_memory();
         let s = stream(1, "a");
-        let head = push(&mut log, &s, "claude-code", &["one\n"]);
+        let head = push(&mut log, &s, "claude-code-cli", &["one\n"]);
         push_stub(&mut log, &s, head);
         let stub_row = "WHERE suffix_len IS NOT NULL";
         for damage in [
@@ -660,7 +660,7 @@ mod tests {
         let path = dir.path().join("topic.sqlite");
         let stream = stream(1, "a");
         let mut log = SqliteLog::create(&path, TopicId([1; 16])).unwrap();
-        let head = push(&mut log, &stream, "claude-code", &["one\n"]);
+        let head = push(&mut log, &stream, "claude-code-cli", &["one\n"]);
         let entries = log.read(Lsn(0), ReadLimit::UNLIMITED).unwrap();
         drop(log);
 
@@ -742,13 +742,13 @@ mod tests {
         let stream = stream(1, "a");
         let line = [RECORD, b"\n"].concat().repeat(3);
         let mut log = SqliteLog::create(&path, TopicId([1; 16])).unwrap();
-        push(&mut log, &stream, "claude-code", &[&line]);
+        push(&mut log, &stream, "claude-code-cli", &[&line]);
         drop(log);
         add_dictionary(&path, 1, &RECORD.repeat(2));
         add_dictionary(&path, 2, &RECORD.repeat(4));
 
         let mut log = SqliteLog::open(&path).unwrap();
-        push(&mut log, &stream, "claude-code", &[&line[..], b"x\n"]);
+        push(&mut log, &stream, "claude-code-cli", &[&line[..], b"x\n"]);
         assert_eq!(dictionaries_used(log.db.conn()), [None, Some(2), None]);
         let line = Bytes::from(line);
         assert_eq!(
@@ -776,13 +776,13 @@ mod tests {
     fn an_append_reports_the_bytes_its_rows_hold_once_compressed() {
         let stream = stream(1, "a");
         let mut log = in_memory();
-        let head = push(&mut log, &stream, "claude-code", &records(0, 400));
+        let head = push(&mut log, &stream, "claude-code-cli", &records(0, 400));
         log.train(0, MIB).unwrap().expect("trained");
         let lines = records(400, 100)
             .into_iter()
             .map(|line| Line::Whole(Bytes::from(line)))
             .collect();
-        let append = Append::continuing(head, Harness::from("claude-code"), lines);
+        let append = Append::continuing(head, Harness::from("claude-code-cli"), lines);
         let (_, added) = log
             .append(&stream, append, &RedactSecret, APPENDED)
             .unwrap();
@@ -796,11 +796,11 @@ mod tests {
         let mut trained = in_memory();
         let mut untrained = in_memory();
         for log in [&mut trained, &mut untrained] {
-            push(log, &stream, "claude-code", &records(0, 400));
+            push(log, &stream, "claude-code-cli", &records(0, 400));
         }
         trained.train(0, MIB).unwrap().expect("trained");
         for log in [&mut trained, &mut untrained] {
-            push(log, &stream, "claude-code", &records(400, 100));
+            push(log, &stream, "claude-code-cli", &records(400, 100));
         }
 
         assert_eq!(dictionaries_used(trained.db.conn())[400..], [Some(1); 100]);
@@ -817,7 +817,12 @@ mod tests {
         const KIB: u64 = 1 << 10;
         for count in [400, 4_000, 10_000] {
             let mut log = in_memory();
-            push(&mut log, &stream(1, "a"), "claude-code", &records(0, count));
+            push(
+                &mut log,
+                &stream(1, "a"),
+                "claude-code-cli",
+                &records(0, count),
+            );
             let bytes = log.trainable().unwrap().bytes;
             let trained = log.train(0, 2 * MIB).unwrap().expect("trained");
             assert_eq!(
@@ -834,11 +839,11 @@ mod tests {
         let path = dir.path().join("topic.sqlite");
         let stream = stream(1, "a");
         let mut log = SqliteLog::create(&path, TopicId([1; 16])).unwrap();
-        push(&mut log, &stream, "claude-code", &records(0, 400));
+        push(&mut log, &stream, "claude-code-cli", &records(0, 400));
         let first = log.train(0, MIB).unwrap().expect("trained");
-        push(&mut log, &stream, "claude-code", &records(400, 100));
+        push(&mut log, &stream, "claude-code-cli", &records(400, 100));
         log.train(first.trained, MIB).unwrap().expect("trained");
-        push(&mut log, &stream, "claude-code", &records(500, 100));
+        push(&mut log, &stream, "claude-code-cli", &records(500, 100));
         let used = dictionaries_used(log.db.conn());
         assert_eq!((used[0], used[450], used[550]), (None, Some(1), Some(2)));
         drop(log);
@@ -861,7 +866,7 @@ mod tests {
             .into_iter()
             .map(|record| [&record[..record.len() - 1], SECRET.as_bytes(), b"\n"].concat())
             .collect();
-        push(&mut log, &stream, "claude-code", &secret_records);
+        push(&mut log, &stream, "claude-code-cli", &secret_records);
         log.train(0, MIB).unwrap().expect("trained");
 
         let dictionary: Vec<u8> = log
@@ -907,7 +912,7 @@ mod tests {
         );
 
         let line = [RECORD, b"\n"].concat().repeat(3);
-        push(&mut log, &stream(1, "a"), "claude-code", &[&line]);
+        push(&mut log, &stream(1, "a"), "claude-code-cli", &[&line]);
         let codec: Codec = log
             .db
             .conn()
@@ -927,7 +932,7 @@ mod tests {
         push(
             &mut log,
             &stream(1, "a"),
-            "claude-code",
+            "claude-code-cli",
             &[&repetitive, &short],
         );
 

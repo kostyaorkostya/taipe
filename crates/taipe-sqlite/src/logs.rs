@@ -229,7 +229,7 @@ mod tests {
         let head = push(
             SqliteLogs::new(data.path()).create(TOPIC).unwrap(),
             &stream,
-            "claude-code",
+            "claude-code-cli",
             &["one\n"],
         );
 
@@ -277,7 +277,7 @@ mod tests {
         let head = push(
             SqliteLogs::new(data.path()).staged(TOPIC).unwrap(),
             &stream,
-            "claude-code",
+            "claude-code-cli",
             &["one\n"],
         );
         let staged = staged_log_path(data.path(), TOPIC);

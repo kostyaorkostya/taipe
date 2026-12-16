@@ -11,7 +11,7 @@ use taipe_client::Credential;
 use taipe_collector::{
     Harness, Ingestion, RootConfig, RootName, Roots, Server as Upload, Upload as _, UploadError,
 };
-use taipe_core::log::{Kept, LogRead, Lsn, ReadLimit};
+use taipe_core::log::{self, Kept, LogRead, Lsn, ReadLimit};
 use taipe_sqlite::{SqliteReader, log_path};
 use tempfile::TempDir;
 use zeroize::Zeroizing;
@@ -48,6 +48,7 @@ fn stored(dir: &Path) -> Vec<(String, u32, String)> {
         .unwrap()
         .into_iter()
         .map(|entry| {
+            assert_eq!(entry.harness, log::Harness::from("claude-code-cli"));
             let Kept::Whole(bytes) = entry.kept else {
                 panic!("a stub")
             };

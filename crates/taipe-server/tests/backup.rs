@@ -220,7 +220,7 @@ async fn an_archiving_removes_the_log_and_index_and_denies_every_access() {
     let mut collector = Collector::connect(&server).await;
     let append = log::Append::continuing(
         head,
-        log::Harness::from("claude-code"),
+        log::Harness::from("claude-code-cli"),
         vec![log::Line::Whole("{}\n".into())],
     );
     collector.client.append(b"/s.jsonl", &append).unwrap();
@@ -536,7 +536,7 @@ async fn a_topic_unarchived_without_its_log_is_neither_written_archived_nor_back
     let mut collector = Collector::connect(&server).await;
     let append = log::Append::continuing(
         log::Head::empty(0),
-        log::Harness::from("claude-code"),
+        log::Harness::from("claude-code-cli"),
         vec![log::Line::Whole("{}\n".into())],
     );
     collector.client.append(b"/s.jsonl", &append).unwrap();
@@ -921,7 +921,7 @@ fn a_backup_of_a_stub_of_a_line_longer_than_the_backup_servers_limit_stays_withi
     written(
         dir.path(),
         "/s.jsonl",
-        "claude-code",
+        "claude-code-cli",
         vec![log::Line::Stub(stub)],
         APPENDED,
     );

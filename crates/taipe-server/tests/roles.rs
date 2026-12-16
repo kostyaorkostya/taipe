@@ -328,7 +328,7 @@ async fn ingest_stores_appends_in_sqlite_and_checkpoints_them() {
 
     let append = log::Append::continuing(
         log::Head::empty(0),
-        Harness::from("claude-code"),
+        Harness::from("claude-code-cli"),
         vec![log::Line::Whole("one\n".into())],
     );
     let (forwarded, asked) = ingest_request(IdentityId([1; 16]), TOPIC, |client| {
@@ -1958,7 +1958,7 @@ async fn a_collector_appends_through_the_assembled_ingest_server() {
     let mut client = IngestClient::new(limits, key);
     let append = log::Append::continuing(
         log::Head::empty(0),
-        Harness::from("claude-code"),
+        Harness::from("claude-code-cli"),
         vec![
             log::Line::Whole("{\"first\":1}\n".into()),
             log::Line::Whole("{\"second\":2}\n".into()),
@@ -1998,7 +1998,7 @@ async fn a_collector_appends_through_the_assembled_ingest_server() {
     );
     assert!(stored.iter().all(|entry| entry.stream.identity == writer
         && entry.stream.path == path[..]
-        && entry.harness == Harness::from("claude-code")));
+        && entry.harness == Harness::from("claude-code-cli")));
 }
 
 /// Moves bytes between a query CLI's `client` and the server over `stream`

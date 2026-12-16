@@ -1007,7 +1007,7 @@ fn sent_head_and_append() -> (Sent, Sent) {
     client.head(b"/a").unwrap();
     let append = taipe_core::log::Append::continuing(
         Head::empty(0),
-        "claude-code".into(),
+        "claude-code-cli".into(),
         vec![taipe_core::log::Line::Whole(Bytes::from_static(b"{}\n"))],
     );
     client.append(b"/a", &append).unwrap();

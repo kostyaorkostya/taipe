@@ -46,7 +46,7 @@ pub fn push_stub(log: &mut dyn LogWrite, stream: &StreamId, head: Head) {
     assert_eq!(stub.chaining_values().len(), 64);
     let lines = vec![Line::Stub(stub)];
     let next = head.extended(&lines);
-    let append = Append::continuing(head, Harness::from("claude-code"), lines);
+    let append = Append::continuing(head, Harness::from("claude-code-cli"), lines);
     assert_eq!(
         log.append(stream, append, &RedactSecret, APPENDED)
             .unwrap()

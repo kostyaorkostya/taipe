@@ -283,7 +283,7 @@ impl Ingest {
     fn append(&mut self, head: log::Head, line: &str) -> log::Head {
         let append = log::Append::continuing(
             head,
-            Harness::from("claude-code"),
+            Harness::from("claude-code-cli"),
             vec![log::Line::Whole(line.to_owned().into())],
         );
         let id = self.client.append(b"/s.jsonl", &append).unwrap();

@@ -312,10 +312,10 @@ mod tests {
         push(
             &mut log,
             &stream,
-            "claude-code",
+            "claude-code-cli",
             &[b"one\n", b"two\n", &repetitive[..]],
         );
-        let head = restart(&mut log, &stream, "claude-code", &[b"four\n"]);
+        let head = restart(&mut log, &stream, "claude-code-cli", &[b"four\n"]);
         push_stub(&mut log, &stream, head);
         drop(log);
 
@@ -379,7 +379,7 @@ mod tests {
         let count = usize::try_from(TOPIC_BATCH).unwrap() + 5;
         let lines = Vec::from_fn(count, |i| format!("{i}\n").into_bytes());
         let lines: Vec<&[u8]> = lines.iter().map(Vec::as_slice).collect();
-        push(&mut log, &stream(1, "a"), "claude-code", &lines);
+        push(&mut log, &stream(1, "a"), "claude-code-cli", &lines);
         drop(log);
 
         let reader = SqliteReader::open(&path).unwrap();
@@ -506,7 +506,7 @@ mod tests {
         push(
             &mut SqliteLog::create(path, TopicId([1; 16])).unwrap(),
             &stream,
-            "claude-code",
+            "claude-code-cli",
             &[&line],
         );
         for (trained, copies) in [(1, 2), (2, 4)] {
@@ -514,7 +514,7 @@ mod tests {
             push(
                 &mut SqliteLog::open(path).unwrap(),
                 &stream,
-                "claude-code",
+                "claude-code-cli",
                 &[&line, &line],
             );
         }

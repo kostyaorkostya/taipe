@@ -15,7 +15,7 @@ _Avoid_: harness (the name of an agent program, not a running one), client
 
 **Harness**:
 The name of the agent program that writes a root's files, such as
-`claude-code`. Every entry carries the harness that wrote it.
+`claude-code-cli`. Every entry carries the harness that wrote it.
 _Avoid_: agent, format, source, harness alone for the perf harness
 
 **Operator**:

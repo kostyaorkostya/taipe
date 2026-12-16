@@ -1424,7 +1424,7 @@ mod tests {
         server.dialer.random = Arc::new(Failing);
         let append = Append::continuing(
             Head::empty(0),
-            "claude-code".into(),
+            "claude-code-cli".into(),
             vec![Line::Whole("{}\n".into())],
         );
         server.head(b"/head").unwrap();
@@ -2077,7 +2077,7 @@ mod tests {
         server.answer_wait = Duration::from_millis(100);
         spoken(&mut server).await;
         server.take_end().await;
-        let append = Append::continuing(Head::empty(0), "claude-code".into(), Vec::new());
+        let append = Append::continuing(Head::empty(0), "claude-code-cli".into(), Vec::new());
         let error = server.append(b"/append", &append).unwrap_err();
         assert!(error.to_string().contains("no end in time"), "{error}");
         drop(server);

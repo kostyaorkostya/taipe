@@ -29,7 +29,7 @@ fn backup() -> Vec<u8> {
     .into_record();
     let whole = section::Entry {
         stream: StreamId::new(IdentityId([3; 16]), "/a.jsonl"),
-        harness: Harness::from("claude-code"),
+        harness: Harness::from("claude-code-cli"),
         generation: 0,
         len: 4,
         digest: Digest::of(b"one\n"),
@@ -38,7 +38,7 @@ fn backup() -> Vec<u8> {
     };
     let stub = section::Entry {
         stream: StreamId::new(IdentityId([3; 16]), vec![0xff]),
-        harness: Harness::from("claude-code"),
+        harness: Harness::from("claude-code-cli"),
         generation: 1,
         len: 100,
         digest: Digest::of(b"long"),
@@ -51,7 +51,7 @@ fn backup() -> Vec<u8> {
     };
     let proven = section::Entry {
         stream: StreamId::new(IdentityId([3; 16]), "/b.jsonl"),
-        harness: Harness::from("claude-code"),
+        harness: Harness::from("claude-code-cli"),
         generation: 0,
         len: 4000,
         digest: Digest::of(b"proven"),
@@ -64,7 +64,7 @@ fn backup() -> Vec<u8> {
     };
     let lost = section::Entry {
         stream: StreamId::new(IdentityId([3; 16]), "/a.jsonl"),
-        harness: Harness::from("claude-code"),
+        harness: Harness::from("claude-code-cli"),
         generation: 0,
         len: 4,
         digest: Digest::of(b"two\n"),

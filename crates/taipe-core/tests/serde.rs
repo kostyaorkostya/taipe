@@ -134,7 +134,7 @@ fn entries_survive_a_round_trip() {
         let entry = Entry {
             lsn: Lsn(1),
             stream: StreamId::new(IdentityId([2; 16]), Bytes::from_static(b"a-\xff")),
-            harness: Harness::from("claude-code"),
+            harness: Harness::from("claude-code-cli"),
             generation: 3,
             seq: 4,
             offset: 5,

@@ -97,11 +97,11 @@ mod tests {
 
     // Computed independently with Python's `blake3` package from the encoding
     // in docs/spec/log.md, not with this code.
-    const STUB_LEAF: &str = "e04ba73291b478c4ee5dd5d7fe96f68be254c2fa456b7a9e919d82b20ca3fb80";
-    const NEXT_LEAF: &str = "2949b9ae90d26690ecaf8fc84548a0073ded6625e4bb53098fe87b400d4ea07c";
+    const STUB_LEAF: &str = "a4c42066fe51e2859b0af893e6e31245b3a1edf085264e92eabfd593780db40f";
+    const NEXT_LEAF: &str = "7e0e63571a14ace5408a4da04e2b1a8d3ae1dce5ff421e1a1a79559ff82ec6ff";
     const SEED: &str = "c1af0775c9f7a67167f90e404acb9153028b47cffe13e3008ce8bc12db2b265c";
-    const CHAIN_1: &str = "ce06b7c0c04a88508d842836555000edb9839c0727c2261aad57aba1ed823765";
-    const CHAIN_2: &str = "31d133cc52c0ec37afc2691b42356b56097ded0da334e9bc4ffd6d22827ab02e";
+    const CHAIN_1: &str = "156287a0091a0af01d677ab8611e4f976a6271767bd7d6619580b445ba2565f1";
+    const CHAIN_2: &str = "92ae79347aaa4f7ee2d5f1b23436e133b86ddf2f554f4d01040ff7e518ffccdc";
     const GENERATION: &str = "a778de18eeb32aa405586a115f5372d0d683df1e71845120767bdcc97de8d7d7";
 
     #[test]
@@ -112,7 +112,7 @@ mod tests {
             ]),
             "/home/a/s.jsonl",
         );
-        let harness = Harness::from("claude-code");
+        let harness = Harness::from("claude-code-cli");
         let line: &[u8] = b"{\"type\":\"user\",\"text\":\"too long\"}\n";
         let next: &[u8] = b"next\n";
         let stub = Leaf {

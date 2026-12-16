@@ -296,7 +296,7 @@ indexer, which ends in a skip. Its limits:
 
 ### Claude Code
 
-The `claude-code` parser (`crates/taipe-parsers/src/claude_code.rs`, with
+The `claude-code-cli` parser (`crates/taipe-parsers/src/claude_code.rs`, with
 its tests beside it) anchors on the `message` object of the Anthropic
 Messages API (https://platform.claude.com/docs/en/api/messages):
 

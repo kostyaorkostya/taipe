@@ -295,12 +295,12 @@ mod tests {
 
     // Computed independently with Python's `blake3` package from the encoding
     // in docs/spec/index.md, not with this code.
-    const SESSION: &str = "e1d3106bd25f8a6d06d943dc39f737ba";
-    const SUBAGENT: &str = "e9adc2234b73b2031c487cd0f93d460d";
+    const SESSION: &str = "ad639d3add9a9bb6a4645ab25fe3f67b";
+    const SUBAGENT: &str = "bc859c4cf799ef03fcda7c0cfdac95ad";
 
     #[test]
     fn handles_match_known_answers() {
-        let harness = Harness::from("claude-code");
+        let harness = Harness::from("claude-code-cli");
         let session = SessionHandle::derive(TOPIC, &harness, "5f0e-session");
         let subagent = SubagentHandle::derive(TOPIC, &harness, "5f0e-session", "a1b2");
         assert_eq!(hex::encode(session.0), SESSION);
@@ -309,7 +309,7 @@ mod tests {
 
     #[test]
     fn each_input_changes_the_handle() {
-        let claude = Harness::from("claude-code");
+        let claude = Harness::from("claude-code-cli");
         let other = Harness::from("other");
         let session = SessionHandle::derive(TOPIC, &claude, "s");
         assert_ne!(
@@ -319,7 +319,7 @@ mod tests {
         assert_ne!(SessionHandle::derive(TOPIC, &other, "s"), session);
         assert_ne!(SessionHandle::derive(TOPIC, &claude, "t"), session);
         assert_ne!(
-            SessionHandle::derive(TOPIC, &Harness::from("claude-codes"), ""),
+            SessionHandle::derive(TOPIC, &Harness::from("claude-code-clis"), ""),
             SessionHandle::derive(TOPIC, &claude, "s")
         );
         let subagent = SubagentHandle::derive(TOPIC, &claude, "s", "a");

@@ -92,7 +92,7 @@ fn after(head: log::Head, text: &[&str]) -> log::Append {
         .iter()
         .map(|line| Line::Whole(Bytes::copy_from_slice(line.as_bytes())))
         .collect();
-    log::Append::continuing(head, Harness::from("claude-code"), lines)
+    log::Append::continuing(head, Harness::from("claude-code-cli"), lines)
 }
 
 /// The line ceiling the tests' collectors and worker keep to.
@@ -545,7 +545,7 @@ fn a_stub_with_a_chaining_value_altered_is_corrupt_and_nothing_is_stored() {
     let honest = Stub::new(cuts, prefix.clone(), suffix.clone(), values.clone().into()).unwrap();
     let claimed = log::Append::continuing(
         log::Head::empty(0),
-        Harness::from("claude-code"),
+        Harness::from("claude-code-cli"),
         vec![Line::Stub(honest)],
     )
     .after;
@@ -553,7 +553,7 @@ fn a_stub_with_a_chaining_value_altered_is_corrupt_and_nothing_is_stored() {
     let forged = Stub::new(cuts, prefix, suffix, values.into()).unwrap();
     let mut sent = log::Append::continuing(
         log::Head::empty(0),
-        Harness::from("claude-code"),
+        Harness::from("claude-code-cli"),
         vec![Line::Stub(forged)],
     );
     sent.after = claimed;
@@ -658,7 +658,7 @@ fn append_records(worker: &mut Worker<'_>, topic: TopicId, records: &[Vec<u8>]) 
     let mut last = None;
     for record in records {
         let line = Line::Whole(Bytes::copy_from_slice(record));
-        let sent = log::Append::continuing(head, Harness::from("claude-code"), vec![line]);
+        let sent = log::Append::continuing(head, Harness::from("claude-code-cli"), vec![line]);
         head = head.extended(&sent.lines);
         last = Some(worker.checked().append(append(topic, &stream, &sent)));
     }

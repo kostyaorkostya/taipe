@@ -225,7 +225,7 @@ mod tests {
                 )
             })
             .collect();
-        push(log, &stream, "claude-code", &lines);
+        push(log, &stream, "claude-code-cli", &lines);
     }
 
     fn wal_len(path: &Path) -> u64 {

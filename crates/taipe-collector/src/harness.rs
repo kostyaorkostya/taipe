@@ -35,7 +35,7 @@ impl Harness {
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
-            Self::ClaudeCode => "claude-code",
+            Self::ClaudeCode => "claude-code-cli",
         }
     }
 

@@ -15,7 +15,7 @@ fn entry(kept: Kept) -> Entry {
     Entry {
         lsn: Lsn(7),
         stream: StreamId::new(IdentityId([1; 16]), "s.jsonl"),
-        harness: "claude-code".into(),
+        harness: "claude-code-cli".into(),
         generation: 0,
         seq: 0,
         offset: 0,
@@ -39,7 +39,7 @@ const TOPIC: TopicId = TopicId([3; 16]);
 
 /// Returns the handle of the session Claude Code gave `id`.
 fn session(id: &str) -> SessionHandle {
-    SessionHandle::derive(TOPIC, &Harness::from("claude-code"), id)
+    SessionHandle::derive(TOPIC, &Harness::from("claude-code-cli"), id)
 }
 
 fn parse(line: &str) -> Vec<Doc> {

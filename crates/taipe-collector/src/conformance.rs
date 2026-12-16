@@ -19,7 +19,7 @@ fn stream(check: &str) -> Vec<u8> {
 pub(crate) fn append(head: Head, text: &'static str) -> Append {
     Append::continuing(
         head,
-        Harness::from("claude-code"),
+        Harness::from("claude-code-cli"),
         vec![Line::Whole(Bytes::from_static(text.as_bytes()))],
     )
 }

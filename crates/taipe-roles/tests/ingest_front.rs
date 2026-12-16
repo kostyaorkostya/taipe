@@ -471,7 +471,7 @@ impl<S: AsyncRead + AsyncWrite> Collector<S> {
 
 fn after(head: log::Head, text: &str) -> log::Append {
     let lines = vec![Line::Whole(Bytes::copy_from_slice(text.as_bytes()))];
-    log::Append::continuing(head, Harness::from("claude-code"), lines)
+    log::Append::continuing(head, Harness::from("claude-code-cli"), lines)
 }
 
 fn entries(logs: &MemoryLogs) -> Vec<Entry> {
@@ -705,7 +705,7 @@ async fn trainings(failing: usize, wanted: usize) -> (Vec<Training>, u64) {
         let batch = records(first, BATCH);
         for record in &batch {
             let lines = vec![Line::Whole(Bytes::copy_from_slice(record))];
-            let append = log::Append::continuing(head, Harness::from("claude-code"), lines);
+            let append = log::Append::continuing(head, Harness::from("claude-code-cli"), lines);
             head = head.extended(&append.lines);
             collector.client.append(path, &append).unwrap();
             sent += record.len() as u64;
@@ -852,7 +852,8 @@ async fn a_topic_due_while_another_trains_is_trained_after_it() {
         .into_iter()
         .map(|record| Line::Whole(Bytes::from(record)))
         .collect();
-    let append = log::Append::continuing(log::Head::empty(0), Harness::from("claude-code"), lines);
+    let append =
+        log::Append::continuing(log::Head::empty(0), Harness::from("claude-code-cli"), lines);
     for collector in &mut collectors {
         collector.client.append(path, &append).unwrap();
         collector.flush().await;

@@ -159,7 +159,7 @@ fn stub(len: u64, prefix: u64, back: u64) -> Line {
 }
 
 fn append(lines: Vec<Line>) -> log::Append {
-    log::Append::continuing(head(3), Harness::from("claude-code"), lines)
+    log::Append::continuing(head(3), Harness::from("claude-code-cli"), lines)
 }
 
 /// Moves every byte either side has to send to the other, until neither has
@@ -255,7 +255,7 @@ fn append_request(id: u64, lines: Vec<line_header::Kind>) -> IngestClientMessage
         id,
         Some(v1::ingest_request::Body::Append(v1::AppendRequest {
             path: Bytes::from_static(b"/a"),
-            harness: "claude-code".into(),
+            harness: "claude-code-cli".into(),
             generation: 0,
             start: 0,
             before: chain.clone(),
@@ -1471,7 +1471,7 @@ fn busy_ms(message: &v1::IngestServerMessage) -> Option<u32> {
 
 #[test]
 fn a_request_past_the_budget_is_refused_until_its_wait_has_passed() {
-    let named = ("/a".len() + "claude-code".len()) as u64;
+    let named = ("/a".len() + "claude-code-cli".len()) as u64;
     let cost = 3 + LINE_COST + named;
     let budget = budget(cost);
     let mut other = sharing(&budget);
