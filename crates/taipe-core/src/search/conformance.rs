@@ -84,6 +84,7 @@ macro_rules! search_conformance {
             a_collapsed_hit_prints_a_main_session_without_a_row,
             a_link_stated_after_a_page_s_position_does_not_change_a_collapsed_page,
             a_collapsed_walk_ends_on_long_chains_and_cycles,
+            a_claude_code_session_is_offered_by_the_doc_sessions_lists_it_by,
         );
     };
     (@tests $new:expr; $($name:ident),* $(,)?) => {
@@ -927,6 +928,31 @@ fn hits_with_handles(index: &dyn Searchable, query: &Query) -> Vec<(u64, Option<
             None => return hits,
         }
     }
+}
+
+/// A session whose subagents' docs store it as their main session is
+/// offered for an ambiguous start by the doc `sessions` lists it by: its
+/// hit in a search with no terms, collapsed by session, newest first.
+pub fn a_claude_code_session_is_offered_by_the_doc_sessions_lists_it_by(
+    index: &mut dyn Searchable,
+) {
+    trees(index, true);
+    let listed = index
+        .search(
+            &collapsed(Order::Newest, &[], super::MAX_LIMIT),
+            &PlainSeal,
+            &Interrupt::NEVER,
+            &Counts::default(),
+        )
+        .expect("search");
+    let printed = Some(printed_among("s", &["s", "s/a", "q", "p", "c"]));
+    let hit = (listed.hits.iter())
+        .find(|hit| hit.session == printed)
+        .expect("a hit of s");
+    assert_eq!(lsn_of(hit), 6);
+    let offered = index.newest_of(handle("s")).expect("newest_of");
+    assert_eq!(offered.id.lsn.0, 6);
+    assert_eq!((offered.ts, offered.kind), (hit.ts, hit.kind));
 }
 
 pub fn a_collapsed_search_lists_main_sessions(index: &mut dyn Searchable) {
