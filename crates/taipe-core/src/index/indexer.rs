@@ -370,10 +370,10 @@ mod tests {
     #[test]
     fn tool_output_takes_its_calls_tool() {
         let lines = [
-            "k1 call c1 Bash ls",
-            "k2 output c1 - file",
-            "k3 output c9 - orphan",
-            "k4 output c1 Read named",
+            "k1@s call c1 Bash ls",
+            "k2@s output c1 - file",
+            "k3@s output c9 - orphan",
+            "k4@s output c1 Read named",
         ];
         for batch in [1, 10] {
             let index = built(&indexer(1, batch), &log_of(&lines));

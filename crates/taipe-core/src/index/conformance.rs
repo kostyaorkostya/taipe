@@ -41,9 +41,11 @@ macro_rules! index_conformance {
             tool_output_takes_the_tool_of_its_call,
             tool_output_keeps_its_own_tool,
             tool_output_without_its_call_has_no_tool,
+            outputs_take_the_tool_of_their_own_session_s_call,
+            an_output_without_a_session_takes_no_tool_from_a_call,
             first_call_gives_the_tool,
             copy_of_finds_the_first_copy_stored,
-            first_call_finds_the_first_tool_call,
+            first_call_finds_the_first_tool_call_of_its_session,
             rewind_drops_docs_and_checkpoints_past_it,
             rewind_frees_the_keys_it_drops,
             rewind_to_position_changes_nothing,
@@ -210,20 +212,24 @@ pub fn doc(lsn: u64, n: u32, key: &str, text: &str) -> Parsed {
     }
 }
 
-fn call(lsn: u64, key: &str, call: &str, tool: &str) -> Parsed {
+/// Returns a [`Kind::ToolCall`] doc of session `s`.
+#[must_use]
+pub fn call(lsn: u64, key: &str, call: &str, tool: &str) -> Parsed {
     Parsed {
         kind: Kind::ToolCall,
         call: Some(call.to_owned()),
         tool: Some(tool.to_owned()),
-        ..doc(lsn, 0, key, "call")
+        ..doc(lsn, 0, key, "call").of("s", None)
     }
 }
 
-fn output(lsn: u64, key: &str, call: &str) -> Parsed {
+/// Returns a [`Kind::ToolOutput`] doc of session `s` that names no tool.
+#[must_use]
+pub fn output(lsn: u64, key: &str, call: &str) -> Parsed {
     Parsed {
         kind: Kind::ToolOutput,
         call: Some(call.to_owned()),
-        ..doc(lsn, 0, key, "output")
+        ..doc(lsn, 0, key, "output").of("s", None)
     }
 }
 
@@ -618,6 +624,50 @@ pub fn tool_output_without_its_call_has_no_tool(index: &mut dyn IndexWrite) {
     apply(index, 2, vec![output(1, "o1", "x"), no_call]);
     apply(index, 3, vec![call(3, "c1", "x", "Bash")]);
     assert_eq!(tools(index), [None, None, Some("Bash".to_owned())]);
+}
+
+pub fn outputs_take_the_tool_of_their_own_session_s_call(index: &mut dyn IndexWrite) {
+    reset(index);
+    apply(
+        index,
+        5,
+        vec![
+            call(1, "c1", "x", "Bash"),
+            call(2, "c2", "x", "Read").of("t", None),
+            output(3, "o1", "x").of("t", None),
+            output(4, "o2", "x"),
+            output(5, "o3", "x").of("u", None),
+        ],
+    );
+    assert_eq!(
+        tools(index)[2..],
+        [Some("Read".to_owned()), Some("Bash".to_owned()), None]
+    );
+}
+
+pub fn an_output_without_a_session_takes_no_tool_from_a_call(index: &mut dyn IndexWrite) {
+    reset(index);
+    let sessionless = |parsed: Parsed| Parsed {
+        session: None,
+        ..parsed
+    };
+    let named = Parsed {
+        tool: Some("Read".to_owned()),
+        ..sessionless(output(3, "o2", "x"))
+    };
+    apply(
+        index,
+        3,
+        vec![
+            sessionless(call(1, "c1", "x", "Bash")),
+            sessionless(output(2, "o1", "x")),
+            named,
+        ],
+    );
+    assert_eq!(
+        tools(index),
+        [Some("Bash".to_owned()), None, Some("Read".to_owned())]
+    );
 }
 
 pub fn first_call_gives_the_tool(index: &mut dyn IndexWrite) {
@@ -1737,7 +1787,7 @@ pub fn copy_of_finds_the_first_copy_stored(index: &mut dyn IndexWrite) {
     assert_eq!(index.copy_of(other.view(), 0).unwrap(), None);
 }
 
-pub fn first_call_finds_the_first_tool_call(index: &mut dyn IndexWrite) {
+pub fn first_call_finds_the_first_tool_call_of_its_session(index: &mut dyn IndexWrite) {
     reset(index);
     let untooled = Parsed {
         tool: None,
@@ -1745,23 +1795,40 @@ pub fn first_call_finds_the_first_tool_call(index: &mut dyn IndexWrite) {
     };
     apply(
         index,
-        3,
+        4,
         vec![
             output(1, "o1", "x"),
-            call(2, "c1", "x", "Bash"),
+            call(2, "c1", "x", "Bash").of("t", None),
             Parsed {
                 id: id(2, 1),
                 ..call(2, "c2", "x", "Read")
             },
             untooled,
+            call(4, "c4", "x", "Edit"),
         ],
     );
+    let s = session_handle("s");
+    let read = Some((id(2, 1), Some("Read".to_owned())));
+    assert_eq!(index.first_call(s, "x", Lsn::MAX).unwrap(), read);
+    assert_eq!(index.first_call(s, "x", Lsn(2)).unwrap(), read);
+    assert_eq!(index.first_call(s, "x", Lsn(1)).unwrap(), None);
     assert_eq!(
-        index.first_call("x").unwrap(),
+        index
+            .first_call(session_handle("t"), "x", Lsn::MAX)
+            .unwrap(),
         Some((id(2, 0), Some("Bash".to_owned())))
     );
-    assert_eq!(index.first_call("y").unwrap(), Some((id(3, 0), None)));
-    assert_eq!(index.first_call("z").unwrap(), None);
+    assert_eq!(
+        index.first_call(s, "y", Lsn::MAX).unwrap(),
+        Some((id(3, 0), None))
+    );
+    assert_eq!(index.first_call(s, "z", Lsn::MAX).unwrap(), None);
+    assert_eq!(
+        index
+            .first_call(session_handle("u"), "x", Lsn::MAX)
+            .unwrap(),
+        None
+    );
 }
 
 /// An index that fails its `fail`th read, and whose scan finds nothing
@@ -1828,9 +1895,14 @@ impl IndexRead for FlakyIndex<'_> {
         self.index.copy_of(key, n)
     }
 
-    fn first_call(&self, call: &str) -> Result<Option<(DocId, Option<String>)>, StorageError> {
+    fn first_call(
+        &self,
+        session: SessionHandle,
+        call: &str,
+        upto: Lsn,
+    ) -> Result<Option<(DocId, Option<String>)>, StorageError> {
         self.call()?;
-        self.index.first_call(call)
+        self.index.first_call(session, call, upto)
     }
 
     fn session(&self, handle: SessionHandle) -> Result<Option<SessionRow>, StorageError> {

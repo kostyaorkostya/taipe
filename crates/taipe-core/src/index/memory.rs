@@ -27,10 +27,14 @@ impl MemoryIndex {
         Self::default()
     }
 
-    fn tool_of(&self, call: &str) -> Option<String> {
+    fn tool_of(&self, session: SessionHandle, call: &str) -> Option<String> {
         self.docs
             .values()
-            .find(|doc| doc.kind == Kind::ToolCall && doc.call.as_deref() == Some(call))
+            .find(|doc| {
+                doc.kind == Kind::ToolCall
+                    && doc.session == Some(session)
+                    && doc.call.as_deref() == Some(call)
+            })
             .and_then(|doc| doc.tool.clone())
     }
 
@@ -128,8 +132,11 @@ impl IndexWrite for MemoryIndex {
             if let Some((handle, row)) = rows.subagent {
                 self.subagents.entry(handle).or_insert(row);
             }
-            if doc.kind == Kind::ToolOutput && doc.tool.is_none() {
-                doc.tool = doc.call.as_deref().and_then(|call| self.tool_of(call));
+            if doc.kind == Kind::ToolOutput
+                && doc.tool.is_none()
+                && let (Some(session), Some(call)) = (doc.session, doc.call.as_deref())
+            {
+                doc.tool = self.tool_of(session, call);
             }
             self.trainable += Self::trainable_of(&doc);
             self.docs.insert(doc.id, doc);

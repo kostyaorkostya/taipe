@@ -175,7 +175,7 @@ CREATE TABLE docs (
     UNIQUE (key_kind, key, n)
 ) STRICT;
 
-CREATE INDEX docs_calls ON docs (call, lsn, n) WHERE kind = 2;
+CREATE INDEX docs_calls ON docs (session, call, lsn, n) WHERE kind = 2;
 
 CREATE INDEX docs_time ON docs (",
         time_key!(),
@@ -350,8 +350,13 @@ impl IndexRead for SqliteIndexReader {
         retry_recovery(|| self.db.copy_of(key, n))
     }
 
-    fn first_call(&self, call: &str) -> Result<Option<(DocId, Option<String>)>, StorageError> {
-        retry_recovery(|| self.db.first_call(call))
+    fn first_call(
+        &self,
+        session: SessionHandle,
+        call: &str,
+        upto: Lsn,
+    ) -> Result<Option<(DocId, Option<String>)>, StorageError> {
+        retry_recovery(|| self.db.first_call(session, call, upto))
     }
 
     fn session(&self, handle: SessionHandle) -> Result<Option<SessionRow>, StorageError> {
@@ -951,8 +956,13 @@ impl IndexRead for IndexDb {
         Ok(self.conn.stored_copy(key, n)?)
     }
 
-    fn first_call(&self, call: &str) -> Result<Option<(DocId, Option<String>)>, StorageError> {
-        Ok(self.first_tool_call(call)?)
+    fn first_call(
+        &self,
+        session: SessionHandle,
+        call: &str,
+        upto: Lsn,
+    ) -> Result<Option<(DocId, Option<String>)>, StorageError> {
+        Ok(self.conn.first_call(session, call, upto)?)
     }
 
     fn session(&self, handle: SessionHandle) -> Result<Option<SessionRow>, StorageError> {
@@ -1101,28 +1111,17 @@ const UNNAMED_SESSIONS: &str = "SELECT handle FROM sessions
      WHERE NOT EXISTS (SELECT 1 FROM docs WHERE docs.session = sessions.id)
      ORDER BY handle";
 
+const FIRST_CALL: &str = "SELECT lsn, n, tool FROM docs
+     WHERE kind = 2
+       AND session = (SELECT id FROM sessions WHERE handle = :session)
+       AND call = :call
+       AND lsn <= :upto
+     ORDER BY lsn, n
+     LIMIT 1";
+
 const UNNAMED_SUBAGENTS: &str = "SELECT handle FROM subagents
      WHERE NOT EXISTS (SELECT 1 FROM docs WHERE docs.subagent = subagents.id)
      ORDER BY handle";
-
-impl IndexDb {
-    fn first_tool_call(&self, call: &str) -> Result<Option<(DocId, Option<String>)>> {
-        Ok(self
-            .conn
-            .prepare_cached(
-                "SELECT lsn, n, tool FROM docs WHERE kind = 2 AND call = :call
-                 ORDER BY lsn, n LIMIT 1",
-            )?
-            .query_row(named_params! { ":call": call }, |row| {
-                let id = DocId {
-                    lsn: Lsn(row.get("lsn")?),
-                    n: row.get("n")?,
-                };
-                Ok((id, row.get("tool")?))
-            })
-            .optional()?)
-    }
-}
 
 macro_rules! read_through_db {
     ($type:ty) => {
@@ -1169,9 +1168,11 @@ macro_rules! read_through_db {
 
             fn first_call(
                 &self,
+                session: SessionHandle,
                 call: &str,
+                upto: Lsn,
             ) -> Result<Option<(DocId, Option<String>)>, StorageError> {
-                self.db.first_call(call)
+                self.db.first_call(session, call, upto)
             }
 
             fn session(&self, handle: SessionHandle) -> Result<Option<SessionRow>, StorageError> {
@@ -1296,6 +1297,14 @@ trait IndexLookups {
 
     /// Returns the first copy stored of the doc `key` and `n` name.
     fn stored_copy(&self, key: KeyRef<'_>, n: u32) -> Result<Option<DocId>>;
+
+    /// Returns what [`IndexRead::first_call`] does.
+    fn first_call(
+        &self,
+        session: SessionHandle,
+        call: &str,
+        upto: Lsn,
+    ) -> Result<Option<(DocId, Option<String>)>>;
 }
 
 impl IndexLookups for Connection {
@@ -1312,6 +1321,27 @@ impl IndexLookups for Connection {
                         lsn: Lsn(row.get("lsn")?),
                         n: row.get("n")?,
                     })
+                },
+            )
+            .optional()?)
+    }
+
+    fn first_call(
+        &self,
+        session: SessionHandle,
+        call: &str,
+        upto: Lsn,
+    ) -> Result<Option<(DocId, Option<String>)>> {
+        Ok(self
+            .prepare_cached(FIRST_CALL)?
+            .query_row(
+                named_params! { ":session": session.0, ":call": call, ":upto": bound(upto.0) },
+                |row| {
+                    let id = DocId {
+                        lsn: Lsn(row.get("lsn")?),
+                        n: row.get("n")?,
+                    };
+                    Ok((id, row.get("tool")?))
                 },
             )
             .optional()?)
@@ -1533,25 +1563,19 @@ impl<'c> IndexTx<'c> {
             return Ok(false);
         }
         let key = StoredKey::from(&doc.key);
+        let rows = doc.rows(topic);
         let looked_up: Option<String>;
-        let tool = match (doc.tool, doc.kind, doc.call) {
-            (None, Kind::ToolOutput, Some(call)) => {
+        let tool = match (doc.tool, doc.kind, &rows.session, doc.call) {
+            (None, Kind::ToolOutput, Some((session, _)), Some(call)) => {
                 looked_up = self
                     .0
-                    .prepare_cached(
-                        "SELECT tool FROM docs WHERE kind = 2 AND call = :call ORDER BY lsn, n LIMIT 1",
-                    )?
-                    .query_row(named_params! { ":call": call }, |row| {
-                        row.get::<_, Option<String>>("tool")
-                    })
-                    .optional()?
-                    .flatten();
+                    .first_call(*session, call, Lsn::MAX)?
+                    .and_then(|(_, tool)| tool);
                 looked_up.as_deref()
             }
             _ => doc.tool,
         };
         let text = encoder.encode(doc.text.as_bytes())?;
-        let rows = doc.rows(topic);
         let session = rows
             .session
             .map(|(handle, row)| self.session_id(handle, &row))
@@ -1719,9 +1743,9 @@ mod tests {
     use taipe_core::log::conformance::{push, stream};
 
     use super::{
-        DROP_SESSION, DROP_SUBAGENT, ENTRIES_STARTING, KEY_BYTES, NEWEST_OF, PRINTED_ENTRY,
-        SESSION_ROW, SESSIONS_STARTING, SUBAGENT_ROW, SqliteIndex, SqliteIndexReader, Table,
-        UNNAMED_SESSIONS, UNNAMED_SUBAGENTS,
+        DROP_SESSION, DROP_SUBAGENT, ENTRIES_STARTING, FIRST_CALL, KEY_BYTES, NEWEST_OF,
+        PRINTED_ENTRY, SESSION_ROW, SESSIONS_STARTING, SUBAGENT_ROW, SqliteIndex,
+        SqliteIndexReader, Table, UNNAMED_SESSIONS, UNNAMED_SUBAGENTS,
     };
     use crate::{SqliteLog, SqliteReader};
     use taipe_core::index::{SessionHandle, SubagentHandle, Unnamed};
@@ -1866,10 +1890,6 @@ mod tests {
         let index = in_memory();
         let cases = [
             (
-                "SELECT tool FROM docs WHERE kind = 2 AND call = 'x' ORDER BY lsn, n LIMIT 1",
-                "docs_calls",
-            ),
-            (
                 "SELECT bytes FROM docs WHERE (lsn, n) > (1, 0) AND lsn <= 9 ORDER BY lsn, n LIMIT 5",
                 "sqlite_autoindex_docs_1",
             ),
@@ -1897,6 +1917,13 @@ mod tests {
             (DROP_SESSION, &["docs_sessions (session=?)"]),
             (UNNAMED_SUBAGENTS, &["docs_subagents (subagent=?)"]),
             (UNNAMED_SESSIONS, &["docs_sessions (session=?)"]),
+            (
+                FIRST_CALL,
+                &[
+                    "docs_calls (session=? AND call=? AND lsn<?)",
+                    "sqlite_autoindex_sessions_1 (handle=?)",
+                ],
+            ),
             (
                 NEWEST_OF,
                 &[

@@ -240,14 +240,14 @@ mod tests {
             reader.copy_of(KeyRef::Record("k1"), 0).unwrap(),
             Some(first)
         );
+        let harness = Harness::from("words");
+        let s = SessionHandle::derive(TOPIC, &harness, "s");
         assert_eq!(
-            reader.first_call("x").unwrap(),
+            reader.first_call(s, "x", Lsn::MAX).unwrap(),
             Some((first, Some("Bash".to_owned())))
         );
         let verifier = Verifier::new(words(), ReadLimit::UNLIMITED);
         assert_eq!(verifier.rows(&reader).unwrap(), []);
-        let harness = Harness::from("words");
-        let s = SessionHandle::derive(TOPIC, &harness, "s");
         let b = SubagentHandle::derive(TOPIC, &harness, "t", "b");
         assert_eq!(
             reader.session(s).unwrap(),

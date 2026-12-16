@@ -186,7 +186,7 @@ fn compare(
                     continue;
                 };
                 explained[at] = true;
-                let tool = tool_of(index, doc)?;
+                let tool = tool_of(index, topic, doc)?;
                 let expected = Doc {
                     tool: tool.clone(),
                     ..doc.to_doc(topic)
@@ -227,13 +227,17 @@ fn compare(
     Ok(())
 }
 
-fn tool_of(index: &dyn IndexRead, doc: &DocRef<'_>) -> Result<Option<String>, StorageError> {
-    match (doc.tool, doc.kind, doc.call) {
-        (None, Kind::ToolOutput, Some(call)) => Ok(index
-            .first_call(call)?
+fn tool_of(
+    index: &dyn IndexRead,
+    topic: TopicId,
+    doc: &DocRef<'_>,
+) -> Result<Option<String>, StorageError> {
+    match (doc.tool, doc.kind, doc.handles(topic).0, doc.call) {
+        (None, Kind::ToolOutput, Some(session), Some(call)) => Ok(index
+            .first_call(session, call, doc.id.lsn)?
             .filter(|&(first, _)| first < doc.id)
             .and_then(|(_, tool)| tool)),
-        (tool, _, _) => Ok(tool.map(str::to_owned)),
+        (tool, ..) => Ok(tool.map(str::to_owned)),
     }
 }
 
@@ -412,7 +416,6 @@ mod tests {
         let output = Parsed {
             kind: Kind::ToolOutput,
             call: Some("x".to_owned()),
-            tool: Some("Bash".to_owned()),
             ..doc(2, 0, "k2", "ran").of("s", None)
         };
         let index = holding(
@@ -567,33 +570,41 @@ mod tests {
     }
 
     #[test]
-    fn a_tool_other_than_the_first_calls_is_found() {
+    fn a_tool_other_than_the_first_calls_of_its_session_is_found() {
         let log = log_of(&[
-            "c1 call x Bash run",
-            "o1 output x - ran",
-            "o2 output z - ran",
+            "c1@s call x Bash run",
+            "o1@s output x - ran",
+            "o2@s output z - ran",
+            "o3@t output x - ran",
+            "o4@s output x - ran",
         ]);
         let call = Parsed {
             kind: Kind::ToolCall,
             call: Some("x".to_owned()),
             tool: Some("Bash".to_owned()),
-            ..doc(1, 0, "c1", "run")
+            ..doc(1, 0, "c1", "run").of("s", None)
         };
-        let output = |lsn, key: &str, call: &str, tool: Option<&str>| Parsed {
+        let output = |lsn, key: &str, session, call: &str, tool: Option<&str>| Parsed {
             kind: Kind::ToolOutput,
             call: Some(call.to_owned()),
             tool: tool.map(str::to_owned),
-            ..doc(lsn, 0, key, "ran")
+            ..doc(lsn, 0, key, "ran").of(session, None)
         };
         let wrong = [
             call,
-            output(2, "o1", "x", Some("Read")),
-            output(3, "o2", "z", Some("Edit")),
+            output(2, "o1", "s", "x", Some("Read")),
+            output(3, "o2", "s", "z", Some("Edit")),
+            output(4, "o3", "t", "x", Some("Bash")),
+            output(5, "o4", "s", "x", Some("Bash")),
         ];
         let index = holding(&log, &wrong);
         assert_eq!(
             verify(&log, &index, 10).findings,
-            [Finding::Tool(id(2, 0)), Finding::Tool(id(3, 0))]
+            [
+                Finding::Tool(id(2, 0)),
+                Finding::Tool(id(3, 0)),
+                Finding::Tool(id(4, 0))
+            ]
         );
     }
 

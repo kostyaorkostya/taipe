@@ -77,13 +77,22 @@ pub trait IndexRead {
             .map(|doc| doc.id))
     }
 
-    /// Returns the first [`Kind::ToolCall`] doc with `call` in [`DocId`]
-    /// order.
-    fn first_call(&self, call: &str) -> Result<Option<(DocId, Option<String>)>, StorageError> {
+    /// Returns the first [`Kind::ToolCall`] doc of `session` with `call` in
+    /// [`DocId`] order, none past `upto`.
+    fn first_call(
+        &self,
+        session: SessionHandle,
+        call: &str,
+        upto: Lsn,
+    ) -> Result<Option<(DocId, Option<String>)>, StorageError> {
         Ok(self
-            .scan(None, Lsn::MAX, usize::MAX)?
+            .scan(None, upto, usize::MAX)?
             .into_iter()
-            .find(|doc| doc.kind == Kind::ToolCall && doc.call.as_deref() == Some(call))
+            .find(|doc| {
+                doc.kind == Kind::ToolCall
+                    && doc.session == Some(session)
+                    && doc.call.as_deref() == Some(call)
+            })
             .map(|doc| (doc.id, doc.tool)))
     }
 
