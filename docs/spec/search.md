@@ -57,7 +57,10 @@ Matching is `grep -F -i` per term
 ## Filters and exclusions
 
 - Filters narrow by time, session, kind and tool. A time filter is
-  half-open and admits no doc without a time.
+  half-open and admits no doc without a time. A tool filter matches the
+  tool stored with a doc ([index.md](index.md#docs)), not the one a hit
+  prints for a `ToolOutput` stored without one ([Hits](#hits)), so such
+  a `ToolOutput` is found by its text and not by its tool.
 - Excluded sessions narrow further: a doc of one is left out. The agent
   keeps its exclusions itself
   ([ADR 0011](../decisions/0011-stateless-query-service-with-checked-references.md)).
@@ -226,6 +229,13 @@ docs are never named, and never make another entry's reference longer.
 - A hit carries its kind and tool, which is how it says what produced it,
   its session and subagent as their printed handles, and the length of its
   doc's text. So do `show`'s docs.
+- A `ToolOutput` stored without a tool is printed with the tool of the
+  first `ToolCall`, in id order, with the same session and the same
+  `call`, if the index holds one, and without a tool otherwise. For a
+  hit, that `ToolCall` is one of the docs up to the page's position; for
+  a doc `show` returns or an entry offered for an ambiguous reference,
+  one of the docs the index holds in the read that fetches it. A
+  `ToolOutput` without a session is printed without a tool.
 - A hit's snippet is a window of the doc's text around the first place a
   term matched, cut at character boundaries, with the byte ranges that
   matched. One
