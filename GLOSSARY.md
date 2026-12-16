@@ -647,7 +647,8 @@ itself
 ### Collector
 
 **Root**:
-A directory the operator points a collector at, with a name and a harness.
+A directory the operator points a collector at, with a name, a harness and
+the patterns of the files it collects.
 _Avoid_: watch dir, source dir
 
 **Session logs**:

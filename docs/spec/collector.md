@@ -14,10 +14,23 @@ that runs a collector are in [operations.md](../operations.md).
 
 ## Roots and streams
 
-- A collector is configured with a list of roots, each with a name and a
-  harness. The harness decides which files under the root are collected,
-  which are transcripts, read line by line, and which are write-once
-  files (`src/harness.rs`).
+- A collector is configured with a list of roots, each with a name, a
+  harness and two lists of patterns, `transcripts` and `write_once`
+  (`RootConfig` in `src/config.rs`). The harness is a name of 1 to 64
+  bytes, the protocol's cap, and the collector gives it no meaning
+  ([ADR 0044](../decisions/0044-roots-name-their-files-by-pattern.md)).
+- A file under a root whose path under the root matches one of the
+  root's `transcripts` patterns is a transcript, read line by line.
+  Otherwise, one that matches one of its `write_once` patterns is a
+  write-once file. Any other file is not collected.
+- A pattern is the `glob` crate's `Pattern`, matched case-sensitively
+  against the whole path under the root. No `*`, `?` or `[...]` matches a
+  `/`, and `**`, as a whole component, matches any number of whole
+  directories, none included. A leading `.` needs no special syntax:
+  `*/.system_generated/*` matches `s/.system_generated/x`. A path that is
+  not UTF-8 matches no pattern.
+- A root with no pattern, or with a pattern that does not parse, is a
+  configuration the collector refuses at start.
 - A stream's path is its root's name followed by the file's path under the
   root, such as `claude/<project>/<session>.jsonl`, so a root that moves on
   disk keeps its streams.

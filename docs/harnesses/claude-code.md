@@ -29,10 +29,19 @@ why it reads so little of the record in
 - Per-session boilerplate (prompt snapshot, instructions, skill listing)
   makes up most of a short transcript.
 
-The collector reads every `*.jsonl` beneath a `claude-code` root line by
-line, and `subagents/*.meta.json` and `tool-results/*.txt` as write-once
-files; it skips any other file (`Harness` in
-`crates/taipe-collector/src/harness.rs`).
+A collector's root points at `~/.claude/projects`, and reads every
+`*.jsonl` beneath it line by line and `subagents/*.meta.json` and
+`tool-results/*.txt` as write-once files
+([operations.md](../operations.md#running-the-collector)):
+
+```toml
+[[root]]
+name = "claude"
+path = "/home/agent/.claude/projects"
+harness = "claude-code-cli"
+transcripts = ["**/*.jsonl"]
+write_once = ["**/subagents/*.meta.json", "**/tool-results/*.txt"]
+```
 
 ## Records
 

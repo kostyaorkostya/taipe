@@ -745,14 +745,32 @@ fields are refused.
 | `credential` | The file `identity issue` printed: as given if absolute, else in `$CREDENTIALS_DIRECTORY` when it is set, else beside the configuration file. | required |
 | `rescan` | How often every root is walked whole, however quiet its watches. | `5m` |
 | `log` | As the server's. | |
-| `[[root]]` | One table per root: `name`, `path` and `harness`. | |
+| `[[root]]` | One table per root: `name`, `path`, `harness`, `transcripts` and `write_once`. | |
 
 - A root's `name` is the first component of every stream's path under it,
   so a root that moves keeps its streams. It is 1 to 64 bytes, not `.` or
   `..`, without `/` or NUL, and unique. `path` is absolute. `harness`
-  names the agent program that writes the root's files, such as
-  `claude-code`, which makes every append carry the harness name
-  `claude-code-cli`.
+  names the agent program that writes the root's files, in 1 to 64 bytes;
+  every append of the root's files carries it, and the indexer reads them
+  with the parser of that name, if there is one
+  ([spec/index.md](spec/index.md)).
+- `transcripts` and `write_once` are lists of patterns, each matched
+  against a file's path under the root: a file matching a `transcripts`
+  pattern is read line by line, one matching only a `write_once` pattern
+  is read whole, and any other file is not collected. A root needs at
+  least one pattern, and every pattern must parse.
+  [spec/collector.md](spec/collector.md) gives the patterns' syntax. Each
+  harness's note under [harnesses/](harnesses/claude-code.md) gives the
+  root to configure for it. Claude Code's is:
+
+  ```toml
+  [[root]]
+  name = "claude"
+  path = "/home/agent/.claude/projects"
+  harness = "claude-code-cli"
+  transcripts = ["**/*.jsonl"]
+  write_once = ["**/subagents/*.meta.json", "**/tool-results/*.txt"]
+  ```
 - Each collector needs an identity of its own with the `write` capability,
   because streams are keyed by identity. A connection fences its
   identity's connections whose hello is older than its own, so two live
