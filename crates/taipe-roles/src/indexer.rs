@@ -171,7 +171,8 @@ struct State {
     /// The LSN the topic's log ends at, as the indexer last read it, raised
     /// by each batch indexed past it.
     end: Option<Lsn>,
-    /// The LSN the last step diverged at, until the next recovery.
+    /// The LSN the last step diverged at, until the next recovery that
+    /// succeeds, or until another log takes the place of the topic's.
     diverged: Option<Lsn>,
 }
 
