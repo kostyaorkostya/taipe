@@ -853,8 +853,8 @@ pub struct Rows {
     pub main: Option<(SessionHandle, SessionRow)>,
 }
 
-/// Turns one entry into docs. Depends on nothing but the entry, so an index
-/// rebuilt from the log gets the same docs.
+/// Turns one entry into docs and parent links. Depends on nothing but the
+/// entry, so an index rebuilt from the log gets the same docs and links.
 pub trait Parser: Send + Sync {
     /// Appends the docs and the parent links of `entry` to `out`, allocating
     /// what they cannot borrow from `entry` in `arena`.
