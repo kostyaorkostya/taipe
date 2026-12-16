@@ -2894,12 +2894,17 @@ async fn a_cut_short_fenced_connection_whose_worker_answers_in_time_ends_with_it
         max_connections: NonZeroUsize::MIN,
         ..CONFIG
     };
-    let (stream, served) = worker();
-    let (front, _running) = front_of(config, stream, served).await;
+    let metrics = Rc::new(MemoryMetrics::new());
+    let (front, _registry, _running) = front_recording(config, Rc::clone(&metrics)).await;
     let arrivals = listen(&front);
     let mut draining = connect_stalled(&arrivals, WRITER).await;
     draining.flush().await;
-    compio::time::sleep(Duration::from_millis(300)).await;
+    within_limit(async {
+        while metrics.counter(table::INGEST_REQUESTS) < FILLING {
+            compio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
     let mut cut = connect(&arrivals, WRITER).await;
     compio::time::sleep(Duration::from_millis(100)).await;
     let log = Log::start();
