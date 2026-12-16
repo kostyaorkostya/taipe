@@ -111,9 +111,9 @@ kept, and later ones are skipped. The doc key (`DocKey`) is
 Docs are never changed after they are applied, and only a rewind removes
 any. The docs up to a position therefore stay the same while the index
 grows, which is what lets a cursor page consistently (see
-[search.md](search.md)). The tool a hit or `show` prints for a
-`ToolOutput` stored without one is read from the index, not stored with
-the doc.
+[search.md](search.md)). The tool printed for a `ToolOutput` stored
+without one ([search.md](search.md#hits)) is read from the index, not
+stored with the doc.
 
 ## The fold
 

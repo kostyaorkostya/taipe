@@ -193,10 +193,10 @@ docs are never named, and never make another entry's reference longer.
   passes over on the way, those without docs and those whose topic chain
   begins with its first 8 letters but not with it, are not counted.
 - Each entry offered for an ambiguous reference is given by its first doc:
-  the entry's printed reference, that doc's kind, tool, printed session
-  handle and time, the start of its text, at most `SNIPPET_BYTES` cut at a
-  character boundary, and the length of its text. The answer fits one
-  wire message.
+  the entry's printed reference, that doc's kind, tool ([Hits](#hits)),
+  printed session handle and time, the start of its text, at most
+  `SNIPPET_BYTES` cut at a character boundary, and the length of its
+  text. The answer fits one wire message.
 - If no entry does, the log is read past the index's position, as read in
   the same transaction, by at most `MAX_READ_PAST + 1` entries
   (`crates/taipe-core/src/search/show.rs`). The reference is refused as
@@ -230,8 +230,8 @@ docs are never named, and never make another entry's reference longer.
   its session and subagent as their printed handles, and the length of its
   doc's text. So do `show`'s docs.
 - A `ToolOutput` stored without a tool is printed with the tool of the
-  first `ToolCall`, in id order, with the same session and the same
-  `call`, if the index holds one, and without a tool otherwise. For a
+  `ToolCall` the fold would take it from ([index.md](index.md#docs)), if
+  the index holds one, and without a tool otherwise. For a
   hit, that `ToolCall` is one of the docs up to the page's position; for
   a doc `show` returns or an entry offered for an ambiguous reference,
   one of the docs the index holds in the read that fetches it. A
