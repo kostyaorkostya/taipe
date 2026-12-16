@@ -48,12 +48,15 @@ operation, and the server runs one at a time
   holds the entries from LSN 1 to the end in LSN order.
 - An entry holds its stream (identity and path), harness, generation,
   `len`, `digest`, what the log kept (the line, or a stub's prefix and
-  suffix with its chaining values, if it has any) and whether it is
-  redacted. Its LSN, seq, offset, `stored_digest` and topic chain follow
-  from its place and the bytes it keeps, and are not held.
+  suffix with its chaining values, if it has any), whether it is
+  redacted, and its stored time, which a restore or an unarchive stores
+  it with ([log.md](log.md#entries-and-lsns)). Its LSN, seq, offset,
+  `stored_digest` and topic chain follow from its place and the bytes it
+  keeps, and are not held.
 - A lost entry ([log.md](log.md#entries-and-lsns)) holds its stream,
-  harness, generation, `len`, `digest`, `stored_digest` and whether it is
-  redacted, and nothing it kept. A restore stores it as lost
+  harness, generation, `len`, `digest`, `stored_digest`, whether it is
+  redacted and its stored time, and nothing it kept. A restore stores it
+  as lost
   ([ADR 0039](../decisions/0039-lost-entries-are-read-indexed-and-backed-up-as-lost.md)).
 - The admin CLI reports how many lost entries each section it writes or
   stores holds.
@@ -98,9 +101,10 @@ socket:
 With one build, a backup of storage that has not changed is the same
 bytes, and so is a backup of what a backup restored:
 
-- No record holds a time but the audit log's own, nor anything random.
-  A section is therefore the same bytes for the same entries, whenever
-  they were stored.
+- No record holds a time but the audit log's own and an entry's stored
+  time, which a restore keeps, nor anything random. A section is
+  therefore the same bytes for the same entries with the same stored
+  times.
 - Audit records are in `seq` order, sections in topic id order, entries
   in LSN order, and every live topic has a section.
 - Chunks are cut by the rule below, never by how the server sent the
@@ -449,8 +453,9 @@ mode ([operations.md](../operations.md),
   of the archiving before it. That log is then kept as the unarchiving's
   would be, and is replaced when the staged log is moved into place.
 - An unarchived log holds the entries the archived one held, under the
-  same LSNs and topic chains, so a checkpoint and an entry reference made
-  before the topic was archived stay good, and the indexer rebuilds the
+  same LSNs, topic chains and stored times, so a checkpoint and an entry
+  reference made before the topic was archived stay good, and the indexer
+  rebuilds the
   same index from it ([index.md](index.md)). It is another file, which
   every process holding the old one closes ([storage.md](storage.md)).
 - Unarchived entries keep the redaction they were stored with.

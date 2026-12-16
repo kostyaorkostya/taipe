@@ -40,6 +40,7 @@ fn entry(len: usize) -> Record {
             digest: Bytes::from(vec![2; 32]),
             kept: Some(v1::entry::Kept::Whole(Bytes::from(vec![b'x'; len]))),
             redacted: false,
+            stored_ms: 0,
         })),
     }
 }

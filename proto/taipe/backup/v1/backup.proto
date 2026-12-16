@@ -61,6 +61,10 @@ message Entry {
     bytes lost = 10;
   }
   bool redacted = 9;
+  // Milliseconds since the Unix epoch: the entry's stored time, as
+  // docs/spec/log.md "Entries and LSNs" defines it. A restore or an
+  // unarchive stores the entry with it.
+  int64 stored_ms = 11;
 }
 
 // The first and last bytes of a line too long to keep whole.

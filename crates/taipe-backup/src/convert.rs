@@ -45,6 +45,7 @@ impl Convert for section::Entry {
             digest: self.digest.into_wire(),
             kept: Some(kept),
             redacted: self.redacted,
+            stored_ms: 0,
         }
     }
 

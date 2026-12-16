@@ -157,6 +157,9 @@ exactly one writing process
   holds.
 - A lost entry a restore stores has no kept bytes and no codec, and
   keeps its `stored_digest` ([log.md](log.md#entries-and-lsns)).
+- An entry's stored time ([log.md](log.md#entries-and-lsns)) is the
+  `stored` column of its row, written in the transaction that stores it
+  and never changed.
 - A stream's append time ([log.md](log.md#streams-and-generations)) is
   the `appended` column of its head's row in `heads`, the row of its
   newest generation, which each store into the stream writes in its

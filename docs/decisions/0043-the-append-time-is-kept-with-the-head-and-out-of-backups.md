@@ -33,3 +33,33 @@ holds, and [operations.md](../operations.md#status) what `status` prints.
 - A backup or an archive file holds no append time, and
   [ADR 0031](0031-backups-are-logical-and-restored-through-the-writers.md)'s
   invariants hold as they did.
+
+## Update, 2026-12-16
+
+Every entry now carries its stored time: the time given to the store
+that stored it, by the server's clock, so that a parser can date a doc
+whose record states no time, as a write-once file's does not. The
+collector's clock is not used, as the collector is the less trusted side
+and could backdate an entry. A backup or an archive file holds each
+entry's stored time, and a restore or an unarchive stores the entry with
+it, as it keeps the entry's LSN
+([spec/log.md](../spec/log.md#entries-and-lsns),
+[spec/backup.md](../spec/backup.md#what-a-backup-holds)).
+
+The option rejected above, backing up a time, is taken for the stored
+time and not for the append time, which stays out of backups as it was.
+The two are different things: the append time says when a stream was
+last written to, and a restore resets it; the stored time says when an
+entry was first stored, and a restore keeps it. A backup of what a
+backup restored is still the same bytes. Two logs of the same entries
+stored at different times now back up to different bytes.
+
+- Entries that arrive late are stamped late: files a collector finds
+  when it first starts take the time they are stored, not the time they
+  were written. That is accepted.
+- No chain covers the stored time, as none covers the append time: no
+  append is decided on it and a scrub does not check it. So a restore or
+  an unarchive cannot check the stored times a file holds, and an entry
+  that a power loss rolled back and the collector sent again is stored
+  with a later stored time under the same topic chain
+  ([ADR 0003](0003-rolled-back-commits-and-the-topic-chain.md)).

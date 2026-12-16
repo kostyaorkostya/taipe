@@ -104,6 +104,12 @@ _Avoid_: tail, progress, cursor
 When the server last stored an entry of a stream, by its own clock. The
 log keeps it with the stream's head.
 
+**Stored time**:
+The time of the store that stored an entry, by the server's clock. A
+restored or unarchived entry keeps the stored time its backup or archive
+file holds.
+_Avoid_: append time, which is a stream's
+
 **Digest**:
 The digest of a line as the collector read it.
 _Avoid_: hash, checksum
