@@ -41,8 +41,8 @@ A doc is one part of a conversation, parsed from one entry. `Doc` in
   within the doc's session. A tool result may name only its invocation, so
   applying a `ToolOutput` without a tool takes the tool of the first stored
   `ToolCall`, in id order, with the same session and the same `call`. If
-  none is stored yet, or the `ToolOutput` has no session, it is stored
-  without a tool; what a hit or `show` then prints for it is in
+  none is stored yet, or the `ToolOutput` has no session or no `call`, it
+  is stored without a tool; what a hit or `show` then prints for it is in
   [search.md](search.md#hits).
 - `session` is the session handle of the session the doc belongs to, its
   own: a subagent's docs carry the subagent's session.
@@ -53,8 +53,11 @@ A doc is one part of a conversation, parsed from one entry. `Doc` in
   when the doc is applied, whatever parent links the index holds then or
   later. A doc without a session has no stored main session, even when its
   entry states one.
-- `ts` is when the event happened, in Unix milliseconds, when the record
-  says.
+- `ts` is when the event happened, in Unix milliseconds: the time the
+  doc's record states, or the entry's stored time
+  ([log.md](log.md#entries-and-lsns)) when the parser reads no time of the
+  record's ([Parsers](#parsers)). A skipped or a lost entry's placeholder
+  ([Skips](#skips)) has none.
 - `text` is what a search matches. It is at most the line ceiling, and
   not capped below it. `truncated` marks text of a line's two ends, which
   lacks its middle: a stub's, or that of an entry the indexer does not
@@ -70,11 +73,11 @@ A doc is one part of a conversation, parsed from one entry. `Doc` in
 
 A parser gives each doc the id of its session, and the id of its main
 session when its entry states one, with the entry's harness (`DocRef`). A
-session's id is one string, which the parser takes from the record or
-composes from the ids the agent gave, as for a Claude Code subagent
-([Claude Code](#claude-code)). No field of a doc the index returns holds
-those ids: the index derives handles from them when it applies a batch,
-over the topic's id in its header. Log text that holds them, such as the
+session's id is one string, which the parser takes from the record or from
+the entry's stream path, or composes from the ids the agent gave, as for a
+Claude Code subagent ([Claude Code](#claude-code)). No field of a doc the
+index returns holds those ids: the index derives handles from them when it
+applies a batch, over the topic's id in its header. Log text that holds them, such as the
 raw text of a line that does not parse, is a doc's text like any other.
 
 - A session handle is the first 16 bytes of BLAKE3 key derivation with the
@@ -156,9 +159,10 @@ the parser for its harness, and applies a batch: the docs, the parent
 links, and a checkpoint at every entry the batch covers, all at once. The
 last checkpoint becomes the position.
 
-- A parser sees one entry and nothing else; which entries are parsed,
-  and how one over the line ceiling is indexed, is decided before it. An
-  index's docs, checkpoints, rows, parent links and trainable bytes are
+- A parser sees one entry and nothing else; which entries are parsed is
+  decided before it, and of an entry over the line ceiling it gives only
+  the kind and the session of the doc of its two ends, or that there is
+  none ([Parsers](#parsers)). An index's docs, checkpoints, rows, parent links and trainable bytes are
   therefore a function of the log up to its position as read, its lost
   entries included, the parsers' version, the line ceiling and the
   entries skipped, whose placeholder docs it holds, and building it again
@@ -261,29 +265,44 @@ Agents' log formats are undocumented and change between releases, so a
 parser assumes as little as it can
 ([ADR 0009](../decisions/0009-parsers-anchor-on-the-documented-api-format.md)):
 
+- It decides what an entry is from the entry's stream path, whose first
+  component is the root's name: a line of a transcript, or a write-once
+  file and which one. A write-once file reaches it as one entry, as a line
+  does ([collector.md](collector.md#write-once-files)). It may take the
+  ids a session is made of from the path.
 - It anchors on the documented API format inside each record, not on the
   agent's own wrapper around it. From the wrapper it reads only the
   record id, the ids its session is made of, and time, when present.
+- A doc's time is the time its record states, and the entry's stored time
+  when the parser reads none: for a record that states no time or one the
+  parser cannot read, a line that does not parse, a doc of two ends and a
+  write-once file.
 - It yields one doc per content block. A known block's text is the strings
   of the fields the API documents for it; fields an agent adds stay out.
   Any other block's text is all its strings but its `type`. The kind comes
   from the role and the block type alone.
 - An entry whose line does not parse is indexed as one `Other` doc of
-  its raw text, and so is a stub, whose text is both its ends. Within the
+  its raw text, and so is an entry whose stream path the parser does not
+  know, such as a file a root's patterns collected by mistake. Within the
   line ceiling, a malformed record cannot hide its content from search.
+- A stub, whose text is both its ends, is one doc of the kind and the
+  session its stream path gives: an `Other` doc with no session when the
+  path gives neither, and no doc when it names a file the parser passes
+  over. It states no link.
 - The indexer does not parse an entry whose kept bytes, with the line
   break between a stub's ends, are longer than the line ceiling, which
   only an entry appended under a higher line ceiling can be, including
   one a restore or an unarchive brought from such a server. Such an entry
-  of a harness that has a parser is one `Other` doc of its first and last
-  bytes with a line break between them, at most the line ceiling in all,
-  marked `truncated` and keyed as a stub; its middle is not searchable.
+  of a harness that has a parser is one doc of its first and last bytes
+  with a line break between them, at most the line ceiling in all, marked
+  `truncated` and keyed as a stub, of the kind and the session its stream
+  path gives, or no doc, as for a stub; its middle is not searchable.
 - A record that parses but whose message or a block has an unexpected
   shape keeps its id, session and time; the odd part becomes an `Other`
   doc of its strings.
 - Every entry yields at least one doc or is passed over by a rule of the
-  parser: a metadata record, a block type that yields no doc, or a block
-  or record whose text is empty, a `ToolCall` excepted.
+  parser: a metadata record or file, a block type that yields no doc, or
+  a block, record or file whose text is empty, a `ToolCall` excepted.
 
 Never indexed:
 
@@ -294,8 +313,7 @@ Never indexed:
 - a whole-record doc when the record carries a key from a short deny list
   of personal and account fields (`DENIED` in
   `crates/taipe-parsers/src/walk.rs`), since its text would repeat the
-  value;
-- write-once files.
+  value.
 
 Personal data inside conversation text, such as an email address in a
 tool's output, is indexed as it is.
@@ -303,9 +321,9 @@ tool's output, is indexed as it is.
 ### Untrusted input
 
 Transcripts carry text from web pages and tool output, and an agent that
-can write to its own transcript directory can plant whole records. A parser
-treats every line as hostile and makes no security decision: the worst a
-record can do is to be classified wrongly, or to crash or stall the
+can write to its own transcript directory can plant whole records and
+files. A parser treats every entry, its stream path included, as hostile
+and makes no security decision: the worst a record can do is to be classified wrongly, or to crash or stall the
 indexer, which ends in a skip. Its limits:
 
 - JSON nests at most 128 deep, `serde_json`'s limit. Records deserialize
@@ -336,7 +354,25 @@ indexer, which ends in a skip. Its limits:
 ### Claude Code
 
 The `claude-code-cli` parser (`crates/taipe-parsers/src/claude_code.rs`, with
-its tests beside it) anchors on the `message` object of the Anthropic
+its tests beside it) tells what an entry is from its stream path, whose
+components count from the root's name, `<root>`:
+
+- An entry of a path whose last component ends in `.jsonl` is one record
+  of a transcript, read as below.
+- An entry of a path of five components whose fourth is `tool-results`
+  and whose last ends in `.txt`,
+  `<root>/<project>/<session>/tool-results/<name>.txt`, is a tool output
+  file. It is one `ToolOutput` doc of its text, or of its two ends for a
+  stub or an entry over the line ceiling, whose session is `<session>`,
+  with no `call` and no `tool`. The entry states no main session and no
+  link.
+- An entry of a path whose last component ends in `.meta.json`, a
+  subagent's metadata file, yields no doc and states no link, whatever it
+  keeps.
+- Any other entry is one whose stream path the parser does not know
+  ([Parsers](#parsers)).
+
+A transcript's record is read on the `message` object of the Anthropic
 Messages API (https://platform.claude.com/docs/en/api/messages):
 
 | Role and block | Kind | Fields |
