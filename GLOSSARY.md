@@ -227,11 +227,13 @@ _Avoid_: edge
 A session started within another session: one that has a parent link.
 
 **Main session**:
-The session at the top of a tree of sessions joined by parent links. A
-doc that has a session stores as its main session the one its entry
-states, or its own session when the entry states none. It need not be
-the top of the doc's tree: a parent link, stated before or after the
-doc, can put it under another session.
+The session at the top of a tree of sessions joined by parent links, as
+far as a read follows them
+([search.md](docs/spec/search.md#filters-and-exclusions)). A doc that
+has a session stores as its main session the one its entry states, or
+its own session when the entry states none. It need not be the top of
+the doc's tree: a parent link, stated before or after the doc, can put
+it under another session.
 _Avoid_: root session, top session
 
 **Position**:
