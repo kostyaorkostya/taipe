@@ -1,7 +1,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::Duration;
 use taipe_core::clock::{Clock as _, SystemClock};
@@ -157,6 +157,16 @@ fn stored_within(dir: &Path, count: usize) -> Vec<(String, u32, String)> {
     }
 }
 
+struct Collector(Child);
+
+impl Drop for Collector {
+    /// Kills a collector a failed test left running.
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[test]
 fn the_collector_runs_sandboxed_and_stops_cleanly() {
     let dir = TempDir::new().unwrap();
@@ -187,14 +197,16 @@ fn the_collector_runs_sandboxed_and_stops_cleanly() {
         ),
     )
     .unwrap();
-    let mut collector = Command::new(collector_bin())
-        .arg("--config")
-        .arg(&config)
-        .env_remove("CREDENTIALS_DIRECTORY")
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let reports = BufReader::new(collector.stderr.take().unwrap());
+    let mut collector = Collector(
+        Command::new(collector_bin())
+            .arg("--config")
+            .arg(&config)
+            .env_remove("CREDENTIALS_DIRECTORY")
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let reports = BufReader::new(collector.0.stderr.take().unwrap());
     let reported = thread::spawn(move || reports.lines().map_while(Result::ok).collect::<Vec<_>>());
 
     stored_within(dir.path(), 1);
@@ -210,8 +222,8 @@ fn the_collector_runs_sandboxed_and_stops_cleanly() {
         ("claude/p/s.jsonl".into(), 0, "{\"b\":2}\n".into())
     );
 
-    kill_process(Pid::from_child(&collector), Signal::TERM).unwrap();
-    let status = collector.wait().unwrap();
+    kill_process(Pid::from_child(&collector.0), Signal::TERM).unwrap();
+    let status = collector.0.wait().unwrap();
     let reported = reported.join().unwrap();
     assert!(status.success(), "{status}: {reported:#?}");
     assert!(
