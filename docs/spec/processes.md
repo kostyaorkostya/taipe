@@ -914,12 +914,17 @@ reading them and writing nothing
   own or that of the first tool call of its session with its call held
   before it, and one without a session has only its own. The index's
   full-text rows are not checked.
-- The verifier derives a doc's session and subagent handles from the
-  log's topic, not from the index's header, and the index's rows for them
-  must hold that doc's harness and ids ([index.md](index.md)).
+- The verifier derives the handles of a doc's session and main session
+  from the log's topic, not from the index's header, and the index's rows
+  for them must hold that doc's harness and ids ([index.md](index.md)).
+- For each entry it compares the parent links the parse states with those
+  the index holds at the entry's LSN: the index holds there, for each
+  child without a link at an earlier LSN, the first link the entry states
+  for it, unless its child and parent are the same session, and no other
+  ([index.md](index.md#parent-links)).
 - Once its check of an index reaches the index's position without a
-  checkpoint ending it, the verifier reads the session and subagent rows
-  that no doc names, and reports those it reads again in a second read.
+  checkpoint ending it, the verifier reads the session rows that no doc
+  names, and reports those it reads again in a second read.
 - An entry whose docs the index holds as a skip's placeholder is not
   parsed, nor one that holds nothing because its placeholder is a copy of
   an earlier skip's, as when a skipped line comes back in a rewritten

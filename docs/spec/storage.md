@@ -249,11 +249,13 @@ exactly one writing process
 - A reader keeps no loaded dictionary from one call to the next, since a
   rewind can drop a dictionary and a later training store another under
   its id.
-- A doc names its session and subagent by their rows' integer ids, and a
-  row holds its handle, unique in its table. A rewind checks each session
-  and subagent its deleted docs named for a doc left naming it, by a
-  SQLite index on `docs` that leads with that column, so its work follows
-  the docs it deletes.
+- A doc names its session and its main session by their rows' integer
+  ids, and a row holds its handle, unique in its table. A rewind checks
+  each session its deleted docs named, either way, for a doc left naming
+  it, by the SQLite indexes on `docs` that lead with each of those
+  columns, so its work follows the docs it deletes.
+- A parent link names its sessions by their handles, not by rows, and a
+  rewind deletes links by a SQLite index on their LSN.
 - A doc is unique by `(key_kind, key, n)`, which is what deduplicates
   copies: the first doc with a given doc key wins.
 - Docs are applied in `DocId` order and only the newest are ever removed,
