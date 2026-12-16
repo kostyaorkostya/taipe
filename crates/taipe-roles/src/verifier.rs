@@ -258,7 +258,7 @@ impl Pass<'_> {
                 ?topic,
                 lsn = id.lsn.0,
                 n = id.n,
-                "the index holds a doc's session other than its entry parses to"
+                "the index holds a row of a doc's session or stored main session other than its entry parses to"
             ),
             Finding::Links(lsn) => error!(
                 ?topic,
@@ -691,7 +691,10 @@ mod tests {
         let reports = reported(|| found = Some(index(&mut pass(None), &log, &held)));
         assert_eq!(found, Some((Lsn(1), 2)));
         assert!(
-            reports.contains("the index holds a doc's session other than its entry parses to"),
+            reports.contains(
+                "the index holds a row of a doc's session or stored main session other than its \
+                 entry parses to"
+            ),
             "{reports}"
         );
     }
@@ -708,7 +711,10 @@ mod tests {
         let reports = reported(|| found = Some(index(&mut pass(None), &log, &held)));
         assert_eq!(found, Some((Lsn(1), 2)));
         assert!(
-            reports.contains("the index holds a doc's session other than its entry parses to"),
+            reports.contains(
+                "the index holds a row of a doc's session or stored main session other than its \
+                 entry parses to"
+            ),
             "{reports}"
         );
         assert!(!reports.contains("links"), "{reports}");
