@@ -646,7 +646,8 @@ mod tests {
     use taipe_core::log::Lsn;
     use taipe_core::search::conformance::interrupt_after;
     use taipe_core::search::{
-        Collapse, Counts, Filter, Interrupt, Order, Page, PlainSeal, Query, Search, SearchError,
+        Collapse, Counts, Filter, Interrupt, Order, Page, PlainSeal, Query, RELEVANCE_CAP, Search,
+        SearchError,
     };
 
     use super::{
@@ -1227,10 +1228,11 @@ mod tests {
         ));
     }
 
-    /// `s/a`, `q` and `r` hold docs at LSNs 1, 2, 3 and 6, each LSN its time;
-    /// `s` and its subagent `s/b`, both outside the trees of those three, at
-    /// 4 and 5 if `outside`. `s/a`'s and `s/b`'s docs store `s` as their main
-    /// session, so a collapsed search groups `s/a`'s under it.
+    /// `s/a`, `q` and `r` hold docs at LSNs 1, 2, 3, 6 and 7, each LSN its
+    /// time, all but 7 holding `needle`; `s` and its subagent `s/b`, both
+    /// outside the trees of those three, at 4 and 5 if `outside`. `s/a`'s
+    /// and `s/b`'s docs store `s` as their main session, so a collapsed
+    /// search groups `s/a`'s under it.
     fn kept_and_outside(outside: bool) -> SqliteIndex {
         let mut index = SqliteIndex::open_in_memory(1 << 20).unwrap();
         index.reset(HEADER).unwrap();
@@ -1241,17 +1243,21 @@ mod tests {
             (4, "s", None),
             (5, "s/b", Some("s")),
             (6, "s/a", Some("s")),
+            (7, "r", None),
         ]
         .into_iter()
         .filter(|&(lsn, _, _)| outside || !(4..=5).contains(&lsn))
-        .map(|(lsn, session, main)| Parsed {
-            ts: Some(Timestamp(i64::try_from(lsn).unwrap())),
-            ..doc(lsn, 0, &format!("r{lsn}"), "needle").of(session, main)
+        .map(|(lsn, session, main)| {
+            let text = if lsn == 7 { "plain" } else { "needle" };
+            Parsed {
+                ts: Some(Timestamp(i64::try_from(lsn).unwrap())),
+                ..doc(lsn, 0, &format!("r{lsn}"), text).of(session, main)
+            }
         })
         .collect();
         apply_links(
             &mut index,
-            6,
+            7,
             docs,
             [
                 link(2, "s/a", "s"),
@@ -1285,9 +1291,10 @@ mod tests {
         }
     }
 
-    /// With every doc a candidate, the candidates a page counts are the docs
-    /// it feeds: the docs outside the kept trees add none, on the main walk or
-    /// on the walk back of a collapsed page.
+    /// With every doc but one of `r`'s a candidate, the candidates a page
+    /// counts are the docs it feeds: the docs outside the kept trees add
+    /// none, on the main walk or on the walk back of a collapsed page, and
+    /// `Relevance` feeds only the 4 candidates of the kept trees.
     #[test]
     fn a_search_keeping_sessions_feeds_no_doc_outside_their_trees() {
         let kept = |order, collapse| Query {
@@ -1313,11 +1320,47 @@ mod tests {
                     counted_pages(&kept_and_outside(false), &query),
                     "{query:?}"
                 );
+                if order == Order::Relevance {
+                    assert!(pages.iter().all(|&(_, fed)| fed == 4), "{pages:?}");
+                }
                 if collapse.is_some() && order == Order::Newest {
                     let hits: Vec<Vec<u64>> = pages.into_iter().map(|(hits, _)| hits).collect();
                     assert_eq!(hits, [[6], [3], [1]]);
                 }
             }
         }
+    }
+
+    /// The capped set of a ranked search keeping a session is the newest
+    /// `RELEVANCE_CAP` of its matching docs.
+    #[test]
+    fn a_ranked_search_keeping_a_session_caps_its_newest_docs() {
+        let mut index = SqliteIndex::open_in_memory(1 << 20).unwrap();
+        index.reset(HEADER).unwrap();
+        let last = u64::try_from(RELEVANCE_CAP).unwrap() + 2;
+        let docs: Vec<Parsed> = (1..=last)
+            .map(|lsn| {
+                let session = if lsn == last { "other" } else { "k" };
+                Parsed {
+                    ts: Some(Timestamp(i64::try_from(lsn).unwrap())),
+                    ..doc(lsn, 0, &format!("r{lsn}"), "needle").of(session, None)
+                }
+            })
+            .collect();
+        apply(&mut index, last, docs);
+        let handle = SessionHandle::derive(HEADER.topic, &harness(), "k");
+        let query = Query {
+            filter: Filter {
+                sessions: vec![hex::encode(handle.0).parse().unwrap()],
+                ..Filter::default()
+            },
+            ..needle(Order::Relevance, 40)
+        };
+        let pages = counted_pages(&index, &query);
+        let hits: Vec<u64> = pages.into_iter().flat_map(|(hits, _)| hits).collect();
+        assert_eq!(hits.len(), RELEVANCE_CAP);
+        assert_eq!(hits.first(), Some(&(last - 1)));
+        assert!(!hits.contains(&1));
+        assert!(!hits.contains(&last));
     }
 }

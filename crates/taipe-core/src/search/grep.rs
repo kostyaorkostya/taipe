@@ -283,7 +283,10 @@ mod tests {
             IndexWrite, KeyRef, Link, Printed, RefPrefix, SessionHandle, SessionRow, Timestamp,
         };
         use crate::log::{Lsn, StorageError};
-        use crate::search::{Collapse, Counts, Filter, Interrupt, Order, PlainSeal, Query, Search};
+        use crate::search::conformance::interrupt_after;
+        use crate::search::{
+            Collapse, Counts, Filter, Interrupt, Order, PlainSeal, Query, Search, SearchError,
+        };
 
         /// Counts the docs [`IndexRead::scan`] and
         /// [`IndexRead::docs_of_session`] return, and has `index` answer every
@@ -539,6 +542,34 @@ mod tests {
                 );
                 assert_eq!(visited(&search, &query), [(4, 1), (4, 1)], "{order:?}");
             }
+        }
+
+        #[test]
+        fn an_interrupted_search_keeping_a_session_stops_before_its_docs() {
+            let search = tree_and_others();
+            let query = keeping(&["s"], Query::default());
+            let searched = search.search(
+                &query,
+                &PlainSeal,
+                &interrupt_after(1).0,
+                &Counts::default(),
+            );
+            assert!(
+                matches!(searched, Err(SearchError::Interrupted)),
+                "{searched:?}"
+            );
+            assert_eq!(search.index.visited.get(), 0);
+            let searched = search.search(
+                &query,
+                &PlainSeal,
+                &interrupt_after(2).0,
+                &Counts::default(),
+            );
+            assert!(
+                matches!(searched, Err(SearchError::Interrupted)),
+                "{searched:?}"
+            );
+            assert!(search.index.visited.get() > 0);
         }
 
         #[test]
