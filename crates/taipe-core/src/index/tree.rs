@@ -43,6 +43,23 @@ impl SessionTree {
         Ok(Self { sessions })
     }
 
+    /// Returns the sessions of the trees of `named` as of `upto`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error `index` does.
+    pub fn union<'a, I: IndexRead + ?Sized>(
+        index: &I,
+        named: impl IntoIterator<Item = &'a SessionHandle>,
+        upto: Lsn,
+    ) -> Result<HashSet<SessionHandle>, StorageError> {
+        let mut sessions = HashSet::new();
+        for &session in named {
+            sessions.extend(Self::of(index, session, upto)?.sessions());
+        }
+        Ok(sessions)
+    }
+
     /// Returns the main session, as of `upto`, of a doc whose stored main
     /// session is `stored`: the session reached by following parent links
     /// up to a session without one, or [`SessionTree::MAX_LINKS`] of them.

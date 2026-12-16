@@ -10,8 +10,8 @@ use crate::log::{Lsn, StorageError, TrainError, Trainable, Trained};
 const SCAN: usize = 1024;
 
 /// Reference implementation of [`Search`]: no index, every doc up to the
-/// page's position, or every doc of the sessions it keeps, fed to its plan
-/// in turn, until the plan has its page.
+/// page's position, or every doc of the sessions of the kept sessions'
+/// trees, fed to its plan in turn, until the plan has its page.
 ///
 /// Forwards [`IndexRead`] and [`IndexWrite`] to the index it reads, so it can
 /// stand wherever that index does.
@@ -40,7 +40,7 @@ impl<I: IndexRead> Search for GrepSearch<I> {
     ) -> Result<Page, SearchError> {
         let plan = Plan::new(&self.index, query, seal, interrupt, counts)?;
         let mut docs = Vec::new();
-        if let Some(kept) = plan.kept_sessions() {
+        if let Some(kept) = plan.kept_trees() {
             for &session in kept {
                 interrupt.check()?;
                 docs.extend(self.index.docs_of_session(session, plan.at())?);
@@ -522,8 +522,8 @@ mod tests {
             assert_eq!(visited(&search, &query), [(4, 3), (4, 1)]);
         }
 
-        /// `s/a`'s docs share their stored main session with `q`'s hit, so
-        /// that a collapsed page groups them, and `r` and `p` lie between.
+        /// `s/a`'s docs group under `s` and `q`'s under `q`; `s/b` and `r`
+        /// lie between them.
         #[test]
         fn a_collapsed_search_keeping_sessions_visits_only_their_trees() {
             let search = tree_and_others();

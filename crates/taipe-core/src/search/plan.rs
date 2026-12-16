@@ -181,9 +181,9 @@ impl<'q> Plan<'q> {
             }
         };
         let kept = (!sessions.is_empty())
-            .then(|| Self::trees(index, &sessions, at.lsn))
+            .then(|| SessionTree::union(index, &sessions, at.lsn))
             .transpose()?;
-        let excluded = Self::trees(index, &exclude_sessions, at.lsn)?;
+        let excluded = SessionTree::union(index, &exclude_sessions, at.lsn)?;
         let mut terms = query.terms.clone();
         terms.sort_unstable();
         Ok(Self {
@@ -241,11 +241,11 @@ impl<'q> Plan<'q> {
         }
     }
 
-    /// Returns the sessions of the trees of the sessions the query keeps, as
-    /// of the page's position, or `None` if it keeps none. No doc of another
+    /// Returns the sessions of the kept sessions' trees, as of the page's
+    /// position, or `None` if the query keeps no session. No doc of another
     /// session passes.
     #[must_use]
-    pub fn kept_sessions(&self) -> Option<&HashSet<SessionHandle>> {
+    pub fn kept_trees(&self) -> Option<&HashSet<SessionHandle>> {
         self.kept.as_ref()
     }
 
@@ -315,10 +315,11 @@ impl<'q> Plan<'q> {
 
     /// Returns the page of `chosen`, reading each doc and its entry's
     /// printed reference with `read`, printing its handles among those of
-    /// the plan's index, the main session's in place of its own under
-    /// [`Collapse::Session`](super::Collapse::Session), and its tool among
-    /// the docs up to the page's position, and sealing its cursor. A doc whose text does not
-    /// read back, for which `read` gives `None`, is left out.
+    /// the plan's index and its tool among the docs up to the page's
+    /// position, and sealing its cursor. A hit under
+    /// [`Collapse::Session`](super::Collapse::Session) prints its main
+    /// session's handle in place of its own. A doc whose text does not read
+    /// back, for which `read` gives `None`, is left out.
     ///
     /// # Errors
     ///
@@ -455,19 +456,6 @@ impl Plan<'_> {
                 })
             })
             .collect()
-    }
-
-    /// Returns the sessions of the trees of `named` as of `upto`.
-    fn trees(
-        index: &dyn IndexRead,
-        named: &HashSet<SessionHandle>,
-        upto: Lsn,
-    ) -> Result<HashSet<SessionHandle>, StorageError> {
-        let mut sessions = HashSet::new();
-        for &session in named {
-            sessions.extend(SessionTree::of(index, session, upto)?.sessions());
-        }
-        Ok(sessions)
     }
 
     /// Opens `sealed` with `seal` under `ad`, and returns the cursor with

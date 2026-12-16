@@ -156,7 +156,7 @@ impl IndexDb {
     }
 
     fn relevance(&self, plan: &Plan<'_>, bump: &Bump, terms: &str) -> Result<Chosen, SearchError> {
-        if let Some(kept) = plan.kept_sessions() {
+        if let Some(kept) = plan.kept_trees() {
             return self.relevance_of(plan, bump, terms, kept);
         }
         let mut ranked = plan.ranked(bump);
@@ -407,7 +407,7 @@ impl<'a> Walk<'a> {
             Select::Views
         };
         let from = self.plan.after().unwrap_or(self.extreme());
-        let (column, sessions) = match self.plan.kept_sessions() {
+        let (column, sessions) = match self.plan.kept_trees() {
             None => (None, vec![None]),
             Some(kept) => {
                 let mut ids = Vec::new();
@@ -483,14 +483,14 @@ impl<'a> Walk<'a> {
 
     /// Returns whether a doc whose main session is `main` that passes the
     /// query comes at or before the cursor, so that the main session had its
-    /// hit on an earlier page. It walks back the docs of the sessions kept,
-    /// or with none kept those whose stored main session is in `main`'s
-    /// tree, where every such doc lies.
+    /// hit on an earlier page. It walks back the docs of the sessions of the
+    /// kept sessions' trees, or with no session kept those whose stored main
+    /// session is in `main`'s tree, where every such doc lies.
     fn shown_earlier(&self, main: SessionHandle) -> Result<bool, SearchError> {
         let Some(cursor) = self.plan.after() else {
             return Ok(false);
         };
-        let (column, mut sessions): (Column, Vec<SessionHandle>) = match self.plan.kept_sessions() {
+        let (column, mut sessions): (Column, Vec<SessionHandle>) = match self.plan.kept_trees() {
             Some(kept) => (Column::Session, kept.iter().copied().collect()),
             None => (
                 Column::Main,
@@ -589,13 +589,13 @@ impl<'a> Walk<'a> {
 
 /// Returns the statement of a walk: docs whose key comes after `:ts, :lsn,
 /// :n` in `direction`, or at it if `inclusive`, in that order. Candidate ids
-/// take `:terms`, and `session` restricts the walk to the docs whose column
-/// is `:session`.
+/// take `:terms`, and `column` restricts the walk to the docs it gives
+/// `:session` in.
 fn walk_sql(
     direction: Direction,
     inclusive: bool,
     select: Select,
-    session: Option<Column>,
+    column: Option<Column>,
 ) -> String {
     let (direction, from, past, comparison) = match (direction, inclusive) {
         (Direction::Ascending, false) => ("ASC", ">=", ">", ">"),
@@ -612,7 +612,7 @@ fn walk_sql(
             "AND docs.id IN (SELECT rowid FROM docs_fts WHERE docs_fts MATCH :terms)",
         ),
     };
-    let session = match session {
+    let session = match column {
         None => "",
         Some(Column::Session) => "AND docs.session = :session",
         Some(Column::Main) => "AND docs.main = :session",
