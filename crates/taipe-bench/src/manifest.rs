@@ -17,10 +17,13 @@ use crate::{Generator, at};
 pub struct Manifest {
     /// The root, relative to the corpus directory or absolute.
     pub root: PathBuf,
-    /// The root's harness and patterns, as a collector's configuration gives
-    /// them.
+    /// The root's `harness`, as a collector's configuration gives it.
     pub harness: &'static str,
+    /// The root's `transcripts` patterns, as a collector's configuration
+    /// gives them.
     pub transcripts: &'static [&'static str],
+    /// The root's `write_once` patterns, as a collector's configuration
+    /// gives them.
     pub write_once: &'static [&'static str],
     pub origin: Origin,
     pub bytes: u64,
@@ -61,9 +64,11 @@ impl Manifest {
     /// The root under a synthetic corpus's directory.
     pub const SYNTHETIC_ROOT: &str = "projects";
 
-    /// The block docs/harnesses/claude-code.md gives for a Claude Code root.
+    /// The `harness` of the root docs/harnesses/claude-code.md gives.
     const HARNESS: &str = "claude-code-cli";
+    /// The `transcripts` of the root docs/harnesses/claude-code.md gives.
     const TRANSCRIPTS: &[&str] = &["**/*.jsonl"];
+    /// The `write_once` of the root docs/harnesses/claude-code.md gives.
     const WRITE_ONCE: &[&str] = &["**/subagents/*.meta.json", "**/tool-results/*.txt"];
 
     /// Makes the directory `dir`, open to its owner alone, and writes a corpus
