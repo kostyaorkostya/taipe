@@ -1,6 +1,6 @@
 use std::cell::{OnceCell, RefCell};
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashSet};
 use std::ffi::c_int;
 use std::mem::DropGuard;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -68,6 +68,11 @@ const HIT: &str = concat!(
 );
 
 const SESSION_ID: &str = "SELECT id FROM sessions WHERE handle = :handle";
+
+/// The ids of the docs of session `:session` up to `:at`, newest first.
+const SESSION_DOC_IDS: &str = "SELECT id FROM docs
+     WHERE session = :session AND lsn <= :at
+     ORDER BY id DESC";
 
 const CANDIDATES: &str = "SELECT rowid FROM docs_fts WHERE docs_fts MATCH :terms";
 
@@ -151,6 +156,9 @@ impl IndexDb {
     }
 
     fn relevance(&self, plan: &Plan<'_>, bump: &Bump, terms: &str) -> Result<Chosen, SearchError> {
+        if let Some(kept) = plan.kept_sessions() {
+            return self.relevance_of(plan, bump, terms, kept);
+        }
         let mut ranked = plan.ranked(bump);
         let mut stmt = self.conn.prepare_cached(RELEVANCE).map_err(storage)?;
         let mut rows = stmt
@@ -171,6 +179,81 @@ impl IndexDb {
             }
         }
         ranked.finish()
+    }
+
+    /// Ranks the candidates for `terms` among the docs of `sessions`, read
+    /// newest [`DocId`] first by their ids, without reading another doc.
+    fn relevance_of(
+        &self,
+        plan: &Plan<'_>,
+        bump: &Bump,
+        terms: &str,
+        sessions: &HashSet<SessionHandle>,
+    ) -> Result<Chosen, SearchError> {
+        let mut candidates: Vec<i64> = self
+            .conn
+            .prepare_cached(CANDIDATES)
+            .and_then(|mut stmt| {
+                stmt.query_map(named_params! { ":terms": terms }, |row| row.get(0))
+                    .and_then(Iterator::collect)
+            })
+            .map_err(storage)?;
+        candidates.sort_unstable();
+        let mut ids = Vec::new();
+        for &session in sessions {
+            let Some(session) = self.session_id(session).map_err(storage)? else {
+                continue;
+            };
+            let mut stmt = self.conn.prepare_cached(SESSION_DOC_IDS).map_err(storage)?;
+            let mut rows = stmt
+                .query(named_params! { ":session": session, ":at": bound(plan.at().0) })
+                .map_err(storage)?;
+            while let Some(row) = rows.next().map_err(storage)? {
+                let id: i64 = row.get(0).map_err(storage)?;
+                if candidates.binary_search(&id).is_ok() {
+                    ids.push(id);
+                }
+            }
+        }
+        ids.sort_unstable_by(|a, b| b.cmp(a));
+        let mut ranked = plan.ranked(bump);
+        for id in ids {
+            let flow = self.by_id(id, |view, row| {
+                ranked.push(view, || self.readable_text(row).map_err(storage))
+            })?;
+            if flow.is_break() {
+                break;
+            }
+        }
+        ranked.finish()
+    }
+
+    /// Returns the row id of `session`, if the index holds a row for it.
+    fn session_id(&self, session: SessionHandle) -> rusqlite::Result<Option<i64>> {
+        self.conn
+            .prepare_cached(SESSION_ID)?
+            .query_row(named_params! { ":handle": session.0 }, |row| row.get(0))
+            .optional()
+    }
+
+    /// Reads the view of doc `id` and has `visit` look at it with its row.
+    fn by_id<T>(
+        &self,
+        id: i64,
+        visit: impl FnOnce(&DocView<'_>, &Row<'_>) -> Result<T, SearchError>,
+    ) -> Result<T, SearchError> {
+        let mut stmt = self.conn.prepare_cached(BY_ID).map_err(storage)?;
+        let mut rows = stmt
+            .query(named_params! {
+                ":id": id,
+                ":bound": bound(self.line_ceiling),
+            })
+            .map_err(storage)?;
+        let row = rows
+            .next()
+            .map_err(storage)?
+            .ok_or_else(|| storage(rusqlite::Error::QueryReturnedNoRows))?;
+        visit(&Self::view(row).map_err(storage)?, row)
     }
 
     fn hit(&self, id: DocId) -> Result<Option<(Doc, Printed)>, SearchError> {
@@ -329,7 +412,7 @@ impl<'a> Walk<'a> {
             Some(kept) => {
                 let mut ids = Vec::new();
                 for &session in kept {
-                    ids.extend(self.session_id(session)?.map(Some));
+                    ids.extend(self.db.session_id(session).map_err(storage)?.map(Some));
                 }
                 (Some(Column::Session), ids)
             }
@@ -362,7 +445,7 @@ impl<'a> Walk<'a> {
                 )?,
                 Select::CandidateIds => {
                     let id: i64 = row.get("id").map_err(storage)?;
-                    self.by_id(id, |view, row| {
+                    self.db.by_id(id, |view, row| {
                         timeline.push(
                             view,
                             || self.db.readable_text(row).map_err(storage),
@@ -398,18 +481,6 @@ impl<'a> Walk<'a> {
         })
     }
 
-    /// Returns the row id of `session`, if the index holds a row for it.
-    fn session_id(&self, session: SessionHandle) -> Result<Option<i64>, SearchError> {
-        self.db
-            .conn
-            .prepare_cached(SESSION_ID)
-            .and_then(|mut stmt| {
-                stmt.query_row(named_params! { ":handle": session.0 }, |row| row.get(0))
-                    .optional()
-            })
-            .map_err(storage)
-    }
-
     /// Returns whether a doc whose main session is `main` that passes the
     /// query comes at or before the cursor, so that the main session had its
     /// hit on an earlier page. It walks back the docs of the sessions kept,
@@ -432,7 +503,7 @@ impl<'a> Walk<'a> {
         let sql = walk_sql(self.direction.reversed(), true, Select::Views, Some(column));
         let mut scratch = Scratch::default();
         for session in sessions {
-            let Some(id) = self.session_id(session)? else {
+            let Some(id) = self.db.session_id(session).map_err(storage)? else {
                 continue;
             };
             let mut stmt = self.db.conn.prepare_cached(&sql).map_err(storage)?;
@@ -473,25 +544,6 @@ impl<'a> Walk<'a> {
             .candidates
             .get()
             .is_some_and(|ids| ids.binary_search(&id).is_ok()))
-    }
-
-    fn by_id<T>(
-        &self,
-        id: i64,
-        visit: impl FnOnce(&DocView<'_>, &Row<'_>) -> Result<T, SearchError>,
-    ) -> Result<T, SearchError> {
-        let mut stmt = self.db.conn.prepare_cached(BY_ID).map_err(storage)?;
-        let mut rows = stmt
-            .query(named_params! {
-                ":id": id,
-                ":bound": bound(self.db.line_ceiling),
-            })
-            .map_err(storage)?;
-        let row = rows
-            .next()
-            .map_err(storage)?
-            .ok_or_else(|| storage(rusqlite::Error::QueryReturnedNoRows))?;
-        visit(&IndexDb::view(row).map_err(storage)?, row)
     }
 
     fn params<'p>(
@@ -597,7 +649,10 @@ mod tests {
         Collapse, Counts, Filter, Interrupt, Order, Page, PlainSeal, Query, Search, SearchError,
     };
 
-    use super::{BY_ID, Column, Direction, HIT, RELEVANCE, SESSION_ID, Select, storage, walk_sql};
+    use super::{
+        BY_ID, Column, Direction, HIT, RELEVANCE, SESSION_DOC_IDS, SESSION_ID, Select, storage,
+        walk_sql,
+    };
     use crate::SqliteIndex;
     use crate::testing::reported;
 
@@ -669,6 +724,12 @@ mod tests {
     #[test]
     fn search_statements_seek_their_indexes() {
         let index = SqliteIndex::open_in_memory(1 << 20).unwrap();
+        let session_ids = plan(&index, SESSION_DOC_IDS);
+        assert!(
+            session_ids.contains("INDEX docs_sessions (session=?)"),
+            "{session_ids}"
+        );
+        assert!(!session_ids.contains("SCAN docs"), "{session_ids}");
         let relevance = plan(&index, RELEVANCE);
         assert!(relevance.starts_with("SCAN docs_fts"), "{relevance}");
         assert!(!relevance.contains("TEMP B-TREE"), "{relevance}");
@@ -1243,7 +1304,7 @@ mod tests {
             },
             ..needle(order, 1)
         };
-        for order in [Order::Newest, Order::Oldest] {
+        for order in [Order::Relevance, Order::Newest, Order::Oldest] {
             for collapse in [None, Some(Collapse::Session)] {
                 let query = kept(order, collapse);
                 let pages = counted_pages(&kept_and_outside(true), &query);
