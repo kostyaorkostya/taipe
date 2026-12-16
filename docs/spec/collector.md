@@ -25,8 +25,9 @@ that runs a collector are in [operations.md](../operations.md).
   write-once file. Any other file is not collected.
 - A pattern is the `glob` crate's `Pattern`, matched case-sensitively
   against the whole path under the root. No `*`, `?` or `[...]` matches a
-  `/`, and `**`, as a whole component, matches any number of whole
-  directories, none included. A leading `.` needs no special syntax:
+  `/`. `**`, as a whole component, matches any number of whole
+  directories, none included; as the last component, it matches every
+  path beneath. A leading `.` needs no special syntax:
   `*/.system_generated/*` matches `s/.system_generated/x`. A path that is
   not UTF-8 matches no pattern.
 - A root with no pattern, or with a pattern that does not parse, is a
