@@ -254,11 +254,16 @@ write_once = ["**/subagents/*.meta.json", "**/tool-results/*.txt"]
         for text in [no_pattern, empty_lists] {
             assert!(refusal(text).contains("root claude has no pattern"));
         }
-        let bad = refusal(ONE_ROOT.replace("**/subagents/", "a**/subagents/"));
-        assert!(
-            bad.contains(r#"root claude's pattern "a**/subagents/*.meta.json" does not parse"#),
-            "{bad}"
-        );
+        for (good, bad) in [
+            ("**/*.jsonl", "a**/*.jsonl"),
+            ("**/subagents/*.meta.json", "a**/subagents/*.meta.json"),
+        ] {
+            let error = refusal(ONE_ROOT.replace(good, bad));
+            assert!(
+                error.contains(&format!("root claude's pattern {bad:?} does not parse")),
+                "{error}"
+            );
+        }
         for harness in ["", &"h".repeat(65)] {
             let text = ONE_ROOT.replace("claude-code-cli", harness);
             assert!(refusal(text).contains("root claude's harness must be 1 to 64 bytes"));

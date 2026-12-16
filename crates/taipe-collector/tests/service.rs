@@ -77,7 +77,10 @@ fn a_root_without_a_pattern_or_with_one_that_does_not_parse_is_refused_at_start(
     let dir = TempDir::new().unwrap();
     let config = configure(dir.path(), "127.0.0.1:1");
     let text = fs::read_to_string(&config).unwrap();
-    for patterns in ["", "transcripts = [\"a**/b\"]\n"] {
+    for patterns in [
+        "",
+        "transcripts = [\"a**/b\"]\nwrite_once = [\"**/*.txt\"]\n",
+    ] {
         fs::write(
             &config,
             text.replace("transcripts = [\"**/*.jsonl\"]\n", patterns),
