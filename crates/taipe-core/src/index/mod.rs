@@ -51,7 +51,8 @@ pub trait IndexRead {
     -> Result<Vec<Doc>, StorageError>;
 
     /// Returns the docs of each of `entries` as stored, without their texts,
-    /// with the entry's printed reference, or `None` for one the index does
+    /// each with the tool it prints ([`Doc::printed_tool`] in the index as
+    /// read) and with the entry's printed reference, or `None` for one the index does
     /// not hold with that topic chain at that LSN. A store that others write
     /// reads them all from one state of the index.
     fn docs_of(&self, entries: &[Checkpoint]) -> Result<Vec<Option<EntryDocs>>, StorageError> {
@@ -683,11 +684,31 @@ impl Doc {
                 .map(|subagent| index.printed_subagent(subagent))
                 .transpose()?,
             kind: self.kind,
-            tool: self.tool.clone(),
+            tool: self.printed_tool(index, Lsn::MAX)?,
             call: self.call.clone(),
             len: self.text.len(),
             truncated: self.truncated,
         })
+    }
+
+    /// Returns the tool the doc prints among the docs of `index` up to
+    /// `upto`: its own, or for a [`Kind::ToolOutput`] stored without one,
+    /// that of the first [`Kind::ToolCall`] of its session with its call.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of `index`.
+    pub fn printed_tool<I: IndexRead + ?Sized>(
+        &self,
+        index: &I,
+        upto: Lsn,
+    ) -> Result<Option<String>, StorageError> {
+        match (&self.tool, self.kind, self.session, &self.call) {
+            (None, Kind::ToolOutput, Some(session), Some(call)) => Ok(index
+                .first_call(session, call, upto)?
+                .and_then(|(_, tool)| tool)),
+            (tool, ..) => Ok(tool.clone()),
+        }
     }
 }
 

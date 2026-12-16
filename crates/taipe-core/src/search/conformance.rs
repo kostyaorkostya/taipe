@@ -17,7 +17,7 @@ use super::{
     SealedCursor, Search, SearchError, TimeKey,
 };
 use crate::index::conformance::{
-    HEADER, Parsed, apply, apply_chains, chain_of, checkpoint, doc, harness, letters,
+    HEADER, Parsed, apply, apply_chains, call, chain_of, checkpoint, doc, harness, letters, output,
 };
 use crate::index::{
     Checkpoint, DocId, EntryResolution, HandlePrefix, Header, IndexWrite, Kind, Printed,
@@ -54,6 +54,8 @@ macro_rules! search_conformance {
             the_first_input_that_fails_is_named,
             hits_carry_their_doc_and_entry,
             hits_carry_their_handles_as_printed,
+            a_hit_prints_its_output_s_tool_from_the_calls_up_to_its_page,
+            a_tool_filter_matches_only_the_tool_stored,
             crowded_references_print_one_letter_past_what_they_share,
             later_pages_see_the_index_as_the_first,
             cursors_go_stale_with_the_index,
@@ -1125,6 +1127,83 @@ pub fn hits_carry_their_doc_and_entry(index: &mut dyn Searchable) {
             }
         ),
         [2, 4]
+    );
+}
+
+pub fn a_hit_prints_its_output_s_tool_from_the_calls_up_to_its_page(index: &mut dyn Searchable) {
+    load(index, &[output(1, "o1", "x"), text(2, "event")]);
+    let newest = |limit, after| Query {
+        limit,
+        after,
+        ..Query::default()
+    };
+    let first = index
+        .search(
+            &newest(1, None),
+            &PlainSeal,
+            &Interrupt::NEVER,
+            &Counts::default(),
+        )
+        .unwrap();
+    assert_eq!(lsns(&first), [2]);
+    apply(index, 3, [call(3, "c1", "x", "Bash")]);
+    let tool_of_1 = |page: &Page| {
+        let hit = (page.hits.iter())
+            .find(|hit| lsn_of(hit) == 1)
+            .expect("the output's hit");
+        hit.tool.clone()
+    };
+    let rest = index
+        .search(
+            &newest(super::MAX_LIMIT, first.next),
+            &PlainSeal,
+            &Interrupt::NEVER,
+            &Counts::default(),
+        )
+        .unwrap();
+    assert_eq!(tool_of_1(&rest), None);
+    let fresh = index
+        .search(
+            &newest(super::MAX_LIMIT, None),
+            &PlainSeal,
+            &Interrupt::NEVER,
+            &Counts::default(),
+        )
+        .unwrap();
+    assert_eq!(tool_of_1(&fresh), Some("Bash".to_owned()));
+}
+
+pub fn a_tool_filter_matches_only_the_tool_stored(index: &mut dyn Searchable) {
+    load(
+        index,
+        &[
+            output(1, "o1", "x"),
+            call(2, "c1", "x", "Bash"),
+            output(3, "o2", "x"),
+        ],
+    );
+    let bash = Query {
+        filter: Filter {
+            tools: vec!["Bash".to_owned()],
+            ..Filter::default()
+        },
+        ..Query::default()
+    };
+    assert_eq!(found(index, &bash), [2, 3]);
+    let unfiltered = index
+        .search(
+            &Query::default(),
+            &PlainSeal,
+            &Interrupt::NEVER,
+            &Counts::default(),
+        )
+        .unwrap();
+    let tools: Vec<_> = (unfiltered.hits.iter())
+        .map(|hit| (lsn_of(hit), hit.tool.as_deref()))
+        .collect();
+    assert_eq!(
+        tools,
+        [(3, Some("Bash")), (2, Some("Bash")), (1, Some("Bash"))]
     );
 }
 

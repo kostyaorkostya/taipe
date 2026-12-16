@@ -43,6 +43,9 @@ macro_rules! index_conformance {
             tool_output_without_its_call_has_no_tool,
             outputs_take_the_tool_of_their_own_session_s_call,
             an_output_without_a_session_takes_no_tool_from_a_call,
+            an_output_before_its_call_prints_its_tool_once_the_call_is_stored,
+            a_tool_stored_from_a_call_is_the_one_printed_after_a_rewind_and_a_rebuild,
+            an_offered_entry_prints_the_tool_of_its_output_s_call,
             first_call_gives_the_tool,
             copy_of_finds_the_first_copy_stored,
             first_call_finds_the_first_tool_call_of_its_session,
@@ -668,6 +671,122 @@ pub fn an_output_without_a_session_takes_no_tool_from_a_call(index: &mut dyn Ind
         tools(index),
         [Some("Bash".to_owned()), None, Some("Read".to_owned())]
     );
+}
+
+pub fn an_output_before_its_call_prints_its_tool_once_the_call_is_stored(
+    index: &mut dyn IndexWrite,
+) {
+    reset(index);
+    apply(index, 1, vec![output(1, "o1", "x")]);
+    let printed = |index: &dyn IndexWrite| {
+        index.docs_of(&[checkpoint(1)]).unwrap()[0]
+            .as_ref()
+            .unwrap()
+            .docs[0]
+            .tool
+            .clone()
+    };
+    assert_eq!(printed(index), None);
+    apply(index, 2, vec![call(2, "c1", "x", "Bash")]);
+    let stored = all(index).remove(0);
+    assert_eq!(stored.tool, None);
+    assert_eq!(printed(index), Some("Bash".to_owned()));
+    assert_eq!(stored.printed_tool(index, Lsn(1)).unwrap(), None);
+    assert_eq!(
+        stored.printed_tool(index, Lsn(2)).unwrap(),
+        Some("Bash".to_owned())
+    );
+}
+
+pub fn a_tool_stored_from_a_call_is_the_one_printed_after_a_rewind_and_a_rebuild(
+    index: &mut dyn IndexWrite,
+) {
+    let batches = [
+        vec![
+            call(1, "c1", "x", "Bash"),
+            call(2, "c2", "x", "Read").of("t", None),
+        ],
+        vec![output(3, "o1", "x"), output(4, "o2", "x").of("t", None)],
+        vec![
+            call(5, "c3", "x", "Edit"),
+            call(6, "c4", "y", "Grep"),
+            output(7, "o3", "y"),
+        ],
+    ];
+    let joined = |index: &dyn IndexWrite| {
+        let outputs: Vec<Doc> = all(index)
+            .into_iter()
+            .filter(|doc| doc.kind == Kind::ToolOutput)
+            .collect();
+        for doc in &outputs {
+            let call = index
+                .first_call(doc.session.unwrap(), doc.call.as_deref().unwrap(), Lsn::MAX)
+                .unwrap();
+            assert_eq!(call.and_then(|(_, tool)| tool), doc.tool, "{doc:?}");
+        }
+        outputs.into_iter().map(|doc| doc.tool).collect::<Vec<_>>()
+    };
+    reset(index);
+    for (upto, batch) in [2, 4, 7].into_iter().zip(&batches) {
+        apply(index, upto, batch);
+    }
+    let built = all(index);
+    let entries = [checkpoint(3), checkpoint(4), checkpoint(7)];
+    let printed = index.docs_of(&entries).unwrap();
+    assert_eq!(
+        joined(index),
+        [
+            Some("Bash".to_owned()),
+            Some("Read".to_owned()),
+            Some("Grep".to_owned())
+        ]
+    );
+    index.rewind(Lsn(5)).unwrap();
+    assert_eq!(
+        joined(index),
+        [Some("Bash".to_owned()), Some("Read".to_owned())]
+    );
+    apply(
+        index,
+        7,
+        vec![call(6, "c5", "y", "Find"), output(7, "o4", "y")],
+    );
+    assert_eq!(
+        joined(index),
+        [
+            Some("Bash".to_owned()),
+            Some("Read".to_owned()),
+            Some("Find".to_owned())
+        ]
+    );
+    reset(index);
+    for (upto, batch) in [2, 4, 7].into_iter().zip(&batches) {
+        apply(index, upto, batch);
+    }
+    assert_eq!(all(index), built);
+    assert_eq!(index.docs_of(&entries).unwrap(), printed);
+}
+
+pub fn an_offered_entry_prints_the_tool_of_its_output_s_call(index: &mut dyn IndexWrite) {
+    reset(index);
+    let chains = crafted();
+    apply_chains(index, &chains[..1], [output(1, "o1", "x")]);
+    apply_chains(index, &chains[1..2], [call(2, "c1", "x", "Bash")]);
+    let EntryResolution::Many { candidates, .. } = index
+        .resolve_entry(&letters(&chains[0])[..9].parse().unwrap())
+        .unwrap()
+    else {
+        panic!("two entries share the prefix");
+    };
+    let tools: Vec<_> = candidates.into_iter().map(|c| (c.kind, c.tool)).collect();
+    assert_eq!(
+        tools,
+        [
+            (Kind::ToolOutput, Some("Bash".to_owned())),
+            (Kind::ToolCall, Some("Bash".to_owned()))
+        ]
+    );
+    assert_eq!(all(index)[0].tool, None);
 }
 
 pub fn first_call_gives_the_tool(index: &mut dyn IndexWrite) {

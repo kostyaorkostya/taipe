@@ -283,7 +283,8 @@ impl<'q> Plan<'q> {
 
     /// Returns the page of `chosen`, reading each doc and its entry's
     /// printed reference with `read`, printing its handles among those of
-    /// the plan's index, and sealing its cursor. A doc whose text does not
+    /// the plan's index and its tool among the docs up to the page's
+    /// position, and sealing its cursor. A doc whose text does not
     /// read back, for which `read` gives `None`, is left out.
     ///
     /// # Errors
@@ -314,6 +315,7 @@ impl<'q> Plan<'q> {
                     .subagent
                     .map(|subagent| self.index.printed_subagent(subagent))
                     .transpose()?;
+                let tool = doc.printed_tool(self.index, self.at.lsn)?;
                 Ok(Hit {
                     reference,
                     len: doc.text.len() as u64,
@@ -323,7 +325,7 @@ impl<'q> Plan<'q> {
                     session,
                     subagent,
                     kind: doc.kind,
-                    tool: doc.tool,
+                    tool,
                 })
             })
             .collect::<Result<_, SearchError>>()?;
@@ -521,7 +523,7 @@ impl Candidate {
             kind: first.kind,
             text: Self::opening(&first.text),
             len: first.text.len() as u64,
-            tool: first.tool,
+            tool: first.printed_tool(index, Lsn::MAX)?,
             session: first
                 .session
                 .map(|session| index.printed_session(session))

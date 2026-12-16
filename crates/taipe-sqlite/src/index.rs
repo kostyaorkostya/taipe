@@ -500,7 +500,15 @@ impl IndexDb {
         })?;
         rows.map(|row| {
             let (session, subagent, meta) = row?;
+            let tool = match (meta.tool, meta.kind, session, meta.call.as_deref()) {
+                (None, Kind::ToolOutput, Some(session), Some(call)) => self
+                    .conn
+                    .first_call(SessionHandle(session), call, Lsn::MAX)?
+                    .and_then(|(_, tool)| tool),
+                (tool, ..) => tool,
+            };
             Ok(DocMeta {
+                tool,
                 session: session
                     .map(|session| self.printed(Table::Sessions, session))
                     .transpose()?,

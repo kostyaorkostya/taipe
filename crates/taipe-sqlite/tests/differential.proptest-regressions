@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 86dbcd897db5718f9a8bbd5b5657f51b01ccfbcee944221e3b4d3e9d9493b424 # shrinks to ops = [Apply([[DocSpec { key: 0, kind: 3, call: Some(1), tool: None, text: [], harness: 1, session: Some(2), agent: None }], [DocSpec { key: 1, kind: 2, call: Some(1), tool: Some(0), text: [], harness: 1, session: Some(2), agent: None }]])]
