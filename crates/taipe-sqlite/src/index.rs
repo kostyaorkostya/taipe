@@ -7,7 +7,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, Type, ValueRef};
+use rusqlite::types::{Assign, FromSql, FromSqlError, FromSqlResult, ToSql, Type, ValueRef};
 use rusqlite::{
     Connection, OptionalExtension, Row, Transaction, TransactionBehavior, named_params,
 };
@@ -1618,15 +1618,15 @@ fn doc_meta(row: &Row<'_>) -> rusqlite::Result<DocMeta> {
 pub(crate) struct KindCode(pub(crate) Kind);
 
 impl ToSql for KindCode {
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        Ok(ToSqlOutput::from(match self.0 {
+    fn to_sql(&self, a: Assign<'_>) -> rusqlite::Result<()> {
+        a.assign_int(match self.0 {
             Kind::Prompt => 0,
             Kind::Response => 1,
             Kind::ToolCall => TOOL_CALL,
             Kind::ToolOutput => 3,
             Kind::Other => 4,
             Kind::Thinking => 5,
-        }))
+        })
     }
 }
 

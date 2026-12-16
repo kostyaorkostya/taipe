@@ -42,7 +42,7 @@ protox = "0.10.0"
 rand_core = { version = "0.10.1", default-features = false }
 regex-automata = "0.4.19"
 regex-syntax = "0.8.12"
-rusqlite = { version = "0.43.0", features = ["bundled", "fallible_uint", "hooks"] }
+rusqlite = { version = "0.44.0", features = ["bundled", "fallible_uint", "hooks"] }
 rustix = { version = "1.1.6", default-features = false, features = ["std"] }
 seccompiler = "0.5.0"
 serde = { version = "1.0.230", features = ["derive"] }

@@ -35,7 +35,7 @@ impl Error {
         matches!(
             self,
             Self::Sqlite(rusqlite::Error::SqliteFailure(failure, _))
-                if failure.extended_code == rusqlite::ffi::SQLITE_READONLY_RECOVERY
+                if failure.extended_code.get() == rusqlite::ffi::SQLITE_READONLY_RECOVERY
         )
     }
 

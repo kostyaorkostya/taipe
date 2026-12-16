@@ -4,7 +4,7 @@ use std::collections::hash_map::Entry;
 use std::io;
 
 use bytes::Bytes;
-use rusqlite::types::{FromSql, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
+use rusqlite::types::{Assign, FromSql, FromSqlResult, ToSql, ValueRef};
 use zstd::bulk::{Compressor, Decompressor};
 use zstd::zstd_safe::CParameter;
 
@@ -27,11 +27,11 @@ impl Codec {
 }
 
 impl ToSql for Codec {
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        Ok(ToSqlOutput::from(match self {
+    fn to_sql(&self, a: Assign<'_>) -> rusqlite::Result<()> {
+        a.assign_int(match self {
             Self::Raw => Self::RAW,
             Self::Zstd(_) => Self::ZSTD,
-        }))
+        })
     }
 }
 
@@ -39,8 +39,8 @@ impl ToSql for Codec {
 pub struct DictionaryId(pub u64);
 
 impl ToSql for DictionaryId {
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        self.0.to_sql()
+    fn to_sql(&self, a: Assign<'_>) -> rusqlite::Result<()> {
+        self.0.to_sql(a)
     }
 }
 
