@@ -180,17 +180,17 @@ impl Verified {
 
     /// Lays the lines out as entries of `stream` after `after`, the end of
     /// the log, given `head`, the stream's head that [`decide`](Self::decide)
-    /// committed the append against, each stored at `at`.
+    /// committed the append against, with `stored` as their stored time.
     #[must_use]
     pub(crate) fn commit(
         &self,
         stream: &StreamId,
         head: Option<Head>,
         after: End,
-        at: Timestamp,
+        stored: Timestamp,
     ) -> Commit {
         let mut commit = Commit::new(after);
-        commit.extend(stream, head, self, at);
+        commit.extend(stream, head, self, stored);
         commit
     }
 }
