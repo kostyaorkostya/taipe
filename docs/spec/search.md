@@ -235,7 +235,8 @@ docs are never named, and never make another entry's reference longer.
   hit, that `ToolCall` is one of the docs up to the page's position; for
   a doc `show` returns or an entry offered for an ambiguous reference,
   one of the docs the index holds in the read that fetches it. A
-  `ToolOutput` without a session is printed without a tool.
+  `ToolOutput` without a session that is stored without a tool is printed
+  without one.
 - A hit's snippet is a window of the doc's text around the first place a
   term matched, cut at character boundaries, with the byte ranges that
   matched. One
