@@ -171,6 +171,9 @@ struct State {
     /// The LSN the topic's log ends at, as the indexer last read it, raised
     /// by each batch indexed past it.
     end: Option<Lsn>,
+    /// The index position the last step read from and the LSN it diverged
+    /// at, until the next recovery.
+    diverged: Option<(Lsn, Lsn)>,
 }
 
 /// What one pass over the topics did.
@@ -480,6 +483,7 @@ fn turn(
     } = topics.open(topic)?;
     if replaced {
         state.failed_at = None;
+        state.diverged = None;
     }
     if !state.recovered || replaced {
         watchdog.beat(None);
@@ -491,6 +495,11 @@ fn turn(
             Recovery::Reset => Lsn(0),
             Recovery::Resumed(lsn) | Recovery::Rewound { to: lsn, .. } => lsn,
         });
+        if let (Recovery::Resumed(lsn), Some((from, at))) = (recovery, state.diverged.take())
+            && lsn == from
+        {
+            return Err(IndexError::Damaged(at));
+        }
         if !matches!(recovery, Recovery::Resumed(_)) {
             state.failed_at = None;
         }
@@ -540,6 +549,7 @@ fn turn(
                 ?lsn,
                 "the log no longer extends the index; recovering"
             );
+            state.diverged = state.position.map(|from| (from, lsn));
             state.recovered = false;
             Ok(true)
         }

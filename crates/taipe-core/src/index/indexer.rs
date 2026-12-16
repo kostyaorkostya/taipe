@@ -48,6 +48,8 @@ pub struct Indexed {
 pub enum IndexError {
     #[error("the log disagrees with the index at {0:?}; recover again")]
     Diverged(Lsn),
+    #[error("the log disagrees with itself at {0:?}")]
+    Damaged(Lsn),
     #[error(transparent)]
     Storage(#[from] StorageError),
 }

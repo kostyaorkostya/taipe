@@ -1183,6 +1183,45 @@ fn a_training_runs_under_its_own_beat_after_another_topic_diverged() {
 }
 
 #[test]
+fn a_log_that_disagrees_with_itself_fails_its_topic_instead_of_recovering_it_again() {
+    let mut topics = Trainings::new(Trainer::default());
+    topics
+        .damaged
+        .insert(A, Damaged(log_of(A, &["a1", "a2", "a3"])));
+    let mut scheduler = Clock::new().scheduler(16);
+    scheduler.discover(&mut topics);
+    let Round { worked, failed, .. } = scheduler.round(&mut topics, &Unwatched);
+    assert!(worked);
+    assert!(failed.is_empty(), "{failed:?}");
+
+    let Round { worked, failed, .. } = scheduler.round(&mut topics, &Unwatched);
+    assert!(!worked);
+    let [(Some(A), error)] = &failed[..] else {
+        panic!("{failed:?}")
+    };
+    assert!(matches!(error, IndexError::Damaged(Lsn(2))), "{error}");
+}
+
+#[test]
+fn a_log_that_takes_the_place_of_a_diverged_one_is_indexed_on_its_next_turn() {
+    let mut topics = Trainings::new(Trainer::default());
+    topics
+        .damaged
+        .insert(A, Damaged(log_of(A, &["a1", "a2", "a3"])));
+    let mut scheduler = Clock::new().scheduler(16);
+    scheduler.discover(&mut topics);
+    scheduler.round(&mut topics, &Unwatched);
+
+    let Damaged(log) = topics.damaged.remove(&A).unwrap();
+    topics.insert(A, log);
+    topics.replaced.insert(A);
+    let Round { worked, failed, .. } = scheduler.round(&mut topics, &Unwatched);
+    assert!(worked);
+    assert!(failed.is_empty(), "{failed:?}");
+    assert_eq!(topics.docs(A), 3);
+}
+
+#[test]
 fn a_reset_drops_the_failed_training() {
     let mut topics = Trainings::new(Trainer::default());
     topics.trainer.refusing.set(true);
