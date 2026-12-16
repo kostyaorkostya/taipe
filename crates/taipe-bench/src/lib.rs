@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
-use taipe_core::index::{Batch, Bump, IndexRead, IndexWrite, Indexer, Parsers};
+use taipe_core::index::{Batch, Bump, IndexRead, IndexWrite, Indexer, Parsers, Yielded};
 use taipe_core::log::conformance::{push, stream};
 use taipe_core::log::{
     Digest, Entry, IdentityId, Kept, LogRead, Lsn, ReadLimit, Sampling, StreamId,
@@ -164,11 +164,11 @@ pub fn parse_all(parsers: &Parsers, entries: &[Entry]) -> usize {
     let mut docs = 0;
     for batch in entries.chunks(BATCH.entries) {
         let arena = Bump::new();
-        let mut parsed = Vec::new();
+        let mut parsed = Yielded::default();
         for entry in batch {
             parsers.parse(entry, &arena, &mut parsed);
         }
-        docs += std::hint::black_box(parsed).len();
+        docs += std::hint::black_box(parsed).docs.len();
     }
     docs
 }
@@ -190,16 +190,17 @@ pub fn index_all(parsers: &Parsers, log: &SqliteReader, index: &mut SqliteIndex)
             return docs;
         }
         let arena = Bump::new();
-        let mut parsed = Vec::new();
+        let mut parsed = Yielded::default();
         let mut chains = Vec::with_capacity(entries.len());
         for entry in &entries {
             parsers.parse(entry, &arena, &mut parsed);
             chains.push(entry.topic_chain);
         }
-        docs += parsed.len();
+        docs += parsed.docs.len();
         index
             .apply(Batch {
-                docs: parsed,
+                docs: parsed.docs,
+                links: parsed.links,
                 chains,
             })
             .unwrap();

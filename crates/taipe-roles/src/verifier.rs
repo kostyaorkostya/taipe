@@ -260,21 +260,15 @@ impl Pass<'_> {
                 n = id.n,
                 "the index holds a doc's session other than its entry parses to"
             ),
-            Finding::Subagent(id) => error!(
+            Finding::Links(lsn) => error!(
                 ?topic,
-                lsn = id.lsn.0,
-                n = id.n,
-                "the index holds a doc's subagent other than its entry parses to"
+                lsn = lsn.0,
+                "the index holds links other than its entry states"
             ),
             Finding::UnnamedSession(handle) => error!(
                 ?topic,
                 session = %hex::encode(handle.0),
                 "the index holds a session that no doc names"
-            ),
-            Finding::UnnamedSubagent(handle) => error!(
-                ?topic,
-                subagent = %hex::encode(handle.0),
-                "the index holds a subagent that no doc names"
             ),
         }
     }
@@ -288,13 +282,11 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use taipe_core::index::conformance::{
-        FlakyIndex, Parsed, WORDS_TOPIC as TOPIC, apply, doc, holding, words as parsers,
-        words_index as built, words_log as log_of,
+        FlakyIndex, Parsed, WORDS_TOPIC as TOPIC, apply, doc, holding, holding_links, link,
+        words as parsers, words_index as built, words_log as log_of,
     };
     use taipe_core::index::{Batch, DocId, Header, IndexWrite, MemoryIndex, Skips};
-    use taipe_core::index::{
-        Opened, SessionHandle, SessionRow, SubagentHandle, SubagentRow, Unnamed,
-    };
+    use taipe_core::index::{Link, Opened, SessionHandle, SessionRow};
     use taipe_core::log::conformance::stream;
     use taipe_core::log::{
         Digest, Entry, EntryMeta, LogRead, MemoryLog, Problem, ProblemKind, Report, Scrub,
@@ -521,8 +513,8 @@ mod tests {
         assert_eq!(index(&mut pass(None), &log, &held), (Lsn(2), 1));
     }
 
-    /// An index that holds, for its first `reads` reads of them, a session
-    /// and a subagent no doc names.
+    /// An index that holds, for its first `reads` reads of them, two
+    /// sessions no doc names.
     struct Unnaming {
         index: MemoryIndex,
         reads: Cell<usize>,
@@ -557,20 +549,21 @@ mod tests {
             self.index.session(handle)
         }
 
-        fn subagent(&self, handle: SubagentHandle) -> Result<Option<SubagentRow>, StorageError> {
-            self.index.subagent(handle)
-        }
-
-        fn unnamed(&self) -> Result<Unnamed, StorageError> {
+        fn unnamed(&self) -> Result<Vec<SessionHandle>, StorageError> {
             let reads = self.reads.get();
             if reads == 0 {
                 return self.index.unnamed();
             }
             self.reads.set(reads - 1);
-            Ok(Unnamed {
-                sessions: vec![SessionHandle([1; 16])],
-                subagents: vec![SubagentHandle([2; 16])],
-            })
+            Ok(vec![SessionHandle([1; 16]), SessionHandle([2; 16])])
+        }
+
+        fn link(&self, child: SessionHandle) -> Result<Option<Link>, StorageError> {
+            self.index.link(child)
+        }
+
+        fn links_at(&self, lsn: Lsn) -> Result<Vec<Link>, StorageError> {
+            self.index.links_at(lsn)
         }
     }
 
@@ -602,7 +595,7 @@ mod tests {
             "{reports}"
         );
         assert!(
-            reports.contains("the index holds a subagent that no doc names"),
+            reports.contains(&format!("session={}", hex::encode([2; 16]))),
             "{reports}"
         );
         assert_eq!(unnamed_checked(&unnaming(1), &log), Some((Lsn(2), 0)));
@@ -623,6 +616,7 @@ mod tests {
         let docs = [doc(1, 0, "k1", "one").of("s", None)];
         off.apply(Batch {
             docs: docs.iter().map(Parsed::view).collect(),
+            links: Vec::new(),
             chains: vec![entries[1].topic_chain, entries[1].topic_chain],
         })
         .unwrap();
@@ -651,6 +645,7 @@ mod tests {
         ];
         off.apply(Batch {
             docs: docs.iter().map(Parsed::view).collect(),
+            links: Vec::new(),
             chains: vec![entries[0].topic_chain, entries[0].topic_chain],
         })
         .unwrap();
@@ -702,17 +697,35 @@ mod tests {
     }
 
     #[test]
-    fn a_doc_whose_subagent_row_differs_is_reported() {
+    fn a_doc_whose_stored_main_session_row_differs_is_reported() {
         let log = log_of(&["k1@s/a other - - one"]);
-        let held = holding(&log, &[doc(1, 0, "k1", "one").of("s", Some("b"))]);
+        let held = holding_links(
+            &log,
+            &[doc(1, 0, "k1", "one").of("s/a", Some("b"))],
+            &[link(1, "s/a", "s")],
+        );
         let mut found = None;
         let reports = reported(|| found = Some(index(&mut pass(None), &log, &held)));
         assert_eq!(found, Some((Lsn(1), 2)));
         assert!(
-            reports.contains("the index holds a doc's subagent other than its entry parses to"),
+            reports.contains("the index holds a doc's session other than its entry parses to"),
             "{reports}"
         );
-        assert!(!reports.contains("doc's session"), "{reports}");
+        assert!(!reports.contains("links"), "{reports}");
+    }
+
+    #[test]
+    fn links_other_than_an_entry_states_are_reported() {
+        let log = log_of(&["link s/a>s"]);
+        let held = holding(&log, &[]);
+        let mut found = None;
+        let reports = reported(|| found = Some(index(&mut pass(None), &log, &held)));
+        assert_eq!(found, Some((Lsn(1), 1)));
+        assert!(
+            reports.contains("the index holds links other than its entry states"),
+            "{reports}"
+        );
+        assert!(reports.contains("lsn=1"), "{reports}");
     }
 
     #[test]
@@ -940,6 +953,7 @@ mod tests {
         ];
         off.apply(Batch {
             docs: docs.iter().map(Parsed::view).collect(),
+            links: Vec::new(),
             chains: vec![
                 entries[0].topic_chain,
                 entries[0].topic_chain,

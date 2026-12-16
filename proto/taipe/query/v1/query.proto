@@ -148,9 +148,6 @@ message Hit {
   // The handle of the doc's own session as the server prints it, 8 to 32
   // lowercase hex digits.
   optional string session = 7;
-  // The handle of the subagent that wrote it, printed as `session` is; its
-  // session is its parent's.
-  optional string subagent = 8;
   Kind kind = 9;
   // The tool stored with the doc or, for a tool output stored without one,
   // that of its session's call among the docs up to the page's position;
@@ -264,9 +261,6 @@ message Doc {
   // The handle of the doc's own session as the server prints it, 8 to 32
   // lowercase hex digits.
   optional string session = 5;
-  // The handle of the subagent that wrote it, printed as `session` is; its
-  // session is its parent's.
-  optional string subagent = 6;
   // The tool stored with the doc or, for a tool output stored without one,
   // that of its session's call as the index holds it when read; unset when
   // neither is known.

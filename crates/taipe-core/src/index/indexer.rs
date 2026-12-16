@@ -1,5 +1,5 @@
 use super::watch::skipped;
-use super::{Batch, Bump, Checkpoint, IndexWrite, Parsers, Watch};
+use super::{Batch, Bump, Checkpoint, IndexWrite, Parsers, Watch, Yielded};
 use crate::log::{LogRead, Lsn, ReadLimit, StorageError, Thresholds, Trainable};
 
 /// Folds a topic's log into an index, one batch of entries per [`step`],
@@ -151,7 +151,7 @@ impl Indexer {
         let entries = log.read(position.lsn.next(), self.batch)?;
         let arena = Bump::new();
         let mut upto = position;
-        let mut docs = Vec::new();
+        let mut out = Yielded::default();
         let mut chains = Vec::with_capacity(entries.len());
         for entry in &entries {
             let topic_chain = upto.topic_chain.link_leaf(entry.leaf().digest());
@@ -164,10 +164,10 @@ impl Indexer {
             };
             chains.push(topic_chain);
             if watch.skips.contains(entry.lsn) || entry.kept.is_lost() {
-                docs.push(skipped(entry));
+                out.docs.push(skipped(entry));
             } else {
                 watch.heartbeat.beat(Some(entry.lsn));
-                self.parsers.parse(entry, &arena, &mut docs);
+                self.parsers.parse(entry, &arena, &mut out);
             }
         }
         watch.heartbeat.beat(None);
@@ -178,10 +178,14 @@ impl Indexer {
             lsn: upto.lsn,
             entries: chains.len() as u64,
             line_bytes: entries.iter().map(|entry| entry.len).sum(),
-            docs: docs.len() as u64,
-            doc_text_bytes: docs.iter().map(|doc| doc.text.len() as u64).sum(),
+            docs: out.docs.len() as u64,
+            doc_text_bytes: out.docs.iter().map(|doc| doc.text.len() as u64).sum(),
         };
-        index.apply(Batch { docs, chains })?;
+        index.apply(Batch {
+            docs: out.docs,
+            links: out.links,
+            chains,
+        })?;
         Ok(Step::Indexed(indexed))
     }
 }
@@ -589,15 +593,19 @@ mod tests {
             self.index.session(handle)
         }
 
-        fn subagent(
-            &self,
-            handle: crate::index::SubagentHandle,
-        ) -> Result<Option<crate::index::SubagentRow>, StorageError> {
-            self.index.subagent(handle)
+        fn unnamed(&self) -> Result<Vec<crate::index::SessionHandle>, StorageError> {
+            self.index.unnamed()
         }
 
-        fn unnamed(&self) -> Result<crate::index::Unnamed, StorageError> {
-            self.index.unnamed()
+        fn link(
+            &self,
+            child: crate::index::SessionHandle,
+        ) -> Result<Option<crate::index::Link>, StorageError> {
+            self.index.link(child)
+        }
+
+        fn links_at(&self, lsn: Lsn) -> Result<Vec<crate::index::Link>, StorageError> {
+            self.index.links_at(lsn)
         }
     }
 

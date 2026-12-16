@@ -13,9 +13,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 
 pub use bumpalo::Bump;
-pub use handle::{
-    HandlePrefix, PrefixError, Printed, RefError, RefPrefix, SessionHandle, SubagentHandle,
-};
+pub use handle::{HandlePrefix, PrefixError, Printed, RefError, RefPrefix, SessionHandle};
 pub use indexer::{IndexError, Indexed, Indexer, Recovery, Step};
 pub use indexes::{Indexes, Indexing, MemoryIndexes};
 pub use memory::MemoryIndex;
@@ -30,8 +28,8 @@ use crate::log::{
 };
 use crate::search::{Candidate, MAX_CANDIDATES};
 
-/// Longest session, agent, tool or call id a parser gives, in bytes; longer
-/// ones are cut at a character boundary.
+/// Longest session, tool or call id a parser gives, in bytes; longer ones
+/// are cut at a character boundary.
 pub const MAX_ID_BYTES: usize = 128;
 
 pub trait IndexRead {
@@ -100,13 +98,16 @@ pub trait IndexRead {
     /// holds a row for it.
     fn session(&self, handle: SessionHandle) -> Result<Option<SessionRow>, StorageError>;
 
-    /// Returns what the subagent's handle was derived from, if the index
-    /// holds a row for it.
-    fn subagent(&self, handle: SubagentHandle) -> Result<Option<SubagentRow>, StorageError>;
+    /// Returns every session the index holds a row for that no doc names,
+    /// in handle order, read from one state of the index.
+    fn unnamed(&self) -> Result<Vec<SessionHandle>, StorageError>;
 
-    /// Returns every session and subagent the index holds a row for that no
-    /// doc names, read from one state of the index.
-    fn unnamed(&self) -> Result<Unnamed, StorageError>;
+    /// Returns the parent link the index holds for `child`.
+    fn link(&self, child: SessionHandle) -> Result<Option<Link>, StorageError>;
+
+    /// Returns the parent links the index holds that the entry at `lsn`
+    /// stated, in the order of their children's handles.
+    fn links_at(&self, lsn: Lsn) -> Result<Vec<Link>, StorageError>;
 
     /// Returns up to `limit` of the sessions that docs name whose handles
     /// start with `prefix`, in handle order.
@@ -116,7 +117,6 @@ pub trait IndexRead {
         limit: usize,
     ) -> Result<Vec<SessionHandle>, StorageError> {
         Ok(named(self)?
-            .0
             .into_iter()
             .filter(|handle| prefix.matches(&handle.0))
             .take(limit)
@@ -125,19 +125,9 @@ pub trait IndexRead {
 
     /// Returns `handle` as printed among the sessions that docs name.
     fn printed_session(&self, handle: SessionHandle) -> Result<Printed, StorageError> {
-        let (sessions, _) = named(self)?;
         Ok(Printed::handle(
             &handle.0,
-            sessions.into_iter().map(|session| session.0),
-        ))
-    }
-
-    /// Returns `handle` as printed among the subagents that docs name.
-    fn printed_subagent(&self, handle: SubagentHandle) -> Result<Printed, StorageError> {
-        let (_, subagents) = named(self)?;
-        Ok(Printed::handle(
-            &handle.0,
-            subagents.into_iter().map(|subagent| subagent.0),
+            named(self)?.into_iter().map(|session| session.0),
         ))
     }
 
@@ -175,7 +165,8 @@ pub trait IndexRead {
         resolve_entry(self, prefix)
     }
 
-    /// Returns the newest doc of `session` in the time orders.
+    /// Returns the newest doc in the time orders whose session or stored
+    /// main session is `session`.
     ///
     /// # Errors
     ///
@@ -184,22 +175,21 @@ pub trait IndexRead {
     fn newest_of(&self, session: SessionHandle) -> Result<Doc, StorageError> {
         self.scan(None, Lsn::MAX, usize::MAX)?
             .into_iter()
-            .filter(|doc| doc.session == Some(session))
+            .filter(|doc| doc.session == Some(session) || doc.main == Some(session))
             .max_by_key(|doc| TimeKey::new(doc.ts, doc.id))
             .ok_or_else(|| StorageError::new("no doc names the session"))
     }
 }
 
-/// Returns the sessions and the subagents that `index`'s docs name, each in
-/// handle order.
-fn named<I: IndexRead + ?Sized>(
-    index: &I,
-) -> Result<(BTreeSet<SessionHandle>, BTreeSet<SubagentHandle>), StorageError> {
-    let docs = index.scan(None, Lsn::MAX, usize::MAX)?;
-    Ok((
-        docs.iter().filter_map(|doc| doc.session).collect(),
-        docs.iter().filter_map(|doc| doc.subagent).collect(),
-    ))
+/// Returns the sessions that `index`'s docs name, as their session or
+/// their stored main session, in handle order.
+fn named<I: IndexRead + ?Sized>(index: &I) -> Result<BTreeSet<SessionHandle>, StorageError> {
+    Ok(index
+        .scan(None, Lsn::MAX, usize::MAX)?
+        .iter()
+        .flat_map(|doc| [doc.session, doc.main])
+        .flatten()
+        .collect())
 }
 
 /// Returns the checkpoints of the entries `index` holds docs for, in LSN
@@ -333,11 +323,13 @@ pub trait IndexWrite: IndexRead {
     /// unchanged.
     fn reset(&mut self, header: Header) -> Result<(), StorageError>;
 
-    /// Stores `batch.docs` and a checkpoint at each of its entries all at
-    /// once, making the last one the position. A doc whose [`DocKey`] and `n` are
-    /// already stored is skipped. A [`Kind::ToolOutput`] doc without a tool
-    /// takes the tool of the first stored [`Kind::ToolCall`] with the same
-    /// `call`, if any.
+    /// Stores `batch.docs`, `batch.links` and a checkpoint at each of its
+    /// entries all at once, making the last one the position. A doc whose
+    /// [`DocKey`] and `n` are already stored is skipped. A
+    /// [`Kind::ToolOutput`] doc without a tool takes the tool of the first
+    /// stored [`Kind::ToolCall`] with the same session and `call`, if any. A
+    /// link is stored only if [`LinkRef::to_link`] gives one and the index
+    /// holds no link for its child yet.
     ///
     /// # Errors
     ///
@@ -349,7 +341,8 @@ pub trait IndexWrite: IndexRead {
     /// position (see [`Batch::assert_follows`]).
     fn apply(&mut self, batch: Batch<'_>) -> Result<(), StorageError>;
 
-    /// Drops every checkpoint and doc past `to`, making `to` the position.
+    /// Drops every checkpoint, doc and link past `to`, making `to` the
+    /// position.
     ///
     /// # Errors
     ///
@@ -418,13 +411,14 @@ pub struct Checkpoint {
     pub topic_chain: Digest,
 }
 
-/// Docs parsed from one batch of entries, borrowing from the entries and the
-/// batch's arena, and the topic chain at each entry from the one just past
-/// the index's position on, so that the index knows the chain at every LSN it
-/// holds docs for.
+/// Docs and parent links parsed from one batch of entries, borrowing from
+/// the entries and the batch's arena, and the topic chain at each entry from
+/// the one just past the index's position on, so that the index knows the
+/// chain at every LSN it holds docs for.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Batch<'b> {
     pub docs: Vec<DocRef<'b>>,
+    pub links: Vec<LinkRef<'b>>,
     pub chains: Vec<Digest>,
 }
 
@@ -445,8 +439,9 @@ impl Batch<'_> {
     ///
     /// # Panics
     ///
-    /// Panics if the batch has no entries, or if the docs are not in
-    /// [`DocId`] order between `position` and the batch's last entry.
+    /// Panics if the batch has no entries, if the docs are not in
+    /// [`DocId`] order between `position` and the batch's last entry, or if
+    /// the links are not in LSN order between them.
     pub fn assert_follows(&self, position: Lsn) {
         assert!(!self.chains.is_empty(), "batch does not advance the index");
         let upto = Lsn(position.0 + self.chains.len() as u64);
@@ -458,6 +453,12 @@ impl Batch<'_> {
             assert!(doc.id > previous, "docs out of order");
             assert!(doc.id.lsn <= upto, "doc past the batch");
             previous = doc.id;
+        }
+        let mut previous = position.next();
+        for link in &self.links {
+            assert!(link.lsn >= previous, "links out of order");
+            assert!(link.lsn <= upto, "link past the batch");
+            previous = link.lsn;
         }
     }
 }
@@ -624,8 +625,9 @@ pub struct Doc {
     pub key: DocKey,
     pub ts: Option<Timestamp>,
     pub session: Option<SessionHandle>,
-    /// Only on a doc with a session.
-    pub subagent: Option<SubagentHandle>,
+    /// The stored main session: the one the doc's entry states, else its own
+    /// session. Only on a doc with a session.
+    pub main: Option<SessionHandle>,
     pub kind: Kind,
     pub tool: Option<String>,
     /// The harness's id for a tool invocation, on [`Kind::ToolCall`] and
@@ -644,7 +646,6 @@ pub struct DocMeta {
     pub id: DocId,
     pub ts: Option<Timestamp>,
     pub session: Option<Printed>,
-    pub subagent: Option<Printed>,
     pub kind: Kind,
     pub tool: Option<String>,
     pub call: Option<String>,
@@ -679,10 +680,6 @@ impl Doc {
             session: self
                 .session
                 .map(|session| index.printed_session(session))
-                .transpose()?,
-            subagent: self
-                .subagent
-                .map(|subagent| index.printed_subagent(subagent))
                 .transpose()?,
             kind: self.kind,
             tool: self.printed_tool(index, Lsn::MAX)?,
@@ -737,10 +734,10 @@ impl Doc {
     }
 }
 
-/// A doc as a parser makes it, naming its session and subagent by the ids
-/// the agent gave them: borrowing from its entry where the bytes are there
-/// as they are, and from the batch's arena where they had to be rewritten,
-/// so that parsing a batch makes no allocations per doc.
+/// A doc as a parser makes it, naming its session and the main session its
+/// entry states by their ids: borrowing from its entry where the bytes are
+/// there as they are, and from the batch's arena where they had to be
+/// rewritten, so that parsing a batch makes no allocations per doc.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct DocRef<'b> {
     pub id: DocId,
@@ -749,7 +746,8 @@ pub struct DocRef<'b> {
     /// Of the entry the doc was parsed from.
     pub harness: &'b Harness,
     pub session: Option<&'b str>,
-    pub agent: Option<&'b str>,
+    /// The main session the entry states, if it states one.
+    pub main: Option<&'b str>,
     pub kind: Kind,
     pub tool: Option<&'b str>,
     pub call: Option<&'b str>,
@@ -759,16 +757,16 @@ pub struct DocRef<'b> {
 
 impl DocRef<'_> {
     /// Returns the doc as the index of `topic` holds it, its ids replaced by
-    /// their handles; a doc without a session has no subagent.
+    /// their handles; a doc without a session has no stored main session.
     #[must_use]
     pub fn to_doc(&self, topic: TopicId) -> Doc {
-        let (session, subagent) = self.handles(topic);
+        let rows = self.rows(topic);
         Doc {
             id: self.id,
             key: self.key.to_key(),
             ts: self.ts,
-            session,
-            subagent,
+            session: rows.session.map(|(handle, _)| handle),
+            main: rows.main.map(|(handle, _)| handle),
             kind: self.kind,
             tool: self.tool.map(str::to_owned),
             call: self.call.map(str::to_owned),
@@ -777,41 +775,67 @@ impl DocRef<'_> {
         }
     }
 
-    /// Returns the rows of the doc's session and subagent in the index of
-    /// `topic`, which the doc makes there unless it is a copy.
+    /// Returns the rows of the doc's session and stored main session in the
+    /// index of `topic`, which the doc makes there unless it is a copy.
     #[must_use]
     pub fn rows(&self, topic: TopicId) -> Rows {
-        let (session, subagent) = self.handles(topic);
+        let row = |session: &str| {
+            let handle = SessionHandle::derive(topic, self.harness, session);
+            let row = SessionRow {
+                harness: self.harness.clone(),
+                session: session.to_owned(),
+            };
+            (handle, row)
+        };
         Rows {
-            session: session.zip(self.session).map(|(handle, session)| {
-                let row = SessionRow {
-                    harness: self.harness.clone(),
-                    session: session.to_owned(),
-                };
-                (handle, row)
-            }),
-            subagent: subagent
-                .zip(session.zip(self.agent))
-                .map(|(handle, (session, agent))| {
-                    let row = SubagentRow {
-                        session,
-                        agent: agent.to_owned(),
-                    };
-                    (handle, row)
-                }),
+            session: self.session.map(row),
+            main: self
+                .session
+                .map(|session| row(self.main.unwrap_or(session))),
         }
     }
+}
 
-    fn handles(&self, topic: TopicId) -> (Option<SessionHandle>, Option<SubagentHandle>) {
-        let Some(session) = self.session else {
-            return (None, None);
-        };
-        (
-            Some(SessionHandle::derive(topic, self.harness, session)),
-            self.agent
-                .map(|agent| SubagentHandle::derive(topic, self.harness, session, agent)),
-        )
+/// A parent link as a parser states it: the entry at `lsn` says that the
+/// session `child` was started within the session `parent`, both named by
+/// their ids under `harness`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct LinkRef<'b> {
+    pub lsn: Lsn,
+    pub harness: &'b Harness,
+    pub child: &'b str,
+    pub parent: &'b str,
+}
+
+impl LinkRef<'_> {
+    /// Returns the link as the index of `topic` names it, or `None` for a
+    /// link whose child and parent are the same session, which is never
+    /// stored.
+    #[must_use]
+    pub fn to_link(&self, topic: TopicId) -> Option<Link> {
+        let child = SessionHandle::derive(topic, self.harness, self.child);
+        let parent = SessionHandle::derive(topic, self.harness, self.parent);
+        (child != parent).then_some(Link {
+            child,
+            parent,
+            lsn: self.lsn,
+        })
     }
+}
+
+/// A parent link as the index holds it, stated by the entry at `lsn`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Link {
+    pub child: SessionHandle,
+    pub parent: SessionHandle,
+    pub lsn: Lsn,
+}
+
+/// What a parser yields for one entry.
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct Yielded<'b> {
+    pub docs: Vec<DocRef<'b>>,
+    pub links: Vec<LinkRef<'b>>,
 }
 
 /// What a session's handle is derived from, but its topic.
@@ -822,34 +846,19 @@ pub struct SessionRow {
     pub session: String,
 }
 
-/// What a subagent's handle is derived from, but its topic and harness.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct SubagentRow {
-    pub session: SessionHandle,
-    /// The id the agent gave the subagent.
-    pub agent: String,
-}
-
 /// The rows a doc names, each with its handle.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Rows {
     pub session: Option<(SessionHandle, SessionRow)>,
-    pub subagent: Option<(SubagentHandle, SubagentRow)>,
-}
-
-/// The rows of an index that no doc names.
-#[derive(Clone, Default, PartialEq, Eq, Debug)]
-pub struct Unnamed {
-    pub sessions: Vec<SessionHandle>,
-    pub subagents: Vec<SubagentHandle>,
+    pub main: Option<(SessionHandle, SessionRow)>,
 }
 
 /// Turns one entry into docs. Depends on nothing but the entry, so an index
 /// rebuilt from the log gets the same docs.
 pub trait Parser: Send + Sync {
-    /// Appends the docs of `entry` to `out`, allocating what they cannot
-    /// borrow from `entry` in `arena`.
-    fn parse<'b>(&self, entry: &'b Entry, arena: &'b Bump, out: &mut Vec<DocRef<'b>>);
+    /// Appends the docs and the parent links of `entry` to `out`, allocating
+    /// what they cannot borrow from `entry` in `arena`.
+    fn parse<'b>(&self, entry: &'b Entry, arena: &'b Bump, out: &mut Yielded<'b>);
 }
 
 /// The parser for each harness. Entries of other harnesses yield no docs.
@@ -900,30 +909,34 @@ impl Parsers {
         }
     }
 
-    /// Appends the docs of `entry` to `out`, as its harness's parser makes
-    /// them with their ids cut to [`MAX_ID_BYTES`]; none for a harness
-    /// without one. An entry whose doc could be longer than the line ceiling
-    /// is not parsed: its one doc is of its two ends, within the ceiling.
-    pub fn parse<'b>(&self, entry: &'b Entry, arena: &'b Bump, out: &mut Vec<DocRef<'b>>) {
+    /// Appends the docs and the parent links of `entry` to `out`, as its
+    /// harness's parser makes them with their ids cut to [`MAX_ID_BYTES`];
+    /// none for a harness without one. An entry whose doc could be longer
+    /// than the line ceiling is not parsed: its one doc is of its two ends,
+    /// within the ceiling, and it states no link.
+    pub fn parse<'b>(&self, entry: &'b Entry, arena: &'b Bump, out: &mut Yielded<'b>) {
         if let Some(parser) = self.harnesses.get(&entry.harness) {
             if let Some(doc) = self.ends(entry, arena) {
-                out.push(doc);
+                out.docs.push(doc);
                 return;
             }
-            let start = out.len();
+            let (docs, links) = (out.docs.len(), out.links.len());
             parser.parse(entry, arena, out);
-            for doc in &mut out[start..] {
-                for id in [
+            let cut = |id: &mut &'b str| *id = &id[..id.floor_char_boundary(MAX_ID_BYTES)];
+            for doc in &mut out.docs[docs..] {
+                [
                     &mut doc.session,
-                    &mut doc.agent,
+                    &mut doc.main,
                     &mut doc.tool,
                     &mut doc.call,
                 ]
                 .into_iter()
                 .flatten()
-                {
-                    *id = &id[..id.floor_char_boundary(MAX_ID_BYTES)];
-                }
+                .for_each(cut);
+            }
+            for link in &mut out.links[links..] {
+                cut(&mut link.child);
+                cut(&mut link.parent);
             }
         }
     }
@@ -939,7 +952,7 @@ mod tests {
     use bytes::Bytes;
     use proptest::prelude::*;
 
-    use super::{Bump, DocId, DocKey, DocRef, KeyRef, Kind, Parser, Parsers, Timestamp};
+    use super::{Bump, DocId, DocKey, DocRef, KeyRef, Kind, Parser, Parsers, Timestamp, Yielded};
     use crate::log::{Digest, Entry, IdentityId, Kept, Lsn, StreamId, TopicId};
 
     fn text_of(bytes: &[u8]) -> String {
@@ -952,8 +965,8 @@ mod tests {
     struct Raw;
 
     impl Parser for Raw {
-        fn parse<'b>(&self, entry: &'b Entry, arena: &'b Bump, out: &mut Vec<DocRef<'b>>) {
-            out.extend(match &entry.kept {
+        fn parse<'b>(&self, entry: &'b Entry, arena: &'b Bump, out: &mut Yielded<'b>) {
+            out.docs.extend(match &entry.kept {
                 Kept::Whole(line) => Some(DocRef {
                     id: DocId {
                         lsn: entry.lsn,
@@ -963,7 +976,7 @@ mod tests {
                     ts: None,
                     harness: &entry.harness,
                     session: None,
-                    agent: None,
+                    main: None,
                     kind: Kind::Prompt,
                     tool: None,
                     call: None,
@@ -1002,9 +1015,12 @@ mod tests {
 
     fn parse(entry: &Entry) -> Vec<super::Doc> {
         let arena = Bump::new();
-        let mut out = Vec::new();
+        let mut out = Yielded::default();
         parsers().parse(entry, &arena, &mut out);
-        out.iter().map(|doc| doc.to_doc(TopicId([2; 16]))).collect()
+        out.docs
+            .iter()
+            .map(|doc| doc.to_doc(TopicId([2; 16])))
+            .collect()
     }
 
     fn whole(line: Vec<u8>) -> Entry {
@@ -1119,11 +1135,11 @@ mod tests {
                 prop_assert_eq!(first.len() + 1 + last.len(), c);
                 let entry = entry("raw", kept.clone());
                 let arena = Bump::new();
-                let mut docs = Vec::new();
-                parsers.parse(&entry, &arena, &mut docs);
-                prop_assert!(docs[0].text.len() <= c);
+                let mut out = Yielded::default();
+                parsers.parse(&entry, &arena, &mut out);
+                prop_assert!(out.docs[0].text.len() <= c);
                 if ascii {
-                    prop_assert_eq!(docs[0].text.len(), c);
+                    prop_assert_eq!(out.docs[0].text.len(), c);
                 }
             }
         }
@@ -1145,10 +1161,10 @@ mod tests {
     #[test]
     fn an_entry_of_a_harness_without_a_parser_yields_no_doc_whatever_its_length() {
         let arena = Bump::new();
-        let mut out = Vec::new();
+        let mut out = Yielded::default();
         let entry = entry("none", Kept::Whole(Bytes::from(line(C + 1))));
         parsers().parse(&entry, &arena, &mut out);
-        assert_eq!(out.len(), 0);
+        assert_eq!(out, Yielded::default());
     }
 
     #[test]

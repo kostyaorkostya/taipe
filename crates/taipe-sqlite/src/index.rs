@@ -13,8 +13,8 @@ use rusqlite::{
 };
 use taipe_core::index::{
     self, Batch, Checkpoint, Doc, DocId, DocKey, DocMeta, DocRef, EntryDocs, EntryResolution,
-    HandlePrefix, Header, IndexRead, IndexWrite, KeyRef, Kind, Printed, RefPrefix, SessionHandle,
-    SessionRow, SubagentHandle, SubagentRow, Timestamp, Unnamed,
+    HandlePrefix, Header, IndexRead, IndexWrite, KeyRef, Kind, Link, Printed, RefPrefix,
+    SessionHandle, SessionRow, Timestamp,
 };
 use taipe_core::log::Harness;
 use taipe_core::log::{
@@ -62,22 +62,22 @@ macro_rules! doc_columns {
     () => {
         concat!(
             "docs.lsn, docs.n, key_kind, key, ts, sessions.handle AS session,
-             subagents.handle AS subagent, kind, tool, call, truncated, ",
+             mains.handle AS main, kind, tool, call, truncated, ",
             text_columns!()
         )
     };
 }
 pub(crate) use doc_columns;
 
-/// Joins to `docs` the rows it names its session and subagent by, whose
-/// handles a reader of the index gets in their place. Every statement that
-/// reads them from `docs` spells the join through this macro, and names
-/// the columns of `docs` it shares with the joined tables, `session` and
-/// `id`, by table.
+/// Joins to `docs` the rows it names its session and its stored main session
+/// by, the latter as `mains`, whose handles a reader of the index gets in
+/// their place. Every statement that reads them from `docs` spells the join
+/// through this macro, and names the columns of `docs` it shares with the
+/// joined tables, `id`, by table.
 macro_rules! handles {
     () => {
         " LEFT JOIN sessions ON sessions.id = docs.session
-          LEFT JOIN subagents ON subagents.id = docs.subagent "
+          LEFT JOIN sessions AS mains ON mains.id = docs.main "
     };
 }
 pub(crate) use handles;
@@ -145,14 +145,15 @@ CREATE TABLE sessions (
     harness_id TEXT NOT NULL
 ) STRICT;
 
-CREATE TABLE subagents (
-    id INTEGER PRIMARY KEY,
-    session INTEGER NOT NULL REFERENCES sessions (id),
-    handle BLOB NOT NULL UNIQUE CHECK (length(handle) = 16),
-    harness_id TEXT NOT NULL
-) STRICT;
+CREATE TABLE links (
+    child BLOB PRIMARY KEY CHECK (length(child) = 16),
+    parent BLOB NOT NULL CHECK (length(parent) = 16),
+    lsn INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
 
-CREATE INDEX subagents_sessions ON subagents (session);
+CREATE INDEX links_parents ON links (parent);
+
+CREATE INDEX links_lsns ON links (lsn);
 
 CREATE TABLE docs (
     id INTEGER PRIMARY KEY,
@@ -162,7 +163,7 @@ CREATE TABLE docs (
     key BLOB NOT NULL,
     ts INTEGER,
     session INTEGER REFERENCES sessions (id),
-    subagent INTEGER REFERENCES subagents (id),
+    main INTEGER REFERENCES sessions (id),
     kind INTEGER NOT NULL,
     tool TEXT,
     call TEXT,
@@ -185,7 +186,9 @@ CREATE INDEX docs_sessions ON docs (session, ",
         time_key!(),
         ", lsn, n);
 
-CREATE INDEX docs_subagents ON docs (subagent);
+CREATE INDEX docs_mains ON docs (main, ",
+        time_key!(),
+        ", lsn, n);
 
 CREATE VIRTUAL TABLE docs_fts USING fts5 (
     text,
@@ -363,12 +366,16 @@ impl IndexRead for SqliteIndexReader {
         retry_recovery(|| IndexRead::session(&self.db, handle))
     }
 
-    fn subagent(&self, handle: SubagentHandle) -> Result<Option<SubagentRow>, StorageError> {
-        retry_recovery(|| IndexRead::subagent(&self.db, handle))
+    fn unnamed(&self) -> Result<Vec<SessionHandle>, StorageError> {
+        retry_recovery(|| self.db.unnamed())
     }
 
-    fn unnamed(&self) -> Result<Unnamed, StorageError> {
-        retry_recovery(|| self.db.unnamed())
+    fn link(&self, child: SessionHandle) -> Result<Option<Link>, StorageError> {
+        retry_recovery(|| self.db.link(child))
+    }
+
+    fn links_at(&self, lsn: Lsn) -> Result<Vec<Link>, StorageError> {
+        retry_recovery(|| self.db.links_at(lsn))
     }
 
     fn sessions_starting(
@@ -381,10 +388,6 @@ impl IndexRead for SqliteIndexReader {
 
     fn printed_session(&self, handle: SessionHandle) -> Result<Printed, StorageError> {
         retry_recovery(|| self.db.printed_session(handle))
-    }
-
-    fn printed_subagent(&self, handle: SubagentHandle) -> Result<Printed, StorageError> {
-        retry_recovery(|| self.db.printed_subagent(handle))
     }
 
     fn newest_of(&self, session: SessionHandle) -> Result<Doc, StorageError> {
@@ -479,8 +482,8 @@ impl IndexDb {
 
     fn doc_metas(&self, lsn: Lsn) -> Result<Vec<DocMeta>> {
         let mut stmt = self.conn.prepare_cached(concat!(
-            "SELECT docs.lsn, docs.n, ts, sessions.handle AS session,
-                    subagents.handle AS subagent, kind, tool, call, truncated, docs.len
+            "SELECT docs.lsn, docs.n, ts, sessions.handle AS session, kind, tool, call,
+                    truncated, docs.len
              FROM docs",
             handles!(),
             "WHERE docs.lsn = :lsn
@@ -492,14 +495,10 @@ impl IndexDb {
                 return Err(TextError::Length(len).at(row, "len"));
             }
             let meta = doc_meta(row)?;
-            Ok((
-                row.get::<_, Option<[u8; 16]>>("session")?,
-                row.get::<_, Option<[u8; 16]>>("subagent")?,
-                meta,
-            ))
+            Ok((row.get::<_, Option<[u8; 16]>>("session")?, meta))
         })?;
         rows.map(|row| {
-            let (session, subagent, meta) = row?;
+            let (session, meta) = row?;
             let tool = Doc::printed_tool_of(
                 self,
                 meta.tool.as_deref(),
@@ -510,23 +509,18 @@ impl IndexDb {
             )?;
             Ok(DocMeta {
                 tool,
-                session: session
-                    .map(|session| self.printed(Table::Sessions, session))
-                    .transpose()?,
-                subagent: subagent
-                    .map(|subagent| self.printed(Table::Subagents, subagent))
-                    .transpose()?,
+                session: session.map(|session| self.printed(session)).transpose()?,
                 ..meta
             })
         })
         .collect()
     }
 
-    /// Returns `handle` as printed among the handles of `table`: as long as
-    /// it takes to tell it from its two neighbours in handle order.
-    fn printed(&self, table: Table, handle: [u8; 16]) -> Result<Printed> {
+    /// Returns `handle` as printed among the session handles: as long as it
+    /// takes to tell it from its two neighbours in handle order.
+    fn printed(&self, handle: [u8; 16]) -> Result<Printed> {
         let mut neighbours = Vec::with_capacity(2);
-        for sql in table.neighbours() {
+        for sql in SESSION_NEIGHBOURS {
             let neighbour = self
                 .conn
                 .prepare_cached(sql)?
@@ -614,37 +608,36 @@ impl IndexDb {
             .optional()?)
     }
 
-    fn subagent_row(&self, handle: SubagentHandle) -> Result<Option<SubagentRow>> {
+    fn unnamed_rows(&self) -> Result<Vec<SessionHandle>> {
+        let mut stmt = self.conn.prepare_cached(UNNAMED_SESSIONS)?;
+        let handles = stmt.query_map([], |row| row.get(0).map(SessionHandle))?;
+        Ok(handles.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn link_of(&self, child: SessionHandle) -> Result<Option<Link>> {
         Ok(self
             .conn
-            .prepare_cached(SUBAGENT_ROW)?
-            .query_row(named_params! { ":handle": handle.0 }, |row| {
-                Ok(SubagentRow {
-                    session: SessionHandle(row.get("session")?),
-                    agent: row.get("harness_id")?,
+            .prepare_cached(LINK)?
+            .query_row(named_params! { ":child": child.0 }, |row| {
+                Ok(Link {
+                    child,
+                    parent: SessionHandle(row.get("parent")?),
+                    lsn: Lsn(row.get("lsn")?),
                 })
             })
             .optional()?)
     }
 
-    fn unnamed_rows(&self) -> Result<Unnamed> {
-        self.in_one_read(|| {
-            let read = |sql: &str| -> Result<Vec<[u8; 16]>> {
-                let mut stmt = self.conn.prepare_cached(sql)?;
-                let handles = stmt.query_map([], |row| row.get(0))?;
-                Ok(handles.collect::<rusqlite::Result<_>>()?)
-            };
-            Ok(Unnamed {
-                sessions: read(UNNAMED_SESSIONS)?
-                    .into_iter()
-                    .map(SessionHandle)
-                    .collect(),
-                subagents: read(UNNAMED_SUBAGENTS)?
-                    .into_iter()
-                    .map(SubagentHandle)
-                    .collect(),
+    fn links_stated_at(&self, lsn: Lsn) -> Result<Vec<Link>> {
+        let mut stmt = self.conn.prepare_cached(LINKS_AT)?;
+        let links = stmt.query_map(named_params! { ":lsn": bound(lsn.0) }, |row| {
+            Ok(Link {
+                child: SessionHandle(row.get("child")?),
+                parent: SessionHandle(row.get("parent")?),
+                lsn,
             })
-        })
+        })?;
+        Ok(links.collect::<rusqlite::Result<_>>()?)
     }
 
     fn texts(&self, lsn: Lsn, docs: Range<u32>) -> Result<Vec<String>> {
@@ -850,9 +843,7 @@ impl IndexDb {
             session: row
                 .get::<_, Option<[u8; 16]>>("session")?
                 .map(SessionHandle),
-            subagent: row
-                .get::<_, Option<[u8; 16]>>("subagent")?
-                .map(SubagentHandle),
+            main: row.get::<_, Option<[u8; 16]>>("main")?.map(SessionHandle),
             kind: row.get::<_, KindCode>("kind")?.0,
             tool: row.get("tool")?,
             call: row.get("call")?,
@@ -978,12 +969,16 @@ impl IndexRead for IndexDb {
         Ok(self.session_row(handle)?)
     }
 
-    fn subagent(&self, handle: SubagentHandle) -> Result<Option<SubagentRow>, StorageError> {
-        Ok(self.subagent_row(handle)?)
+    fn unnamed(&self) -> Result<Vec<SessionHandle>, StorageError> {
+        Ok(self.unnamed_rows()?)
     }
 
-    fn unnamed(&self) -> Result<Unnamed, StorageError> {
-        Ok(self.unnamed_rows()?)
+    fn link(&self, child: SessionHandle) -> Result<Option<Link>, StorageError> {
+        Ok(self.link_of(child)?)
+    }
+
+    fn links_at(&self, lsn: Lsn) -> Result<Vec<Link>, StorageError> {
+        Ok(self.links_stated_at(lsn)?)
     }
 
     fn sessions_starting(
@@ -995,11 +990,7 @@ impl IndexRead for IndexDb {
     }
 
     fn printed_session(&self, handle: SessionHandle) -> Result<Printed, StorageError> {
-        Ok(self.printed(Table::Sessions, handle.0)?)
-    }
-
-    fn printed_subagent(&self, handle: SubagentHandle) -> Result<Printed, StorageError> {
-        Ok(self.printed(Table::Subagents, handle.0)?)
+        Ok(self.printed(handle.0)?)
     }
 
     fn newest_of(&self, session: SessionHandle) -> Result<Doc, StorageError> {
@@ -1023,41 +1014,48 @@ impl IndexRead for IndexDb {
     }
 }
 
-/// A table of handles.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Table {
-    Sessions,
-    Subagents,
-}
+/// The statements that read the session handles just before and just after
+/// `:handle`.
+const SESSION_NEIGHBOURS: [&str; 2] = [
+    "SELECT handle FROM sessions WHERE handle < :handle ORDER BY handle DESC LIMIT 1",
+    "SELECT handle FROM sessions WHERE handle > :handle ORDER BY handle LIMIT 1",
+];
 
-impl Table {
-    /// Returns the statements that read the handles of the table just
-    /// before and just after `:handle`.
-    fn neighbours(self) -> [&'static str; 2] {
-        match self {
-            Self::Sessions => [
-                "SELECT handle FROM sessions WHERE handle < :handle ORDER BY handle DESC LIMIT 1",
-                "SELECT handle FROM sessions WHERE handle > :handle ORDER BY handle LIMIT 1",
-            ],
-            Self::Subagents => [
-                "SELECT handle FROM subagents WHERE handle < :handle ORDER BY handle DESC LIMIT 1",
-                "SELECT handle FROM subagents WHERE handle > :handle ORDER BY handle LIMIT 1",
-            ],
-        }
-    }
-}
-
+/// The newest doc in the time orders of those whose session or stored main
+/// session is `:session`: the newer of the newest in each of the two orders.
 const NEWEST_OF: &str = concat!(
     "SELECT ",
     doc_columns!(),
     " FROM docs",
     handles!(),
-    "WHERE docs.session = (SELECT id FROM sessions WHERE handle = :session)
-     ORDER BY ",
+    "WHERE docs.id = (
+         SELECT id FROM (
+             SELECT * FROM (
+                 SELECT id, ",
     time_key!(),
-    " DESC, docs.lsn DESC, docs.n DESC
-     LIMIT 1"
+    " AS t, lsn, n FROM docs
+                 WHERE session = (SELECT id FROM sessions WHERE handle = :session)
+                 ORDER BY ",
+    time_key!(),
+    " DESC, lsn DESC, n DESC
+                 LIMIT 1)
+             UNION ALL
+             SELECT * FROM (
+                 SELECT id, ",
+    time_key!(),
+    " AS t, lsn, n FROM docs
+                 WHERE main = (SELECT id FROM sessions WHERE handle = :session)
+                 ORDER BY ",
+    time_key!(),
+    " DESC, lsn DESC, n DESC
+                 LIMIT 1))
+         ORDER BY t DESC, lsn DESC, n DESC
+         LIMIT 1)"
 );
+
+const LINK: &str = "SELECT parent, lsn FROM links WHERE child = :child";
+
+const LINKS_AT: &str = "SELECT child, parent FROM links WHERE lsn = :lsn ORDER BY child";
 
 const SESSION_ROW: &str = "SELECT harness, harness_id FROM sessions WHERE handle = :handle";
 
@@ -1067,10 +1065,6 @@ const DICTIONARY: &str = "SELECT digest,
             CASE WHEN typeof(bytes) = 'blob' AND octet_length(bytes) <= :bound
             THEN bytes END AS bytes
      FROM dictionaries WHERE id = :id";
-
-const SUBAGENT_ROW: &str = "SELECT sessions.handle AS session, subagents.harness_id
-     FROM subagents JOIN sessions ON sessions.id = subagents.session
-     WHERE subagents.handle = :handle";
 
 /// Bytes of a topic chain that `checkpoints_refs` keys it by.
 const KEY_BYTES: usize = 4;
@@ -1108,16 +1102,16 @@ const SESSIONS_STARTING: &str = "SELECT handle FROM sessions
      ORDER BY handle
      LIMIT :limit";
 
-/// Deletes the subagent row `:id` if no doc names it.
-const DROP_SUBAGENT: &str = "DELETE FROM subagents
-     WHERE id = :id AND NOT EXISTS (SELECT 1 FROM docs WHERE subagent = :id)";
-
-/// Deletes the session row `:id` if no doc names it.
+/// Deletes the session row `:id` if no doc names it, as its session or as
+/// its stored main session.
 const DROP_SESSION: &str = "DELETE FROM sessions
-     WHERE id = :id AND NOT EXISTS (SELECT 1 FROM docs WHERE session = :id)";
+     WHERE id = :id
+       AND NOT EXISTS (SELECT 1 FROM docs WHERE session = :id)
+       AND NOT EXISTS (SELECT 1 FROM docs WHERE main = :id)";
 
 const UNNAMED_SESSIONS: &str = "SELECT handle FROM sessions
      WHERE NOT EXISTS (SELECT 1 FROM docs WHERE docs.session = sessions.id)
+       AND NOT EXISTS (SELECT 1 FROM docs WHERE docs.main = sessions.id)
      ORDER BY handle";
 
 const FIRST_CALL: &str = "SELECT lsn, n, tool FROM docs
@@ -1127,10 +1121,6 @@ const FIRST_CALL: &str = "SELECT lsn, n, tool FROM docs
        AND lsn <= :upto
      ORDER BY lsn, n
      LIMIT 1";
-
-const UNNAMED_SUBAGENTS: &str = "SELECT handle FROM subagents
-     WHERE NOT EXISTS (SELECT 1 FROM docs WHERE docs.subagent = subagents.id)
-     ORDER BY handle";
 
 macro_rules! read_through_db {
     ($type:ty) => {
@@ -1188,15 +1178,16 @@ macro_rules! read_through_db {
                 IndexRead::session(&self.db, handle)
             }
 
-            fn subagent(
-                &self,
-                handle: SubagentHandle,
-            ) -> Result<Option<SubagentRow>, StorageError> {
-                IndexRead::subagent(&self.db, handle)
+            fn unnamed(&self) -> Result<Vec<SessionHandle>, StorageError> {
+                self.db.unnamed()
             }
 
-            fn unnamed(&self) -> Result<Unnamed, StorageError> {
-                self.db.unnamed()
+            fn link(&self, child: SessionHandle) -> Result<Option<Link>, StorageError> {
+                self.db.link(child)
+            }
+
+            fn links_at(&self, lsn: Lsn) -> Result<Vec<Link>, StorageError> {
+                self.db.links_at(lsn)
             }
 
             fn sessions_starting(
@@ -1209,10 +1200,6 @@ macro_rules! read_through_db {
 
             fn printed_session(&self, handle: SessionHandle) -> Result<Printed, StorageError> {
                 self.db.printed_session(handle)
-            }
-
-            fn printed_subagent(&self, handle: SubagentHandle) -> Result<Printed, StorageError> {
-                self.db.printed_subagent(handle)
             }
 
             fn newest_of(&self, session: SessionHandle) -> Result<Doc, StorageError> {
@@ -1397,7 +1384,7 @@ impl<'c> IndexTx<'c> {
         self.0.execute_batch(
             "DELETE FROM docs;
              INSERT INTO docs_fts (docs_fts) VALUES ('delete-all');
-             DELETE FROM subagents;
+             DELETE FROM links;
              DELETE FROM sessions;
              DELETE FROM checkpoints;
              DELETE FROM dictionaries;
@@ -1432,6 +1419,17 @@ impl<'c> IndexTx<'c> {
         self.0
             .prepare_cached("UPDATE header SET trainable = trainable + :trainable")?
             .execute(named_params! { ":trainable": trainable })?;
+        let mut link = self.0.prepare_cached(
+            "INSERT INTO links (child, parent, lsn) VALUES (:child, :parent, :lsn)
+             ON CONFLICT (child) DO NOTHING",
+        )?;
+        for stated in batch.links.iter().filter_map(|link| link.to_link(topic)) {
+            link.execute(named_params! {
+                ":child": stated.child.0,
+                ":parent": stated.parent.0,
+                ":lsn": stated.lsn.0,
+            })?;
+        }
         let mut insert = self.0.prepare_cached(
             "INSERT INTO checkpoints (lsn, topic_chain) VALUES (:lsn, :topic_chain)",
         )?;
@@ -1456,16 +1454,15 @@ impl<'c> IndexTx<'c> {
             to,
         )?;
         let mut sessions = BTreeSet::new();
-        let mut subagents = BTreeSet::new();
         let mut trainable = 0;
         {
             let mut deleted = self.0.prepare(
-                "DELETE FROM docs WHERE lsn > :to RETURNING session, subagent, len, truncated",
+                "DELETE FROM docs WHERE lsn > :to RETURNING session, main, len, truncated",
             )?;
             let mut rows = deleted.query(to)?;
             while let Some(row) = rows.next()? {
                 sessions.extend(row.get::<_, Option<i64>>("session")?);
-                subagents.extend(row.get::<_, Option<i64>>("subagent")?);
+                sessions.extend(row.get::<_, Option<i64>>("main")?);
                 trainable += Doc::trainable(row.get("len")?, row.get("truncated")?);
             }
         }
@@ -1477,14 +1474,11 @@ impl<'c> IndexTx<'c> {
             "DELETE FROM dictionaries WHERE trained > (SELECT trainable FROM header)",
             [],
         )?;
-        let mut drop_subagent = self.0.prepare_cached(DROP_SUBAGENT)?;
-        for id in subagents {
-            drop_subagent.execute(named_params! { ":id": id })?;
-        }
         let mut drop_session = self.0.prepare_cached(DROP_SESSION)?;
         for id in sessions {
             drop_session.execute(named_params! { ":id": id })?;
         }
+        self.0.execute("DELETE FROM links WHERE lsn > :to", to)?;
         self.0
             .execute("DELETE FROM checkpoints WHERE lsn > :to", to)?;
         Ok(())
@@ -1515,25 +1509,6 @@ impl<'c> IndexTx<'c> {
                     ":handle": handle.0,
                     ":harness": row.harness.0,
                     ":harness_id": row.session,
-                },
-                |row| row.get(0),
-            )?)
-    }
-
-    fn subagent_id(&self, session: i64, handle: SubagentHandle, row: &SubagentRow) -> Result<i64> {
-        Ok(self
-            .0
-            .prepare_cached(
-                "INSERT INTO subagents (session, handle, harness_id)
-                 VALUES (:session, :handle, :harness_id)
-                 ON CONFLICT (handle) DO UPDATE SET handle = excluded.handle
-                 RETURNING id",
-            )?
-            .query_row(
-                named_params! {
-                    ":session": session,
-                    ":handle": handle.0,
-                    ":harness_id": row.agent,
                 },
                 |row| row.get(0),
             )?)
@@ -1589,16 +1564,16 @@ impl<'c> IndexTx<'c> {
             .session
             .map(|(handle, row)| self.session_id(handle, &row))
             .transpose()?;
-        let subagent = session
-            .zip(rows.subagent)
-            .map(|(session, (handle, row))| self.subagent_id(session, handle, &row))
+        let main = rows
+            .main
+            .map(|(handle, row)| self.session_id(handle, &row))
             .transpose()?;
         let id: i64 = self
             .0
             .prepare_cached(
-                "INSERT INTO docs (lsn, n, key_kind, key, ts, session, subagent, kind, tool,
+                "INSERT INTO docs (lsn, n, key_kind, key, ts, session, main, kind, tool,
                                    call, truncated, codec, dictionary, len, bytes)
-                 VALUES (:lsn, :n, :key_kind, :key, :ts, :session, :subagent, :kind, :tool,
+                 VALUES (:lsn, :n, :key_kind, :key, :ts, :session, :main, :kind, :tool,
                          :call, :truncated, :codec, :dictionary, :len, :bytes)
                  RETURNING id",
             )?
@@ -1610,7 +1585,7 @@ impl<'c> IndexTx<'c> {
                     ":key": key.bytes,
                     ":ts": doc.ts.map(|ts| ts.0),
                     ":session": session,
-                    ":subagent": subagent,
+                    ":main": main,
                     ":kind": KindCode(doc.kind),
                     ":tool": tool,
                     ":call": doc.call,
@@ -1638,7 +1613,6 @@ fn doc_meta(row: &Row<'_>) -> rusqlite::Result<DocMeta> {
         },
         ts: row.get::<_, Option<i64>>("ts")?.map(Timestamp),
         session: None,
-        subagent: None,
         kind: row.get::<_, KindCode>("kind")?.0,
         tool: row.get("tool")?,
         call: row.get("call")?,
@@ -1743,7 +1717,7 @@ mod tests {
 
     use taipe_core::index::{
         Bump, DocId, DocRef, IndexRead, IndexWrite, Indexer, KeyRef, Kind, Parser, Parsers,
-        Recovery, Step, Watch, match_expression, trigrams,
+        Recovery, Step, Watch, Yielded, match_expression, trigrams,
     };
     use taipe_core::log::{Entry, Harness, Kept, Lsn, ReadLimit, TopicId};
     use tempfile::TempDir;
@@ -1752,12 +1726,12 @@ mod tests {
     use taipe_core::log::conformance::{push, stream};
 
     use super::{
-        DROP_SESSION, DROP_SUBAGENT, ENTRIES_STARTING, FIRST_CALL, KEY_BYTES, NEWEST_OF,
-        PRINTED_ENTRY, SESSION_ROW, SESSIONS_STARTING, SUBAGENT_ROW, SqliteIndex,
-        SqliteIndexReader, Table, UNNAMED_SESSIONS, UNNAMED_SUBAGENTS,
+        DROP_SESSION, ENTRIES_STARTING, FIRST_CALL, KEY_BYTES, LINK, LINKS_AT, NEWEST_OF,
+        PRINTED_ENTRY, SESSION_NEIGHBOURS, SESSION_ROW, SESSIONS_STARTING, SqliteIndex,
+        SqliteIndexReader, UNNAMED_SESSIONS,
     };
     use crate::{SqliteLog, SqliteReader};
-    use taipe_core::index::{SessionHandle, SubagentHandle, Unnamed};
+    use taipe_core::index::SessionHandle;
 
     taipe_core::index_conformance!(in_memory);
 
@@ -1922,21 +1896,20 @@ mod tests {
     fn the_handles_statements_seek_their_indexes() {
         let index = in_memory();
         let cases = [
-            (DROP_SUBAGENT, &["docs_subagents (subagent=?)"][..]),
-            (DROP_SESSION, &["docs_sessions (session=?)"]),
-            (UNNAMED_SUBAGENTS, &["docs_subagents (subagent=?)"]),
-            (UNNAMED_SESSIONS, &["docs_sessions (session=?)"]),
+            (
+                DROP_SESSION,
+                &["docs_sessions (session=?)", "docs_mains (main=?)"][..],
+            ),
+            (
+                UNNAMED_SESSIONS,
+                &["docs_sessions (session=?)", "docs_mains (main=?)"],
+            ),
+            (LINK, &["PRIMARY KEY (child=?)"]),
+            (LINKS_AT, &["links_lsns (lsn=?)"]),
             (
                 FIRST_CALL,
                 &[
                     "docs_calls (session=? AND call=? AND lsn<?)",
-                    "sqlite_autoindex_sessions_1 (handle=?)",
-                ],
-            ),
-            (
-                NEWEST_OF,
-                &[
-                    "docs_sessions (session=?)",
                     "sqlite_autoindex_sessions_1 (handle=?)",
                 ],
             ),
@@ -1946,27 +1919,12 @@ mod tests {
             ),
             (SESSION_ROW, &["sqlite_autoindex_sessions_1 (handle=?)"]),
             (
-                SUBAGENT_ROW,
-                &[
-                    "sqlite_autoindex_subagents_1 (handle=?)",
-                    "SEARCH sessions USING INTEGER PRIMARY KEY",
-                ],
-            ),
-            (
-                Table::Sessions.neighbours()[0],
+                SESSION_NEIGHBOURS[0],
                 &["sqlite_autoindex_sessions_1 (handle<?)"],
             ),
             (
-                Table::Sessions.neighbours()[1],
+                SESSION_NEIGHBOURS[1],
                 &["sqlite_autoindex_sessions_1 (handle>?)"],
-            ),
-            (
-                Table::Subagents.neighbours()[0],
-                &["sqlite_autoindex_subagents_1 (handle<?)"],
-            ),
-            (
-                Table::Subagents.neighbours()[1],
-                &["sqlite_autoindex_subagents_1 (handle>?)"],
             ),
             (
                 concat!(
@@ -1978,7 +1936,7 @@ mod tests {
                 ),
                 &[
                     "SEARCH sessions USING INTEGER PRIMARY KEY",
-                    "SEARCH subagents USING INTEGER PRIMARY KEY",
+                    "SEARCH mains USING INTEGER PRIMARY KEY",
                 ],
             ),
         ];
@@ -1990,6 +1948,21 @@ mod tests {
             assert!(!plan.contains("SCAN docs"), "{sql}: {plan}");
             assert!(!plan.contains("TEMP B-TREE"), "{sql}: {plan}");
         }
+    }
+
+    #[test]
+    fn the_newest_doc_is_read_from_the_end_of_two_slices() {
+        let index = in_memory();
+        let plan = plan(&index, NEWEST_OF);
+        for seek in [
+            "docs_sessions (session=?)",
+            "docs_mains (main=?)",
+            "sqlite_autoindex_sessions_1 (handle=?)",
+        ] {
+            assert!(plan.contains(seek), "{plan}");
+        }
+        assert!(!plan.contains("SCAN docs"), "{plan}");
+        assert_eq!(plan.matches("TEMP B-TREE").count(), 1, "{plan}");
     }
 
     #[test]
@@ -2024,28 +1997,21 @@ mod tests {
     fn a_row_no_doc_names_is_unnamed() {
         let mut index = in_memory();
         index.reset(HEADER).unwrap();
-        apply(&mut index, 1, [doc(1, 0, "a", "one").of("s", Some("a"))]);
-        assert_eq!(index.unnamed().unwrap(), Unnamed::default());
+        apply(&mut index, 1, [doc(1, 0, "a", "one").of("s", Some("m"))]);
+        assert_eq!(index.unnamed().unwrap(), []);
         index
             .db
             .conn
             .execute_batch(
                 "INSERT INTO sessions (handle, harness, harness_id)
-                 VALUES (x'00000000000000000000000000000001', 'words', 'lost');
-                 INSERT INTO subagents (session, handle, harness_id)
-                 VALUES (1, x'00000000000000000000000000000002', 'lost');",
+                 VALUES (x'00000000000000000000000000000001', 'words', 'lost');",
             )
             .unwrap();
         assert_eq!(
             index.unnamed().unwrap(),
-            Unnamed {
-                sessions: vec![SessionHandle([
-                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1
-                ])],
-                subagents: vec![SubagentHandle([
-                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2
-                ])],
-            }
+            [SessionHandle([
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1
+            ])]
         );
     }
 
@@ -2160,11 +2126,11 @@ mod tests {
     struct Lines;
 
     impl Parser for Lines {
-        fn parse<'b>(&self, entry: &'b Entry, _: &'b Bump, out: &mut Vec<DocRef<'b>>) {
+        fn parse<'b>(&self, entry: &'b Entry, _: &'b Bump, out: &mut Yielded<'b>) {
             let Kept::Whole(bytes) = &entry.kept else {
                 panic!("test lines are whole");
             };
-            out.push(DocRef {
+            out.docs.push(DocRef {
                 id: DocId {
                     lsn: entry.lsn,
                     n: 0,
@@ -2176,7 +2142,7 @@ mod tests {
                 ts: None,
                 harness: &entry.harness,
                 session: None,
-                agent: None,
+                main: None,
                 kind: Kind::Other,
                 tool: None,
                 call: None,

@@ -8,37 +8,15 @@ use crate::log::{Digest, Harness, TopicId};
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SessionHandle(pub [u8; 16]);
 
-/// taipe's name for a subagent, derived as a [`SessionHandle`] is.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct SubagentHandle(pub [u8; 16]);
-
 impl SessionHandle {
-    /// Derives the handle of the session the agent named `session`, under
+    /// Derives the handle of the session its parser names `session`, under
     /// `harness` in `topic`. The encoding is docs/spec/index.md's and fixed
-    /// by known-answer tests.
+    /// by a known-answer test.
     #[must_use]
     pub fn derive(topic: TopicId, harness: &Harness, session: &str) -> Self {
         Self(derive(
             "taipe session handle v1",
             &[&topic.0, harness.0.as_bytes(), session.as_bytes()],
-        ))
-    }
-}
-
-impl SubagentHandle {
-    /// Derives the handle of the subagent the agent named `agent` in its
-    /// `session`, under `harness` in `topic`.
-    #[must_use]
-    pub fn derive(topic: TopicId, harness: &Harness, session: &str, agent: &str) -> Self {
-        Self(derive(
-            "taipe subagent handle v1",
-            &[
-                &topic.0,
-                harness.0.as_bytes(),
-                session.as_bytes(),
-                agent.as_bytes(),
-            ],
         ))
     }
 }
@@ -296,15 +274,12 @@ mod tests {
     // Computed independently with Python's `blake3` package from the encoding
     // in docs/spec/index.md, not with this code.
     const SESSION: &str = "ad639d3add9a9bb6a4645ab25fe3f67b";
-    const SUBAGENT: &str = "bc859c4cf799ef03fcda7c0cfdac95ad";
 
     #[test]
-    fn handles_match_known_answers() {
+    fn a_session_handle_matches_its_known_answer() {
         let harness = Harness::from("claude-code-cli");
         let session = SessionHandle::derive(TOPIC, &harness, "5f0e-session");
-        let subagent = SubagentHandle::derive(TOPIC, &harness, "5f0e-session", "a1b2");
         assert_eq!(hex::encode(session.0), SESSION);
-        assert_eq!(hex::encode(subagent.0), SUBAGENT);
     }
 
     #[test]
@@ -322,10 +297,6 @@ mod tests {
             SessionHandle::derive(TOPIC, &Harness::from("claude-code-clis"), ""),
             SessionHandle::derive(TOPIC, &claude, "s")
         );
-        let subagent = SubagentHandle::derive(TOPIC, &claude, "s", "a");
-        assert_ne!(subagent.0, session.0);
-        assert_ne!(SubagentHandle::derive(TOPIC, &claude, "sa", ""), subagent);
-        assert_ne!(SubagentHandle::derive(TOPIC, &other, "s", "a"), subagent);
     }
 
     fn prefix(value: &str) -> HandlePrefix {

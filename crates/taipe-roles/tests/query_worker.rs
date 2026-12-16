@@ -14,8 +14,8 @@ use compio::net::UnixStream;
 use taipe_core::index::conformance::letters;
 use taipe_core::index::{
     Bump, Checkpoint, Doc, DocId, DocRef, EntryResolution, HandlePrefix, Header, IndexRead,
-    IndexWrite, Indexer, KeyRef, Kind, MemoryIndex, Parser, Parsers, RefPrefix, SessionHandle,
-    SessionRow, Skips, Step, SubagentHandle, SubagentRow, Timestamp, Unnamed, Watch,
+    IndexWrite, Indexer, KeyRef, Kind, Link, MemoryIndex, Parser, Parsers, RefPrefix,
+    SessionHandle, SessionRow, Skips, Step, Timestamp, Watch, Yielded,
 };
 use taipe_core::log::conformance::{APPENDED, push, restart, stream};
 use taipe_core::log::stub::Stub;
@@ -65,7 +65,7 @@ const MAX_FRAME: usize = 1 << 20;
 struct Text;
 
 impl Parser for Text {
-    fn parse<'b>(&self, entry: &'b Entry, arena: &'b Bump, out: &mut Vec<DocRef<'b>>) {
+    fn parse<'b>(&self, entry: &'b Entry, arena: &'b Bump, out: &mut Yielded<'b>) {
         let text = match &entry.kept {
             Kept::Whole(bytes) => std::str::from_utf8(bytes).unwrap().trim_end(),
             Kept::Stub { prefix, suffix, .. } => {
@@ -81,7 +81,7 @@ impl Parser for Text {
             Some((session, text)) => (Some(session), text),
             None => (None, text),
         };
-        out.push(DocRef {
+        out.docs.push(DocRef {
             id: DocId {
                 lsn: entry.lsn,
                 n: 0,
@@ -93,7 +93,7 @@ impl Parser for Text {
             ts: None,
             harness: &entry.harness,
             session,
-            agent: None,
+            main: None,
             kind: Kind::Other,
             tool: None,
             call: None,
@@ -660,12 +660,16 @@ impl IndexRead for Stalling {
         self.index.session(handle)
     }
 
-    fn subagent(&self, handle: SubagentHandle) -> Result<Option<SubagentRow>, StorageError> {
-        self.index.subagent(handle)
+    fn unnamed(&self) -> Result<Vec<SessionHandle>, StorageError> {
+        self.index.unnamed()
     }
 
-    fn unnamed(&self) -> Result<Unnamed, StorageError> {
-        self.index.unnamed()
+    fn link(&self, child: SessionHandle) -> Result<Option<Link>, StorageError> {
+        self.index.link(child)
+    }
+
+    fn links_at(&self, lsn: Lsn) -> Result<Vec<Link>, StorageError> {
+        self.index.links_at(lsn)
     }
 
     fn texts_of(
@@ -1531,12 +1535,16 @@ impl IndexRead for Reindexed {
         self.after.session(handle)
     }
 
-    fn subagent(&self, handle: SubagentHandle) -> Result<Option<SubagentRow>, StorageError> {
-        self.after.subagent(handle)
+    fn unnamed(&self) -> Result<Vec<SessionHandle>, StorageError> {
+        self.after.unnamed()
     }
 
-    fn unnamed(&self) -> Result<Unnamed, StorageError> {
-        self.after.unnamed()
+    fn link(&self, child: SessionHandle) -> Result<Option<Link>, StorageError> {
+        self.after.link(child)
+    }
+
+    fn links_at(&self, lsn: Lsn) -> Result<Vec<Link>, StorageError> {
+        self.after.links_at(lsn)
     }
 
     fn resolve_entry(&self, prefix: &RefPrefix) -> Result<EntryResolution, StorageError> {
@@ -1633,12 +1641,16 @@ impl IndexRead for Rewinding {
         self.index.session(handle)
     }
 
-    fn subagent(&self, handle: SubagentHandle) -> Result<Option<SubagentRow>, StorageError> {
-        self.index.subagent(handle)
+    fn unnamed(&self) -> Result<Vec<SessionHandle>, StorageError> {
+        self.index.unnamed()
     }
 
-    fn unnamed(&self) -> Result<Unnamed, StorageError> {
-        self.index.unnamed()
+    fn link(&self, child: SessionHandle) -> Result<Option<Link>, StorageError> {
+        self.index.link(child)
+    }
+
+    fn links_at(&self, lsn: Lsn) -> Result<Vec<Link>, StorageError> {
+        self.index.links_at(lsn)
     }
 
     fn texts_of(&self, _: Checkpoint, _: Range<u32>) -> Result<Option<Vec<String>>, StorageError> {
@@ -1986,11 +1998,11 @@ fn show_refuses_a_place_outside_the_entrys_text() {
 struct Called;
 
 impl Parser for Called {
-    fn parse<'b>(&self, entry: &'b Entry, arena: &'b Bump, out: &mut Vec<DocRef<'b>>) {
+    fn parse<'b>(&self, entry: &'b Entry, arena: &'b Bump, out: &mut Yielded<'b>) {
         let Kept::Whole(bytes) = &entry.kept else {
             panic!("only whole lines");
         };
-        out.push(DocRef {
+        out.docs.push(DocRef {
             id: DocId {
                 lsn: entry.lsn,
                 n: 0,
@@ -1999,7 +2011,7 @@ impl Parser for Called {
             ts: None,
             harness: &entry.harness,
             session: None,
-            agent: None,
+            main: None,
             kind: Kind::ToolCall,
             tool: None,
             call: Some(arena.alloc_str(&"c".repeat(100))),
@@ -2070,17 +2082,17 @@ fn an_answer_counts_its_texts_and_names_against_its_sizes_and_nothing_else() {
 struct Many;
 
 impl Parser for Many {
-    fn parse<'b>(&self, entry: &'b Entry, arena: &'b Bump, out: &mut Vec<DocRef<'b>>) {
+    fn parse<'b>(&self, entry: &'b Entry, arena: &'b Bump, out: &mut Yielded<'b>) {
         let id = arena.alloc_str(&"i".repeat(taipe_core::index::MAX_ID_BYTES));
         let text = arena.alloc_str(&"é".repeat(150));
         for n in 0..256 {
-            out.push(DocRef {
+            out.docs.push(DocRef {
                 id: DocId { lsn: entry.lsn, n },
                 key: KeyRef::Record(arena.alloc_str(&format!("{}-{n}", entry.lsn.0))),
                 ts: Some(Timestamp(i64::MIN)),
                 harness: &entry.harness,
                 session: Some(id),
-                agent: Some(id),
+                main: Some(id),
                 kind: Kind::ToolOutput,
                 tool: Some(id),
                 call: Some(id),
@@ -2349,12 +2361,16 @@ impl IndexRead for Swollen {
         self.index.session(handle)
     }
 
-    fn subagent(&self, handle: SubagentHandle) -> Result<Option<SubagentRow>, StorageError> {
-        self.index.subagent(handle)
+    fn unnamed(&self) -> Result<Vec<SessionHandle>, StorageError> {
+        self.index.unnamed()
     }
 
-    fn unnamed(&self) -> Result<Unnamed, StorageError> {
-        self.index.unnamed()
+    fn link(&self, child: SessionHandle) -> Result<Option<Link>, StorageError> {
+        self.index.link(child)
+    }
+
+    fn links_at(&self, lsn: Lsn) -> Result<Vec<Link>, StorageError> {
+        self.index.links_at(lsn)
     }
 
     fn texts_of(

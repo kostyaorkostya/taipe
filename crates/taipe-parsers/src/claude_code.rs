@@ -5,7 +5,7 @@ use bumpalo::collections::{String as BumpString, Vec as BumpVec};
 use serde::de::{Error as _, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
-use taipe_core::index::{Bump, DocId, DocRef, KeyRef, Kind, Parser, Timestamp};
+use taipe_core::index::{Bump, DocId, DocRef, KeyRef, Kind, LinkRef, Parser, Timestamp, Yielded};
 use taipe_core::log::{Entry, Harness, Kept, Lsn};
 
 use crate::walk::Text;
@@ -38,8 +38,10 @@ const WRAPPER: &[&str] = &[
 ];
 
 /// Claude Code transcripts. Anchors on the Anthropic Messages API message
-/// inside each record; of the record around it, reads only the id, session,
-/// subagent and time.
+/// inside each record; of the record around it, reads only the id, the ids
+/// of the session and of the subagent, and the time. A subagent's records
+/// belong to the session `<sessionId>/<agentId>`, state `sessionId` as their
+/// main session and state the link to it.
 pub struct ClaudeCode;
 
 #[derive(Deserialize)]
@@ -115,17 +117,18 @@ impl std::ops::Deref for Str<'_> {
 }
 
 impl Parser for ClaudeCode {
-    fn parse<'b>(&self, entry: &'b Entry, arena: &'b Bump, out: &mut Vec<DocRef<'b>>) {
+    fn parse<'b>(&self, entry: &'b Entry, arena: &'b Bump, out: &mut Yielded<'b>) {
         match &entry.kept {
             Kept::Whole(line) => {
-                let start = out.len();
+                let (docs, links) = (out.docs.len(), out.links.len());
                 if parse_line(entry, line, arena, out).is_err() {
-                    out.truncate(start);
-                    out.push(raw(entry, line, arena));
+                    out.docs.truncate(docs);
+                    out.links.truncate(links);
+                    out.docs.push(raw(entry, line, arena));
                 }
             }
             Kept::Stub { prefix, suffix, .. } => {
-                out.push(DocRef::ends(entry, prefix, suffix, arena));
+                out.docs.push(DocRef::ends(entry, prefix, suffix, arena));
             }
             Kept::Lost { .. } => {}
         }
@@ -140,17 +143,28 @@ struct RecordDocs<'b> {
     ts: Option<Timestamp>,
     harness: &'b Harness,
     session: Option<&'b str>,
-    agent: Option<&'b str>,
+    /// The main session the record states: its `sessionId`, if it is a
+    /// subagent's.
+    main: Option<&'b str>,
 }
 
 fn parse_line<'b>(
     entry: &'b Entry,
     line: &'b [u8],
     arena: &'b Bump,
-    out: &mut Vec<DocRef<'b>>,
+    out: &mut Yielded<'b>,
 ) -> serde_json::Result<()> {
     let record: Record<'b> = serde_json::from_slice(line)?;
     let docs = RecordDocs::new(entry, &record, arena);
+    if let (Some(child), Some(parent)) = (docs.session, docs.main) {
+        out.links.push(LinkRef {
+            lsn: entry.lsn,
+            harness: &entry.harness,
+            child,
+            parent,
+        });
+    }
+    let out = &mut out.docs;
     if let Some(message) = record.message {
         return docs.message(message, out);
     }
@@ -168,6 +182,17 @@ fn parse_line<'b>(
 
 impl<'b> RecordDocs<'b> {
     fn new(entry: &'b Entry, record: &Record<'b>, arena: &'b Bump) -> Self {
+        let main = record.session.as_ref().map(|session| session.keep(arena));
+        let session = match (main, &record.agent) {
+            (Some(main), Some(agent)) => {
+                let mut id = BumpString::new_in(arena);
+                id.push_str(main);
+                id.push('/');
+                id.push_str(agent);
+                Some(id.into_bump_str())
+            }
+            _ => main,
+        };
         Self {
             arena,
             lsn: entry.lsn,
@@ -180,8 +205,8 @@ impl<'b> RecordDocs<'b> {
             ),
             ts: record.timestamp.as_deref().and_then(timestamp),
             harness: &entry.harness,
-            session: record.session.as_ref().map(|session| session.keep(arena)),
-            agent: record.agent.as_ref().map(|agent| agent.keep(arena)),
+            session,
+            main: main.filter(|_| record.agent.is_some()),
         }
     }
 
@@ -195,7 +220,7 @@ impl<'b> RecordDocs<'b> {
             ts: self.ts,
             harness: self.harness,
             session: self.session,
-            agent: self.agent,
+            main: self.main,
             kind,
             tool: None,
             call: None,
@@ -402,7 +427,7 @@ fn raw<'b>(entry: &'b Entry, line: &'b [u8], arena: &'b Bump) -> DocRef<'b> {
         ts: None,
         harness: &entry.harness,
         session: None,
-        agent: None,
+        main: None,
         kind: Kind::Other,
         tool: None,
         call: None,

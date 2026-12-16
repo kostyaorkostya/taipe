@@ -14,8 +14,8 @@ use curve25519_dalek::MontgomeryPoint;
 use futures_util::future::join;
 use taipe_core::index::conformance::Lines;
 use taipe_core::index::{
-    Checkpoint, Doc, DocId, Header, IndexRead, Indexer, MemoryIndex, Parsers, SessionHandle,
-    SessionRow, Step, SubagentHandle, SubagentRow, Timestamp, Unnamed, Watch,
+    Checkpoint, Doc, DocId, Header, IndexRead, Indexer, Link, MemoryIndex, Parsers, SessionHandle,
+    SessionRow, Step, Timestamp, Watch,
 };
 use taipe_core::log::conformance::{push, stream};
 use taipe_core::log::{
@@ -289,12 +289,16 @@ impl IndexRead for Slow {
         self.grep.session(handle)
     }
 
-    fn subagent(&self, handle: SubagentHandle) -> Result<Option<SubagentRow>, StorageError> {
-        self.grep.subagent(handle)
+    fn unnamed(&self) -> Result<Vec<SessionHandle>, StorageError> {
+        self.grep.unnamed()
     }
 
-    fn unnamed(&self) -> Result<Unnamed, StorageError> {
-        self.grep.unnamed()
+    fn link(&self, child: SessionHandle) -> Result<Option<Link>, StorageError> {
+        self.grep.link(child)
+    }
+
+    fn links_at(&self, lsn: Lsn) -> Result<Vec<Link>, StorageError> {
+        self.grep.links_at(lsn)
     }
 }
 

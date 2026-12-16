@@ -45,7 +45,6 @@ fn page(text: &str) -> Page {
         truncated: false,
         ts: Some(Timestamp(0)),
         session: Some(Printed("0d54d8fc".to_owned())),
-        subagent: None,
         kind: Kind::ToolOutput,
         tool: None,
         snippet: Snippet {

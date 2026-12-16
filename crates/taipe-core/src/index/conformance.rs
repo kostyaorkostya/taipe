@@ -8,9 +8,9 @@
 
 use super::{
     Batch, Bump, Checkpoint, Doc, DocId, DocKey, DocMeta, DocRef, EntryDocs, EntryResolution,
-    Header, IndexRead, IndexWrite, Indexer, KeyRef, Kind, MemoryIndex, Parser, Parsers, Printed,
-    Recovery, RefPrefix, SessionHandle, SessionRow, Skips, Step, SubagentHandle, SubagentRow,
-    Timestamp, Unnamed, Watch,
+    Header, IndexRead, IndexWrite, Indexer, KeyRef, Kind, Link, LinkRef, MemoryIndex, Parser,
+    Parsers, Printed, Recovery, RefPrefix, SessionHandle, SessionRow, Skips, Step, Timestamp,
+    Watch, Yielded,
 };
 use crate::log::conformance::{MIB, push, stream};
 use crate::log::{
@@ -54,13 +54,21 @@ macro_rules! index_conformance {
             rewind_to_position_changes_nothing,
             reset_empties_the_index,
             handles_differ_by_topic_and_harness_and_survive_a_rebuild,
-            a_doc_without_a_session_names_no_subagent,
+            a_doc_without_a_session_has_no_stored_main_session,
+            a_doc_stores_the_main_session_its_entry_states_or_else_its_own,
             docs_make_the_rows_they_name_and_copies_make_none,
             a_rewind_drops_exactly_the_rows_no_doc_left_names,
             a_reset_empties_the_rows,
             sessions_starting_a_prefix_come_in_handle_order,
             a_handle_prints_one_digit_past_what_it_shares,
             the_newest_doc_of_a_session_is_last_in_time_order,
+            the_newest_doc_of_a_session_may_be_one_it_is_the_main_session_of,
+            the_first_link_stated_for_a_child_is_kept_with_its_lsn,
+            a_link_from_a_session_to_itself_is_not_stored_nor_counts_as_first,
+            a_link_stated_by_an_entry_without_docs_is_stored_and_makes_no_row,
+            a_link_after_its_childs_docs_changes_no_doc,
+            a_rewind_drops_the_links_past_it_and_a_later_statement_is_stored,
+            a_reset_drops_every_link,
             entries_starting_a_prefix_come_in_the_order_of_their_keys,
             an_entry_reference_prints_one_letter_past_what_it_shares,
             an_entry_prefix_resolves_to_one_none_or_candidates,
@@ -86,6 +94,9 @@ macro_rules! index_conformance {
             apply_with_docs_out_of_order_panics => "docs out of order",
             apply_with_doc_at_the_position_panics => "docs out of order",
             apply_with_doc_past_the_batch_panics => "doc past the batch",
+            apply_with_links_out_of_order_panics => "links out of order",
+            apply_with_a_link_at_the_position_panics => "links out of order",
+            apply_with_a_link_past_the_batch_panics => "link past the batch",
             rewind_to_a_non_checkpoint_panics => "rewind to a non-checkpoint",
         );
     };
@@ -141,7 +152,7 @@ pub struct Parsed {
     pub ts: Option<Timestamp>,
     pub harness: Harness,
     pub session: Option<String>,
-    pub agent: Option<String>,
+    pub main: Option<String>,
     pub kind: Kind,
     pub tool: Option<String>,
     pub call: Option<String>,
@@ -158,7 +169,7 @@ impl Parsed {
             ts: self.ts,
             harness: &self.harness,
             session: self.session.as_deref(),
-            agent: self.agent.as_deref(),
+            main: self.main.as_deref(),
             kind: self.kind,
             tool: self.tool.as_deref(),
             call: self.call.as_deref(),
@@ -173,15 +184,60 @@ impl Parsed {
         self.view().to_doc(topic)
     }
 
-    /// Returns the doc of `session`, written by `agent` if it is `Some`.
+    /// Returns the doc of `session`, whose entry states `main` as its main
+    /// session if it is `Some`.
     #[must_use]
-    pub fn of(self, session: &str, agent: Option<&str>) -> Self {
+    pub fn of(self, session: &str, main: Option<&str>) -> Self {
         Self {
             session: Some(session.to_owned()),
-            agent: agent.map(str::to_owned),
+            main: main.map(str::to_owned),
             ..self
         }
     }
+}
+
+/// A parent link as a parser states it, owning its fields, to build batches
+/// from.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ParsedLink {
+    pub lsn: Lsn,
+    pub harness: Harness,
+    pub child: String,
+    pub parent: String,
+}
+
+impl ParsedLink {
+    #[must_use]
+    pub fn view(&self) -> LinkRef<'_> {
+        LinkRef {
+            lsn: self.lsn,
+            harness: &self.harness,
+            child: &self.child,
+            parent: &self.parent,
+        }
+    }
+}
+
+/// Returns the link the entry at `lsn` states from `child` to `parent`,
+/// under [`harness`].
+#[must_use]
+pub fn link(lsn: u64, child: &str, parent: &str) -> ParsedLink {
+    ParsedLink {
+        lsn: Lsn(lsn),
+        harness: harness(),
+        child: child.to_owned(),
+        parent: parent.to_owned(),
+    }
+}
+
+/// Returns the link from `child` to `parent` as the index of [`HEADER`]'s
+/// topic holds it, stated at `lsn`.
+#[must_use]
+pub fn held_link(lsn: u64, child: &str, parent: &str) -> Link {
+    link(lsn, child, parent)
+        .view()
+        .to_link(HEADER.topic)
+        .expect("a link between two sessions")
 }
 
 /// Returns each of `docs` as the index of [`HEADER`]'s topic holds it.
@@ -206,7 +262,7 @@ pub fn doc(lsn: u64, n: u32, key: &str, text: &str) -> Parsed {
         ts: None,
         harness: harness(),
         session: None,
-        agent: None,
+        main: None,
         kind: Kind::Other,
         tool: None,
         call: None,
@@ -243,10 +299,26 @@ pub fn output(lsn: u64, key: &str, call: &str) -> Parsed {
 ///
 /// Panics if the index fails.
 pub fn apply(index: &mut dyn IndexWrite, upto: u64, docs: impl AsRef<[Parsed]>) {
+    apply_links(index, upto, docs, []);
+}
+
+/// Applies `docs` and `links` with a [`checkpoint`] at every LSN past the
+/// position up to `upto`.
+///
+/// # Panics
+///
+/// Panics if the index fails.
+pub fn apply_links(
+    index: &mut dyn IndexWrite,
+    upto: u64,
+    docs: impl AsRef<[Parsed]>,
+    links: impl AsRef<[ParsedLink]>,
+) {
     let position = index.position().expect("position").lsn;
     index
         .apply(Batch {
             docs: docs.as_ref().iter().map(Parsed::view).collect(),
+            links: links.as_ref().iter().map(ParsedLink::view).collect(),
             chains: (position.0 + 1..=upto)
                 .map(|lsn| checkpoint(lsn).topic_chain)
                 .collect(),
@@ -492,7 +564,7 @@ pub fn docs_keep_every_field(index: &mut dyn IndexWrite) {
         ts: Some(Timestamp(-1_700_000_000_123)),
         harness: harness(),
         session: Some("5f0e-session".to_owned()),
-        agent: Some("a1b2".to_owned()),
+        main: Some("5f0e-main".to_owned()),
         kind: Kind::ToolCall,
         tool: Some("mcp__srv__tool".to_owned()),
         call: Some("toolu_01".to_owned()),
@@ -527,13 +599,8 @@ pub fn docs_keep_every_field(index: &mut dyn IndexWrite) {
         ))
     );
     assert_eq!(
-        stored[0].subagent,
-        Some(SubagentHandle::derive(
-            HEADER.topic,
-            &harness(),
-            "5f0e-session",
-            "a1b2"
-        ))
+        stored[0].main,
+        Some(SessionHandle::derive(HEADER.topic, &harness(), "5f0e-main"))
     );
 }
 
@@ -1121,21 +1188,17 @@ fn session_handle(session: &str) -> SessionHandle {
     SessionHandle::derive(HEADER.topic, &harness(), session)
 }
 
-fn subagent_handle(session: &str, agent: &str) -> SubagentHandle {
-    SubagentHandle::derive(HEADER.topic, &harness(), session, agent)
-}
-
 fn assert_all_named(index: &dyn IndexWrite) {
-    assert_eq!(index.unnamed().unwrap(), Unnamed::default());
+    assert_eq!(index.unnamed().unwrap(), []);
 }
 
 pub fn handles_differ_by_topic_and_harness_and_survive_a_rebuild(index: &mut dyn IndexWrite) {
     let other = Harness::from("other");
     let docs = [
-        doc(1, 0, "a", "words").of("s", Some("a")),
+        doc(1, 0, "a", "words").of("s", Some("m")),
         Parsed {
             harness: other.clone(),
-            ..doc(2, 0, "b", "other").of("s", Some("a"))
+            ..doc(2, 0, "b", "other").of("s", Some("m"))
         },
     ];
     reset(index);
@@ -1148,7 +1211,7 @@ pub fn handles_differ_by_topic_and_harness_and_survive_a_rebuild(index: &mut dyn
         Some(SessionHandle::derive(HEADER.topic, &other, "s"))
     );
     assert_ne!(built[0].session, built[1].session);
-    assert_ne!(built[0].subagent, built[1].subagent);
+    assert_ne!(built[0].main, built[1].main);
     reset(index);
     apply(index, 2, &docs);
     assert_eq!(all(index), built);
@@ -1164,22 +1227,51 @@ pub fn handles_differ_by_topic_and_harness_and_survive_a_rebuild(index: &mut dyn
         Some(SessionHandle::derive(elsewhere.topic, &harness(), "s"))
     );
     assert_ne!(moved[0].session, built[0].session);
-    assert_ne!(moved[0].subagent, built[0].subagent);
+    assert_ne!(moved[0].main, built[0].main);
     assert_all_named(index);
 }
 
-pub fn a_doc_without_a_session_names_no_subagent(index: &mut dyn IndexWrite) {
+pub fn a_doc_without_a_session_has_no_stored_main_session(index: &mut dyn IndexWrite) {
     reset(index);
     let orphan = Parsed {
-        agent: Some("a".to_owned()),
+        main: Some("m".to_owned()),
         ..doc(1, 0, "a", "no session")
     };
     apply(index, 1, [orphan]);
     let [stored] = &all(index)[..] else {
         panic!("one doc");
     };
-    assert_eq!((stored.session, stored.subagent), (None, None));
+    assert_eq!((stored.session, stored.main), (None, None));
+    assert_eq!(index.session(session_handle("m")).unwrap(), None);
     assert_all_named(index);
+}
+
+pub fn a_doc_stores_the_main_session_its_entry_states_or_else_its_own(index: &mut dyn IndexWrite) {
+    reset(index);
+    let docs = [
+        doc(1, 0, "a", "subagent").of("s/a", Some("s")),
+        doc(2, 0, "b", "main").of("s", None),
+        doc(3, 0, "c", "stated as its own").of("t", Some("t")),
+    ];
+    apply(index, 3, &docs);
+    let mains: Vec<_> = all(index).into_iter().map(|doc| doc.main).collect();
+    assert_eq!(
+        mains,
+        [
+            Some(session_handle("s")),
+            Some(session_handle("s")),
+            Some(session_handle("t"))
+        ]
+    );
+    assert_eq!(
+        sessions(index),
+        [
+            Some(session_handle("s/a")),
+            Some(session_handle("s")),
+            Some(session_handle("t"))
+        ]
+    );
+    assert_eq!(all(index), held(&docs));
 }
 
 pub fn docs_make_the_rows_they_name_and_copies_make_none(index: &mut dyn IndexWrite) {
@@ -1188,8 +1280,8 @@ pub fn docs_make_the_rows_they_name_and_copies_make_none(index: &mut dyn IndexWr
         index,
         2,
         [
-            doc(1, 0, "a", "first").of("s", Some("a")),
-            doc(2, 0, "a", "copy").of("t", Some("b")),
+            doc(1, 0, "a", "first").of("s", Some("m")),
+            doc(2, 0, "a", "copy").of("t", Some("u")),
         ],
     );
     assert_eq!(
@@ -1200,39 +1292,38 @@ pub fn docs_make_the_rows_they_name_and_copies_make_none(index: &mut dyn IndexWr
         })
     );
     assert_eq!(
-        index.subagent(subagent_handle("s", "a")).unwrap(),
-        Some(SubagentRow {
-            session: session_handle("s"),
-            agent: "a".to_owned()
+        index.session(session_handle("m")).unwrap(),
+        Some(SessionRow {
+            harness: harness(),
+            session: "m".to_owned()
         })
     );
     assert_eq!(index.session(session_handle("t")).unwrap(), None);
-    assert_eq!(index.subagent(subagent_handle("t", "b")).unwrap(), None);
-    assert_eq!(index.subagent(subagent_handle("s", "b")).unwrap(), None);
+    assert_eq!(index.session(session_handle("u")).unwrap(), None);
     assert_all_named(index);
 }
 
 pub fn a_rewind_drops_exactly_the_rows_no_doc_left_names(index: &mut dyn IndexWrite) {
     reset(index);
-    apply(index, 1, [doc(1, 0, "a", "one").of("s", Some("a"))]);
+    apply(index, 1, [doc(1, 0, "a", "one").of("s", Some("m"))]);
     apply(
         index,
         3,
         [
-            doc(2, 0, "b", "two").of("s", Some("b")),
-            doc(2, 1, "b", "three").of("s", Some("a")),
+            doc(2, 0, "b", "two").of("s", Some("n")),
+            doc(2, 1, "b", "three").of("m", None),
             doc(3, 0, "c", "four").of("t", None),
         ],
     );
     index.rewind(Lsn(1)).unwrap();
     assert!(index.session(session_handle("s")).unwrap().is_some());
-    assert!(index.subagent(subagent_handle("s", "a")).unwrap().is_some());
-    assert_eq!(index.subagent(subagent_handle("s", "b")).unwrap(), None);
+    assert!(index.session(session_handle("m")).unwrap().is_some());
+    assert_eq!(index.session(session_handle("n")).unwrap(), None);
     assert_eq!(index.session(session_handle("t")).unwrap(), None);
     assert_all_named(index);
     index.rewind(Lsn(0)).unwrap();
     assert_eq!(index.session(session_handle("s")).unwrap(), None);
-    assert_eq!(index.subagent(subagent_handle("s", "a")).unwrap(), None);
+    assert_eq!(index.session(session_handle("m")).unwrap(), None);
     assert_all_named(index);
     apply(index, 1, [doc(1, 0, "c", "again").of("t", None)]);
     assert!(index.session(session_handle("t")).unwrap().is_some());
@@ -1242,20 +1333,16 @@ pub fn a_rewind_drops_exactly_the_rows_no_doc_left_names(index: &mut dyn IndexWr
 
 pub fn a_reset_empties_the_rows(index: &mut dyn IndexWrite) {
     reset(index);
-    apply(index, 1, [doc(1, 0, "a", "one").of("s", Some("a"))]);
+    apply(index, 1, [doc(1, 0, "a", "one").of("s", Some("m"))]);
     reset(index);
     assert_eq!(index.session(session_handle("s")).unwrap(), None);
-    assert_eq!(index.subagent(subagent_handle("s", "a")).unwrap(), None);
+    assert_eq!(index.session(session_handle("m")).unwrap(), None);
     assert_all_named(index);
 }
 
 /// Two sessions whose handles share their first 8 digits, `08af2042`, under
 /// [`HEADER`] and [`harness`]: found by search outside this code.
 pub const CROWDED: [&str; 2] = ["s42794", "s57407"];
-
-/// Two subagents of session `s` whose handles share their first 8 digits,
-/// `c67efd92`.
-pub const CROWDED_AGENTS: [&str; 2] = ["s22160", "s46722"];
 
 pub fn sessions_starting_a_prefix_come_in_handle_order(index: &mut dyn IndexWrite) {
     reset(index);
@@ -1317,9 +1404,8 @@ pub fn a_handle_prints_one_digit_past_what_it_shares(index: &mut dyn IndexWrite)
         index,
         3,
         [
-            doc(1, 0, "a", "one").of("alone", Some(CROWDED_AGENTS[0])),
+            doc(1, 0, "a", "one").of("alone", None),
             doc(2, 0, "b", "two").of(CROWDED[0], None),
-            doc(3, 0, "c", "three").of("s", Some(CROWDED_AGENTS[1])),
         ],
     );
     let printed = |handle: [u8; 16], len: usize| Printed(hex::encode(handle)[..len].to_owned());
@@ -1330,20 +1416,10 @@ pub fn a_handle_prints_one_digit_past_what_it_shares(index: &mut dyn IndexWrite)
         index.printed_session(crowded).unwrap(),
         printed(crowded.0, 8)
     );
-    let agent = subagent_handle("alone", CROWDED_AGENTS[0]);
-    assert_eq!(index.printed_subagent(agent).unwrap(), printed(agent.0, 8));
-    let other_agent = subagent_handle("s", CROWDED_AGENTS[1]);
-    assert_eq!(
-        index.printed_subagent(other_agent).unwrap(),
-        printed(other_agent.0, 8)
-    );
     apply(
         index,
         5,
-        [
-            doc(4, 0, "d", "four").of(CROWDED[1], None),
-            doc(5, 0, "e", "five").of("s", Some(CROWDED_AGENTS[0])),
-        ],
+        [doc(4, 0, "d", "four").of("s/a", Some(CROWDED[1]))],
     );
     assert_eq!(
         index.printed_session(crowded).unwrap(),
@@ -1354,16 +1430,6 @@ pub fn a_handle_prints_one_digit_past_what_it_shares(index: &mut dyn IndexWrite)
         printed(session_handle(CROWDED[1]).0, 9)
     );
     assert_eq!(index.printed_session(alone).unwrap(), printed(alone.0, 8));
-    assert_eq!(
-        index.printed_subagent(other_agent).unwrap(),
-        printed(other_agent.0, 9)
-    );
-    assert_eq!(
-        index
-            .printed_subagent(subagent_handle("s", CROWDED_AGENTS[0]))
-            .unwrap(),
-        printed(subagent_handle("s", CROWDED_AGENTS[0]).0, 9)
-    );
     index.rewind(Lsn(3)).unwrap();
     assert_eq!(
         index.printed_session(crowded).unwrap(),
@@ -1394,6 +1460,164 @@ pub fn the_newest_doc_of_a_session_is_last_in_time_order(index: &mut dyn IndexWr
     assert!(index.newest_of(session_handle("v")).is_err());
 }
 
+pub fn the_newest_doc_of_a_session_may_be_one_it_is_the_main_session_of(
+    index: &mut dyn IndexWrite,
+) {
+    reset(index);
+    let dated = |lsn, ts: i64, session, main| Parsed {
+        ts: Some(Timestamp(ts)),
+        ..doc(lsn, 0, &format!("r{lsn}"), &format!("doc {lsn}")).of(session, main)
+    };
+    let docs = [
+        dated(1, 50, "s", None),
+        dated(2, 90, "s/a", Some("s")),
+        dated(3, 70, "s/b", Some("s")),
+        dated(4, 20, "m/a", Some("m")),
+    ];
+    apply(index, 4, &docs);
+    let newest =
+        |index: &dyn IndexWrite, session| index.newest_of(session_handle(session)).unwrap();
+    assert_eq!(newest(index, "s"), docs[1].doc(HEADER.topic));
+    assert_eq!(newest(index, "s/b"), docs[2].doc(HEADER.topic));
+    assert_eq!(newest(index, "m"), docs[3].doc(HEADER.topic));
+    assert_eq!(newest(index, "m/a"), docs[3].doc(HEADER.topic));
+}
+
+fn links_of(index: &dyn IndexWrite, children: &[&str]) -> Vec<Option<Link>> {
+    children
+        .iter()
+        .map(|child| index.link(session_handle(child)).unwrap())
+        .collect()
+}
+
+pub fn the_first_link_stated_for_a_child_is_kept_with_its_lsn(index: &mut dyn IndexWrite) {
+    reset(index);
+    apply_links(
+        index,
+        2,
+        [],
+        [
+            link(1, "c", "p"),
+            link(1, "d", "p"),
+            link(1, "d", "q"),
+            link(2, "c", "q"),
+            link(2, "e", "c"),
+        ],
+    );
+    apply_links(index, 3, [], [link(3, "e", "p"), link(3, "f", "e")]);
+    assert_eq!(
+        links_of(index, &["c", "d", "e", "f", "p"]),
+        [
+            Some(held_link(1, "c", "p")),
+            Some(held_link(1, "d", "p")),
+            Some(held_link(2, "e", "c")),
+            Some(held_link(3, "f", "e")),
+            None,
+        ]
+    );
+    let mut first = vec![held_link(1, "c", "p"), held_link(1, "d", "p")];
+    first.sort_by_key(|link| link.child);
+    assert_eq!(index.links_at(Lsn(1)).unwrap(), first);
+    assert_eq!(index.links_at(Lsn(2)).unwrap(), [held_link(2, "e", "c")]);
+    assert_eq!(index.links_at(Lsn(3)).unwrap(), [held_link(3, "f", "e")]);
+    let other = Harness::from("other");
+    apply_links(
+        index,
+        4,
+        [],
+        [ParsedLink {
+            harness: other.clone(),
+            ..link(4, "c", "p")
+        }],
+    );
+    assert_eq!(
+        index
+            .link(SessionHandle::derive(HEADER.topic, &other, "c"))
+            .unwrap(),
+        Some(Link {
+            child: SessionHandle::derive(HEADER.topic, &other, "c"),
+            parent: SessionHandle::derive(HEADER.topic, &other, "p"),
+            lsn: Lsn(4),
+        })
+    );
+}
+
+pub fn a_link_from_a_session_to_itself_is_not_stored_nor_counts_as_first(
+    index: &mut dyn IndexWrite,
+) {
+    reset(index);
+    apply_links(
+        index,
+        2,
+        [],
+        [
+            link(1, "c", "c"),
+            link(2, "d", "d"),
+            link(2, "d", "p"),
+            link(2, "c", "q"),
+        ],
+    );
+    assert_eq!(index.links_at(Lsn(1)).unwrap(), []);
+    assert_eq!(
+        links_of(index, &["c", "d"]),
+        [Some(held_link(2, "c", "q")), Some(held_link(2, "d", "p"))]
+    );
+}
+
+pub fn a_link_stated_by_an_entry_without_docs_is_stored_and_makes_no_row(
+    index: &mut dyn IndexWrite,
+) {
+    reset(index);
+    apply_links(index, 2, [doc(1, 0, "a", "elsewhere")], [link(2, "c", "p")]);
+    assert_eq!(links_of(index, &["c"]), [Some(held_link(2, "c", "p"))]);
+    assert_eq!(index.session(session_handle("c")).unwrap(), None);
+    assert_eq!(index.session(session_handle("p")).unwrap(), None);
+    assert_all_named(index);
+}
+
+pub fn a_link_after_its_childs_docs_changes_no_doc(index: &mut dyn IndexWrite) {
+    reset(index);
+    let docs = [
+        doc(1, 0, "a", "child").of("c", None),
+        doc(2, 0, "b", "parent").of("p", None),
+    ];
+    apply(index, 2, &docs);
+    let before = all(index);
+    apply_links(index, 3, [], [link(3, "c", "p")]);
+    assert_eq!(all(index), before);
+    assert_eq!(all(index), held(&docs));
+    assert_eq!(before[0].main, Some(session_handle("c")));
+    assert_eq!(links_of(index, &["c"]), [Some(held_link(3, "c", "p"))]);
+}
+
+pub fn a_rewind_drops_the_links_past_it_and_a_later_statement_is_stored(
+    index: &mut dyn IndexWrite,
+) {
+    reset(index);
+    apply_links(index, 1, [], [link(1, "c", "p")]);
+    apply_links(index, 3, [], [link(2, "d", "p"), link(3, "e", "d")]);
+    index.rewind(Lsn(1)).unwrap();
+    assert_eq!(
+        links_of(index, &["c", "d", "e"]),
+        [Some(held_link(1, "c", "p")), None, None]
+    );
+    assert_eq!(index.links_at(Lsn(2)).unwrap(), []);
+    apply_links(index, 2, [], [link(2, "d", "q")]);
+    assert_eq!(links_of(index, &["d"]), [Some(held_link(2, "d", "q"))]);
+    index.rewind(Lsn(0)).unwrap();
+    assert_eq!(links_of(index, &["c", "d"]), [None, None]);
+    apply_links(index, 1, [], [link(1, "c", "q")]);
+    assert_eq!(links_of(index, &["c"]), [Some(held_link(1, "c", "q"))]);
+}
+
+pub fn a_reset_drops_every_link(index: &mut dyn IndexWrite) {
+    reset(index);
+    apply_links(index, 1, [], [link(1, "c", "p")]);
+    reset(index);
+    assert_eq!(links_of(index, &["c"]), [None]);
+    assert_eq!(index.links_at(Lsn(1)).unwrap(), []);
+}
+
 /// Applies `docs` with a checkpoint at each of `chains`, one for each LSN
 /// past the position.
 ///
@@ -1404,6 +1628,7 @@ pub fn apply_chains(index: &mut dyn IndexWrite, chains: &[Digest], docs: impl As
     index
         .apply(Batch {
             docs: docs.as_ref().iter().map(Parsed::view).collect(),
+            links: Vec::new(),
             chains: chains.to_vec(),
         })
         .expect("apply");
@@ -1709,12 +1934,16 @@ impl IndexRead for Asking<'_> {
         self.index.session(handle)
     }
 
-    fn subagent(&self, handle: SubagentHandle) -> Result<Option<SubagentRow>, StorageError> {
-        self.index.subagent(handle)
+    fn unnamed(&self) -> Result<Vec<SessionHandle>, StorageError> {
+        self.index.unnamed()
     }
 
-    fn unnamed(&self) -> Result<Unnamed, StorageError> {
-        self.index.unnamed()
+    fn link(&self, child: SessionHandle) -> Result<Option<Link>, StorageError> {
+        self.index.link(child)
+    }
+
+    fn links_at(&self, lsn: Lsn) -> Result<Vec<Link>, StorageError> {
+        self.index.links_at(lsn)
     }
 
     fn entries_starting(
@@ -1792,38 +2021,68 @@ pub fn apply_with_doc_past_the_batch_panics(index: &mut dyn IndexWrite) {
     apply(index, 1, vec![doc(2, 0, "a", "")]);
 }
 
+pub fn apply_with_links_out_of_order_panics(index: &mut dyn IndexWrite) {
+    reset(index);
+    apply_links(index, 2, [], [link(2, "c", "p"), link(1, "d", "p")]);
+}
+
+pub fn apply_with_a_link_at_the_position_panics(index: &mut dyn IndexWrite) {
+    reset(index);
+    apply(index, 1, Vec::new());
+    apply_links(index, 2, [], [link(1, "c", "p")]);
+}
+
+pub fn apply_with_a_link_past_the_batch_panics(index: &mut dyn IndexWrite) {
+    reset(index);
+    apply_links(index, 1, [], [link(2, "c", "p")]);
+}
+
 pub fn rewind_to_a_non_checkpoint_panics(index: &mut dyn IndexWrite) {
     reset(index);
     apply(index, 2, Vec::new());
     index.rewind(Lsn(3)).unwrap();
 }
 
-/// Parses each whole line as one [`Kind::Other`] doc of its text, without
-/// the newline.
 /// Parses `key kind call tool text`, with `-` for no call or tool; the
 /// kind is `call`, `output` or anything else for `Other`. A key of
-/// `key@session` or `key@session/agent` names the doc's session and agent.
+/// `key@session` names the doc's session; one of `key@main/agent` names the
+/// session `main/agent`, states `main` as the doc's main session and states
+/// the link from `main/agent` to `main`, as Claude Code's subagent lines do.
+/// A line `link child>parent ...` states each of its links and yields no
+/// doc.
 pub struct Words;
 
 impl Parser for Words {
-    fn parse<'b>(&self, entry: &'b Entry, _: &'b Bump, out: &mut Vec<DocRef<'b>>) {
+    fn parse<'b>(&self, entry: &'b Entry, _: &'b Bump, out: &mut Yielded<'b>) {
         let Kept::Whole(bytes) = &entry.kept else {
             panic!("test lines are whole");
         };
         let line = std::str::from_utf8(bytes).unwrap().trim_end();
+        let stated = |child, parent| LinkRef {
+            lsn: entry.lsn,
+            harness: &entry.harness,
+            child,
+            parent,
+        };
+        if let Some(links) = line.strip_prefix("link ") {
+            out.links.extend(links.split(' ').map(|pair| {
+                let (child, parent) = pair.split_once('>').expect("child>parent");
+                stated(child, parent)
+            }));
+            return;
+        }
         let [key, kind, call, tool, text] = line.splitn(5, ' ').collect::<Vec<_>>()[..] else {
             panic!("malformed test line {line:?}");
         };
         let some = |word: &'b str| (word != "-").then_some(word);
-        let (key, ids) = key
+        let (key, session) = key
             .split_once('@')
             .map_or((key, None), |(key, ids)| (key, Some(ids)));
-        let (session, agent) = match ids.map(|ids| ids.split_once('/')) {
-            None => (None, None),
-            Some(None) => (ids, None),
-            Some(Some((session, agent))) => (Some(session), Some(agent)),
-        };
-        out.push(DocRef {
+        let main = session.and_then(|session| session.split_once('/').map(|(main, _)| main));
+        if let (Some(session), Some(main)) = (session, main) {
+            out.links.push(stated(session, main));
+        }
+        out.docs.push(DocRef {
             id: DocId {
                 lsn: entry.lsn,
                 n: 0,
@@ -1832,7 +2091,7 @@ impl Parser for Words {
             ts: None,
             harness: &entry.harness,
             session,
-            agent,
+            main,
             kind: match kind {
                 "call" => Kind::ToolCall,
                 "output" => Kind::ToolOutput,
@@ -1849,11 +2108,11 @@ impl Parser for Words {
 pub struct Lines;
 
 impl Parser for Lines {
-    fn parse<'b>(&self, entry: &'b Entry, _: &'b Bump, out: &mut Vec<DocRef<'b>>) {
+    fn parse<'b>(&self, entry: &'b Entry, _: &'b Bump, out: &mut Yielded<'b>) {
         let Kept::Whole(bytes) = &entry.kept else {
             panic!("test lines are whole");
         };
-        out.push(DocRef {
+        out.docs.push(DocRef {
             id: DocId {
                 lsn: entry.lsn,
                 n: 0,
@@ -1865,7 +2124,7 @@ impl Parser for Lines {
             ts: None,
             harness: &entry.harness,
             session: None,
-            agent: None,
+            main: None,
             kind: Kind::Other,
             tool: None,
             call: None,
@@ -2033,14 +2292,19 @@ impl IndexRead for FlakyIndex<'_> {
         self.index.session(handle)
     }
 
-    fn subagent(&self, handle: SubagentHandle) -> Result<Option<SubagentRow>, StorageError> {
-        self.call()?;
-        self.index.subagent(handle)
-    }
-
-    fn unnamed(&self) -> Result<Unnamed, StorageError> {
+    fn unnamed(&self) -> Result<Vec<SessionHandle>, StorageError> {
         self.call()?;
         self.index.unnamed()
+    }
+
+    fn link(&self, child: SessionHandle) -> Result<Option<Link>, StorageError> {
+        self.call()?;
+        self.index.link(child)
+    }
+
+    fn links_at(&self, lsn: Lsn) -> Result<Vec<Link>, StorageError> {
+        self.call()?;
+        self.index.links_at(lsn)
     }
 }
 
@@ -2076,9 +2340,16 @@ pub fn words_index(log: &MemoryLog, skips: &Skips) -> MemoryIndex {
 }
 
 /// Returns an index of `log`, a log of [`WORDS_TOPIC`], with its checkpoints
-/// and `docs` in place of what the parsers give.
+/// and `docs` in place of what the parsers give, and no link.
 #[must_use]
 pub fn holding(log: &MemoryLog, docs: &[Parsed]) -> MemoryIndex {
+    holding_links(log, docs, &[])
+}
+
+/// Returns an index of `log`, a log of [`WORDS_TOPIC`], with its checkpoints
+/// and `docs` and `links` in place of what the parsers give.
+#[must_use]
+pub fn holding_links(log: &MemoryLog, docs: &[Parsed], links: &[ParsedLink]) -> MemoryIndex {
     let mut index = MemoryIndex::new();
     index
         .reset(Header {
@@ -2091,6 +2362,7 @@ pub fn holding(log: &MemoryLog, docs: &[Parsed]) -> MemoryIndex {
     index
         .apply(Batch {
             docs: docs.iter().map(Parsed::view).collect(),
+            links: links.iter().map(ParsedLink::view).collect(),
             chains: entries.iter().map(|entry| entry.topic_chain).collect(),
         })
         .unwrap();

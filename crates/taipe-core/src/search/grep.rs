@@ -3,8 +3,7 @@ use bumpalo::Bump;
 use super::backend::{DocView, Plan};
 use super::{Counts, CursorSeal, Interrupt, Order, Page, Query, Search, SearchError, TimeKey};
 use crate::index::{
-    Batch, Checkpoint, Doc, DocId, Header, IndexRead, IndexWrite, SessionHandle, SessionRow,
-    SubagentHandle, SubagentRow, Unnamed,
+    Batch, Checkpoint, Doc, DocId, Header, IndexRead, IndexWrite, Link, SessionHandle, SessionRow,
 };
 use crate::log::{Lsn, StorageError, TrainError, Trainable, Trained};
 
@@ -119,12 +118,16 @@ impl<I: IndexRead> IndexRead for GrepSearch<I> {
         self.index.session(handle)
     }
 
-    fn subagent(&self, handle: SubagentHandle) -> Result<Option<SubagentRow>, StorageError> {
-        self.index.subagent(handle)
+    fn unnamed(&self) -> Result<Vec<SessionHandle>, StorageError> {
+        self.index.unnamed()
     }
 
-    fn unnamed(&self) -> Result<Unnamed, StorageError> {
-        self.index.unnamed()
+    fn link(&self, child: SessionHandle) -> Result<Option<Link>, StorageError> {
+        self.index.link(child)
+    }
+
+    fn links_at(&self, lsn: Lsn) -> Result<Vec<Link>, StorageError> {
+        self.index.links_at(lsn)
     }
 }
 

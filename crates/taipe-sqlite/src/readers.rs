@@ -150,7 +150,7 @@ mod tests {
     use taipe_core::index::conformance::{Lines, Words};
     use taipe_core::index::{
         DocId, Finding, HandlePrefix, Header, IndexRead, IndexWrite, Indexer, KeyRef, Parsers,
-        SessionHandle, SessionRow, Step, SubagentHandle, SubagentRow, Verifiable, Verifier, Watch,
+        SessionHandle, SessionRow, Step, Verifiable, Verifier, Watch,
     };
     use taipe_core::log::conformance::{push, stream};
     use taipe_core::log::{Harness, Logs, Lsn, ReadLimit, TopicId};
@@ -242,13 +242,14 @@ mod tests {
         );
         let harness = Harness::from("words");
         let s = SessionHandle::derive(TOPIC, &harness, "s");
+        let a = SessionHandle::derive(TOPIC, &harness, "s/a");
         assert_eq!(
-            reader.first_call(s, "x", Lsn::MAX).unwrap(),
+            reader.first_call(a, "x", Lsn::MAX).unwrap(),
             Some((first, Some("Bash".to_owned())))
         );
         let verifier = Verifier::new(words(), ReadLimit::UNLIMITED);
         assert_eq!(verifier.rows(&reader).unwrap(), []);
-        let b = SubagentHandle::derive(TOPIC, &harness, "t", "b");
+        let b = SessionHandle::derive(TOPIC, &harness, "t/b");
         assert_eq!(
             reader.session(s).unwrap(),
             Some(SessionRow {
@@ -256,13 +257,13 @@ mod tests {
                 session: "s".to_owned()
             })
         );
+        assert_eq!(reader.link(b).unwrap(), index.link(b).unwrap());
+        assert_eq!(reader.link(b).unwrap().unwrap().lsn, Lsn(5));
         assert_eq!(
-            reader.subagent(b).unwrap(),
-            Some(SubagentRow {
-                session: SessionHandle::derive(TOPIC, &harness, "t"),
-                agent: "b".to_owned()
-            })
+            reader.links_at(Lsn(1)).unwrap(),
+            index.links_at(Lsn(1)).unwrap()
         );
+        assert_eq!(reader.links_at(Lsn(1)).unwrap().len(), 1);
         for digit in "0123456789abcdef".chars() {
             let prefix: HandlePrefix = digit.to_string().parse().unwrap();
             assert_eq!(
@@ -275,8 +276,8 @@ mod tests {
             index.printed_session(s).unwrap()
         );
         assert_eq!(
-            reader.printed_subagent(b).unwrap(),
-            index.printed_subagent(b).unwrap()
+            reader.printed_session(b).unwrap(),
+            index.printed_session(b).unwrap()
         );
         assert_eq!(reader.newest_of(s).unwrap(), index.newest_of(s).unwrap());
         assert_eq!(reader.newest_of(s).unwrap().id, DocId { lsn: Lsn(2), n: 0 });
@@ -299,21 +300,14 @@ mod tests {
             .conn
             .execute_batch(
                 "INSERT INTO sessions (handle, harness, harness_id)
-                 VALUES (x'00000000000000000000000000000001', 'lines', 'lost');
-                 INSERT INTO subagents (session, handle, harness_id)
-                 VALUES (last_insert_rowid(), x'00000000000000000000000000000002', 'lost');",
+                 VALUES (x'00000000000000000000000000000001', 'lines', 'lost');",
             )
             .unwrap();
         let mut lost = [0; 16];
         lost[15] = 1;
-        let mut lost_subagent = [0; 16];
-        lost_subagent[15] = 2;
         assert_eq!(
             verifier.rows(&reader).unwrap(),
-            [
-                Finding::UnnamedSession(SessionHandle(lost)),
-                Finding::UnnamedSubagent(SubagentHandle(lost_subagent)),
-            ]
+            [Finding::UnnamedSession(SessionHandle(lost))]
         );
     }
 

@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use std::num::NonZeroU64;
 
 use taipe_bench::Corpus;
-use taipe_core::index::{Bump, trigrams};
+use taipe_core::index::{Bump, Yielded, trigrams};
 
 fn report(name: &str, corpus: &Corpus) {
     let parsers = taipe_parsers::parsers(1 << 20);
@@ -22,9 +22,9 @@ fn report(name: &str, corpus: &Corpus) {
     let (mut docs, mut text, mut distinct) = (0usize, 0usize, 0usize);
     for entry in &entries {
         let arena = Bump::new();
-        let mut parsed = Vec::new();
+        let mut parsed = Yielded::default();
         parsers.parse(entry, &arena, &mut parsed);
-        for doc in &parsed {
+        for doc in &parsed.docs {
             docs += 1;
             text += doc.text.len();
             let lower = doc.text.to_lowercase();

@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::ops::Bound;
 
 use super::{
-    Batch, Checkpoint, Doc, DocId, DocKey, Header, IndexRead, IndexWrite, Kind, SessionHandle,
-    SessionRow, SubagentHandle, SubagentRow, Unnamed,
+    Batch, Checkpoint, Doc, DocId, DocKey, Header, IndexRead, IndexWrite, Kind, Link,
+    SessionHandle, SessionRow,
 };
 use crate::log::{Digest, Lsn, Sampling, StorageError, TrainError, Trainable, Trained};
 
@@ -15,7 +15,7 @@ pub struct MemoryIndex {
     docs: BTreeMap<DocId, Doc>,
     keys: HashSet<(DocKey, u32)>,
     sessions: BTreeMap<SessionHandle, SessionRow>,
-    subagents: BTreeMap<SubagentHandle, SubagentRow>,
+    links: BTreeMap<SessionHandle, Link>,
     trainable: u64,
     trained_at: Vec<u64>,
     skipped_training: Option<u64>,
@@ -83,26 +83,27 @@ impl IndexRead for MemoryIndex {
         Ok(self.sessions.get(&handle).cloned())
     }
 
-    fn subagent(&self, handle: SubagentHandle) -> Result<Option<SubagentRow>, StorageError> {
-        Ok(self.subagents.get(&handle).cloned())
+    fn unnamed(&self) -> Result<Vec<SessionHandle>, StorageError> {
+        let named = super::named(self)?;
+        Ok(self
+            .sessions
+            .keys()
+            .filter(|handle| !named.contains(handle))
+            .copied()
+            .collect())
     }
 
-    fn unnamed(&self) -> Result<Unnamed, StorageError> {
-        let (sessions, subagents) = super::named(self)?;
-        Ok(Unnamed {
-            sessions: self
-                .sessions
-                .keys()
-                .filter(|handle| !sessions.contains(handle))
-                .copied()
-                .collect(),
-            subagents: self
-                .subagents
-                .keys()
-                .filter(|handle| !subagents.contains(handle))
-                .copied()
-                .collect(),
-        })
+    fn link(&self, child: SessionHandle) -> Result<Option<Link>, StorageError> {
+        Ok(self.links.get(&child).copied())
+    }
+
+    fn links_at(&self, lsn: Lsn) -> Result<Vec<Link>, StorageError> {
+        Ok(self
+            .links
+            .values()
+            .filter(|link| link.lsn == lsn)
+            .copied()
+            .collect())
     }
 }
 
@@ -126,11 +127,8 @@ impl IndexWrite for MemoryIndex {
                 continue;
             }
             let rows = parsed.rows(topic);
-            if let Some((handle, row)) = rows.session {
+            for (handle, row) in [rows.session, rows.main].into_iter().flatten() {
                 self.sessions.entry(handle).or_insert(row);
-            }
-            if let Some((handle, row)) = rows.subagent {
-                self.subagents.entry(handle).or_insert(row);
             }
             if doc.kind == Kind::ToolOutput
                 && doc.tool.is_none()
@@ -140,6 +138,9 @@ impl IndexWrite for MemoryIndex {
             }
             self.trainable += Self::trainable_of(&doc);
             self.docs.insert(doc.id, doc);
+        }
+        for link in batch.links.iter().filter_map(|link| link.to_link(topic)) {
+            self.links.entry(link.child).or_insert(link);
         }
         self.checkpoints.extend(
             batch
@@ -167,10 +168,9 @@ impl IndexWrite for MemoryIndex {
             .values()
             .map(|doc| (doc.key.clone(), doc.id.n))
             .collect();
-        let (sessions, subagents) = super::named(self)?;
-        self.sessions.retain(|handle, _| sessions.contains(handle));
-        self.subagents
-            .retain(|handle, _| subagents.contains(handle));
+        let named = super::named(self)?;
+        self.sessions.retain(|handle, _| named.contains(handle));
+        self.links.retain(|_, link| link.lsn <= to);
         Ok(())
     }
 

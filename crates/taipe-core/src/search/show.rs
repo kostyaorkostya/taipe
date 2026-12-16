@@ -53,7 +53,6 @@ pub struct ShownDoc {
     pub kind: Kind,
     pub ts: Option<Timestamp>,
     pub session: Option<Printed>,
-    pub subagent: Option<Printed>,
     pub tool: Option<String>,
     /// The part of the doc's text from byte `start`.
     pub text: String,

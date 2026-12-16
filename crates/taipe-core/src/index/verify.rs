@@ -2,8 +2,8 @@
 
 use super::watch::skipped;
 use super::{
-    Bump, Checkpoint, Doc, DocId, DocRef, Header, Heartbeat, IndexRead, Kind, Parsers, Rows,
-    SessionHandle, SubagentHandle,
+    Bump, Checkpoint, Doc, DocId, DocRef, Header, Heartbeat, IndexRead, Kind, Link, LinkRef,
+    Parsers, Rows, SessionHandle, Yielded,
 };
 use crate::log::{Entry, LogRead, Lsn, ReadLimit, Scrub, StorageError, TopicId};
 
@@ -32,15 +32,14 @@ pub enum Finding {
     Differs(DocId),
     LaterCopy(DocId),
     Tool(DocId),
-    /// The row of its session holds other than it was derived from, or is
-    /// missing.
+    /// The row of its session or of its stored main session holds other
+    /// than it was derived from, or is missing.
     Session(DocId),
-    /// The row of its subagent holds other than it was derived from, or is
-    /// missing.
-    Subagent(DocId),
+    /// The parent links the index holds at the entry are not the first ones
+    /// it states for children without a link at an earlier LSN.
+    Links(Lsn),
     /// A row that no doc names.
     UnnamedSession(SessionHandle),
-    UnnamedSubagent(SubagentHandle),
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -63,7 +62,7 @@ impl Checked {
 }
 
 /// Copies and tools resolve against the docs the index holds, which never
-/// change once applied.
+/// change once applied, and links against the links it holds.
 pub struct Verifier {
     parsers: Parsers,
     batch: ReadLimit,
@@ -97,19 +96,17 @@ impl Verifier {
         checked
     }
 
-    /// Returns a finding for each session and subagent row of `index` that
-    /// no doc names, which the docs' checks cannot find.
+    /// Returns a finding for each session row of `index` that no doc names,
+    /// which the docs' checks cannot find.
     ///
     /// # Errors
     ///
     /// Returns [`StorageError`] if `index` fails.
     pub fn rows(&self, index: &dyn IndexRead) -> Result<Vec<Finding>, StorageError> {
-        let unnamed = index.unnamed()?;
-        Ok(unnamed
-            .sessions
+        Ok(index
+            .unnamed()?
             .into_iter()
             .map(Finding::UnnamedSession)
-            .chain(unnamed.subagents.into_iter().map(Finding::UnnamedSubagent))
             .collect())
     }
 
@@ -161,9 +158,12 @@ impl Verifier {
                 continue;
             }
             heartbeat.beat(Some(entry.lsn));
-            let mut parsed = Vec::new();
+            let mut parsed = Yielded::default();
             self.parsers.parse(entry, &arena, &mut parsed);
-            compare(index, topic, &parsed, &held, &mut checked.findings)?;
+            compare(index, topic, &parsed.docs, &held, &mut checked.findings)?;
+            if !links_agree(index, topic, entry.lsn, &parsed.links)? {
+                checked.findings.push(Finding::Links(entry.lsn));
+            }
         }
         Ok(checked)
     }
@@ -202,16 +202,12 @@ fn compare(
                 if besides_tool != *stored {
                     findings.push(Finding::Differs(doc.id));
                 }
-                let Rows { session, subagent } = doc.rows(topic);
-                if let Some((handle, row)) = session
-                    && index.session(handle)? != Some(row)
-                {
-                    findings.push(Finding::Session(doc.id));
-                }
-                if let Some((handle, row)) = subagent
-                    && index.subagent(handle)? != Some(row)
-                {
-                    findings.push(Finding::Subagent(doc.id));
+                let Rows { session, main } = doc.rows(topic);
+                for (handle, row) in [session, main].into_iter().flatten() {
+                    if index.session(handle)? != Some(row) {
+                        findings.push(Finding::Session(doc.id));
+                        break;
+                    }
                 }
             }
             Some(copy) if copy < doc.id => {}
@@ -232,13 +228,38 @@ fn tool_of(
     topic: TopicId,
     doc: &DocRef<'_>,
 ) -> Result<Option<String>, StorageError> {
-    match (doc.tool, doc.kind, doc.handles(topic).0, doc.call) {
+    let session = doc
+        .session
+        .map(|session| SessionHandle::derive(topic, doc.harness, session));
+    match (doc.tool, doc.kind, session, doc.call) {
         (None, Kind::ToolOutput, Some(session), Some(call)) => Ok(index
             .first_call(session, call, doc.id.lsn)?
             .filter(|&(first, _)| first < doc.id)
             .and_then(|(_, tool)| tool)),
         (tool, ..) => Ok(tool.map(str::to_owned)),
     }
+}
+
+/// Returns whether the links `index` holds at `lsn` are, for each child
+/// without a link held at an earlier LSN, the first of `stated` that the
+/// index would store, and no others.
+fn links_agree(
+    index: &dyn IndexRead,
+    topic: TopicId,
+    lsn: Lsn,
+    stated: &[LinkRef<'_>],
+) -> Result<bool, StorageError> {
+    let mut expected: Vec<Link> = Vec::new();
+    for link in stated.iter().filter_map(|link| link.to_link(topic)) {
+        if expected.iter().any(|first| first.child == link.child)
+            || index.link(link.child)?.is_some_and(|held| held.lsn < lsn)
+        {
+            continue;
+        }
+        expected.push(link);
+    }
+    expected.sort_by_key(|link| link.child);
+    Ok(index.links_at(lsn)? == expected)
 }
 
 /// A placeholder is keyed by its line, so a line skipped again, as in a
@@ -287,12 +308,10 @@ mod tests {
 
     use super::*;
     use crate::index::conformance::{
-        FlakyIndex, Parsed, WORDS_TOPIC as TOPIC, apply, doc, holding, words as parsers,
-        words_index as built, words_log as log_of,
+        FlakyIndex, Parsed, ParsedLink, WORDS_TOPIC as TOPIC, apply, doc, holding, holding_links,
+        words as parsers, words_index as built, words_log as log_of,
     };
-    use crate::index::{
-        DocKey, Header, IndexWrite, MemoryIndex, SessionRow, Skips, SubagentRow, Timestamp, Unnamed,
-    };
+    use crate::index::{DocKey, Header, IndexWrite, MemoryIndex, SessionRow, Skips, Timestamp};
     use crate::log::conformance::{losing, stream};
     use crate::log::{Digest, End, EntryMeta, MemoryLog, StreamId};
 
@@ -349,8 +368,7 @@ mod tests {
     struct Tampered {
         index: MemoryIndex,
         session: Option<SessionRow>,
-        subagent: Option<SubagentRow>,
-        unnamed: Unnamed,
+        unnamed: Vec<SessionHandle>,
     }
 
     impl IndexRead for Tampered {
@@ -379,12 +397,16 @@ mod tests {
             Ok(self.session.clone())
         }
 
-        fn subagent(&self, _: SubagentHandle) -> Result<Option<SubagentRow>, StorageError> {
-            Ok(self.subagent.clone())
+        fn unnamed(&self) -> Result<Vec<SessionHandle>, StorageError> {
+            Ok(self.unnamed.clone())
         }
 
-        fn unnamed(&self) -> Result<Unnamed, StorageError> {
-            Ok(self.unnamed.clone())
+        fn link(&self, child: SessionHandle) -> Result<Option<Link>, StorageError> {
+            self.index.link(child)
+        }
+
+        fn links_at(&self, lsn: Lsn) -> Result<Vec<Link>, StorageError> {
+            self.index.links_at(lsn)
         }
     }
 
@@ -411,7 +433,7 @@ mod tests {
             kind: Kind::ToolCall,
             call: Some("x".to_owned()),
             tool: Some("Bash".to_owned()),
-            ..doc(1, 0, "k1", "run").of("another", Some("a"))
+            ..doc(1, 0, "k1", "run").of("another/a", Some("s"))
         };
         let output = Parsed {
             kind: Kind::ToolOutput,
@@ -424,18 +446,21 @@ mod tests {
         );
         assert_eq!(
             verify(&log, &index, 10).findings,
-            [Finding::Differs(id(1, 0)), Finding::Subagent(id(1, 0))]
+            [
+                Finding::Differs(id(1, 0)),
+                Finding::Session(id(1, 0)),
+                Finding::Links(Lsn(1))
+            ]
         );
     }
 
     #[test]
     fn a_row_other_than_its_docs_derive_from_is_found() {
         let log = log_of(&SESSIONS);
-        let rows = |session, subagent| Tampered {
+        let rows = |session| Tampered {
             index: built(&log, &Skips::NONE),
             session,
-            subagent,
-            unnamed: Unnamed::default(),
+            unnamed: Vec::new(),
         };
         let verifier = Verifier::new(parsers(), ReadLimit::UNLIMITED);
         let check = |index: &dyn IndexRead| {
@@ -444,71 +469,153 @@ mod tests {
                 .unwrap()
                 .findings
         };
-        assert_eq!(
-            check(&rows(None, None)),
-            [
-                Finding::Session(id(1, 0)),
-                Finding::Subagent(id(1, 0)),
-                Finding::Session(id(2, 0)),
-                Finding::Session(id(3, 0)),
-            ]
-        );
-        let s = SessionRow {
+        let every = [
+            Finding::Session(id(1, 0)),
+            Finding::Session(id(2, 0)),
+            Finding::Session(id(3, 0)),
+        ];
+        assert_eq!(check(&rows(None)), every);
+        let row = |session: &str| SessionRow {
             harness: words(),
-            session: "s".to_owned(),
-        };
-        let a = SubagentRow {
-            session: SessionHandle::derive(TOPIC, &words(), "s"),
-            agent: "a".to_owned(),
+            session: session.to_owned(),
         };
         assert_eq!(
-            check(&rows(Some(s.clone()), Some(a.clone()))),
-            [Finding::Session(id(3, 0))]
+            check(&rows(Some(row("s")))),
+            [Finding::Session(id(1, 0)), Finding::Session(id(3, 0))]
+        );
+        assert_eq!(
+            check(&rows(Some(row("s/a")))),
+            every,
+            "the stored main session's row is checked too"
         );
         let elsewhere = SessionRow {
             harness: crate::log::Harness::from("other"),
-            ..s.clone()
+            ..row("s")
         };
-        assert_eq!(
-            check(&rows(Some(elsewhere), Some(a.clone()))),
-            [
-                Finding::Session(id(1, 0)),
-                Finding::Session(id(2, 0)),
-                Finding::Session(id(3, 0)),
-            ]
-        );
-        let of_another = SubagentRow {
-            session: SessionHandle::derive(TOPIC, &words(), "t"),
-            ..a
-        };
-        assert_eq!(
-            check(&rows(Some(s), Some(of_another))),
-            [Finding::Subagent(id(1, 0)), Finding::Session(id(3, 0))]
-        );
+        assert_eq!(check(&rows(Some(elsewhere))), every);
     }
 
     #[test]
     fn rows_no_doc_names_are_found() {
         let log = log_of(&SESSIONS);
-        let session = SessionHandle([1; 16]);
-        let subagent = SubagentHandle([2; 16]);
+        let sessions = [SessionHandle([1; 16]), SessionHandle([2; 16])];
         let tampered = Tampered {
             index: built(&log, &Skips::NONE),
             session: None,
-            subagent: None,
-            unnamed: Unnamed {
-                sessions: vec![session],
-                subagents: vec![subagent],
-            },
+            unnamed: sessions.to_vec(),
         };
         let verifier = Verifier::new(parsers(), ReadLimit::UNLIMITED);
         assert_eq!(
             verifier.rows(&tampered).unwrap(),
-            [
-                Finding::UnnamedSession(session),
-                Finding::UnnamedSubagent(subagent)
-            ]
+            sessions.map(Finding::UnnamedSession)
         );
+    }
+
+    const LINKS: [&str; 4] = [
+        "k1@s/a other - - one",
+        "link s/b>s s/a>t s/b>t",
+        "k3@s/a other - - three",
+        "link s/c>s/c s/c>s",
+    ];
+
+    fn link(lsn: u64, child: &str, parent: &str) -> ParsedLink {
+        ParsedLink {
+            lsn: Lsn(lsn),
+            harness: words(),
+            child: child.to_owned(),
+            parent: parent.to_owned(),
+        }
+    }
+
+    #[test]
+    fn an_index_its_indexer_built_with_links_has_nothing_to_find() {
+        let log = log_of(&LINKS);
+        let index = built(&log, &Skips::NONE);
+        let child = |child| SessionHandle::derive(TOPIC, &words(), child);
+        assert_eq!(index.link(child("s/a")).unwrap().unwrap().lsn, Lsn(1));
+        assert_eq!(index.links_at(Lsn(2)).unwrap().len(), 1);
+        assert_eq!(index.links_at(Lsn(3)).unwrap(), []);
+        assert_eq!(index.link(child("s/c")).unwrap().unwrap().lsn, Lsn(4));
+        for batch in [1, 3, 10] {
+            assert_eq!(verify(&log, &index, batch), Checked::at(Lsn(4)), "{batch}");
+        }
+    }
+
+    #[test]
+    fn links_the_index_lacks_holds_extra_or_holds_otherwise_are_found() {
+        let log = log_of(&LINKS);
+        let docs = [
+            doc(1, 0, "k1", "one").of("s/a", Some("s")),
+            doc(3, 0, "k3", "three").of("s/a", Some("s")),
+        ];
+        let right = [
+            link(1, "s/a", "s"),
+            link(2, "s/b", "s"),
+            link(4, "s/c", "s"),
+        ];
+        assert_eq!(
+            verify(&log, &holding_links(&log, &docs, &right), 10).findings,
+            []
+        );
+        let cases: [(&[ParsedLink], &[Finding]); 5] = [
+            (&right[..2], &[Finding::Links(Lsn(4))]),
+            (
+                &[
+                    link(1, "s/a", "s"),
+                    link(2, "s/b", "t"),
+                    link(4, "s/c", "s"),
+                ],
+                &[Finding::Links(Lsn(2))],
+            ),
+            (
+                &[
+                    link(1, "s/a", "s"),
+                    link(2, "s/b", "s"),
+                    link(3, "s/d", "s"),
+                    link(4, "s/c", "s"),
+                ],
+                &[Finding::Links(Lsn(3))],
+            ),
+            (
+                &[
+                    link(1, "s/a", "s"),
+                    link(3, "s/b", "s"),
+                    link(4, "s/c", "s"),
+                ],
+                &[Finding::Links(Lsn(2)), Finding::Links(Lsn(3))],
+            ),
+            (
+                &[
+                    link(2, "s/a", "t"),
+                    link(2, "s/b", "s"),
+                    link(4, "s/c", "s"),
+                ],
+                &[Finding::Links(Lsn(1))],
+            ),
+        ];
+        for (links, findings) in cases {
+            assert_eq!(
+                verify(&log, &holding_links(&log, &docs, links), 10).findings,
+                findings,
+                "{links:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_skipped_entry_states_no_link() {
+        let log = log_of(&["link s/a>s", "k2@s/a other - - two"]);
+        let mut skips = Skips::NONE;
+        skips.insert(Lsn(1));
+        let index = built(&log, &skips);
+        assert_eq!(index.links_at(Lsn(1)).unwrap(), []);
+        assert_eq!(
+            index.links_at(Lsn(2)).unwrap(),
+            [link(2, "s/a", "s").view().to_link(TOPIC).unwrap()]
+        );
+        let checked = verify(&log, &index, 10);
+        assert_eq!(checked.findings, []);
+        assert_eq!(checked.skips, [Lsn(1)]);
     }
 
     #[test]

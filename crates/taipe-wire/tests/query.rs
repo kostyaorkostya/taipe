@@ -173,7 +173,6 @@ fn hit(name: &str, snippet: &str, matches: usize) -> Hit {
         truncated: true,
         ts: Some(Timestamp(i64::MIN)),
         session: Some(Printed(name.to_owned())),
-        subagent: Some(Printed(name.to_owned())),
         kind: Kind::ToolCall,
         tool: Some(name.to_owned()),
         snippet: Snippet {
@@ -210,7 +209,6 @@ fn shown_doc(text: &str) -> ShownDoc {
         kind: Kind::ToolOutput,
         ts: Some(Timestamp(7)),
         session: Some(Printed("0d54d8fc".to_owned())),
-        subagent: None,
         tool: Some("Bash".to_owned()),
         text: text.to_owned(),
         start: 3,

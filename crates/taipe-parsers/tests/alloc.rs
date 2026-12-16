@@ -10,7 +10,7 @@ use std::hint::black_box;
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
-use taipe_core::index::{Bump, Timestamp};
+use taipe_core::index::{Bump, Timestamp, Yielded};
 use taipe_core::log::{Digest, Entry, IdentityId, Kept, Lsn, StreamId};
 
 #[global_allocator]
@@ -90,13 +90,17 @@ fn allocations_per_doc() {
     let mut text = 0u64;
     for batch in entries.chunks(BATCH) {
         let arena = Bump::new();
-        let mut parsed = Vec::new();
+        let mut parsed = Yielded::default();
         for entry in batch {
             parsers.parse(entry, &arena, &mut parsed);
         }
         let parsed = black_box(parsed);
-        docs += parsed.len() as u64;
-        text += parsed.iter().map(|doc| doc.text.len() as u64).sum::<u64>();
+        docs += parsed.docs.len() as u64;
+        text += parsed
+            .docs
+            .iter()
+            .map(|doc| doc.text.len() as u64)
+            .sum::<u64>();
     }
     let after = dhat::HeapStats::get();
 

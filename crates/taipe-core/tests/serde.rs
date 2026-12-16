@@ -107,7 +107,6 @@ fn pages_survive_a_round_trip() {
             truncated: true,
             ts: Some(Timestamp(-5)),
             session: Some(Printed("0d54d8fc".to_owned())),
-            subagent: Some(Printed("e9adc2234b".to_owned())),
             kind: Kind::ToolCall,
             tool: Some("mcp__server__tool".to_owned()),
             snippet: Snippet {

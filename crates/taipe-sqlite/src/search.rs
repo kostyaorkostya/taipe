@@ -537,7 +537,7 @@ mod tests {
                 &[
                     "sqlite_autoindex_docs_1 (lsn=? AND n=?)",
                     "SEARCH sessions USING INTEGER PRIMARY KEY",
-                    "SEARCH subagents USING INTEGER PRIMARY KEY",
+                    "SEARCH mains USING INTEGER PRIMARY KEY",
                     "SEARCH o USING COVERING INDEX checkpoints_refs (<expr>=?)",
                 ],
             ),

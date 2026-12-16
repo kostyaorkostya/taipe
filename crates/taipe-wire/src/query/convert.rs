@@ -253,7 +253,6 @@ impl Wire for Hit {
             truncated: self.truncated,
             ts_ms: self.ts.map(|ts| ts.0),
             session: self.session.map(|session| session.0),
-            subagent: self.subagent.map(|subagent| subagent.0),
             kind: self.kind.into_wire(),
             tool: self.tool,
             snippet: Some(v1::Snippet {
@@ -282,7 +281,6 @@ impl Wire for Hit {
             truncated: hit.truncated,
             ts: hit.ts_ms.map(Timestamp),
             session: hit.session.map(Printed),
-            subagent: hit.subagent.map(Printed),
             kind: Kind::from_wire(hit.kind).unwrap_or(Kind::Other),
             tool: hit.tool,
             snippet: Snippet {
@@ -357,7 +355,6 @@ impl Wire for ShownDoc {
             kind: self.kind.into_wire(),
             ts_ms: self.ts.map(|ts| ts.0),
             session: self.session.map(|session| session.0),
-            subagent: self.subagent.map(|subagent| subagent.0),
             tool: self.tool,
             text: self.text,
             start: self.start,
@@ -371,7 +368,6 @@ impl Wire for ShownDoc {
             kind: Kind::from_wire(doc.kind).unwrap_or(Kind::Other),
             ts: doc.ts_ms.map(Timestamp),
             session: doc.session.map(Printed),
-            subagent: doc.subagent.map(Printed),
             tool: doc.tool,
             text: doc.text,
             start: doc.start,

@@ -311,10 +311,6 @@ impl<'q> Plan<'q> {
                     .session
                     .map(|session| self.index.printed_session(session))
                     .transpose()?;
-                let subagent = doc
-                    .subagent
-                    .map(|subagent| self.index.printed_subagent(subagent))
-                    .transpose()?;
                 let tool = doc.printed_tool(self.index, self.at.lsn)?;
                 Ok(Hit {
                     reference,
@@ -323,7 +319,6 @@ impl<'q> Plan<'q> {
                     snippet: snippet(&doc.text, &self.matcher),
                     ts: doc.ts,
                     session,
-                    subagent,
                     kind: doc.kind,
                     tool,
                 })

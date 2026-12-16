@@ -64,7 +64,7 @@ impl<'b> DocRef<'b> {
             ts: None,
             harness: &entry.harness,
             session: None,
-            agent: None,
+            main: None,
             kind: Kind::Other,
             tool: None,
             call: None,

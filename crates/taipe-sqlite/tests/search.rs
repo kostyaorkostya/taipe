@@ -174,10 +174,10 @@ fn doc(lsn: Lsn, n: u32, spec: &DocSpec) -> Parsed {
         ts: spec.ts.map(Timestamp),
         harness: harness(),
         session: spec.session.map(|session| SESSIONS[session].to_owned()),
-        agent: spec
+        main: spec
             .session
             .filter(|_| spec.key.is_multiple_of(3))
-            .map(|_| format!("a{}", spec.key % 2)),
+            .map(|session| SESSIONS[(session + 1) % SESSIONS.len()].to_owned()),
         kind: KINDS[spec.kind],
         tool: spec.tool.map(|tool| TOOLS[tool].to_owned()),
         call: None,

@@ -6,7 +6,10 @@
 
 use bytes::Bytes;
 use proptest::prelude::*;
-use taipe_core::index::{Bump, Doc, DocKey, Kind, Parser, SessionHandle, Timestamp};
+use taipe_core::index::{
+    Batch, Bump, Doc, DocKey, Header, IndexRead, IndexWrite, Kind, Link, MemoryIndex, Parser,
+    SessionHandle, Timestamp, Yielded,
+};
 use taipe_core::log::{Digest, Entry, Harness, IdentityId, Kept, Lsn, StreamId, TopicId};
 
 use super::{ClaudeCode, MAX_DOCS};
@@ -30,10 +33,23 @@ fn entry(kept: Kept) -> Entry {
 }
 
 fn parse_entry(entry: &Entry) -> Vec<Doc> {
+    parse_with_links(entry).0
+}
+
+/// Returns the docs and the links of `entry`, as the index of [`TOPIC`]
+/// names them; `None` for a link from a session to itself.
+fn parse_with_links(entry: &Entry) -> (Vec<Doc>, Vec<Option<Link>>) {
     let arena = Bump::new();
-    let mut out = Vec::new();
+    let mut out = Yielded::default();
     ClaudeCode.parse(entry, &arena, &mut out);
-    out.iter().map(|doc| doc.to_doc(TOPIC)).collect()
+    (
+        out.docs.iter().map(|doc| doc.to_doc(TOPIC)).collect(),
+        out.links.iter().map(|link| link.to_link(TOPIC)).collect(),
+    )
+}
+
+fn links(line: &str) -> Vec<Option<Link>> {
+    parse_with_links(&entry(Kept::Whole(Bytes::from(line.to_owned())))).1
 }
 
 const TOPIC: TopicId = TopicId([3; 16]);
@@ -69,8 +85,142 @@ fn typed_prompt_reads_the_wrapper_and_nothing_else_of_it() {
     assert_eq!(doc.text, "why does it hang?");
     assert_eq!(doc.key, DocKey::Record("u-1".to_owned()));
     assert_eq!(doc.session, Some(session("s-1")));
+    assert_eq!(doc.main, Some(session("s-1")));
     assert_eq!(doc.ts, Some(Timestamp(1_791_266_614_806)));
     assert_eq!((doc.id.lsn, doc.id.n), (Lsn(7), 0));
+    assert_eq!(
+        links(&record(
+            "user",
+            r#"{"role":"user","content":"why does it hang?"}"#
+        )),
+        []
+    );
+}
+
+const SUBAGENT: &str = r#""uuid":"u-2","sessionId":"s-1","agentId":"a-7","isSidechain":true,"timestamp":"2026-10-06T06:03:35.000Z""#;
+
+fn subagent_record(kind: &str, message: &str) -> String {
+    format!(r#"{{"type":"{kind}",{SUBAGENT},"message":{message}}}"#)
+}
+
+fn subagent_link() -> Link {
+    Link {
+        child: session("s-1/a-7"),
+        parent: session("s-1"),
+        lsn: Lsn(7),
+    }
+}
+
+#[test]
+fn a_subagent_s_docs_are_its_session_s_and_store_the_main_one() {
+    let line = subagent_record(
+        "assistant",
+        r#"{"role":"assistant","content":[{"type":"text","text":"Looking."},{"type":"tool_use","id":"toolu_2","name":"Bash","input":{"command":"ls"}}]}"#,
+    );
+    let (docs, links) = parse_with_links(&entry(Kept::Whole(Bytes::from(line))));
+    assert_eq!(docs.len(), 2);
+    for doc in &docs {
+        assert_eq!(doc.session, Some(session("s-1/a-7")));
+        assert_eq!(doc.main, Some(session("s-1")));
+    }
+    assert_eq!(links, [Some(subagent_link())]);
+}
+
+#[test]
+fn a_subagent_s_record_without_docs_states_its_link() {
+    let line = format!(r#"{{"type":"progress",{SUBAGENT},"data":{{"type":"hook_progress"}}}}"#);
+    let (docs, links) = parse_with_links(&entry(Kept::Whole(Bytes::from(line))));
+    assert_eq!(docs, []);
+    assert_eq!(links, [Some(subagent_link())]);
+}
+
+#[test]
+fn a_record_with_an_agent_and_no_session_has_neither_session_nor_link() {
+    let (docs, links) = parse_with_links(&entry(Kept::Whole(Bytes::from(
+        r#"{"type":"user","uuid":"u-3","agentId":"a-7","message":{"role":"user","content":"hi"}}"#,
+    ))));
+    assert_eq!(
+        docs.iter()
+            .map(|doc| (doc.session, doc.main))
+            .collect::<Vec<_>>(),
+        [(None, None)]
+    );
+    assert_eq!(links, []);
+}
+
+#[test]
+fn a_line_that_does_not_parse_and_a_stub_state_no_link() {
+    let cut = subagent_record("user", r#"{"role":"user","content":"hi"}"#);
+    let (_, links) = parse_with_links(&entry(Kept::Whole(Bytes::from(format!("{cut}x")))));
+    assert_eq!(links, []);
+    let (_, links) = parse_with_links(&entry(Kept::Stub {
+        prefix: Bytes::from(cut.clone()),
+        suffix: Bytes::from(cut),
+        chaining_values: Bytes::new(),
+    }));
+    assert_eq!(links, []);
+}
+
+#[test]
+fn an_index_holds_one_link_for_a_subagent_however_many_lines_state_it() {
+    let lines = [
+        record("user", r#"{"role":"user","content":"start"}"#),
+        format!(r#"{{"type":"progress",{SUBAGENT}}}"#),
+        subagent_record("user", r#"{"role":"user","content":"task"}"#).replace("u-2", "u-4"),
+        subagent_record("assistant", r#"{"role":"assistant","content":"done"}"#)
+            .replace("u-2", "u-5"),
+    ];
+    let entries: Vec<Entry> = (1..)
+        .zip(&lines)
+        .map(|(lsn, line)| Entry {
+            lsn: Lsn(lsn),
+            ..entry(Kept::Whole(Bytes::from(line.clone())))
+        })
+        .collect();
+    let arena = Bump::new();
+    let mut out = Yielded::default();
+    for entry in &entries {
+        ClaudeCode.parse(entry, &arena, &mut out);
+    }
+    assert_eq!(out.links.len(), 3);
+    let mut index = MemoryIndex::new();
+    index
+        .reset(Header {
+            topic: TOPIC,
+            parsers: 1,
+            line_ceiling: 1 << 20,
+        })
+        .unwrap();
+    index
+        .apply(Batch {
+            docs: out.docs,
+            links: out.links,
+            chains: (0..entries.len()).map(|_| Digest::EMPTY_CHAIN).collect(),
+        })
+        .unwrap();
+    let child = session("s-1/a-7");
+    assert_eq!(
+        index.link(child).unwrap(),
+        Some(Link {
+            child,
+            parent: session("s-1"),
+            lsn: Lsn(2),
+        })
+    );
+    for lsn in [1, 3, 4] {
+        assert_eq!(index.links_at(Lsn(lsn)).unwrap(), [], "{lsn}");
+    }
+    let docs = index.scan(None, Lsn::MAX, usize::MAX).unwrap();
+    assert_eq!(
+        docs.iter()
+            .map(|doc| (doc.session, doc.main))
+            .collect::<Vec<_>>(),
+        [
+            (Some(session("s-1")), Some(session("s-1"))),
+            (Some(child), Some(session("s-1"))),
+            (Some(child), Some(session("s-1"))),
+        ]
+    );
 }
 
 #[test]

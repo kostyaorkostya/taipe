@@ -809,29 +809,23 @@ pub fn a_prefix_of_six_sessions_has_more_and_of_five_has_not(index: &mut dyn Sea
 
 pub fn crowded_handles_print_one_digit_past_what_they_share(index: &mut dyn Searchable) {
     let [first, second] = crate::index::conformance::CROWDED;
-    let [agent, other] = crate::index::conformance::CROWDED_AGENTS;
+    let subagent = format!("{first}/a");
     load(
         index,
         &[
-            dated(1, Some(1), Some(first), "text").of(first, Some(agent)),
+            dated(1, Some(1), Some(first), "text").of(&subagent, Some(first)),
             dated(2, Some(2), Some(second), "text").of(second, None),
-            dated(3, Some(3), Some("s"), "text").of("s", Some(agent)),
-            dated(4, Some(4), Some("s"), "text").of("s", Some(other)),
+            dated(3, Some(3), Some("s"), "text").of("s", None),
+            dated(4, Some(4), Some("s"), "text").of(first, None),
         ],
     );
     let printed =
         |digits: [u8; 16], len: usize| Some(Printed(hex::encode(digits)[..len].to_owned()));
-    let subagent = |session, agent| {
-        crate::index::SubagentHandle::derive(HEADER.topic, &harness(), session, agent).0
-    };
     let expected = [
-        (
-            printed(handle(first).0, 9),
-            printed(subagent(first, agent), 8),
-        ),
-        (printed(handle(second).0, 9), None),
-        (printed(handle("s").0, 8), printed(subagent("s", agent), 9)),
-        (printed(handle("s").0, 8), printed(subagent("s", other), 9)),
+        printed(handle(&subagent).0, 8),
+        printed(handle(second).0, 9),
+        printed(handle("s").0, 8),
+        printed(handle(first).0, 9),
     ];
     let page = index
         .search(
@@ -844,11 +838,7 @@ pub fn crowded_handles_print_one_digit_past_what_they_share(index: &mut dyn Sear
             &Counts::default(),
         )
         .unwrap();
-    let hits: Vec<_> = page
-        .hits
-        .iter()
-        .map(|hit| (hit.session.clone(), hit.subagent.clone()))
-        .collect();
+    let hits: Vec<_> = page.hits.iter().map(|hit| hit.session.clone()).collect();
     assert_eq!(hits, expected);
     let entries: Vec<_> = (1..=4).map(checkpoint).collect();
     let metas: Vec<_> = index
@@ -859,7 +849,7 @@ pub fn crowded_handles_print_one_digit_past_what_they_share(index: &mut dyn Sear
             let [meta] = &docs.expect("held").docs[..] else {
                 panic!("one doc an entry");
             };
-            (meta.session.clone(), meta.subagent.clone())
+            meta.session.clone()
         })
         .collect();
     assert_eq!(metas, expected);
@@ -965,7 +955,7 @@ pub fn the_first_input_that_fails_is_named(index: &mut dyn Searchable) {
 pub fn hits_carry_their_handles_as_printed(index: &mut dyn Searchable) {
     let zeros = starting_with('0', 2, &[]);
     let docs = [
-        dated(1, Some(1), Some(&zeros[0]), "text").of(&zeros[0], Some("a")),
+        dated(1, Some(1), Some(&zeros[0]), "text").of(&zeros[0], None),
         dated(2, Some(2), Some(&zeros[1]), "text"),
         dated(3, Some(3), None, "text"),
     ];
@@ -989,19 +979,8 @@ pub fn hits_carry_their_handles_as_printed(index: &mut dyn Searchable) {
         panic!("three hits, got {:?}", page.hits);
     };
     assert_eq!(one.session, printed(&zeros[0]));
-    let subagent = crate::index::SubagentHandle::derive(HEADER.topic, &harness(), &zeros[0], "a");
-    assert_eq!(
-        one.subagent,
-        Some(Printed(hex::encode(subagent.0)[..8].to_owned()))
-    );
-    assert_eq!(
-        (two.session.clone(), two.subagent.clone()),
-        (printed(&zeros[1]), None)
-    );
-    assert_eq!(
-        (three.session.clone(), three.subagent.clone()),
-        (None, None)
-    );
+    assert_eq!(two.session, printed(&zeros[1]));
+    assert_eq!(three.session, None);
 }
 
 pub fn crowded_references_print_one_letter_past_what_they_share(index: &mut dyn Searchable) {
@@ -1102,7 +1081,6 @@ pub fn hits_carry_their_doc_and_entry(index: &mut dyn Searchable) {
         first.session,
         Some(Printed(hex::encode(handle("s").0)[..8].to_owned()))
     );
-    assert_eq!(first.subagent, None);
     assert_eq!(first.kind, Kind::ToolCall);
     assert_eq!(first.tool.as_deref(), Some("Bash"));
     assert_eq!(first.snippet.text, "run the tests");

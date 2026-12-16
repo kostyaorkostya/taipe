@@ -405,7 +405,6 @@ fn hit(lsn: u64, text: &str) -> Hit {
         truncated: false,
         ts: Some(Timestamp(now().as_millisecond())),
         session: Some(Printed("0d54d8fc".to_owned())),
-        subagent: None,
         kind: Kind::ToolOutput,
         tool: Some("Bash".to_owned()),
         snippet: Snippet {
@@ -921,7 +920,6 @@ fn show_prints_the_named_entry_among_its_neighbours() {
         kind: Kind::Prompt,
         ts: None,
         session: Some(Printed("0d54d8fc".to_owned())),
-        subagent: None,
         tool: None,
         text: text.to_owned(),
         start: 0,

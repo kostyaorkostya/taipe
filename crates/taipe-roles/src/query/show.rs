@@ -28,7 +28,6 @@ impl Cost {
     fn doc(doc: &DocMeta) -> usize {
         let names = [
             doc.session.as_ref().map(|session| session.0.as_str()),
-            doc.subagent.as_ref().map(|subagent| subagent.0.as_str()),
             doc.tool.as_deref(),
         ];
         Self::DOC + names.into_iter().flatten().map(str::len).sum::<usize>()
@@ -302,7 +301,6 @@ impl Around {
                 kind: doc.kind,
                 ts: doc.ts,
                 session: doc.session.clone(),
-                subagent: doc.subagent.clone(),
                 tool: doc.tool.clone(),
                 text,
                 start: start as u64,

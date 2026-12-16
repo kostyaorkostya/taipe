@@ -12,8 +12,8 @@ use taipe_core::clock::{Clock as _, SystemClock};
 use taipe_core::index::conformance::Lines;
 use taipe_core::index::{
     Batch, Checkpoint, Doc, DocId, Header, IndexError, IndexRead, IndexWrite, Indexer, Indexes,
-    Indexing, MemoryIndex, MemoryIndexes, Parsers, SessionHandle, SessionRow, Skips,
-    SubagentHandle, SubagentRow, Timestamp, Unnamed,
+    Indexing, Link, MemoryIndex, MemoryIndexes, Parsers, SessionHandle, SessionRow, Skips,
+    Timestamp,
 };
 use taipe_core::log::conformance::{push, stream};
 use taipe_core::log::{
@@ -690,12 +690,16 @@ impl IndexRead for TrainedIndex {
         self.index.session(handle)
     }
 
-    fn subagent(&self, handle: SubagentHandle) -> Result<Option<SubagentRow>, StorageError> {
-        self.index.subagent(handle)
+    fn unnamed(&self) -> Result<Vec<SessionHandle>, StorageError> {
+        self.index.unnamed()
     }
 
-    fn unnamed(&self) -> Result<Unnamed, StorageError> {
-        self.index.unnamed()
+    fn link(&self, child: SessionHandle) -> Result<Option<Link>, StorageError> {
+        self.index.link(child)
+    }
+
+    fn links_at(&self, lsn: Lsn) -> Result<Vec<Link>, StorageError> {
+        self.index.links_at(lsn)
     }
 }
 

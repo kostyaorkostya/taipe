@@ -152,7 +152,6 @@ struct Header<'a> {
     tool: Option<&'a str>,
     session: Option<&'a Printed>,
     ts: Option<Timestamp>,
-    subagent: Option<&'a Printed>,
     cut: bool,
     redacted: bool,
 }
@@ -164,7 +163,6 @@ impl Header<'_> {
             tool: None,
             session: None,
             ts,
-            subagent: None,
             cut: false,
             redacted: false,
         }
@@ -181,7 +179,6 @@ impl<'a> From<&'a Hit> for Header<'a> {
         Self {
             tool: hit.tool.as_deref(),
             session: hit.session.as_ref(),
-            subagent: hit.subagent.as_ref(),
             cut: hit.truncated,
             ..Self::new(hit.kind, hit.ts)
         }
@@ -193,7 +190,6 @@ impl<'a> From<&'a ShownDoc> for Header<'a> {
         Self {
             tool: doc.tool.as_deref(),
             session: doc.session.as_ref(),
-            subagent: doc.subagent.as_ref(),
             cut: doc.truncated,
             ..Self::new(doc.kind, doc.ts)
         }
@@ -211,9 +207,6 @@ impl fmt::Display for Header<'_> {
         }
         if let Some(ts) = self.ts {
             write!(f, " · {}", time(ts, "%Y-%m-%d %H:%MZ"))?;
-        }
-        if let Some(subagent) = self.subagent {
-            write!(f, " · agent {}", escape(&subagent.0, false))?;
         }
         if self.cut {
             f.write_str(" (cut)")?;
@@ -345,7 +338,6 @@ impl Results<'_> {
             .with("ref", Some(hit.reference.0.as_str()))
             .with("kind", Some(hit.kind.name()))
             .with("tool", hit.tool.as_deref())
-            .printed("agent", hit.subagent.as_ref())
             .printed("session", hit.session.as_ref())
             .with("time", hit.ts.map(rfc3339))
             .with("text", Some(hit.snippet.text.as_str()))
@@ -457,7 +449,6 @@ impl Entries<'_> {
                     .with("ref", Some(entry.reference.0.as_str()))
                     .with("kind", Some(doc.kind.name()))
                     .with("tool", doc.tool.as_deref())
-                    .printed("agent", doc.subagent.as_ref())
                     .printed("session", doc.session.as_ref())
                     .with("time", doc.ts.map(rfc3339))
                     .with("text", Some(doc.text.as_str()))
@@ -564,7 +555,6 @@ mod tests {
             truncated: false,
             ts: Some(Timestamp(1_762_689_600_000)),
             session: Some(Printed("0d54d8fc".to_owned())),
-            subagent: None,
             kind: Kind::ToolOutput,
             tool: Some("Bash".to_owned()),
             snippet: Snippet {
@@ -575,8 +565,8 @@ mod tests {
         }
     }
 
-    /// A hit whose snippet is its doc's whole text, with no time, session,
-    /// tool or subagent.
+    /// A hit whose snippet is its doc's whole text, with no time, session or
+    /// tool.
     fn bare(lsn: u64, text: &str) -> Hit {
         Hit {
             reference: Printed(reference(lsn)),
@@ -684,11 +674,10 @@ mod tests {
     }
 
     #[test]
-    fn a_stub_and_a_subagent_are_said_in_the_header() {
+    fn a_stub_is_said_in_the_header() {
         let text = text(
             vec![Hit {
                 truncated: true,
-                subagent: Some(Printed("e9adc223".to_owned())),
                 ..hit("the error")
             }],
             &["search", "error"],
@@ -696,26 +685,19 @@ mod tests {
         );
         assert_eq!(
             text.lines().nth(1),
-            Some("    tool_output Bash · 0d54d8fc · 2025-11-09 12:00Z · agent e9adc223 (cut)"),
+            Some("    tool_output Bash · 0d54d8fc · 2025-11-09 12:00Z (cut)"),
             "{text}"
         );
     }
 
     #[test]
     fn the_session_command_names_each_doc_by_its_reference_alone_and_no_session() {
-        let text = text(
-            vec![Hit {
-                subagent: Some(Printed("e9adc223".to_owned())),
-                ..hit("the error")
-            }],
-            &["session", "0d54"],
-            None,
-        );
+        let text = text(vec![Hit { ..hit("the error") }], &["session", "0d54"], None);
         assert_eq!(
             text,
             format!(
                 "{}\n\
-                 \x20   tool_output Bash · 2025-11-09 12:00Z · agent e9adc223\n\
+                 \x20   tool_output Bash · 2025-11-09 12:00Z\n\
                  \x20       …the [[error]]…\n",
                 reference(4)
             )
@@ -727,7 +709,6 @@ mod tests {
         let text = text(
             vec![
                 Hit {
-                    subagent: Some(Printed("e9adc223".to_owned())),
                     truncated: true,
                     ..hit("the error")
                 },
@@ -755,7 +736,6 @@ mod tests {
             kind: Kind::Prompt,
             ts: None,
             session: None,
-            subagent: None,
             tool: None,
             text: text.to_owned(),
             start,
@@ -857,12 +837,11 @@ mod tests {
             reference: Printed("zy\x1bx".to_owned()),
             tool: Some("Ba\x1bsh".to_owned()),
             session: hidden("0d"),
-            subagent: hidden("e9"),
             ..bare(4, "x")
         };
         assert_eq!(
             text(vec![hit.clone()], &["search", "error"], None),
-            "1. zy\\u{1b}x\n    prompt Ba\\u{1b}sh · 0d\\u{1b} · agent e9\\u{1b}\n        x\n"
+            "1. zy\\u{1b}x\n    prompt Ba\\u{1b}sh · 0d\\u{1b}\n        x\n"
         );
         assert_eq!(
             text(vec![hit.clone()], &["sessions"], None),
@@ -885,7 +864,6 @@ mod tests {
                     vec![ShownDoc {
                         tool: Some("Ba\x1bsh".to_owned()),
                         session: hidden("0d"),
-                        subagent: hidden("e9"),
                         ..doc("x", 0, 1)
                     }],
                     None,
@@ -896,7 +874,7 @@ mod tests {
         };
         assert_eq!(
             shown_text(&shown),
-            "> zy\\u{1b}x\n    prompt Ba\\u{1b}sh · 0d\\u{1b} · agent e9\\u{1b}\n        x\n"
+            "> zy\\u{1b}x\n    prompt Ba\\u{1b}sh · 0d\\u{1b}\n        x\n"
         );
     }
 
@@ -942,7 +920,6 @@ mod tests {
     #[test]
     fn json_prints_a_hit_as_a_record_of_the_fields_it_has() {
         let full = Hit {
-            subagent: Some(Printed("e9adc223".to_owned())),
             truncated: true,
             ts: Some(Timestamp(1_762_689_600_123)),
             ..hit("the error")
@@ -959,7 +936,6 @@ mod tests {
                     "kind": "tool_output",
                     "tool": "Bash",
                     "session": "0d54d8fc",
-                    "agent": "e9adc223",
                     "time": "2025-11-09T12:00:00.123Z",
                     "text": "the error",
                     "excerpt": true,
@@ -1004,7 +980,6 @@ mod tests {
         };
         let newest = Hit {
             truncated: true,
-            subagent: Some(Printed("e9adc223".to_owned())),
             ..hit("x")
         };
         assert_eq!(
@@ -1074,7 +1049,6 @@ mod tests {
                             ShownDoc {
                                 ts: Some(Timestamp(1_762_689_600_000)),
                                 session: Some(Printed("0d54d8fc".to_owned())),
-                                subagent: Some(Printed("e9adc223".to_owned())),
                                 truncated: true,
                                 ..doc("before", 0, 6)
                             },
@@ -1108,7 +1082,6 @@ mod tests {
                     "ref": r3,
                     "kind": "prompt",
                     "session": "0d54d8fc",
-                    "agent": "e9adc223",
                     "time": "2025-11-09T12:00:00.000Z",
                     "text": "before",
                     "cut": true,

@@ -10,7 +10,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
-use taipe_core::index::{Bump, DocKey, Kind, Timestamp};
+use taipe_core::index::{Bump, DocKey, Kind, Timestamp, Yielded};
 use taipe_core::log::{Digest, Entry, IdentityId, Kept, Lsn, StreamId, TopicId};
 
 const CEILING: usize = 1 << 20;
@@ -87,9 +87,10 @@ fn every_line_parses_within_limits() {
             };
             stubs += u64::from(entry.kept.is_stub());
             let arena = Bump::new();
-            let mut parsed = Vec::new();
+            let mut parsed = Yielded::default();
             parsers.parse(&entry, &arena, &mut parsed);
             let docs: Vec<_> = parsed
+                .docs
                 .iter()
                 .map(|doc| doc.to_doc(TopicId([0; 16])))
                 .collect();

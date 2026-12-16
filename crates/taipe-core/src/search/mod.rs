@@ -269,7 +269,6 @@ pub struct Hit {
     pub truncated: bool,
     pub ts: Option<Timestamp>,
     pub session: Option<Printed>,
-    pub subagent: Option<Printed>,
     pub kind: Kind,
     pub tool: Option<String>,
     pub snippet: Snippet,
