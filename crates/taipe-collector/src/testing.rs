@@ -11,12 +11,16 @@ pub fn claude_root(dir: &Path) -> RootConfig {
         name: RootName::try_from("claude".to_owned()).unwrap(),
         path: dir.to_owned(),
         harness: log::Harness::from("claude-code-cli"),
-        files: FilePatterns::new(
-            &["**/*.jsonl"],
-            &["**/subagents/*.meta.json", "**/tool-results/*.txt"],
-        )
-        .unwrap(),
+        files: claude_code_patterns(),
     }
+}
+
+pub fn claude_code_patterns() -> FilePatterns {
+    FilePatterns::new(
+        &["**/*.jsonl"],
+        &["**/subagents/*.meta.json", "**/tool-results/*.txt"],
+    )
+    .unwrap()
 }
 
 pub fn write(dir: &Path, relative: &str, text: &str) {

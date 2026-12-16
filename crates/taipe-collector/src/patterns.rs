@@ -97,16 +97,10 @@ mod tests {
     use std::os::unix::ffi::OsStrExt;
 
     use super::*;
+    use crate::testing::claude_code_patterns;
 
     fn patterns(transcripts: &[&str], write_once: &[&str]) -> FilePatterns {
         FilePatterns::new(transcripts, write_once).unwrap()
-    }
-
-    fn claude_code() -> FilePatterns {
-        patterns(
-            &["**/*.jsonl"],
-            &["**/subagents/*.meta.json", "**/tool-results/*.txt"],
-        )
     }
 
     #[test]
@@ -155,7 +149,7 @@ mod tests {
 
     #[test]
     fn a_path_not_made_of_plain_names_is_not_collected_though_a_pattern_matches_it() {
-        let patterns = claude_code();
+        let patterns = claude_code_patterns();
         for path in ["../outside.jsonl", "/abs/0b9e.jsonl", "./0b9e.jsonl"] {
             assert!(
                 Pattern::new("**/*.jsonl")
@@ -181,10 +175,10 @@ mod tests {
     }
 
     #[test]
-    fn the_claude_code_block_collects_what_the_removed_harness_did() {
+    fn the_claude_code_block_collects_its_layout_and_names_that_are_a_bare_suffix() {
         use FileKind::{Lines, WriteOnce};
-        let patterns = claude_code();
-        let removed = [
+        let patterns = claude_code_patterns();
+        let layout = [
             ("-home-a-src/0b9e.jsonl", Some(Lines)),
             ("-home-a-src/0b9e/subagents/agent-a1.jsonl", Some(Lines)),
             (
@@ -215,15 +209,15 @@ mod tests {
             ("-home-a-src/0b9e/Tool-results/toolu_01.txt", None),
             ("-home-a-src/0b9e/a.JSONL", None),
         ];
-        for (path, kind) in removed {
+        for (path, kind) in layout {
             assert_eq!(patterns.kind(Path::new(path)), kind, "{path}");
         }
-        let collected_now = [
+        let bare_suffixes = [
             ("-home-a-src/0b9e/.jsonl", Lines),
             ("-home-a-src/0b9e/tool-results/.txt", WriteOnce),
             ("-home-a-src/0b9e/subagents/.meta.json", WriteOnce),
         ];
-        for (path, kind) in collected_now {
+        for (path, kind) in bare_suffixes {
             assert_eq!(patterns.kind(Path::new(path)), Some(kind), "{path}");
         }
     }
