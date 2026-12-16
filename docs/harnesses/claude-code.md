@@ -15,8 +15,11 @@ why it reads so little of the record in
   - `<session-id>.jsonl`, a transcript;
   - `<session-id>/subagents/agent-<id>.jsonl`, a subagent's transcript,
     with `agent-<id>.meta.json`;
-  - `<session-id>/tool-results/<tool-use-id>.txt`, holding large tool
-    outputs of which the transcript keeps only a preview.
+  - `<session-id>/tool-results/b<8 characters>.txt`, holding a large tool
+    output of which the transcript keeps only a preview. A subagent's
+    files sit under its main session's directory too. The file's name
+    does not name its call: only the transcript's record of the result
+    ties them, by the file's path in `toolUseResult.persistedOutputPath`.
 - Files are created 0600 and directories 0700, regardless of umask, so
   group permissions and ACLs cannot give a collector access.
 - Claude Code deletes local transcripts after `cleanupPeriodDays`, 30 by
@@ -88,6 +91,12 @@ at most 14 deep.
 
 `ClaudeCode` in `crates/taipe-parsers/src/claude_code.rs`:
 
+- From an entry's stream path: whether it is a transcript's line, a tool
+  output file or a subagent's metadata file, and a tool output file's
+  session, the `<session-id>` directory it sits in. A tool output file is
+  one `ToolOutput` doc of that session, tied to no call, apart from
+  the transcript's `tool_result`, so text in both is found twice; a
+  metadata file yields nothing.
 - From the wrapper: `type`, `uuid`, `sessionId`, `agentId` and
   `timestamp`, when present.
 - From `message`: `role`, and content blocks of type `text`, `thinking`,
@@ -97,8 +106,9 @@ at most 14 deep.
 - Of records without a `message`: `ai-title`, `summary` and `attachment`
   whole, without the wrapper keys listed in `WRAPPER` there, and the
   `content` of `system`. The rest are metadata and yield nothing.
-- Never: `signature`, image data, `toolUseResult`, and a whole record that
-  carries `userEmail` or `organizationUuid`.
+- Never: `signature`, image data, `toolUseResult`, `persistedOutputPath`
+  included, and a whole record that carries `userEmail` or
+  `organizationUuid`.
 
 ## Related
 
