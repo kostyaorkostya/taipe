@@ -153,6 +153,16 @@ fn a_line_that_does_not_parse_and_a_stub_state_no_link() {
     let cut = subagent_record("user", r#"{"role":"user","content":"hi"}"#);
     let (_, links) = parse_with_links(&entry(Kept::Whole(Bytes::from(format!("{cut}x")))));
     assert_eq!(links, []);
+    let unpaired = subagent_record("user", r#"{"role":"user","content":"\ud800"}"#);
+    let (docs, links) = parse_with_links(&entry(Kept::Whole(Bytes::from(unpaired))));
+    assert_eq!(
+        docs.iter()
+            .map(|doc| (doc.kind, doc.session))
+            .collect::<Vec<_>>(),
+        [(Kind::Other, None)],
+        "the record parses, its message does not"
+    );
+    assert_eq!(links, []);
     let (_, links) = parse_with_links(&entry(Kept::Stub {
         prefix: Bytes::from(cut.clone()),
         suffix: Bytes::from(cut),
