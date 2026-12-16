@@ -3,6 +3,7 @@ use std::net::IpAddr;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::os::unix::net;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::Poll;
 use std::thread;
 use std::time::Duration;
@@ -1878,7 +1879,7 @@ fn shorter_key(hello: &[u8]) -> ([u8; 32], usize) {
 #[compio::test]
 async fn a_hello_that_no_key_of_a_shorter_length_decrypts_is_answered_at_its_own() {
     let acl = acl_server(&registry()).await;
-    let (mut handshake, hello) = writer_hello();
+    let (mut handshake, hello) = writer_hello(Seeded(AtomicU64::new(0)));
     let (decoy, shorter) = shorter_key(&hello);
     let held = Held::start(vec![decoy, [SERVER; 32]]).await;
     let keys = vec![
@@ -2024,15 +2025,39 @@ async fn a_connection_reset_during_its_handshake_gives_up_its_handshake() {
     }
 }
 
-/// Starts a client of `WRITER`, and returns it with its hello.
-fn writer_hello() -> (ClientHandshake<wire::Limits>, Vec<u8>) {
+/// Starts a client of `WRITER` drawing from `random`, and returns it with
+/// its hello.
+fn writer_hello(
+    random: impl taipe_wire::Random + Send + Sync + 'static,
+) -> (ClientHandshake<wire::Limits>, Vec<u8>) {
     ClientHandshake::<wire::Limits>::start(
         &[private_of(WRITER); 32],
         &public(SERVER),
         jiff::Timestamp::now(),
-        std::sync::Arc::new(taipe_wire::OsRandom),
+        std::sync::Arc::new(random),
     )
     .unwrap()
+}
+
+/// A random source that draws the same bytes in every run: splitmix64 from
+/// its state.
+struct Seeded(AtomicU64);
+
+impl taipe_wire::Random for Seeded {
+    fn fill(&self, bytes: &mut [u8]) -> Result<(), taipe_wire::RandomError> {
+        const GAMMA: u64 = 0x9e37_79b9_7f4a_7c15;
+        for chunk in bytes.chunks_mut(8) {
+            let mut z = self
+                .0
+                .fetch_add(GAMMA, Ordering::Relaxed)
+                .wrapping_add(GAMMA);
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            chunk.copy_from_slice(&z.to_le_bytes()[..chunk.len()]);
+        }
+        Ok(())
+    }
 }
 
 #[compio::test]
@@ -2043,16 +2068,16 @@ async fn hellos_whose_connections_left_while_they_waited_cost_the_key_holder_not
         front_holding(CONFIG, vec![public(SERVER)], held.client.clone(), acl).await;
     let arrivals = listen(&front);
     let mut first = arrivals.arrive(1);
-    write(&mut first, &writer_hello().1).await;
+    write(&mut first, &writer_hello(taipe_wire::OsRandom).1).await;
     held.asked().await;
     drop(first);
     for _ in 0..5 {
         let mut abandoned = arrivals.arrive(1);
-        write(&mut abandoned, &writer_hello().1).await;
+        write(&mut abandoned, &writer_hello(taipe_wire::OsRandom).1).await;
         compio::time::sleep(Duration::from_millis(20)).await;
         drop(abandoned);
     }
-    let (mut handshake, hello) = writer_hello();
+    let (mut handshake, hello) = writer_hello(taipe_wire::OsRandom);
     let mut live = arrivals.arrive(1);
     write(&mut live, &hello).await;
     compio::time::sleep(Duration::from_millis(100)).await;
@@ -2083,7 +2108,7 @@ async fn a_byte_after_a_hello_while_its_ticket_is_admitted_leaves_it_unanswered(
     };
     let (front, _running) = front_holding(config, vec![public(SERVER)], key_holder, acl).await;
     let mut stream = listen(&front).arrive(1);
-    write(&mut stream, &writer_hello().1).await;
+    write(&mut stream, &writer_hello(taipe_wire::OsRandom).1).await;
     held.asked().await;
     write(&mut stream, b"x").await;
     compio::time::sleep(Duration::from_millis(200)).await;
@@ -2189,7 +2214,7 @@ async fn a_hello_left_unanswered_for_a_byte_after_it_still_fences() {
     let arrivals = listen(&front);
     let (mut older, older_admitted) = join(connect(&arrivals, WRITER), held.answered()).await;
     let mut newer = arrivals.arrive(1);
-    write(&mut newer, &writer_hello().1).await;
+    write(&mut newer, &writer_hello(taipe_wire::OsRandom).1).await;
     let newer_admitted = held.asked().await;
     write(&mut newer, b"x").await;
     compio::time::sleep(Duration::from_millis(200)).await;
