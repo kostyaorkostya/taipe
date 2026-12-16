@@ -398,9 +398,12 @@ per process, named as the process is: `ingest-front`, `ingest-worker`,
   backup server or the ingest worker, and reports the kill. Killing the
   backup server would restart the ingest group.
 
-`scripts/cgroup-check.sh`, run as root, starts the server as the example
-unit does and checks its cgroups, limits and out-of-memory report on the
-host's kernel.
+`scripts/cgroup-check.sh` starts the server and checks its cgroups, limits
+and out-of-memory report on the host's kernel. Run as root under systemd,
+it starts the server as the example unit does. Otherwise it needs the
+parent of its own cgroup delegated to its user: it starts the server in a
+new cgroup there, marked delegated, with the cpu and memory controllers
+the parent has, and the starter keeps the caller's `oom_score_adj`.
 
 ## What the kernel provides
 

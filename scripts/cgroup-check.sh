@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Checks the server's cgroups, limits and OOM report under systemd on this host's kernel.
+# Checks the server's cgroups, limits and OOM report on this host's kernel: as
+# root under systemd, or else in a cgroup beside the caller's, whose parent is
+# delegated to the caller.
 set -euo pipefail
 
 usage() {
@@ -8,18 +10,43 @@ usage() {
 }
 
 [[ $# -eq 1 && -x $1 ]] || usage
-[[ $EUID -eq 0 ]] || {
-	echo "${0##*/}: run as root" >&2
-	exit 2
-}
 
 roles=(ingest-front ingest-worker ingest-acl ingest-key-holder query-front query-worker query-acl query-key-holder indexer verifier admin backup)
 unit=taipe-cgroup-check-$$
-dir=$(mktemp -d /var/lib/taipe-cgroup-check.XXXXXX)
 failed=0
 
+if [[ $EUID -eq 0 && -d /run/systemd/system ]]; then
+	systemd=1
+	dir=$(mktemp -d /var/lib/taipe-cgroup-check.XXXXXX)
+	state=/var/lib/$unit
+else
+	systemd=0
+	own=/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)
+	parent=${own%/*}
+	[[ -w $parent/cgroup.procs && -w $parent/cgroup.subtree_control ]] || {
+		echo "${0##*/}: run as root under systemd, or where the parent of your cgroup, $parent, is delegated to you" >&2
+		exit 2
+	}
+	root=$parent/$unit
+	dir=$(mktemp -d)
+	state=$dir/state
+	added=()
+fi
+
 cleanup() {
-	systemctl stop "$unit" 2>/dev/null || true
+	if ((systemd)); then
+		systemctl stop "$unit" 2>/dev/null || true
+	elif [[ -d $root ]]; then
+		echo 1 >"$root/cgroup.kill" || true
+		wait 2>/dev/null || true
+		for _ in $(seq 50); do
+			find "$root" -depth -type d -exec rmdir {} + 2>/dev/null && break
+			sleep 0.1
+		done
+		for controller in "${added[@]}"; do
+			echo "-$controller" >"$parent/cgroup.subtree_control" || true
+		done
+	fi
 	rm -rf "$dir"
 }
 trap cleanup EXIT
@@ -40,15 +67,15 @@ install -m 755 "$1" "$dir/taipe-server"
 head -c32 /dev/urandom >"$dir/server.key"
 chmod 600 "$dir/server.key"
 cat >"$dir/server.toml" <<EOF
-data = "/var/lib/$unit"
+data = "$state"
 key = "server.key"
 [log]
 format = "json"
 [listen]
 ingest = "127.0.0.1:0"
 query = "127.0.0.1:0"
-admin = "/var/lib/$unit/admin.sock"
-backup = "/var/lib/$unit/backup.sock"
+admin = "$state/admin.sock"
+backup = "$state/backup.sock"
 [ingest.worker]
 rules = []
 [chaos]
@@ -64,34 +91,59 @@ admin = 1
 EOF
 chmod 644 "$dir/server.toml"
 
+journal() {
+	if ((systemd)); then
+		journalctl --unit="$unit" --output=cat --no-pager
+	else
+		cat "$dir/server.log"
+	fi
+}
+
 unit_failed() {
 	echo "FAIL  the unit runs"
-	journalctl --unit="$unit" --output=cat --no-pager || true
+	journal || true
 	exit 1
 }
 
-starter_adj=-500
-systemd-run --unit="$unit" \
-	--property=DynamicUser=yes \
-	--property=StateDirectory="$unit" \
-	--property=LoadCredential="server.key:$dir/server.key" \
-	--property="Delegate=cpu memory" \
-	--property=ProtectControlGroupsEx=private \
-	--property=KillMode=mixed \
-	--property=OOMScoreAdjust="$starter_adj" \
-	"$dir/taipe-server" run --config "$dir/server.toml" || unit_failed
+if ((systemd)); then
+	starter_adj=-500
+	systemd-run --unit="$unit" \
+		--property=DynamicUser=yes \
+		--property=StateDirectory="$unit" \
+		--property=LoadCredential="server.key:$dir/server.key" \
+		--property="Delegate=cpu memory" \
+		--property=ProtectControlGroupsEx=private \
+		--property=KillMode=mixed \
+		--property=OOMScoreAdjust="$starter_adj" \
+		"$dir/taipe-server" run --config "$dir/server.toml" || unit_failed
 
-cgroup=$(systemctl show --property=ControlGroup --value "$unit")
-main=$(systemctl show --property=MainPID --value "$unit")
-[[ -n $cgroup && $main != 0 ]] || unit_failed
-root=/sys/fs/cgroup$cgroup
+	cgroup=$(systemctl show --property=ControlGroup --value "$unit")
+	main=$(systemctl show --property=MainPID --value "$unit")
+	[[ -n $cgroup && $main != 0 ]] || unit_failed
+	root=/sys/fs/cgroup$cgroup
+else
+	for controller in cpu memory; do
+		if grep -qw "$controller" "$parent/cgroup.controllers" && ! grep -qw "$controller" "$parent/cgroup.subtree_control"; then
+			echo "+$controller" >"$parent/cgroup.subtree_control"
+			added+=("$controller")
+		fi
+	done
+	mkdir "$root"
+	python3 -c 'import os, sys; os.setxattr(sys.argv[1], "user.delegate", b"1")' "$root"
+	starter_adj=$(</proc/self/oom_score_adj)
+	(
+		echo 0 >"$root/cgroup.procs"
+		exec "$dir/taipe-server" run --config "$dir/server.toml"
+	) >"$dir/server.log" 2>&1 &
+	main=$!
+fi
 
 leaf_pid() {
 	head -n1 "$root/server/$1/cgroup.procs" 2>/dev/null || true
 }
 
 logged() {
-	grep -q -- "$1" <<<"$(journalctl --unit="$unit" --output=cat --no-pager)"
+	grep -q -- "$1" <<<"$(journal)"
 }
 
 not_logged() {

@@ -62,9 +62,9 @@ is also its `memory.low`, so that reclaim takes from the others first.
 - Raising `oom_score_adj` needs no privilege but lowering it below what a
   privileged supervisor set does, so the ranks lie above the starter's
   own score, which the unit sets.
-- The tests run without a delegated cgroup. `scripts/cgroup-check.sh`,
-  run as root, checks the cgroups, limits and out-of-memory report on the
-  host's kernel.
+- The tests run without a delegated cgroup. `scripts/cgroup-check.sh`
+  checks the cgroups, limits and out-of-memory report on the host's
+  kernel, as root under systemd or in a cgroup delegated to its user.
 
 ## Invariants
 
