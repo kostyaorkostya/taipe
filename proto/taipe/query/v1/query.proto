@@ -74,9 +74,11 @@ message SearchRequest {
   // At most 32, each the start of a session handle: 1 to 32 hex digits,
   // upper case read as lower. An item that no session the index holds starts
   // with refuses the search as `REASON_STALE`, and one that more than one
-  // starts with as `REASON_AMBIGUOUS`.
+  // starts with as `REASON_AMBIGUOUS`. Each keeps the session and its
+  // descendants, as docs/spec/search.md "Filters and exclusions" states.
   repeated string sessions = 4;
-  // At most 32, each as in `sessions`.
+  // At most 32, each as in `sessions`. Each leaves out the session and its
+  // descendants.
   repeated string exclude_sessions = 5;
   // At most 6, none repeated.
   repeated Kind kinds = 6;
@@ -115,8 +117,8 @@ enum Order {
 enum Collapse {
   // Keeps every hit.
   COLLAPSE_UNSPECIFIED = 0;
-  // Keeps one hit per session: the best under `ORDER_RELEVANCE`, the first
-  // under a time order. Docs without a session are kept each.
+  // Keeps one hit per main session: the best under `ORDER_RELEVANCE`, the
+  // first under a time order. Docs without a session are kept each.
   COLLAPSE_SESSION = 1;
 }
 
@@ -145,8 +147,8 @@ message Hit {
   // The text is of the line's two ends and lacks its middle.
   bool truncated = 5;
   optional int64 ts_ms = 6;
-  // The handle of the doc's own session as the server prints it, 8 to 32
-  // lowercase hex digits.
+  // The handle of the doc's own session or, under `COLLAPSE_SESSION`, of its
+  // main session, as the server prints it, 8 to 32 lowercase hex digits.
   optional string session = 7;
   Kind kind = 9;
   // The tool stored with the doc or, for a tool output stored without one,
