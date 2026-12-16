@@ -61,23 +61,23 @@ Matching is `grep -F -i` per term
   tool stored with a doc ([index.md](index.md#docs)), not the one a hit
   prints for a `ToolOutput` stored without one ([Hits](#hits)), so such
   a `ToolOutput` is found by its text and not by its tool.
+- In this file, the tree of a session, as of a position, is that session
+  and every session whose chain of parent links up to that position
+  reaches it within 16 links: its descendants at most 16 levels deep. A
+  doc's main session, as of a position, is taken as the session reached
+  from the doc's stored main session ([index.md](index.md#docs)) by
+  following its parent links up to that position until a session without
+  one, and at most 16 of them; a doc without a session has none. So a walk
+  ends after at most 16 links, in a cycle too. The index keeps the first
+  link stated for each child ([index.md](index.md#parent-links)), so the
+  links up to a position, like the docs up to it, do not change while the
+  index grows.
 - A search that keeps sessions admits a doc whose own session is in the
   tree of a session kept, as of the page's position.
 - Excluded sessions narrow further: a doc whose own session is in the
   tree of an excluded session, as of the page's position, is left out.
   The agent keeps its exclusions itself
   ([ADR 0011](../decisions/0011-stateless-query-service-with-checked-references.md)).
-- The tree of a session, as of a position, is that session and every
-  session whose chain of parent links up to that position reaches it
-  within 16 links: its descendants at most 16 levels deep. The main
-  session of a doc, as of a position, is the session reached from the
-  doc's stored main session ([index.md](index.md#docs)) by following its
-  parent links up to that position until a session without one, and at
-  most 16 of them; a doc without a session has none. So no walk follows
-  more than 16 links, and a cycle of links ends it too. The index keeps
-  the first link stated for each child
-  ([index.md](index.md#parent-links)), so the links up to a position,
-  like the docs up to it, do not change while the index grows.
 - A search names each session it keeps or excludes by the start of its
   session handle, which resolves as [Sessions](#sessions) states.
 - Every list is capped, so that the largest query and the largest page
@@ -114,9 +114,9 @@ Matching is `grep -F -i` per term
 A session handle
 ([ADR 0036](../decisions/0036-sessions-and-subagents-named-by-derived-handles.md);
 its derivation is in [index.md](index.md#session-handles)) is printed as
-hex digits, and a session the index holds a row for is taken back as the
-start of its handle. The sessions the index holds are those it holds a
-row for, subagents included.
+hex digits, and a session the index holds is taken back as the start of
+its handle. The sessions the index holds are those it holds a row for,
+subagents included.
 
 - The server prints a handle in lowercase hex: the shortest start that no
   other session handle the index holds in that read begins with,
@@ -342,10 +342,10 @@ behind them:
 ## Equivalence with the reference
 
 `GrepSearch` scans the docs up to the page's position, or, with sessions
-kept, those of their trees' sessions, and applies the rules above with
-`str::contains` after `fold`. For generated logs and queries, the SQLite
-implementation must return exactly the same pages, their cursors included
-under the suites' deterministic seal.
+kept, those of the sessions in the kept sessions' trees, and applies the
+rules above with `str::contains` after `fold`. For generated logs and
+queries, the SQLite implementation must return exactly the same pages,
+their cursors included under the suites' deterministic seal.
 Both rank one capped set with the same function, so `Relevance` orders
 agree too; the ranking itself is tested separately.
 
@@ -373,20 +373,20 @@ What each implementation feeds:
   once `RELEVANCE_CAP` docs matched or the docs run out.
 - The SQLite search, with terms, feeds only candidates its index proposes,
   so `candidates` counts the candidates it took. With sessions kept it
-  feeds, in every order, only docs whose own session is in their trees, as
-  of the page's position. In a time order its main walk feeds none before
-  the cursor. On a page that collapses by session after a cursor, it also
-  walks back: for each main session with a doc after the cursor that
-  passes the query, once it reaches the first such doc, it feeds from the
-  cursor back, with terms only their candidates, the docs whose own
-  session is in the trees of the sessions kept or, with none kept, the
-  docs whose stored main session is in that main session's tree, until
-  one whose main session it is passes. It reads back only the texts the
-  `Plan` asks for.
+  feeds, in every order, only docs whose own session is in the kept
+  sessions' trees, as of the page's position. In a time order its main
+  walk feeds none before the cursor. On a page that collapses by session
+  after a cursor, it also walks back: for each main session with a doc
+  after the cursor that passes the query, once it reaches the first such
+  doc, it feeds from the cursor back, with terms only the candidates its
+  index proposes, the docs whose own session is in the kept sessions'
+  trees or, with none kept, the docs whose stored main session is in that
+  main session's tree, until one whose main session it is passes. It
+  reads back only the texts the `Plan` asks for.
 - `GrepSearch` has no index: it feeds, from the start of the page's order
-  whatever the cursor, every doc whose own session is in the trees of the
-  sessions kept, or every doc with none kept, so with terms `candidates`
-  also counts docs that hold none of their trigrams.
+  whatever the cursor, every doc whose own session is in the kept sessions'
+  trees, or every doc with none kept, so with terms `candidates` also
+  counts docs that hold none of their trigrams.
 
 So with terms every doc checked was counted in `candidates`, and every hit
 of a query with terms or excluded terms was checked. The two
@@ -491,11 +491,11 @@ What it promises beyond the help text:
     the reference named and a space for every other, then a space and the
     entry's printed reference, once for each entry, its docs beneath it.
   - The header: the doc's kind, and a space and its tool if it has one;
-    then, each after ` · `, its session's printed handle and its time in
-    UTC to the minute (`2026-11-29 09:00Z`); then ` (cut)` for a doc of a
-    line's two ends, which lacks its middle, and under `show`
-    ` (redacted)` for a doc of a redacted entry. Under `session` the
-    header has no session.
+    then, each after ` · `, the printed handle the hit or doc carries
+    ([Hits](#hits)) and its time in UTC to the minute
+    (`2026-11-29 09:00Z`); then ` (cut)` for a doc of a line's two ends,
+    which lacks its middle, and under `show` ` (redacted)` for a doc of a
+    redacted entry. Under `session` the header has no session.
   - The text: a hit's snippet with each match between `[[` and `]]`, or
     under `show` the part of the doc's text the answer holds. A text that
     starts after its doc's start begins with `…`, and one that ends before
@@ -534,9 +534,10 @@ What it promises beyond the help text:
 - Under `search` and `session` each hit is a record, and under `show` each
   doc of each entry, in the order human-readable output prints them. Its
   keys:
-  - `ref`, its entry's printed reference; `kind`; `tool`; `session`, its
-    session's printed handle, under `session` too; `time`, in UTC as RFC
-    3339 to the millisecond (`2026-11-29T09:00:00.000Z`).
+  - `ref`, its entry's printed reference; `kind`; `tool`; `session`, the
+    printed handle the hit or doc carries ([Hits](#hits)), under
+    `session` too; `time`, in UTC as RFC 3339 to the millisecond
+    (`2026-11-29T09:00:00.000Z`).
   - `text`, the hit's snippet or the part of the doc's text the answer
     holds, and `excerpt`, true when that text starts after its doc's start
     or ends before its doc's end.
