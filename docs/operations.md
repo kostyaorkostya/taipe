@@ -751,7 +751,8 @@ fields are refused.
   so a root that moves keeps its streams. It is 1 to 64 bytes, not `.` or
   `..`, without `/` or NUL, and unique. `path` is absolute. `harness`
   names the agent program that writes the root's files, such as
-  `claude-code`.
+  `claude-code`, which makes every append carry the harness name
+  `claude-code-cli`.
 - Each collector needs an identity of its own with the `write` capability,
   because streams are keyed by identity. A connection fences its
   identity's connections whose hello is older than its own, so two live
