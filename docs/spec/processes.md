@@ -911,8 +911,9 @@ reading them and writing nothing
   with the index's checkpoint there, parses the entry again, and compares
   the docs with those the index holds for it. A doc the index left out
   must have its first copy held earlier; a tool output's tool must be its
-  own or that of the first tool call with its call held before it. The
-  index's full-text rows are not checked.
+  own or that of the first tool call of its session with its call held
+  before it, and one without a session has only its own. The index's
+  full-text rows are not checked.
 - The verifier derives a doc's session and subagent handles from the
   log's topic, not from the index's header, and the index's rows for them
   must hold that doc's harness and ids ([index.md](index.md)).
