@@ -230,11 +230,12 @@ docs are never named, and never make another entry's reference longer.
   its session and subagent as their printed handles, and the length of its
   doc's text. So do `show`'s docs.
 - A `ToolOutput` stored without a tool is printed with the tool of the
-  `ToolCall` the fold would take it from ([index.md](index.md#docs)), if
-  the index holds one, and without a tool otherwise. For a
-  hit, that `ToolCall` is one of the docs up to the page's position; for
-  a doc `show` returns or an entry offered for an ambiguous reference,
-  one of the docs the index holds in the read that fetches it. A
+  first `ToolCall`, in id order, with its session and `call`
+  ([index.md](index.md#docs)), whenever it was stored, if the index holds
+  one, and without a tool otherwise. For a hit, that `ToolCall` is one of
+  the docs up to the page's position; for a doc `show` returns or an
+  entry offered for an ambiguous reference, one of the docs the index
+  holds in the read that fetches it. A
   `ToolOutput` without a session that is stored without a tool is printed
   without one.
 - A hit's snippet is a window of the doc's text around the first place a
