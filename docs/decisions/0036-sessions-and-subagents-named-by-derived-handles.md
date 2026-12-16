@@ -61,7 +61,6 @@ session ([spec/index.md](../spec/index.md#parent-links)).
 - The server prints the shortest start among every session handle,
   subagents' included, and a start resolves to a subagent's session, or
   offers it, like any other.
-- A doc names its main session's row as well as its own session's, so a
-  session keeps its row while a doc names it either way.
-- A subagent's handle changes once, on the rebuild the new parsers'
-  version brings, since it is derived over another id.
+- A subagent's docs print another handle after the rebuild the new
+  parsers' version brings, since their session handle is derived over
+  another id.
