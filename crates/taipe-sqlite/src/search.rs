@@ -282,14 +282,9 @@ impl<'a> Walk<'a> {
             Select::Views
         };
         let from = self.plan.after().unwrap_or(self.extreme());
-        let session = self
-            .plan
-            .session()
-            .map(|session| self.session_id(session))
-            .transpose()?;
-        let sql = walk_sql(self.direction, false, select, session.is_some());
+        let sql = walk_sql(self.direction, false, select, false);
         let mut stmt = self.db.conn.prepare_cached(&sql).map_err(storage)?;
-        let params = self.params(select, from, session);
+        let params = self.params(select, from, None);
         let mut rows = stmt.query(&params[..]).map_err(storage)?;
         while let Some(row) = rows.next().map_err(storage)? {
             let flow = match select {

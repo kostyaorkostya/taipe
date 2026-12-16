@@ -17,7 +17,8 @@ use super::{
     SealedCursor, Search, SearchError, TimeKey,
 };
 use crate::index::conformance::{
-    HEADER, Parsed, apply, apply_chains, call, chain_of, checkpoint, doc, harness, letters, output,
+    HEADER, Parsed, ParsedLink, apply, apply_chains, apply_links, call, chain_of, checkpoint, doc,
+    harness, letters, link, output,
 };
 use crate::index::{
     Checkpoint, DocId, EntryResolution, HandlePrefix, Header, IndexWrite, Kind, Printed,
@@ -72,6 +73,13 @@ macro_rules! search_conformance {
             a_search_stops_once_interrupted,
             an_interrupted_search_leaves_nothing_behind,
             a_search_counts_the_docs_it_takes_and_checks,
+            a_kept_session_returns_its_tree_in_order_across_pages,
+            an_excluded_session_leaves_its_tree_out,
+            a_kept_subagent_returns_its_own_docs,
+            a_link_stated_after_a_page_s_position_does_not_change_it,
+            a_kept_session_s_own_docs_pass_before_its_link,
+            a_child_s_docs_wait_for_its_link,
+            cycles_and_long_chains_end_the_walk,
         );
     };
     (@tests $new:expr; $($name:ident),* $(,)?) => {
@@ -611,6 +619,274 @@ pub fn collapse_keeps_one_hit_per_session(index: &mut dyn Searchable) {
         .collect();
         assert_eq!(collapsed(Order::Relevance, &["word"], limit), best);
         assert_eq!(best.len(), 5);
+    }
+}
+
+/// Loads the docs of two trees and of an unrelated session `q`, up to LSN
+/// 7, and with `whole` up to LSN 10, and returns the LSN loaded to.
+///
+/// - `s` with subagent `s/a`, whose docs store `s` as their main session and
+///   whose entries state the link to `s`, as Claude Code's do;
+/// - `p` with child `c`, whose docs store `c` and whose link to `p` comes at
+///   LSN 8 from an entry without docs.
+///
+/// Every doc holds the same text, so that `Relevance` ranks them by time.
+fn trees(index: &mut dyn Searchable, whole: bool) -> u64 {
+    index.reset(HEADER).expect("reset");
+    let docs = [
+        dated(1, Some(10), Some("s"), "word"),
+        dated(2, Some(20), None, "word").of("s/a", Some("s")),
+        dated(3, Some(30), Some("q"), "word"),
+        dated(4, Some(40), Some("p"), "word"),
+        dated(5, Some(50), Some("c"), "word"),
+        dated(6, Some(60), None, "word").of("s/a", Some("s")),
+        dated(7, Some(15), Some("s"), "word"),
+    ];
+    apply_links(index, 7, docs, [link(2, "s/a", "s"), link(6, "s/a", "s")]);
+    if !whole {
+        return 7;
+    }
+    apply_links(
+        index,
+        10,
+        [
+            dated(9, Some(90), Some("q"), "word"),
+            dated(10, Some(100), Some("c"), "word"),
+        ],
+        [link(8, "c", "p")],
+    );
+    10
+}
+
+fn keeping(sessions: &[&str], order: Order, terms: &[&str], limit: u16) -> Query {
+    Query {
+        order,
+        limit,
+        filter: Filter {
+            sessions: sessions.iter().map(|session| whole(session)).collect(),
+            ..Filter::default()
+        },
+        ..query(terms)
+    }
+}
+
+fn excluding(sessions: &[&str], order: Order, limit: u16) -> Query {
+    Query {
+        order,
+        limit,
+        filter: Filter {
+            exclude_sessions: sessions.iter().map(|session| whole(session)).collect(),
+            ..Filter::default()
+        },
+        ..Query::default()
+    }
+}
+
+/// Returns `oldest` as each order lists it, with `Relevance` under a term
+/// all docs hold.
+fn in_every_order(oldest: &[u64]) -> [(Order, &'static [&'static str], Vec<u64>); 4] {
+    let newest: Vec<u64> = oldest.iter().rev().copied().collect();
+    [
+        (Order::Oldest, &[], oldest.to_vec()),
+        (Order::Newest, &[], newest.clone()),
+        (Order::Newest, &["word"], newest.clone()),
+        (Order::Relevance, &["word"], newest),
+    ]
+}
+
+pub fn a_kept_session_returns_its_tree_in_order_across_pages(index: &mut dyn Searchable) {
+    trees(index, true);
+    for (kept, oldest) in [
+        (&["s"][..], &[1, 7, 2, 6][..]),
+        (&["p"], &[4, 5, 10]),
+        (&["c"], &[5, 10]),
+        (&["q"], &[3, 9]),
+        (&["s", "p"], &[1, 7, 2, 4, 5, 6, 10]),
+        (&["s", "s/a"], &[1, 7, 2, 6]),
+    ] {
+        for (order, terms, expected) in in_every_order(oldest) {
+            for limit in [1, 2, 10] {
+                let query = keeping(kept, order, terms, limit);
+                assert_eq!(pages(index, &query).concat(), expected, "{query:?}");
+            }
+        }
+    }
+}
+
+pub fn an_excluded_session_leaves_its_tree_out(index: &mut dyn Searchable) {
+    trees(index, true);
+    for (excluded, oldest) in [
+        (&["s"][..], &[3, 4, 5, 9, 10][..]),
+        (&["p"], &[1, 7, 2, 3, 6, 9]),
+        (&["s/a"], &[1, 7, 3, 4, 5, 9, 10]),
+        (&["c"], &[1, 7, 2, 3, 4, 6, 9]),
+        (&["s", "p"], &[3, 9]),
+    ] {
+        for limit in [1, 2, 10] {
+            let query = excluding(excluded, Order::Oldest, limit);
+            assert_eq!(pages(index, &query).concat(), oldest, "{query:?}");
+        }
+    }
+    let both = Query {
+        filter: Filter {
+            sessions: vec![whole("s"), whole("q")],
+            exclude_sessions: vec![whole("s/a")],
+            ..Filter::default()
+        },
+        ..oldest(10)
+    };
+    assert_eq!(pages(index, &both).concat(), [1, 7, 3, 9]);
+}
+
+pub fn a_kept_subagent_returns_its_own_docs(index: &mut dyn Searchable) {
+    trees(index, true);
+    for (order, terms, expected) in in_every_order(&[2, 6]) {
+        let query = keeping(&["s/a"], order, terms, 1);
+        assert_eq!(pages(index, &query).concat(), expected, "{query:?}");
+    }
+}
+
+pub fn a_link_stated_after_a_page_s_position_does_not_change_it(index: &mut dyn Searchable) {
+    trees(index, false);
+    let kept = keeping(&["p", "q"], Order::Oldest, &[], 1);
+    let excluded = excluding(&["p"], Order::Oldest, 1);
+    let first = |index: &dyn Searchable, query: &Query| {
+        index
+            .search(query, &PlainSeal, &Interrupt::NEVER, &Counts::default())
+            .expect("search")
+    };
+    let kept_first = first(index, &kept);
+    let excluded_first = first(index, &excluded);
+    assert_eq!(lsns(&kept_first), [3]);
+    assert_eq!(lsns(&excluded_first), [1]);
+    assert_eq!(trees(index, true), 10);
+    let rest = |query: &Query, page: Page| {
+        pages(
+            index,
+            &Query {
+                after: page.next,
+                ..query.clone()
+            },
+        )
+        .concat()
+    };
+    assert_eq!(rest(&kept, kept_first), [4]);
+    assert_eq!(rest(&excluded, excluded_first), [7, 2, 3, 5, 6]);
+    assert_eq!(pages(index, &kept).concat(), [3, 4, 5, 9, 10]);
+    assert_eq!(pages(index, &excluded).concat(), [1, 7, 2, 3, 6, 9]);
+}
+
+/// A named session whose own link comes after its docs, which store their
+/// parent as their main session.
+pub fn a_kept_session_s_own_docs_pass_before_its_link(index: &mut dyn Searchable) {
+    index.reset(HEADER).expect("reset");
+    apply(
+        index,
+        2,
+        [
+            dated(1, Some(1), None, "word").of("n", Some("m")),
+            dated(2, Some(2), Some("m"), "word"),
+        ],
+    );
+    for (order, terms, expected) in in_every_order(&[1]) {
+        let query = keeping(&["n"], order, terms, 1);
+        assert_eq!(pages(index, &query).concat(), expected, "{query:?}");
+    }
+    assert_eq!(found(index, &keeping(&["m"], Order::Oldest, &[], 10)), [2]);
+    apply_links(index, 3, [], [link(3, "n", "m")]);
+    assert_eq!(found(index, &keeping(&["n"], Order::Oldest, &[], 10)), [1]);
+    assert_eq!(
+        found(index, &keeping(&["m"], Order::Oldest, &[], 10)),
+        [1, 2]
+    );
+}
+
+/// A child whose docs store its parent as their main session, with its link
+/// stated after them.
+pub fn a_child_s_docs_wait_for_its_link(index: &mut dyn Searchable) {
+    index.reset(HEADER).expect("reset");
+    apply(
+        index,
+        2,
+        [
+            dated(1, Some(1), None, "word").of("c", Some("p")),
+            dated(2, Some(2), Some("p"), "word"),
+        ],
+    );
+    for (order, terms, expected) in in_every_order(&[2]) {
+        let query = keeping(&["p"], order, terms, 1);
+        assert_eq!(pages(index, &query).concat(), expected, "{query:?}");
+    }
+    assert_eq!(
+        found(index, &excluding(&["p"], Order::Oldest, 10)),
+        [1],
+        "the child is not in the tree yet"
+    );
+    apply_links(index, 3, [], [link(3, "c", "p")]);
+    for (order, terms, expected) in in_every_order(&[1, 2]) {
+        let query = keeping(&["p"], order, terms, 1);
+        assert_eq!(pages(index, &query).concat(), expected, "{query:?}");
+    }
+    assert_eq!(
+        found(index, &excluding(&["p"], Order::Oldest, 10)),
+        [0_u64; 0]
+    );
+}
+
+/// Loads `c0` to `c17`, each `c{i}` with one doc at LSN `i + 1` whose entry
+/// states the link from `c{i}` to `c{i - 1}`. Each doc stores its session's
+/// parent as its main session if `parent_mains`, else its own session.
+fn chain(index: &mut dyn Searchable, parent_mains: bool) {
+    index.reset(HEADER).expect("reset");
+    let name = |i: u64| format!("c{i}");
+    let docs: Vec<Parsed> = (0..=17)
+        .map(|i| {
+            let main = (parent_mains && i > 0).then(|| name(i - 1));
+            dated(i + 1, Some(i64::try_from(i).unwrap()), None, "word")
+                .of(&name(i), main.as_deref())
+        })
+        .collect();
+    let links: Vec<ParsedLink> = (1..=17)
+        .map(|i| link(i + 1, &name(i), &name(i - 1)))
+        .collect();
+    apply_links(index, 18, docs, links);
+}
+
+pub fn cycles_and_long_chains_end_the_walk(index: &mut dyn Searchable) {
+    for parent_mains in [true, false] {
+        chain(index, parent_mains);
+        let within: Vec<u64> = (1..=17).collect();
+        for (order, terms, expected) in in_every_order(&within) {
+            let query = keeping(&["c0"], order, terms, 10);
+            assert_eq!(pages(index, &query).concat(), expected, "{query:?}");
+        }
+        let query = keeping(&["c1"], Order::Oldest, &[], 10);
+        assert_eq!(pages(index, &query).concat(), (2..=18).collect::<Vec<_>>());
+        assert_eq!(
+            pages(index, &excluding(&["c1"], Order::Oldest, 10)).concat(),
+            [1]
+        );
+        assert_eq!(
+            pages(index, &excluding(&["c0"], Order::Oldest, 10)).concat(),
+            [18]
+        );
+    }
+    index.reset(HEADER).expect("reset");
+    apply_links(
+        index,
+        3,
+        [
+            dated(1, Some(1), Some("a"), "word"),
+            dated(2, Some(2), Some("b"), "word"),
+            dated(3, Some(3), Some("d"), "word"),
+        ],
+        [link(1, "a", "b"), link(2, "b", "a")],
+    );
+    for named in ["a", "b"] {
+        let query = keeping(&[named], Order::Oldest, &[], 1);
+        assert_eq!(pages(index, &query).concat(), [1, 2], "{named}");
+        let query = excluding(&[named], Order::Oldest, 1);
+        assert_eq!(pages(index, &query).concat(), [3], "{named}");
     }
 }
 

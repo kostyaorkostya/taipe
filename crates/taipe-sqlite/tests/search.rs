@@ -2,7 +2,7 @@
 //! and against the SQLite index, and requires the same pages from both.
 
 use proptest::prelude::*;
-use taipe_core::index::conformance::{CROWDED, HEADER, Parsed, apply, harness};
+use taipe_core::index::conformance::{CROWDED, HEADER, Parsed, ParsedLink, apply_links, harness};
 use taipe_core::index::{
     DocId, DocKey, HandlePrefix, IndexWrite, Kind, MemoryIndex, SessionHandle, Timestamp,
     VariantArray,
@@ -65,10 +65,22 @@ struct DocSpec {
     key: u8,
 }
 
+/// A parent link an entry states, from one of [`LINKED`] to another, by
+/// their places.
+#[derive(Clone, Debug)]
+struct LinkSpec {
+    child: usize,
+    parent: usize,
+}
+
+/// The sessions links join: each of [`SESSIONS`], and one no doc has.
+const LINKED: [&str; 4] = [SESSIONS[0], SESSIONS[1], SESSIONS[2], "no doc's"];
+
 #[derive(Clone, Debug)]
 enum Op {
-    /// Applies one batch: per entry after the position, its docs.
-    Apply(Vec<Vec<DocSpec>>),
+    /// Applies one batch: per entry after the position, its docs and the
+    /// links it states.
+    Apply(Vec<(Vec<DocSpec>, Vec<LinkSpec>)>),
     /// Rewinds `back` LSNs behind the position.
     Rewind(u64),
 }
@@ -100,9 +112,20 @@ fn doc_spec() -> impl Strategy<Value = DocSpec> {
         })
 }
 
+fn link_spec() -> impl Strategy<Value = LinkSpec> {
+    (0..LINKED.len(), 0..LINKED.len()).prop_map(|(child, parent)| LinkSpec { child, parent })
+}
+
+fn entry() -> impl Strategy<Value = (Vec<DocSpec>, Vec<LinkSpec>)> {
+    (
+        prop::collection::vec(doc_spec(), 0..3),
+        prop::collection::vec(link_spec(), 0..2),
+    )
+}
+
 fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
-        5 => prop::collection::vec(prop::collection::vec(doc_spec(), 0..3), 1..6).prop_map(Op::Apply),
+        5 => prop::collection::vec(entry(), 1..6).prop_map(Op::Apply),
         1 => (0..4u64).prop_map(Op::Rewind),
     ]
 }
@@ -191,11 +214,18 @@ fn run(index: &mut dyn IndexWrite, op: &Op) {
     match op {
         Op::Apply(entries) => {
             let mut docs = Vec::new();
-            for (i, specs) in (1..).zip(entries) {
+            let mut links = Vec::new();
+            for (i, (specs, link_specs)) in (1..).zip(entries) {
                 let lsn = Lsn(position.0 + i);
                 docs.extend((0..).zip(specs).map(|(n, spec)| doc(lsn, n, spec)));
+                links.extend(link_specs.iter().map(|spec| ParsedLink {
+                    lsn,
+                    harness: harness(),
+                    child: LINKED[spec.child].to_owned(),
+                    parent: LINKED[spec.parent].to_owned(),
+                }));
             }
-            apply(index, position.0 + entries.len() as u64, docs);
+            apply_links(index, position.0 + entries.len() as u64, docs, links);
         }
         Op::Rewind(back) => index.rewind(Lsn(position.0.saturating_sub(*back))).unwrap(),
     }

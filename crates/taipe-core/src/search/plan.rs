@@ -12,7 +12,8 @@ use super::{
     TimeKey,
 };
 use crate::index::{
-    Checkpoint, Doc, DocId, HandlePrefix, IndexRead, Kind, Printed, SessionHandle, Timestamp,
+    Checkpoint, Doc, DocId, HandlePrefix, IndexRead, Kind, Printed, SessionHandle, SessionTree,
+    Timestamp,
 };
 use crate::log::{Lsn, StorageError, TopicId};
 
@@ -31,8 +32,10 @@ pub struct Plan<'q> {
     counts: &'q Counts,
     matcher: Matcher,
     order: Order,
-    sessions: HashSet<SessionHandle>,
-    exclude_sessions: HashSet<SessionHandle>,
+    /// The sessions of the trees of the sessions kept, if any is.
+    kept: Option<HashSet<SessionHandle>>,
+    /// The sessions of the trees of the sessions excluded.
+    excluded: HashSet<SessionHandle>,
     kinds: HashSet<Kind>,
     tools: HashSet<&'q str>,
     ad: CursorAd,
@@ -170,6 +173,10 @@ impl<'q> Plan<'q> {
                 (held, Some(cursor.after), cursor.time)
             }
         };
+        let kept = (!sessions.is_empty())
+            .then(|| Self::trees(index, &sessions, at.lsn))
+            .transpose()?;
+        let excluded = Self::trees(index, &exclude_sessions, at.lsn)?;
         let mut terms = query.terms.clone();
         terms.sort_unstable();
         Ok(Self {
@@ -180,8 +187,8 @@ impl<'q> Plan<'q> {
             counts,
             matcher: Matcher::new(&terms, &query.exclude),
             order,
-            sessions,
-            exclude_sessions,
+            kept,
+            excluded,
             kinds: filter.kinds.iter().copied().collect(),
             tools: filter.tools.iter().map(String::as_str).collect(),
             ad,
@@ -226,14 +233,12 @@ impl<'q> Plan<'q> {
         }
     }
 
-    /// Returns the session if the filter admits exactly one.
+    /// Returns the sessions of the trees of the sessions the query keeps, as
+    /// of the page's position, or `None` if it keeps none. No doc of another
+    /// session passes.
     #[must_use]
-    pub fn session(&self) -> Option<SessionHandle> {
-        let mut sessions = self.sessions.iter();
-        match (sessions.next(), sessions.next()) {
-            (Some(&only), None) => Some(only),
-            _ => None,
-        }
+    pub fn kept_sessions(&self) -> Option<&HashSet<SessionHandle>> {
+        self.kept.as_ref()
     }
 
     /// Returns whether `doc` passes every part of the query and the
@@ -363,10 +368,9 @@ impl<'q> Plan<'q> {
         self.time
             .as_ref()
             .is_none_or(|time| doc.ts.is_some_and(|ts| time.contains(&ts)))
-            && (self.sessions.is_empty() || doc.session.is_some_and(|s| self.sessions.contains(&s)))
-            && doc
-                .session
-                .is_none_or(|s| !self.exclude_sessions.contains(&s))
+            && (self.kept.as_ref())
+                .is_none_or(|kept| doc.session.is_some_and(|s| kept.contains(&s)))
+            && doc.session.is_none_or(|s| !self.excluded.contains(&s))
             && (self.kinds.is_empty() || self.kinds.contains(&doc.kind))
             && (self.tools.is_empty() || doc.tool.is_some_and(|tool| self.tools.contains(tool)))
     }
@@ -419,6 +423,19 @@ impl Plan<'_> {
                 })
             })
             .collect()
+    }
+
+    /// Returns the sessions of the trees of `named` as of `upto`.
+    fn trees(
+        index: &dyn IndexRead,
+        named: &HashSet<SessionHandle>,
+        upto: Lsn,
+    ) -> Result<HashSet<SessionHandle>, StorageError> {
+        let mut sessions = HashSet::new();
+        for &session in named {
+            sessions.extend(SessionTree::of(index, session, upto)?.sessions());
+        }
+        Ok(sessions)
     }
 
     /// Opens `sealed` with `seal` under `ad`, and returns the cursor with
