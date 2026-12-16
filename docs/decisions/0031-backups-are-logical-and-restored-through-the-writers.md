@@ -185,3 +185,11 @@ original's by what its lost entries added
 ([ADR 0039](0039-lost-entries-are-read-indexed-and-backed-up-as-lost.md)).
 The determinism above still holds: backing up what a backup restored
 writes the same lost records.
+
+## Update, 2026-12-16
+
+Besides the entries' redaction, a restore or an unarchive takes each
+entry's stored time from the file rather than stamping it again. The
+topic chain covers the stored time, so a restored log still has the
+topic chain of the one backed up
+([ADR 0043](0043-the-append-time-is-kept-with-the-head-and-out-of-backups.md#update-2026-12-16)).
