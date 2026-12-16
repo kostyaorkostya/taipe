@@ -1,0 +1,5 @@
+Duration: 3s
+Command exited with code 0.
+
+Command output:
+taipe-late-output
