@@ -36,7 +36,7 @@ const BATCHING: Batching = Batching {
     in_flight_bytes: 400,
 };
 const TIMEOUT: Duration = Duration::from_secs(30);
-/// The time of day of the restore, a day after [`APPENDED`].
+/// The time of the restore, a day after [`APPENDED`].
 const RESTORED: Timestamp = Timestamp(APPENDED.0 + 86_400_000);
 
 /// The marker of a restore in progress, until it is removed.
@@ -351,16 +351,14 @@ fn a_backup_restored_through_the_roles_and_backed_up_again_is_the_same_bytes() {
         LogWrite::end(restored_logs.get(ids[0]).unwrap()).unwrap(),
         LogWrite::end(logs.get(ids[0]).unwrap()).unwrap()
     );
-    assert_eq!(
-        restored_logs
-            .get(ids[1])
-            .unwrap()
-            .read(Lsn(0), ReadLimit::UNLIMITED)
-            .unwrap(),
-        stored
-    );
-    assert!(stored.iter().all(|entry| entry.stored == APPENDED));
     let restored_log = restored_logs.get(ids[1]).unwrap();
+    let restored_entries = restored_log.read(Lsn(0), ReadLimit::UNLIMITED).unwrap();
+    assert_eq!(restored_entries, stored);
+    assert!(
+        restored_entries
+            .iter()
+            .all(|entry| entry.stored == APPENDED)
+    );
     assert!(
         restored_log
             .streams(None, usize::MAX)
