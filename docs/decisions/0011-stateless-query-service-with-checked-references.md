@@ -114,3 +114,11 @@ A hit and each doc `show` returns carry no subagent handle: the handle is
 gone, and the session handle they carry is that of the doc's own session,
 a subagent's included
 ([ADR 0036](0036-sessions-and-subagents-named-by-derived-handles.md)).
+
+## Update, 2026-12-16
+
+A hit of a search collapsed by session carries the handle of its main
+session in place of its doc's own session
+([spec/search.md](../spec/search.md#hits)), so `sessions` lists main
+sessions, a subagent's docs under its main session. Every other hit, and
+each doc `show` returns, still carries its doc's own session.
