@@ -212,15 +212,19 @@ impl Root {
     /// `relative`, the root itself if empty, skipping symlinks and what is
     /// neither a directory nor a regular file, and calling `visit` with each
     /// directory's path before reading it. A directory under it that cannot
-    /// be read is reported in [`Walk::failed`].
+    /// be read is reported in [`Walk::failed`]. Under a directory deeper than
+    /// [`RootConfig::MAX_DEPTH`] it finds and visits nothing.
     ///
     /// # Errors
     ///
     /// Returns the error of opening or reading the directory at `relative`.
     pub fn walk_under(&self, relative: &Path, visit: &mut dyn FnMut(&Path)) -> io::Result<Walk> {
         let mut walk = Walk::default();
-        let dir = self.open_beneath(relative, Self::DIRECTORY)?;
         let depth = relative.components().count();
+        if depth > RootConfig::MAX_DEPTH {
+            return Ok(walk);
+        }
+        let dir = self.open_beneath(relative, Self::DIRECTORY)?;
         self.walk_dir(dir, relative, depth, visit, &mut walk)?;
         Ok(walk)
     }
@@ -379,6 +383,32 @@ mod tests {
             .unwrap();
         let found: Vec<PathBuf> = walk.found.into_iter().map(|found| found.relative).collect();
         assert_eq!(found, [PathBuf::from(format!("{deepest}s.jsonl"))]);
+    }
+
+    #[test]
+    fn a_walk_under_a_directory_past_the_bound_finds_and_visits_nothing() {
+        let tree = tempfile::TempDir::new().unwrap();
+        let deepest = "d/".repeat(RootConfig::MAX_DEPTH);
+        write(tree.path(), &format!("{deepest}s.jsonl"), "{}\n");
+        write(tree.path(), &format!("{deepest}d/s.jsonl"), "{}\n");
+        let root = root(tree.path());
+        let mut visited = Vec::new();
+        let walk = root
+            .walk_under(Path::new(&deepest), &mut |path| {
+                visited.push(path.to_owned());
+            })
+            .unwrap();
+        let found: Vec<PathBuf> = walk.found.into_iter().map(|found| found.relative).collect();
+        assert_eq!(found, [PathBuf::from(format!("{deepest}s.jsonl"))]);
+        assert_eq!(visited, [PathBuf::from(&deepest)]);
+        let mut visited = Vec::new();
+        let walk = root
+            .walk_under(Path::new(&format!("{deepest}d")), &mut |path| {
+                visited.push(path.to_owned());
+            })
+            .unwrap();
+        assert_eq!(walk.found, []);
+        assert_eq!(visited, Vec::<PathBuf>::new());
     }
 
     #[test]
