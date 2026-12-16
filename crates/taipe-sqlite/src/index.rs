@@ -500,13 +500,14 @@ impl IndexDb {
         })?;
         rows.map(|row| {
             let (session, subagent, meta) = row?;
-            let tool = match (meta.tool, meta.kind, session, meta.call.as_deref()) {
-                (None, Kind::ToolOutput, Some(session), Some(call)) => self
-                    .conn
-                    .first_call(SessionHandle(session), call, Lsn::MAX)?
-                    .and_then(|(_, tool)| tool),
-                (tool, ..) => tool,
-            };
+            let tool = Doc::printed_tool_of(
+                self,
+                meta.tool.as_deref(),
+                meta.kind,
+                session.map(SessionHandle),
+                meta.call.as_deref(),
+                Lsn::MAX,
+            )?;
             Ok(DocMeta {
                 tool,
                 session: session

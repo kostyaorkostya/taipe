@@ -704,11 +704,35 @@ impl Doc {
         index: &I,
         upto: Lsn,
     ) -> Result<Option<String>, StorageError> {
-        match (&self.tool, self.kind, self.session, &self.call) {
+        Self::printed_tool_of(
+            index,
+            self.tool.as_deref(),
+            self.kind,
+            self.session,
+            self.call.as_deref(),
+            upto,
+        )
+    }
+
+    /// Returns what [`Doc::printed_tool`] does for a doc of `kind` and
+    /// `session` that stores `tool` and names `call`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of `index`.
+    pub fn printed_tool_of<I: IndexRead + ?Sized>(
+        index: &I,
+        tool: Option<&str>,
+        kind: Kind,
+        session: Option<SessionHandle>,
+        call: Option<&str>,
+        upto: Lsn,
+    ) -> Result<Option<String>, StorageError> {
+        match (tool, kind, session, call) {
             (None, Kind::ToolOutput, Some(session), Some(call)) => Ok(index
                 .first_call(session, call, upto)?
                 .and_then(|(_, tool)| tool)),
-            (tool, ..) => Ok(tool.clone()),
+            (tool, ..) => Ok(tool.map(str::to_owned)),
         }
     }
 }
