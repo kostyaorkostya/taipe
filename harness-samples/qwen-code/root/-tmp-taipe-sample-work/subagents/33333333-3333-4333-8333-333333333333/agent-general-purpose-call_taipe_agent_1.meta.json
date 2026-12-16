@@ -1,0 +1,29 @@
+{
+  "agentId": "general-purpose-call_taipe_agent_1",
+  "agentType": "general-purpose",
+  "description": "Run echo",
+  "parentSessionId": "33333333-3333-4333-8333-333333333333",
+  "toolUseId": "call_taipe_agent_1",
+  "parentAgentId": null,
+  "createdAt": "2026-12-16T12:50:06.438Z",
+  "status": "completed",
+  "isBackgrounded": false,
+  "lastUpdatedAt": "2026-12-16T12:50:06.586Z",
+  "resolvedApprovalMode": "yolo",
+  "persistedCliFlags": {
+    "approvalMode": "yolo",
+    "bare": false,
+    "safeMode": false,
+    "sandbox": null,
+    "screenReader": false,
+    "model": "taipe-fake-model",
+    "authType": "openai",
+    "baseUrl": "http://127.0.0.1:42983/v1",
+    "maxSessionTurns": -1,
+    "maxToolCalls": -1,
+    "maxSubagentDepth": 5
+  },
+  "subagentName": "general-purpose",
+  "resumeCount": 0,
+  "depth": 0
+}
