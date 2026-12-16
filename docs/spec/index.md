@@ -48,9 +48,8 @@ A doc is one part of a conversation, parsed from one entry. `Doc` in
   own: a subagent's docs carry the subagent's session.
 - `main` is the session handle of the doc's stored main session: the
   main session its entry states, or its own session when the entry states
-  none. It is the top of the doc's tree of sessions only where the entry
-  states it: a doc's own session stored so may itself have a parent link.
-  It is set when the doc is applied, whatever parent links the index holds
+  none. It need not be the top of the doc's tree: a parent link, stated
+  before or after the doc, can put it under another session. It is set when the doc is applied, whatever parent links the index holds
   then or later. A doc without a session has no stored main session, even
   when its entry states one.
 - `ts` is when the event happened, in Unix milliseconds, when the record

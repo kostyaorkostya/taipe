@@ -82,6 +82,7 @@ rest, so docs still never change
 
 ## Update, 2026-12-16
 
-The index derives session handles alone from the topic's id: the subagent
-handle is gone, and a subagent is a session of its own
+Session handles are now the only handles the index derives over the
+topic's id: the subagent handle is gone, and a subagent is a session of
+its own
 ([ADR 0036](0036-sessions-and-subagents-named-by-derived-handles.md)).

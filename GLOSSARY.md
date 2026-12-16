@@ -219,7 +219,7 @@ _Avoid_: session id (the id the parser gives it)
 
 **Parent link**:
 What says that one session was started within another, its parent. The
-index keeps the first one stated for each session that names another
+index keeps, for each session, the first one stated that names another
 session as its parent.
 _Avoid_: edge
 
@@ -229,8 +229,9 @@ A session started within another session: one that has a parent link.
 **Main session**:
 The session at the top of a tree of sessions joined by parent links. A
 doc that has a session stores as its main session the one its entry
-states, or its own session when the entry states none; a later parent
-link can put that session under another.
+states, or its own session when the entry states none. It need not be
+the top of the doc's tree: a parent link, stated before or after the
+doc, can put it under another session.
 _Avoid_: root session, top session
 
 **Position**:

@@ -924,7 +924,8 @@ reading them and writing nothing
   entry states for it whose child and parent are different sessions, and
   no other ([index.md](index.md#parent-links)). A link the index holds at
   an entry the verifier does not parse is not checked, and a child counts
-  as linked earlier by whatever link the index holds for it.
+  as linked earlier by any link the index holds for it at an earlier LSN,
+  whether or not the verifier checked that link.
 - Once its check of an index reaches the index's position without a
   checkpoint ending it, the verifier reads the session rows that no doc
   names, and reports those it reads again in a second read.
