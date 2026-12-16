@@ -63,7 +63,8 @@ A doc is one part of a conversation, parsed from one entry. `Doc` in
 - A session id, wherever a parser gives one, a tool or a call id longer
   than 128 bytes (`MAX_ID_BYTES`) is cut at a character boundary, for
   every harness alike, so that a doc's ids, and the tool an answer
-  carries, stay small whatever a record claims. Handles are derived from the ids as cut.
+  carries, stay small whatever a record claims. Handles are derived from
+  the ids as cut.
 
 ### Session handles
 
@@ -262,7 +263,7 @@ parser assumes as little as it can
 
 - It anchors on the documented API format inside each record, not on the
   agent's own wrapper around it. From the wrapper it reads only the
-  record id, session, subagent and time, when present.
+  record id, the ids its session is made of, and time, when present.
 - It yields one doc per content block. A known block's text is the strings
   of the fields the API documents for it; fields an agent adds stay out.
   Any other block's text is all its strings but its `type`. The kind comes

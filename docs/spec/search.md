@@ -106,8 +106,8 @@ included.
 - The server prints a handle in lowercase hex: the shortest start that no
   other session handle the index holds in that read begins with,
   whatever the page's position, never under 8 digits nor over the
-  handle's 32. It is computed in the read that fetches the doc or session it is printed for, so a
-  handle may print longer later than earlier.
+  handle's 32. It is computed in the read that fetches the doc or session
+  it is printed for, so a handle may print longer later than earlier.
 - A search names a session by the start of its handle, in the form the
   proto's `SearchRequest.sessions` states; any other value is refused as
   invalid.
@@ -464,7 +464,8 @@ What it promises beyond the help text:
     then, each after ` · `, its session's printed handle and its time in
     UTC to the minute (`2026-11-29 09:00Z`); then ` (cut)` for a doc of a
     line's two ends, which lacks its middle, and under `show`
-    ` (redacted)` for a doc of a redacted entry. Under `session` the header has no session.
+    ` (redacted)` for a doc of a redacted entry. Under `session` the
+    header has no session.
   - The text: a hit's snippet with each match between `[[` and `]]`, or
     under `show` the part of the doc's text the answer holds. A text that
     starts after its doc's start begins with `…`, and one that ends before
