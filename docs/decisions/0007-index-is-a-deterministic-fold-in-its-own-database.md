@@ -66,3 +66,16 @@ cannot be read back is a lost entry, and the indexer puts a placeholder
 doc in its place. The same log therefore indexes differently where a
 dictionary is damaged than where it is not
 ([ADR 0039](0039-lost-entries-are-read-indexed-and-backed-up-as-lost.md)).
+
+## Update, 2026-12-16
+
+A tool output takes the tool of the first stored tool call of its own
+session with the same call, not of one across the index: call ids are
+not unique across sessions, and a harness without call ids names calls
+by their position within a session. An output stored without a tool is
+printed with that call's tool once the index holds the call, for a hit
+among the docs up to its page's position, for a shown doc from the index
+as read. The fold stores what it already knows and a read joins the
+rest, so docs still never change
+([spec/index.md](../spec/index.md#docs),
+[spec/search.md](../spec/search.md#hits)).
