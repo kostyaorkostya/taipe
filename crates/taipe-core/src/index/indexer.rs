@@ -199,7 +199,9 @@ mod tests {
 
     use super::*;
     use crate::index::conformance::Words;
-    use crate::index::{Doc, DocId, IndexRead, Kind, MAX_ID_BYTES, MemoryIndex, Skips};
+    use crate::index::{
+        Doc, DocId, IndexRead, Kind, Link, MAX_ID_BYTES, MemoryIndex, SessionHandle, Skips,
+    };
     use crate::log::conformance::{losing, push, stream};
     use crate::log::{Harness, MemoryLog, TopicId, TrainError, Trainable, Trained};
 
@@ -399,13 +401,24 @@ mod tests {
     fn ids_are_cut_at_a_character_boundary() {
         let long = format!("{}é{}", "a".repeat(MAX_ID_BYTES - 1), "b".repeat(10));
         let line = format!("k1 call {long} {long} text");
-        let index = built(&indexer(1, 1), &log_of(&[&line]));
+        let parent = "p".repeat(MAX_ID_BYTES + 10);
+        let links = format!("link {long}>{parent}");
+        let index = built(&indexer(1, 1), &log_of(&[&line, &links]));
         let [doc] = &docs(&index)[..] else {
             panic!("one doc");
         };
         let cut = "a".repeat(MAX_ID_BYTES - 1);
         assert_eq!(doc.call.as_deref(), Some(cut.as_str()));
         assert_eq!(doc.tool.as_deref(), Some(cut.as_str()));
+        let handle = |id: &str| SessionHandle::derive(TOPIC, &words(), id);
+        assert_eq!(
+            index.link(handle(&cut)).unwrap(),
+            Some(Link {
+                child: handle(&cut),
+                parent: handle(&parent[..MAX_ID_BYTES]),
+                lsn: Lsn(2),
+            })
+        );
     }
 
     #[test]
