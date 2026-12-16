@@ -914,9 +914,10 @@ reading them and writing nothing
   own or that of the first tool call of its session with its call held
   before it, and one without a session has only its own. The index's
   full-text rows are not checked.
-- The verifier derives the handles of a doc's session and main session
-  from the log's topic, not from the index's header, and the index's rows
-  for them must hold that doc's harness and ids ([index.md](index.md)).
+- The verifier derives the handles of a doc's session and stored main
+  session from the log's topic, not from the index's header, and the
+  index's rows for them must hold that doc's harness and ids
+  ([index.md](index.md)).
 - For each entry it compares the parent links the parse states with those
   the index holds at the entry's LSN: the index holds there, for each
   child without a link at an earlier LSN, the first link the entry states

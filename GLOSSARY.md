@@ -227,8 +227,9 @@ A session started within another session: one that has a parent link.
 
 **Main session**:
 The session at the top of a tree of sessions joined by parent links. A
-doc stores the main session its entry states, or its own session when
-the entry states none.
+doc that has a session stores as its main session the one its entry
+states, or its own session when the entry states none; a later parent
+link can put that session under another.
 _Avoid_: root session, top session
 
 **Position**:
