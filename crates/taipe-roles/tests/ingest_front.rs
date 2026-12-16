@@ -154,9 +154,19 @@ async fn acl_server(registry: &MemoryRegistry) -> Client<Acl> {
 }
 
 async fn acl_server_with(registry: &MemoryRegistry, caps: acl::Caps) -> Client<Acl> {
+    acl_server_on(registry, caps, jiff::Timestamp::now(), SystemClock).await
+}
+
+/// Starts an ingest ACL server on a thread of its own, reading `registry`,
+/// admitting hellos newer than `started` and telling the time by `clock`.
+async fn acl_server_on(
+    registry: &MemoryRegistry,
+    caps: acl::Caps,
+    started: jiff::Timestamp,
+    clock: impl taipe_core::clock::Clock + Send + 'static,
+) -> Client<Acl> {
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
     let mut reader = registry.reader();
-    let started = jiff::Timestamp::now();
     thread::spawn(move || {
         let config = acl::Config {
             capabilities: vec![Capability::Write],
@@ -171,7 +181,7 @@ async fn acl_server_with(registry: &MemoryRegistry, caps: acl::Caps) -> Client<A
             support::vouchers(),
             caps,
             started,
-            &taipe_core::clock::SystemClock,
+            &clock,
         )
         .serve(&mut theirs, INCARNATION, MAX_FRAME)
         .unwrap();
@@ -182,6 +192,20 @@ async fn acl_server_with(registry: &MemoryRegistry, caps: acl::Caps) -> Client<A
         .unwrap();
     compio::runtime::spawn(driver).detach();
     client
+}
+
+/// A clock whose time of day stands still at its timestamp, on the system's
+/// monotonic timeline.
+struct FixedWall(jiff::Timestamp);
+
+impl taipe_core::clock::Clock for FixedWall {
+    fn now(&self) -> taipe_core::clock::Instant {
+        SystemClock.now()
+    }
+
+    fn wall(&self) -> jiff::Timestamp {
+        self.0
+    }
 }
 
 type Served<L = MemoryLogs> = thread::JoinHandle<L>;
@@ -1878,8 +1902,10 @@ fn shorter_key(hello: &[u8]) -> ([u8; 32], usize) {
 
 #[compio::test]
 async fn a_hello_that_no_key_of_a_shorter_length_decrypts_is_answered_at_its_own() {
-    let acl = acl_server(&registry()).await;
-    let (mut handshake, hello) = writer_hello(Seeded(AtomicU64::new(0)));
+    let wall = jiff::Timestamp::constant(1_800_000_000, 0);
+    let started = wall - jiff::SignedDuration::from_secs(1);
+    let acl = acl_server_on(&registry(), caps(&CONFIG), started, FixedWall(wall)).await;
+    let (mut handshake, hello) = writer_hello_at(wall, Seeded(AtomicU64::new(0)));
     let (decoy, shorter) = shorter_key(&hello);
     let held = Held::start(vec![decoy, [SERVER; 32]]).await;
     let keys = vec![
@@ -2025,15 +2051,21 @@ async fn a_connection_reset_during_its_handshake_gives_up_its_handshake() {
     }
 }
 
-/// Starts a client of `WRITER` drawing from `random`, and returns it with
-/// its hello.
-fn writer_hello(
+/// Starts a client of `WRITER`, and returns it with its hello.
+fn writer_hello() -> (ClientHandshake<wire::Limits>, Vec<u8>) {
+    writer_hello_at(jiff::Timestamp::now(), taipe_wire::OsRandom)
+}
+
+/// Starts a client of `WRITER` at `now` drawing from `random`, and returns
+/// it with its hello.
+fn writer_hello_at(
+    now: jiff::Timestamp,
     random: impl taipe_wire::Random + Send + Sync + 'static,
 ) -> (ClientHandshake<wire::Limits>, Vec<u8>) {
     ClientHandshake::<wire::Limits>::start(
         &[private_of(WRITER); 32],
         &public(SERVER),
-        jiff::Timestamp::now(),
+        now,
         std::sync::Arc::new(random),
     )
     .unwrap()
@@ -2068,16 +2100,16 @@ async fn hellos_whose_connections_left_while_they_waited_cost_the_key_holder_not
         front_holding(CONFIG, vec![public(SERVER)], held.client.clone(), acl).await;
     let arrivals = listen(&front);
     let mut first = arrivals.arrive(1);
-    write(&mut first, &writer_hello(taipe_wire::OsRandom).1).await;
+    write(&mut first, &writer_hello().1).await;
     held.asked().await;
     drop(first);
     for _ in 0..5 {
         let mut abandoned = arrivals.arrive(1);
-        write(&mut abandoned, &writer_hello(taipe_wire::OsRandom).1).await;
+        write(&mut abandoned, &writer_hello().1).await;
         compio::time::sleep(Duration::from_millis(20)).await;
         drop(abandoned);
     }
-    let (mut handshake, hello) = writer_hello(taipe_wire::OsRandom);
+    let (mut handshake, hello) = writer_hello();
     let mut live = arrivals.arrive(1);
     write(&mut live, &hello).await;
     compio::time::sleep(Duration::from_millis(100)).await;
@@ -2108,7 +2140,7 @@ async fn a_byte_after_a_hello_while_its_ticket_is_admitted_leaves_it_unanswered(
     };
     let (front, _running) = front_holding(config, vec![public(SERVER)], key_holder, acl).await;
     let mut stream = listen(&front).arrive(1);
-    write(&mut stream, &writer_hello(taipe_wire::OsRandom).1).await;
+    write(&mut stream, &writer_hello().1).await;
     held.asked().await;
     write(&mut stream, b"x").await;
     compio::time::sleep(Duration::from_millis(200)).await;
@@ -2214,7 +2246,7 @@ async fn a_hello_left_unanswered_for_a_byte_after_it_still_fences() {
     let arrivals = listen(&front);
     let (mut older, older_admitted) = join(connect(&arrivals, WRITER), held.answered()).await;
     let mut newer = arrivals.arrive(1);
-    write(&mut newer, &writer_hello(taipe_wire::OsRandom).1).await;
+    write(&mut newer, &writer_hello().1).await;
     let newer_admitted = held.asked().await;
     write(&mut newer, b"x").await;
     compio::time::sleep(Duration::from_millis(200)).await;
