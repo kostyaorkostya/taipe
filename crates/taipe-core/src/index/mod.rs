@@ -884,7 +884,7 @@ mod tests {
     use bytes::Bytes;
     use proptest::prelude::*;
 
-    use super::{Bump, DocId, DocKey, DocRef, KeyRef, Kind, Parser, Parsers};
+    use super::{Bump, DocId, DocKey, DocRef, KeyRef, Kind, Parser, Parsers, Timestamp};
     use crate::log::{Digest, Entry, IdentityId, Kept, Lsn, StreamId, TopicId};
 
     fn text_of(bytes: &[u8]) -> String {
@@ -941,6 +941,7 @@ mod tests {
             redacted: false,
             stored_digest: Digest::EMPTY_CHAIN,
             topic_chain: Digest::EMPTY_CHAIN,
+            stored: Timestamp(0),
         }
     }
 

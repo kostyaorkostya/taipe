@@ -51,8 +51,9 @@ pub trait LogWrite {
     /// Stores `commit` in one transaction if the log ends at
     /// [`Commit::after`](backend::Commit::after) and each of its streams is at
     /// the head [`Commit::streams`](backend::Commit::streams) names, setting
-    /// the append time of each stream it stores into to `at`. Otherwise
-    /// stores nothing and returns where the log ends.
+    /// the append time of each stream it stores into to `at`. Each entry
+    /// keeps the stored time the commit laid it out with. Otherwise stores
+    /// nothing and returns where the log ends.
     fn store(&mut self, commit: &backend::Commit, at: Timestamp) -> Result<Stored, StorageError>;
 
     /// Records that the log's writer stopped at the log's end for
@@ -113,7 +114,7 @@ pub trait LogWrite {
                 return Ok((Appended::Conflict(head), Added::default()));
             }
         };
-        let commit = verified.commit(stream, head, end);
+        let commit = verified.commit(stream, head, end, at);
         let (_, stored_bytes) = self.store(&commit, at)?.committed(end)?;
         Ok((
             Appended::Committed(verified.end(base)),
@@ -122,8 +123,8 @@ pub trait LogWrite {
     }
 
     /// Stores `entries`, the next of a section after `after`, as the section
-    /// holds them, at `at`: each keeps its redaction and is not redacted
-    /// again.
+    /// holds them, at `at`: each keeps its redaction and its stored time,
+    /// and is not redacted again.
     ///
     /// # Errors
     ///
@@ -699,6 +700,9 @@ pub struct Entry {
     /// The topic chain up to and including this entry: every entry's
     /// [`Leaf`] linked in LSN order from the empty chain.
     pub topic_chain: Digest,
+    /// The time the append that stored the entry was given, which a restore
+    /// keeps.
+    pub stored: Timestamp,
 }
 
 impl Entry {

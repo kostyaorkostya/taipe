@@ -26,6 +26,8 @@ use taipe_wire::backup::BackupAnswer;
 const SERVER_KEY: [u8; 32] = [3; 32];
 #[path = "backup_server/direct.rs"]
 mod direct;
+#[path = "wall/mod.rs"]
+pub mod wall;
 
 use direct::Direct;
 
@@ -34,6 +36,8 @@ const BATCHING: Batching = Batching {
     in_flight_bytes: 400,
 };
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// The time of day of the restore, a day after [`APPENDED`].
+const RESTORED: Timestamp = Timestamp(APPENDED.0 + 86_400_000);
 
 /// The marker of a restore in progress, until it is removed.
 struct Marker(bool);
@@ -195,7 +199,8 @@ fn restore(file: &[u8]) -> (MemoryRegistry, MemoryLogs) {
         .unwrap()
         .restoring();
     let mut marker = Marker(true);
-    let mut service = worker.serving_restore(&mut marker, &taipe_core::clock::SystemClock);
+    let wall = wall::Wall::at(RESTORED);
+    let mut service = worker.serving_restore(&mut marker, &wall);
     let mut channel = Direct::new(&mut service);
     let mut in_flight = InFlight::new(BATCHING);
     let none = MemoryLogs::default();
@@ -353,6 +358,15 @@ fn a_backup_restored_through_the_roles_and_backed_up_again_is_the_same_bytes() {
             .read(Lsn(0), ReadLimit::UNLIMITED)
             .unwrap(),
         stored
+    );
+    assert!(stored.iter().all(|entry| entry.stored == APPENDED));
+    let restored_log = restored_logs.get(ids[1]).unwrap();
+    assert!(
+        restored_log
+            .streams(None, usize::MAX)
+            .unwrap()
+            .iter()
+            .all(|(_, at)| *at == RESTORED)
     );
     assert!(restored_logs.get(ids[2]).is_none());
     written_after(&mut restored, &mut restored_logs, ids[1], unarchived);

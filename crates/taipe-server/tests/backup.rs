@@ -160,7 +160,7 @@ async fn two_backups_of_unchanged_storage_are_the_same_bytes() {
 }
 
 #[test]
-fn the_same_entries_appended_at_other_times_back_up_to_the_same_bytes() {
+fn the_same_entries_appended_at_other_times_back_up_to_other_bytes() {
     let lines: Vec<log::Line> = (0..30)
         .map(|n| log::Line::Whole(format!("{{\"n\":{n}}}\n").into()))
         .collect();
@@ -182,7 +182,7 @@ fn the_same_entries_appended_at_other_times_back_up_to_the_same_bytes() {
         succeeded(&ran(admin(dir.path()).arg("backup").arg(&file)));
         fs::read(file).unwrap()
     });
-    assert_eq!(backups[0], backups[1]);
+    assert_ne!(backups[0], backups[1]);
 }
 
 #[compio::test]

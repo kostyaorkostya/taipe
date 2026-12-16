@@ -10,7 +10,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
-use taipe_core::index::{Bump, DocKey, Kind};
+use taipe_core::index::{Bump, DocKey, Kind, Timestamp};
 use taipe_core::log::{Digest, Entry, IdentityId, Kept, Lsn, StreamId, TopicId};
 
 const CEILING: usize = 1 << 20;
@@ -83,6 +83,7 @@ fn every_line_parses_within_limits() {
                 redacted: false,
                 stored_digest: Digest::EMPTY_CHAIN,
                 topic_chain: Digest::EMPTY_CHAIN,
+                stored: Timestamp(0),
             };
             stubs += u64::from(entry.kept.is_stub());
             let arena = Bump::new();

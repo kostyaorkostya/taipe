@@ -1,5 +1,6 @@
 //! Conversions between the records of a file and the core types they hold.
 
+use taipe_core::index::Timestamp;
 use taipe_core::log::section::{self, Section};
 use taipe_core::log::{Harness, IdentityId, Kept, StreamId};
 use taipe_core::registry::Audited;
@@ -45,7 +46,7 @@ impl Convert for section::Entry {
             digest: self.digest.into_wire(),
             kept: Some(kept),
             redacted: self.redacted,
-            stored_ms: 0,
+            stored_ms: self.stored.0,
         }
     }
 
@@ -73,6 +74,7 @@ impl Convert for section::Entry {
             digest: Wire::from_wire(entry.digest)?,
             kept,
             redacted: entry.redacted,
+            stored: Timestamp(entry.stored_ms),
         })
     }
 }

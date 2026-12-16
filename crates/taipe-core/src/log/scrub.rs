@@ -262,6 +262,7 @@ mod tests {
     use bytes::Bytes;
 
     use super::*;
+    use crate::index::Timestamp;
     use crate::log::stub::Stub;
     use crate::log::{Harness, IdentityId, Lsn, TopicId};
 
@@ -291,6 +292,7 @@ mod tests {
                     redacted: false,
                     stored_digest: digest,
                     topic_chain: Digest::EMPTY_CHAIN,
+                    stored: Timestamp(0),
                 };
                 topic_chain = topic_chain.link_leaf(entry.leaf().digest());
                 entry.topic_chain = topic_chain;

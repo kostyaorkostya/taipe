@@ -2,7 +2,7 @@
 
 use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
-use taipe_core::index::{Bump, Parsers};
+use taipe_core::index::{Bump, Parsers, Timestamp};
 use taipe_core::log::{Digest, Entry, IdentityId, Kept, Lsn, StreamId};
 
 fn check(parsers: &Parsers, kept: Kept, limit: usize) {
@@ -19,6 +19,7 @@ fn check(parsers: &Parsers, kept: Kept, limit: usize) {
         redacted: false,
         stored_digest: Digest::EMPTY_CHAIN,
         topic_chain: Digest::EMPTY_CHAIN,
+        stored: Timestamp(0),
     };
     let arena = Bump::new();
     let mut docs = Vec::new();

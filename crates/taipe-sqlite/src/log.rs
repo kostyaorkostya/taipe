@@ -443,12 +443,12 @@ impl<'c> Writer<'c> {
         let mut harnesses = HashMap::new();
         let mut insert = self.tx.prepare_cached(
             "INSERT INTO entries
-                 (lsn, stream, generation, seq, offset, harness, digest, codec, dictionary,
-                  bytes, suffix_len, redacted_len, chaining_values, len, stored_digest,
-                  topic_chain)
-             VALUES (:lsn, :stream, :generation, :seq, :offset, :harness, :digest, :codec,
-                     :dictionary, :bytes, :suffix_len, :redacted_len, :chaining_values, :len,
-                     :stored_digest, :topic_chain)",
+                 (lsn, stream, generation, seq, offset, harness, stored, digest, codec,
+                  dictionary, bytes, suffix_len, redacted_len, chaining_values, len,
+                  stored_digest, topic_chain)
+             VALUES (:lsn, :stream, :generation, :seq, :offset, :harness, :stored, :digest,
+                     :codec, :dictionary, :bytes, :suffix_len, :redacted_len, :chaining_values,
+                     :len, :stored_digest, :topic_chain)",
         )?;
         let mut trainable = 0;
         let mut stored_bytes = 0;
@@ -479,6 +479,7 @@ impl<'c> Writer<'c> {
                 ":seq": leaf.seq,
                 ":offset": leaf.offset,
                 ":harness": harness,
+                ":stored": leaf.stored.0,
                 ":digest": leaf.digest.as_bytes(),
                 ":codec": codec,
                 ":dictionary": codec.and_then(Codec::dictionary),

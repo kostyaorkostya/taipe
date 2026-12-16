@@ -144,6 +144,7 @@ fn entries_survive_a_round_trip() {
             redacted: true,
             stored_digest: Digest::of(b"kept"),
             topic_chain: Digest::of(b"chain"),
+            stored: Timestamp(0),
         };
         assert_eq!(round_trip(&entry), entry);
     }

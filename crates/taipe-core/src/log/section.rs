@@ -8,10 +8,11 @@ use super::backend::Commit;
 use super::rules::VerifiedLine;
 use super::stub::{self, ProofError};
 use super::{Digest, End, Harness, Head, Kept, Stopped, StorageError, StreamId, TopicId};
+use crate::index::Timestamp;
 
 /// An entry as a backup holds it: its LSN, seq, offset, `stored_digest` and
-/// topic chain follow from its place in its section and the bytes it keeps,
-/// or, for a lost entry, the `stored_digest` it holds.
+/// topic chain follow from its place in its section, the bytes it keeps and
+/// its stored time, or, for a lost entry, the `stored_digest` it holds.
 #[derive(Clone, PartialEq, Eq, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Entry {
@@ -22,6 +23,7 @@ pub struct Entry {
     pub digest: Digest,
     pub kept: Kept,
     pub redacted: bool,
+    pub stored: Timestamp,
 }
 
 impl Entry {
@@ -55,6 +57,7 @@ impl From<super::Entry> for Entry {
             digest: entry.digest,
             kept: entry.kept,
             redacted: entry.redacted,
+            stored: entry.stored,
         }
     }
 }
@@ -188,8 +191,14 @@ impl Fold {
             kept: entry.kept.clone(),
             redacted: entry.redacted,
         };
-        self.commit
-            .push(&entry.stream, at, entry.generation, &entry.harness, line);
+        self.commit.push(
+            &entry.stream,
+            at,
+            entry.generation,
+            &entry.harness,
+            line,
+            entry.stored,
+        );
         let now = self.commit.head(&entry.stream);
         if let Some(held) = self.heads.get_mut(&entry.stream) {
             *held = now;
@@ -210,6 +219,7 @@ impl Fold {
 #[cfg(test)]
 mod tests {
     use super::{Fold, RestoreError};
+    use crate::index::Timestamp;
     use crate::log::Kept;
     use crate::log::conformance::{section_of, source};
     use crate::log::{End, Head, LogRead, LogWrite, Lsn};
@@ -236,6 +246,19 @@ mod tests {
         let source = source();
         let mut section = section_of(&source);
         section[1].redacted = !section[1].redacted;
+        let mut fold = Fold::new(start(&source));
+        for entry in section {
+            fold.check(&entry).unwrap();
+        }
+        assert_eq!(fold.end().lsn, LogWrite::end(&source).unwrap().lsn);
+        assert_ne!(fold.end(), LogWrite::end(&source).unwrap());
+    }
+
+    #[test]
+    fn a_section_with_an_entry_s_stored_time_changed_checks_to_another_end() {
+        let source = source();
+        let mut section = section_of(&source);
+        section[1].stored = Timestamp(section[1].stored.0 + 1);
         let mut fold = Fold::new(start(&source));
         for entry in section {
             fold.check(&entry).unwrap();

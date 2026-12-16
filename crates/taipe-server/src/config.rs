@@ -746,6 +746,7 @@ mod tests {
             digest: log::Digest::of(&line),
             kept: log::Kept::Whole(line),
             redacted: true,
+            stored: taipe_core::index::Timestamp(i64::MIN),
         }
     }
 

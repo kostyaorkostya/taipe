@@ -10,7 +10,7 @@ use std::hint::black_box;
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
-use taipe_core::index::Bump;
+use taipe_core::index::{Bump, Timestamp};
 use taipe_core::log::{Digest, Entry, IdentityId, Kept, Lsn, StreamId};
 
 #[global_allocator]
@@ -64,6 +64,7 @@ fn entries(dirs: &str) -> Vec<Entry> {
                 redacted: false,
                 stored_digest: Digest::EMPTY_CHAIN,
                 topic_chain: Digest::EMPTY_CHAIN,
+                stored: Timestamp(0),
             });
         }
     }

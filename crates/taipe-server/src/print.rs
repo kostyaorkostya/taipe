@@ -101,6 +101,7 @@ impl PrintArgs {
             digest,
             kept,
             redacted,
+            stored,
         } = entry;
         let mut json = Map::new();
         json.insert("identity".into(), hex::encode(identity.0).into());
@@ -132,6 +133,11 @@ impl PrintArgs {
             }
         }
         json.insert("redacted".into(), redacted.into());
+        let at = jiff::Timestamp::from_millisecond(stored.0)
+            .ok()
+            .map(|at| at.to_string());
+        json.insert("stored".into(), at.into());
+        json.insert("stored_ms".into(), stored.0.into());
         json.into()
     }
 }

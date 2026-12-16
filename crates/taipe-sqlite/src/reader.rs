@@ -357,6 +357,13 @@ mod tests {
     }
 
     #[test]
+    fn scrub_finds_an_entry_whose_stored_time_changed() {
+        let report = report_after("UPDATE entries SET stored = stored + 1 WHERE lsn = 2");
+        assert_eq!(report.problems, []);
+        assert_eq!(report.topic_problems, [TopicProblem::Chain { lsn: Lsn(2) }]);
+    }
+
+    #[test]
     fn scrub_finds_a_deleted_lsn_in_the_topic_chain() {
         let report = report_after("DELETE FROM entries WHERE lsn = 2");
         assert_eq!(

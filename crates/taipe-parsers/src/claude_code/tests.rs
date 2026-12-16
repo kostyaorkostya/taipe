@@ -25,6 +25,7 @@ fn entry(kept: Kept) -> Entry {
         redacted: false,
         stored_digest: Digest::EMPTY_CHAIN,
         topic_chain: Digest::EMPTY_CHAIN,
+        stored: Timestamp(0),
     }
 }
 

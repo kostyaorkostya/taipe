@@ -314,9 +314,9 @@ const NARROW: Batching = Batching {
     in_flight_bytes: 8 * KIB,
 };
 
-/// Returns how many entries of 300 bytes a call of [`NARROW`] holds.
+/// Returns how many entries of 294 bytes a call of [`NARROW`] holds.
 fn per_call() -> usize {
-    let (records, section) = section(TOPIC, 40, 300);
+    let (records, section) = section(TOPIC, 40, 294);
     let wide = Batching {
         in_flight_bytes: 1 << 30,
         ..NARROW
@@ -330,7 +330,7 @@ fn per_call() -> usize {
 /// Returns a run of four full calls and a last of one entry, whose first two
 /// fill `in_flight_bytes`, so that the third waits for room.
 fn filled(now: Instant) -> Run {
-    let (records, section) = section(TOPIC, 4 * per_call() + 1, 300);
+    let (records, section) = section(TOPIC, 4 * per_call() + 1, 294);
     Run::new(NARROW, records, section, now)
 }
 

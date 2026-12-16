@@ -61,6 +61,8 @@ macro_rules! log_conformance {
             read_stream_selects_generation_and_seqs,
             identities_never_share_a_stream,
             an_append_sets_its_stream_s_append_time,
+            an_appended_entry_reads_back_with_the_time_its_store_was_given,
+            an_entry_stored_at_another_time_has_another_topic_chain_from_it_on,
             a_next_generation_sets_the_append_time_once_it_stores_a_line,
             an_append_that_stores_nothing_leaves_the_append_time,
             the_newest_of_an_identity_s_streams_is_its_last_append,
@@ -89,6 +91,7 @@ macro_rules! log_conformance {
             a_section_restored_into_an_empty_log_reads_back_entry_for_entry,
             a_restore_in_several_batches_equals_one_in_one,
             a_restore_sets_the_append_time_of_the_streams_it_stores,
+            a_restored_entry_keeps_the_stored_time_its_record_holds,
             a_restored_lost_entry_keeps_its_place_and_both_chains,
             a_lost_entry_that_skips_a_generation_is_not_restored,
             a_generation_that_skips_is_not_restored,
@@ -361,6 +364,7 @@ pub fn first_append_creates_stream(log: &mut dyn Log) {
                 redacted: false,
                 stored_digest: Digest::of(line.as_bytes()),
                 topic_chain: entry.topic_chain,
+                stored: APPENDED,
             }
         );
         offset += line.len() as u64;
@@ -774,6 +778,44 @@ pub fn an_append_sets_its_stream_s_append_time(log: &mut dyn Log) {
     assert_eq!(streams_of(log), [(a, Timestamp(5)), (b, Timestamp(20))]);
 }
 
+pub fn an_appended_entry_reads_back_with_the_time_its_store_was_given(log: &mut dyn Log) {
+    let (a, b) = (stream(1, "a"), stream(1, "b"));
+    let head = push_at(log, &a, "test", A, Timestamp(10));
+    push_at(log, &b, "test", B, Timestamp(-20));
+    let appended = append_at(log, &a, after(head, B), Timestamp(5));
+    assert!(matches!(appended, Appended::Committed(_)), "{appended:?}");
+
+    let stored: Vec<(StreamId, Timestamp)> = all(log)
+        .into_iter()
+        .map(|entry| (entry.stream, entry.stored))
+        .collect();
+    let expected: Vec<(StreamId, Timestamp)> = [(&a, A, 10), (&b, B, -20), (&a, B, 5)]
+        .into_iter()
+        .flat_map(|(stream, lines, at)| lines.iter().map(move |_| (stream.clone(), Timestamp(at))))
+        .collect();
+    assert_eq!(stored, expected);
+}
+
+pub fn an_entry_stored_at_another_time_has_another_topic_chain_from_it_on(log: &mut dyn Log) {
+    let s = stream(1, "a");
+    let mut other = MemoryLog::new(log.topic());
+    let head = push_at(log, &s, "test", A, Timestamp(10));
+    assert_eq!(push_at(&mut other, &s, "test", A, Timestamp(10)), head);
+    let ours = push_at(log, &s, "test", B, Timestamp(20));
+    let theirs = push_at(&mut other, &s, "test", B, Timestamp(30));
+    assert_eq!(ours, theirs);
+
+    let (ours, theirs) = (all(log), all(&other));
+    assert_eq!(ours.len(), A.len() + B.len());
+    for (n, (ours, theirs)) in ours.iter().zip(&theirs).enumerate() {
+        if n < A.len() {
+            assert_eq!(ours.topic_chain, theirs.topic_chain, "at {:?}", ours.lsn);
+        } else {
+            assert_ne!(ours.topic_chain, theirs.topic_chain, "at {:?}", ours.lsn);
+        }
+    }
+}
+
 pub fn a_next_generation_sets_the_append_time_once_it_stores_a_line(log: &mut dyn Log) {
     let s = stream(1, "a");
     push_at(log, &s, "test", A, Timestamp(10));
@@ -812,13 +854,13 @@ pub fn an_append_that_stores_nothing_leaves_the_append_time(log: &mut dyn Log) {
         log.append(&s, corrupt, &RedactSecret, later),
         Err(AppendError::Corrupt(_))
     ));
-    let stale = verified(after(head, B)).commit(&s, Some(head), End::start(log.topic()));
+    let stale = verified(after(head, B)).commit(&s, Some(head), End::start(log.topic()), later);
     assert_eq!(
         log.store(&stale, later).expect("store"),
         Stored::Moved(end_of(log))
     );
     let first = Head::empty(0).extended(&lines(&A[..1]));
-    let behind = verified(after(first, B)).commit(&s, Some(first), end_of(log));
+    let behind = verified(after(first, B)).commit(&s, Some(first), end_of(log), later);
     assert_eq!(log.store(&behind, later).expect("store"), Stored::HeadMoved);
     assert_eq!(streams_of(log), stored);
 
@@ -1334,7 +1376,7 @@ fn unchained(mut entry: Entry) -> Entry {
 pub fn store_after_another_end_stores_nothing(log: &mut dyn Log) {
     let a = stream(1, "a");
     let b = stream(1, "b");
-    let stale = verified(after(Head::empty(0), B)).commit(&b, None, end_of(log));
+    let stale = verified(after(Head::empty(0), B)).commit(&b, None, end_of(log), APPENDED);
     seed(log, &a, A);
     let end = end_of(log);
     let entries = all(log);
@@ -1351,10 +1393,10 @@ pub fn store_after_a_moved_head_stores_nothing(log: &mut dyn Log) {
     let end = end_of(log);
     let entries = all(log);
 
-    let unknown = verified(after(Head::empty(0), B)).commit(&s, None, end);
+    let unknown = verified(after(Head::empty(0), B)).commit(&s, None, end, APPENDED);
     assert_eq!(store(log, &unknown), Stored::HeadMoved);
     let first = Head::empty(0).extended(&lines(&A[..1]));
-    let behind = verified(after(first, B)).commit(&s, Some(first), end);
+    let behind = verified(after(first, B)).commit(&s, Some(first), end, APPENDED);
     assert_eq!(store(log, &behind), Stored::HeadMoved);
 
     assert_eq!(all(log), entries);
@@ -1389,7 +1431,7 @@ pub fn a_commit_of_several_streams_stores_as_their_appends(log: &mut dyn Log) {
     let mut laid = Commit::new(end);
     for (stream, append) in rest {
         let at = (*stream == &a).then_some(head_a);
-        laid.extend(stream, at, &verified(append.clone()));
+        laid.extend(stream, at, &verified(append.clone()), APPENDED);
     }
     let stored = store(log, &laid);
 
@@ -1441,7 +1483,7 @@ pub fn a_stopped_log_stores_and_trains_nothing_and_still_reads(log: &mut dyn Log
         log.append(&s, next.clone(), &RedactSecret, APPENDED),
         Err(AppendError::Stopped(found)) if found == stop
     ));
-    let laid = verified(next).commit(&s, head_of(log, &s), end);
+    let laid = verified(next).commit(&s, head_of(log, &s), end, APPENDED);
     assert_eq!(store(log, &laid), Stored::Stopped(stop));
     assert!(matches!(log.train(0, MIB), Ok(None)));
 
@@ -1611,6 +1653,25 @@ pub fn a_restore_sets_the_append_time_of_the_streams_it_stores(log: &mut dyn Log
     assert_eq!(streams_of(log), expected);
 }
 
+pub fn a_restored_entry_keeps_the_stored_time_its_record_holds(log: &mut dyn Log) {
+    let mut section = section_of(&source());
+    for (entry, at) in section.iter_mut().zip(1..) {
+        entry.stored = Timestamp(-at);
+    }
+    let restored = Timestamp(APPENDED.0 + 1);
+    let end = end_of(log);
+    log.restore(end, section.clone(), restored)
+        .expect("restore");
+
+    let stored: Vec<Timestamp> = all(log).iter().map(|entry| entry.stored).collect();
+    let held: Vec<Timestamp> = section.iter().map(|entry| entry.stored).collect();
+    assert_eq!(stored, held);
+    assert!(!stored.contains(&restored));
+    let streams = streams_of(log);
+    assert_eq!(streams.len(), 2);
+    assert!(streams.iter().all(|(_, at)| *at == restored), "{streams:?}");
+}
+
 /// Returns `entry` as lost, keeping only the digest of what it kept.
 fn lost(kept: &Kept) -> Kept {
     Kept::Lost {
@@ -1690,6 +1751,7 @@ fn kept_whole(stream: &StreamId, generation: u32, text: &str) -> section::Entry 
         digest: Digest::of(text.as_bytes()),
         kept: Kept::Whole(Bytes::copy_from_slice(text.as_bytes())),
         redacted: false,
+        stored: APPENDED,
     }
 }
 

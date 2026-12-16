@@ -220,6 +220,7 @@ fn section_entries(log: &MemoryLog, specs: &[SectionSpec]) -> Vec<section::Entry
                 digest: Digest::of(&spec.line),
                 kept,
                 redacted,
+                stored: Timestamp(0),
             }
         })
         .collect()

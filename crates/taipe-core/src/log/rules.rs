@@ -6,6 +6,7 @@ use super::{
     Added, Append, AppendError, Corrupt, Digest, End, Entry, Harness, Head, Kept, Leaf, Lsn,
     Redact, StorageError, StreamId,
 };
+use crate::index::Timestamp;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Verdict {
@@ -179,11 +180,17 @@ impl Verified {
 
     /// Lays the lines out as entries of `stream` after `after`, the end of
     /// the log, given `head`, the stream's head that [`decide`](Self::decide)
-    /// committed the append against.
+    /// committed the append against, each stored at `at`.
     #[must_use]
-    pub(crate) fn commit(&self, stream: &StreamId, head: Option<Head>, after: End) -> Commit {
+    pub(crate) fn commit(
+        &self,
+        stream: &StreamId,
+        head: Option<Head>,
+        after: End,
+        at: Timestamp,
+    ) -> Commit {
         let mut commit = Commit::new(after);
-        commit.extend(stream, head, self);
+        commit.extend(stream, head, self, at);
         commit
     }
 }
@@ -220,6 +227,7 @@ struct Laid {
     seq: u64,
     offset: u64,
     line: VerifiedLine,
+    stored: Timestamp,
     topic_chain: Digest,
 }
 
@@ -247,7 +255,13 @@ impl Commit {
 
     /// Lays the lines of `verified` out as the next entries of `stream`, as
     /// [`push`](Self::push) does each.
-    pub(crate) fn extend(&mut self, stream: &StreamId, at: Option<Head>, verified: &Verified) {
+    pub(crate) fn extend(
+        &mut self,
+        stream: &StreamId,
+        at: Option<Head>,
+        verified: &Verified,
+        stored: Timestamp,
+    ) {
         for line in &verified.lines {
             self.push(
                 stream,
@@ -255,12 +269,14 @@ impl Commit {
                 verified.generation,
                 &verified.harness,
                 line.clone(),
+                stored,
             );
         }
     }
 
     /// Lays `line` out as the next entry of `stream`, in `generation`, which
-    /// the caller decided may follow `at`, the stream's head in the log.
+    /// the caller decided may follow `at`, the stream's head in the log, with
+    /// `stored` as its stored time.
     pub(super) fn push(
         &mut self,
         stream: &StreamId,
@@ -268,6 +284,7 @@ impl Commit {
         generation: u32,
         harness: &Harness,
         line: VerifiedLine,
+        stored: Timestamp,
     ) {
         let position = if let Some(&position) = self.positions.get(stream) {
             position
@@ -310,6 +327,7 @@ impl Commit {
             seq: head.seq,
             offset: head.end,
             line,
+            stored,
             topic_chain: Digest::EMPTY_CHAIN,
         };
         head.push(laid.line.len, laid.line.digest);
@@ -339,6 +357,7 @@ impl Commit {
             digest: laid.line.digest,
             stored_digest: laid.line.stored_digest(),
             redacted: laid.line.redacted,
+            stored: laid.stored,
         }
     }
 
@@ -421,6 +440,7 @@ impl NewEntry<'_> {
             redacted: self.leaf.redacted,
             stored_digest: self.leaf.stored_digest,
             topic_chain: self.topic_chain,
+            stored: self.leaf.stored,
         }
     }
 }

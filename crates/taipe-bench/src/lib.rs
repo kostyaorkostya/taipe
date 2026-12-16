@@ -129,6 +129,7 @@ impl Corpus {
                     redacted: false,
                     stored_digest: Digest::EMPTY_CHAIN,
                     topic_chain: Digest::EMPTY_CHAIN,
+                    stored: taipe_core::index::Timestamp(0),
                 });
             }
         }

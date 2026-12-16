@@ -17,7 +17,8 @@ const BIN: &str = env!("CARGO_BIN_EXE_taipe-server");
 
 /// Returns a backup of one audit record and one section, holding a whole
 /// entry, a redacted stub whose path and kept bytes are not UTF-8, a stub
-/// with its chaining values, and a lost entry.
+/// with its chaining values, and a lost entry stored at a time no date
+/// names.
 fn backup() -> Vec<u8> {
     let section = Section {
         topic: TopicId([1; 16]),
@@ -35,6 +36,7 @@ fn backup() -> Vec<u8> {
         digest: Digest::of(b"one\n"),
         kept: Kept::Whole(Bytes::from_static(b"one\n")),
         redacted: false,
+        stored: Timestamp(1_765_000_000_000),
     };
     let stub = section::Entry {
         stream: StreamId::new(IdentityId([3; 16]), vec![0xff]),
@@ -48,6 +50,7 @@ fn backup() -> Vec<u8> {
             chaining_values: Bytes::new(),
         },
         redacted: true,
+        stored: Timestamp(0),
     };
     let proven = section::Entry {
         stream: StreamId::new(IdentityId([3; 16]), "/b.jsonl"),
@@ -61,6 +64,7 @@ fn backup() -> Vec<u8> {
             chaining_values: Bytes::from_static(&[0xab; 64]),
         },
         redacted: false,
+        stored: Timestamp(0),
     };
     let lost = section::Entry {
         stream: StreamId::new(IdentityId([3; 16]), "/a.jsonl"),
@@ -72,6 +76,7 @@ fn backup() -> Vec<u8> {
             stored_digest: Digest::from_bytes([0xcd; 32]),
         },
         redacted: false,
+        stored: Timestamp(i64::MIN),
     };
     let audited = Audited {
         seq: 1,
@@ -135,6 +140,8 @@ fn every_record_is_printed_on_a_line_of_its_own() {
     assert_eq!(lines[2]["section_start"]["end"]["lsn"], 2);
     assert_eq!(lines[3]["entry"]["path"], "/a.jsonl");
     assert_eq!(lines[3]["entry"]["whole"], "one\n");
+    assert_eq!(lines[3]["entry"]["stored"], "2025-12-06T05:46:40Z");
+    assert_eq!(lines[3]["entry"]["stored_ms"], 1_765_000_000_000_i64);
     let stub = &lines[4]["entry"];
     assert_eq!(stub["path_base64"], "/w==");
     assert_eq!(stub["stub"]["prefix"], "ab");
@@ -144,6 +151,8 @@ fn every_record_is_printed_on_a_line_of_its_own() {
     let lost = &lines[6]["entry"];
     assert_eq!(lost["lost"], "cd".repeat(32));
     assert!(lost.get("whole").is_none() && lost.get("stub").is_none());
+    assert!(lost["stored"].is_null());
+    assert_eq!(lost["stored_ms"], i64::MIN);
     assert_eq!(lines[7]["section_end"]["topic"], "01".repeat(16));
     assert_eq!(lines[8]["trailer"]["records"], 8);
 }

@@ -46,6 +46,7 @@ fn entry(n: usize, len: usize) -> section::Entry {
         digest: Digest::of(&line),
         kept,
         redacted,
+        stored: Timestamp(0),
     }
 }
 

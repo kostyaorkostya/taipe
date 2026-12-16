@@ -219,6 +219,7 @@ CREATE TABLE entries (
     offset INTEGER NOT NULL,
     len INTEGER NOT NULL,
     harness INTEGER NOT NULL REFERENCES harnesses (id),
+    stored INTEGER NOT NULL,
     digest BLOB NOT NULL,
     stored_digest BLOB,
     topic_chain BLOB NOT NULL,

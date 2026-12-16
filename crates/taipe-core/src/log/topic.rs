@@ -1,4 +1,5 @@
 use super::{Digest, Entry, Harness, StreamId};
+use crate::index::Timestamp;
 
 const CONTEXT: &str = "taipe topic chain leaf v1";
 
@@ -47,6 +48,7 @@ pub struct Leaf<'a> {
     pub digest: Digest,
     pub stored_digest: Digest,
     pub redacted: bool,
+    pub stored: Timestamp,
 }
 
 impl Leaf<'_> {
@@ -69,6 +71,7 @@ impl Leaf<'_> {
         hasher.update(self.digest.as_bytes());
         hasher.update(self.stored_digest.as_bytes());
         hasher.update(&[u8::from(self.redacted)]);
+        hasher.update(&self.stored.0.to_le_bytes());
         hasher.finalize().into()
     }
 }
@@ -86,6 +89,7 @@ impl Entry {
             digest: self.digest,
             stored_digest: self.stored_digest,
             redacted: self.redacted,
+            stored: self.stored,
         }
     }
 }
@@ -97,11 +101,11 @@ mod tests {
 
     // Computed independently with Python's `blake3` package from the encoding
     // in docs/spec/log.md, not with this code.
-    const STUB_LEAF: &str = "a4c42066fe51e2859b0af893e6e31245b3a1edf085264e92eabfd593780db40f";
-    const NEXT_LEAF: &str = "7e0e63571a14ace5408a4da04e2b1a8d3ae1dce5ff421e1a1a79559ff82ec6ff";
+    const STUB_LEAF: &str = "f9670ee280178d50f3c9f08e2cb8a53d67cd07c3e26997b6fee48cc53390fe31";
+    const NEXT_LEAF: &str = "a293b04c3a53b073671c0acae0c79192e767ddc0c714895a03bcd4904d3a409d";
     const SEED: &str = "c1af0775c9f7a67167f90e404acb9153028b47cffe13e3008ce8bc12db2b265c";
-    const CHAIN_1: &str = "156287a0091a0af01d677ab8611e4f976a6271767bd7d6619580b445ba2565f1";
-    const CHAIN_2: &str = "92ae79347aaa4f7ee2d5f1b23436e133b86ddf2f554f4d01040ff7e518ffccdc";
+    const CHAIN_1: &str = "f690bf0ceb444aac926eba98c29c012ab7262ee63b2579490e4741b01fd03772";
+    const CHAIN_2: &str = "43d98dd0c04dfb7dab417460031622bc149f0aa2c37f8be8c9a12b9cf8d9e933";
     const GENERATION: &str = "a778de18eeb32aa405586a115f5372d0d683df1e71845120767bdcc97de8d7d7";
 
     #[test]
@@ -125,6 +129,7 @@ mod tests {
             digest: Digest::of(line),
             stored_digest: Digest::of(&line[..8]),
             redacted: true,
+            stored: Timestamp(1_765_000_000_000),
         }
         .digest();
         let whole = Leaf {
@@ -137,6 +142,7 @@ mod tests {
             digest: Digest::of(next),
             stored_digest: Digest::of(next),
             redacted: false,
+            stored: Timestamp(-1),
         }
         .digest();
 

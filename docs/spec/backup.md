@@ -467,7 +467,10 @@ such a chunk as a line of its own and goes on. Kept bytes
 and paths are printed as strings when they are UTF-8, and otherwise in
 base64 under a key of their own, with the suffix `_base64`. A stub's
 chaining values, when it has any, and a lost entry's `stored_digest` are
-printed in hex. The command is in [operations.md](../operations.md).
+printed in hex. An entry's stored time is printed in milliseconds under
+`stored_ms`, and under `stored` in UTC as RFC 3339, or null when it is
+outside the range of dates. The command is in
+[operations.md](../operations.md).
 
 ## References
 

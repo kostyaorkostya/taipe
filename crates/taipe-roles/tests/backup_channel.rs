@@ -273,6 +273,7 @@ fn a_restored_log_carries_the_time_of_its_restore_not_its_sources() {
     drop(worker);
     let log = logs.get(TOPIC).unwrap();
     assert_eq!(entries(log), entries(&source));
+    assert!(entries(log).iter().all(|entry| entry.stored == APPENDED));
     assert_eq!(
         appended(log),
         [(stream(1, "a"), restored), (stream(2, "b"), restored)]
@@ -280,7 +281,7 @@ fn a_restored_log_carries_the_time_of_its_restore_not_its_sources() {
 }
 
 #[test]
-fn an_unarchived_log_carries_the_time_of_each_store_into_its_streams() {
+fn an_unarchived_log_carries_the_time_of_each_store_into_its_streams_and_keeps_stored_times() {
     let source = two_streams();
     let registry = unarchiving(end(&source));
     let mut logs = MemoryLogs::default();
@@ -306,8 +307,11 @@ fn an_unarchived_log_carries_the_time_of_each_store_into_its_streams() {
 
     assert_eq!(stored.ended, Some(Ended::InPlace));
     drop(worker);
+    let log = logs.get(TOPIC).unwrap();
+    assert_eq!(entries(log), entries(&source));
+    assert!(entries(log).iter().all(|entry| entry.stored == APPENDED));
     assert_eq!(
-        appended(logs.get(TOPIC).unwrap()),
+        appended(log),
         [(stream(1, "a"), first), (stream(2, "b"), second)]
     );
 }
