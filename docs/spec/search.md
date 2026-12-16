@@ -120,11 +120,11 @@ included.
   one session more than it offers.
 - A session the log holds but the index has not folded yet, as while it is
   rebuilt, is refused as stale too: only a parse of its entries finds it.
-- Each session offered for an ambiguous start is given by its newest doc,
-  or, when no doc is its own, by the newest doc whose main session it is:
-  its printed handle, that doc's time and kind, the start of its text, at
-  most `SNIPPET_BYTES` cut at a character boundary, and the length of its
-  text. The answer fits one wire message.
+- Each session offered for an ambiguous start is given by the newest doc
+  whose session or whose stored main session it is: its printed handle,
+  that doc's time and kind, the start of its text, at most
+  `SNIPPET_BYTES` cut at a character boundary, and the length of its text.
+  The answer fits one wire message.
 - A search refused as stale or ambiguous names the one input it refuses,
   the first that fails, in this order: the sessions kept, each in order,
   then those excluded, then the cursor. A search refused as invalid is
@@ -578,9 +578,9 @@ What it promises beyond the help text:
   ambiguous is named, and in human-readable output each session or entry
   offered follows as a command offered (below), on a line of its own,
   then the header and the text of its doc, indented and escaped as a
-  hit's are: for a session, its newest doc's kind and time, as
-  `sessions` prints it; for an entry, its first doc's kind, tool, printed
-  session handle and time. The text is the beginning of the doc's text
+  hit's are: for a session, the kind and time of the doc that offers it
+  ([Sessions](#sessions)); for an entry, its first doc's kind, tool,
+  printed session handle and time. The text is the beginning of the doc's text
   the server sent, ending with `…` if the doc's text is longer. If more
   sessions or entries start with the value than are offered, a last line
   says so, and to give a longer one.
