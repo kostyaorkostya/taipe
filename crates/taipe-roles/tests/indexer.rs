@@ -1194,12 +1194,18 @@ fn a_log_that_disagrees_with_itself_fails_its_topic_instead_of_recovering_it_aga
     assert!(worked);
     assert!(failed.is_empty(), "{failed:?}");
 
-    let Round { worked, failed, .. } = scheduler.round(&mut topics, &Unwatched);
-    assert!(!worked);
-    let [(Some(A), error)] = &failed[..] else {
-        panic!("{failed:?}")
-    };
-    assert!(matches!(error, IndexError::Damaged(Lsn(2))), "{error}");
+    for _ in 0..2 {
+        let Round { worked, failed, .. } = scheduler.round(&mut topics, &Unwatched);
+        assert!(!worked);
+        let [(Some(A), error)] = &failed[..] else {
+            panic!("{failed:?}")
+        };
+        assert!(matches!(error, IndexError::Damaged(Lsn(2))), "{error}");
+
+        let Round { worked, failed, .. } = scheduler.round(&mut topics, &Unwatched);
+        assert!(worked);
+        assert!(failed.is_empty(), "{failed:?}");
+    }
 }
 
 #[test]
