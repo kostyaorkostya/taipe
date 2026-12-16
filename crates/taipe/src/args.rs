@@ -70,13 +70,15 @@ pub struct Search {
     /// relevance (the default), newest or oldest
     #[argh(option, default = "Order::Relevance")]
     pub order: Order,
-    /// one hit per session
+    /// one hit per main session
     #[argh(switch)]
     pub collapse: bool,
-    /// leave out this session, by its handle or a prefix of it
+    /// leave out this session and its descendants, by its handle or a
+    /// prefix of it
     #[argh(option)]
     pub not_session: Vec<String>,
-    /// only this session, by its handle or a prefix of it
+    /// only this session and its descendants, by its handle or a prefix of
+    /// it
     #[argh(option)]
     pub session: Vec<String>,
     /// only docs this tool made or answered, such as Bash
@@ -127,7 +129,7 @@ pub struct Show {
     pub json: bool,
 }
 
-/// Lists one session's docs, oldest first.
+/// Lists the docs of a session and its descendants, oldest first.
 #[derive(FromArgs, Clone, PartialEq, Debug)]
 #[argh(subcommand, name = "session", help_triggers("-h", "--help"))]
 pub struct Session {
@@ -149,7 +151,8 @@ pub struct Session {
     pub json: bool,
 }
 
-/// Lists sessions, newest first, each by its newest doc.
+/// Lists main sessions, newest first, each by its newest doc, its
+/// descendants' included.
 #[derive(FromArgs, Clone, PartialEq, Debug)]
 #[argh(subcommand, name = "sessions", help_triggers("-h", "--help"))]
 pub struct Sessions {
