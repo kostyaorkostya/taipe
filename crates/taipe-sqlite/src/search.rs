@@ -1,8 +1,11 @@
 use std::cell::{OnceCell, RefCell};
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 use std::ffi::c_int;
 use std::mem::DropGuard;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use rusqlite::fallible_streaming_iterator::FallibleStreamingIterator;
 use rusqlite::{OptionalExtension, Row, named_params};
 use taipe_core::index::{
     Bump, Checkpoint, Doc, DocId, Printed, SessionHandle, SessionTree, Timestamp, match_expression,
@@ -224,9 +227,9 @@ impl IndexDb {
 }
 
 /// Feeds a time order's docs to a page's timeline from the cursor on,
-/// through `docs_time`, or `docs_sessions` for a single session. With terms,
-/// it sorts the candidates' ids rather than their rows, so that the sort
-/// holds no text.
+/// through `docs_time`, or with sessions kept through `docs_sessions` for
+/// each session of their trees, merged. With terms, it sorts the
+/// candidates' ids rather than their rows, so that the sort holds no text.
 struct Walk<'a> {
     db: &'a IndexDb,
     plan: &'a Plan<'a>,
@@ -251,6 +254,37 @@ impl Direction {
         }
     }
 }
+
+/// The current row of one of a page's walks, which a heap pops first when
+/// it comes first in the page's order.
+struct Head {
+    key: TimeKey,
+    direction: Direction,
+    walk: usize,
+}
+
+impl Ord for Head {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match self.direction {
+            Direction::Descending => self.key.cmp(&other.key),
+            Direction::Ascending => other.key.cmp(&self.key),
+        }
+    }
+}
+
+impl PartialOrd for Head {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Head {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
+    }
+}
+
+impl Eq for Head {}
 
 /// The column a walk's statement restricts to one session.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -290,11 +324,36 @@ impl<'a> Walk<'a> {
             Select::Views
         };
         let from = self.plan.after().unwrap_or(self.extreme());
-        let sql = walk_sql(self.direction, false, select, None);
-        let mut stmt = self.db.conn.prepare_cached(&sql).map_err(storage)?;
-        let params = self.params(select, from, None);
-        let mut rows = stmt.query(&params[..]).map_err(storage)?;
-        while let Some(row) = rows.next().map_err(storage)? {
+        let (column, sessions) = match self.plan.kept_sessions() {
+            None => (None, vec![None]),
+            Some(kept) => {
+                let mut ids = Vec::new();
+                for &session in kept {
+                    ids.extend(self.session_id(session)?.map(Some));
+                }
+                (Some(Column::Session), ids)
+            }
+        };
+        let sql = walk_sql(self.direction, false, select, column);
+        let mut stmts = Vec::new();
+        for _ in &sessions {
+            stmts.push(self.db.conn.prepare_cached(&sql).map_err(storage)?);
+        }
+        let params: Vec<_> = (sessions.iter())
+            .map(|&session| self.params(select, from, session))
+            .collect();
+        let mut walks = Vec::new();
+        for (stmt, params) in stmts.iter_mut().zip(&params) {
+            walks.push(stmt.query(&params[..]).map_err(storage)?);
+        }
+        let mut heads = BinaryHeap::new();
+        for (walk, rows) in walks.iter_mut().enumerate() {
+            if let Some(row) = rows.next().map_err(storage)? {
+                heads.push(self.head(row, walk)?);
+            }
+        }
+        while let Some(Head { walk, .. }) = heads.pop() {
+            let row = walks[walk].get().expect("a walk's current row");
             let flow = match select {
                 Select::Views => timeline.push(
                     &IndexDb::view(row).map_err(storage)?,
@@ -302,7 +361,7 @@ impl<'a> Walk<'a> {
                     |session| self.shown_earlier(session),
                 )?,
                 Select::CandidateIds => {
-                    let id: i64 = row.get(0).map_err(storage)?;
+                    let id: i64 = row.get("id").map_err(storage)?;
                     self.by_id(id, |view, row| {
                         timeline.push(
                             view,
@@ -315,8 +374,28 @@ impl<'a> Walk<'a> {
             if flow.is_break() {
                 break;
             }
+            if let Some(row) = walks[walk].next().map_err(storage)? {
+                heads.push(self.head(row, walk)?);
+            }
         }
         Ok(timeline.finish())
+    }
+
+    /// Returns the place of `row`, the current row of walk `walk`, in the
+    /// page's order.
+    fn head(&self, row: &Row<'_>, walk: usize) -> Result<Head, SearchError> {
+        let key = TimeKey {
+            ts: Timestamp(row.get("t").map_err(storage)?),
+            doc: DocId {
+                lsn: Lsn(row.get("lsn").map_err(storage)?),
+                n: row.get("n").map_err(storage)?,
+            },
+        };
+        Ok(Head {
+            key,
+            direction: self.direction,
+            walk,
+        })
     }
 
     /// Returns the row id of `session`, if the index holds a row for it.
@@ -340,7 +419,7 @@ impl<'a> Walk<'a> {
         let Some(cursor) = self.plan.after() else {
             return Ok(false);
         };
-        let (column, sessions): (Column, Vec<SessionHandle>) = match self.plan.kept_sessions() {
+        let (column, mut sessions): (Column, Vec<SessionHandle>) = match self.plan.kept_sessions() {
             Some(kept) => (Column::Session, kept.iter().copied().collect()),
             None => (
                 Column::Main,
@@ -349,6 +428,7 @@ impl<'a> Walk<'a> {
                     .collect(),
             ),
         };
+        sessions.sort_unstable();
         let sql = walk_sql(self.direction.reversed(), true, Select::Views, Some(column));
         let mut scratch = Scratch::default();
         for session in sessions {
@@ -475,7 +555,7 @@ fn walk_sql(
     let (columns, handles, terms) = match select {
         Select::Views => (concat!("docs.id, ", view_columns!()), handles!(), ""),
         Select::CandidateIds => (
-            "docs.id",
+            "docs.id, docs.lsn, docs.n",
             "",
             "AND docs.id IN (SELECT rowid FROM docs_fts WHERE docs_fts MATCH :terms)",
         ),
@@ -488,7 +568,7 @@ fn walk_sql(
     // A row value over the expression would compare the same, but SQLite
     // seeks the index only for a range on the expression itself.
     format!(
-        "SELECT {columns} FROM docs {handles}
+        "SELECT {time} AS t, {columns} FROM docs {handles}
          WHERE docs.lsn <= :at {terms} {session}
            AND {time} {from} :ts
            AND ({time} {past} :ts OR (docs.lsn, docs.n) {comparison} (:lsn, :n))
@@ -509,8 +589,8 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use rusqlite::{ErrorCode, StatementStatus, named_params};
-    use taipe_core::index::conformance::{HEADER, Parsed, apply, doc};
-    use taipe_core::index::{IndexWrite, Kind, Timestamp};
+    use taipe_core::index::conformance::{HEADER, Parsed, apply, apply_links, doc, harness, link};
+    use taipe_core::index::{IndexWrite, Kind, SessionHandle, Timestamp};
     use taipe_core::log::Lsn;
     use taipe_core::search::conformance::interrupt_after;
     use taipe_core::search::{
@@ -1084,5 +1164,99 @@ mod tests {
             ),
             Err(SearchError::Interrupted)
         ));
+    }
+
+    /// `s/a`, `q` and `r` hold docs at LSNs 1, 2, 3 and 6, each LSN its time;
+    /// `s` and its subagent `s/b`, both outside the trees of those three, at
+    /// 4 and 5 if `outside`. `s/a`'s and `s/b`'s docs store `s` as their main
+    /// session, so a collapsed search groups `s/a`'s under it.
+    fn kept_and_outside(outside: bool) -> SqliteIndex {
+        let mut index = SqliteIndex::open_in_memory(1 << 20).unwrap();
+        index.reset(HEADER).unwrap();
+        let docs: Vec<Parsed> = [
+            (1, "r", None),
+            (2, "s/a", Some("s")),
+            (3, "q", None),
+            (4, "s", None),
+            (5, "s/b", Some("s")),
+            (6, "s/a", Some("s")),
+        ]
+        .into_iter()
+        .filter(|&(lsn, _, _)| outside || !(4..=5).contains(&lsn))
+        .map(|(lsn, session, main)| Parsed {
+            ts: Some(Timestamp(i64::try_from(lsn).unwrap())),
+            ..doc(lsn, 0, &format!("r{lsn}"), "needle").of(session, main)
+        })
+        .collect();
+        apply_links(
+            &mut index,
+            6,
+            docs,
+            [
+                link(2, "s/a", "s"),
+                link(5, "s/b", "s"),
+                link(6, "s/a", "s"),
+            ],
+        );
+        index
+    }
+
+    /// Follows `query` page by page, returning each page's hits' LSNs with the
+    /// candidates it counted.
+    fn counted_pages(index: &SqliteIndex, query: &Query) -> Vec<(Vec<u64>, u64)> {
+        let mut query = query.clone();
+        let mut pages = Vec::new();
+        loop {
+            let counts = Counts::default();
+            let page = index
+                .search(&query, &PlainSeal, &Interrupt::NEVER, &counts)
+                .unwrap();
+            let hits = page
+                .hits
+                .iter()
+                .map(|hit| hit.ts.unwrap().0.unsigned_abs())
+                .collect();
+            pages.push((hits, counts.candidates()));
+            match page.next {
+                Some(next) => query.after = Some(next),
+                None => return pages,
+            }
+        }
+    }
+
+    /// With every doc a candidate, the candidates a page counts are the docs
+    /// it feeds: the docs outside the kept trees add none, on the main walk or
+    /// on the walk back of a collapsed page.
+    #[test]
+    fn a_search_keeping_sessions_feeds_no_doc_outside_their_trees() {
+        let kept = |order, collapse| Query {
+            collapse,
+            filter: Filter {
+                sessions: ["s/a", "q", "r"]
+                    .iter()
+                    .map(|session| {
+                        let handle = SessionHandle::derive(HEADER.topic, &harness(), session);
+                        hex::encode(handle.0).parse().unwrap()
+                    })
+                    .collect(),
+                ..Filter::default()
+            },
+            ..needle(order, 1)
+        };
+        for order in [Order::Newest, Order::Oldest] {
+            for collapse in [None, Some(Collapse::Session)] {
+                let query = kept(order, collapse);
+                let pages = counted_pages(&kept_and_outside(true), &query);
+                assert_eq!(
+                    pages,
+                    counted_pages(&kept_and_outside(false), &query),
+                    "{query:?}"
+                );
+                if collapse.is_some() && order == Order::Newest {
+                    let hits: Vec<Vec<u64>> = pages.into_iter().map(|(hits, _)| hits).collect();
+                    assert_eq!(hits, [[6], [3], [1]]);
+                }
+            }
+        }
     }
 }
