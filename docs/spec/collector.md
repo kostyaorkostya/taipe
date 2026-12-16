@@ -16,8 +16,10 @@ that runs a collector are in [operations.md](../operations.md).
 
 - A collector is configured with a list of roots, each with a name, a
   harness and two lists of patterns, `transcripts` and `write_once`
-  (`RootConfig` in `src/config.rs`). The harness is a name of 1 to 64
-  bytes, the protocol's cap, and the collector gives it no meaning
+  (`RootConfig` in `src/config.rs`). The harness is a non-empty name
+  within the protocol's cap on harness names
+  (`proto/taipe/ingest/v1/ingest.proto`), and the collector gives it no
+  meaning
   ([ADR 0044](../decisions/0044-roots-name-their-files-by-pattern.md)).
 - A file under a root whose path under the root matches one of the
   root's `transcripts` patterns is a transcript, read line by line.
