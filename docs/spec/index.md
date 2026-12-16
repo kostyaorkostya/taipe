@@ -153,8 +153,8 @@ Indexing is a fold over the log
 ([ADR 0007](../decisions/0007-index-is-a-deterministic-fold-in-its-own-database.md)).
 The indexer reads the entries after the index's position, parses each with
 the parser for its harness, and applies a batch: the docs, the parent
-links, and a checkpoint at every entry the batch covers, all at once. The last checkpoint becomes
-the position.
+links, and a checkpoint at every entry the batch covers, all at once. The
+last checkpoint becomes the position.
 
 - A parser sees one entry and nothing else; which entries are parsed,
   and how one over the line ceiling is indexed, is decided before it. An

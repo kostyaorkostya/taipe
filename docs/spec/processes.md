@@ -931,8 +931,9 @@ reading them and writing nothing
 - An entry whose docs the index holds as a skip's placeholder is not
   parsed, nor one that holds no doc and whose placeholder is a copy of an
   earlier skip's, whatever links the index holds for it, as when a
-  skipped line comes back in a rewritten file. A lost entry ([log.md](log.md#entries-and-lsns)) is not parsed,
-  and the docs the index holds for it are not checked.
+  skipped line comes back in a rewritten file. A lost entry
+  ([log.md](log.md#entries-and-lsns)) is not parsed, and the docs the
+  index holds for it are not checked.
 - A batch with findings is checked again, and only the findings found
   again are reported, so that the index changing between two reads is
   not.

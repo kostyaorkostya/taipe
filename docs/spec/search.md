@@ -581,8 +581,8 @@ What it promises beyond the help text:
   then the header and the text of its doc, indented and escaped as a
   hit's are: for a session, the kind and time of the doc that offers it
   ([Sessions](#sessions)); for an entry, its first doc's kind, tool,
-  printed session handle and time. The text is the beginning of the doc's text
-  the server sent, ending with `…` if the doc's text is longer. If more
+  printed session handle and time. The text is the beginning of the doc's
+  text the server sent, ending with `…` if the doc's text is longer. If more
   sessions or entries start with the value than are offered, a last line
   says so, and to give a longer one.
 - The command offered is the agent's command, spelled as the CLI spells
