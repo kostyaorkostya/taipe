@@ -45,3 +45,23 @@ and [spec/search.md](../spec/search.md) how a start resolves.
   the agent's ids.
 - The same session id under two harnesses is two sessions, and collapsing
   by session keeps one hit for each.
+
+## Update, 2026-12-16
+
+A subagent is now a session of its own, and the subagent handle is gone.
+The subagent handle assumed that a subagent's lines name its parent's
+session, which only two of the eight harnesses surveyed do. A parser now
+gives a subagent's docs one session id, which it may compose from the
+agent's ids, `<sessionId>/<agentId>` for Claude Code, and the index
+derives a session handle from it as from any other; the derivation is
+unchanged. A parent link, which a parser may state from any entry, says
+within which session a subagent was started, and each doc stores its main
+session ([spec/index.md](../spec/index.md#parent-links)).
+
+- The server prints the shortest start among every session handle,
+  subagents' included, and a start resolves to a subagent's session, or
+  offers it, like any other.
+- A doc names its main session's row as well as its own session's, so a
+  session keeps its row while a doc names it either way.
+- A subagent's handle changes once, on the rebuild the new parsers'
+  version brings, since it is derived over another id.
