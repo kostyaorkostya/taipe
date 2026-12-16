@@ -13,6 +13,7 @@ use hex::FromHex;
 use serde_json::{Value, json};
 use taipe_backup::{ReadError, WriteError};
 use taipe_core::clock::Clock;
+use taipe_core::index::Timestamp;
 use taipe_core::log::section::RestoreError;
 use taipe_core::log::{End, IdentityId, TopicId};
 use taipe_core::registry::{Audited, Capabilities, Change, Identity, PublicKey, Topic, TopicState};
@@ -763,6 +764,14 @@ pub(crate) fn end_json(end: End) -> Value {
     json!({ "lsn": end.lsn.0, "topic_chain": hex::encode(end.topic_chain.as_bytes()) })
 }
 
+/// Returns `at` as printed, null if no date holds it.
+pub(crate) fn time_json(at: Timestamp) -> Value {
+    jiff::Timestamp::from_millisecond(at.0)
+        .ok()
+        .map(|at| at.to_string())
+        .into()
+}
+
 /// Returns allowances as printed, each its topic's id, its name and its
 /// capabilities; an id or a name not known is null.
 fn allowances_json(
@@ -869,12 +878,9 @@ pub(crate) fn audited_json(record: &Audited) -> Value {
             json!({ "kind": "revoke_identity", "identity": hex::encode(id.0) })
         }
     };
-    let at = jiff::Timestamp::from_millisecond(record.at.0)
-        .ok()
-        .map(|at| at.to_string());
     json!({
         "seq": record.seq,
-        "at": at,
+        "at": time_json(record.at),
         "at_ms": record.at.0,
         "uid": record.uid,
         "change": change,

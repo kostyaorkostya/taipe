@@ -14,7 +14,7 @@ use taipe_core::registry::Audited;
 use taipe_proto::backup::v1::{Record, header, record};
 use taipe_wire::admin::Violation;
 
-use crate::admin_cli::{audited_json, end_json};
+use crate::admin_cli::{audited_json, end_json, time_json};
 use crate::backup_cli::Records;
 use crate::json;
 
@@ -133,10 +133,7 @@ impl PrintArgs {
             }
         }
         json.insert("redacted".into(), redacted.into());
-        let at = jiff::Timestamp::from_millisecond(stored.0)
-            .ok()
-            .map(|at| at.to_string());
-        json.insert("stored".into(), at.into());
+        json.insert("stored".into(), time_json(stored));
         json.insert("stored_ms".into(), stored.0.into());
         json.into()
     }
