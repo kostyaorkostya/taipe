@@ -50,9 +50,8 @@ pub trait IndexRead {
     fn scan(&self, after: Option<DocId>, upto: Lsn, limit: usize)
     -> Result<Vec<Doc>, StorageError>;
 
-    /// Returns the docs of each of `entries` as stored, without their texts,
-    /// each with the tool it prints ([`Doc::printed_tool`] in the index as
-    /// read) and with the entry's printed reference, or `None` for one the index does
+    /// Returns the docs of each of `entries` as [`Doc::meta`] gives them,
+    /// with the entry's printed reference, or `None` for one the index does
     /// not hold with that topic chain at that LSN. A store that others write
     /// reads them all from one state of the index.
     fn docs_of(&self, entries: &[Checkpoint]) -> Result<Vec<Option<EntryDocs>>, StorageError> {
@@ -637,8 +636,9 @@ pub struct Doc {
 }
 
 /// A [`Doc`] as [`IndexRead::docs_of`] returns it: without its key, with
-/// its handles as printed, and with the length of its text, in bytes, in
-/// place of the text.
+/// its handles and its tool as printed ([`Doc::printed_tool`] in the index
+/// as read), and with the length of its text, in bytes, in place of the
+/// text.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct DocMeta {
     pub id: DocId,
@@ -666,7 +666,8 @@ impl Doc {
     }
 
     /// Returns the doc as [`IndexRead::docs_of`] gives it, its handles
-    /// printed among those of `index`.
+    /// printed among those of `index` and its tool as printed in `index` as
+    /// read ([`Doc::printed_tool`]).
     ///
     /// # Errors
     ///
