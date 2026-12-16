@@ -152,6 +152,9 @@ message Hit {
   // session is its parent's.
   optional string subagent = 8;
   Kind kind = 9;
+  // The tool stored with the doc or, for a tool output stored without one,
+  // that of its session's call among the docs up to the page's position;
+  // unset when neither is known.
   optional string tool = 10;
   Snippet snippet = 13;
   // The entry's reference as the server prints it, 8 to 64 of the letters
@@ -264,6 +267,9 @@ message Doc {
   // The handle of the subagent that wrote it, printed as `session` is; its
   // session is its parent's.
   optional string subagent = 6;
+  // The tool stored with the doc or, for a tool output stored without one,
+  // that of its session's call as the index holds it when read; unset when
+  // neither is known.
   optional string tool = 7;
   // Part of the doc's text, from `start`.
   string text = 9;
@@ -375,7 +381,7 @@ message Candidate {
   string text = 4;
   // Length in bytes of the doc's whole text.
   uint64 len = 5;
-  // An entry's doc's tool; unset for a session.
+  // An entry's doc's tool, as `Doc.tool` gives it; unset for a session.
   optional string tool = 6;
   // An entry's doc's session handle as the server prints it; unset for a
   // session.
