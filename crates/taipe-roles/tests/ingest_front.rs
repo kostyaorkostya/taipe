@@ -1863,7 +1863,7 @@ async fn bytes_after_a_hello_before_its_reply_leave_it_unanswered_and_unadmitted
 /// Returns a private key other than the server's under which `hello` would
 /// end before it does, at the length this returns.
 fn shorter_key(hello: &[u8]) -> ([u8; 32], usize) {
-    (0_u32..)
+    (0_u32..1 << 16)
         .find_map(|seed| {
             let mut private = [0; 32];
             private[..4].copy_from_slice(&seed.to_le_bytes());
@@ -1873,7 +1873,7 @@ fn shorter_key(hello: &[u8]) -> ([u8; 32], usize) {
                 .find(|&len| reader.push(&hello[len - 1..len]).is_some())
                 .map(|len| (private, len))
         })
-        .unwrap()
+        .expect("a decoy key among the first 2^16 seeds")
 }
 
 #[compio::test]
