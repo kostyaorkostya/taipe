@@ -217,7 +217,8 @@ impl Root {
     ///
     /// # Errors
     ///
-    /// Returns the error of opening or reading the directory at `relative`.
+    /// Returns the error of opening or reading the directory at `relative`,
+    /// if it is within the bound.
     pub fn walk_under(&self, relative: &Path, visit: &mut dyn FnMut(&Path)) -> io::Result<Walk> {
         let mut walk = Walk::default();
         let depth = relative.components().count();
