@@ -10,7 +10,8 @@ const RECENCY_WEIGHT: f64 = 0.2;
 /// A match as ranking sees it, kept in the search's arena.
 pub(super) struct Match<'a> {
     pub key: TimeKey,
-    pub session: Option<SessionHandle>,
+    /// The main session a search collapsed by session groups the match by.
+    pub main_session: Option<SessionHandle>,
     /// Non-overlapping occurrences of each term, the terms sorted by their
     /// bytes.
     pub tf: &'a [u32],
@@ -110,7 +111,7 @@ mod tests {
                     n: 0,
                 },
             ),
-            session: None,
+            main_session: None,
             tf,
             chars,
         }

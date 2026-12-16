@@ -3,9 +3,9 @@ use std::ffi::c_int;
 use std::mem::DropGuard;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use rusqlite::{Row, named_params};
+use rusqlite::{OptionalExtension, Row, named_params};
 use taipe_core::index::{
-    Bump, Checkpoint, Doc, DocId, Printed, SessionHandle, Timestamp, match_expression,
+    Bump, Checkpoint, Doc, DocId, Printed, SessionHandle, SessionTree, Timestamp, match_expression,
 };
 use taipe_core::log::{Lsn, StorageError};
 use taipe_core::search::backend::{Chosen, DocView, Plan, Scratch};
@@ -22,7 +22,7 @@ use crate::wal::StorageFailure;
 macro_rules! view_columns {
     () => {
         concat!(
-            "docs.lsn, docs.n, ts, sessions.handle AS session, kind, tool, ",
+            "docs.lsn, docs.n, ts, sessions.handle AS session, mains.handle AS main, kind, tool, ",
             text_columns!()
         )
     };
@@ -216,6 +216,7 @@ impl IndexDb {
             session: row
                 .get::<_, Option<[u8; 16]>>("session")?
                 .map(SessionHandle),
+            main: row.get::<_, Option<[u8; 16]>>("main")?.map(SessionHandle),
             kind: row.get::<_, KindCode>("kind")?.0,
             tool: row.get_ref("tool")?.as_str_or_null()?,
         })
@@ -251,6 +252,13 @@ impl Direction {
     }
 }
 
+/// The column a walk's statement restricts to one session.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Column {
+    Session,
+    Main,
+}
+
 /// What a walk's statement selects: the docs' views, or the ids of the
 /// candidates for the terms, to read the views by.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -282,7 +290,7 @@ impl<'a> Walk<'a> {
             Select::Views
         };
         let from = self.plan.after().unwrap_or(self.extreme());
-        let sql = walk_sql(self.direction, false, select, false);
+        let sql = walk_sql(self.direction, false, select, None);
         let mut stmt = self.db.conn.prepare_cached(&sql).map_err(storage)?;
         let params = self.params(select, from, None);
         let mut rows = stmt.query(&params[..]).map_err(storage)?;
@@ -311,40 +319,58 @@ impl<'a> Walk<'a> {
         Ok(timeline.finish())
     }
 
-    /// Returns the row id of `session`, which the search resolved and so
-    /// the index holds.
-    fn session_id(&self, session: SessionHandle) -> Result<i64, SearchError> {
+    /// Returns the row id of `session`, if the index holds a row for it.
+    fn session_id(&self, session: SessionHandle) -> Result<Option<i64>, SearchError> {
         self.db
             .conn
             .prepare_cached(SESSION_ID)
             .and_then(|mut stmt| {
                 stmt.query_row(named_params! { ":handle": session.0 }, |row| row.get(0))
+                    .optional()
             })
             .map_err(storage)
     }
 
-    /// Returns whether a doc of `session` that passes the query comes at or
-    /// before the cursor, so that the session had its hit on an earlier
-    /// page.
-    fn shown_earlier(&self, session: SessionHandle) -> Result<bool, SearchError> {
+    /// Returns whether a doc whose main session is `main` that passes the
+    /// query comes at or before the cursor, so that the main session had its
+    /// hit on an earlier page. It walks back the docs of the sessions kept,
+    /// or with none kept those whose stored main session is in `main`'s
+    /// tree, where every such doc lies.
+    fn shown_earlier(&self, main: SessionHandle) -> Result<bool, SearchError> {
         let Some(cursor) = self.plan.after() else {
             return Ok(false);
         };
-        let sql = walk_sql(self.direction.reversed(), true, Select::Views, true);
-        let mut stmt = self.db.conn.prepare_cached(&sql).map_err(storage)?;
-        let params = self.params(Select::Views, cursor, Some(self.session_id(session)?));
-        let mut rows = stmt.query(&params[..]).map_err(storage)?;
+        let (column, sessions): (Column, Vec<SessionHandle>) = match self.plan.kept_sessions() {
+            Some(kept) => (Column::Session, kept.iter().copied().collect()),
+            None => (
+                Column::Main,
+                SessionTree::of(self.db, main, self.plan.at())?
+                    .sessions()
+                    .collect(),
+            ),
+        };
+        let sql = walk_sql(self.direction.reversed(), true, Select::Views, Some(column));
         let mut scratch = Scratch::default();
-        while let Some(row) = rows.next().map_err(storage)? {
-            self.plan.interrupt().check()?;
-            if self.is_candidate(row)?
-                && self.plan.admits(
-                    &IndexDb::view(row).map_err(storage)?,
-                    || self.db.readable_text(row).map_err(storage),
-                    &mut scratch,
-                )?
-            {
-                return Ok(true);
+        for session in sessions {
+            let Some(id) = self.session_id(session)? else {
+                continue;
+            };
+            let mut stmt = self.db.conn.prepare_cached(&sql).map_err(storage)?;
+            let params = self.params(Select::Views, cursor, Some(id));
+            let mut rows = stmt.query(&params[..]).map_err(storage)?;
+            while let Some(row) = rows.next().map_err(storage)? {
+                self.plan.interrupt().check()?;
+                let view = IndexDb::view(row).map_err(storage)?;
+                if self.is_candidate(row)?
+                    && self.plan.admits(
+                        &view,
+                        || self.db.readable_text(row).map_err(storage),
+                        &mut scratch,
+                    )?
+                    && self.plan.main_session(&view)? == Some(main)
+                {
+                    return Ok(true);
+                }
             }
         }
         Ok(false)
@@ -431,8 +457,14 @@ impl<'a> Walk<'a> {
 
 /// Returns the statement of a walk: docs whose key comes after `:ts, :lsn,
 /// :n` in `direction`, or at it if `inclusive`, in that order. Candidate ids
-/// take `:terms`, and `session` restricts the walk to `:session`.
-fn walk_sql(direction: Direction, inclusive: bool, select: Select, session: bool) -> String {
+/// take `:terms`, and `session` restricts the walk to the docs whose column
+/// is `:session`.
+fn walk_sql(
+    direction: Direction,
+    inclusive: bool,
+    select: Select,
+    session: Option<Column>,
+) -> String {
     let (direction, from, past, comparison) = match (direction, inclusive) {
         (Direction::Ascending, false) => ("ASC", ">=", ">", ">"),
         (Direction::Ascending, true) => ("ASC", ">=", ">", ">="),
@@ -448,10 +480,10 @@ fn walk_sql(direction: Direction, inclusive: bool, select: Select, session: bool
             "AND docs.id IN (SELECT rowid FROM docs_fts WHERE docs_fts MATCH :terms)",
         ),
     };
-    let session = if session {
-        "AND docs.session = :session"
-    } else {
-        ""
+    let session = match session {
+        None => "",
+        Some(Column::Session) => "AND docs.session = :session",
+        Some(Column::Main) => "AND docs.main = :session",
     };
     // A row value over the expression would compare the same, but SQLite
     // seeks the index only for a range on the expression itself.
@@ -485,7 +517,7 @@ mod tests {
         Collapse, Counts, Filter, Interrupt, Order, Page, PlainSeal, Query, Search, SearchError,
     };
 
-    use super::{BY_ID, Direction, HIT, RELEVANCE, SESSION_ID, Select, storage, walk_sql};
+    use super::{BY_ID, Column, Direction, HIT, RELEVANCE, SESSION_ID, Select, storage, walk_sql};
     use crate::SqliteIndex;
     use crate::testing::reported;
 
@@ -525,6 +557,7 @@ mod tests {
                 &[
                     "SEARCH docs USING INTEGER PRIMARY KEY",
                     "SEARCH sessions USING INTEGER PRIMARY KEY",
+                    "SEARCH mains USING INTEGER PRIMARY KEY",
                 ][..],
             ),
             (
@@ -537,7 +570,13 @@ mod tests {
                 ],
             ),
             (SESSION_ID, &["sqlite_autoindex_sessions_1 (handle=?)"]),
-            (RELEVANCE, &["SEARCH sessions USING INTEGER PRIMARY KEY"]),
+            (
+                RELEVANCE,
+                &[
+                    "SEARCH sessions USING INTEGER PRIMARY KEY",
+                    "SEARCH mains USING INTEGER PRIMARY KEY",
+                ],
+            ),
         ] {
             let plan = plan(&index, sql);
             for seek in seeks {
@@ -556,15 +595,16 @@ mod tests {
         for direction in [Direction::Descending, Direction::Ascending] {
             for inclusive in [false, true] {
                 for select in [Select::Views, Select::CandidateIds] {
-                    for session in [false, true] {
+                    for session in [None, Some(Column::Session), Some(Column::Main)] {
                         let sql = walk_sql(direction, inclusive, select, session);
                         let plan = plan(&index, &sql);
-                        let seek = if session {
-                            "INDEX docs_sessions (session=? AND <expr>"
-                        } else if select == Select::CandidateIds {
-                            "SEARCH docs USING INTEGER PRIMARY KEY"
-                        } else {
-                            "INDEX docs_time (<expr>"
+                        let seek = match session {
+                            Some(Column::Session) => "INDEX docs_sessions (session=? AND <expr>",
+                            Some(Column::Main) => "INDEX docs_mains (main=? AND <expr>",
+                            None if select == Select::CandidateIds => {
+                                "SEARCH docs USING INTEGER PRIMARY KEY"
+                            }
+                            None => "INDEX docs_time (<expr>",
                         };
                         assert!(plan.contains(seek), "{sql}: {plan}");
                         assert!(!plan.contains("SCAN docs "), "{sql}: {plan}");
@@ -616,7 +656,7 @@ mod tests {
     #[test]
     fn a_page_deep_in_a_time_order_costs_what_the_first_does() {
         let index = timeline(5000);
-        for session in [false, true] {
+        for session in [None, Some(Column::Session), Some(Column::Main)] {
             let sql = walk_sql(Direction::Descending, false, Select::Views, session);
             let (scans, sorts, first) = counters(&index, &sql, 5001);
             assert_eq!((scans, sorts), (0, 0), "{sql}");

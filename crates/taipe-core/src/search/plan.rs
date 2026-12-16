@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::ops::{ControlFlow, Range};
 
 use bumpalo::Bump;
@@ -42,6 +43,9 @@ pub struct Plan<'q> {
     at: Checkpoint,
     after: Option<After>,
     time: Option<Range<Timestamp>>,
+    /// The main session as of the page's position of each stored main
+    /// session asked about.
+    mains: RefCell<HashMap<SessionHandle, SessionHandle>>,
 }
 
 /// The metadata a search filters a doc by, without its text, borrowed from
@@ -51,6 +55,8 @@ pub struct DocView<'a> {
     pub id: DocId,
     pub ts: Option<Timestamp>,
     pub session: Option<SessionHandle>,
+    /// The stored main session.
+    pub main: Option<SessionHandle>,
     pub kind: Kind,
     pub tool: Option<&'a str>,
 }
@@ -61,6 +67,7 @@ impl<'a> From<&'a Doc> for DocView<'a> {
             id: doc.id,
             ts: doc.ts,
             session: doc.session,
+            main: doc.main,
             kind: doc.kind,
             tool: doc.tool.as_deref(),
         }
@@ -195,6 +202,7 @@ impl<'q> Plan<'q> {
             at,
             after,
             time,
+            mains: RefCell::new(HashMap::new()),
         })
     }
 
@@ -239,6 +247,25 @@ impl<'q> Plan<'q> {
     #[must_use]
     pub fn kept_sessions(&self) -> Option<&HashSet<SessionHandle>> {
         self.kept.as_ref()
+    }
+
+    /// Returns the main session of `doc` as of the page's position, which a
+    /// search collapsed by session keeps one hit of: `None` for a doc
+    /// without a session.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error the index does.
+    pub fn main_session(&self, doc: &DocView<'_>) -> Result<Option<SessionHandle>, StorageError> {
+        let Some(stored) = doc.main else {
+            return Ok(None);
+        };
+        if let Some(&main) = self.mains.borrow().get(&stored) {
+            return Ok(Some(main));
+        }
+        let main = SessionTree::main_session(self.index, stored, self.at.lsn)?;
+        self.mains.borrow_mut().insert(stored, main);
+        Ok(Some(main))
     }
 
     /// Returns whether `doc` passes every part of the query and the
@@ -288,8 +315,9 @@ impl<'q> Plan<'q> {
 
     /// Returns the page of `chosen`, reading each doc and its entry's
     /// printed reference with `read`, printing its handles among those of
-    /// the plan's index and its tool among the docs up to the page's
-    /// position, and sealing its cursor. A doc whose text does not
+    /// the plan's index, the main session's in place of its own under
+    /// [`Collapse::Session`](super::Collapse::Session), and its tool among
+    /// the docs up to the page's position, and sealing its cursor. A doc whose text does not
     /// read back, for which `read` gives `None`, is left out.
     ///
     /// # Errors
@@ -312,8 +340,12 @@ impl<'q> Plan<'q> {
             })
             .map(|read| {
                 let (doc, reference) = read?;
-                let session = doc
-                    .session
+                let session = if self.collapses() {
+                    self.main_session(&DocView::from(&doc))?
+                } else {
+                    doc.session
+                };
+                let session = session
                     .map(|session| self.index.printed_session(session))
                     .transpose()?;
                 let tool = doc.printed_tool(self.index, self.at.lsn)?;
@@ -575,9 +607,14 @@ impl Ranked<'_> {
         self.plan.interrupt.check()?;
         self.plan.fed();
         if let Some(chars) = self.plan.check(doc, text, &mut self.scratch)? {
+            let main_session = if self.plan.collapses() {
+                self.plan.main_session(doc)?
+            } else {
+                None
+            };
             self.matches.push(Match {
                 key: TimeKey::new(doc.ts, doc.id),
-                session: doc.session,
+                main_session,
                 tf: self.bump.alloc_slice_copy(&self.scratch.tf),
                 chars,
             });
@@ -601,7 +638,7 @@ impl Ranked<'_> {
         let mut ranked = rank(&self.matches).into_iter().filter(|&(i, _)| {
             !self.plan.collapses()
                 || self.matches[i]
-                    .session
+                    .main_session
                     .is_none_or(|session| seen.insert(session))
         });
         let hits: Vec<_> = ranked
@@ -632,9 +669,9 @@ impl Timeline<'_> {
     /// hit is known to follow. Reads its text as [`Plan::admits`] does.
     ///
     /// Docs at or before the cursor may be fed, and then only tell which
-    /// sessions had their hit on an earlier page. A backend that starts at
-    /// the cursor answers that instead through `shown_earlier`, which is
-    /// asked about each session it has not fed a doc of under
+    /// main sessions had their hit on an earlier page. A backend that starts
+    /// at the cursor answers that instead through `shown_earlier`, which is
+    /// asked about each main session it has not fed a doc of under
     /// [`Collapse::Session`](super::Collapse::Session).
     ///
     /// # Errors
@@ -660,12 +697,12 @@ impl Timeline<'_> {
                 _ => key < cursor,
             });
         if self.plan.collapses()
-            && let Some(session) = doc.session
+            && let Some(main) = self.plan.main_session(doc)?
         {
-            if !self.seen.insert(session) {
+            if !self.seen.insert(main) {
                 return Ok(ControlFlow::Continue(()));
             }
-            if !follows || shown_earlier(session)? {
+            if !follows || shown_earlier(main)? {
                 return Ok(ControlFlow::Continue(()));
             }
         } else if !follows {

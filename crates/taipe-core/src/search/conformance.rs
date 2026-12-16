@@ -80,6 +80,10 @@ macro_rules! search_conformance {
             a_kept_session_s_own_docs_pass_before_its_link,
             a_child_s_docs_wait_for_its_link,
             cycles_and_long_chains_end_the_walk,
+            a_collapsed_search_lists_main_sessions,
+            a_collapsed_hit_prints_a_main_session_without_a_row,
+            a_link_stated_after_a_page_s_position_does_not_change_a_collapsed_page,
+            a_collapsed_walk_ends_on_long_chains_and_cycles,
         );
     };
     (@tests $new:expr; $($name:ident),* $(,)?) => {
@@ -887,6 +891,185 @@ pub fn cycles_and_long_chains_end_the_walk(index: &mut dyn Searchable) {
         assert_eq!(pages(index, &query).concat(), [1, 2], "{named}");
         let query = excluding(&[named], Order::Oldest, 1);
         assert_eq!(pages(index, &query).concat(), [3], "{named}");
+    }
+}
+
+fn collapsed(order: Order, terms: &[&str], limit: u16) -> Query {
+    Query {
+        order,
+        limit,
+        collapse: Some(Collapse::Session),
+        ..query(terms)
+    }
+}
+
+/// Returns how a hit prints `session`'s handle among the sessions `names`.
+fn printed_among(session: &str, names: &[&str]) -> Printed {
+    Printed::handle(&handle(session).0, names.iter().map(|name| handle(name).0))
+}
+
+/// Follows `query` page by page, returning each hit's LSN with the handle it
+/// prints.
+fn hits_with_handles(index: &dyn Searchable, query: &Query) -> Vec<(u64, Option<Printed>)> {
+    let mut query = query.clone();
+    let mut hits = Vec::new();
+    loop {
+        let page = index
+            .search(&query, &PlainSeal, &Interrupt::NEVER, &Counts::default())
+            .expect("search");
+        hits.extend(
+            page.hits
+                .iter()
+                .map(|hit| (lsn_of(hit), hit.session.clone())),
+        );
+        match page.next {
+            Some(next) => query.after = Some(next),
+            None => return hits,
+        }
+    }
+}
+
+pub fn a_collapsed_search_lists_main_sessions(index: &mut dyn Searchable) {
+    let held = ["s", "s/a", "q", "p", "c"];
+    let printed = |session: &str| Some(printed_among(session, &held));
+    trees(index, false);
+    for limit in [1, 2, 10] {
+        let query = collapsed(Order::Oldest, &[], limit);
+        assert_eq!(
+            hits_with_handles(index, &query),
+            [
+                (1, printed("s")),
+                (3, printed("q")),
+                (4, printed("p")),
+                (5, printed("c")),
+            ],
+            "{query:?}"
+        );
+    }
+    trees(index, true);
+    for limit in [1, 2, 10] {
+        for (order, terms, expected) in [
+            (Order::Oldest, &[][..], [(1, "s"), (3, "q"), (4, "p")]),
+            (Order::Newest, &[], [(10, "p"), (9, "q"), (6, "s")]),
+            (Order::Newest, &["word"], [(10, "p"), (9, "q"), (6, "s")]),
+            (Order::Relevance, &["word"], [(10, "p"), (9, "q"), (6, "s")]),
+        ] {
+            let query = collapsed(order, terms, limit);
+            let expected: Vec<_> = expected
+                .iter()
+                .map(|&(lsn, session)| (lsn, printed(session)))
+                .collect();
+            assert_eq!(hits_with_handles(index, &query), expected, "{query:?}");
+            let kept = Query {
+                filter: Filter {
+                    sessions: vec![whole("s/a"), whole("c")],
+                    ..Filter::default()
+                },
+                ..query
+            };
+            let expected: Vec<_> = match order {
+                Order::Oldest => vec![(2, printed("s")), (5, printed("p"))],
+                _ => vec![(10, printed("p")), (6, printed("s"))],
+            };
+            assert_eq!(hits_with_handles(index, &kept), expected, "{kept:?}");
+        }
+    }
+}
+
+/// A main session reached by a link alone has no row: a collapsed hit
+/// prints its handle, and a start of it names no session.
+pub fn a_collapsed_hit_prints_a_main_session_without_a_row(index: &mut dyn Searchable) {
+    index.reset(HEADER).expect("reset");
+    apply_links(
+        index,
+        3,
+        [
+            dated(1, Some(1), Some("k"), "word"),
+            dated(3, Some(3), Some("x"), "word"),
+        ],
+        [link(2, "k", "r")],
+    );
+    let hits = hits_with_handles(index, &collapsed(Order::Oldest, &[], 1));
+    let rowless = printed_among("r", &["k", "x"]);
+    assert_eq!(
+        hits,
+        [
+            (1, Some(rowless.clone())),
+            (3, Some(printed_among("x", &["k", "x"])))
+        ]
+    );
+    let start: HandlePrefix = rowless.0.parse().unwrap();
+    let refused = index.search(
+        &sessions_query(vec![start], vec![]),
+        &PlainSeal,
+        &Interrupt::NEVER,
+        &Counts::default(),
+    );
+    assert!(
+        matches!(refused, Err(SearchError::UnknownSession(Input::Session(0)))),
+        "{refused:?}"
+    );
+}
+
+pub fn a_link_stated_after_a_page_s_position_does_not_change_a_collapsed_page(
+    index: &mut dyn Searchable,
+) {
+    trees(index, false);
+    let query = collapsed(Order::Oldest, &[], 1);
+    let first = index
+        .search(&query, &PlainSeal, &Interrupt::NEVER, &Counts::default())
+        .expect("search");
+    assert_eq!(lsns(&first), [1]);
+    trees(index, true);
+    let later = Query {
+        after: first.next,
+        ..query.clone()
+    };
+    assert_eq!(pages(index, &later).concat(), [3, 4, 5]);
+    assert_eq!(pages(index, &query).concat(), [1, 3, 4]);
+}
+
+pub fn a_collapsed_walk_ends_on_long_chains_and_cycles(index: &mut dyn Searchable) {
+    for (parent_mains, oldest) in [(true, &[1][..]), (false, &[1, 18])] {
+        chain(index, parent_mains);
+        for limit in [1, 10] {
+            let query = collapsed(Order::Oldest, &[], limit);
+            assert_eq!(pages(index, &query).concat(), oldest, "{query:?}");
+            let query = collapsed(Order::Newest, &["word"], limit);
+            let newest: Vec<u64> = (if parent_mains { &[18][..] } else { &[17, 18] })
+                .iter()
+                .rev()
+                .copied()
+                .collect();
+            assert_eq!(pages(index, &query).concat(), newest, "{query:?}");
+        }
+        if !parent_mains {
+            let names: Vec<String> = (0..=17).map(|i| format!("c{i}")).collect();
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            let hits = hits_with_handles(index, &collapsed(Order::Oldest, &[], 1));
+            assert_eq!(
+                hits,
+                [
+                    (1, Some(printed_among("c0", &names))),
+                    (18, Some(printed_among("c1", &names))),
+                ]
+            );
+        }
+    }
+    index.reset(HEADER).expect("reset");
+    apply_links(
+        index,
+        3,
+        [
+            dated(1, Some(1), Some("a"), "word"),
+            dated(2, Some(2), Some("b"), "word"),
+            dated(3, Some(3), Some("d"), "word"),
+        ],
+        [link(1, "a", "b"), link(2, "b", "a")],
+    );
+    for limit in [1, 10] {
+        let query = collapsed(Order::Oldest, &[], limit);
+        assert_eq!(pages(index, &query).concat(), [1, 2, 3], "{query:?}");
     }
 }
 
