@@ -105,7 +105,7 @@ When the server last stored an entry of a stream, by its own clock. The
 log keeps it with the stream's head.
 
 **Stored time**:
-The time of the store that stored an entry, by the server's clock.
+The time at which an append stored an entry, by the server's clock.
 _Avoid_: append time
 
 **Digest**:

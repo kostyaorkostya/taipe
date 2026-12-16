@@ -49,10 +49,11 @@ it, as it keeps the entry's LSN
 The option rejected above, backing up a time, is taken for the stored
 time and not for the append time, which stays out of backups as it was.
 The two are different things: the append time says when a stream was
-last written to, and a restore resets it; the stored time says when the
-store that holds the entry stored it, and a restore keeps it. A backup
-of what a backup restored is still the same bytes. Two logs of the same
-entries stored at different times now back up to different bytes.
+last written to, and a restore resets it; the stored time says when an
+append stored the entry, and a restore or an unarchive keeps it. A
+backup of what a backup restored is still the same bytes. Two logs of
+the same entries stored at different times now back up to different
+bytes.
 
 - Entries that arrive late are stamped late: files a collector finds
   when it first starts take the time they are stored, not the time they
@@ -64,9 +65,8 @@ entries stored at different times now back up to different bytes.
   another topic chain from its LSN on when it is stored with another
   stored time, and an index that folded the first copy rewinds. A restore
   or an unarchive checks the stored times a file holds against the end it
-  must reach. No entry digest and no generation chain covers it, and no
-  append is decided on it.
-- The append time stays in no chain. The stored time was first meant to
-  be kept out of every chain as the append time is; that is reversed for
-  the topic chain, because a parser observes the stored time and never
-  the append time.
+  must reach. It is in no `digest`, no `stored_digest` and no
+  generation chain, and no append is decided on it.
+- The append time stays in no chain. Keeping the stored time out of
+  every chain, as the append time is, was rejected: a parser observes
+  the stored time and never the append time.
