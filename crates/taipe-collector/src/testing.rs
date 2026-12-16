@@ -2,13 +2,20 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 
-use crate::{Harness, RootConfig, RootName};
+use taipe_core::log;
+
+use crate::{FilePatterns, RootConfig, RootName};
 
 pub fn claude_root(dir: &Path) -> RootConfig {
     RootConfig {
         name: RootName::try_from("claude".to_owned()).unwrap(),
         path: dir.to_owned(),
-        harness: Harness::ClaudeCode,
+        harness: log::Harness::from("claude-code-cli"),
+        files: FilePatterns::new(
+            &["**/*.jsonl"],
+            &["**/subagents/*.meta.json", "**/tool-results/*.txt"],
+        )
+        .unwrap(),
     }
 }
 

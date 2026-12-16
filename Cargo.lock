@@ -2508,6 +2508,7 @@ dependencies = [
  "bytes",
  "compio",
  "futures-util",
+ "glob",
  "jiff",
  "local-event",
  "mimalloc",

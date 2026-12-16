@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
-use taipe_collector::{FileKind, Harness};
+use taipe_collector::{FileKind, FilePatterns};
 
 use crate::{Generator, at};
 
@@ -17,7 +17,11 @@ use crate::{Generator, at};
 pub struct Manifest {
     /// The root, relative to the corpus directory or absolute.
     pub root: PathBuf,
+    /// The root's harness and patterns, as a collector's configuration gives
+    /// them.
     pub harness: &'static str,
+    pub transcripts: &'static [&'static str],
+    pub write_once: &'static [&'static str],
     pub origin: Origin,
     pub bytes: u64,
     /// The newline-terminated lines of every file.
@@ -56,6 +60,11 @@ impl Manifest {
 
     /// The root under a synthetic corpus's directory.
     pub const SYNTHETIC_ROOT: &str = "projects";
+
+    /// The block docs/harnesses/claude-code.md gives for a Claude Code root.
+    const HARNESS: &str = "claude-code-cli";
+    const TRANSCRIPTS: &[&str] = &["**/*.jsonl"];
+    const WRITE_ONCE: &[&str] = &["**/subagents/*.meta.json", "**/tool-results/*.txt"];
 
     /// Makes the directory `dir`, open to its owner alone, and writes a corpus
     /// of `bytes` from `seed` under it, with its manifest.
@@ -100,24 +109,27 @@ impl Manifest {
     }
 
     /// Reads the files a Claude Code collector reads under `dir.join(&root)`,
-    /// by the collector's rule: symlinks and what is not a regular file or a
-    /// directory are skipped, a transcript gives an entry for each
-    /// newline-terminated line, and a write-once file gives one unless it is
-    /// empty.
+    /// by the collector's rule: symlinks, what is not a regular file or a
+    /// directory, and paths the root's patterns do not match, a path that is
+    /// not UTF-8 among them, are skipped; a transcript gives an entry for
+    /// each newline-terminated line, and a write-once file gives one unless
+    /// it is empty.
     ///
     /// # Errors
     ///
-    /// Returns the error of reading a directory or a file, and
-    /// [`io::ErrorKind::InvalidData`] for a path that is not UTF-8.
+    /// Returns the error of reading a directory or a file.
     pub fn read(dir: &Path, root: PathBuf, origin: Origin) -> io::Result<Self> {
-        let harness = Harness::ClaudeCode;
+        let files = FilePatterns::new(Self::TRANSCRIPTS, Self::WRITE_ONCE)
+            .expect("the Claude Code patterns parse");
         let base = dir.join(&root);
         let mut found = Vec::new();
-        Self::find(harness, &base, Path::new(""), &mut found)?;
+        Self::find(&files, &base, Path::new(""), &mut found)?;
         found.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
         let mut manifest = Self {
             root,
-            harness: "claude-code",
+            harness: Self::HARNESS,
+            transcripts: Self::TRANSCRIPTS,
+            write_once: Self::WRITE_ONCE,
             origin,
             bytes: 0,
             lines: 0,
@@ -139,7 +151,7 @@ impl Manifest {
     }
 
     fn find(
-        harness: Harness,
+        files: &FilePatterns,
         base: &Path,
         relative: &Path,
         found: &mut Vec<(String, FileKind)>,
@@ -150,17 +162,12 @@ impl Manifest {
             let path = relative.join(entry.file_name());
             let file_type = entry.file_type()?;
             if file_type.is_dir() {
-                Self::find(harness, base, &path, found)?;
+                Self::find(files, base, &path, found)?;
             } else if file_type.is_file()
-                && let Some(kind) = harness.kind(&path)
+                && let Some(kind) = files.kind(&path)
+                && let Some(path) = path.to_str()
             {
-                let path = path.into_os_string().into_string().map_err(|path| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("{} is not UTF-8", path.display()),
-                    )
-                })?;
-                found.push((path, kind));
+                found.push((path.to_owned(), kind));
             }
         }
         Ok(())

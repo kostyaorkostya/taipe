@@ -4,9 +4,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
+use taipe_core::log;
 use taipe_log::LogConfig;
+use taipe_wire::ingest::MAX_HARNESS;
 
-use crate::Harness;
+use crate::{BadPattern, FilePatterns};
 
 /// The collector's configuration file.
 #[derive(Debug, Deserialize)]
@@ -31,16 +33,53 @@ pub struct CollectorConfig {
     pub roots: Vec<RootConfig>,
 }
 
-/// A directory the collector tails, and the harness that writes it.
+/// A directory the collector tails, the harness that writes it and the
+/// patterns of the files it collects.
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "RootTable")]
 pub struct RootConfig {
     /// The first component of every stream's path under this root, so that a
     /// root that moves keeps its streams.
     pub name: RootName,
     /// The directory, an absolute path.
     pub path: PathBuf,
-    pub harness: Harness,
+    /// The name every append of the root's files carries.
+    pub harness: log::Harness,
+    pub files: FilePatterns,
+}
+
+/// A root as its configuration table gives it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RootTable {
+    name: RootName,
+    path: PathBuf,
+    harness: String,
+    #[serde(default)]
+    transcripts: Vec<String>,
+    #[serde(default)]
+    write_once: Vec<String>,
+}
+
+impl TryFrom<RootTable> for RootConfig {
+    type Error = ConfigError;
+
+    fn try_from(table: RootTable) -> Result<Self, ConfigError> {
+        if table.harness.is_empty() || table.harness.len() > MAX_HARNESS {
+            return Err(ConfigError::HarnessName(table.name));
+        }
+        let files = FilePatterns::new(&table.transcripts, &table.write_once)
+            .map_err(|error| ConfigError::Pattern(table.name.clone(), error))?;
+        if files.is_empty() {
+            return Err(ConfigError::NoPattern(table.name));
+        }
+        Ok(Self {
+            name: table.name,
+            path: table.path,
+            harness: log::Harness(table.harness),
+            files,
+        })
+    }
 }
 
 /// A root's name: 1 to 64 bytes, not `.` or `..`, without `/` or NUL.
@@ -93,6 +132,12 @@ pub enum ConfigError {
     RelativeRoot(RootName),
     #[error("rescan must be longer than zero")]
     ZeroRescan,
+    #[error("root {0}'s harness must be 1 to {MAX_HARNESS} bytes")]
+    HarnessName(RootName),
+    #[error("root {0} has no pattern")]
+    NoPattern(RootName),
+    #[error("root {0}'s {1}")]
+    Pattern(RootName, BadPattern),
 }
 
 impl CollectorConfig {
@@ -139,6 +184,7 @@ impl CollectorConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::FileKind;
 
     fn config(text: &str) -> Result<CollectorConfig, toml::de::Error> {
         toml::from_str(text)
@@ -151,16 +197,72 @@ credential = "collector.json"
 [[root]]
 name = "claude"
 path = "/home/agent/.claude/projects"
-harness = "claude-code"
+harness = "claude-code-cli"
+transcripts = ["**/*.jsonl"]
+write_once = ["**/subagents/*.meta.json", "**/tool-results/*.txt"]
 "#;
 
     #[test]
-    fn a_config_names_its_roots_and_their_harnesses() {
+    fn a_config_names_its_roots_their_harnesses_and_their_patterns() {
         let config = config(ONE_ROOT).unwrap();
         config.validate().unwrap();
         assert_eq!(config.rescan, Duration::from_mins(5));
-        assert_eq!(config.roots[0].name.as_str(), "claude");
-        assert_eq!(config.roots[0].harness, Harness::ClaudeCode);
+        let root = &config.roots[0];
+        assert_eq!(root.name.as_str(), "claude");
+        assert_eq!(root.harness, log::Harness::from("claude-code-cli"));
+        let kind = |path: &str| root.files.kind(Path::new(path));
+        assert_eq!(kind("p/s.jsonl"), Some(FileKind::Lines));
+        assert_eq!(kind("p/s/tool-results/t.txt"), Some(FileKind::WriteOnce));
+        assert_eq!(kind("p/s/notes.txt"), None);
+    }
+
+    #[test]
+    fn a_root_takes_any_harness_name_of_1_to_64_bytes_and_may_leave_out_a_list() {
+        for harness in ["claude-code", "codex", "x", &"h".repeat(64)] {
+            let text = ONE_ROOT
+                .replace("claude-code-cli", harness)
+                .replace("write_once = [", "# write_once = [");
+            let config = config(&text).unwrap();
+            assert_eq!(config.roots[0].harness, log::Harness::from(harness));
+            assert_eq!(
+                config.roots[0]
+                    .files
+                    .kind(Path::new("p/s/tool-results/t.txt")),
+                None
+            );
+        }
+        let only_write_once = ONE_ROOT.replace("transcripts = [", "# transcripts = [");
+        let config = config(&only_write_once).unwrap();
+        assert_eq!(
+            config.roots[0]
+                .files
+                .kind(Path::new("p/s/tool-results/t.txt")),
+            Some(FileKind::WriteOnce)
+        );
+    }
+
+    #[test]
+    fn a_root_without_a_pattern_a_bad_pattern_or_a_bad_harness_name_is_refused_by_name() {
+        let refusal = |text: String| config(&text).unwrap_err().to_string();
+        let no_pattern = ONE_ROOT
+            .replace("transcripts = [", "# transcripts = [")
+            .replace("write_once = [", "# write_once = [");
+        let empty_lists = ONE_ROOT.replace(r#"["**/*.jsonl"]"#, "[]").replace(
+            r#"["**/subagents/*.meta.json", "**/tool-results/*.txt"]"#,
+            "[]",
+        );
+        for text in [no_pattern, empty_lists] {
+            assert!(refusal(text).contains("root claude has no pattern"));
+        }
+        let bad = refusal(ONE_ROOT.replace("**/subagents/", "a**/subagents/"));
+        assert!(
+            bad.contains(r#"root claude's pattern "a**/subagents/*.meta.json" does not parse"#),
+            "{bad}"
+        );
+        for harness in ["", &"h".repeat(65)] {
+            let text = ONE_ROOT.replace("claude-code-cli", harness);
+            assert!(refusal(text).contains("root claude's harness must be 1 to 64 bytes"));
+        }
     }
 
     #[test]
@@ -198,7 +300,6 @@ harness = "claude-code"
             Err(_) => true,
         };
         assert!(refused(&ONE_ROOT.replace("[[root]]", "[[roots]]")));
-        assert!(refused(&ONE_ROOT.replace("\"claude-code\"", "\"codex\"")));
         assert!(refused(&ONE_ROOT.replace("/home/agent", "home/agent")));
         assert!(refused(&format!(
             "{ONE_ROOT}\n{}",

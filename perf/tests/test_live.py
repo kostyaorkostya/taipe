@@ -182,7 +182,13 @@ def test_a_backfill_is_marked_from_its_start_to_index_complete(tmp_path: Path) -
         "rescan": "1s",
         "log": {"format": "json"},
         "root": [
-            {"name": "corpus", "path": str(tmp_path / "c" / "projects"), "harness": "claude-code"}
+            {
+                "name": "corpus",
+                "path": str(tmp_path / "c" / "projects"),
+                "harness": "claude-code-cli",
+                "transcripts": ["**/*.jsonl"],
+                "write_once": ["**/subagents/*.meta.json", "**/tool-results/*.txt"],
+            }
         ],
     }
     reported = [r["fields"]["message"] for r in lines(run_dir.path / "collector.jsonl")]

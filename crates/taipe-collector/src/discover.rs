@@ -6,8 +6,9 @@ use std::io;
 use std::pin::Pin;
 
 use bytes::Bytes;
+use taipe_core::log;
 
-use crate::{FileId, FileKind, Harness};
+use crate::{FileId, FileKind};
 
 /// What a contract's method returns when its caller must wait: a future on
 /// the collector's one thread, boxed so that the contract is object safe.
@@ -21,7 +22,7 @@ pub trait Discover {
 #[derive(Debug)]
 pub struct Changed {
     pub stream: Bytes,
-    pub harness: Harness,
+    pub harness: log::Harness,
     pub kind: FileKind,
     pub file: File,
     pub id: FileId,

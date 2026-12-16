@@ -529,7 +529,7 @@ mod tests {
 
     use super::*;
     use crate::service::{Exit, RunError};
-    use crate::{Changed, Changes, FileId, FileKind, Harness, Ingestion};
+    use crate::{Changed, Changes, FileId, FileKind, Ingestion};
 
     const SERVER: [u8; 32] = [42; 32];
     /// The lifetime, in nanoseconds, every connection's reply announces.
@@ -1951,7 +1951,7 @@ mod tests {
         let mut changes = Changes::default();
         changes.push(vec![Changed {
             stream: "claude/s.jsonl".into(),
-            harness: Harness::ClaudeCode,
+            harness: "claude-code-cli".into(),
             kind: FileKind::Lines,
             id: FileId::of(&file).unwrap(),
             file,

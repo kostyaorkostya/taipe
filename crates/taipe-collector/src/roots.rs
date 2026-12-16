@@ -139,7 +139,7 @@ impl Roots {
             }
         }
         for (root, path) in std::mem::take(&mut self.touched) {
-            if let Some(kind) = self.opened[root].harness().kind(&path) {
+            if let Some(kind) = self.opened[root].kind(&path) {
                 self.consider(root, path, kind, now, &mut changed);
             }
         }
@@ -190,7 +190,7 @@ impl Roots {
             warn!(path = %key.1.display(), "a path too long to send");
             return;
         };
-        let harness = root_of.harness();
+        let harness = root_of.harness().clone();
         self.offered.insert(key, id);
         changed.push(Changed {
             stream,

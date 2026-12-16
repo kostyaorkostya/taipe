@@ -5,10 +5,10 @@
 mod config;
 pub mod conformance;
 mod discover;
-mod harness;
 mod ingest;
 #[cfg(test)]
 mod memory;
+mod patterns;
 mod read;
 mod root;
 mod roots;
@@ -22,8 +22,8 @@ pub use config::{CollectorConfig, ConfigError, RootConfig, RootName};
 #[cfg(test)]
 use discover::Changes;
 pub use discover::{Changed, Discover, Waiting};
-pub use harness::{FileKind, Harness};
 pub use ingest::Ingestion;
+pub use patterns::{BadPattern, FileKind, FilePatterns};
 pub use read::LineLimit;
 use read::{LineReader, Stop, read_whole};
 pub use root::FileId;

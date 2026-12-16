@@ -34,7 +34,13 @@ class Collector:
             "rescan": cls.RESCAN,
             "log": {"format": "json"},
             "root": [
-                {"name": cls.ROOT, "path": str(corpus.root.absolute()), "harness": corpus.harness}
+                {
+                    "name": cls.ROOT,
+                    "path": str(corpus.root.absolute()),
+                    "harness": corpus.harness,
+                    "transcripts": corpus.transcripts,
+                    "write_once": corpus.write_once,
+                }
             ],
         }
 

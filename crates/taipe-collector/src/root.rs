@@ -14,14 +14,17 @@ use rustix::fs::{
 use taipe_wire::ingest::MAX_PATH;
 use tracing::warn;
 
-use crate::{FileKind, Harness, RootConfig, RootName};
+use taipe_core::log;
+
+use crate::{FileKind, FilePatterns, RootConfig, RootName};
 
 /// A directory the collector tails, open, so that every path under it
 /// resolves beneath it, through no symlink.
 #[derive(Debug)]
 pub struct Root {
     name: RootName,
-    harness: Harness,
+    harness: log::Harness,
+    files: FilePatterns,
     path: PathBuf,
     dir: OwnedFd,
     beneath: &'static dyn Beneath,
@@ -71,7 +74,7 @@ impl Beneath for ByComponent {
     }
 }
 
-/// A file the harness collects, as a walk found it.
+/// A file the root collects, as a walk found it.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Found {
     /// The file's path under its root.
@@ -169,7 +172,8 @@ impl Root {
         };
         Ok(Self {
             name: config.name.clone(),
-            harness: config.harness,
+            harness: config.harness.clone(),
+            files: config.files.clone(),
             path: config.path.clone(),
             dir,
             beneath,
@@ -187,8 +191,15 @@ impl Root {
     }
 
     #[must_use]
-    pub fn harness(&self) -> Harness {
-        self.harness
+    pub fn harness(&self) -> &log::Harness {
+        &self.harness
+    }
+
+    /// Returns how the file at `relative`, a path under the root, is read,
+    /// or `None` for a file the root does not collect.
+    #[must_use]
+    pub fn kind(&self, relative: &Path) -> Option<FileKind> {
+        self.files.kind(relative)
     }
 
     /// Returns the path the stream of the file at `relative` goes by: the
@@ -201,7 +212,7 @@ impl Root {
         (bytes.len() <= MAX_PATH).then(|| Bytes::copy_from_slice(bytes))
     }
 
-    /// Finds every file the harness collects under the directory at
+    /// Finds every file the root collects under the directory at
     /// `relative`, the root itself if empty, skipping symlinks and what is
     /// neither a directory nor a regular file, and calling `visit` with each
     /// directory's path before reading it. A directory under it that cannot
@@ -251,7 +262,7 @@ impl Root {
                     }
                 }
                 FileType::RegularFile => {
-                    if let Some(kind) = self.harness.kind(&path) {
+                    if let Some(kind) = self.files.kind(&path) {
                         walk.found.push(Found {
                             relative: path,
                             kind,
@@ -320,7 +331,7 @@ mod tests {
     }
 
     #[test]
-    fn a_walk_finds_what_the_harness_collects_and_nothing_through_a_symlink() {
+    fn a_walk_finds_what_the_root_collects_and_nothing_through_a_symlink() {
         let tree = tempfile::TempDir::new().unwrap();
         let outside = tempfile::TempDir::new().unwrap();
         let dir = tree.path();

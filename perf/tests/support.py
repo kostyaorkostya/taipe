@@ -115,7 +115,9 @@ def corpus(path: Path) -> Path:
         json.dumps(
             {
                 "root": "projects",
-                "harness": "claude-code",
+                "harness": "claude-code-cli",
+                "transcripts": ["**/*.jsonl"],
+                "write_once": ["**/subagents/*.meta.json", "**/tool-results/*.txt"],
                 "origin": {"kind": "synthetic", "seed": 3, "bytes": 100},
                 "bytes": 104,
                 "lines": 2,

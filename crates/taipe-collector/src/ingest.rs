@@ -99,7 +99,7 @@ impl<'a> Ingestion<'a> {
                     self.streams.insert(
                         path.clone(),
                         Stream {
-                            harness: changed.harness.into(),
+                            harness: changed.harness,
                             kind: changed.kind,
                             file: Some(changed.file),
                             id: changed.id,
@@ -628,7 +628,6 @@ mod tests {
 
     use super::*;
 
-    use crate::Harness;
     use crate::memory::{Fault, MemoryUpload};
     use crate::testing::{append, claude_root};
     use taipe_core::clock::SystemClock;
@@ -642,7 +641,7 @@ mod tests {
         let id = FileId::of(&file).unwrap();
         Changed {
             stream: Bytes::from(format!("claude/{relative}")),
-            harness: Harness::ClaudeCode,
+            harness: "claude-code-cli".into(),
             kind,
             file,
             id,

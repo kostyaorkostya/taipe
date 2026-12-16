@@ -201,9 +201,10 @@ fn file(path: &str, content: &[u8], lines: u64, entries: u64) -> CorpusFile {
 }
 
 /// The expected entries are written by hand from the collector's rule:
-/// `Harness::kind`, which [`Manifest`] calls, and the reading of each kind in
-/// taipe-collector's `read.rs` and `ingest.rs`, which it restates. A change
-/// to that reading is not caught here.
+/// `FilePatterns::kind` under the Claude Code patterns, which [`Manifest`]
+/// calls, and the reading of each kind in taipe-collector's `read.rs` and
+/// `ingest.rs`, which it restates. A change to that reading is not caught
+/// here.
 #[test]
 fn expected_entries_follow_the_collectors_rule() {
     let dir = TempDir::new().unwrap();
@@ -239,7 +240,9 @@ fn expected_entries_follow_the_collectors_rule() {
         manifest,
         Manifest {
             root: root.clone(),
-            harness: "claude-code",
+            harness: "claude-code-cli",
+            transcripts: &["**/*.jsonl"],
+            write_once: &["**/subagents/*.meta.json", "**/tool-results/*.txt"],
             origin: Origin::SessionLogs,
             bytes: files.iter().map(|file| file.bytes).sum(),
             lines: 4,
@@ -259,14 +262,16 @@ fn expected_entries_follow_the_collectors_rule() {
 }
 
 #[test]
-fn a_path_that_is_not_utf8_is_refused() {
+fn a_path_that_is_not_utf8_is_left_out_as_the_collector_leaves_it() {
     let dir = TempDir::new().unwrap();
     let root = dir.path().join("projects");
     write(&root.join(OsStr::from_bytes(b"\xff/s.jsonl")), b"{}\n");
+    write(&root.join("p/s.jsonl"), b"{}\n");
 
-    let error = Manifest::read(dir.path(), root, Origin::SessionLogs).unwrap_err();
+    let manifest = Manifest::read(dir.path(), root, Origin::SessionLogs).unwrap();
 
-    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    let paths: Vec<_> = manifest.files.iter().map(|file| &file.path).collect();
+    assert_eq!(paths, ["p/s.jsonl"]);
 }
 
 #[test]
@@ -407,7 +412,12 @@ fn the_binary_generates_and_describes_a_corpus() {
     let generated = read_manifest(&generated);
     let described = read_manifest(&described);
     assert_eq!(generated["root"], "projects");
-    assert_eq!(generated["harness"], "claude-code");
+    assert_eq!(generated["harness"], "claude-code-cli");
+    assert_eq!(generated["transcripts"], json!(["**/*.jsonl"]));
+    assert_eq!(
+        generated["write_once"],
+        json!(["**/subagents/*.meta.json", "**/tool-results/*.txt"])
+    );
     assert_eq!(
         generated["origin"],
         json!({"kind": "synthetic", "seed": 3, "bytes": 50000})

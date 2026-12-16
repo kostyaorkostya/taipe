@@ -26,7 +26,8 @@ fn configure(dir: &Path, server: &str) -> PathBuf {
         &config,
         format!(
             "server = \"{server}\"\ncredential = \"collector.json\"\n\n[log]\nformat = \"json\"\n\n\
-             [[root]]\nname = \"claude\"\npath = \"{}\"\nharness = \"claude-code\"\n",
+             [[root]]\nname = \"claude\"\npath = \"{}\"\nharness = \"claude-code-cli\"\n\
+             transcripts = [\"**/*.jsonl\"]\n",
             dir.join("projects").display()
         ),
     )
@@ -69,6 +70,22 @@ fn a_configuration_refused_exits_with_its_own_status() {
     fs::write(&config, text.replace("[[root]]", "[[roots]]")).unwrap();
     let status = exited(start(&config), Duration::from_secs(10));
     assert_exit(status, Exit::Refused);
+}
+
+#[test]
+fn a_root_without_a_pattern_or_with_one_that_does_not_parse_is_refused_at_start() {
+    let dir = TempDir::new().unwrap();
+    let config = configure(dir.path(), "127.0.0.1:1");
+    let text = fs::read_to_string(&config).unwrap();
+    for patterns in ["", "transcripts = [\"a**/b\"]\n"] {
+        fs::write(
+            &config,
+            text.replace("transcripts = [\"**/*.jsonl\"]\n", patterns),
+        )
+        .unwrap();
+        let status = exited(start(&config), Duration::from_secs(10));
+        assert_exit(status, Exit::Refused);
+    }
 }
 
 #[test]

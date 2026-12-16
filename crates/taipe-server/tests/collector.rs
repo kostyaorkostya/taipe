@@ -9,7 +9,8 @@ use taipe_core::clock::{Clock as _, SystemClock};
 use rustix::process::{Pid, Signal, kill_process};
 use taipe_client::Credential;
 use taipe_collector::{
-    Harness, Ingestion, RootConfig, RootName, Roots, Server as Upload, Upload as _, UploadError,
+    FilePatterns, Ingestion, RootConfig, RootName, Roots, Server as Upload, Upload as _,
+    UploadError,
 };
 use taipe_core::log::{self, Kept, LogRead, Lsn, ReadLimit};
 use taipe_sqlite::{SqliteReader, log_path};
@@ -67,7 +68,12 @@ async fn collect(server: &Server, credential: Credential, tree: &Path, long: Dur
         &[RootConfig {
             name: RootName::try_from("claude".to_owned()).unwrap(),
             path: tree.to_owned(),
-            harness: Harness::ClaudeCode,
+            harness: log::Harness::from("claude-code-cli"),
+            files: FilePatterns::new(
+                &["**/*.jsonl"],
+                &["**/subagents/*.meta.json", "**/tool-results/*.txt"],
+            )
+            .unwrap(),
         }],
         Duration::from_secs(3600),
         Box::new(taipe_core::clock::SystemClock),
@@ -173,7 +179,9 @@ fn the_collector_runs_sandboxed_and_stops_cleanly() {
         &config,
         format!(
             "server = \"{}\"\ncredential = \"collector.json\"\n\n[log]\nformat = \"json\"\n\n\
-             [[root]]\nname = \"claude\"\npath = \"{}\"\nharness = \"claude-code\"\n",
+             [[root]]\nname = \"claude\"\npath = \"{}\"\nharness = \"claude-code-cli\"\n\
+             transcripts = [\"**/*.jsonl\"]\n\
+             write_once = [\"**/subagents/*.meta.json\", \"**/tool-results/*.txt\"]\n",
             server.address("ingest"),
             tree.path().display()
         ),

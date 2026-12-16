@@ -11,6 +11,7 @@ argh.workspace = true
 bytes.workspace = true
 compio = { workspace = true, features = ["net", "time"] }
 futures-util.workspace = true
+glob.workspace = true
 jiff = { workspace = true, features = ["serde"] }
 local-event.workspace = true
 mimalloc.workspace = true

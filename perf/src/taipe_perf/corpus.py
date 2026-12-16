@@ -13,6 +13,8 @@ class Corpus:
     path: Path
     root: Path
     harness: str
+    transcripts: list[str]
+    write_once: list[str]
     sha256: str
     bytes: int
     entries: int
@@ -33,6 +35,8 @@ class Corpus:
                 path=path,
                 root=path / table["root"],
                 harness=table["harness"],
+                transcripts=table["transcripts"],
+                write_once=table["write_once"],
                 sha256=table["sha256"],
                 bytes=table["bytes"],
                 entries=table["entries"],
