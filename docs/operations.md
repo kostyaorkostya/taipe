@@ -754,13 +754,11 @@ fields are refused.
   every append of the root's files carries it, and the indexer reads them
   with the parser of that name, if there is one
   ([spec/index.md](spec/index.md)).
-- `transcripts` and `write_once` are lists of patterns, each matched
-  against a file's path under the root: a file matching a `transcripts`
-  pattern is read line by line, one matching only a `write_once` pattern
-  is read whole, and any other file is not collected. Either key may be
-  left out, and is then empty. A root needs at least one pattern, and
-  every pattern must parse.
-  [spec/collector.md](spec/collector.md) gives the patterns' syntax. Each
+- `transcripts` and `write_once` are lists of patterns of the files read
+  as transcripts and as write-once files, matched as
+  [spec/collector.md](spec/collector.md#roots-and-streams) says. Either
+  key may be left out, and is then empty. A root needs at least one
+  pattern, and every pattern must parse. Each
   harness's note under [harnesses/](harnesses/claude-code.md) gives the
   root to configure for it. Claude Code's is:
 
