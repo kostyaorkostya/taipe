@@ -30,8 +30,8 @@ why it reads so little of the record in
   makes up most of a short transcript.
 
 A collector's root points at `~/.claude/projects`. The collector reads
-every `*.jsonl` beneath the root line by line, and `subagents/*.meta.json` and
-`tool-results/*.txt` as write-once files
+every `*.jsonl` beneath the root line by line, and
+`subagents/*.meta.json` and `tool-results/*.txt` as write-once files
 ([operations.md](../operations.md#running-the-collector)):
 
 ```toml
