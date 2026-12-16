@@ -5,6 +5,7 @@ mod handle;
 mod indexer;
 mod indexes;
 mod memory;
+mod tree;
 mod trigram;
 mod verify;
 mod watch;
@@ -18,6 +19,7 @@ pub use indexer::{IndexError, Indexed, Indexer, Recovery, Step};
 pub use indexes::{Indexes, Indexing, MemoryIndexes};
 pub use memory::MemoryIndex;
 pub use strum::VariantArray;
+pub use tree::SessionTree;
 pub use trigram::{NulInTerm, match_expression, trigrams};
 pub use verify::{Checked, Finding, Opened, ScrubbedLog, Verifiable, Verifier};
 pub use watch::{Heartbeat, Skips, Watch};
@@ -94,6 +96,16 @@ pub trait IndexRead {
             .map(|doc| (doc.id, doc.tool)))
     }
 
+    /// Returns the docs whose own session is `session` in [`DocId`] order,
+    /// none past `upto`.
+    fn docs_of_session(&self, session: SessionHandle, upto: Lsn) -> Result<Vec<Doc>, StorageError> {
+        Ok(self
+            .scan(None, upto, usize::MAX)?
+            .into_iter()
+            .filter(|doc| doc.session == Some(session))
+            .collect())
+    }
+
     /// Returns what the session's handle was derived from, if the index
     /// holds a row for it.
     fn session(&self, handle: SessionHandle) -> Result<Option<SessionRow>, StorageError>;
@@ -108,6 +120,10 @@ pub trait IndexRead {
     /// Returns the parent links the index holds that the entry at `lsn`
     /// stated, in the order of their children's handles.
     fn links_at(&self, lsn: Lsn) -> Result<Vec<Link>, StorageError>;
+
+    /// Returns the parent links the index holds that name `parent`, in the
+    /// order of their children's handles.
+    fn children(&self, parent: SessionHandle) -> Result<Vec<Link>, StorageError>;
 
     /// Returns up to `limit` of the sessions that docs name whose handles
     /// start with `prefix`, in handle order.

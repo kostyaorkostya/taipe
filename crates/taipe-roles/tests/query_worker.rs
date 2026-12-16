@@ -672,6 +672,10 @@ impl IndexRead for Stalling {
         self.index.links_at(lsn)
     }
 
+    fn children(&self, parent: SessionHandle) -> Result<Vec<Link>, StorageError> {
+        self.index.children(parent)
+    }
+
     fn texts_of(
         &self,
         at: Checkpoint,
@@ -1547,6 +1551,10 @@ impl IndexRead for Reindexed {
         self.after.links_at(lsn)
     }
 
+    fn children(&self, parent: SessionHandle) -> Result<Vec<Link>, StorageError> {
+        self.after.children(parent)
+    }
+
     fn resolve_entry(&self, prefix: &RefPrefix) -> Result<EntryResolution, StorageError> {
         self.before.resolve_entry(prefix)
     }
@@ -1651,6 +1659,10 @@ impl IndexRead for Rewinding {
 
     fn links_at(&self, lsn: Lsn) -> Result<Vec<Link>, StorageError> {
         self.index.links_at(lsn)
+    }
+
+    fn children(&self, parent: SessionHandle) -> Result<Vec<Link>, StorageError> {
+        self.index.children(parent)
     }
 
     fn texts_of(&self, _: Checkpoint, _: Range<u32>) -> Result<Option<Vec<String>>, StorageError> {
@@ -2371,6 +2383,10 @@ impl IndexRead for Swollen {
 
     fn links_at(&self, lsn: Lsn) -> Result<Vec<Link>, StorageError> {
         self.index.links_at(lsn)
+    }
+
+    fn children(&self, parent: SessionHandle) -> Result<Vec<Link>, StorageError> {
+        self.index.children(parent)
     }
 
     fn texts_of(

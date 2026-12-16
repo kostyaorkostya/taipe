@@ -620,6 +620,13 @@ mod tests {
         fn links_at(&self, lsn: Lsn) -> Result<Vec<crate::index::Link>, StorageError> {
             self.index.links_at(lsn)
         }
+
+        fn children(
+            &self,
+            parent: crate::index::SessionHandle,
+        ) -> Result<Vec<crate::index::Link>, StorageError> {
+            self.index.children(parent)
+        }
     }
 
     impl IndexWrite for Applying<'_> {

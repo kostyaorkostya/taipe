@@ -300,6 +300,10 @@ impl IndexRead for Slow {
     fn links_at(&self, lsn: Lsn) -> Result<Vec<Link>, StorageError> {
         self.grep.links_at(lsn)
     }
+
+    fn children(&self, parent: SessionHandle) -> Result<Vec<Link>, StorageError> {
+        self.grep.children(parent)
+    }
 }
 
 impl Search for Slow {

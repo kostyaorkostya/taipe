@@ -105,6 +105,15 @@ impl IndexRead for MemoryIndex {
             .copied()
             .collect())
     }
+
+    fn children(&self, parent: SessionHandle) -> Result<Vec<Link>, StorageError> {
+        Ok(self
+            .links
+            .values()
+            .filter(|link| link.parent == parent)
+            .copied()
+            .collect())
+    }
 }
 
 impl IndexWrite for MemoryIndex {

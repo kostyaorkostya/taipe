@@ -129,6 +129,10 @@ impl<I: IndexRead> IndexRead for GrepSearch<I> {
     fn links_at(&self, lsn: Lsn) -> Result<Vec<Link>, StorageError> {
         self.index.links_at(lsn)
     }
+
+    fn children(&self, parent: SessionHandle) -> Result<Vec<Link>, StorageError> {
+        self.index.children(parent)
+    }
 }
 
 impl<I: IndexWrite> IndexWrite for GrepSearch<I> {

@@ -378,6 +378,10 @@ impl IndexRead for SqliteIndexReader {
         retry_recovery(|| self.db.links_at(lsn))
     }
 
+    fn children(&self, parent: SessionHandle) -> Result<Vec<Link>, StorageError> {
+        retry_recovery(|| self.db.children(parent))
+    }
+
     fn sessions_starting(
         &self,
         prefix: &HandlePrefix,
@@ -635,6 +639,18 @@ impl IndexDb {
                 child: SessionHandle(row.get("child")?),
                 parent: SessionHandle(row.get("parent")?),
                 lsn,
+            })
+        })?;
+        Ok(links.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn links_naming(&self, parent: SessionHandle) -> Result<Vec<Link>> {
+        let mut stmt = self.conn.prepare_cached(CHILDREN)?;
+        let links = stmt.query_map(named_params! { ":parent": parent.0 }, |row| {
+            Ok(Link {
+                child: SessionHandle(row.get("child")?),
+                parent,
+                lsn: Lsn(row.get("lsn")?),
             })
         })?;
         Ok(links.collect::<rusqlite::Result<_>>()?)
@@ -981,6 +997,10 @@ impl IndexRead for IndexDb {
         Ok(self.links_stated_at(lsn)?)
     }
 
+    fn children(&self, parent: SessionHandle) -> Result<Vec<Link>, StorageError> {
+        Ok(self.links_naming(parent)?)
+    }
+
     fn sessions_starting(
         &self,
         prefix: &HandlePrefix,
@@ -1056,6 +1076,8 @@ const NEWEST_OF: &str = concat!(
 const LINK: &str = "SELECT parent, lsn FROM links WHERE child = :child";
 
 const LINKS_AT: &str = "SELECT child, parent FROM links WHERE lsn = :lsn ORDER BY child";
+
+const CHILDREN: &str = "SELECT child, lsn FROM links WHERE parent = :parent ORDER BY child";
 
 const SESSION_ROW: &str = "SELECT harness, harness_id FROM sessions WHERE handle = :handle";
 
@@ -1188,6 +1210,10 @@ macro_rules! read_through_db {
 
             fn links_at(&self, lsn: Lsn) -> Result<Vec<Link>, StorageError> {
                 self.db.links_at(lsn)
+            }
+
+            fn children(&self, parent: SessionHandle) -> Result<Vec<Link>, StorageError> {
+                self.db.children(parent)
             }
 
             fn sessions_starting(
@@ -1726,7 +1752,7 @@ mod tests {
     use taipe_core::log::conformance::{push, stream};
 
     use super::{
-        DROP_SESSION, ENTRIES_STARTING, FIRST_CALL, KEY_BYTES, LINK, LINKS_AT, NEWEST_OF,
+        CHILDREN, DROP_SESSION, ENTRIES_STARTING, FIRST_CALL, KEY_BYTES, LINK, LINKS_AT, NEWEST_OF,
         PRINTED_ENTRY, SESSION_NEIGHBOURS, SESSION_ROW, SESSIONS_STARTING, SqliteIndex,
         SqliteIndexReader, UNNAMED_SESSIONS,
     };
@@ -1906,6 +1932,7 @@ mod tests {
             ),
             (LINK, &["PRIMARY KEY (child=?)"]),
             (LINKS_AT, &["links_lsns (lsn=?)"]),
+            (CHILDREN, &["links_parents (parent=?)"]),
             (
                 FIRST_CALL,
                 &[

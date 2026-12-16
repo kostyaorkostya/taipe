@@ -69,6 +69,8 @@ macro_rules! index_conformance {
             a_link_after_its_childs_docs_changes_no_doc,
             a_rewind_drops_the_links_past_it_and_a_later_statement_is_stored,
             a_reset_drops_every_link,
+            children_lists_the_links_naming_a_parent,
+            docs_of_session_gives_its_own_docs_up_to_a_position,
             entries_starting_a_prefix_come_in_the_order_of_their_keys,
             an_entry_reference_prints_one_letter_past_what_it_shares,
             an_entry_prefix_resolves_to_one_none_or_candidates,
@@ -1618,6 +1620,60 @@ pub fn a_reset_drops_every_link(index: &mut dyn IndexWrite) {
     assert_eq!(index.links_at(Lsn(1)).unwrap(), []);
 }
 
+pub fn children_lists_the_links_naming_a_parent(index: &mut dyn IndexWrite) {
+    reset(index);
+    let docs = [
+        doc(1, 0, "a", "child").of("c", Some("p")),
+        doc(2, 0, "b", "other child").of("d", None),
+    ];
+    apply_links(
+        index,
+        3,
+        &docs,
+        [link(1, "c", "p"), link(3, "d", "p"), link(3, "e", "d")],
+    );
+    apply_links(index, 4, [], [link(4, "f", "p"), link(4, "c", "q")]);
+    let children =
+        |index: &dyn IndexWrite, parent: &str| index.children(session_handle(parent)).unwrap();
+    let mut expected = vec![
+        held_link(1, "c", "p"),
+        held_link(3, "d", "p"),
+        held_link(4, "f", "p"),
+    ];
+    expected.sort_by_key(|link| link.child);
+    assert_eq!(children(index, "p"), expected);
+    assert_eq!(children(index, "d"), [held_link(3, "e", "d")]);
+    assert_eq!(children(index, "q"), []);
+    assert_eq!(children(index, "e"), []);
+    assert_eq!(index.session(session_handle("e")).unwrap(), None);
+    index.rewind(Lsn(2)).unwrap();
+    assert_eq!(children(index, "p"), [held_link(1, "c", "p")]);
+    assert_eq!(children(index, "d"), []);
+    apply_links(index, 3, [], [link(3, "d", "q")]);
+    assert_eq!(children(index, "p"), [held_link(1, "c", "p")]);
+    assert_eq!(children(index, "q"), [held_link(3, "d", "q")]);
+}
+
+pub fn docs_of_session_gives_its_own_docs_up_to_a_position(index: &mut dyn IndexWrite) {
+    reset(index);
+    let docs = [
+        doc(1, 0, "a", "s one").of("s", None),
+        doc(1, 1, "a", "child").of("c", Some("s")),
+        doc(2, 0, "b", "none"),
+        doc(3, 0, "c", "s three").of("s", Some("m")),
+    ];
+    apply(index, 3, &docs);
+    let of = |session: &str, upto: u64| {
+        index
+            .docs_of_session(session_handle(session), Lsn(upto))
+            .unwrap()
+    };
+    assert_eq!(of("s", 3), held(&[docs[0].clone(), docs[3].clone()]));
+    assert_eq!(of("s", 2), held(&docs[..1]));
+    assert_eq!(of("c", 3), held(&docs[1..2]));
+    assert_eq!(of("m", 3), []);
+}
+
 /// Applies `docs` with a checkpoint at each of `chains`, one for each LSN
 /// past the position.
 ///
@@ -1944,6 +2000,10 @@ impl IndexRead for Asking<'_> {
 
     fn links_at(&self, lsn: Lsn) -> Result<Vec<Link>, StorageError> {
         self.index.links_at(lsn)
+    }
+
+    fn children(&self, parent: SessionHandle) -> Result<Vec<Link>, StorageError> {
+        self.index.children(parent)
     }
 
     fn entries_starting(
@@ -2305,6 +2365,11 @@ impl IndexRead for FlakyIndex<'_> {
     fn links_at(&self, lsn: Lsn) -> Result<Vec<Link>, StorageError> {
         self.call()?;
         self.index.links_at(lsn)
+    }
+
+    fn children(&self, parent: SessionHandle) -> Result<Vec<Link>, StorageError> {
+        self.call()?;
+        self.index.children(parent)
     }
 }
 
