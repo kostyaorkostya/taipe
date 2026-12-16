@@ -1,0 +1,209 @@
+{
+  "info": {
+    "id": "ses_d8118b0acffeNwhbX63tStPOYV",
+    "projectID": "eda2192dd77080d826881fc118fc8ecd110426ac",
+    "cost": 0,
+    "tokens": {
+      "input": 400,
+      "output": 80,
+      "reasoning": 0,
+      "cache": {
+        "read": 0,
+        "write": 0
+      }
+    },
+    "outcome": "succeeded",
+    "time": {
+      "created": 1797425418081,
+      "updated": 1797425418539,
+      "busy": 1797425418520,
+      "idle": 1797425418542
+    },
+    "title": "Taipe fixture SUBAGENT",
+    "location": {
+      "directory": "/tmp/taipe-sample-work"
+    }
+  },
+  "messages": [
+    {
+      "id": "msg_27ee74f670010j3LXT859Z2ska",
+      "time": {
+        "created": 1797425418332
+      },
+      "text": "TAIPE_SUBAGENT Delegate the echo to a subagent.",
+      "files": [],
+      "type": "user"
+    },
+    {
+      "id": "msg_27ee75067001CJriFlhxSXFjXd",
+      "time": {
+        "created": 1797425418346,
+        "firstToken": 1797425418357,
+        "streamed": 1797425418367,
+        "completed": 1797425418377
+      },
+      "type": "assistant",
+      "agent": "build",
+      "model": {
+        "id": "taipe-model",
+        "providerID": "taipe"
+      },
+      "content": [
+        {
+          "type": "reasoning",
+          "text": "taipe-reasoning: delegate to a subagent.",
+          "native": {
+            "reasoningField": "reasoning_content"
+          },
+          "time": {
+            "created": 1797425418358,
+            "completed": 1797425418363
+          }
+        },
+        {
+          "type": "text",
+          "text": "taipe-prose: spawning a subagent."
+        },
+        {
+          "type": "tool",
+          "id": "call_taipe_subagent_1",
+          "name": "subagent",
+          "executed": false,
+          "state": {
+            "status": "completed",
+            "input": {
+              "agent": "general",
+              "description": "taipe child task",
+              "prompt": "TAIPE_CHILD Run the shell command `echo taipe-child-output` and report its output back."
+            },
+            "content": [
+              {
+                "type": "text",
+                "text": "The subagent is working in the background (sessionID: ses_d8118af7cffeslI9z3oSmxsYtc). You will receive a <background-result kind=\"subagent\"> message when it goes idle, and again after each later round of work.\nDO NOT sleep, poll, proactively check on its progress, or duplicate this subagent's work.\nWork on non-overlapping tasks, or briefly tell the user what you launched and end your response.\nTo send it follow-ups or change its instructions while it runs, call subagent again with this sessionID."
+              }
+            ],
+            "metadata": {
+              "sessionID": "ses_d8118af7cffeslI9z3oSmxsYtc",
+              "status": "running",
+              "truncated": false
+            }
+          },
+          "time": {
+            "created": 1797425418361,
+            "ran": 1797425418365,
+            "completed": 1797425418376
+          }
+        }
+      ],
+      "finish": "tool-calls",
+      "rawFinish": "tool_calls",
+      "cost": 0,
+      "tokens": {
+        "input": 100,
+        "output": 20,
+        "reasoning": 0,
+        "cache": {
+          "read": 0,
+          "write": 0
+        }
+      }
+    },
+    {
+      "id": "msg_27ee75090001IA9DGTIGVxZGoV",
+      "time": {
+        "created": 1797425418386,
+        "firstToken": 1797425418400,
+        "streamed": 1797425418403,
+        "completed": 1797425418404
+      },
+      "type": "assistant",
+      "agent": "build",
+      "model": {
+        "id": "taipe-model",
+        "providerID": "taipe"
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "taipe-prose: waiting for the subagent."
+        }
+      ],
+      "finish": "stop",
+      "rawFinish": "stop",
+      "cost": 0,
+      "tokens": {
+        "input": 100,
+        "output": 20,
+        "reasoning": 0,
+        "cache": {
+          "read": 0,
+          "write": 0
+        }
+      }
+    },
+    {
+      "id": "msg_27ee750a60015oBCM754aAzxxt",
+      "time": {
+        "created": 1797425418406
+      },
+      "type": "idle",
+      "outcome": "succeeded"
+    },
+    {
+      "id": "msg_27ee75087001e15YcQ6N8UIT25",
+      "metadata": {
+        "source": "subagent",
+        "childID": "ses_d8118af7cffeslI9z3oSmxsYtc",
+        "agent": "General",
+        "state": "completed"
+      },
+      "time": {
+        "created": 1797425418524
+      },
+      "text": "<background-result kind=\"subagent\" sessionID=\"ses_d8118af7cffeslI9z3oSmxsYtc\" state=\"completed\" description=\"taipe child task\">\ntaipe-prose: child done, output was taipe-child-output.\n</background-result>",
+      "description": "taipe child task",
+      "type": "synthetic"
+    },
+    {
+      "id": "msg_27ee75120001GAf9MA6bq52gUE",
+      "time": {
+        "created": 1797425418531,
+        "firstToken": 1797425418536,
+        "streamed": 1797425418539,
+        "completed": 1797425418539
+      },
+      "type": "assistant",
+      "agent": "build",
+      "model": {
+        "id": "taipe-model",
+        "providerID": "taipe"
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "taipe-prose: the subagent reported taipe-child-output."
+        }
+      ],
+      "finish": "stop",
+      "rawFinish": "stop",
+      "cost": 0,
+      "tokens": {
+        "input": 100,
+        "output": 20,
+        "reasoning": 0,
+        "cache": {
+          "read": 0,
+          "write": 0
+        }
+      }
+    },
+    {
+      "id": "msg_27ee7512e001gm5GEhrwFT3otI",
+      "time": {
+        "created": 1797425418542
+      },
+      "type": "idle",
+      "outcome": "succeeded"
+    }
+  ]
+}

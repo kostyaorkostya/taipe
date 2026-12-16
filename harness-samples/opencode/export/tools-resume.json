@@ -1,0 +1,222 @@
+{
+  "info": {
+    "id": "ses_d8118b38cffeyKiks3e4T49fMm",
+    "projectID": "eda2192dd77080d826881fc118fc8ecd110426ac",
+    "cost": 0,
+    "tokens": {
+      "input": 400,
+      "output": 80,
+      "reasoning": 0,
+      "cache": {
+        "read": 0,
+        "write": 0
+      }
+    },
+    "outcome": "succeeded",
+    "time": {
+      "created": 1797425417345,
+      "updated": 1797425419176,
+      "busy": 1797425419144,
+      "idle": 1797425419179
+    },
+    "title": "Taipe fixture TOOLS",
+    "location": {
+      "directory": "/tmp/taipe-sample-work"
+    }
+  },
+  "messages": [
+    {
+      "id": "msg_27ee74c86001r9T80Cr1tR5FJn",
+      "time": {
+        "created": 1797425417596
+      },
+      "text": "TAIPE_TOOLS Run one shell command and read one missing file.",
+      "files": [],
+      "type": "user"
+    },
+    {
+      "id": "msg_27ee74d87001xPdVfNAYIcwUh7",
+      "time": {
+        "created": 1797425417610,
+        "firstToken": 1797425417622,
+        "streamed": 1797425417635,
+        "completed": 1797425417715
+      },
+      "type": "assistant",
+      "agent": "build",
+      "model": {
+        "id": "taipe-model",
+        "providerID": "taipe"
+      },
+      "content": [
+        {
+          "type": "reasoning",
+          "text": "taipe-reasoning: run one shell command and read one missing file.",
+          "native": {
+            "reasoningField": "reasoning_content"
+          },
+          "time": {
+            "created": 1797425417622,
+            "completed": 1797425417630
+          }
+        },
+        {
+          "type": "text",
+          "text": "taipe-prose: running two tools now."
+        },
+        {
+          "type": "tool",
+          "id": "call_taipe_tools_1",
+          "name": "shell",
+          "executed": false,
+          "state": {
+            "status": "completed",
+            "input": {
+              "command": "echo taipe-tool-output"
+            },
+            "content": [
+              {
+                "type": "text",
+                "text": "taipe-tool-output\n"
+              }
+            ],
+            "metadata": {
+              "status": "completed",
+              "truncated": false,
+              "exit": 0
+            }
+          },
+          "time": {
+            "created": 1797425417625,
+            "ran": 1797425417632,
+            "completed": 1797425417713
+          }
+        },
+        {
+          "type": "tool",
+          "id": "call_taipe_tools_2",
+          "name": "read",
+          "executed": false,
+          "state": {
+            "status": "error",
+            "input": {
+              "path": "/nonexistent/taipe-missing-file.txt"
+            },
+            "error": {
+              "type": "tool.execution",
+              "message": "File not found: /nonexistent/taipe-missing-file.txt\n\nThe folder /nonexistent does not exist. The nearest folder that does is /."
+            }
+          },
+          "time": {
+            "created": 1797425417629,
+            "ran": 1797425417633,
+            "completed": 1797425417641
+          }
+        }
+      ],
+      "finish": "tool-calls",
+      "rawFinish": "tool_calls",
+      "cost": 0,
+      "tokens": {
+        "input": 100,
+        "output": 20,
+        "reasoning": 0,
+        "cache": {
+          "read": 0,
+          "write": 0
+        }
+      }
+    },
+    {
+      "id": "msg_27ee74dfa0010DDfS4iORV3kSa",
+      "time": {
+        "created": 1797425417725,
+        "firstToken": 1797425417731,
+        "streamed": 1797425417744,
+        "completed": 1797425417745
+      },
+      "type": "assistant",
+      "agent": "build",
+      "model": {
+        "id": "taipe-model",
+        "providerID": "taipe"
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "taipe-prose: tools finished; one succeeded and one failed."
+        }
+      ],
+      "finish": "stop",
+      "rawFinish": "stop",
+      "cost": 0,
+      "tokens": {
+        "input": 100,
+        "output": 20,
+        "reasoning": 0,
+        "cache": {
+          "read": 0,
+          "write": 0
+        }
+      }
+    },
+    {
+      "id": "msg_27ee74e14001NnQgPIwxKm3bTD",
+      "time": {
+        "created": 1797425417748
+      },
+      "type": "idle",
+      "outcome": "succeeded"
+    },
+    {
+      "id": "msg_27ee752890013M1Yoc2gvsxX6F",
+      "time": {
+        "created": 1797425419152
+      },
+      "text": "TAIPE_RESUME Answer the second prompt.",
+      "files": [],
+      "type": "user"
+    },
+    {
+      "id": "msg_27ee75397001Zo9J91MQgw0I01",
+      "time": {
+        "created": 1797425419162,
+        "firstToken": 1797425419171,
+        "streamed": 1797425419175,
+        "completed": 1797425419176
+      },
+      "type": "assistant",
+      "agent": "build",
+      "model": {
+        "id": "taipe-model",
+        "providerID": "taipe"
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "taipe-prose: resumed the session and answered the second prompt."
+        }
+      ],
+      "finish": "stop",
+      "rawFinish": "stop",
+      "cost": 0,
+      "tokens": {
+        "input": 100,
+        "output": 20,
+        "reasoning": 0,
+        "cache": {
+          "read": 0,
+          "write": 0
+        }
+      }
+    },
+    {
+      "id": "msg_27ee753ab0011uhVZ1tKQkM39y",
+      "time": {
+        "created": 1797425419179
+      },
+      "type": "idle",
+      "outcome": "succeeded"
+    }
+  ]
+}

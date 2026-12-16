@@ -1,0 +1,90 @@
+{
+  "info": {
+    "id": "ses_d8118b5f2ffeTifGhRCriSyNWs",
+    "projectID": "eda2192dd77080d826881fc118fc8ecd110426ac",
+    "cost": 0,
+    "tokens": {
+      "input": 200,
+      "output": 40,
+      "reasoning": 0,
+      "cache": {
+        "read": 0,
+        "write": 0
+      }
+    },
+    "outcome": "succeeded",
+    "time": {
+      "created": 1797425416719,
+      "updated": 1797425416997,
+      "busy": 1797425416947,
+      "idle": 1797425417000
+    },
+    "title": "Taipe fixture PLAIN",
+    "location": {
+      "directory": "/tmp/taipe-sample-work"
+    }
+  },
+  "messages": [
+    {
+      "id": "msg_27ee74a14001ypqatDQAsEPt0S",
+      "time": {
+        "created": 1797425416955
+      },
+      "text": "TAIPE_PLAIN Answer plainly without tools.",
+      "files": [],
+      "type": "user"
+    },
+    {
+      "id": "msg_27ee74b06001yjmhwMs3pXD85m",
+      "time": {
+        "created": 1797425416969,
+        "firstToken": 1797425416990,
+        "streamed": 1797425416997,
+        "completed": 1797425416997
+      },
+      "type": "assistant",
+      "agent": "build",
+      "model": {
+        "id": "taipe-model",
+        "providerID": "taipe"
+      },
+      "content": [
+        {
+          "type": "reasoning",
+          "text": "taipe-reasoning: the user wants a plain answer, no tools needed.",
+          "native": {
+            "reasoningField": "reasoning_content"
+          },
+          "time": {
+            "created": 1797425416991,
+            "completed": 1797425416994
+          }
+        },
+        {
+          "type": "text",
+          "text": "taipe-prose: this is the plain answer."
+        }
+      ],
+      "finish": "stop",
+      "rawFinish": "stop",
+      "cost": 0,
+      "tokens": {
+        "input": 100,
+        "output": 20,
+        "reasoning": 0,
+        "cache": {
+          "read": 0,
+          "write": 0
+        }
+      }
+    },
+    {
+      "id": "msg_27ee74b28001n18FyTmzEFDm6r",
+      "time": {
+        "created": 1797425417000
+      },
+      "type": "idle",
+      "outcome": "succeeded"
+    }
+  ]
+}

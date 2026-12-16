@@ -1,0 +1,148 @@
+{
+  "info": {
+    "id": "ses_d8118af7cffeslI9z3oSmxsYtc",
+    "parentID": "ses_d8118b0acffeNwhbX63tStPOYV",
+    "projectID": "eda2192dd77080d826881fc118fc8ecd110426ac",
+    "agent": "general",
+    "cost": 0,
+    "tokens": {
+      "input": 200,
+      "output": 40,
+      "reasoning": 0,
+      "cache": {
+        "read": 0,
+        "write": 0
+      }
+    },
+    "outcome": "succeeded",
+    "time": {
+      "created": 1797425418372,
+      "updated": 1797425418514,
+      "busy": 1797425418388,
+      "idle": 1797425418516
+    },
+    "title": "taipe child task",
+    "location": {
+      "directory": "/tmp/taipe-sample-work"
+    }
+  },
+  "messages": [
+    {
+      "id": "msg_27ee75085002fnFGENHrk0Z6Ae",
+      "time": {
+        "created": 1797425418393
+      },
+      "text": "You are a subagent spawned by another session.\nTAIPE_CHILD Run the shell command `echo taipe-child-output` and report its output back.",
+      "type": "user"
+    },
+    {
+      "id": "msg_27ee7509b0012NRNZXcniwFsdb",
+      "time": {
+        "created": 1797425418397,
+        "firstToken": 1797425418409,
+        "streamed": 1797425418414,
+        "completed": 1797425418496
+      },
+      "type": "assistant",
+      "agent": "general",
+      "model": {
+        "id": "taipe-model",
+        "providerID": "taipe"
+      },
+      "content": [
+        {
+          "type": "reasoning",
+          "text": "taipe-reasoning: child runs the echo.",
+          "native": {
+            "reasoningField": "reasoning_content"
+          },
+          "time": {
+            "created": 1797425418410,
+            "completed": 1797425418412
+          }
+        },
+        {
+          "type": "tool",
+          "id": "call_taipe_child_1",
+          "name": "shell",
+          "executed": false,
+          "state": {
+            "status": "completed",
+            "input": {
+              "command": "echo taipe-child-output"
+            },
+            "content": [
+              {
+                "type": "text",
+                "text": "taipe-child-output\n"
+              }
+            ],
+            "metadata": {
+              "status": "completed",
+              "truncated": false,
+              "exit": 0
+            }
+          },
+          "time": {
+            "created": 1797425418411,
+            "ran": 1797425418414,
+            "completed": 1797425418494
+          }
+        }
+      ],
+      "finish": "tool-calls",
+      "rawFinish": "tool_calls",
+      "cost": 0,
+      "tokens": {
+        "input": 100,
+        "output": 20,
+        "reasoning": 0,
+        "cache": {
+          "read": 0,
+          "write": 0
+        }
+      }
+    },
+    {
+      "id": "msg_27ee751070017EyEzjXoeX6JiZ",
+      "time": {
+        "created": 1797425418506,
+        "firstToken": 1797425418510,
+        "streamed": 1797425418513,
+        "completed": 1797425418514
+      },
+      "type": "assistant",
+      "agent": "general",
+      "model": {
+        "id": "taipe-model",
+        "providerID": "taipe"
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "taipe-prose: child done, output was taipe-child-output."
+        }
+      ],
+      "finish": "stop",
+      "rawFinish": "stop",
+      "cost": 0,
+      "tokens": {
+        "input": 100,
+        "output": 20,
+        "reasoning": 0,
+        "cache": {
+          "read": 0,
+          "write": 0
+        }
+      }
+    },
+    {
+      "id": "msg_27ee751140016gyCzuK4mm9t9H",
+      "time": {
+        "created": 1797425418516
+      },
+      "type": "idle",
+      "outcome": "succeeded"
+    }
+  ]
+}
