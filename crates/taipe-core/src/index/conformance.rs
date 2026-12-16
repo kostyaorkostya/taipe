@@ -733,6 +733,10 @@ pub fn a_tool_stored_from_a_call_is_the_one_printed_after_a_rewind_and_a_rebuild
     let built = all(index);
     let entries = [checkpoint(3), checkpoint(4), checkpoint(7)];
     let printed = index.docs_of(&entries).unwrap();
+    let printed_tools: Vec<_> = (printed.iter())
+        .map(|held| held.as_ref().unwrap().docs.last().unwrap().tool.as_deref())
+        .collect();
+    assert_eq!(printed_tools, [Some("Bash"), Some("Read"), Some("Grep")]);
     assert_eq!(
         joined(index),
         [
