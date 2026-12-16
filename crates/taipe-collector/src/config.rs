@@ -61,6 +61,12 @@ struct RootTable {
     write_once: Vec<String>,
 }
 
+impl RootConfig {
+    /// Directories deeper than this under a root are not walked: a bind
+    /// mount of a directory into itself would otherwise be endless.
+    pub const MAX_DEPTH: usize = 32;
+}
+
 impl TryFrom<RootTable> for RootConfig {
     type Error = ConfigError;
 

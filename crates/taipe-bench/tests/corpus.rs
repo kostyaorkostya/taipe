@@ -17,6 +17,7 @@ use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use taipe_bench::{Corpus, CorpusFile, Generator, Manifest, Origin};
+use taipe_collector::RootConfig;
 use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_taipe-bench");
@@ -272,6 +273,20 @@ fn a_path_that_is_not_utf8_is_left_out_as_the_collector_leaves_it() {
 
     let paths: Vec<_> = manifest.files.iter().map(|file| &file.path).collect();
     assert_eq!(paths, ["p/s.jsonl"]);
+}
+
+#[test]
+fn a_file_deeper_than_the_collector_walks_is_left_out() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("projects");
+    let deepest = "d/".repeat(RootConfig::MAX_DEPTH);
+    write(&root.join(format!("{deepest}s.jsonl")), b"{}\n");
+    write(&root.join(format!("{deepest}d/s.jsonl")), b"{}\n");
+
+    let manifest = Manifest::read(dir.path(), root, Origin::SessionLogs).unwrap();
+
+    let paths: Vec<_> = manifest.files.iter().map(|file| &file.path).collect();
+    assert_eq!(paths, [&format!("{deepest}s.jsonl")]);
 }
 
 #[test]

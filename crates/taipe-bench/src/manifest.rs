@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
-use taipe_collector::{FileKind, FilePatterns};
+use taipe_collector::{FileKind, FilePatterns, RootConfig};
 
 use crate::{Generator, at};
 
@@ -115,8 +115,9 @@ impl Manifest {
 
     /// Reads the files a collector reads under `dir.join(&root)` with the
     /// Claude Code root's patterns, by the collector's rule: symlinks, what
-    /// is not a regular file or a directory, and paths the patterns do not
-    /// match, a path that is not UTF-8 among them, are skipped; a transcript
+    /// is not a regular file or a directory, directories deeper than
+    /// [`RootConfig::MAX_DEPTH`], and paths the patterns do not match, a path
+    /// that is not UTF-8 among them, are skipped; a transcript
     /// gives an entry for each newline-terminated line, and a write-once file
     /// gives one unless it is empty.
     ///
@@ -128,7 +129,7 @@ impl Manifest {
             .expect("the Claude Code patterns parse");
         let base = dir.join(&root);
         let mut found = Vec::new();
-        Self::find(&files, &base, Path::new(""), &mut found)?;
+        Self::find(&files, &base, Path::new(""), 0, &mut found)?;
         found.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
         let mut manifest = Self {
             root,
@@ -159,6 +160,7 @@ impl Manifest {
         files: &FilePatterns,
         base: &Path,
         relative: &Path,
+        depth: usize,
         found: &mut Vec<(String, FileKind)>,
     ) -> io::Result<()> {
         let dir = base.join(relative);
@@ -167,7 +169,9 @@ impl Manifest {
             let path = relative.join(entry.file_name());
             let file_type = entry.file_type()?;
             if file_type.is_dir() {
-                Self::find(files, base, &path, found)?;
+                if depth < RootConfig::MAX_DEPTH {
+                    Self::find(files, base, &path, depth + 1, found)?;
+                }
             } else if file_type.is_file()
                 && let Some(kind) = files.kind(&path)
                 && let Some(path) = path.to_str()

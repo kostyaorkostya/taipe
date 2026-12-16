@@ -125,10 +125,6 @@ pub struct Walk {
 }
 
 impl Root {
-    /// Directories deeper than this under a root are not walked: a bind
-    /// mount of a directory into itself would otherwise be endless.
-    const MAX_DEPTH: usize = 32;
-
     /// How a directory under the root opens: through no symlink.
     const DIRECTORY: OFlags = OFlags::RDONLY
         .union(OFlags::DIRECTORY)
@@ -253,7 +249,7 @@ impl Root {
                 known => known,
             };
             match file_type {
-                FileType::Directory if depth < Self::MAX_DEPTH => {
+                FileType::Directory if depth < RootConfig::MAX_DEPTH => {
                     let walked = openat(&dir, name, Self::DIRECTORY, Mode::empty())
                         .map_err(io::Error::from)
                         .and_then(|sub| self.walk_dir(sub, &path, depth + 1, visit, walk));
@@ -370,6 +366,19 @@ mod tests {
             ]
         );
         assert!(walk.failed.is_empty(), "{:?}", walk.failed);
+    }
+
+    #[test]
+    fn a_walk_goes_no_deeper_than_the_bound() {
+        let tree = tempfile::TempDir::new().unwrap();
+        let deepest = "d/".repeat(RootConfig::MAX_DEPTH);
+        write(tree.path(), &format!("{deepest}s.jsonl"), "{}\n");
+        write(tree.path(), &format!("{deepest}d/s.jsonl"), "{}\n");
+        let walk = root(tree.path())
+            .walk_under(Path::new(""), &mut |_| {})
+            .unwrap();
+        let found: Vec<PathBuf> = walk.found.into_iter().map(|found| found.relative).collect();
+        assert_eq!(found, [PathBuf::from(format!("{deepest}s.jsonl"))]);
     }
 
     #[test]
