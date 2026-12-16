@@ -107,3 +107,10 @@ line's two ends and lacks its middle (`truncated`), which the CLI prints
 as `cut`: a stub's doc, or that of an entry whose kept bytes do not fit
 the line ceiling ([spec/index.md](../spec/index.md#parsers)). A shown
 entry no longer carries whether it is a stub, which no command uses.
+
+## Update, 2026-12-16
+
+A hit and each doc `show` returns carry no subagent handle: the handle is
+gone, and the session handle they carry is that of the doc's own session,
+a subagent's included
+([ADR 0036](0036-sessions-and-subagents-named-by-derived-handles.md)).
