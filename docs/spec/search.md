@@ -61,9 +61,23 @@ Matching is `grep -F -i` per term
   tool stored with a doc ([index.md](index.md#docs)), not the one a hit
   prints for a `ToolOutput` stored without one ([Hits](#hits)), so such
   a `ToolOutput` is found by its text and not by its tool.
-- Excluded sessions narrow further: a doc of one is left out. The agent
-  keeps its exclusions itself
+- A search that keeps sessions admits a doc whose own session is in the
+  tree of a session kept, as of the page's position.
+- Excluded sessions narrow further: a doc whose own session is in the
+  tree of an excluded session, as of the page's position, is left out.
+  The agent keeps its exclusions itself
   ([ADR 0011](../decisions/0011-stateless-query-service-with-checked-references.md)).
+- The tree of a session, as of a position, is that session and every
+  session whose chain of parent links up to that position reaches it
+  within 16 links: its descendants at most 16 levels deep. The main
+  session of a doc, as of a position, is the session reached from the
+  doc's stored main session ([index.md](index.md#docs)) by following its
+  parent links up to that position until a session without one, and at
+  most 16 of them; a doc without a session has none. So no walk follows
+  more than 16 links, and a cycle of links ends it too. The index keeps
+  the first link stated for each child
+  ([index.md](index.md#parent-links)), so the links up to a position,
+  like the docs up to it, do not change while the index grows.
 - A search names each session it keeps or excludes by the start of its
   session handle, which resolves as [Sessions](#sessions) states.
 - Every list is capped, so that the largest query and the largest page
@@ -90,18 +104,19 @@ Matching is `grep -F -i` per term
   `crates/taipe-core/src/search/rank.rs`, the one ranking function both
   implementations call.
 - Without terms, `Relevance` is `Newest`.
-- Collapsing by session keeps one hit per session: the best one under
-  `Relevance`, the first one under a time order. Docs without a session
-  are each kept.
+- Collapsing by session keeps one hit per main session, as of the page's
+  position ([Filters and exclusions](#filters-and-exclusions)): the best
+  one under `Relevance`, the first one under a time order. Docs without a
+  session are each kept.
 
 ## Sessions
 
 A session handle
 ([ADR 0036](../decisions/0036-sessions-and-subagents-named-by-derived-handles.md);
 its derivation is in [index.md](index.md#session-handles)) is printed as
-hex digits, and a session is taken back as the start of its handle. The
-sessions the index holds are those it holds a row for, subagents
-included.
+hex digits, and a session the index holds a row for is taken back as the
+start of its handle. The sessions the index holds are those it holds a
+row for, subagents included.
 
 - The server prints a handle in lowercase hex: the shortest start that no
   other session handle the index holds in that read begins with,
@@ -120,11 +135,17 @@ included.
   one session more than it offers.
 - A session the log holds but the index has not folded yet, as while it is
   rebuilt, is refused as stale too: only a parse of its entries finds it.
+- A main session that no doc names, reached by a parent link alone, has
+  no row. A hit of a collapsed search prints its handle as any handle is
+  printed. A start of it resolves as every start does, against the
+  sessions the index holds rows for: it is refused as stale while none of
+  their handles begins with it.
 - Each session offered for an ambiguous start is given by the newest doc
   whose session or stored main session it is: its printed handle, that
   doc's time and kind, the start of its text, at most `SNIPPET_BYTES` cut at a
-  character boundary, and the length of its text. The answer fits one
-  wire message.
+  character boundary, and the length of its text. This need not be the
+  doc `sessions` prints for it ([Query CLI](#query-cli)). The answer fits
+  one wire message.
 - A search refused as stale or ambiguous names the one input it refuses,
   the first that fails, in this order: the sessions kept, each in order,
   then those excluded, then the cursor. A search refused as invalid is
@@ -144,8 +165,9 @@ included.
 - The first page is computed at the index's position, and its cursor
   carries that LSN with the first 8 bytes of the topic chain at
   it, the place of the page's last hit, and the time range the first page
-  was given. Later pages are computed up to that position and filtered by
-  that time range, so they stay consistent while the log grows.
+  was given. Later pages are computed from the docs and the parent links
+  up to that position and filtered by that time range, so they stay
+  consistent while the log grows.
 - A search that carries a cursor carries no time range; one that carries
   both is refused as invalid.
 - `Relevance` pages by rank through the capped set, which is the same at
@@ -230,7 +252,9 @@ docs are never named, and never make another entry's reference longer.
   references](#entry-references) states.
 - A hit carries its kind and tool, which is how it says what produced it,
   its own session as its printed handle, and the length of its doc's
-  text. So do `show`'s docs.
+  text. So do `show`'s docs. A hit of a search collapsed by session
+  carries its main session's handle in place of its own session's
+  ([Orders](#orders)).
 - A `ToolOutput` stored without a tool is printed with the tool of the
   first `ToolCall`, in id order, with its session and `call`
   ([index.md](index.md#docs)), whenever it was stored, if the index holds
@@ -317,10 +341,11 @@ behind them:
 
 ## Equivalence with the reference
 
-`GrepSearch` scans the docs up to the page's position and applies the
-rules above with `str::contains` after `fold`. For generated logs and
-queries, the SQLite implementation must return exactly the same pages,
-their cursors included under the suites' deterministic seal.
+`GrepSearch` scans the docs up to the page's position, or, with sessions
+kept, those of their trees' sessions, and applies the rules above with
+`str::contains` after `fold`. For generated logs and queries, the SQLite
+implementation must return exactly the same pages, their cursors included
+under the suites' deterministic seal.
 Both rank one capped set with the same function, so `Relevance` orders
 agree too; the ranking itself is tested separately.
 
@@ -347,23 +372,28 @@ What each implementation feeds:
   stops once the page is full and another hit follows; under `Relevance`,
   once `RELEVANCE_CAP` docs matched or the docs run out.
 - The SQLite search, with terms, feeds only candidates its index proposes,
-  so `candidates` counts the candidates it took. In a time order its main
-  walk feeds none before the cursor and, with exactly one session kept,
-  none of another session. On a page that collapses by session after a
-  cursor, it also walks back: for each session with a doc after the cursor
-  that passes the query, once it reaches the first such doc, it feeds that
-  session's docs from the cursor back, with terms only its candidates,
-  until one passes. It reads back only the texts the `Plan` asks for.
-- `GrepSearch` has no index: it feeds every doc from the start of the
-  page's order, whatever the cursor or the sessions kept, so with terms
-  `candidates` also counts docs that hold none of their trigrams.
+  so `candidates` counts the candidates it took. With sessions kept it
+  feeds, in every order, only docs whose own session is in their trees, as
+  of the page's position. In a time order its main walk feeds none before
+  the cursor. On a page that collapses by session after a cursor, it also
+  walks back: for each main session with a doc after the cursor that
+  passes the query, once it reaches the first such doc, it feeds from the
+  cursor back, with terms only their candidates, the docs whose own
+  session is in the trees of the sessions kept or, with none kept, the
+  docs whose stored main session is in that main session's tree, until
+  one whose main session it is passes. It reads back only the texts the
+  `Plan` asks for.
+- `GrepSearch` has no index: it feeds, from the start of the page's order
+  whatever the cursor, every doc whose own session is in the trees of the
+  sessions kept, or every doc with none kept, so with terms `candidates`
+  also counts docs that hold none of their trigrams.
 
 So with terms every doc checked was counted in `candidates`, and every hit
 of a query with terms or excluded terms was checked. The two
-implementations count alike on a first page that keeps no single session,
-without terms or when every doc is a candidate; otherwise only their pages
-must agree. The query worker exports both counts and the hits of the pages
-its searches return to it, before it answers
+implementations count alike on a first page, without terms or when every
+doc is a candidate; otherwise only their pages must agree. The query
+worker exports both counts and the hits of the pages its searches return
+to it, before it answers
 ([operations.md](../operations.md#list-of-metrics)); no answer carries
 them.
 
@@ -470,10 +500,11 @@ What it promises beyond the help text:
     under `show` the part of the doc's text the answer holds. A text that
     starts after its doc's start begins with `…`, and one that ends before
     its doc's end ends with `…`.
-- `sessions` prints each session as its printed handle on a line of its
-  own, then its newest doc's header, its kind and time, and that doc's
-  text, as above. A doc without a session, which collapse keeps on its
-  own, has its printed reference in place of a handle.
+- `sessions` prints each main session as its printed handle on a line of
+  its own, then the header of the newest doc whose main session it is,
+  its kind and time, and that doc's text, as above. A doc without a
+  session, which collapse keeps on its own, has its printed reference in
+  place of a handle.
 - `topics` prints one page of the topics its identity may use, each on a
   line of its own: its id in lower case hex, its capabilities as the
   admin CLI takes them (`read`, `search` or `read,search`) and its name,
@@ -514,9 +545,10 @@ What it promises beyond the help text:
     reference named; `redacted`, true on the docs of a redacted entry;
     and on the last doc of an entry whose text the answer's size cut,
     `continues`, the command that shows that entry from where it was cut.
-- Under `sessions` each session is a record of its newest doc: `session`,
-  its printed handle, or for a doc without a session `ref`, its printed
-  reference; and `kind`, `time`, `text` and `excerpt` as above.
+- Under `sessions` each main session is a record of the newest doc whose
+  main session it is: `session`, its printed handle, or for a doc
+  without a session `ref`, its printed reference; and `kind`, `time`,
+  `text` and `excerpt` as above.
 - Under `topics` each topic is a record: `topic`, its id in lower case
   hex; `name`; and `read` and `search`, each true when its allowance
   gives that capability.
