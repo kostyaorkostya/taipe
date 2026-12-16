@@ -207,24 +207,29 @@ so that only the first is kept.
 _Avoid_: key alone, dedup id
 
 **Session**:
-One conversation of an agent, named by its session handle. A subagent's
-docs carry its parent's session.
+One conversation of an agent, named by its session handle. A subagent is
+a session of its own.
 _Avoid_: conversation, transcript, session for a connection
 
 **Session handle**:
 taipe's name for a session, derived from its topic, its harness and the
-id the agent gave it.
-_Avoid_: session id (the id the agent gave it)
+session's id, which its parser takes or composes from the ids the agent
+gave.
+_Avoid_: session id (the id the parser gives it)
+
+**Parent link**:
+What says that one session was started within another, its parent. The
+index keeps the first one stated for each session.
+_Avoid_: edge
 
 **Subagent**:
-An agent started by another within a session. A doc names the subagent
-that wrote it, when one did and the doc has a session.
-_Avoid_: agent for the doc field
+A session started within another session: one that has a parent link.
 
-**Subagent handle**:
-taipe's name for a subagent, derived as a session handle is, from its
-session's id as well as its own.
-_Avoid_: agent id (the id the agent gave it)
+**Main session**:
+The session at the top of a tree of sessions joined by parent links. A
+doc stores the main session its entry states, or its own session when
+the entry states none.
+_Avoid_: root session, top session
 
 **Position**:
 The last LSN an index has applied.
@@ -729,9 +734,9 @@ The intervals between markers are what a run's numbers are compared over.
   index; an **Entry reference** is a prefix of a checkpoint's topic chain,
   held by a client. A **Cursor** carries an LSN and a prefix of the
   topic chain at it; a **Hit** carries an entry reference.
-- A **Doc** belongs to at most one **Session**, and may name one
-  **Subagent** of it. A doc names them by their **Session handle** and
-  **Subagent handle**.
+- A **Doc** belongs to at most one **Session**, which it names by its
+  **Session handle**, and stores its **Main session**. A session has at
+  most one **Parent link**; a session that has one is a **Subagent**.
 - The **Registry** is stored in the **Control database**; the **Admin
   server** alone writes it, and each **ACL server** reads it.
 - The **Server** is a **Starter** and the **Processes** it runs. A

@@ -44,10 +44,13 @@ A doc is one part of a conversation, parsed from one entry. `Doc` in
   none is stored yet, or the `ToolOutput` has no session, it is stored
   without a tool; what a hit or `show` then prints for it is in
   [search.md](search.md#hits).
-- `session` is the session handle of the session the doc belongs to, and
-  `subagent` the subagent handle of the subagent that wrote it. A
-  subagent's docs carry its parent's session. A doc without a session has
-  no subagent, even when its record names one.
+- `session` is the session handle of the session the doc belongs to, its
+  own: a subagent's docs carry the subagent's session.
+- `main` is the session handle of the doc's main session: the one its
+  entry states, or its own session when the entry states none. It is set
+  when the doc is applied, whatever parent links the index holds then or
+  later. A doc without a session has no main session, even when its entry
+  states one.
 - `ts` is when the event happened, in Unix milliseconds, when the record
   says.
 - `text` is what a search matches. It is at most the line ceiling, and
@@ -55,43 +58,69 @@ A doc is one part of a conversation, parsed from one entry. `Doc` in
   lacks its middle: a stub's, or that of an entry the indexer does not
   parse because what it keeps does not fit the line ceiling
   ([Parsers](#parsers)).
-- A session, subagent, tool or call id longer than 128 bytes
-  (`MAX_ID_BYTES`) is cut at a character boundary, for every harness
-  alike, so that a doc's ids, and the tool an answer carries, stay small
-  whatever a record claims. Handles are derived from the ids as cut.
+- A session id, wherever a parser gives one, a tool or a call id longer
+  than 128 bytes (`MAX_ID_BYTES`) is cut at a character boundary, for
+  every harness alike, so that a doc's ids, and the tool an answer
+  carries, stay small whatever a record claims. Handles are derived from the ids as cut.
 
-### Session and subagent handles
+### Session handles
 
-A parser gives each doc the ids the agent gave the doc's session and
-subagent, with the entry's harness (`DocRef`). No field of a doc the index
-returns holds those ids: the index derives handles from them when it
-applies a batch, over the topic's id in its header. Log text that holds
-them, such as the raw text of a line that does not parse, is a doc's text
-like any other.
+A parser gives each doc the id of its session, and the id of its main
+session when its entry states one, with the entry's harness (`DocRef`). A
+session's id is one string, which the parser takes from the record or
+composes from the ids the agent gave, as for a Claude Code subagent
+([Claude Code](#claude-code)). No field of a doc the index returns holds
+those ids: the index derives handles from them when it applies a batch,
+over the topic's id in its header. Log text that holds them, such as the
+raw text of a line that does not parse, is a doc's text like any other.
 
 - A session handle is the first 16 bytes of BLAKE3 key derivation with the
-  context `taipe session handle v1`, and a subagent handle the same with
-  the context `taipe subagent handle v1`, over these fields, in this
-  order, each prefixed with its length in bytes as a little-endian u32:
+  context `taipe session handle v1` over these fields, in this order, each
+  prefixed with its length in bytes as a little-endian u32:
 
   | Field | Encoding |
   |---|---|
   | topic | the topic's id, 16 bytes |
   | harness | UTF-8 |
   | session | the session's id, UTF-8 |
-  | subagent | the subagent's id, UTF-8; for a subagent handle only |
 
 - Equal fields give the same handle in every index of the topic, also
-  after a reset and a rebuild. The same ids under another topic or another
-  harness give another handle.
+  after a reset and a rebuild. The same id under another topic or another
+  harness gives another handle.
 - The known-answer test in `crates/taipe-core/src/index/handle.rs` fixes
-  both derivations with values computed outside this code; a change to the
+  the derivation with values computed outside this code; a change to the
   encoding must fail it.
-- The index holds one row for each session handle and each subagent
-  handle that a doc it holds names, with the harness and the ids the
-  handle was derived from, and no other row. A doc skipped as a copy makes
-  no row. A rewind removes the rows that the docs it removes leave
-  unnamed, and a reset removes every row.
+- The index holds one row for each session handle that a doc it holds
+  names, as its session or as its main session, with the harness and the
+  id the handle was derived from, and no other row. A doc skipped as a
+  copy makes no row, and a parent link makes none. A rewind removes the
+  rows that the docs it removes leave unnamed, and a reset removes every
+  row.
+
+### Parent links
+
+A parent link says that one session, the child, was started within
+another, its parent. A parser may state parent links from any entry,
+whether the entry yields docs or not, naming both sessions by their ids
+under the entry's harness; the index derives their handles as for a doc.
+
+- The index keeps the first link stated for each child, in the order of
+  the entries' LSNs and, within an entry, in the order the parser states
+  them, with the LSN of its entry. A later link for the same child is not
+  stored, whatever parent it names.
+- A link whose child and parent have the same handle is not stored, and
+  does not count as the child's first.
+- A link names its sessions by their handles and is stored whether or not
+  either session has a row.
+- A link changes no doc: a doc's session and main session are those its
+  parser gave it, whether its session's link is stated before its docs,
+  with them or after them.
+- An entry the indexer does not parse, a skipped or a lost entry or one
+  over the line ceiling, states no link.
+- A rewind removes the links stated by the entries past the LSN it
+  rewinds to, and a reset removes every link. An entry folded after a
+  rewind can then state a removed link again, and it is stored as the
+  child's first.
 
 ### Copies
 
@@ -126,17 +155,18 @@ the position.
 
 - A parser sees one entry and nothing else; which entries are parsed,
   and how one over the line ceiling is indexed, is decided before it. An
-  index's docs, checkpoints, rows and trainable bytes are therefore a
-  function of the log up to its position as read, its lost entries
-  included, the parsers' version, the line ceiling and the entries
-  skipped, whose placeholder docs it holds, and building it again from
-  LSN 0 with the same skips and lost entries gives the same docs.
+  index's docs, checkpoints, rows, parent links and trainable bytes are
+  therefore a function of the log up to its position as read, its lost
+  entries included, the parsers' version, the line ceiling and the
+  entries skipped, whose placeholder docs it holds, and building it again
+  from LSN 0 with the same skips and lost entries gives the same docs.
   Its dictionaries, and the totals they were trained at, depend on when
   it trained, and its skipped training depends on which training failed
   the indexer twice in a row ([Dictionaries](#dictionaries)).
-- The index's docs, checkpoints, rows and trainable bytes up to an LSN
-  are the same however its entries were batched: a parser sees one
-  entry, and copies and tools resolve only against earlier docs.
+- The index's docs, checkpoints, rows, parent links and trainable bytes
+  up to an LSN are the same however its entries were batched: a parser
+  sees one entry, copies and tools resolve only against earlier docs, and
+  a link only against earlier links.
 - An entry whose harness has no parser yields no docs and still advances
   the position.
 - The indexer relinks the topic chain over the entries it reads, from the
@@ -174,7 +204,8 @@ took the place of the one it read, as an unarchive's does
    LSN, indexing resumes there.
 3. Otherwise the indexer binary-searches the checkpoints for the last one
    the log agrees with and rewinds the index to it, dropping every
-   checkpoint and doc past it and the rows those docs alone named.
+   checkpoint, doc and parent link past it and the rows those docs alone
+   named.
    Agreement at an LSN implies agreement at every earlier one, so the
    search is sound. The rewind can land inside what was one batch.
 
@@ -318,7 +349,13 @@ Messages API (https://platform.claude.com/docs/en/api/messages):
 - Text that Claude Code itself puts into the user's turn, such as a
   `<system-reminder>`, is a `Prompt` too.
 - From the wrapper it reads `uuid`, `sessionId`, `agentId` and
-  `timestamp`.
+  `timestamp`. A record's docs belong to the session `sessionId`. A record
+  that also has `agentId` is a subagent's: its docs belong to the session
+  `<sessionId>/<agentId>` and carry `sessionId` as their main session. A
+  record without `sessionId` has no session.
+- Every record with both `sessionId` and `agentId`, whether it yields
+  docs or not, states the parent link from `<sessionId>/<agentId>` to
+  `sessionId`. A line that does not parse, and a stub, state none.
 - Of records without a `message`: `ai-title`, `summary` and `attachment`
   are each one `Other` doc of the record's strings outside the wrapper
   keys (`WRAPPER`), and `system` is one `Other` doc of its `content`. The
