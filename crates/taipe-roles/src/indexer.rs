@@ -484,6 +484,7 @@ fn turn(
         state.failed_at = None;
         state.diverged = None;
     }
+    let mut damaged = None;
     if !state.recovered || replaced {
         watchdog.beat(None);
         state.record_training_skip(topic, index, watchdog);
@@ -495,7 +496,7 @@ fn turn(
             Recovery::Resumed(lsn) | Recovery::Rewound { to: lsn, .. } => lsn,
         });
         if let (Recovery::Resumed(_), Some(at)) = (recovery, state.diverged.take()) {
-            return Err(IndexError::Damaged(at));
+            damaged = Some(at);
         }
         if !matches!(recovery, Recovery::Resumed(_)) {
             state.failed_at = None;
@@ -509,6 +510,9 @@ fn turn(
             state.train(topic, due_at, index, watchdog, clock, metrics);
             return Ok(true);
         }
+    }
+    if let Some(at) = damaged {
+        return Err(IndexError::Damaged(at));
     }
     let heartbeat = TopicBeat { topic, watchdog };
     let watch = Watch {

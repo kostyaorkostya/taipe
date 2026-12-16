@@ -1203,6 +1203,28 @@ fn a_log_that_disagrees_with_itself_fails_its_topic_instead_of_recovering_it_aga
 }
 
 #[test]
+fn the_recovery_that_finds_a_log_disagreeing_with_itself_trains_a_due_index_first() {
+    let mut topics = Trainings::new(Trainer::default());
+    topics.trainer.unreadable.set(true);
+    topics.insert(A, long_lines(A, 0, 11));
+    let mut scheduler = Clock::new().scheduler(16);
+    assert!(settle(&mut scheduler, &mut topics, &Unwatched).is_empty());
+    assert_eq!(topics.trainer.trained(A), []);
+
+    let mut log = topics.logs.remove(&A).unwrap();
+    push(&mut log, &stream(1, "a"), "lines", &["b1\n", "b2\n"]);
+    topics.damaged.insert(A, Damaged(log));
+    let Round { failed, .. } = scheduler.round(&mut topics, &Unwatched);
+    assert!(failed.is_empty(), "{failed:?}");
+
+    topics.trainer.unreadable.set(false);
+    let Round { worked, failed, .. } = scheduler.round(&mut topics, &Unwatched);
+    assert!(worked);
+    assert!(failed.is_empty(), "{failed:?}");
+    assert_eq!(topics.trainer.trained(A), [(88 * KIB, true)]);
+}
+
+#[test]
 fn a_log_that_takes_the_place_of_a_diverged_one_is_indexed_on_its_next_turn() {
     let mut topics = Trainings::new(Trainer::default());
     topics
