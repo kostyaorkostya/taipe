@@ -219,7 +219,8 @@ _Avoid_: session id (the id the parser gives it)
 
 **Parent link**:
 What says that one session was started within another, its parent. The
-index keeps the first one stated for each session.
+index keeps the first one stated for each session that names another
+session as its parent.
 _Avoid_: edge
 
 **Subagent**:

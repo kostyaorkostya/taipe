@@ -918,18 +918,20 @@ reading them and writing nothing
   session from the log's topic, not from the index's header, and the
   index's rows for them must hold that doc's harness and ids
   ([index.md](index.md)).
-- For each entry it compares the parent links the parse states with those
-  the index holds at the entry's LSN: the index holds there, for each
-  child without a link at an earlier LSN, the first link the entry states
-  for it, unless its child and parent are the same session, and no other
-  ([index.md](index.md#parent-links)).
+- For each entry it parses, it compares the parent links the parse states
+  with those the index holds at the entry's LSN: the index holds there,
+  for each child without a link at an earlier LSN, the first link the
+  entry states for it whose child and parent are different sessions, and
+  no other ([index.md](index.md#parent-links)). A link the index holds at
+  an entry the verifier does not parse is not checked, and a child counts
+  as linked earlier by whatever link the index holds for it.
 - Once its check of an index reaches the index's position without a
   checkpoint ending it, the verifier reads the session rows that no doc
   names, and reports those it reads again in a second read.
 - An entry whose docs the index holds as a skip's placeholder is not
-  parsed, nor one that holds nothing because its placeholder is a copy of
-  an earlier skip's, as when a skipped line comes back in a rewritten
-  file. A lost entry ([log.md](log.md#entries-and-lsns)) is not parsed,
+  parsed, nor one that holds no doc and whose placeholder is a copy of an
+  earlier skip's, whatever links the index holds for it, as when a
+  skipped line comes back in a rewritten file. A lost entry ([log.md](log.md#entries-and-lsns)) is not parsed,
   and the docs the index holds for it are not checked.
 - A batch with findings is checked again, and only the findings found
   again are reported, so that the index changing between two reads is
