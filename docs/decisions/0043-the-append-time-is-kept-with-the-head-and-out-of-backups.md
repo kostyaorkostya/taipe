@@ -49,17 +49,24 @@ it, as it keeps the entry's LSN
 The option rejected above, backing up a time, is taken for the stored
 time and not for the append time, which stays out of backups as it was.
 The two are different things: the append time says when a stream was
-last written to, and a restore resets it; the stored time says when an
-entry was first stored, and a restore keeps it. A backup of what a
-backup restored is still the same bytes. Two logs of the same entries
-stored at different times now back up to different bytes.
+last written to, and a restore resets it; the stored time says when the
+store that holds the entry stored it, and a restore keeps it. A backup
+of what a backup restored is still the same bytes. Two logs of the same
+entries stored at different times now back up to different bytes.
 
 - Entries that arrive late are stamped late: files a collector finds
   when it first starts take the time they are stored, not the time they
   were written. That is accepted.
-- No chain covers the stored time, as none covers the append time: no
-  append is decided on it and a scrub does not check it. So a restore or
-  an unarchive cannot check the stored times a file holds, and an entry
-  that a power loss rolled back and the collector sent again is stored
-  with a later stored time under the same topic chain
-  ([ADR 0003](0003-rolled-back-commits-and-the-topic-chain.md)).
+- The topic chain's leaf covers the stored time, as it covers everything
+  a parser can observe
+  ([ADR 0003](0003-rolled-back-commits-and-the-topic-chain.md)). So an
+  entry that a power loss rolled back, and the collector sent again, has
+  another topic chain from its LSN on when it is stored with another
+  stored time, and an index that folded the first copy rewinds. A restore
+  or an unarchive checks the stored times a file holds against the end it
+  must reach. No entry digest and no generation chain covers it, and no
+  append is decided on it.
+- The append time stays in no chain. The stored time was first meant to
+  be kept out of every chain as the append time is; that is reversed for
+  the topic chain, because a parser observes the stored time and never
+  the append time.

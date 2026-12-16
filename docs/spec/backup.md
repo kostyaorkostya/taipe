@@ -51,13 +51,12 @@ operation, and the server runs one at a time
   suffix with its chaining values, if it has any), whether it is
   redacted, and its stored time, which a restore or an unarchive stores
   it with ([log.md](log.md#entries-and-lsns)). Its LSN, seq, offset,
-  `stored_digest` and topic chain follow from its place and the bytes it
-  keeps, and are not held.
+  `stored_digest` and topic chain follow from its place, the bytes it
+  keeps and its stored time, and are not held.
 - A lost entry ([log.md](log.md#entries-and-lsns)) holds its stream,
   harness, generation, `len`, `digest`, `stored_digest`, whether it is
   redacted and its stored time, and nothing it kept. A restore stores it
-  as lost
-  ([ADR 0039](../decisions/0039-lost-entries-are-read-indexed-and-backed-up-as-lost.md)).
+  as lost ([ADR 0039](../decisions/0039-lost-entries-are-read-indexed-and-backed-up-as-lost.md)).
 - The admin CLI reports how many lost entries each section it writes or
   stores holds.
 - Nothing else. Heads, streams, harnesses and trainable totals are folds
@@ -455,9 +454,9 @@ mode ([operations.md](../operations.md),
 - An unarchived log holds the entries the archived one held, under the
   same LSNs, topic chains and stored times, so a checkpoint and an entry
   reference made before the topic was archived stay good, and the indexer
-  rebuilds the
-  same index from it ([index.md](index.md)). It is another file, which
-  every process holding the old one closes ([storage.md](storage.md)).
+  rebuilds the same index from it ([index.md](index.md)). It is another
+  file, which every process holding the old one closes
+  ([storage.md](storage.md)).
 - Unarchived entries keep the redaction they were stored with.
 
 ## Printing

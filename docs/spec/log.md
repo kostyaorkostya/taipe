@@ -21,10 +21,14 @@ that it and the SQLite implementation in `crates/taipe-sqlite` both pass
   stored time.
 - An entry's stored time is the time given to the store that stored it
   ([Stores](#stores)), in milliseconds since the Unix epoch, or for an
-  entry a restore stored, the stored time its record holds
-  ([backup.md](backup.md#what-a-backup-holds)). It is in no digest and
-  no chain, no append is decided on it, a scrub does not check it, and no
-  message of the ingest protocol carries it.
+  entry a restore or an unarchive stored, the stored time its record
+  holds ([backup.md](backup.md#what-a-backup-holds)). The wall clock can
+  step back and a restore keeps its records' times, so stored times need
+  not increase with LSN. It is in no entry's `digest` or `stored_digest`
+  and in no generation chain. The topic chain's leaf covers it, as it
+  covers everything a parser can observe ([Topic chain](#topic-chain)).
+  No append is decided on it, and no message of the ingest protocol
+  carries it.
   [ADR 0043](../decisions/0043-the-append-time-is-kept-with-the-head-and-out-of-backups.md#update-2026-12-16)
   has the reasoning.
 - A lost entry carries all of that but what the log kept of its line.
@@ -157,10 +161,10 @@ The topic chain links every entry of a topic in LSN order:
   | digest | 32 bytes |
   | stored_digest | 32 bytes |
   | redacted | one byte, 0 or 1 |
+  | stored time | i64 |
 
-- The leaf commits to everything a parser can observe about an entry but
-  its stored time. The LSN is left out because the entry's place in the
-  chain gives it.
+- The leaf commits to everything a parser can observe about an entry. The
+  LSN is left out because the entry's place in the chain gives it.
 - `topic_chain(lsn)` answers without decoding entries: the seed for LSN 0,
   nothing past the last entry.
 
@@ -220,10 +224,11 @@ restore both end in. It takes lines that `crates/taipe-core` has verified,
 and stores them only if the log still ends at the LSN and topic chain they
 were verified against and each stream is at the head they continue;
 otherwise it stores nothing and returns where the log now ends, that
-a stream's head moved, or where the log's writer stopped. It
-assigns their LSNs and stored times, links both chains, updates the heads,
-sets each stored stream's append time to the time it is given, updates the
-trainable bytes and compresses the lines, in one transaction.
+a stream's head moved, or where the log's writer stopped. It assigns
+their LSNs, gives an append's entries the time it is given as their
+stored time, links both chains, updates the heads, sets each stored
+stream's append time to the time it is given, updates the trainable
+bytes and compresses the lines, in one transaction.
 
 - An append's lines are verified by `Append::verify`, which checks the
   generation chain and redacts them.
@@ -231,12 +236,11 @@ trainable bytes and compresses the lines, in one transaction.
   ([backup.md](backup.md)). Each entry is stored as kept, with its
   redacted mark and its stored time, and is not redacted again. Its
   generation must be its stream's current one or the next, as an append's
-  must; a stub that is
-  not redacted must be cut as [Stubs](#stubs) states and carry the
-  chaining values that give its `digest`, and a redacted one must carry
-  none; a line kept whole and not redacted must have its `digest`; it
-  must end its generation within 2⁶³ − 1 bytes; and its `stored_digest` is
-  computed from the bytes it keeps.
+  must; a stub that is not redacted must be cut as [Stubs](#stubs) states
+  and carry the chaining values that give its `digest`, and a redacted
+  one must carry none; a line kept whole and not redacted must have its
+  `digest`; it must end its generation within 2⁶³ − 1 bytes; and its
+  `stored_digest` is computed from the bytes it keeps.
 - A restore's lost entry ([backup.md](backup.md#what-a-backup-holds)) is
   stored as lost, with the `stored_digest` its record carries. Its
   generation and its end are checked as any entry's; nothing else is.
