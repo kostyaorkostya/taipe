@@ -1093,25 +1093,46 @@ pub fn a_main_session_without_a_row_names_its_tree(index: &mut dyn Searchable) {
 /// a parent no doc names whose tree holds a doc whose stored main session
 /// is in it.
 pub fn a_start_naming_no_session_the_index_holds_is_stale(index: &mut dyn Searchable) {
-    rowless_parent(index);
-    apply_links(index, 5, [], [link(4, "orphan", "r"), link(5, "c", "e")]);
-    for name in ["nobody", "orphan", "c", "e"] {
+    let stale = |index: &dyn Searchable, start: HandlePrefix| {
         let refused = index.search(
-            &sessions_query(vec![whole(name)], vec![]),
+            &sessions_query(vec![start.clone()], vec![]),
             &PlainSeal,
             &Interrupt::NEVER,
             &Counts::default(),
         );
         assert!(
             matches!(refused, Err(SearchError::UnknownSession(Input::Session(0)))),
-            "{name}: {refused:?}"
+            "{start:?}: {refused:?}"
         );
+    };
+    rowless_parent(index);
+    apply_links(
+        index,
+        6,
+        [dated(6, Some(6), Some("i"), "word").of("i", Some("m"))],
+        [link(4, "orphan", "r"), link(5, "c", "e"), link(6, "i", "p")],
+    );
+    for name in ["nobody", "orphan", "c", "e", "p"] {
+        stale(index, whole(name));
     }
     assert_eq!(found(index, &keeping(&["r"], Order::Oldest, &[], 10)), [1]);
-    assert_eq!(
-        index.printed_session(handle("r")).unwrap(),
-        printed_among("r", &["k", "x"])
-    );
+    let [named, linked] = crate::index::conformance::CROWDED;
+    for link_of_linked in [link(2, "q", linked), link(2, linked, "q")] {
+        index.reset(HEADER).expect("reset");
+        apply_links(
+            index,
+            2,
+            [dated(1, Some(1), Some(named), "word")],
+            [link_of_linked],
+        );
+        assert_eq!(
+            index.printed_session(handle(named)).unwrap(),
+            Printed(hex::encode(handle(named).0)[..8].to_owned())
+        );
+        for start in [prefix(linked, 9), whole(linked), whole("q")] {
+            stale(index, start);
+        }
+    }
 }
 
 /// A parent no doc names stays held once a later link gives it a parent of
