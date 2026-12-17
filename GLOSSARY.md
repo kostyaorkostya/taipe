@@ -252,9 +252,10 @@ _Avoid_: rollback (that is what a power loss does to the log)
 
 **Skip**:
 An entry the indexer does not parse, or a training of a topic's index it
-does not run, because doing it crashed the indexer. A placeholder doc
-stands in for a skipped entry. A skipped training waits until the index
-has grown past its next threshold.
+does not run, because doing it crashed the indexer. A placeholder doc,
+`[SKPPD]`, stands in for a skipped entry, and for a lost entry; it is not
+redaction's placeholder. A skipped training waits until the index has
+grown past its next threshold.
 
 **Term**:
 A string that a doc's text must contain, ignoring case.
