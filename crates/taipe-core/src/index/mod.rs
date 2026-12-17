@@ -613,7 +613,7 @@ impl DocKey {
     }
 }
 
-/// A [`DocKey`] borrowed from a parsed entry.
+/// A [`DocKey`] borrowed from an entry.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum KeyRef<'b> {
     Record(&'b str),

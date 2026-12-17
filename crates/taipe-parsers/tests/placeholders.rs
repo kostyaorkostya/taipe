@@ -23,7 +23,7 @@ const STREAMS: [(&str, &[u8]); 4] = [
 
 /// Returns whether the parsers yield any doc of `kept` on any of
 /// [`STREAMS`], asserting that none is keyed as a placeholder.
-fn docs_keyed_as_parsed(kept: &Kept) -> bool {
+fn yields_docs(kept: &Kept) -> bool {
     let parsers = taipe_parsers::parsers(1 << 20);
     let mut any = false;
     for (harness, path) in STREAMS {
@@ -63,7 +63,7 @@ fn no_parser_keys_a_doc_of_a_record_as_a_placeholder() {
         r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-12-16T12:49:11Z","content":"hello"}"#,
         "not a record",
     ] {
-        assert!(docs_keyed_as_parsed(&Kept::Whole(Bytes::from(line))));
+        assert!(yields_docs(&Kept::Whole(Bytes::from(line))));
     }
 }
 
@@ -74,8 +74,8 @@ proptest! {
         prefix: Vec<u8>,
         suffix: Vec<u8>,
     ) {
-        docs_keyed_as_parsed(&Kept::Whole(Bytes::from(line)));
-        docs_keyed_as_parsed(&Kept::Stub {
+        yields_docs(&Kept::Whole(Bytes::from(line)));
+        yields_docs(&Kept::Stub {
             prefix: Bytes::from(prefix),
             suffix: Bytes::from(suffix),
             chaining_values: Bytes::new(),

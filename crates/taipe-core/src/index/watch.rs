@@ -45,7 +45,8 @@ impl Watch<'static> {
 }
 
 /// Returns the doc that stands in for `entry`'s docs once it is skipped: one
-/// [`Kind::Other`] doc keyed as a placeholder of its line, saying so.
+/// [`Kind::Other`] doc keyed as a placeholder of its line, saying so. A change
+/// to this doc bumps the parsers' version (`VERSION` in taipe-parsers).
 pub(crate) fn skipped(entry: &Entry) -> DocRef<'_> {
     DocRef {
         id: DocId {
