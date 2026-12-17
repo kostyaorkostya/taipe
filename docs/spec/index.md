@@ -53,8 +53,9 @@ A doc is one part of a conversation, parsed from one entry. `Doc` in
   when the doc is applied, whatever parent links the index holds then or
   later. A doc without a session has no stored main session, even when its
   entry states one.
-- `ts` is when the event happened, in Unix milliseconds, as its parser
-  dates it ([Parsers](#parsers)). A skipped or a lost entry's placeholder
+- `ts` is when the event happened, in Unix milliseconds: the time its
+  record states when the parser reads one, and the entry's stored time
+  otherwise ([Parsers](#parsers)). A skipped or a lost entry's placeholder
   ([Skips](#skips)) has none.
 - `text` is what a search matches. It is at most the line ceiling, and
   not capped below it. `truncated` marks text of a line's two ends, which
@@ -303,7 +304,7 @@ parser assumes as little as it can
   server. Such an entry of a harness that has a parser is one doc of its
   first and last bytes with a line break between them, at most the line
   ceiling in all, marked `truncated`, of the kind, the session and the
-  key a stub of the same file would have, or no doc where such a stub
+  key a stub of the same entry would have, or no doc where such a stub
   would be none; its middle is not searchable.
 - A record that parses but whose message or a block has an unexpected
   shape keeps its id, session and time; the odd part becomes an `Other`
