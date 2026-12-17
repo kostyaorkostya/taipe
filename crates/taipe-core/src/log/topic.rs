@@ -34,9 +34,10 @@ impl hex::FromHex for TopicId {
     }
 }
 
-/// What the topic chain commits to of an entry: all of it but its LSN,
-/// which its place in the chain gives, and its stored time, which no chain
-/// covers.
+/// The fields of an entry the topic chain commits to.
+///
+/// All but its LSN, which its place in the chain gives, and its stored
+/// time, which no chain covers.
 #[derive(Clone, Copy, Debug)]
 pub struct Leaf<'a> {
     pub stream: &'a StreamId,
