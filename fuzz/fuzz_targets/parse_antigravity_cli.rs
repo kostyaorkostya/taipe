@@ -2,7 +2,7 @@
 
 use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
-use taipe_core::index::{Bump, MAX_ID_BYTES, Parsers, Timestamp, Yielded};
+use taipe_core::index::{Bump, Parsers, Timestamp, Yielded};
 use taipe_core::log::{Digest, Entry, IdentityId, Kept, Lsn, StreamId};
 
 const PATHS: [&[u8]; 3] = [
@@ -32,7 +32,10 @@ fn check(parsers: &Parsers, path: &[u8], kept: Kept, limit: usize) {
     parsers.parse(&entry, &arena, &mut out);
     for link in &out.links {
         assert_eq!(link.lsn, entry.lsn);
-        assert!(link.child.len() <= MAX_ID_BYTES && link.parent.len() <= MAX_ID_BYTES);
+        assert!(
+            link.child.len() <= Parsers::MAX_SESSION_ID_BYTES
+                && link.parent.len() <= Parsers::MAX_SESSION_ID_BYTES
+        );
     }
     let docs = out.docs;
     assert!(docs.len() <= 256);
@@ -42,8 +45,11 @@ fn check(parsers: &Parsers, path: &[u8], kept: Kept, limit: usize) {
         assert!(!doc.text.contains('\0'));
         assert!(doc.text.len() <= limit, "{} bytes of text", doc.text.len());
         assert!(doc.ts.is_some());
-        for id in [doc.session, doc.tool, doc.call].into_iter().flatten() {
-            assert!(id.len() <= MAX_ID_BYTES);
+        for id in [doc.session, doc.main].into_iter().flatten() {
+            assert!(id.len() <= Parsers::MAX_SESSION_ID_BYTES);
+        }
+        for id in [doc.tool, doc.call].into_iter().flatten() {
+            assert!(id.len() <= Parsers::MAX_TOOL_AND_CALL_BYTES);
         }
     }
 }

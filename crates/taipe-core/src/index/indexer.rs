@@ -200,8 +200,7 @@ mod tests {
     use super::*;
     use crate::index::conformance::{DatedLines, Words};
     use crate::index::{
-        Doc, DocId, IndexRead, Kind, Link, MAX_ID_BYTES, MemoryIndex, SessionHandle, Skips,
-        Timestamp,
+        Doc, DocId, IndexRead, Kind, Link, MemoryIndex, SessionHandle, Skips, Timestamp,
     };
     use crate::log::conformance::{losing, push, push_at, stream};
     use crate::log::{Harness, MemoryLog, TopicId, TrainError, Trainable, Trained};
@@ -400,23 +399,30 @@ mod tests {
 
     #[test]
     fn ids_are_cut_at_a_character_boundary() {
-        let long = format!("{}é{}", "a".repeat(MAX_ID_BYTES - 1), "b".repeat(10));
-        let line = format!("k1 call {long} {long} text");
-        let parent = "p".repeat(MAX_ID_BYTES + 10);
-        let links = format!("link {long}>{parent}");
+        let long = |max: usize| format!("{}é{}", "a".repeat(max - 1), "b".repeat(10));
+        let (session, tool) = (
+            long(Parsers::MAX_SESSION_ID_BYTES),
+            long(Parsers::MAX_TOOL_AND_CALL_BYTES),
+        );
+        let line = format!("k1@{session} call {tool} {tool} text");
+        let parent = "p".repeat(Parsers::MAX_SESSION_ID_BYTES + 10);
+        let links = format!("link {session}>{parent}");
         let index = built(&indexer(1, 1), &log_of(&[&line, &links]));
         let [doc] = &docs(&index)[..] else {
             panic!("one doc");
         };
-        let cut = "a".repeat(MAX_ID_BYTES - 1);
-        assert_eq!(doc.call.as_deref(), Some(cut.as_str()));
-        assert_eq!(doc.tool.as_deref(), Some(cut.as_str()));
+        let cut = |max: usize| "a".repeat(max - 1);
+        let tool = cut(Parsers::MAX_TOOL_AND_CALL_BYTES);
+        assert_eq!(doc.call.as_deref(), Some(tool.as_str()));
+        assert_eq!(doc.tool.as_deref(), Some(tool.as_str()));
         let handle = |id: &str| SessionHandle::derive(TOPIC, &words(), id);
+        let session = handle(&cut(Parsers::MAX_SESSION_ID_BYTES));
+        assert_eq!(doc.session, Some(session));
         assert_eq!(
-            index.link(handle(&cut)).unwrap(),
+            index.link(session).unwrap(),
             Some(Link {
-                child: handle(&cut),
-                parent: handle(&parent[..MAX_ID_BYTES]),
+                child: session,
+                parent: handle(&parent[..Parsers::MAX_SESSION_ID_BYTES]),
                 lsn: Lsn(2),
             })
         );

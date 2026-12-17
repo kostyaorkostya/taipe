@@ -2,7 +2,7 @@
 
 use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
-use taipe_core::index::{Bump, MAX_ID_BYTES, Parsers, Timestamp, Yielded};
+use taipe_core::index::{Bump, Parsers, Timestamp, Yielded};
 use taipe_core::log::{Digest, Entry, IdentityId, Kept, Lsn, StreamId};
 
 const PATHS: [&[u8]; 3] = [
@@ -39,7 +39,10 @@ fn check(parsers: &Parsers, path: &[u8], kept: Kept, limit: usize) {
         assert!(!doc.text.contains('\0'));
         assert!(doc.text.len() <= limit, "{} bytes of text", doc.text.len());
         assert!(doc.ts.is_some());
-        assert!(doc.session.is_none_or(|session| session.len() <= MAX_ID_BYTES));
+        assert!(
+            doc.session
+                .is_none_or(|session| session.len() <= Parsers::MAX_SESSION_ID_BYTES)
+        );
     }
 }
 

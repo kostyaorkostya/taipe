@@ -29,7 +29,7 @@ pub use show::{
 
 pub use crate::index::TimeKey;
 use crate::index::{
-    HandlePrefix, Kind, MAX_ID_BYTES, NulInTerm, Printed, Timestamp, UnknownName, VariantArray,
+    HandlePrefix, Kind, NulInTerm, Parsers, Printed, Timestamp, UnknownName, VariantArray,
 };
 use crate::log::{Lsn, StorageError};
 
@@ -95,8 +95,7 @@ pub const MAX_TERMS: usize = 16;
 /// Longest term or excluded term, in bytes.
 pub const MAX_TERM_BYTES: usize = 256;
 /// Most items in each of a query's lists of sessions, excluded sessions and
-/// tools; a tool is at most [`MAX_ID_BYTES`](crate::index::MAX_ID_BYTES)
-/// long.
+/// tools; a tool is at most [`Parsers::MAX_TOOL_AND_CALL_BYTES`] long.
 pub const MAX_LISTED: usize = 32;
 /// Largest [`Query::limit`].
 pub const MAX_LIMIT: u16 = 40;
@@ -170,7 +169,11 @@ impl Query {
             self.terms.iter().chain(&self.exclude).map(String::len),
             MAX_TERM_BYTES,
         )?;
-        check_lengths("tools", filter.tools.iter().map(String::len), MAX_ID_BYTES)?;
+        check_lengths(
+            "tools",
+            filter.tools.iter().map(String::len),
+            Parsers::MAX_TOOL_AND_CALL_BYTES,
+        )?;
         for term in self.terms.iter().chain(&self.exclude) {
             if term.is_empty() {
                 return Err(SearchError::EmptyTerm);

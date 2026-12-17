@@ -30,10 +30,6 @@ use crate::log::{
 };
 use crate::search::{Candidate, MAX_CANDIDATES};
 
-/// Longest session, tool or call id a parser gives, in bytes; longer ones
-/// are cut at a character boundary.
-pub const MAX_ID_BYTES: usize = 128;
-
 pub trait IndexRead {
     /// Returns `None` until the first [`IndexWrite::reset`].
     fn header(&self) -> Result<Option<Header>, StorageError>;
@@ -858,7 +854,8 @@ pub struct Yielded<'b> {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct SessionRow {
     pub harness: Harness,
-    /// The session's id as its parser gave it, cut to [`MAX_ID_BYTES`].
+    /// The session's id as its parser gave it, cut to
+    /// [`Parsers::MAX_SESSION_ID_BYTES`].
     pub session: String,
 }
 
@@ -912,6 +909,15 @@ pub struct Parsers {
 }
 
 impl Parsers {
+    /// Longest session id, of a doc's session or main session or of either
+    /// end of a parent link, that a parser gives, in bytes; longer ones are
+    /// cut at a character boundary.
+    pub const MAX_SESSION_ID_BYTES: usize = 1024;
+
+    /// Longest tool's name or call id that a parser gives, in bytes; longer
+    /// ones are cut at a character boundary.
+    pub const MAX_TOOL_AND_CALL_BYTES: usize = 128;
+
     /// `version` and `line_ceiling` go into the index's [`Header`]; changing
     /// either rebuilds every index. Bump `version` whenever any parser's
     /// output changes. No doc's text is longer than `line_ceiling`.
@@ -951,11 +957,12 @@ impl Parsers {
     }
 
     /// Appends the docs and the parent links of `entry` to `out`, as its
-    /// harness's parser makes them with their ids cut to [`MAX_ID_BYTES`];
-    /// none for a harness without one. An entry whose doc could be longer
-    /// than the line ceiling is not parsed: its parser is given only its
-    /// stream path, its doc is of its two ends, within the ceiling, and it
-    /// states no link.
+    /// harness's parser makes them with their session ids cut to
+    /// [`Self::MAX_SESSION_ID_BYTES`] and their tools and calls to
+    /// [`Self::MAX_TOOL_AND_CALL_BYTES`]; none for a harness without one. An
+    /// entry whose doc could be longer than the line ceiling is not parsed:
+    /// its parser is given only its stream path, its doc is of its two ends,
+    /// within the ceiling, and it states no link.
     pub fn parse<'b>(&self, entry: &'b Entry, arena: &'b Bump, out: &mut Yielded<'b>) {
         if let Some(parser) = self.harnesses.get(&entry.harness) {
             let (docs, links) = (out.docs.len(), out.links.len());
@@ -968,21 +975,22 @@ impl Parsers {
             } else {
                 parser.parse(entry, arena, out);
             }
-            let cut = |id: &mut &'b str| *id = &id[..id.floor_char_boundary(MAX_ID_BYTES)];
+            let cut = |max: usize| move |id: &mut &'b str| *id = &id[..id.floor_char_boundary(max)];
+            let session = cut(Self::MAX_SESSION_ID_BYTES);
+            let tool = cut(Self::MAX_TOOL_AND_CALL_BYTES);
             for doc in &mut out.docs[docs..] {
-                [
-                    &mut doc.session,
-                    &mut doc.main,
-                    &mut doc.tool,
-                    &mut doc.call,
-                ]
-                .into_iter()
-                .flatten()
-                .for_each(cut);
+                [&mut doc.session, &mut doc.main]
+                    .into_iter()
+                    .flatten()
+                    .for_each(session);
+                [&mut doc.tool, &mut doc.call]
+                    .into_iter()
+                    .flatten()
+                    .for_each(tool);
             }
             for link in &mut out.links[links..] {
-                cut(&mut link.child);
-                cut(&mut link.parent);
+                session(&mut link.child);
+                session(&mut link.parent);
             }
         }
     }
@@ -994,7 +1002,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::{
-        Bump, DocId, DocKey, DocRef, KeyRef, Kind, MAX_ID_BYTES, Parser, Parsers, PathGives,
+        Bump, DocId, DocKey, DocRef, KeyRef, Kind, LinkRef, Parser, Parsers, PathGives,
         SessionHandle, Timestamp, Yielded,
     };
     use crate::log::{Digest, Entry, IdentityId, Kept, Lsn, StreamId, TopicId};
@@ -1059,12 +1067,47 @@ mod tests {
         }
     }
 
+    /// Gives the line as every id of its one doc and of its one link.
+    struct Echo;
+
+    impl Parser for Echo {
+        fn parse<'b>(&self, entry: &'b Entry, _: &'b Bump, out: &mut Yielded<'b>) {
+            let Kept::Whole(line) = &entry.kept else {
+                panic!("test lines are whole");
+            };
+            let id = str::from_utf8(line).unwrap();
+            out.docs.push(DocRef {
+                id: DocId {
+                    lsn: entry.lsn,
+                    n: 0,
+                },
+                key: KeyRef::Record("record"),
+                ts: None,
+                harness: &entry.harness,
+                session: Some(id),
+                main: Some(id),
+                kind: Kind::ToolCall,
+                tool: Some(id),
+                call: Some(id),
+                text: "text",
+                truncated: false,
+            });
+            out.links.push(LinkRef {
+                lsn: entry.lsn,
+                harness: &entry.harness,
+                child: id,
+                parent: id,
+            });
+        }
+    }
+
     const STORED: Timestamp = Timestamp(1_791_266_614_806);
 
     fn parsers() -> Parsers {
         Parsers::new(1, CEILING)
             .with("raw".into(), Box::new(Raw))
             .with("pathed".into(), Box::new(Pathed))
+            .with("echo".into(), Box::new(Echo))
     }
 
     fn entry(harness: &str, kept: Kept) -> Entry {
@@ -1155,7 +1198,7 @@ mod tests {
 
     #[test]
     fn the_doc_of_two_ends_over_the_line_ceiling_has_the_kind_and_cut_ids_its_path_gives() {
-        let path = "p".repeat(MAX_ID_BYTES + 72);
+        let path = "p".repeat(Parsers::MAX_SESSION_ID_BYTES + 72);
         let entry = entry_at(&path, "pathed", Kept::Whole(Bytes::from(line(C + 1))));
         let docs = parse(&entry);
         assert_eq!(docs.len(), 1);
@@ -1166,10 +1209,13 @@ mod tests {
             Some(SessionHandle::derive(
                 TopicId([2; 16]),
                 &"pathed".into(),
-                &path[..MAX_ID_BYTES]
+                &path[..Parsers::MAX_SESSION_ID_BYTES]
             ))
         );
-        assert_eq!(doc.call.as_deref(), Some(&path[..MAX_ID_BYTES]));
+        assert_eq!(
+            doc.call.as_deref(),
+            Some(&path[..Parsers::MAX_TOOL_AND_CALL_BYTES])
+        );
         assert_eq!(
             doc.key,
             DocKey::Line {
@@ -1180,6 +1226,42 @@ mod tests {
         assert_eq!(doc.ts, Some(STORED));
         assert!(doc.truncated);
         assert_eq!(doc.text.len(), C);
+    }
+
+    #[test]
+    fn session_ids_are_cut_at_1024_bytes_and_tools_and_calls_at_128() {
+        let cases = [
+            (
+                format!("{}é{}", "s".repeat(1023), "b".repeat(9)),
+                "s".repeat(1023),
+                "s".repeat(128),
+            ),
+            (
+                format!("{}é{}", "t".repeat(127), "b".repeat(1000)),
+                format!("{}é{}", "t".repeat(127), "b".repeat(895)),
+                "t".repeat(127),
+            ),
+            ("w".repeat(1024), "w".repeat(1024), "w".repeat(128)),
+        ];
+        for (line, session, tool) in cases {
+            let entry = entry("echo", Kept::Whole(Bytes::from(line.clone())));
+            let arena = Bump::new();
+            let mut out = Yielded::default();
+            parsers().parse(&entry, &arena, &mut out);
+            let [doc] = &out.docs[..] else {
+                panic!("one doc");
+            };
+            assert_eq!(
+                [doc.session, doc.main],
+                [Some(session.as_str()); 2],
+                "{line}"
+            );
+            assert_eq!([doc.tool, doc.call], [Some(tool.as_str()); 2], "{line}");
+            let [link] = &out.links[..] else {
+                panic!("one link");
+            };
+            assert_eq!([link.child, link.parent], [session.as_str(); 2], "{line}");
+        }
     }
 
     #[test]

@@ -25,7 +25,7 @@ use taipe_core::log::Harness;
 
 /// Version of the parsers' output; bump it with any change to what a parser
 /// produces, which rebuilds every index.
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 8;
 
 pub const CLAUDE_CODE: &str = "claude-code-cli";
 

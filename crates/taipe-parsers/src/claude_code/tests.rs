@@ -241,6 +241,55 @@ fn an_index_holds_one_link_for_a_subagent_however_many_lines_state_it() {
 }
 
 #[test]
+fn two_subagents_of_a_200_byte_session_id_stay_two_sessions_with_two_links() {
+    let main = "s".repeat(200);
+    let lines = ["a-7", "a-8"].map(|agent| {
+        format!(
+            r#"{{"type":"user","uuid":"u-{agent}","sessionId":"{main}","agentId":"{agent}","message":{{"role":"user","content":"task"}}}}"#
+        )
+    });
+    let entries: Vec<Entry> = (1..)
+        .zip(&lines)
+        .map(|(lsn, line)| Entry {
+            lsn: Lsn(lsn),
+            ..entry(Kept::Whole(Bytes::from(line.clone())))
+        })
+        .collect();
+    let arena = Bump::new();
+    let mut out = Yielded::default();
+    let parsers = crate::parsers(1 << 20);
+    for entry in &entries {
+        parsers.parse(entry, &arena, &mut out);
+    }
+    let mut index = MemoryIndex::new();
+    index.reset(parsers.header(TOPIC)).unwrap();
+    index
+        .apply(Batch {
+            docs: out.docs,
+            links: out.links,
+            chains: entries.iter().map(|_| Digest::EMPTY_CHAIN).collect(),
+        })
+        .unwrap();
+    let children = ["a-7", "a-8"].map(|agent| session(&format!("{main}/{agent}")));
+    assert_ne!(children[0], children[1]);
+    for (lsn, child) in (1..).zip(children) {
+        assert_eq!(
+            index.link(child).unwrap(),
+            Some(Link {
+                child,
+                parent: session(&main),
+                lsn: Lsn(lsn),
+            })
+        );
+    }
+    let docs = index.scan(None, Lsn::MAX, usize::MAX).unwrap();
+    assert_eq!(
+        docs.iter().map(|doc| doc.session).collect::<Vec<_>>(),
+        children.map(Some)
+    );
+}
+
+#[test]
 fn blocks_become_docs_numbered_by_position() {
     let docs = parse(&record(
         "assistant",

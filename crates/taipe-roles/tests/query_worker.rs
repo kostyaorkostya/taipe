@@ -2095,7 +2095,8 @@ struct Many;
 
 impl Parser for Many {
     fn parse<'b>(&self, entry: &'b Entry, arena: &'b Bump, out: &mut Yielded<'b>) {
-        let id = arena.alloc_str(&"i".repeat(taipe_core::index::MAX_ID_BYTES));
+        let session = arena.alloc_str(&"s".repeat(Parsers::MAX_SESSION_ID_BYTES));
+        let id = arena.alloc_str(&"i".repeat(Parsers::MAX_TOOL_AND_CALL_BYTES));
         let text = arena.alloc_str(&"é".repeat(150));
         for n in 0..256 {
             out.docs.push(DocRef {
@@ -2103,8 +2104,8 @@ impl Parser for Many {
                 key: KeyRef::Record(arena.alloc_str(&format!("{}-{n}", entry.lsn.0))),
                 ts: Some(Timestamp(i64::MIN)),
                 harness: &entry.harness,
-                session: Some(id),
-                main: Some(id),
+                session: Some(session),
+                main: Some(session),
                 kind: Kind::ToolOutput,
                 tool: Some(id),
                 call: Some(id),

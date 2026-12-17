@@ -1,7 +1,5 @@
 use bytes::Bytes;
-use taipe_core::index::{
-    HandlePrefix, Kind, MAX_ID_BYTES, Printed, RefPrefix, Timestamp, VariantArray,
-};
+use taipe_core::index::{HandlePrefix, Kind, Parsers, Printed, RefPrefix, Timestamp, VariantArray};
 use taipe_core::log::{IdentityId, TopicId};
 use taipe_core::registry::{Capabilities, ListedTopic, MAX_NAME_BYTES, TopicPage};
 use taipe_core::search::{
@@ -818,7 +816,7 @@ fn the_client_refuses_a_cursor_past_its_cap() {
 
 #[test]
 fn the_largest_query_and_page_each_fit_one_message() {
-    let id = "i".repeat(MAX_ID_BYTES);
+    let id = "i".repeat(Parsers::MAX_TOOL_AND_CALL_BYTES);
     let largest = Query {
         terms: vec!["t".repeat(MAX_TERM_BYTES); MAX_TERMS / 2],
         exclude: vec!["x".repeat(MAX_TERM_BYTES); MAX_TERMS / 2],
