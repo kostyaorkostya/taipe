@@ -314,9 +314,33 @@ const NARROW: Batching = Batching {
     in_flight_bytes: 8 * KIB,
 };
 
-/// Returns how many entries of 294 bytes a call of [`NARROW`] holds.
+/// How many entries a section's first call holds in [`filled`].
+const FIRST_CALL_ENTRIES: usize = 11;
+
+/// Returns the length of a line whose section's first call of
+/// [`FIRST_CALL_ENTRIES`] entries, its longest, comes within
+/// [`FIRST_CALL_ENTRIES`] bytes of the `batch_bytes` of [`NARROW`], measured
+/// from the encoded call of shorter lines. Every full call then holds as many
+/// entries, and two of them leave less room in flight than a call of one.
+fn entry_len() -> usize {
+    let shorter = 200;
+    let (records, section) = section(TOPIC, FIRST_CALL_ENTRIES, shorter);
+    let unbounded = Batching {
+        batch_bytes: 1 << 30,
+        in_flight_bytes: 1 << 30,
+    };
+    let now = SystemClock.now();
+    let mut run = Run::new(unbounded, records, section, now);
+    run.step(now);
+    let call = InFlight::encoded_len(&run.channel.calls[0]);
+    let entries = u64::try_from(FIRST_CALL_ENTRIES).unwrap();
+    shorter + usize::try_from((NARROW.batch_bytes - call) / entries).unwrap()
+}
+
+/// Returns how many entries of [`entry_len`] bytes a call of [`NARROW`]
+/// holds.
 fn per_call() -> usize {
-    let (records, section) = section(TOPIC, 40, 294);
+    let (records, section) = section(TOPIC, 40, entry_len());
     let wide = Batching {
         in_flight_bytes: 1 << 30,
         ..NARROW
@@ -330,7 +354,7 @@ fn per_call() -> usize {
 /// Returns a run of four full calls and a last of one entry, whose first two
 /// fill `in_flight_bytes`, so that the third waits for room.
 fn filled(now: Instant) -> Run {
-    let (records, section) = section(TOPIC, 4 * per_call() + 1, 294);
+    let (records, section) = section(TOPIC, 4 * per_call() + 1, entry_len());
     Run::new(NARROW, records, section, now)
 }
 
