@@ -65,11 +65,24 @@ jobs:
       - run: cargo-zigbuild test --workspace --locked --target ${{ matrix.target }}
 
   browser:
-    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - browser: chrome
+            runner: ubuntu-26.04
+          - browser: firefox
+            runner: ubuntu-26.04
+          - browser: safari
+            runner: macos-26
+    name: browser (${{ matrix.browser }})
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - if: matrix.browser == 'safari'
+        run: sudo safaridriver --enable
       - run: rustup target add wasm32-unknown-unknown
       - id: lock
         run: echo "wasm-bindgen=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')" >>"$GITHUB_OUTPUT"
@@ -77,7 +90,15 @@ jobs:
         with:
           tool: wasm-bindgen@${{ steps.lock.outputs.wasm-bindgen }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: CHROMEDRIVER="$CHROMEWEBDRIVER/chromedriver" cargo test-browser --locked
+      - env:
+          BROWSER: ${{ matrix.browser }}
+        run: |
+          case $BROWSER in
+            chrome) export CHROMEDRIVER=$CHROMEWEBDRIVER/chromedriver ;;
+            firefox) export GECKODRIVER=$GECKOWEBDRIVER/geckodriver ;;
+            safari) export SAFARIDRIVER=/usr/bin/safaridriver ;;
+          esac
+          cargo test-browser --locked
 
   fuzz:
     runs-on: ubuntu-26.04
