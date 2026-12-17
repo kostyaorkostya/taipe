@@ -73,8 +73,8 @@ bytes.
 
 ## Update, 2026-12-17
 
-The stored time leaves the topic chain's leaf: no digest and no chain
-covers it, as none covers the append time, and a scrub does not check
+The stored time leaves the topic chain's leaf: no entry's `digest` or
+`stored_digest` and no chain covers it, as none covers the append time, and a scrub does not check
 it. The operator ruled that a time, whether the server's or a
 collector's, is made up and has no place in a digest. The update of
 2026-12-16 covered it with the leaf so that a rollback with a resend

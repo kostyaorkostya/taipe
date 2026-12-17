@@ -448,8 +448,9 @@ archived, which commits to every entry but its stored time, and outside
 restore mode creates no other log for the topic. An archive file whose
 entries were changed but for their stored times, or one swapped for
 another topic's, is refused, and what it stored is removed. No chain
-covers an entry's stored time, so a file whose stored times were changed
-is moved into place with them, and an index built from the unarchived
+covers an entry's stored time, so a file whose stored times were changed,
+with its chunk digests recomputed from their public key contexts, is
+moved into place with them, and an index built from the unarchived
 log dates docs by the changed times
 ([spec/log.md](spec/log.md#entries-and-lsns)): archive files, like
 backups, are the operator's to keep untampered. The topic chain commits

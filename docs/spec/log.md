@@ -24,9 +24,12 @@ that it and the SQLite implementation in `crates/taipe-sqlite` both pass
   entry a restore or an unarchive stored, the stored time its record
   holds ([backup.md](backup.md#what-a-backup-holds)). The wall clock can
   step back and a restore keeps its records' times, so stored times need
-  not increase with LSN. No digest and no chain covers it, no append is
-  decided on it, a scrub does not check it, and no message of the ingest
-  protocol carries it.
+  not increase with LSN. No entry's `digest` or `stored_digest` and no
+  chain covers it, no append is decided on it, a scrub does not check it,
+  and no message of the ingest protocol carries it. In a backup or an
+  archive file it is under a chunk's data digest
+  ([backup.md](backup.md#file-format)), which guards the file's bytes
+  against corruption only.
   [ADR 0043](../decisions/0043-the-append-time-is-kept-with-the-head-and-out-of-backups.md#update-2026-12-17)
   has the reasoning.
 - A lost entry carries all of that but what the log kept of its line.
