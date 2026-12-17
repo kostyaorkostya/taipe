@@ -24,6 +24,7 @@ rustPlatform.buildRustPackage {
     "--package=taipe-collector"
     "--package=taipe-server"
   ];
+  dontCargoUseSystemLibs = true;
   doCheck = false;
 
   meta = {
