@@ -1,7 +1,8 @@
 #![allow(
     clippy::unwrap_used,
     clippy::indexing_slicing,
-    clippy::arithmetic_side_effects
+    clippy::arithmetic_side_effects,
+    clippy::string_slice
 )]
 
 use std::fmt::Write as _;
@@ -14,22 +15,37 @@ use taipe_core::log::{Digest, Entry, Kept, Lsn};
 
 use super::tests::{TOPIC, entry_at, session};
 
-const ROOT_NAME: &str = "agy";
-
 fn sample_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../harness-samples/antigravity-cli")
 }
 
-/// The root block of docs/harnesses/antigravity-cli.md.
-fn root_patterns() -> FilePatterns {
-    FilePatterns::new(
-        &["*/.system_generated/logs/transcript_full.jsonl"],
-        &[
-            "*/.system_generated/subagents/*.json",
-            "*/.system_generated/steps/*/output.txt",
-        ],
+/// The root docs/harnesses/antigravity-cli.md tells an operator to configure,
+/// read from its TOML block: the root's name and its patterns.
+fn documented_root() -> (String, FilePatterns) {
+    let note = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/harnesses/antigravity-cli.md"),
     )
-    .unwrap()
+    .unwrap();
+    let block = note.split("```toml\n").nth(1).unwrap();
+    let block = block.split("```").next().unwrap();
+    let values = |key: &str| -> Vec<String> {
+        let at = block.find(&format!("\n{key} = ")).unwrap() + key.len() + 4;
+        let rest = &block[at..];
+        let end = if rest.starts_with('[') {
+            rest.find(']').unwrap()
+        } else {
+            rest.find('\n').unwrap()
+        };
+        rest[..end]
+            .split('"')
+            .skip(1)
+            .step_by(2)
+            .map(str::to_owned)
+            .collect()
+    };
+    assert_eq!(values("harness"), [crate::ANTIGRAVITY_CLI]);
+    let patterns = FilePatterns::new(&values("transcripts"), &values("write_once")).unwrap();
+    (values("name").remove(0), patterns)
 }
 
 fn files_under(root: &Path, relative: &Path, out: &mut Vec<PathBuf>) {
@@ -57,7 +73,7 @@ fn fold_sample() -> String {
     let mut files = Vec::new();
     files_under(&root, Path::new(""), &mut files);
     files.sort();
-    let patterns = root_patterns();
+    let (root_name, patterns) = documented_root();
     let mut entries = Vec::new();
     let mut origins = Vec::new();
     for relative in files {
@@ -75,7 +91,7 @@ fn fold_sample() -> String {
         };
         for (number, line) in lines.into_iter().enumerate() {
             let lsn = Lsn(u64::try_from(entries.len()).unwrap() + 1);
-            let path = format!("{ROOT_NAME}/{name}");
+            let path = format!("{root_name}/{name}");
             entries.push(Entry {
                 lsn,
                 digest: Digest::of(format!("{path}:{number}").as_bytes()),
@@ -167,17 +183,20 @@ fn folding_the_sample_gives_its_docs_txt() {
 
 #[test]
 fn the_sample_s_long_output_is_cut_in_its_record_and_whole_in_its_file() {
-    let conversation = "6b20551e-ec7e-4027-beb4-0b17af87a12e/.system_generated";
-    let root = sample_dir().join("root").join(conversation);
-    let transcript = std::fs::read(root.join("logs/transcript_full.jsonl")).unwrap();
-    let row = transcript
+    let session = "6b20551e-ec7e-4027-beb4-0b17af87a12e";
+    let dir = sample_dir()
+        .join("root")
+        .join(session)
+        .join(".system_generated");
+    let transcript = std::fs::read(dir.join("logs/transcript_full.jsonl")).unwrap();
+    let record = transcript
         .split_inclusive(|&byte| byte == b'\n')
         .nth(2)
         .unwrap();
-    let file = std::fs::read(root.join("steps/2/output.txt")).unwrap();
+    let file = std::fs::read(dir.join("steps/2/output.txt")).unwrap();
     let parse = |path: &str, bytes: &[u8]| {
         let entry = entry_at(
-            format!("{ROOT_NAME}/{conversation}/{path}").as_bytes(),
+            format!("agy/{session}/.system_generated/{path}").as_bytes(),
             Kept::Whole(Bytes::copy_from_slice(bytes)),
         );
         let arena = Bump::new();
@@ -187,7 +206,7 @@ fn the_sample_s_long_output_is_cut_in_its_record_and_whole_in_its_file() {
         let doc = &out.docs[0];
         (doc.call.map(str::to_owned), doc.text.to_owned())
     };
-    let (call, cut) = parse("logs/transcript_full.jsonl", row);
+    let (call, cut) = parse("logs/transcript_full.jsonl", record);
     assert_eq!(call.as_deref(), Some("2"));
     assert!(cut.contains("<truncated 19046 of 28938 bytes from the middle of the output>"));
     assert!(!cut.contains("\n2500\r\n"));

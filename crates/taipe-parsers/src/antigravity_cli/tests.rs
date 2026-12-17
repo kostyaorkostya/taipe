@@ -77,8 +77,8 @@ fn line_key(entry: &Entry) -> DocKey {
     }
 }
 
-/// Returns the docs of an entry of `path` over the lowest line ceiling, as
-/// every parser makes them.
+/// Returns an entry of `path` over the lowest line ceiling, its docs as
+/// every parser makes them, and the number of links it states.
 fn over_the_line_ceiling(path: &[u8]) -> (Entry, Vec<Doc>, usize) {
     let entry = entry_at(path, whole(&"x".repeat(5000)));
     let arena = Bump::new();
@@ -86,7 +86,6 @@ fn over_the_line_ceiling(path: &[u8]) -> (Entry, Vec<Doc>, usize) {
     crate::parsers(4352).parse(&entry, &arena, &mut out);
     let docs = out.docs.iter().map(|doc| doc.to_doc(TOPIC)).collect();
     let links = out.links.len();
-    drop(out);
     (entry, docs, links)
 }
 
@@ -496,7 +495,17 @@ fn a_metadata_file_of_another_shape_is_one_other_doc_of_its_strings() {
         assert_eq!(doc.key, line_key(&entry));
         assert_eq!(doc.ts, Some(STORED));
     }
-    for meta in ["{}", "5", "null", r#"{"userEmail":"a@b","x":"y"}"#] {
+    for meta in [
+        "{}",
+        "5",
+        "-1",
+        "1.5",
+        "true",
+        "null",
+        r#"{"x":{"y":[1,2]}}"#,
+        r#"[[1],{"a":2}]"#,
+        r#"{"userEmail":"a@b","x":"y"}"#,
+    ] {
         assert_eq!(file(META, whole(meta)).1, [], "{meta}");
         assert_eq!(file(META, whole(meta)).2, [], "{meta}");
     }
@@ -625,4 +634,26 @@ fn a_record_or_metadata_file_holding_a_value_the_walk_rejects_is_one_other_doc_o
         }
     }
     assert_eq!(wrong, []);
+}
+
+#[test]
+fn a_lost_entry_yields_nothing() {
+    for path in [TRANSCRIPT, OUTPUT, META] {
+        let (_, docs, links) = file(
+            path,
+            Kept::Lost {
+                stored_digest: Digest::EMPTY_CHAIN,
+            },
+        );
+        assert_eq!((docs, links), (vec![], vec![]));
+    }
+}
+
+#[test]
+fn an_escaped_tool_name_is_kept_unescaped() {
+    let docs = record(
+        r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","tool_calls":[{"name":"run\u005fcommand"}]}"#,
+    );
+    assert_eq!(docs[0].tool.as_deref(), Some("run_command"));
+    assert_eq!(docs[0].text, "run_command");
 }

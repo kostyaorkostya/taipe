@@ -15,6 +15,7 @@
 
 mod antigravity_cli;
 mod claude_code;
+mod json;
 mod walk;
 
 pub use antigravity_cli::AntigravityCli;

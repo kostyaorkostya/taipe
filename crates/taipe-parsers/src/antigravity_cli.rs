@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::fmt;
 
 use bumpalo::collections::{String as BumpString, Vec as BumpVec};
-use serde::de::{DeserializeSeed, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 use taipe_core::index::{
@@ -10,6 +10,7 @@ use taipe_core::index::{
 };
 use taipe_core::log::{Entry, Kept};
 
+use crate::json::{Str, timestamp};
 use crate::walk::Text;
 
 /// Docs one record may yield; tool calls past the last one join it.
@@ -20,7 +21,7 @@ const FIRST_CALL: usize = 2;
 
 /// Antigravity CLI's session logs. Tells a transcript's record from a tool
 /// output file and a subagent's metadata file by the stream path, whose
-/// conversation directory is the session of every doc. Its records embed no
+/// conversation directory is the session of every doc of those three. Its records embed no
 /// API object, so it reads the keys of the harness's own rows that give the
 /// kind, the text and the call, and names a tool's call by its position in
 /// the conversation.
@@ -130,26 +131,6 @@ struct Call<'a> {
     args: Option<&'a RawValue>,
 }
 
-/// A string borrowed from the line unless it had escapes, as in the Claude
-/// Code parser.
-#[derive(Deserialize)]
-#[serde(transparent)]
-struct Str<'a>(#[serde(borrow)] Cow<'a, str>);
-
-impl<'b> Str<'b> {
-    fn keep(&self, arena: &'b Bump) -> &'b str {
-        match &self.0 {
-            Cow::Borrowed(text) => text,
-            Cow::Owned(text) => arena.alloc_str(text),
-        }
-    }
-
-    /// Returns `value` if it is a JSON string.
-    fn of(value: Option<&'b RawValue>) -> Option<Self> {
-        value.and_then(|value| serde_json::from_str(value.get()).ok())
-    }
-}
-
 /// Whether `json` is an object, so that a struct read from it cannot be read
 /// from an array, which serde's derived structs also accept.
 fn is_object(json: &[u8]) -> bool {
@@ -161,7 +142,7 @@ impl Parser for AntigravityCli {
         match &entry.kept {
             Kept::Whole(line) => match File::of(&entry.stream.path) {
                 File::Transcript { session } => {
-                    let docs = RecordDocs::new(entry, session, arena);
+                    let docs = EntryDocs::new(entry, session, arena);
                     let start = out.docs.len();
                     if docs.record(line, &mut out.docs).is_err() {
                         out.docs.truncate(start);
@@ -172,12 +153,12 @@ impl Parser for AntigravityCli {
                     let doc = DocRef {
                         kind: Kind::ToolOutput,
                         call: Some(step),
-                        ..RecordDocs::new(entry, session, arena).raw(line)
+                        ..EntryDocs::new(entry, session, arena).raw(line)
                     };
                     out.docs
                         .extend(Some(doc).filter(|doc| !doc.text.is_empty()));
                 }
-                File::Meta { session } => meta(entry, line, session, arena, out),
+                File::Meta { session } => EntryDocs::new(entry, session, arena).meta(line, out),
                 File::Unknown => out.docs.push(raw(entry, line, arena)),
             },
             Kept::Stub { prefix, suffix, .. } => {
@@ -195,51 +176,12 @@ impl Parser for AntigravityCli {
     }
 }
 
-/// Adds the link a subagent's metadata file states, or else the doc of its
-/// text.
-fn meta<'b>(
-    entry: &'b Entry,
-    line: &'b [u8],
-    session: &'b str,
-    arena: &'b Bump,
-    out: &mut Yielded<'b>,
-) {
-    let docs = RecordDocs::new(entry, session, arena);
-    let child = std::str::from_utf8(line)
-        .map_err(serde_json::Error::custom)
-        .and_then(|json| {
-            let mut deserializer = serde_json::Deserializer::from_str(json);
-            let child = ChildSeed(arena).deserialize(&mut deserializer)?;
-            deserializer.end().map(|()| child)
-        });
-    match child {
-        Ok(Some(child)) => out.links.push(LinkRef {
-            lsn: entry.lsn,
-            harness: &entry.harness,
-            child,
-            parent: session,
-        }),
-        Ok(None) => match docs.whole(line) {
-            Ok(doc) => out.docs.extend(doc),
-            Err(_) => out.docs.push(docs.raw(line)),
-        },
-        Err(_) => out.docs.push(docs.raw(line)),
-    }
-}
-
-/// Reads a metadata file: the string `conversationId` of a JSON object, or
-/// `None` for any other JSON value. A second `conversationId` is an error.
+/// Reads a metadata file: the `conversationId` of a JSON object when it is a
+/// string that decodes, or `None` for any other JSON value. A second
+/// `conversationId` is an error.
 struct ChildSeed<'b>(&'b Bump);
 
-impl<'de, 'b> DeserializeSeed<'de> for ChildSeed<'b> {
-    type Value = Option<&'b str>;
-
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        deserializer.deserialize_any(self)
-    }
-}
-
-impl<'de, 'b> Visitor<'de> for ChildSeed<'b> {
+impl<'b> Visitor<'b> for ChildSeed<'b> {
     type Value = Option<&'b str>;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -270,12 +212,12 @@ impl<'de, 'b> Visitor<'de> for ChildSeed<'b> {
         Ok(None)
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+    fn visit_seq<A: SeqAccess<'b>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
         while seq.next_element::<IgnoredAny>()?.is_some() {}
         Ok(None)
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+    fn visit_map<A: MapAccess<'b>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let mut child = None;
         let mut seen = false;
         while let Some(key) = map.next_key::<Cow<'_, str>>()? {
@@ -284,7 +226,8 @@ impl<'de, 'b> Visitor<'de> for ChildSeed<'b> {
                     return Err(A::Error::duplicate_field("conversationId"));
                 }
                 seen = true;
-                child = map.next_value_seed(StringSeed(self.0))?;
+                let value = map.next_value::<&'b RawValue>()?;
+                child = Str::of(Some(value)).map(|id| id.keep(self.0));
             } else {
                 map.next_value::<IgnoredAny>()?;
             }
@@ -293,70 +236,17 @@ impl<'de, 'b> Visitor<'de> for ChildSeed<'b> {
     }
 }
 
-/// Reads a value as a string, kept in the arena, or as `None` if it is not
-/// one.
-struct StringSeed<'b>(&'b Bump);
-
-impl<'de, 'b> DeserializeSeed<'de> for StringSeed<'b> {
-    type Value = Option<&'b str>;
-
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        deserializer.deserialize_any(self)
-    }
-}
-
-impl<'de, 'b> Visitor<'de> for StringSeed<'b> {
-    type Value = Option<&'b str>;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("any JSON value")
-    }
-
-    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
-        Ok(Some(self.0.alloc_str(value)))
-    }
-
-    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-
-    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-
-    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-
-    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-
-    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        while seq.next_element::<IgnoredAny>()?.is_some() {}
-        Ok(None)
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-        Ok(None)
-    }
-}
-
-/// The docs of one entry: what they share, and how each is made.
+/// The docs of one entry of a path the parser knows: what they share, and
+/// how each is made.
 #[derive(Clone, Copy)]
-struct RecordDocs<'b> {
+struct EntryDocs<'b> {
     entry: &'b Entry,
     arena: &'b Bump,
     session: &'b str,
     ts: Timestamp,
 }
 
-impl<'b> RecordDocs<'b> {
+impl<'b> EntryDocs<'b> {
     fn new(entry: &'b Entry, session: &'b str, arena: &'b Bump) -> Self {
         Self {
             entry,
@@ -391,6 +281,31 @@ impl<'b> RecordDocs<'b> {
     /// Returns the doc of `n` unless it has no text.
     fn nonempty(&self, n: usize, kind: Kind, text: &'b str) -> Option<DocRef<'b>> {
         self.doc(n, kind, text).filter(|doc| !doc.text.is_empty())
+    }
+
+    /// Adds the link a subagent's metadata file states, or else the doc of
+    /// its text.
+    fn meta(self, line: &'b [u8], out: &mut Yielded<'b>) {
+        let child = std::str::from_utf8(line)
+            .map_err(serde_json::Error::custom)
+            .and_then(|json| {
+                let mut deserializer = serde_json::Deserializer::from_str(json);
+                let child = deserializer.deserialize_any(ChildSeed(self.arena))?;
+                deserializer.end().map(|()| child)
+            });
+        match child {
+            Ok(Some(child)) => out.links.push(LinkRef {
+                lsn: self.entry.lsn,
+                harness: &self.entry.harness,
+                child,
+                parent: self.session,
+            }),
+            Ok(None) => match self.whole(line) {
+                Ok(doc) => out.docs.extend(doc),
+                Err(_) => out.docs.push(self.raw(line)),
+            },
+            Err(_) => out.docs.push(self.raw(line)),
+        }
     }
 
     /// The `Other` doc of `line` as raw text, of the session, dated by the
@@ -595,12 +510,6 @@ fn raw<'b>(entry: &'b Entry, line: &'b [u8], arena: &'b Bump) -> DocRef<'b> {
         text: DocRef::text_of(line, arena),
         truncated: false,
     }
-}
-
-fn timestamp(text: &str) -> Option<Timestamp> {
-    text.parse::<jiff::Timestamp>()
-        .ok()
-        .map(|ts| Timestamp(ts.as_millisecond()))
 }
 
 #[cfg(test)]

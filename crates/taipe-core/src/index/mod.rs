@@ -894,7 +894,7 @@ pub struct PathGives<'b> {
 }
 
 impl PathGives<'_> {
-    /// What a path that gives neither a kind nor a session gives.
+    /// What a path that gives no kind, session or call gives.
     pub const NEITHER: Self = Self {
         kind: Kind::Other,
         session: None,

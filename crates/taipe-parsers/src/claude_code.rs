@@ -10,6 +10,7 @@ use taipe_core::index::{
 };
 use taipe_core::log::{Entry, Harness, Kept, Lsn};
 
+use crate::json::{Str, timestamp};
 use crate::walk::Text;
 
 /// Docs one line may yield; blocks past the last one join it.
@@ -148,32 +149,6 @@ struct Block<'a> {
     tool_use_id: Option<Str<'a>>,
     #[serde(borrow, default)]
     content: Option<&'a RawValue>,
-}
-
-/// A string borrowed from the line unless it had escapes. serde borrows into a
-/// `Cow` only when the `Cow` is the field itself; an `Option<Cow<str>>` field
-/// always allocates, which this wrapper avoids.
-#[derive(Deserialize)]
-#[serde(transparent)]
-struct Str<'a>(#[serde(borrow)] Cow<'a, str>);
-
-impl<'b> Str<'b> {
-    /// Returns the string for the batch's lifetime: borrowed from the line, or
-    /// copied into `arena` if serde had to unescape it.
-    fn keep(&self, arena: &'b Bump) -> &'b str {
-        match &self.0 {
-            Cow::Borrowed(text) => text,
-            Cow::Owned(text) => arena.alloc_str(text),
-        }
-    }
-}
-
-impl std::ops::Deref for Str<'_> {
-    type Target = str;
-
-    fn deref(&self) -> &str {
-        &self.0
-    }
 }
 
 impl Parser for ClaudeCode {
@@ -477,12 +452,6 @@ impl<'b> Visitor<'b> for Blocks<'b> {
         }
         Ok(blocks)
     }
-}
-
-fn timestamp(text: &str) -> Option<Timestamp> {
-    text.parse::<jiff::Timestamp>()
-        .ok()
-        .map(|ts| Timestamp(ts.as_millisecond()))
 }
 
 /// Returns `text` without NUL bytes, borrowed if it has none and needs no
