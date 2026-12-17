@@ -462,13 +462,15 @@ component:
   `.system_generated`, whose fourth is `subagents` and whose last ends in
   `.json`, `<root>/<session>/.system_generated/subagents/<name>.json`, is
   a subagent's metadata file.
-  - When it is kept whole and is a JSON object whose `conversationId` is
-    a string, it states the parent link from the session `conversationId`
-    to `<session>` and yields no doc.
+  - When it is kept whole, is UTF-8 and is a JSON object whose
+    `conversationId` is a string that can be read, it states the parent
+    link from the session `conversationId` to `<session>` and yields no
+    doc.
   - Otherwise it states no link and is one `Other` doc whose session is
     `<session>`, keyed by its line within its stream: of its strings when
-    it is JSON, of its raw text when it does not parse, and of its two
-    ends for a stub or an entry over the line ceiling. It is no doc
+    it is UTF-8 JSON whose strings can be read, of its raw text when it is
+    not, and of its two ends for a stub or an entry over the line
+    ceiling. It is no doc
     where its text is empty or the doc is never indexed
     ([Parsers](#parsers)).
 - Any other entry is one whose stream path the parser does not know
@@ -481,11 +483,15 @@ and the keys the table names.
 
 - Every doc of a record has the session `<session>` and is keyed by its
   line within its stream.
-- A record parses when it is a JSON object whose `step_index` is an
-  integer from 0 to 2^64 − 1. Any other is a line that does not parse:
-  one `Other` doc of its raw text, dated by the entry's stored time.
+- A record parses when it is UTF-8, is a JSON object whose `step_index`
+  is an integer from 0 to 2^64 − 1, and the strings of every key named
+  for its docs, or of the whole record where the table names none, can be
+  read: none holds a number out of range or an escape that is no
+  character. Any other is a line that does not parse: one `Other` doc of
+  its raw text, dated by the entry's stored time.
 - The docs of a record that parses are dated by its `created_at` when that
-  is an RFC 3339 time, and by the entry's stored time otherwise.
+  is a string `jiff::Timestamp` reads, a time with an offset such as an
+  RFC 3339 time, and by the entry's stored time otherwise.
 - A doc's text is the strings of the value of each key named for it, in
   the order named.
 
@@ -505,8 +511,8 @@ and the keys the table names.
   table's order: its `Thinking` 0, its `Response` 1, and the `ToolCall` of
   item `i` 2 + `i`.
 - `tool_calls` is expected to be an array of objects whose `name`, if
-  present, is a string; an item without `name` is a `ToolCall` with no
-  `tool`. A `tool_calls` that is not an array is one `Other` doc of its
+  present and not null, is a string; an item without `name`, or with a
+  null one, is a `ToolCall` with no `tool`. A `tool_calls` that is not an array is one `Other` doc of its
   strings, numbered 2; an item that is not such an object is one `Other`
   doc of its strings, numbered as its `ToolCall` would be.
 - A `ToolOutput`, of a record or of a tool output file, names no tool, so

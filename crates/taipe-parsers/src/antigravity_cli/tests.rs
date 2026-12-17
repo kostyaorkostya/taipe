@@ -245,7 +245,7 @@ fn a_record_without_step_index_or_not_json_is_one_other_doc_of_its_raw_text() {
 }
 
 #[test]
-fn a_record_whose_time_is_not_rfc_3339_takes_the_stored_time() {
+fn a_record_whose_time_does_not_read_takes_the_stored_time() {
     for created in [r#""yesterday""#, "1797425351", "null"] {
         let docs = record(&format!(
             r#"{{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":{created},"content":"hi"}}"#
@@ -294,7 +294,58 @@ fn odd_tool_calls_become_other_docs_numbered_as_their_calls_would_be() {
             ),
         ]
     );
+    assert_eq!(
+        planner(r#"[["run_command",{"a":"b"}]]"#),
+        [(2, Kind::Other, None, None, "run_command\nb".to_owned())]
+    );
+    assert_eq!(
+        planner(r#"[5,{"name":null,"args":{"a":"d"}}]"#),
+        [(
+            3,
+            Kind::ToolCall,
+            None,
+            Some("3".to_owned()),
+            "d".to_owned()
+        )]
+    );
     assert_eq!(planner("null"), []);
+}
+
+#[test]
+fn a_listed_record_whose_named_key_holds_a_value_the_walk_rejects_is_one_other_doc_of_its_raw_text()
+{
+    let planner = r#""source":"MODEL","type":"PLANNER_RESPONSE""#;
+    let result = r#""source":"MODEL","type":"GENERIC""#;
+    let prompt = r#""source":"USER_EXPLICIT","type":"USER_INPUT""#;
+    for bad in [r#""\udc00""#, "1e400"] {
+        for keys in [
+            format!(r#"{prompt},"content":{bad}"#),
+            format!(r#"{planner},"thinking":{bad}"#),
+            format!(r#"{planner},"content":{bad}"#),
+            format!(r#"{planner},"tool_calls":{bad}"#),
+            format!(r#"{planner},"tool_calls":[{bad}]"#),
+            format!(r#"{planner},"tool_calls":[{{"name":"a","args":{bad}}}]"#),
+            format!(r#"{planner},"tool_calls":[{{"name":"a","args":{{"x":{bad}}}}}]"#),
+            format!(r#"{result},"content":{bad}"#),
+            format!(r#"{result},"content":"ok","error":{bad}"#),
+        ] {
+            let line = format!(r#"{{"step_index":1,"created_at":"2026-12-16T12:49:11Z",{keys}}}"#);
+            let (entry, docs, links) = file(TRANSCRIPT, whole(&line));
+            assert_eq!(links, [], "{line}");
+            assert_eq!(docs.len(), 1, "{line}: {docs:?}");
+            let doc = &docs[0];
+            assert_eq!((doc.kind, doc.text.as_str()), (Kind::Other, line.as_str()));
+            assert_eq!(doc.session, Some(session("S")));
+            assert_eq!(doc.key, line_key(&entry));
+            assert_eq!(doc.ts, Some(STORED), "{line}");
+        }
+    }
+    let line = r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","tool_calls":[{"name":"\udc00"}]}"#;
+    let docs = record(line);
+    assert_eq!(
+        (docs.len(), docs[0].kind, docs[0].text.as_str()),
+        (1, Kind::Other, line)
+    );
 }
 
 #[test]
@@ -457,6 +508,7 @@ fn a_metadata_file_that_does_not_parse_is_one_other_doc_of_its_raw_text() {
         "not json",
         r#"{"conversationId":"C""#,
         r#"{"conversationId":"C","conversationId":"D"}"#,
+        r#"{"conversationId":"\udc00"}"#,
         r#"{"conversationId":"C"} trailing"#,
     ] {
         let (entry, docs, links) = file(META, whole(meta));
