@@ -24,12 +24,13 @@ that it and the SQLite implementation in `crates/taipe-sqlite` both pass
   entry a restore or an unarchive stored, the stored time its record
   holds ([backup.md](backup.md#what-a-backup-holds)). The wall clock can
   step back and a restore keeps its records' times, so stored times need
-  not increase with LSN. It is in no entry's `digest` or `stored_digest`
-  and in no generation chain. The topic chain's leaf covers it, as it
-  covers everything a parser can observe ([Topic chain](#topic-chain)).
-  No append is decided on it, and no message of the ingest protocol
-  carries it.
-  [ADR 0043](../decisions/0043-the-append-time-is-kept-with-the-head-and-out-of-backups.md#update-2026-12-16)
+  not increase with LSN. No digest and no chain covers it, no append is
+  decided on it, a scrub does not check it, and no message of the ingest
+  protocol carries it. So an entry that a rollback lost and the collector
+  sent again has the same topic chain whatever stored time it is stored
+  with ([Rolled-back commits](#rolled-back-commits)), and a restore or an
+  unarchive stores the stored times its file holds unchecked.
+  [ADR 0043](../decisions/0043-the-append-time-is-kept-with-the-head-and-out-of-backups.md#update-2026-12-17)
   has the reasoning.
 - A lost entry carries all of that but what the log kept of its line.
   An entry whose kept bytes do not decode reads as lost, and one a restore
@@ -63,6 +64,13 @@ alone therefore does not identify an entry outside the log's database.
   agreeing LSN by binary search.
 - A single entry's digest is not such a check: after a rollback, k can be
   assigned an identical entry while an earlier LSN changed.
+- The topic chain covers no stored time. When the collector sends a
+  rolled-back entry again, the log stores it with the stored time of the
+  new store, and a holder that saw it before agrees with the log at its
+  LSN though it saw another stored time. An index that folded the first
+  copy does not rewind, so a doc it dates by the stored time keeps the
+  first copy's until the index is built again
+  ([ADR 0007](../decisions/0007-index-is-a-deterministic-fold-in-its-own-database.md#update-2026-12-17)).
 
 [ADR 0003](../decisions/0003-rolled-back-commits-and-the-topic-chain.md)
 has the reasoning.
@@ -161,10 +169,12 @@ The topic chain links every entry of a topic in LSN order:
   | digest | 32 bytes |
   | stored_digest | 32 bytes |
   | redacted | one byte, 0 or 1 |
-  | stored time | i64 |
 
-- The leaf commits to everything a parser can observe about an entry. The
-  LSN is left out because the entry's place in the chain gives it.
+- The leaf commits to an entry's stream, harness, generation, seq,
+  offset, `len`, `digest` and redaction, and through `stored_digest` to
+  what the log kept of its line. It holds no time: the stored time is in
+  no leaf ([Entries and LSNs](#entries-and-lsns)). The LSN is left out
+  because the entry's place in the chain gives it.
 - `topic_chain(lsn)` answers without decoding entries: the seed for LSN 0,
   nothing past the last entry.
 

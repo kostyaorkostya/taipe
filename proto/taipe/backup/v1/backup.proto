@@ -39,8 +39,7 @@ message Section {
 }
 
 // An entry as its log keeps it. Its LSN, seq, offset, stored digest and
-// topic chain follow from its place in its section, the bytes it keeps and
-// its stored time.
+// topic chain follow from its place in its section and the bytes it keeps.
 message Entry {
   // The identity of its stream, 16 bytes.
   bytes identity = 1;

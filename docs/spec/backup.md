@@ -51,8 +51,8 @@ operation, and the server runs one at a time
   suffix with its chaining values, if it has any), whether it is
   redacted, and its stored time, which a restore or an unarchive stores
   it with ([log.md](log.md#entries-and-lsns)). Its LSN, seq, offset,
-  `stored_digest` and topic chain follow from its place, the bytes it
-  keeps and its stored time, and are not held.
+  `stored_digest` and topic chain follow from its place and the bytes it
+  keeps, and are not held.
 - A lost entry ([log.md](log.md#entries-and-lsns)) holds its stream,
   harness, generation, `len`, `digest`, `stored_digest`, whether it is
   redacted and its stored time, and nothing it kept. A restore stores it
@@ -401,8 +401,11 @@ mode ([operations.md](../operations.md),
   topic live. The ingest worker reads a registry without the operation,
   removes the record of where it stopped, and stores again. The archive
   file, if written, is left where it is and archives nothing.
-- The archive file is the operator's to keep, encrypt and sign. The audit
-  record of `ArchiveTopic` checks it.
+- The archive file is the operator's to keep untampered, encrypt and
+  sign. The audit record of `ArchiveTopic` checks every entry it holds
+  but their stored times, which no chain covers
+  ([log.md](log.md#entries-and-lsns)): an unarchive stores the stored
+  times the file holds.
 
 ## Unarchiving
 
@@ -452,11 +455,11 @@ mode ([operations.md](../operations.md),
   of the archiving before it. That log is then kept as the unarchiving's
   would be, and is replaced when the staged log is moved into place.
 - An unarchived log holds the entries the archived one held, under the
-  same LSNs, topic chains and stored times, so a checkpoint and an entry
-  reference made before the topic was archived stay good, and the indexer
-  rebuilds the same index from it ([index.md](index.md)). It is another
-  file, which every process holding the old one closes
-  ([storage.md](storage.md)).
+  same LSNs and topic chains and with the stored times the file holds, so
+  a checkpoint and an entry reference made before the topic was archived
+  stay good, and from a file kept as it was written the indexer rebuilds
+  the same index ([index.md](index.md)). It is another file, which every
+  process holding the old one closes ([storage.md](storage.md)).
 - Unarchived entries keep the redaction they were stored with.
 
 ## Printing

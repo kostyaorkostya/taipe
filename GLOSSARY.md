@@ -122,9 +122,10 @@ the server both compute.
 _Avoid_: chain alone, stream chain
 
 **Topic chain**:
-The digest chain over a topic's entries in LSN order. Its value at an LSN
-tells whether a log still holds what a holder of that value saw up to
-there.
+The digest chain over a topic's entries in LSN order, without their
+stored times. Its value at an LSN tells whether a log still holds the
+entries a holder of that value saw up to there, whatever their stored
+times.
 _Avoid_: chain alone, log chain
 
 **Seed**:
