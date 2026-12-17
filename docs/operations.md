@@ -471,12 +471,13 @@ Events an operator acts on:
   index ([spec/processes.md](spec/processes.md#the-watchdog) says what
   happens next);
 - from the indexer, `indexing failed` with `the log disagreed with the
-  index at <LSN> and agreed again on recovery`, and the topic, when the
-  topic's log disagrees with itself
-  ([spec/processes.md](spec/processes.md#the-indexer)). The topic is
-  indexed no further, and the report comes back every other round; the
-  verifier's scrub of that log reports it (`the log does not scrub
-  clean`);
+  index at <LSN> and agreed again on recovery`, and the topic, when a
+  step diverged at that LSN and the recovery that followed found the log
+  in agreement with the index at its position
+  ([spec/processes.md](spec/processes.md#the-indexer)). While that keeps
+  happening, the topic is indexed no further and the report comes back
+  with each such recovery but one that trains the index. A damaged log
+  also fails the verifier's scrub (`the log does not scrub clean`);
 - from the verifier: a log that does not scrub clean (`the log does not
   scrub clean`, or `cannot scrub the log`), each way an index disagrees
   with its log, an entry a verifier failed parsing, and an index that

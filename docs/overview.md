@@ -319,9 +319,10 @@ Processes and storage:
 - Ingestion is tested with kills, restarts, truncations and rewrites,
   checked by an oracle that compares, per generation, the entries stored
   with the lines the files held.
-- Parsers run over the committed samples and under each parser's fuzz
-  target: every entry yields docs or is left out by rule, and nothing
-  panics.
+- Parsers run over the committed samples where a harness has one, over
+  real transcripts when `TAIPE_CORPUS` names them, and under each
+  parser's fuzz target: every entry yields docs or is left out by rule,
+  and nothing panics.
 - Search is compared with the reference page by page on generated input.
 - Backups are restored and backed up again, and compared byte for byte
   with the first, against the in-memory references and the SQLite stores
