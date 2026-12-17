@@ -144,10 +144,9 @@ kept, and later ones are skipped. The doc key (`DocKey`) is
 - for a doc of a line's two ends with a session, which its stream path
   gave it, its line within its stream: the stream and the line's digest;
 - for a skipped or a lost entry's placeholder ([Skips](#skips)), its line
-  within its stream, the stream and the line's digest, in a key apart from
-  every other doc's: equal to the key of any other placeholder of that
-  line in that stream and to no other doc's. A parser never gives a doc
-  this key;
+  within its stream, the stream and the line's digest, in a key of
+  placeholders alone: equal to the key of any other placeholder of that
+  line in that stream. A parser never gives a doc this key;
 - for any other doc, the agent's id for the record, when it has one;
 - for a record without one, its line within its stream: the stream and the
   line's digest.
@@ -572,7 +571,8 @@ The index's side of that contract:
   doc, numbered 0 and keyed as a placeholder ([Copies](#copies)), whose
   text is `[SKPPD]`, which does not say why. It is a copy only of an
   earlier placeholder of the same line in the same stream, so a skip of a
-  line already indexed from a clean parse stores its placeholder. The
+  line stores its placeholder unless an earlier placeholder of that line
+  in that stream is held, whatever a parser made of the line before. The
   entry's checkpoint is recorded as for any other.
 - The indexer applies the same doc in place of a lost entry
   ([log.md](log.md#entries-and-lsns)), which it does not parse.
