@@ -98,3 +98,11 @@ place of one whose index survives, and date docs by it where a rebuild
 from LSN 0 dates them by the log's. The index and a rebuild can differ
 so until the index is built again
 ([spec/index.md](../spec/index.md#the-fold)). That is accepted.
+
+## Update, 2026-12-17
+
+The parsers' version is bumped by any change to what indexing makes of an
+entry, not only by a change to a parser: the indexer makes the
+placeholder doc of a skipped or a lost entry itself, and a change to it,
+such as giving it a doc key apart from every parsed doc's, rebuilds every
+index too ([spec/index.md](../spec/index.md#header-and-recovery)).

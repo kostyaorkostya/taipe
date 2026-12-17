@@ -243,9 +243,11 @@ took the place of the one it read, as an unarchive's does
    Agreement at an LSN implies agreement at every earlier one, so the
    search is sound. The rewind can land inside what was one batch.
 
-A change to what any parser produces bumps the parsers' version, which
-rebuilds every index, and so does a change of the line ceiling. Parsers
-never change the log, so an index can always be rebuilt from it.
+A change to what indexing makes of an entry, whether a parser's docs and
+links or the placeholder the indexer applies in its place, bumps the
+parsers' version, which rebuilds every index, and so does a change of the
+line ceiling. Parsers never change the log, so an index can always be
+rebuilt from it.
 
 ## Dictionaries
 
