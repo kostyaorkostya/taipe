@@ -99,6 +99,7 @@ fn every_line_parses_within_limits() {
             for doc in &docs {
                 assert!(!doc.text.contains('\0'));
                 assert_eq!(doc.id.lsn, entry.lsn);
+                assert!(!matches!(doc.key, DocKey::Placeholder { .. }));
                 *kinds.entry(format!("{:?}", doc.kind)).or_default() += 1;
             }
             let raw = docs.len() == 1
