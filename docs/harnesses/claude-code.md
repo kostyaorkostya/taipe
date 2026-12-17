@@ -93,10 +93,8 @@ at most 14 deep.
 
 - From an entry's stream path: whether it is a transcript's line, a tool
   output file or a subagent's metadata file, and a tool output file's
-  session, the `<session-id>` directory it sits in. A tool output file is
-  one `ToolOutput` doc of that session, tied to no call, apart from
-  the transcript's `tool_result`, so text in both is found twice; a
-  metadata file yields nothing.
+  session, the `<session-id>` directory it sits in. Text in both a tool
+  output file and its transcript's `tool_result` is found twice.
 - From the wrapper: `type`, `uuid`, `sessionId`, `agentId` and
   `timestamp`, when present.
 - From `message`: `role`, and content blocks of type `text`, `thinking`,
