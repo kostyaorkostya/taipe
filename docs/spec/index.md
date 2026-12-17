@@ -445,10 +445,13 @@ Anthropic Messages API (https://platform.claude.com/docs/en/api/messages):
   docs or not, states the parent link from `<sessionId>/<agentId>` to
   `sessionId`. A line that does not parse, and a stub, state none.
 - `<sessionId>/<agentId>` is cut as a whole, as any session id is
-  ([Docs](#docs)). The subagents of a `sessionId` of at least 1023 - p
-  bytes, where p is the length in bytes of their agent ids' common
-  prefix, share one session, and at 1024 bytes or more their link is a
-  self link and is not stored.
+  ([Docs](#docs)), so two subagents whose composed ids are equal once
+  cut share one session. The subagents of a `sessionId` of at least
+  1023 - p bytes, where p is the length in bytes of their agent ids'
+  common prefix, do, and for agent ids of ASCII characters only those;
+  agent ids that differ inside a character of several bytes can share
+  one from up to 3 bytes earlier. At 1024 bytes or more a subagent's
+  link is a self link and is not stored.
 - Of records without a `message`: `ai-title`, `summary` and `attachment`
   are each one `Other` doc of the record's strings outside the wrapper
   keys (`WRAPPER`), and `system` is one `Other` doc of its `content`. The
