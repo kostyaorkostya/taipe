@@ -272,10 +272,7 @@ impl Results<'_> {
             let mut header = Header::from(hit);
             match self.listing {
                 Listing::Search(_) => writeln!(out, "{}. {reference}", n + 1)?,
-                Listing::Session(_) => {
-                    header.session = None;
-                    writeln!(out, "{reference}")?;
-                }
+                Listing::Session(_) => writeln!(out, "{reference}")?,
                 Listing::Sessions(_) => {
                     let named = hit.session.as_ref().unwrap_or(&hit.reference);
                     writeln!(out, "{}", escape(&named.0, false))?;
@@ -691,15 +688,28 @@ mod tests {
     }
 
     #[test]
-    fn the_session_command_names_each_doc_by_its_reference_alone_and_no_session() {
-        let text = text(vec![Hit { ..hit("the error") }], &["session", "0d54"], None);
+    fn the_session_command_names_each_doc_by_its_reference_and_prints_its_own_session() {
+        let descendant = Hit {
+            reference: Printed(reference(5)),
+            session: Some(Printed("7ffe010b".to_owned())),
+            ..hit("the error")
+        };
+        let text = text(
+            vec![hit("the error"), descendant],
+            &["session", "0d54"],
+            None,
+        );
         assert_eq!(
             text,
             format!(
                 "{}\n\
-                 \x20   tool_output Bash · 2025-11-09 12:00Z\n\
+                 \x20   tool_output Bash · 0d54d8fc · 2025-11-09 12:00Z\n\
+                 \x20       …the [[error]]…\n\
+                 {}\n\
+                 \x20   tool_output Bash · 7ffe010b · 2025-11-09 12:00Z\n\
                  \x20       …the [[error]]…\n",
-                reference(4)
+                reference(4),
+                reference(5)
             )
         );
     }

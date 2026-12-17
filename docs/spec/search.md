@@ -494,7 +494,7 @@ What it promises beyond the help text:
     ([Hits](#hits)) and its time in UTC to the minute
     (`2026-11-29 09:00Z`); then ` (cut)` for a doc of a line's two ends,
     which lacks its middle, and under `show` ` (redacted)` for a doc of a
-    redacted entry. Under `session` the header has no session.
+    redacted entry.
   - The text: a hit's snippet with each match between `[[` and `]]`, or
     under `show` the part of the doc's text the answer holds. A text that
     starts after its doc's start begins with `…`, and one that ends before
