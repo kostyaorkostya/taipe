@@ -35,6 +35,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "parse_antigravity_cli"
+path = "fuzz_targets/parse_antigravity_cli.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "ipc_serve"
 path = "fuzz_targets/ipc_serve.rs"
 test = false
