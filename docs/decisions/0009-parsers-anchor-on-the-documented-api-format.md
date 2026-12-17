@@ -42,3 +42,27 @@ known of Claude Code's format.
 - serde, stack overflow deserializing a deep `Value`:
   https://github.com/serde-rs/serde/issues/3023
 - Parsing JSON is a Minefield: https://seriot.ch/security/parsing_json.html
+
+## Update, 2026-12-16
+
+Write-once files reach the parser as entries, and a parser now reads more
+than the wrapper: it decides from an entry's stream path what the entry
+is, a line of a transcript or a write-once file and which one, and may
+take a session's ids from the path. Claude Code's tool output files, which
+state no session, take theirs from the directory they sit in.
+
+- A stub, and an entry over the line ceiling, keeps the kind and the
+  session its path gives: a stub of a Claude Code tool output file is a
+  `ToolOutput` doc of its two ends. It is an `Other` doc where the path
+  gives no kind, as for a transcript's line, and no doc for a file the
+  parser passes over, such as a subagent's metadata file.
+- An entry whose path the parser does not know is one `Other` doc of its
+  raw text, as a line that does not parse is, so a file collected by
+  mistake cannot hide its content either.
+- A doc whose record states no time the parser reads is dated by the
+  entry's stored time
+  ([ADR 0043](0043-the-append-time-is-kept-with-the-head-and-out-of-backups.md)).
+- A subagent is a session of its own, so "session, subagent" above reads
+  as the ids a session is made of.
+
+The rules are in [spec/index.md](../spec/index.md#parsers).
