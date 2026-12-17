@@ -879,22 +879,22 @@ pub trait Parser: Send + Sync {
     /// Returns what the doc of the two ends of an entry of the stream at
     /// `path` is, from the path alone, or `None` if such an entry yields no
     /// doc.
-    fn ends<'b>(&self, _path: &'b [u8]) -> Option<Ends<'b>> {
-        Some(Ends::OTHER)
+    fn path_gives<'b>(&self, _path: &'b [u8]) -> Option<PathGives<'b>> {
+        Some(PathGives::NEITHER)
     }
 }
 
 /// The kind and the session of the doc of an entry's two ends, as its
 /// stream path gives them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Ends<'b> {
+pub struct PathGives<'b> {
     pub kind: Kind,
     pub session: Option<&'b str>,
 }
 
-impl Ends<'_> {
+impl PathGives<'_> {
     /// What a path that gives neither a kind nor a session gives.
-    pub const OTHER: Self = Self {
+    pub const NEITHER: Self = Self {
         kind: Kind::Other,
         session: None,
     };
@@ -960,8 +960,8 @@ impl Parsers {
             if let Some((first, last)) = self.two_ends(&entry.kept) {
                 out.docs.extend(
                     parser
-                        .ends(&entry.stream.path)
-                        .map(|ends| DocRef::ends(entry, first, last, ends, arena)),
+                        .path_gives(&entry.stream.path)
+                        .map(|gives| DocRef::ends(entry, first, last, gives, arena)),
                 );
             } else {
                 parser.parse(entry, arena, out);
@@ -992,7 +992,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::{
-        Bump, DocId, DocKey, DocRef, Ends, KeyRef, Kind, MAX_ID_BYTES, Parser, Parsers,
+        Bump, DocId, DocKey, DocRef, KeyRef, Kind, MAX_ID_BYTES, Parser, Parsers, PathGives,
         SessionHandle, Timestamp, Yielded,
     };
     use crate::log::{Digest, Entry, IdentityId, Kept, Lsn, StreamId, TopicId};
@@ -1025,9 +1025,13 @@ mod tests {
                     text: DocRef::text_of(line, arena),
                     truncated: false,
                 }),
-                Kept::Stub { prefix, suffix, .. } => {
-                    Some(DocRef::ends(entry, prefix, suffix, Ends::OTHER, arena))
-                }
+                Kept::Stub { prefix, suffix, .. } => Some(DocRef::ends(
+                    entry,
+                    prefix,
+                    suffix,
+                    PathGives::NEITHER,
+                    arena,
+                )),
                 Kept::Lost { .. } => None,
             });
         }
@@ -1042,9 +1046,9 @@ mod tests {
             panic!("an entry over the line ceiling is given to no parser");
         }
 
-        fn ends<'b>(&self, path: &'b [u8]) -> Option<Ends<'b>> {
+        fn path_gives<'b>(&self, path: &'b [u8]) -> Option<PathGives<'b>> {
             let path = str::from_utf8(path).unwrap();
-            (path != "none").then_some(Ends {
+            (path != "none").then_some(PathGives {
                 kind: Kind::ToolOutput,
                 session: Some(path),
             })

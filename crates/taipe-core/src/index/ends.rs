@@ -12,7 +12,7 @@
 
 use bumpalo::collections::String as BumpString;
 
-use super::{Bump, DocId, DocRef, Ends, KeyRef, Parsers};
+use super::{Bump, DocId, DocRef, KeyRef, Parsers, PathGives};
 use crate::log::{Entry, Kept};
 
 impl<'b> DocRef<'b> {
@@ -47,7 +47,7 @@ impl<'b> DocRef<'b> {
 
     /// Returns the one doc of a line's two ends, `first` and `last`: a doc of
     /// their texts with a line break between them, of the kind and session
-    /// `ends` gives, dated by the entry's stored time and marked truncated.
+    /// in `gives`, dated by the entry's stored time and marked truncated.
     /// It is keyed by the whole line's digest across the topic, or, if it
     /// has a session, by its line within its stream.
     #[must_use]
@@ -55,7 +55,7 @@ impl<'b> DocRef<'b> {
         entry: &'b Entry,
         first: &'b [u8],
         last: &'b [u8],
-        ends: Ends<'b>,
+        gives: PathGives<'b>,
         arena: &'b Bump,
     ) -> Self {
         let capacity = first.len().saturating_add(last.len()).saturating_add(1);
@@ -68,7 +68,7 @@ impl<'b> DocRef<'b> {
                 lsn: entry.lsn,
                 n: 0,
             },
-            key: match ends.session {
+            key: match gives.session {
                 Some(_) => KeyRef::Line {
                     stream: &entry.stream,
                     digest: entry.digest,
@@ -77,9 +77,9 @@ impl<'b> DocRef<'b> {
             },
             ts: Some(entry.stored),
             harness: &entry.harness,
-            session: ends.session,
+            session: gives.session,
             main: None,
-            kind: ends.kind,
+            kind: gives.kind,
             tool: None,
             call: None,
             text: text.into_bump_str(),

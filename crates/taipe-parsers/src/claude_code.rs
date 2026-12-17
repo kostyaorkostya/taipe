@@ -6,7 +6,7 @@ use serde::de::{Error as _, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 use taipe_core::index::{
-    Bump, DocId, DocRef, Ends, KeyRef, Kind, LinkRef, Parser, Timestamp, Yielded,
+    Bump, DocId, DocRef, KeyRef, Kind, LinkRef, Parser, PathGives, Timestamp, Yielded,
 };
 use taipe_core::log::{Entry, Harness, Kept, Lsn};
 
@@ -50,17 +50,17 @@ pub struct ClaudeCode;
 
 /// What an entry is, by its stream path, counted from the root's name.
 #[derive(Clone, Copy)]
-enum Path<'b> {
+enum File<'b> {
     Transcript,
     ToolOutput { session: &'b str },
     Meta,
     Unknown,
 }
 
-impl<'b> Path<'b> {
+impl<'b> File<'b> {
     #[expect(
         clippy::case_sensitive_file_extension_comparisons,
-        reason = "Claude Code writes these names in lower case, as root patterns match them"
+        reason = "compared case-sensitively, as root patterns match paths"
     )]
     fn of(path: &'b [u8]) -> Self {
         let Ok(path) = std::str::from_utf8(path) else {
@@ -91,10 +91,10 @@ impl<'b> Path<'b> {
         }
     }
 
-    fn ends(self) -> Option<Ends<'b>> {
+    fn gives(self) -> Option<PathGives<'b>> {
         match self {
-            Self::Transcript | Self::Unknown => Some(Ends::OTHER),
-            Self::ToolOutput { session } => Some(Ends {
+            Self::Transcript | Self::Unknown => Some(PathGives::NEITHER),
+            Self::ToolOutput { session } => Some(PathGives {
                 kind: Kind::ToolOutput,
                 session: Some(session),
             }),
@@ -178,8 +178,8 @@ impl std::ops::Deref for Str<'_> {
 impl Parser for ClaudeCode {
     fn parse<'b>(&self, entry: &'b Entry, arena: &'b Bump, out: &mut Yielded<'b>) {
         match &entry.kept {
-            Kept::Whole(line) => match Path::of(&entry.stream.path) {
-                Path::Transcript => {
+            Kept::Whole(line) => match File::of(&entry.stream.path) {
+                File::Transcript => {
                     let (docs, links) = (out.docs.len(), out.links.len());
                     if parse_line(entry, line, arena, out).is_err() {
                         out.docs.truncate(docs);
@@ -187,7 +187,7 @@ impl Parser for ClaudeCode {
                         out.docs.push(raw(entry, line, arena));
                     }
                 }
-                Path::ToolOutput { session } => {
+                File::ToolOutput { session } => {
                     let doc = DocRef {
                         kind: Kind::ToolOutput,
                         session: Some(session),
@@ -196,21 +196,21 @@ impl Parser for ClaudeCode {
                     out.docs
                         .extend(Some(doc).filter(|doc| !doc.text.is_empty()));
                 }
-                Path::Meta => {}
-                Path::Unknown => out.docs.push(raw(entry, line, arena)),
+                File::Meta => {}
+                File::Unknown => out.docs.push(raw(entry, line, arena)),
             },
             Kept::Stub { prefix, suffix, .. } => {
                 out.docs.extend(
-                    self.ends(&entry.stream.path)
-                        .map(|ends| DocRef::ends(entry, prefix, suffix, ends, arena)),
+                    self.path_gives(&entry.stream.path)
+                        .map(|gives| DocRef::ends(entry, prefix, suffix, gives, arena)),
                 );
             }
             Kept::Lost { .. } => {}
         }
     }
 
-    fn ends<'b>(&self, path: &'b [u8]) -> Option<Ends<'b>> {
-        Path::of(path).ends()
+    fn path_gives<'b>(&self, path: &'b [u8]) -> Option<PathGives<'b>> {
+        File::of(path).gives()
     }
 }
 
