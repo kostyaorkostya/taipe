@@ -392,12 +392,20 @@ skip. Its limits:
   the bytes it is parsed from, but for the line break between two ends. A
   line with raw NULs does not parse as JSON, so it becomes one `Other` doc
   of its raw text without them.
-- A JSON object holding twice a key its parser reads from it does not
-  parse, even if the agent read it: a record is then a line that does not
-  parse, and a message, a block or a `tool_calls` item has an unexpected
-  shape ([Parsers](#parsers)). A repeat of any other key is not checked:
-  the parser passes over it, or takes the strings of each repeat where it
-  takes the strings of a value.
+- Claude Code's record, message and block, and Antigravity CLI's record
+  and `tool_calls` item, are each read into a fixed set of keys, the same
+  whatever the record's kind (`Record`, `Message` and `Block` in
+  `crates/taipe-parsers/src/claude_code.rs`; `Record` and `Call` in
+  `crates/taipe-parsers/src/antigravity_cli.rs`). One that holds a key of
+  its set twice does not parse, even if the agent read it: a record is
+  then a line that does not parse, and a message, a block or an item has
+  an unexpected shape ([Parsers](#parsers)). An Antigravity CLI metadata
+  file kept whole that holds `conversationId` twice is one `Other` doc of its raw
+  text. A repeat of any other key is not checked: the parser passes over
+  it, or, where it takes the strings of a value, takes those of each
+  repeat, but for `type`: an object any of whose `type` keys is `image`
+  or `document` is an `image` or `document` object, and its strings are
+  left out.
 - A parser does not panic, index out of bounds or overflow.
   `crates/taipe-parsers/src/lib.rs` denies the constructs that could, as
   `crates/taipe-core/src/index/ends.rs` does where doc text is cut from an
