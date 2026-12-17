@@ -292,9 +292,10 @@ parser assumes as little as it can
   agent adds stay out. Any other block's text is all its strings but its
   `type`. The kind comes from the role and the block type alone.
 - The strings of a JSON value, wherever a doc is said to be of them,
-  are the string values it holds at any depth, in order, but the values
-  of `type` and `signature` keys and anything in an `image` or `document`
-  object.
+  are the string values it holds within the depth limit
+  ([Untrusted input](#untrusted-input)), in order, but the values of
+  `type` and `signature` keys and of the keys on the deny list (below),
+  and anything in an `image` or `document` object.
 - Of an agent's own record, it yields the docs its harness's section
   lists for the record, each of the strings of the keys listed for it. A
   record the section does not list is one `Other` doc of its strings,
