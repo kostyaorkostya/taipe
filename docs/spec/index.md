@@ -275,19 +275,26 @@ parser assumes as little as it can
   does ([collector.md](collector.md#write-once-files)). It may take the
   ids a session is made of from the path. A path that is not UTF-8 is one
   it does not know.
-- It anchors on the documented API format inside each record, not on the
-  agent's own wrapper around it. From the wrapper it reads only the
-  record id, the ids its session is made of, and time, when present.
+- Where a record embeds an object of a documented API format, it anchors
+  on that object, not on the agent's own wrapper around it, and reads from
+  the wrapper only the record id, the ids its session is made of, and
+  time, when present. Where a record embeds none, it reads the fewest keys
+  of the agent's own record that give each doc's kind and text, and the
+  record's time.
 - A doc's time is the time its record states, when the parser reads one,
   and the entry's stored time ([log.md](log.md#entries-and-lsns))
   otherwise: for example for a record that states no time or one the
   parser cannot read, a line that does not parse, an entry whose stream
   path the parser does not know, a doc of two ends, and a file that
   states no time.
-- It yields one doc per content block. A known block's text is the strings
-  of the fields the API documents for it; fields an agent adds stay out.
-  Any other block's text is all its strings but its `type`. The kind comes
-  from the role and the block type alone.
+- Of an API object, it yields one doc per content block. A known block's
+  text is the strings of the fields the API documents for it; fields an
+  agent adds stay out. Any other block's text is all its strings but its
+  `type`. The kind comes from the role and the block type alone.
+- Of an agent's own record, it yields the docs its harness's section
+  lists for the record, each of the strings of the keys listed for it. A
+  record the section does not list is one `Other` doc of all its
+  strings.
 - An entry whose line does not parse is indexed as one `Other` doc of
   its raw text, and so is an entry whose stream path the parser does not
   know, such as a file a root's patterns collected by mistake. Within the
@@ -306,12 +313,13 @@ parser assumes as little as it can
   ceiling in all, marked `truncated`, of the kind, the session and the
   key a stub of the same entry would have, or no doc where such a stub
   would be none; its middle is not searchable.
-- A record that parses but whose message or a block has an unexpected
-  shape keeps its id, session and time; the odd part becomes an `Other`
-  doc of its strings.
+- A record that parses but whose message, a block or a part of the
+  agent's own record has an unexpected shape keeps its id, session and
+  time; the odd part becomes an `Other` doc of its strings.
 - Every entry yields at least one doc or is passed over by a rule of the
   parser: a metadata record or file, a block type that yields no doc, or
-  a block, record or file whose text is empty, a `ToolCall` excepted.
+  a block, part, record or file whose text is empty, a `ToolCall`
+  excepted.
 
 Never indexed:
 
@@ -343,8 +351,8 @@ skip. Its limits:
   maps hash keys.
 - The parser's own walk over nested values stops at depth 64 and keeps a
   deeper value as one string of compact JSON.
-- An entry yields at most 256 docs; the strings of the blocks past that
-  join the last doc.
+- An entry yields at most 256 docs; the strings of the blocks or parts
+  past that join the last doc.
 - NUL bytes are left out of a doc's text, and each run of bytes that is
   not valid UTF-8, such as a character split where two ends are cut from
   a line, becomes one `?`. A doc's text is therefore never longer than
@@ -357,8 +365,9 @@ skip. Its limits:
 - A parser does not panic, index out of bounds or overflow.
   `crates/taipe-parsers/src/lib.rs` denies the constructs that could, as
   `crates/taipe-core/src/index/ends.rs` does where doc text is cut from an
-  entry, and `fuzz/fuzz_targets/parse_claude_code.rs` feeds the parser
-  arbitrary bytes and the cases of JSONTestSuite
+  entry, and `fuzz/fuzz_targets/parse_claude_code.rs` and
+  `fuzz/fuzz_targets/parse_antigravity_cli.rs` feed each parser arbitrary
+  bytes and the cases of JSONTestSuite
   (https://github.com/nst/JSONTestSuite).
 
 ### Claude Code
@@ -416,6 +425,70 @@ Anthropic Messages API (https://platform.claude.com/docs/en/api/messages):
 
 What Claude Code writes, and where, is in
 [harnesses/claude-code.md](../harnesses/claude-code.md).
+
+### Antigravity CLI
+
+The `antigravity-cli` parser (`crates/taipe-parsers/src/antigravity_cli.rs`,
+with its tests beside it) tells what an entry is from its stream path,
+whose components count from the root's name, `<root>`. Each conversation
+is a session, named by its directory, `<session>`, the second component
+of the path:
+
+- An entry of the path
+  `<root>/<session>/.system_generated/logs/transcript_full.jsonl` is one
+  row of a transcript, read as below. The path gives it no kind and the
+  session `<session>`.
+- An entry of a path of six components,
+  `<root>/<session>/.system_generated/steps/<n>/output.txt`, is a tool
+  output file. It is one `ToolOutput` doc of its text, whose session is
+  `<session>` and whose `call` is `<n>`, or, for a stub or an entry over
+  the line ceiling, of its two ends, whose session is `<session>`, with
+  no `call`. It has no `tool`, and is keyed by its line within its
+  stream either way ([Copies](#copies)).
+- An entry of a path of five components whose last ends in `.json`,
+  `<root>/<session>/.system_generated/subagents/<name>.json`, is a
+  subagent's metadata file. It yields no doc, whatever it keeps. When it
+  is a JSON object whose `conversationId` is a string, it states the
+  parent link from the session `conversationId` to `<session>`; otherwise
+  it states none.
+- Any other entry is one whose stream path the parser does not know
+  ([Parsers](#parsers)).
+
+No entry states a main session. A transcript's rows embed no object of a
+documented API format, so the parser reads the agent's own keys
+([Parsers](#parsers)): `step_index`, `source`, `type` and `created_at`,
+and the keys the table names.
+
+- Every doc of a row has the session `<session>` and is keyed by its line
+  within its stream.
+- A row that is not a JSON object whose `step_index` is an integer from 0
+  to 2^64 − 1 is one `Other` doc of its raw text, dated by the entry's
+  stored time, as a line that does not parse is.
+- The docs of any other row are dated by its `created_at` when that is an
+  RFC 3339 time, and by the entry's stored time otherwise.
+- A doc's text is the strings of the value of each key named for it, in
+  the order named.
+
+| `source`, `type` | Kind | Fields |
+|---|---|---|
+| `USER_EXPLICIT`, `USER_INPUT` | `Prompt` | text: `content` |
+| `SYSTEM`, `SYSTEM_MESSAGE` | `Prompt` | text: `content` |
+| `MODEL`, `PLANNER_RESPONSE` | `Thinking` | text: `thinking` |
+| | `Response` | text: `content` |
+| | `ToolCall`, one per item of `tool_calls` | `tool`: `name`; `call`: `step_index` + 1 + the item's index from 0; text: `name` and `args` |
+| `MODEL`, `GENERIC` | `ToolOutput` | `call`: `step_index`; text: `content` and `error` |
+| any other | `Other` | text: all the row's strings |
+
+- A `call` is written in decimal. A `ToolCall` whose `call` would be over
+  2^64 − 1 has none.
+- A planner row's docs are numbered in the table's order: its `Thinking`
+  0, its `Response` 1, and the `ToolCall` of item `i` 2 + `i`.
+- A `ToolOutput`, of a row or of a tool output file, names no tool, so
+  applying it takes the tool of the first `ToolCall` of its session and
+  `call` ([Docs](#docs)).
+
+What Antigravity CLI writes, and where, is in
+[harnesses/antigravity-cli.md](../harnesses/antigravity-cli.md).
 
 ## Skips
 
