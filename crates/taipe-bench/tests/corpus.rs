@@ -13,11 +13,13 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+use bytes::Bytes;
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use taipe_bench::{Corpus, CorpusFile, Generator, Manifest, Origin};
 use taipe_collector::RootConfig;
+use taipe_core::log::{Digest, Entry, Harness, IdentityId, Kept, Lsn, StreamId};
 use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_taipe-bench");
@@ -44,6 +46,43 @@ fn tree(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     }
     files.sort();
     files
+}
+
+#[test]
+fn entries_are_the_lines_in_order_each_whole_and_numbered_from_one() {
+    let corpus = Corpus {
+        streams: vec![
+            (
+                "/c/p/a.jsonl".to_owned(),
+                vec![b"{}\n".to_vec(), b"[1]\n".to_vec()],
+            ),
+            ("/c/p/b.jsonl".to_owned(), vec![b"\"x\"\n".to_vec()]),
+        ],
+    };
+    let expected = |lsn: u64, path: &str, line: &'static [u8]| Entry {
+        lsn: Lsn(lsn),
+        stream: StreamId::new(IdentityId([1; 16]), path.to_owned()),
+        harness: Harness::from("claude-code-cli"),
+        generation: 0,
+        seq: 0,
+        offset: 0,
+        len: line.len() as u64,
+        digest: Digest::of(line),
+        kept: Kept::Whole(Bytes::from_static(line)),
+        redacted: false,
+        stored_digest: Digest::EMPTY_CHAIN,
+        topic_chain: Digest::EMPTY_CHAIN,
+        stored: taipe_core::index::Timestamp(0),
+    };
+
+    assert_eq!(
+        corpus.entries(),
+        [
+            expected(1, "/c/p/a.jsonl", b"{}\n"),
+            expected(2, "/c/p/a.jsonl", b"[1]\n"),
+            expected(3, "/c/p/b.jsonl", b"\"x\"\n"),
+        ]
+    );
 }
 
 #[test]
