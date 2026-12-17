@@ -24,9 +24,10 @@ and taipe keeps working across releases without changes of its own.
   of its raw text, so planting malformed records cannot hide their content
   from search. A record that parses but has an unexpected shape keeps its
   id, session and time.
-- Points where JSON parsers disagree, such as duplicate keys, make a
-  record unparsable here even if the agent read it, which only changes its
-  kind.
+- A duplicate of a key the parser reads a record or a part into makes
+  that record or part unparsable here even if the agent read it, which
+  only changes its kind; other repeated keys are not checked
+  ([spec/index.md](../spec/index.md#untrusted-input)).
 - A parser makes no security decision. The worst a hostile record can do
   is to be classified wrongly, or to crash or stall the indexer
   ([ADR 0025](0025-parser-crashes-are-handled-by-the-watchdog.md)).
