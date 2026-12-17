@@ -20,5 +20,9 @@
         server = import ./nix/server.nix self;
         collector = import ./nix/collector.nix self;
       };
+
+      checks = forSystems [ "x86_64-linux" ] (pkgs: {
+        server-collector = pkgs.testers.runNixOSTest (import ./nix/tests/server-collector.nix { inherit self; });
+      });
     };
 }

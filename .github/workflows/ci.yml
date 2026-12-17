@@ -136,6 +136,15 @@ jobs:
           echo $$ | sudo tee "$cg/harness/cgroup.procs" >/dev/null
           TAIPE_PERF_CGROUP=$cg/perf TAIPE_PERF_BINARIES=$PWD/target/debug uv run --directory perf pytest
 
+  nixos:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - run: nix flake check --print-build-logs
+
   build:
     if: github.event_name == 'push'
     uses: ./.github/workflows/build.yml
