@@ -322,8 +322,9 @@ private writable memory but not memory it shares through a memfd
 only within an operation the admin server recorded: as a restore in
 restore mode, when no network listener runs, or as an unarchive of the
 topic the operation names, where nothing but the archived entries end at
-the recorded topic chain. It cannot change the registry, and the network
-does not reach it
+the recorded topic chain, though under whatever stored times it sends
+(see Tampered archive file). It cannot change the registry, and the
+network does not reach it
 ([ADR 0031](decisions/0031-backups-are-logical-and-restored-through-the-writers.md)).
 It can answer that an unarchived log is in place when it is not, and the
 admin CLI then completes the unarchiving: the topic is live with no log,
@@ -441,13 +442,17 @@ into new sessions, so every hit says what produced it.
 
 The ingest worker moves an unarchived log into place only if its entries
 end at the LSN and topic chain the registry recorded when the topic was
-archived, which commits to every entry, and outside restore mode creates
-no other log for the topic. An archive file changed or swapped for
-another topic's is refused, and what it stored is removed. The topic
-chain commits to a lost entry's `stored_digest` and not to its bytes, so
-a file that stands a lost record in for an entry is moved into place,
-with that entry lost; the admin CLI reports how many lost entries it
-stored
+archived, which commits to every entry but its stored time, and outside
+restore mode creates no other log for the topic. An archive file changed
+or swapped for another topic's is refused, and what it stored is removed.
+No chain covers an entry's stored time, so a file whose stored times were
+changed is moved into place with them, and the docs an index dates by
+the stored time take the changed times
+([spec/log.md](spec/log.md#entries-and-lsns)): archive files, like
+backups, are the operator's to keep untampered. The topic chain commits
+to a lost entry's `stored_digest` and not to its bytes, so a file that
+stands a lost record in for an entry is moved into place, with that
+entry lost; the admin CLI reports how many lost entries it stored
 ([ADR 0039](decisions/0039-lost-entries-are-read-indexed-and-backed-up-as-lost.md)). The admin CLI
 completes the unarchiving only once the backup server answers that the
 log is in place
@@ -519,6 +524,8 @@ collide with one whose streams the logs still hold
   every connection's requests and answers.
 - A backup altered before a restore: a full restore checks it against
   itself, not against anything the server kept.
+- The stored times of an archive file altered before an unarchive: no
+  chain covers them (see Tampered archive file).
 - Tampering by someone who can write the databases: the chains detect
   damage, not a writer who recomputes them, which would take a key held
   outside the database.
