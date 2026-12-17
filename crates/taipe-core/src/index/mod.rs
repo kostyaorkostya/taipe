@@ -589,6 +589,10 @@ pub enum DocKey {
     /// For a doc of a line's two ends, whose id may be in the bytes it
     /// dropped: the whole line's digest, across streams.
     Stub(Digest),
+    /// For a skipped or a lost entry's placeholder: the line, within its
+    /// stream. No parser gives it, so a placeholder is a copy only of
+    /// another placeholder.
+    Placeholder { stream: StreamId, digest: Digest },
 }
 
 impl DocKey {
@@ -601,6 +605,10 @@ impl DocKey {
                 digest: *digest,
             },
             Self::Stub(digest) => KeyRef::Stub(*digest),
+            Self::Placeholder { stream, digest } => KeyRef::Placeholder {
+                stream,
+                digest: *digest,
+            },
         }
     }
 }
@@ -614,6 +622,10 @@ pub enum KeyRef<'b> {
         digest: Digest,
     },
     Stub(Digest),
+    Placeholder {
+        stream: &'b StreamId,
+        digest: Digest,
+    },
 }
 
 impl KeyRef<'_> {
@@ -626,6 +638,10 @@ impl KeyRef<'_> {
                 digest,
             },
             Self::Stub(digest) => DocKey::Stub(digest),
+            Self::Placeholder { stream, digest } => DocKey::Placeholder {
+                stream: stream.clone(),
+                digest,
+            },
         }
     }
 }

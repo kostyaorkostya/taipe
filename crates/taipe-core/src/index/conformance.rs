@@ -2215,6 +2215,10 @@ pub fn copy_of_finds_the_first_copy_stored(index: &mut dyn IndexWrite) {
         digest: Digest::of(b"line"),
     };
     let stub = DocKey::Stub(Digest::of(b"long"));
+    let placeholder = DocKey::Placeholder {
+        stream: StreamId::new(IdentityId([1; 16]), "a"),
+        digest: Digest::of(b"line"),
+    };
     apply(
         index,
         3,
@@ -2230,6 +2234,10 @@ pub fn copy_of_finds_the_first_copy_stored(index: &mut dyn IndexWrite) {
                 key: stub.clone(),
                 ..doc(3, 0, "", "stub")
             },
+            Parsed {
+                key: placeholder.clone(),
+                ..doc(3, 1, "", "placeholder")
+            },
         ],
     );
     let record = DocKey::Record("a".to_owned());
@@ -2239,6 +2247,13 @@ pub fn copy_of_finds_the_first_copy_stored(index: &mut dyn IndexWrite) {
     assert_eq!(index.copy_of(line.view(), 1).unwrap(), Some(id(2, 1)));
     assert_eq!(index.copy_of(line.view(), 0).unwrap(), None);
     assert_eq!(index.copy_of(stub.view(), 0).unwrap(), Some(id(3, 0)));
+    assert_eq!(
+        index.copy_of(placeholder.view(), 1).unwrap(),
+        Some(id(3, 1))
+    );
+    assert_eq!(index.copy_of(placeholder.view(), 0).unwrap(), None);
+    let held = index.scan(Some(id(3, 0)), Lsn(3), 1).unwrap();
+    assert_eq!(held[0].key, placeholder);
     let other = DocKey::Record("b".to_owned());
     assert_eq!(index.copy_of(other.view(), 0).unwrap(), None);
 }

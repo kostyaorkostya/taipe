@@ -23,9 +23,10 @@ pub use claude_code::ClaudeCode;
 use taipe_core::index::Parsers;
 use taipe_core::log::Harness;
 
-/// Version of the parsers' output; bump it with any change to what a parser
-/// produces, which rebuilds every index.
-pub const VERSION: u32 = 8;
+/// Version of what indexing makes of an entry; bump it with any change to a
+/// parser's docs or links or to the placeholder of a skipped or a lost
+/// entry, which rebuilds every index.
+pub const VERSION: u32 = 9;
 
 pub const CLAUDE_CODE: &str = "claude-code-cli";
 

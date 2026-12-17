@@ -277,8 +277,8 @@ fn links_agree(
     Ok(index.links_at(lsn)? == expected)
 }
 
-/// A placeholder is keyed by its line, so a line skipped again, as in a
-/// rewritten file, holds nothing: its placeholder is a copy of the first.
+/// Placeholders of one line share their key, so a line skipped again, as in
+/// a rewritten file, holds nothing: its placeholder is a copy of the first.
 fn held_as_skip(
     index: &dyn IndexRead,
     topic: TopicId,
@@ -801,7 +801,7 @@ mod tests {
         let log = log_of(&["k1 other - - one", "k2 other - - two", "k2 other - - two"]);
         let line = log.read(Lsn(2), ReadLimit::entries(1)).unwrap().remove(0);
         let later = Parsed {
-            key: DocKey::Line {
+            key: DocKey::Placeholder {
                 stream: line.stream.clone(),
                 digest: line.digest,
             },
@@ -818,7 +818,7 @@ mod tests {
         let log = log_of(&["k1 other - - one", "k2 other - - two"]);
         let line = log.read(Lsn(2), ReadLimit::entries(1)).unwrap().remove(0);
         let earlier = Parsed {
-            key: DocKey::Line {
+            key: DocKey::Placeholder {
                 stream: line.stream.clone(),
                 digest: line.digest,
             },
@@ -920,7 +920,7 @@ mod tests {
         let placeholder = index.scan(Some(id(1, 0)), Lsn(2), 1).unwrap();
         assert_eq!(
             placeholder[0].key,
-            DocKey::Line {
+            DocKey::Placeholder {
                 stream: stream(1, "a"),
                 digest: log.read(Lsn(2), ReadLimit::entries(1)).unwrap()[0].digest,
             }

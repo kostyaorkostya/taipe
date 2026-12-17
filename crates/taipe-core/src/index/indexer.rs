@@ -790,6 +790,45 @@ mod tests {
         assert!(!beats.0.into_inner().contains(&Some(Lsn(3))));
     }
 
+    /// Returns the texts an index holds of the line `text` appended twice to
+    /// one stream, under a parser that keys its doc by line, when `skipped`
+    /// are skipped.
+    fn texts_of_a_line_twice(skipped: &[u64]) -> Vec<String> {
+        let indexer = Indexer::new(
+            Parsers::new(1, 1 << 20).with("dated".into(), Box::new(DatedLines)),
+            ReadLimit::entries(16),
+        );
+        let mut log = MemoryLog::new(TOPIC);
+        append(&mut log, "dated", "a", &["text", "text"]);
+        let mut index = MemoryIndex::new();
+        indexer.recover(&log, &mut index).unwrap();
+        let mut skips = Skips::default();
+        for &lsn in skipped {
+            skips.insert(Lsn(lsn));
+        }
+        let watch = Watch {
+            heartbeat: &(),
+            skips: &skips,
+        };
+        while let Step::Indexed(_) = indexer.step(&log, &mut index, watch).unwrap() {}
+        texts(&index)
+    }
+
+    #[test]
+    fn a_line_parsed_after_its_earlier_skip_is_indexed() {
+        assert_eq!(texts_of_a_line_twice(&[1]), ["[SKPPD]", "text"]);
+    }
+
+    #[test]
+    fn a_line_skipped_after_it_was_parsed_holds_its_placeholder() {
+        assert_eq!(texts_of_a_line_twice(&[2]), ["text", "[SKPPD]"]);
+    }
+
+    #[test]
+    fn a_line_skipped_twice_keeps_one_placeholder() {
+        assert_eq!(texts_of_a_line_twice(&[1, 2]), ["[SKPPD]"]);
+    }
+
     #[test]
     fn a_lost_entry_is_not_parsed_and_holds_the_skipped_doc() {
         let log = losing(&log_of(&LINES), &[Lsn(3)]);

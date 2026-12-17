@@ -45,14 +45,14 @@ impl Watch<'static> {
 }
 
 /// Returns the doc that stands in for `entry`'s docs once it is skipped: one
-/// [`Kind::Other`] doc keyed by its line, saying so.
+/// [`Kind::Other`] doc keyed as a placeholder of its line, saying so.
 pub(crate) fn skipped(entry: &Entry) -> DocRef<'_> {
     DocRef {
         id: DocId {
             lsn: entry.lsn,
             n: 0,
         },
-        key: KeyRef::Line {
+        key: KeyRef::Placeholder {
             stream: &entry.stream,
             digest: entry.digest,
         },

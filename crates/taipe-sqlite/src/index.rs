@@ -1677,9 +1677,9 @@ impl FromSql for KindCode {
     }
 }
 
-/// A [`DocKey`] as stored. A [`DocKey::Line`] is its identity and digest,
-/// which have fixed widths, followed by its path, so distinct keys never
-/// share an encoding.
+/// A [`DocKey`] as stored. A [`DocKey::Line`] or a [`DocKey::Placeholder`]
+/// is its identity and digest, which have fixed widths, followed by its path,
+/// so distinct keys of a kind never share an encoding.
 struct StoredKey<'k> {
     kind: i64,
     bytes: Cow<'k, [u8]>,
@@ -1692,21 +1692,35 @@ impl<'k> From<&'k KeyRef<'k>> for StoredKey<'k> {
                 kind: 0,
                 bytes: Cow::Borrowed(id.as_bytes()),
             },
-            KeyRef::Line { stream, digest } => {
-                let mut bytes = Vec::new();
-                bytes.extend_from_slice(&stream.identity.0);
-                bytes.extend_from_slice(digest.as_bytes());
-                bytes.extend_from_slice(&stream.path[..]);
-                Self {
-                    kind: 1,
-                    bytes: Cow::Owned(bytes),
-                }
-            }
+            KeyRef::Line { stream, digest } => Self::line(1, stream, digest),
             KeyRef::Stub(digest) => Self {
                 kind: 2,
                 bytes: Cow::Borrowed(digest.as_bytes()),
             },
+            KeyRef::Placeholder { stream, digest } => Self::line(3, stream, digest),
         }
+    }
+}
+
+impl StoredKey<'_> {
+    fn line(kind: i64, stream: &StreamId, digest: &Digest) -> Self {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&stream.identity.0);
+        bytes.extend_from_slice(digest.as_bytes());
+        bytes.extend_from_slice(&stream.path[..]);
+        Self {
+            kind,
+            bytes: Cow::Owned(bytes),
+        }
+    }
+
+    fn to_line(&self) -> Option<(StreamId, Digest)> {
+        let (identity, rest) = self.bytes.split_first_chunk::<16>()?;
+        let (digest, path) = rest.split_first_chunk::<32>()?;
+        Some((
+            StreamId::new(IdentityId(*identity), path.to_vec()),
+            Digest::from_bytes(*digest),
+        ))
     }
 }
 
@@ -1719,18 +1733,14 @@ impl TryFrom<StoredKey<'_>> for DocKey {
                 .ok()
                 .map(DocKey::Record),
             1 => key
-                .bytes
-                .split_first_chunk::<16>()
-                .and_then(|(identity, rest)| {
-                    let (digest, path) = rest.split_first_chunk::<32>()?;
-                    Some(DocKey::Line {
-                        stream: StreamId::new(IdentityId(*identity), path.to_vec()),
-                        digest: Digest::from_bytes(*digest),
-                    })
-                }),
+                .to_line()
+                .map(|(stream, digest)| DocKey::Line { stream, digest }),
             2 => <[u8; 32]>::try_from(key.bytes.as_ref())
                 .ok()
                 .map(|digest| DocKey::Stub(Digest::from_bytes(digest))),
+            3 => key
+                .to_line()
+                .map(|(stream, digest)| DocKey::Placeholder { stream, digest }),
             _ => None,
         };
         decoded.ok_or_else(|| FromSqlError::Other("bad doc key".into()))
