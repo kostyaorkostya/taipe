@@ -443,7 +443,7 @@ fn a_repeat_of_any_other_key_is_passed_over_or_walked_each_time() {
     );
     assert_eq!(summary(&docs), [(0, Kind::Prompt, "hi", None, None)]);
     let docs = record(
-        r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","tool_calls":[{"name":"run","id":"1","id":"2","args":{"a":"b","a":"c"}}]}"#,
+        r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","tool_calls":[{"name":"run","id":"x","id":"y","args":{"a":"b","a":"c"}}]}"#,
     );
     assert_eq!(
         summary(&docs),
