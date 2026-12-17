@@ -30,7 +30,13 @@ fn check(parsers: &Parsers, path: &[u8], kept: Kept, limit: usize) {
     let arena = Bump::new();
     let mut out = Yielded::default();
     parsers.parse(&entry, &arena, &mut out);
-    assert!(out.links.iter().all(|link| link.lsn == entry.lsn));
+    for link in &out.links {
+        assert_eq!(link.lsn, entry.lsn);
+        assert!(
+            link.child.len() <= Parsers::MAX_SESSION_ID_BYTES
+                && link.parent.len() <= Parsers::MAX_SESSION_ID_BYTES
+        );
+    }
     let docs = out.docs;
     assert!(docs.len() <= 256);
     assert!(docs.windows(2).all(|pair| pair[0].id < pair[1].id));
@@ -40,10 +46,12 @@ fn check(parsers: &Parsers, path: &[u8], kept: Kept, limit: usize) {
         assert!(doc.text.len() <= limit, "{} bytes of text", doc.text.len());
         assert!(doc.ts.is_some());
         assert!(!matches!(doc.key, KeyRef::Placeholder { .. }));
-        assert!(
-            doc.session
-                .is_none_or(|session| session.len() <= Parsers::MAX_SESSION_ID_BYTES)
-        );
+        for id in [doc.session, doc.main].into_iter().flatten() {
+            assert!(id.len() <= Parsers::MAX_SESSION_ID_BYTES);
+        }
+        for id in [doc.tool, doc.call].into_iter().flatten() {
+            assert!(id.len() <= Parsers::MAX_TOOL_AND_CALL_BYTES);
+        }
     }
 }
 
