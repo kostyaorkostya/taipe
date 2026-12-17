@@ -1,8 +1,14 @@
 use std::borrow::Cow;
+use std::fmt;
 
+use bumpalo::collections::Vec as BumpVec;
 use serde::Deserialize;
+use serde::de::{SeqAccess, Visitor};
 use serde_json::value::RawValue;
 use taipe_core::index::{Bump, Timestamp};
+
+/// Docs one entry may yield; the parts past the last one join it.
+pub const MAX_DOCS: usize = 256;
 
 /// A string borrowed from the line unless it had escapes. serde borrows into a
 /// `Cow` only when the `Cow` is the field itself; an `Option<Cow<str>>` field
@@ -40,4 +46,23 @@ pub fn timestamp(text: &str) -> Option<Timestamp> {
     text.parse::<jiff::Timestamp>()
         .ok()
         .map(|ts| Timestamp(ts.as_millisecond()))
+}
+
+/// Collects a JSON array's elements unparsed, into the arena.
+pub struct Elements<'b>(pub &'b Bump);
+
+impl<'b> Visitor<'b> for Elements<'b> {
+    type Value = BumpVec<'b, &'b RawValue>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an array")
+    }
+
+    fn visit_seq<A: SeqAccess<'b>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut elements = BumpVec::new_in(self.0);
+        while let Some(element) = seq.next_element::<&'b RawValue>()? {
+            elements.push(element);
+        }
+        Ok(elements)
+    }
 }

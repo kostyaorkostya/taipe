@@ -12,7 +12,7 @@
 
 use bumpalo::collections::String as BumpString;
 
-use super::{Bump, DocId, DocRef, KeyRef, Parsers, PathGives};
+use super::{Bump, DocId, DocRef, KeyRef, Kind, Parsers, PathGives};
 use crate::log::{Entry, Kept};
 
 impl<'b> DocRef<'b> {
@@ -43,6 +43,32 @@ impl<'b> DocRef<'b> {
             }
         }
         text.into_bump_str()
+    }
+
+    /// Returns `line` of `entry` as one `Other` doc of its raw text, with no
+    /// session, keyed by its line within its stream and dated by the entry's
+    /// stored time.
+    #[must_use]
+    pub fn raw(entry: &'b Entry, line: &'b [u8], arena: &'b Bump) -> Self {
+        Self {
+            id: DocId {
+                lsn: entry.lsn,
+                n: 0,
+            },
+            key: KeyRef::Line {
+                stream: &entry.stream,
+                digest: entry.digest,
+            },
+            ts: Some(entry.stored),
+            harness: &entry.harness,
+            session: None,
+            main: None,
+            kind: Kind::Other,
+            tool: None,
+            call: None,
+            text: Self::text_of(line, arena),
+            truncated: false,
+        }
     }
 
     /// Returns the one doc of a line's two ends, `first` and `last`: a doc of

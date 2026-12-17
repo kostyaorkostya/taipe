@@ -1,8 +1,7 @@
 use std::borrow::Cow;
-use std::fmt;
 
-use bumpalo::collections::{String as BumpString, Vec as BumpVec};
-use serde::de::{Error as _, SeqAccess, Visitor};
+use bumpalo::collections::String as BumpString;
+use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 use taipe_core::index::{
@@ -10,11 +9,8 @@ use taipe_core::index::{
 };
 use taipe_core::log::{Entry, Harness, Kept, Lsn};
 
-use crate::json::{Str, timestamp};
+use crate::json::{Elements, MAX_DOCS, Str, timestamp};
 use crate::walk::Text;
-
-/// Docs one line may yield; blocks past the last one join it.
-const MAX_DOCS: usize = 256;
 
 /// Wrapper keys that carry no conversation, left out when a whole record
 /// becomes a doc. A key Claude Code adds later only adds noise.
@@ -160,20 +156,20 @@ impl Parser for ClaudeCode {
                     if parse_line(entry, line, arena, out).is_err() {
                         out.docs.truncate(docs);
                         out.links.truncate(links);
-                        out.docs.push(raw(entry, line, arena));
+                        out.docs.push(DocRef::raw(entry, line, arena));
                     }
                 }
                 File::ToolOutput { session } => {
                     let doc = DocRef {
                         kind: Kind::ToolOutput,
                         session: Some(session),
-                        ..raw(entry, line, arena)
+                        ..DocRef::raw(entry, line, arena)
                     };
                     out.docs
                         .extend(Some(doc).filter(|doc| !doc.text.is_empty()));
                 }
                 File::Meta => {}
-                File::Unknown => out.docs.push(raw(entry, line, arena)),
+                File::Unknown => out.docs.push(DocRef::raw(entry, line, arena)),
             },
             Kept::Stub { prefix, suffix, .. } => {
                 out.docs.extend(
@@ -350,7 +346,7 @@ impl<'b> RecordDocs<'b> {
         out: &mut Vec<DocRef<'b>>,
     ) -> serde_json::Result<()> {
         let mut deserializer = serde_json::Deserializer::from_str(content.get());
-        let blocks = deserializer.deserialize_seq(Blocks(self.arena))?;
+        let blocks = deserializer.deserialize_seq(Elements(self.arena))?;
         let mut overflow = BumpString::new_in(self.arena);
         let mut overflowed = false;
         {
@@ -435,25 +431,6 @@ impl<'b> RecordDocs<'b> {
     }
 }
 
-/// Collects a JSON array's elements unparsed, into the arena.
-struct Blocks<'b>(&'b Bump);
-
-impl<'b> Visitor<'b> for Blocks<'b> {
-    type Value = BumpVec<'b, &'b RawValue>;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("an array of content blocks")
-    }
-
-    fn visit_seq<A: SeqAccess<'b>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        let mut blocks = BumpVec::new_in(self.0);
-        while let Some(block) = seq.next_element::<&'b RawValue>()? {
-            blocks.push(block);
-        }
-        Ok(blocks)
-    }
-}
-
 /// Returns `text` without NUL bytes, borrowed if it has none and needs no
 /// copy, otherwise written into `arena`.
 fn clean<'b>(text: Cow<'b, str>, arena: &'b Bump) -> &'b str {
@@ -464,31 +441,6 @@ fn clean<'b>(text: Cow<'b, str>, arena: &'b Bump) -> &'b str {
             Text::new(&mut buffer).push(&text);
             buffer.into_bump_str()
         }
-    }
-}
-
-/// A line that does not parse, or an entry of a path the parser does not
-/// know, indexed as its text so that malformed records cannot hide their
-/// content.
-fn raw<'b>(entry: &'b Entry, line: &'b [u8], arena: &'b Bump) -> DocRef<'b> {
-    DocRef {
-        id: DocId {
-            lsn: entry.lsn,
-            n: 0,
-        },
-        key: KeyRef::Line {
-            stream: &entry.stream,
-            digest: entry.digest,
-        },
-        ts: Some(entry.stored),
-        harness: &entry.harness,
-        session: None,
-        main: None,
-        kind: Kind::Other,
-        tool: None,
-        call: None,
-        text: DocRef::text_of(line, arena),
-        truncated: false,
     }
 }
 

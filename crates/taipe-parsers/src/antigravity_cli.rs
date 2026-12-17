@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::fmt;
 
-use bumpalo::collections::{String as BumpString, Vec as BumpVec};
+use bumpalo::collections::String as BumpString;
 use serde::de::{Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
@@ -10,11 +10,8 @@ use taipe_core::index::{
 };
 use taipe_core::log::{Entry, Kept};
 
-use crate::json::{Str, timestamp};
+use crate::json::{Elements, MAX_DOCS, Str, timestamp};
 use crate::walk::Text;
-
-/// Docs one record may yield; tool calls past the last one join it.
-const MAX_DOCS: usize = 256;
 
 /// The number of the doc of a record's first tool call.
 const FIRST_CALL: usize = 2;
@@ -159,7 +156,7 @@ impl Parser for AntigravityCli {
                         .extend(Some(doc).filter(|doc| !doc.text.is_empty()));
                 }
                 File::Meta { session } => EntryDocs::new(entry, session, arena).meta(line, out),
-                File::Unknown => out.docs.push(raw(entry, line, arena)),
+                File::Unknown => out.docs.push(DocRef::raw(entry, line, arena)),
             },
             Kept::Stub { prefix, suffix, .. } => {
                 out.docs.extend(
@@ -286,13 +283,14 @@ impl<'b> EntryDocs<'b> {
     /// Adds the link a subagent's metadata file states, or else the doc of
     /// its text.
     fn meta(self, line: &'b [u8], out: &mut Yielded<'b>) {
-        let child = std::str::from_utf8(line)
-            .map_err(serde_json::Error::custom)
-            .and_then(|json| {
-                let mut deserializer = serde_json::Deserializer::from_str(json);
-                let child = deserializer.deserialize_any(ChildSeed(self.arena))?;
-                deserializer.end().map(|()| child)
-            });
+        let Ok(json) = std::str::from_utf8(line) else {
+            out.docs.push(self.raw(line));
+            return;
+        };
+        let mut deserializer = serde_json::Deserializer::from_str(json);
+        let child = deserializer
+            .deserialize_any(ChildSeed(self.arena))
+            .and_then(|child| deserializer.end().map(|()| child));
         match child {
             Ok(Some(child)) => out.links.push(LinkRef {
                 lsn: self.entry.lsn,
@@ -300,7 +298,7 @@ impl<'b> EntryDocs<'b> {
                 child,
                 parent: self.session,
             }),
-            Ok(None) => match self.whole(line) {
+            Ok(None) => match self.whole(json) {
                 Ok(doc) => out.docs.extend(doc),
                 Err(_) => out.docs.push(self.raw(line)),
             },
@@ -313,14 +311,13 @@ impl<'b> EntryDocs<'b> {
     fn raw(&self, line: &'b [u8]) -> DocRef<'b> {
         DocRef {
             session: Some(self.session),
-            ..raw(self.entry, line, self.arena)
+            ..DocRef::raw(self.entry, line, self.arena)
         }
     }
 
-    /// The `Other` doc of the strings of the JSON `line`, unless it has
-    /// none or carries a denied key.
-    fn whole(&self, line: &'b [u8]) -> serde_json::Result<Option<DocRef<'b>>> {
-        let json = std::str::from_utf8(line).map_err(serde_json::Error::custom)?;
+    /// The `Other` doc of the strings of `json`, unless it has none or
+    /// carries a denied key.
+    fn whole(&self, json: &'b str) -> serde_json::Result<Option<DocRef<'b>>> {
         let mut buffer = BumpString::new_in(self.arena);
         let mut text = Text::new(&mut buffer);
         text.walk(json, &[])?;
@@ -358,13 +355,13 @@ impl<'b> EntryDocs<'b> {
                 .unwrap_or(self.ts),
             ..self
         };
-        docs.listed(&record, line, out)
+        docs.listed(&record, json, out)
     }
 
     fn listed(
         &self,
         record: &Record<'b>,
-        line: &'b [u8],
+        json: &'b str,
         out: &mut Vec<DocRef<'b>>,
     ) -> serde_json::Result<()> {
         let source = Str::of(record.source);
@@ -388,7 +385,7 @@ impl<'b> EntryDocs<'b> {
                     ..doc
                 }));
             }
-            _ => out.extend(self.whole(line)?),
+            _ => out.extend(self.whole(json)?),
         }
         Ok(())
     }
@@ -406,7 +403,7 @@ impl<'b> EntryDocs<'b> {
             return Ok(());
         }
         let mut deserializer = serde_json::Deserializer::from_str(calls.get());
-        let items = deserializer.deserialize_seq(Items(self.arena))?;
+        let items = deserializer.deserialize_seq(Elements(self.arena))?;
         let mut overflow = BumpString::new_in(self.arena);
         let mut overflowed = false;
         {
@@ -466,49 +463,6 @@ impl<'b> EntryDocs<'b> {
                 call,
                 ..doc
             }))
-    }
-}
-
-/// Collects a JSON array's elements unparsed, into the arena.
-struct Items<'b>(&'b Bump);
-
-impl<'b> Visitor<'b> for Items<'b> {
-    type Value = BumpVec<'b, &'b RawValue>;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("an array of tool calls")
-    }
-
-    fn visit_seq<A: SeqAccess<'b>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        let mut items = BumpVec::new_in(self.0);
-        while let Some(item) = seq.next_element::<&'b RawValue>()? {
-            items.push(item);
-        }
-        Ok(items)
-    }
-}
-
-/// An entry's line as one `Other` doc of its raw text, with no session,
-/// dated by the stored time.
-fn raw<'b>(entry: &'b Entry, line: &'b [u8], arena: &'b Bump) -> DocRef<'b> {
-    DocRef {
-        id: DocId {
-            lsn: entry.lsn,
-            n: 0,
-        },
-        key: KeyRef::Line {
-            stream: &entry.stream,
-            digest: entry.digest,
-        },
-        ts: Some(entry.stored),
-        harness: &entry.harness,
-        session: None,
-        main: None,
-        kind: Kind::Other,
-        tool: None,
-        call: None,
-        text: DocRef::text_of(line, arena),
-        truncated: false,
     }
 }
 

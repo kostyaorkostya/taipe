@@ -8,7 +8,8 @@ use bytes::Bytes;
 use taipe_core::index::{Bump, Doc, DocKey, Kind, Link, Parser, SessionHandle, Timestamp, Yielded};
 use taipe_core::log::{Digest, Entry, Harness, IdentityId, Kept, Lsn, StreamId, TopicId};
 
-use super::{AntigravityCli, MAX_DOCS};
+use super::AntigravityCli;
+use crate::json::MAX_DOCS;
 
 const STORED: Timestamp = Timestamp(1_800_000_000_000);
 pub(super) const TOPIC: TopicId = TopicId([3; 16]);

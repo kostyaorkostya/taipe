@@ -12,7 +12,8 @@ use taipe_core::index::{
 };
 use taipe_core::log::{Digest, Entry, Harness, IdentityId, Kept, Lsn, StreamId, TopicId};
 
-use super::{ClaudeCode, MAX_DOCS};
+use super::ClaudeCode;
+use crate::json::MAX_DOCS;
 
 const STORED: Timestamp = Timestamp(1_800_000_000_000);
 
