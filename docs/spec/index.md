@@ -359,8 +359,8 @@ Never indexed:
   `document` objects;
 - a field that repeats another in the agent's own shape, such as Claude
   Code's `toolUseResult`;
-- a whole-record doc of a record that parses when the record carries a
-  key from a short deny list of personal and account fields (`DENIED` in
+- a whole-record doc of a record that parses and carries a key from a
+  short deny list of personal and account fields (`DENIED` in
   `crates/taipe-parsers/src/walk.rs`), since its text would repeat the
   value. A line that does not parse is one `Other` doc of its raw text,
   keys from the list and their values included.
