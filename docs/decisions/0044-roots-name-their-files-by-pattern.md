@@ -5,7 +5,7 @@ as a free string and gives the patterns of the files it collects, so that
 onboarding a harness, or following one that moves its files, is an edit
 of the collector's configuration and not a new collector on every agent
 host. [spec/collector.md](../spec/collector.md#roots-and-streams) states
-the rules, and each note under [harnesses/](../harnesses/claude-code.md)
+the rules, and each note under [harnesses/](../harnesses/)
 gives the root to configure for its harness.
 
 ## Considered options

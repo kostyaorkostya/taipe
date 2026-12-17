@@ -828,6 +828,13 @@ or runs one training of the index.
   a recovery resets or rewinds the topic's index, and once another log
   takes the place of the one it read. A failed training does not stop the
   topic's indexing.
+- A step that fails as diverged ([index.md](index.md#header-and-recovery))
+  has the indexer recover the topic's index on its next turn. If that
+  recovery resumes where the index was, the log disagrees with itself, and
+  the turn fails the topic with `Damaged` (`IndexError` in
+  `crates/taipe-core/src/index/indexer.rs`). The next turn steps again, so
+  the topic diverges and fails every other turn and is indexed no further
+  until another log takes the place of the one it read.
 
 ## The watchdog
 

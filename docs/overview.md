@@ -43,8 +43,8 @@ sandboxes is the operator's job ([operations.md](operations.md)).
 ## Data flow
 
 1. The collector discovers a file under a root and reads it as lines,
-   without parsing them. Each file is a stream
-   ([spec/collector.md](spec/collector.md)).
+   or whole for a write-once file, without parsing them. Each file is a
+   stream ([spec/collector.md](spec/collector.md)).
 2. It opens a connection to the ingest listener and sends each stream's
    lines as appends, each conditional on the stream's head
    ([spec/wire.md](spec/wire.md), `proto/taipe/ingest/v1/ingest.proto`).
@@ -319,8 +319,9 @@ Processes and storage:
 - Ingestion is tested with kills, restarts, truncations and rewrites,
   checked by an oracle that compares, per generation, the entries stored
   with the lines the files held.
-- Parsers run over real transcripts and under a fuzz target: every entry
-  yields docs or is left out by rule, and nothing panics.
+- Parsers run over the committed samples and under each parser's fuzz
+  target: every entry yields docs or is left out by rule, and nothing
+  panics.
 - Search is compared with the reference page by page on generated input.
 - Backups are restored and backed up again, and compared byte for byte
   with the first, against the in-memory references and the SQLite stores
@@ -344,5 +345,5 @@ Processes and storage:
 - [threat-model.md](threat-model.md): who attacks, and what holds.
 - [operations.md](operations.md), [raspberry-pi.md](raspberry-pi.md):
   what the operator configures and what the server reports.
-- [harnesses/](harnesses/claude-code.md): each agent's session log format.
+- [harnesses/](harnesses/): each agent's session log format.
 - [decisions/](decisions/): why it is this way, one record per decision.

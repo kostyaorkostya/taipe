@@ -469,9 +469,9 @@ component:
   - Otherwise it states no link and is one `Other` doc whose session is
     `<session>`, keyed by its line within its stream: of its strings when
     it is UTF-8 JSON whose strings can be read, of its raw text when it is
-    not, and of its two ends for a stub or an entry over the line
-    ceiling. It is no doc where its text is empty or the doc is never
-    indexed ([Parsers](#parsers)).
+    not or holds `conversationId` twice, and of its two ends for a stub or
+    an entry over the line ceiling. It is no doc where its text is empty or
+    the doc is never indexed ([Parsers](#parsers)).
 - Any other entry is one whose stream path the parser does not know
   ([Parsers](#parsers)).
 

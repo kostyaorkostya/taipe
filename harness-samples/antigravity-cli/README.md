@@ -69,7 +69,7 @@ paths of its data directory into its rows.
 - `spawnStepIndex` in `subagents/<child>.json` is the step of the
   `invoke_subagent` result row: 3, for the second call of the planner row
   at step 1.
-- No row holds a conversation id, a record id or a call id.
+- No row holds a conversation id, a record id or a call id as a key.
 
 ## Not covered
 

@@ -24,7 +24,9 @@ that runs a collector are in [operations.md](../operations.md).
 - A file under a root whose path under the root matches one of the
   root's `transcripts` patterns is a transcript, read line by line.
   Otherwise, one that matches one of its `write_once` patterns is a
-  write-once file. Any other file is not collected.
+  write-once file. Any other file is not collected, and nor is a file
+  more than 32 directories below its root, whatever its path matches
+  (`RootConfig::MAX_DEPTH` in `src/config.rs`).
 - A pattern is the `glob` crate's `Pattern`, matched case-sensitively
   against the whole path under the root. No `*`, `?` or `[...]` matches a
   `/`. `**`, as a whole component, matches any number of whole

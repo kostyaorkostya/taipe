@@ -470,6 +470,13 @@ Events an operator acts on:
   and the error, when it cannot write a training's skip into the topic's
   index ([spec/processes.md](spec/processes.md#the-watchdog) says what
   happens next);
+- from the indexer, `indexing failed` with `the log disagreed with the
+  index at <LSN> and agreed again on recovery`, and the topic, when the
+  topic's log disagrees with itself
+  ([spec/processes.md](spec/processes.md#the-indexer)). The topic is
+  indexed no further, and the report comes back every other round; the
+  verifier's scrub of that log reports it (`the log does not scrub
+  clean`);
 - from the verifier: a log that does not scrub clean (`the log does not
   scrub clean`, or `cannot scrub the log`), each way an index disagrees
   with its log, an entry a verifier failed parsing, and an index that
@@ -759,7 +766,7 @@ fields are refused.
   [spec/collector.md](spec/collector.md#roots-and-streams) says. Either
   key may be left out, and is then empty. A root needs at least one
   pattern, and every pattern must parse. Each
-  harness's note under [harnesses/](harnesses/claude-code.md) gives the
+  harness's note under [harnesses/](harnesses/) gives the
   root to configure for it. Claude Code's is:
 
   ```toml
