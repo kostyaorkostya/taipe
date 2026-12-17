@@ -66,3 +66,30 @@ state no session, take theirs from the directory they sit in.
   as the ids a session is made of.
 
 The rules are in [spec/index.md](../spec/index.md#parsers).
+
+## Update, 2026-12-16
+
+The rule is widened to harnesses whose records embed no documented API
+object. Where a record embeds one, the parser anchors on it, as above.
+Otherwise it reads the fewest keys of the agent's own record that give
+each doc's kind and text, and the record's time, and a record of a shape
+it does not know becomes an `Other` doc of its strings. Any format change
+then still costs search quality, not indexing.
+
+Antigravity CLI is the first such harness. Its transcript rows are its own
+shape and hold no conversation, record or call id, and the API it speaks
+to its model does not appear in them. Its parser reads a row's
+`step_index`, `source`, `type`, `created_at` and the keys that hold text,
+takes the session from the stream path, and names a tool's call by its
+position in the conversation, which is observed and not documented.
+
+- A doc's kind comes from the role and the block type where the record
+  embeds an API object, and from the agent's own keys the parser reads
+  otherwise.
+- What a parser reads of an agent's own shape is an observation, recorded
+  in the harness's note. Correcting it is a parser update, which bumps the
+  parsers' version and rebuilds every index.
+
+The rules are in [spec/index.md](../spec/index.md#parsers), and what
+Antigravity CLI writes in
+[harnesses/antigravity-cli.md](../harnesses/antigravity-cli.md).
