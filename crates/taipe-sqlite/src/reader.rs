@@ -357,10 +357,10 @@ mod tests {
     }
 
     #[test]
-    fn scrub_finds_an_entry_whose_stored_time_changed() {
+    fn scrub_does_not_check_an_entry_s_stored_time() {
         let report = report_after("UPDATE entries SET stored = stored + 1 WHERE lsn = 2");
         assert_eq!(report.problems, []);
-        assert_eq!(report.topic_problems, [TopicProblem::Chain { lsn: Lsn(2) }]);
+        assert_eq!(report.topic_problems, []);
     }
 
     #[test]

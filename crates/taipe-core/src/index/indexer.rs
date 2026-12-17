@@ -477,7 +477,7 @@ mod tests {
     }
 
     #[test]
-    fn rewinds_past_entries_stored_again_at_a_later_time() {
+    fn keeps_the_first_stored_time_of_entries_stored_again_at_a_later_time() {
         let indexer = Indexer::new(
             Parsers::new(1, 1 << 20).with("dated".into(), Box::new(Dated)),
             ReadLimit::entries(2),
@@ -501,18 +501,22 @@ mod tests {
 
         assert_eq!(
             indexer.recover(&stored_again, &mut index).unwrap(),
-            Recovery::Rewound {
-                from: Lsn(5),
-                to: Lsn(3)
-            }
+            Recovery::Resumed(Lsn(5))
         );
         run(&indexer, &stored_again, &mut index);
+        let dates = |docs: &[Doc]| docs.iter().map(|doc| doc.ts).collect::<Vec<_>>();
+        assert_eq!(dates(&docs(&index)), [Some(Timestamp(10)); 5]);
         let rebuilt = docs(&built(&indexer, &stored_again));
-        assert_eq!(docs(&index), rebuilt);
         assert_eq!(
-            rebuilt.iter().map(|doc| doc.ts).collect::<Vec<_>>(),
+            dates(&rebuilt),
             [10, 10, 10, 20, 20].map(|at| Some(Timestamp(at)))
         );
+        let undated = |docs: Vec<Doc>| {
+            docs.into_iter()
+                .map(|doc| Doc { ts: None, ..doc })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(undated(docs(&index)), undated(rebuilt));
     }
 
     #[test]

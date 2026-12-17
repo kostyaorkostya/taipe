@@ -357,7 +357,6 @@ impl Commit {
             digest: laid.line.digest,
             stored_digest: laid.line.stored_digest(),
             redacted: laid.line.redacted,
-            stored: laid.stored,
         }
     }
 
@@ -410,6 +409,7 @@ impl Commit {
             leaf: self.leaf(laid),
             kept: &laid.line.kept,
             topic_chain: laid.topic_chain,
+            stored: laid.stored,
         })
     }
 }
@@ -422,6 +422,7 @@ pub struct NewEntry<'a> {
     pub leaf: Leaf<'a>,
     pub kept: &'a Kept,
     pub topic_chain: Digest,
+    pub stored: Timestamp,
 }
 
 impl NewEntry<'_> {
@@ -440,7 +441,7 @@ impl NewEntry<'_> {
             redacted: self.leaf.redacted,
             stored_digest: self.leaf.stored_digest,
             topic_chain: self.topic_chain,
-            stored: self.leaf.stored,
+            stored: self.stored,
         }
     }
 }

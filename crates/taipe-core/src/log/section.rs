@@ -11,8 +11,8 @@ use super::{Digest, End, Harness, Head, Kept, Stopped, StorageError, StreamId, T
 use crate::index::Timestamp;
 
 /// An entry as a backup holds it: its LSN, seq, offset, `stored_digest` and
-/// topic chain follow from its place in its section, the bytes it keeps and
-/// its stored time, or, for a lost entry, the `stored_digest` it holds.
+/// topic chain follow from its place in its section and the bytes it keeps,
+/// or, for a lost entry, the `stored_digest` it holds.
 #[derive(Clone, PartialEq, Eq, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Entry {
@@ -255,7 +255,7 @@ mod tests {
     }
 
     #[test]
-    fn a_section_with_an_entry_s_stored_time_changed_checks_to_another_end() {
+    fn a_section_with_an_entry_s_stored_time_changed_checks_to_the_same_end() {
         let source = source();
         let mut section = section_of(&source);
         section[1].stored = Timestamp(section[1].stored.0 + 1);
@@ -263,8 +263,7 @@ mod tests {
         for entry in section {
             fold.check(&entry).unwrap();
         }
-        assert_eq!(fold.end().lsn, LogWrite::end(&source).unwrap().lsn);
-        assert_ne!(fold.end(), LogWrite::end(&source).unwrap());
+        assert_eq!(fold.end(), LogWrite::end(&source).unwrap());
     }
 
     #[test]

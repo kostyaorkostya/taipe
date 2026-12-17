@@ -479,7 +479,7 @@ impl<'c> Writer<'c> {
                 ":seq": leaf.seq,
                 ":offset": leaf.offset,
                 ":harness": harness,
-                ":stored": leaf.stored.0,
+                ":stored": entry.stored.0,
                 ":digest": leaf.digest.as_bytes(),
                 ":codec": codec,
                 ":dictionary": codec.and_then(Codec::dictionary),

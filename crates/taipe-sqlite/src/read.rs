@@ -449,7 +449,7 @@ impl LogDb {
             let mut statement = self.conn.prepare_cached(
                 "SELECT e.lsn, s.identity, s.path, h.name, e.generation, e.seq, e.offset, e.len,
                         e.digest, coalesce(e.stored_digest, e.digest) AS stored_digest,
-                        e.redacted_len IS NOT NULL AS redacted, e.stored, e.topic_chain
+                        e.redacted_len IS NOT NULL AS redacted, e.topic_chain
                  FROM entries e
                  JOIN streams s ON s.id = e.stream
                  LEFT JOIN harnesses h ON h.id = e.harness
@@ -474,7 +474,6 @@ impl LogDb {
                     digest: row.digest("digest")?,
                     stored_digest: row.digest("stored_digest")?,
                     redacted: row.get("redacted")?,
-                    stored: Timestamp(row.get("stored")?),
                 };
                 check.entry(Lsn(lsn), leaf.digest(), row.digest("topic_chain")?);
                 after = lsn;

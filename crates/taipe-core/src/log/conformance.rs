@@ -62,7 +62,7 @@ macro_rules! log_conformance {
             identities_never_share_a_stream,
             an_append_sets_its_stream_s_append_time,
             an_appended_entry_reads_back_with_the_time_its_store_was_given,
-            an_entry_stored_at_another_time_has_another_topic_chain_from_it_on,
+            an_entry_stored_at_another_time_has_the_same_topic_chain,
             a_next_generation_sets_the_append_time_once_it_stores_a_line,
             an_append_that_stores_nothing_leaves_the_append_time,
             the_newest_of_an_identity_s_streams_is_its_last_append,
@@ -796,7 +796,7 @@ pub fn an_appended_entry_reads_back_with_the_time_its_store_was_given(log: &mut 
     assert_eq!(stored, expected);
 }
 
-pub fn an_entry_stored_at_another_time_has_another_topic_chain_from_it_on(log: &mut dyn Log) {
+pub fn an_entry_stored_at_another_time_has_the_same_topic_chain(log: &mut dyn Log) {
     let s = stream(1, "a");
     let mut other = MemoryLog::new(log.topic());
     let head = push_at(log, &s, "test", A, Timestamp(10));
@@ -804,15 +804,17 @@ pub fn an_entry_stored_at_another_time_has_another_topic_chain_from_it_on(log: &
     let ours = push_at(log, &s, "test", B, Timestamp(20));
     let theirs = push_at(&mut other, &s, "test", B, Timestamp(30));
     assert_eq!(ours, theirs);
+    assert_eq!(end_of(log), end_of(&other));
 
     let (ours, theirs) = (all(log), all(&other));
     assert_eq!(ours.len(), A.len() + B.len());
     for (n, (ours, theirs)) in ours.iter().zip(&theirs).enumerate() {
-        if n < A.len() {
-            assert_eq!(ours.topic_chain, theirs.topic_chain, "at {:?}", ours.lsn);
-        } else {
-            assert_ne!(ours.topic_chain, theirs.topic_chain, "at {:?}", ours.lsn);
-        }
+        assert_eq!(ours.topic_chain, theirs.topic_chain, "at {:?}", ours.lsn);
+        let times = if n < A.len() { (10, 10) } else { (20, 30) };
+        assert_eq!(
+            (ours.stored, theirs.stored),
+            (Timestamp(times.0), Timestamp(times.1))
+        );
     }
 }
 
