@@ -770,6 +770,21 @@ fields are refused.
   transcripts = ["**/*.jsonl"]
   write_once = ["**/subagents/*.meta.json", "**/tool-results/*.txt"]
   ```
+
+  Antigravity CLI's ([harnesses/antigravity-cli.md](harnesses/antigravity-cli.md))
+  is:
+
+  ```toml
+  [[root]]
+  name = "agy"
+  path = "/home/agent/.gemini/antigravity-cli/brain"
+  harness = "antigravity-cli"
+  transcripts = ["*/.system_generated/logs/transcript_full.jsonl"]
+  write_once = [
+    "*/.system_generated/subagents/*.json",
+    "*/.system_generated/steps/*/output.txt",
+  ]
+  ```
 - Each collector needs an identity of its own with the `write` capability,
   because streams are keyed by identity. A connection fences its
   identity's connections whose hello is older than its own, so two live
