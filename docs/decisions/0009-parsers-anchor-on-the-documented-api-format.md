@@ -25,8 +25,9 @@ and taipe keeps working across releases without changes of its own.
   from search. A record that parses but has an unexpected shape keeps its
   id, session and time.
 - A duplicate of a key the parser reads a record or a part into makes
-  that record or part unparsable here even if the agent read it, which
-  only changes its kind; other repeated keys are not checked
+  that record or part unparsable here even if the agent read it: the
+  record is indexed as its raw text, the part as an `Other` doc of its
+  strings. Other repeated keys are not checked
   ([spec/index.md](../spec/index.md#untrusted-input)).
 - A parser makes no security decision. The worst a hostile record can do
   is to be classified wrongly, or to crash or stall the indexer
