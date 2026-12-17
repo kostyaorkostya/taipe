@@ -268,7 +268,7 @@ impl Pass<'_> {
             Finding::UnnamedSession(handle) => error!(
                 ?topic,
                 session = %hex::encode(handle.0),
-                "the index holds a session that no doc names"
+                "the index holds a session row that no doc names"
             ),
         }
     }
@@ -591,7 +591,7 @@ mod tests {
         let reports = reported(|| found = unnamed_checked(&unnaming(2), &log));
         assert_eq!(found, Some((Lsn(2), 2)));
         assert!(
-            reports.contains("the index holds a session that no doc names"),
+            reports.contains("the index holds a session row that no doc names"),
             "{reports}"
         );
         assert!(
