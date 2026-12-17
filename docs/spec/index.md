@@ -170,7 +170,10 @@ last checkpoint becomes the position.
   position as read, its lost entries included, the parsers' version, the
   line ceiling and the entries skipped, whose placeholder docs it holds,
   and building it again from LSN 0 with the same skips and lost entries
-  gives the same docs.
+  gives the same docs, but for the stored time of an entry a power loss
+  rolled back and the collector sent again, which an index that folded
+  the first copy keeps until it is built again
+  ([log.md](log.md#rolled-back-commits)).
   Its dictionaries, and the totals they were trained at, depend on when
   it trained, and its skipped training depends on which training failed
   the indexer twice in a row ([Dictionaries](#dictionaries)).
