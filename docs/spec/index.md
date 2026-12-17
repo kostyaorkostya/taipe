@@ -63,13 +63,13 @@ A doc is one part of a conversation, parsed from one entry. `Doc` in
   does not give its parser because what it keeps does not fit the line
   ceiling ([Parsers](#parsers)).
 - A session id, wherever a parser gives one, longer than 1024 bytes
-  (`Parsers::MAX_SESSION_ID_BYTES`), and a tool or a call id longer than
-  128 bytes (`Parsers::MAX_TOOL_ID_BYTES`) are cut at a character
-  boundary, for every harness alike, so that a doc's ids, and the tool an
-  answer carries, stay small whatever a record claims. Two distinct
-  session ids of at most 1024 bytes that parsers give under one harness
-  are therefore two sessions; a parser that composes an id from the
-  agent's ids, as for a Claude Code subagent, gives the composed id.
+  (`Parsers::MAX_SESSION_ID_BYTES`), and a tool's name or a call id
+  longer than 128 bytes (`Parsers::MAX_TOOL_AND_CALL_BYTES`) are cut at a
+  character boundary, for every harness alike, so that a doc's ids, and
+  the tool an answer carries, stay small whatever a record claims. Two
+  distinct session ids of at most 1024 bytes that parsers give under one
+  harness are therefore two sessions; a parser that composes an id from
+  the agent's ids, as for a Claude Code subagent, gives the composed id.
   Handles are derived from the ids as cut.
 
 ### Session handles
