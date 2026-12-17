@@ -163,8 +163,8 @@ last checkpoint becomes the position.
 
 - A parser sees one entry and nothing else; which entries are parsed is
   decided before it. Of an entry over the line ceiling it is given only
-  the stream path and the harness, and gives only the kind and the
-  session of the doc of its two ends, or that there is none
+  the stream path and the harness, and gives only the kind, the session
+  and the `call` of the doc of its two ends, or that there is none
   ([Parsers](#parsers)). An index's docs, checkpoints, rows, parent links
   and trainable bytes are therefore a function of the log up to its
   position as read, its lost entries included, the parsers' version, the
@@ -291,11 +291,14 @@ parser assumes as little as it can
   text is the strings of the fields the API documents for it; fields an
   agent adds stay out. Any other block's text is all its strings but its
   `type`. The kind comes from the role and the block type alone.
+- The strings of a JSON value, wherever a doc is said to be of them,
+  are the string values it holds at any depth, in order, but the values
+  of `type` and `signature` keys and anything in an `image` or `document`
+  object.
 - Of an agent's own record, it yields the docs its harness's section
   lists for the record, each of the strings of the keys listed for it. A
-  record the section does not list is one `Other` doc of its strings but
-  the values of `type` keys, and none if it carries a key from the deny
-  list below.
+  record the section does not list is one `Other` doc of its strings,
+  and none if it carries a key from the deny list below.
 - An entry whose line does not parse is indexed as one `Other` doc of
   its raw text, and so is an entry whose stream path the parser does not
   know, such as a file a root's patterns collected by mistake. Within the
@@ -316,10 +319,10 @@ parser assumes as little as it can
   ceiling in all, marked `truncated`, of the kind, the session, the
   `call` and the key a stub of the same entry would have, or no doc where
   such a stub would be none; its middle is not searchable.
-- A record that parses, which for Antigravity CLI its section defines,
-  but whose message, a block or a part of the agent's own record that its
-  harness's section names has an unexpected shape keeps its id, session and time; the odd
-  part becomes an `Other` doc of its strings.
+- A record that parses, as its harness's section defines where it
+  does, but whose message, a block or a part of the agent's own record
+  that its harness's section names has an unexpected shape keeps its id,
+  session and time; the odd part becomes an `Other` doc of its strings.
 - Every entry yields at least one doc or is passed over by a rule of the
   parser: a metadata record or file, a block type that yields no doc, a
   whole-record doc that is never indexed (below), or a block, part,
@@ -464,7 +467,9 @@ component:
   - Otherwise it states no link and is one `Other` doc whose session is
     `<session>`, keyed by its line within its stream: of its strings when
     it is JSON, of its raw text when it does not parse, and of its two
-    ends for a stub or an entry over the line ceiling.
+    ends for a stub or an entry over the line ceiling. It is no doc
+    where its text is empty or the doc is never indexed
+    ([Parsers](#parsers)).
 - Any other entry is one whose stream path the parser does not know
   ([Parsers](#parsers)).
 
@@ -498,11 +503,11 @@ and the keys the table names.
 - The docs of a `MODEL`, `PLANNER_RESPONSE` record are numbered in the
   table's order: its `Thinking` 0, its `Response` 1, and the `ToolCall` of
   item `i` 2 + `i`.
-- `tool_calls` is expected to be an array whose items are objects with a
-  string `name`, or no `name`. A `tool_calls` that is not an array is one
-  `Other` doc of its strings, numbered 2; an item that is not such an
-  object is one `Other` doc of its strings, numbered as its `ToolCall`
-  would be.
+- `tool_calls` is expected to be an array of objects whose `name`, if
+  present, is a string; an item without `name` is a `ToolCall` with no
+  `tool`. A `tool_calls` that is not an array is one `Other` doc of its
+  strings, numbered 2; an item that is not such an object is one `Other`
+  doc of its strings, numbered as its `ToolCall` would be.
 - A `ToolOutput`, of a record or of a tool output file, names no tool, so
   applying it takes the tool of the first `ToolCall` of its session and
   `call` ([Docs](#docs)).
