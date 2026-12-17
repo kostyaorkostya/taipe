@@ -105,8 +105,10 @@ at most 14 deep.
   whole, without the wrapper keys listed in `WRAPPER` there, and the
   `content` of `system`. The rest are metadata and yield nothing.
 - Never: `signature`, image data, `toolUseResult`, `persistedOutputPath`
-  included, and a whole record that carries `userEmail` or
-  `organizationUuid`.
+  included, and a whole record that parses and carries `userEmail` or
+  `organizationUuid`. A line that does not parse is indexed as its raw
+  text, those keys included
+  ([spec/index.md](../spec/index.md#parsers)).
 
 ## Related
 
