@@ -91,10 +91,10 @@ documented.
   in the harness's note. Correcting it is a parser update, which bumps the
   parsers' version and rebuilds every index.
 - A stub of an Antigravity CLI tool output file keeps the call its path
-  gives, as well as the kind and the session. A subagent's metadata file
-  is not passed over by its path: one kept whole that names its child
-  yields the link and no doc, and any other, a stub included, is an
-  `Other` doc.
+  gives, as well as the kind and the session. An Antigravity CLI
+  subagent's metadata file is not passed over by its path: one kept whole
+  that names its child yields the link and no doc, and any other, a stub
+  included, is an `Other` doc unless its text is empty or never indexed.
 - A file its harness's section passes over whatever it keeps, such as
   Claude Code's subagent metadata file, yields nothing even when it is
   malformed, so the consequence above that planting malformed records
