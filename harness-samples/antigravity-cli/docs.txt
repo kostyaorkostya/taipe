@@ -1,0 +1,51 @@
+516c5e9e-4859-44b9-8797-2decc7e4402c/.system_generated/logs/transcript_full.jsonl:1	prompt	516c5e9e-4859-44b9-8797-2decc7e4402c	-	-	<USER_REQUEST>\nTAIPE_PLAIN say something\n</USER_REQUEST>\n<AD
+516c5e9e-4859-44b9-8797-2decc7e4402c/.system_generated/logs/transcript_full.jsonl:2	thinking	516c5e9e-4859-44b9-8797-2decc7e4402c	-	-	A plain answer is enough.
+516c5e9e-4859-44b9-8797-2decc7e4402c/.system_generated/logs/transcript_full.jsonl:2	response	516c5e9e-4859-44b9-8797-2decc7e4402c	-	-	Plain answer without tools.
+51f12220-713d-49e7-8708-da0dcb773637/.system_generated/logs/transcript_full.jsonl:1	prompt	51f12220-713d-49e7-8708-da0dcb773637	-	-	<USER_REQUEST>\nTAIPE_TOOLS run the tools\n</USER_REQUEST>\n<AD
+51f12220-713d-49e7-8708-da0dcb773637/.system_generated/logs/transcript_full.jsonl:2	thinking	51f12220-713d-49e7-8708-da0dcb773637	-	-	Three tools at once, two of them failing.
+51f12220-713d-49e7-8708-da0dcb773637/.system_generated/logs/transcript_full.jsonl:2	response	51f12220-713d-49e7-8708-da0dcb773637	-	-	Running the tools now.
+51f12220-713d-49e7-8708-da0dcb773637/.system_generated/logs/transcript_full.jsonl:2	tool_call	51f12220-713d-49e7-8708-da0dcb773637	run_command	2	run_command\necho taipe-tool-output\nEcho
+51f12220-713d-49e7-8708-da0dcb773637/.system_generated/logs/transcript_full.jsonl:2	tool_call	51f12220-713d-49e7-8708-da0dcb773637	run_command	3	run_command\ncat /nonexistent/taipe-missing\nRead a missing fi
+51f12220-713d-49e7-8708-da0dcb773637/.system_generated/logs/transcript_full.jsonl:2	tool_call	51f12220-713d-49e7-8708-da0dcb773637	list_dir	4	list_dir\n/nonexistent\nUnknown
+51f12220-713d-49e7-8708-da0dcb773637/.system_generated/logs/transcript_full.jsonl:3	tool_output	51f12220-713d-49e7-8708-da0dcb773637	run_command	2	Created At: 2026-12-16T12:49:11Z\nCompleted At: 2026-12-16T12
+51f12220-713d-49e7-8708-da0dcb773637/.system_generated/logs/transcript_full.jsonl:4	tool_output	51f12220-713d-49e7-8708-da0dcb773637	run_command	3	Created At: 2026-12-16T12:49:11Z\nCompleted At: 2026-12-16T12
+51f12220-713d-49e7-8708-da0dcb773637/.system_generated/logs/transcript_full.jsonl:5	tool_output	51f12220-713d-49e7-8708-da0dcb773637	list_dir	4	Created At: 2026-12-16T12:49:11Z\nCompleted At: 2026-12-16T12
+51f12220-713d-49e7-8708-da0dcb773637/.system_generated/logs/transcript_full.jsonl:6	response	51f12220-713d-49e7-8708-da0dcb773637	-	-	One command printed taipe-tool-output; two calls failed.
+51f12220-713d-49e7-8708-da0dcb773637/.system_generated/logs/transcript_full.jsonl:7	prompt	51f12220-713d-49e7-8708-da0dcb773637	-	-	<USER_REQUEST>\nTAIPE_RESUME what happened before?\n</USER_REQ
+51f12220-713d-49e7-8708-da0dcb773637/.system_generated/logs/transcript_full.jsonl:8	prompt	51f12220-713d-49e7-8708-da0dcb773637	-	-	The following is a <SYSTEM_MESSAGE> not actually sent by the
+51f12220-713d-49e7-8708-da0dcb773637/.system_generated/logs/transcript_full.jsonl:9	response	51f12220-713d-49e7-8708-da0dcb773637	-	-	Resumed: the earlier turn ran two commands.
+51f12220-713d-49e7-8708-da0dcb773637/.system_generated/steps/2/output.txt:1	tool_output	51f12220-713d-49e7-8708-da0dcb773637	run_command	2	Command exited with code 0.\n\nCommand output:\ntaipe-tool-outp
+51f12220-713d-49e7-8708-da0dcb773637/.system_generated/steps/3/output.txt:1	tool_output	51f12220-713d-49e7-8708-da0dcb773637	run_command	3	Command exited with code 1.\n\nCommand output:\ncat: /nonexiste
+6b20551e-ec7e-4027-beb4-0b17af87a12e/.system_generated/logs/transcript_full.jsonl:1	prompt	6b20551e-ec7e-4027-beb4-0b17af87a12e	-	-	<USER_REQUEST>\nTAIPE_BIG print a long output\n</USER_REQUEST>
+6b20551e-ec7e-4027-beb4-0b17af87a12e/.system_generated/logs/transcript_full.jsonl:2	tool_call	6b20551e-ec7e-4027-beb4-0b17af87a12e	run_command	2	run_command\nseq 1 5000\nLong output
+6b20551e-ec7e-4027-beb4-0b17af87a12e/.system_generated/logs/transcript_full.jsonl:3	tool_output	6b20551e-ec7e-4027-beb4-0b17af87a12e	run_command	2	Created At: 2026-12-16T12:49:15Z\nCompleted At: 2026-12-16T12
+6b20551e-ec7e-4027-beb4-0b17af87a12e/.system_generated/logs/transcript_full.jsonl:4	response	6b20551e-ec7e-4027-beb4-0b17af87a12e	-	-	Printed five thousand lines.
+6b20551e-ec7e-4027-beb4-0b17af87a12e/.system_generated/steps/2/output.txt:1	tool_output	6b20551e-ec7e-4027-beb4-0b17af87a12e	run_command	2	Command exited with code 0.\n\nCommand output:\n1\r\n2\r\n3\r\n4\r\n5\r\n
+7ffe010b-2d06-4f27-803a-801925eaab29/.system_generated/logs/transcript_full.jsonl:1	prompt	7ffe010b-2d06-4f27-803a-801925eaab29	-	-	<USER_REQUEST>\nTAIPE_SUBAGENT start a subagent\n</USER_REQUES
+7ffe010b-2d06-4f27-803a-801925eaab29/.system_generated/logs/transcript_full.jsonl:2	response	7ffe010b-2d06-4f27-803a-801925eaab29	-	-	Starting a subagent after an echo.
+7ffe010b-2d06-4f27-803a-801925eaab29/.system_generated/logs/transcript_full.jsonl:2	tool_call	7ffe010b-2d06-4f27-803a-801925eaab29	run_command	2	run_command\necho taipe-parent-output\nParent echo
+7ffe010b-2d06-4f27-803a-801925eaab29/.system_generated/logs/transcript_full.jsonl:2	tool_call	7ffe010b-2d06-4f27-803a-801925eaab29	invoke_subagent	3	invoke_subagent\nTAIPE_CHILD: run echo and report back.\nEcho 
+7ffe010b-2d06-4f27-803a-801925eaab29/.system_generated/logs/transcript_full.jsonl:3	tool_output	7ffe010b-2d06-4f27-803a-801925eaab29	run_command	2	Created At: 2026-12-16T12:49:11Z\nCompleted At: 2026-12-16T12
+7ffe010b-2d06-4f27-803a-801925eaab29/.system_generated/logs/transcript_full.jsonl:4	tool_output	7ffe010b-2d06-4f27-803a-801925eaab29	invoke_subagent	3	Created At: 2026-12-16T12:49:11Z\nCompleted At: 2026-12-16T12
+7ffe010b-2d06-4f27-803a-801925eaab29/.system_generated/logs/transcript_full.jsonl:5	response	7ffe010b-2d06-4f27-803a-801925eaab29	-	-	Waiting for the subagent.
+7ffe010b-2d06-4f27-803a-801925eaab29/.system_generated/logs/transcript_full.jsonl:6	prompt	7ffe010b-2d06-4f27-803a-801925eaab29	-	-	The following is a <SYSTEM_MESSAGE> not actually sent by the
+7ffe010b-2d06-4f27-803a-801925eaab29/.system_generated/logs/transcript_full.jsonl:7	response	7ffe010b-2d06-4f27-803a-801925eaab29	-	-	The subagent reported taipe-child-output.
+7ffe010b-2d06-4f27-803a-801925eaab29/.system_generated/steps/2/output.txt:1	tool_output	7ffe010b-2d06-4f27-803a-801925eaab29	run_command	2	Command exited with code 0.\n\nCommand output:\ntaipe-parent-ou
+7ffe010b-2d06-4f27-803a-801925eaab29/.system_generated/steps/3/output.txt:1	tool_output	7ffe010b-2d06-4f27-803a-801925eaab29	invoke_subagent	3	Created the following subagent:\n{\n  "conversationId":  "8cb3
+7ffe010b-2d06-4f27-803a-801925eaab29/.system_generated/subagents/8cb3ae93-041b-4d74-aa62-04a646ed4bf8.json:1	link	8cb3ae93-041b-4d74-aa62-04a646ed4bf8	7ffe010b-2d06-4f27-803a-801925eaab29
+8cb3ae93-041b-4d74-aa62-04a646ed4bf8/.system_generated/logs/transcript_full.jsonl:1	prompt	8cb3ae93-041b-4d74-aa62-04a646ed4bf8	-	-	The following is a <SYSTEM_MESSAGE> not actually sent by the
+8cb3ae93-041b-4d74-aa62-04a646ed4bf8/.system_generated/logs/transcript_full.jsonl:2	thinking	8cb3ae93-041b-4d74-aa62-04a646ed4bf8	-	-	I am the subagent and will echo.
+8cb3ae93-041b-4d74-aa62-04a646ed4bf8/.system_generated/logs/transcript_full.jsonl:2	tool_call	8cb3ae93-041b-4d74-aa62-04a646ed4bf8	run_command	2	run_command\necho taipe-child-output\nChild echo
+8cb3ae93-041b-4d74-aa62-04a646ed4bf8/.system_generated/logs/transcript_full.jsonl:3	tool_output	8cb3ae93-041b-4d74-aa62-04a646ed4bf8	run_command	2	Created At: 2026-12-16T12:49:11Z\nCompleted At: 2026-12-16T12
+8cb3ae93-041b-4d74-aa62-04a646ed4bf8/.system_generated/logs/transcript_full.jsonl:4	tool_call	8cb3ae93-041b-4d74-aa62-04a646ed4bf8	send_message	4	send_message\nTAIPE_CHILD_REPORT: echo printed taipe-child-ou
+8cb3ae93-041b-4d74-aa62-04a646ed4bf8/.system_generated/logs/transcript_full.jsonl:5	tool_output	8cb3ae93-041b-4d74-aa62-04a646ed4bf8	send_message	4	Created At: 2026-12-16T12:49:11Z\nCompleted At: 2026-12-16T12
+8cb3ae93-041b-4d74-aa62-04a646ed4bf8/.system_generated/logs/transcript_full.jsonl:6	response	8cb3ae93-041b-4d74-aa62-04a646ed4bf8	-	-	Subagent finished.
+8cb3ae93-041b-4d74-aa62-04a646ed4bf8/.system_generated/steps/2/output.txt:1	tool_output	8cb3ae93-041b-4d74-aa62-04a646ed4bf8	run_command	2	Command exited with code 0.\n\nCommand output:\ntaipe-child-out
+8cb3ae93-041b-4d74-aa62-04a646ed4bf8/.system_generated/steps/4/output.txt:1	tool_output	8cb3ae93-041b-4d74-aa62-04a646ed4bf8	send_message	4	Message sent to "7ffe010b-2d06-4f27-803a-801925eaab29".
+f25e7575-ab18-4bbd-93be-cea431696766/.system_generated/logs/transcript_full.jsonl:1	prompt	f25e7575-ab18-4bbd-93be-cea431696766	-	-	<USER_REQUEST>\nTAIPE_BACKGROUND start a slow command\n</USER_
+f25e7575-ab18-4bbd-93be-cea431696766/.system_generated/logs/transcript_full.jsonl:2	tool_call	f25e7575-ab18-4bbd-93be-cea431696766	run_command	2	run_command\nsleep 3; echo taipe-late-output\nSlow echo
+f25e7575-ab18-4bbd-93be-cea431696766/.system_generated/logs/transcript_full.jsonl:3	tool_output	f25e7575-ab18-4bbd-93be-cea431696766	run_command	2	Created At: 2026-12-16T12:49:12Z\nTool is running as a backgr
+f25e7575-ab18-4bbd-93be-cea431696766/.system_generated/logs/transcript_full.jsonl:4	response	f25e7575-ab18-4bbd-93be-cea431696766	-	-	Started it in the background.
+f25e7575-ab18-4bbd-93be-cea431696766/.system_generated/logs/transcript_full.jsonl:5	prompt	f25e7575-ab18-4bbd-93be-cea431696766	-	-	The following is a <SYSTEM_MESSAGE> not actually sent by the
+f25e7575-ab18-4bbd-93be-cea431696766/.system_generated/logs/transcript_full.jsonl:6	response	f25e7575-ab18-4bbd-93be-cea431696766	-	-	Started it in the background.
+f25e7575-ab18-4bbd-93be-cea431696766/.system_generated/steps/2/output.txt:1	tool_output	f25e7575-ab18-4bbd-93be-cea431696766	run_command	2	Duration: 3s\nCommand exited with code 0.\n\nCommand output:\nta

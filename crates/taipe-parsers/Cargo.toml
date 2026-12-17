@@ -17,6 +17,7 @@ taipe-core.workspace = true
 bytes.workspace = true
 dhat.workspace = true
 proptest.workspace = true
+taipe-collector.workspace = true
 
 [lints]
 workspace = true

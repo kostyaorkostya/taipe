@@ -597,4 +597,6 @@ fn timestamp(text: &str) -> Option<Timestamp> {
 }
 
 #[cfg(test)]
+mod sample;
+#[cfg(test)]
 mod tests;
