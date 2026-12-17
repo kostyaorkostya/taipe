@@ -193,3 +193,10 @@ entry's stored time from the file rather than stamping it again. The
 topic chain covers the stored time, so a restored log still has the
 topic chain of the one backed up
 ([ADR 0043](0043-the-append-time-is-kept-with-the-head-and-out-of-backups.md#update-2026-12-16)).
+
+## Update, 2026-12-17
+
+The topic chain no longer covers the stored time
+([ADR 0043](0043-the-append-time-is-kept-with-the-head-and-out-of-backups.md#update-2026-12-17)).
+A restored log still has the topic chain of the one backed up, and holds
+the stored times the backup holds, which a restore cannot check.

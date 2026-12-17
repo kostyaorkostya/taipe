@@ -64,3 +64,17 @@ first 8 bytes, which are checked against the index's checkpoint there:
 the query worker seals the cursor, so a client cannot change it, and the
 prefix has only to tell that the index was rewound past the cursor
 ([ADR 0038](0038-cursors-are-sealed-by-the-query-worker.md)).
+
+## Update, 2026-12-17
+
+The topic chain no longer commits to everything a parser can observe:
+an entry's stored time, by which a parser dates a doc whose record states
+no time, is in no chain, as the operator ruled that no time made up by a
+server or a collector belongs in a digest
+([ADR 0043](0043-the-append-time-is-kept-with-the-head-and-out-of-backups.md#update-2026-12-17)).
+So when the collector sends a rolled-back entry again and the log stores
+it with another stored time, an index that folded the first copy agrees
+with the log at every checkpoint and does not rewind, and a doc it dated
+by the stored time keeps the first copy's until the index is built again
+([spec/log.md](../spec/log.md#rolled-back-commits)). That is accepted. An
+entry reference to the entry still names it.

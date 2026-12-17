@@ -70,3 +70,23 @@ bytes.
 - The append time stays in no chain. Keeping the stored time out of
   every chain, as the append time is, was rejected: a parser observes
   the stored time and never the append time.
+
+## Update, 2026-12-17
+
+The stored time leaves the topic chain's leaf: no digest and no chain
+covers it, as none covers the append time, and a scrub does not check
+it. The operator ruled that a time, whether the server's or a
+collector's, is made up and has no place in a digest. The update of
+2026-12-16 covered it with the leaf so that a rollback with a resend
+would rewind an index and an unarchive would refuse an archive file with
+changed stored times; both consequences are accepted instead.
+
+- An entry that a power loss rolled back, and the collector sent again,
+  is stored with another stored time under the same topic chain, and an
+  index that folded the first copy keeps the first copy's stored time
+  until it is built again
+  ([ADR 0007](0007-index-is-a-deterministic-fold-in-its-own-database.md#update-2026-12-17)).
+- A restore or an unarchive stores the stored times its file holds
+  unchecked. Backups and archive files are the operator's to keep
+  untampered
+  ([ADR 0032](0032-archived-topics-keep-their-end-in-the-registry.md#update-2026-12-17)).

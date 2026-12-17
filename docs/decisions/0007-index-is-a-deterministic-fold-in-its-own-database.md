@@ -86,3 +86,14 @@ Session handles are now the only handles the index derives over the
 topic's id: the subagent handle is gone, and a subagent is a session of
 its own
 ([ADR 0036](0036-sessions-and-subagents-named-by-derived-handles.md)).
+
+## Update, 2026-12-17
+
+An index's docs are a function of the log up to its position but for
+the stored times of entries a power loss rolled back and the collector
+sent again: no chain covers the stored time
+([ADR 0003](0003-rolled-back-commits-and-the-topic-chain.md#update-2026-12-17)),
+so an index that folded the first copy does not rewind, and a doc it
+dated by the stored time keeps the first copy's where a rebuild from LSN
+0 dates it by the new one. The index and a rebuild can differ so until
+the index is built again. That is accepted.
