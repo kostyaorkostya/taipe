@@ -522,3 +522,55 @@ fn an_entry_of_a_path_the_parser_does_not_know_is_one_other_doc_of_its_raw_text(
     let (_, docs, _) = over_the_line_ceiling(b"agy/S/.system_generated/messages/m.json");
     assert_eq!((docs[0].kind, docs[0].session), (Kind::Other, None));
 }
+
+#[test]
+fn a_record_or_metadata_file_holding_a_value_the_walk_rejects_is_one_other_doc_of_its_raw_text() {
+    let bad: [&[u8]; 3] = [b"1e400", b"\"\\udc00\"", b"\"\xff\""];
+    let mut cases: Vec<(&[u8], Vec<u8>)> = Vec::new();
+    for value in bad {
+        cases.extend([
+            (
+                TRANSCRIPT,
+                [
+                    &b"{\"step_index\":9,\"source\":\"MODEL\",\"type\":\"CHECKPOINT\",\"content\":\"t\",\"x\":"[..],
+                    value,
+                    b"}\n",
+                ]
+                .concat(),
+            ),
+            (
+                TRANSCRIPT,
+                [
+                    &b"{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"content\":"[..],
+                    value,
+                    b"}\n",
+                ]
+                .concat(),
+            ),
+            (META, [&b"{\"x\":\"a\",\"y\":"[..], value, b"}"].concat()),
+            (META, [&b"[\"a\","[..], value, b"]"].concat()),
+            (META, value.to_vec()),
+        ]);
+    }
+    cases.push((
+        TRANSCRIPT,
+        b"{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"content\":\"hi\",\"model\":\"\xff\"}\n".to_vec(),
+    ));
+    cases.push((META, b"{\"conversationId\":\"C\",\"y\":\"\xff\"}".to_vec()));
+    let mut wrong = Vec::new();
+    for (path, line) in cases {
+        let (entry, docs, links) = file(path, Kept::Whole(Bytes::from(line.clone())));
+        let shown = String::from_utf8_lossy(&line).into_owned();
+        let raw = docs.len() == 1
+            && links.is_empty()
+            && docs[0].kind == Kind::Other
+            && docs[0].text == shown.replace('\u{fffd}', "?")
+            && docs[0].session == Some(session("S"))
+            && docs[0].key == line_key(&entry)
+            && docs[0].ts == Some(STORED);
+        if !raw {
+            wrong.push((shown, docs.len(), links.len()));
+        }
+    }
+    assert_eq!(wrong, []);
+}

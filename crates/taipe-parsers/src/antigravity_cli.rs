@@ -205,10 +205,13 @@ fn meta<'b>(
     out: &mut Yielded<'b>,
 ) {
     let docs = RecordDocs::new(entry, session, arena);
-    let mut deserializer = serde_json::Deserializer::from_slice(line);
-    let child = ChildSeed(arena)
-        .deserialize(&mut deserializer)
-        .and_then(|child| deserializer.end().map(|()| child));
+    let child = std::str::from_utf8(line)
+        .map_err(serde_json::Error::custom)
+        .and_then(|json| {
+            let mut deserializer = serde_json::Deserializer::from_str(json);
+            let child = ChildSeed(arena).deserialize(&mut deserializer)?;
+            deserializer.end().map(|()| child)
+        });
     match child {
         Ok(Some(child)) => out.links.push(LinkRef {
             lsn: entry.lsn,
@@ -216,7 +219,10 @@ fn meta<'b>(
             child,
             parent: session,
         }),
-        Ok(None) => out.docs.extend(docs.whole(line)),
+        Ok(None) => match docs.whole(line) {
+            Ok(doc) => out.docs.extend(doc),
+            Err(_) => out.docs.push(docs.raw(line)),
+        },
         Err(_) => out.docs.push(docs.raw(line)),
     }
 }
@@ -398,15 +404,15 @@ impl<'b> RecordDocs<'b> {
 
     /// The `Other` doc of the strings of the JSON `line`, unless it has
     /// none or carries a denied key.
-    fn whole(&self, line: &'b [u8]) -> Option<DocRef<'b>> {
-        let json = std::str::from_utf8(line).ok()?;
+    fn whole(&self, line: &'b [u8]) -> serde_json::Result<Option<DocRef<'b>>> {
+        let json = std::str::from_utf8(line).map_err(serde_json::Error::custom)?;
         let mut buffer = BumpString::new_in(self.arena);
         let mut text = Text::new(&mut buffer);
-        text.walk(json, &[]).ok()?;
+        text.walk(json, &[])?;
         if text.denied {
-            return None;
+            return Ok(None);
         }
-        self.nonempty(0, Kind::Other, buffer.into_bump_str())
+        Ok(self.nonempty(0, Kind::Other, buffer.into_bump_str()))
     }
 
     /// Returns the strings of `values`, in order.
@@ -429,7 +435,8 @@ impl<'b> RecordDocs<'b> {
         if !is_object(line) {
             return Err(serde_json::Error::custom("not an object"));
         }
-        let record: Record<'b> = serde_json::from_slice(line)?;
+        let json = std::str::from_utf8(line).map_err(serde_json::Error::custom)?;
+        let record: Record<'b> = serde_json::from_str(json)?;
         let docs = Self {
             ts: Str::of(record.created_at)
                 .and_then(|at| timestamp(&at.0))
@@ -466,7 +473,7 @@ impl<'b> RecordDocs<'b> {
                     ..doc
                 }));
             }
-            _ => out.extend(self.whole(line)),
+            _ => out.extend(self.whole(line)?),
         }
         Ok(())
     }
