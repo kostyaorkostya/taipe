@@ -170,8 +170,7 @@ last checkpoint becomes the position.
   position as read, its lost entries included, the parsers' version, the
   line ceiling and the entries skipped, whose placeholder docs it holds,
   and building it again from LSN 0 with the same skips and lost entries
-  gives the same docs, but for stored times its log no longer holds (see
-  below).
+  gives the same docs, but for stored times its log no longer holds.
   Its dictionaries, and the totals they were trained at, depend on when
   it trained, and its skipped training depends on which training failed
   the indexer twice in a row ([Dictionaries](#dictionaries)).
@@ -182,7 +181,8 @@ last checkpoint becomes the position.
   - a rolled-back entry the collector sent again
     ([log.md](log.md#rolled-back-commits)), when the log holds it under
     the topic chain the index checkpointed by the time the index
-    recovers past its LSN; an index that rewinds past it first folds it
+    recovers past its LSN ([Header and recovery](#header-and-recovery));
+    an index that rewinds past it first folds it
     with its new stored time;
   - an entry of an unarchived log that took the place of a log whose
     index the indexer still held ([backup.md](backup.md#unarchiving)):
