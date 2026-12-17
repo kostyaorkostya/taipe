@@ -85,7 +85,7 @@ macro_rules! search_conformance {
             a_start_naming_no_session_the_index_holds_is_stale,
             a_session_without_a_row_stays_held_once_it_has_a_parent,
             a_session_without_a_row_is_offered_by_its_tree_s_newest_doc,
-            a_link_stated_after_a_page_s_position_does_not_change_a_rowless_parent_s_page,
+            a_link_stated_after_a_page_s_position_does_not_change_the_page_of_a_parent_without_a_row,
             a_link_stated_after_a_page_s_position_does_not_change_a_collapsed_page,
             a_collapsed_walk_ends_on_long_chains_and_cycles,
             a_claude_code_session_is_offered_by_the_doc_sessions_lists_it_by,
@@ -190,6 +190,12 @@ const MAX_LSN: u64 = 1_000;
 
 fn lsns(page: &Page) -> Vec<u64> {
     page.hits.iter().map(lsn_of).collect()
+}
+
+fn search_ok(index: &dyn Searchable, query: &Query) -> Page {
+    index
+        .search(query, &PlainSeal, &Interrupt::NEVER, &Counts::default())
+        .expect("search")
 }
 
 fn found(index: &dyn Searchable, query: &Query) -> Vec<u64> {
@@ -1030,7 +1036,7 @@ pub fn a_collapsed_search_lists_main_sessions(index: &mut dyn Searchable) {
 /// Loads an Antigravity-shaped tree: `r`, a parent no doc names, whose
 /// child `k` has docs, and `x`, a session of its own. The link is stated by
 /// an entry without docs.
-fn rowless_parent(index: &mut dyn Searchable) {
+fn a_parent_without_a_row(index: &mut dyn Searchable) {
     index.reset(HEADER).expect("reset");
     apply_links(
         index,
@@ -1043,21 +1049,15 @@ fn rowless_parent(index: &mut dyn Searchable) {
     );
 }
 
-fn search_ok(index: &dyn Searchable, query: &Query) -> Page {
-    index
-        .search(query, &PlainSeal, &Interrupt::NEVER, &Counts::default())
-        .expect("search")
-}
-
 /// A main session reached by a link alone has no row: a collapsed hit and
 /// `sessions` print its handle, and a start of it names its tree.
 pub fn a_main_session_without_a_row_names_its_tree(index: &mut dyn Searchable) {
-    rowless_parent(index);
-    let rowless = printed_among("r", &["k", "x", "r"]);
+    a_parent_without_a_row(index);
+    let printed_r = printed_among("r", &["k", "x", "r"]);
     assert_eq!(
         hits_with_handles(index, &collapsed(Order::Oldest, &[], 1)),
         [
-            (1, Some(rowless.clone())),
+            (1, Some(printed_r.clone())),
             (3, Some(printed_among("x", &["k", "x", "r"])))
         ]
     );
@@ -1067,10 +1067,10 @@ pub fn a_main_session_without_a_row_names_its_tree(index: &mut dyn Searchable) {
         printed,
         [
             Some(printed_among("x", &["k", "x", "r"])),
-            Some(rowless.clone())
+            Some(printed_r.clone())
         ]
     );
-    let start: HandlePrefix = rowless.0.parse().unwrap();
+    let start: HandlePrefix = printed_r.0.parse().unwrap();
     let session = Query {
         order: Order::Oldest,
         ..sessions_query(vec![start.clone()], vec![])
@@ -1105,7 +1105,7 @@ pub fn a_start_naming_no_session_the_index_holds_is_stale(index: &mut dyn Search
             "{start:?}: {refused:?}"
         );
     };
-    rowless_parent(index);
+    a_parent_without_a_row(index);
     apply_links(
         index,
         6,
@@ -1138,7 +1138,7 @@ pub fn a_start_naming_no_session_the_index_holds_is_stale(index: &mut dyn Search
 /// A parent no doc names stays held once a later link gives it a parent of
 /// its own, and that parent is held too.
 pub fn a_session_without_a_row_stays_held_once_it_has_a_parent(index: &mut dyn Searchable) {
-    rowless_parent(index);
+    a_parent_without_a_row(index);
     apply_links(index, 4, [], [link(4, "r", "g")]);
     for name in ["r", "g"] {
         assert_eq!(
@@ -1156,18 +1156,18 @@ pub fn a_session_without_a_row_stays_held_once_it_has_a_parent(index: &mut dyn S
     );
 }
 
-/// A parent no doc names, whose handle shares its first 8 hex places with
-/// that of a session with a row, prints one more than they share, and is
-/// offered for their start by the newest doc whose stored main session is
-/// in its tree.
+/// A parent no doc names, whose handle shares its first 8 hex digits with
+/// that of a session with a row, prints one digit more than they share,
+/// and is offered for their start by the newest doc whose stored main
+/// session is in its tree.
 pub fn a_session_without_a_row_is_offered_by_its_tree_s_newest_doc(index: &mut dyn Searchable) {
     let [first, second] = crate::index::conformance::CROWDED;
-    for (rowless, named) in [(first, second), (second, first)] {
-        crowded_with_a_rowless_parent(index, rowless, named);
+    for (unnamed, named) in [(first, second), (second, first)] {
+        crowded_with_a_parent_without_a_row(index, unnamed, named);
     }
 }
 
-fn crowded_with_a_rowless_parent(index: &mut dyn Searchable, rowless: &str, named: &str) {
+fn crowded_with_a_parent_without_a_row(index: &mut dyn Searchable, unnamed: &str, named: &str) {
     index.reset(HEADER).expect("reset");
     apply_links(
         index,
@@ -1179,17 +1179,17 @@ fn crowded_with_a_rowless_parent(index: &mut dyn Searchable, rowless: &str, name
             dated(5, Some(20), Some("i"), "under another main").of("i", Some("m")),
         ],
         [
-            link(4, "k", rowless),
-            link(4, "j", rowless),
-            link(5, "i", rowless),
+            link(4, "k", unnamed),
+            link(4, "j", unnamed),
+            link(5, "i", unnamed),
         ],
     );
-    let sessions = ["k", "j", named, "i", "m", rowless];
+    let sessions = ["k", "j", named, "i", "m", unnamed];
     let printed = |name: &str| printed_among(name, &sessions);
-    assert_eq!(printed(rowless).0.len(), 9);
+    assert_eq!(printed(unnamed).0.len(), 9);
     assert_eq!(
-        index.printed_session(handle(rowless)).unwrap(),
-        printed(rowless)
+        index.printed_session(handle(unnamed)).unwrap(),
+        printed(unnamed)
     );
     assert_eq!(
         index.printed_session(handle(named)).unwrap(),
@@ -1214,7 +1214,7 @@ fn crowded_with_a_rowless_parent(index: &mut dyn Searchable, rowless: &str, name
         })
         .collect();
     let mut expected = vec![
-        (printed(rowless), Some(Timestamp(9)), "newer child"),
+        (printed(unnamed), Some(Timestamp(9)), "newer child"),
         (printed(named), Some(Timestamp(7)), "named"),
     ];
     expected.sort_by(|a, b| a.0.0.cmp(&b.0.0));
@@ -1222,9 +1222,7 @@ fn crowded_with_a_rowless_parent(index: &mut dyn Searchable, rowless: &str, name
     assert!(!ambiguous.more);
 }
 
-/// A link stated after a page's position does not change a page of a
-/// parent no doc names.
-pub fn a_link_stated_after_a_page_s_position_does_not_change_a_rowless_parent_s_page(
+pub fn a_link_stated_after_a_page_s_position_does_not_change_the_page_of_a_parent_without_a_row(
     index: &mut dyn Searchable,
 ) {
     index.reset(HEADER).expect("reset");

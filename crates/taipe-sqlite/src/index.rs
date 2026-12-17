@@ -536,11 +536,11 @@ impl IndexDb {
             neighbours.extend(neighbour);
         }
         let past = [&handle[..], &[0]].concat();
-        let rowless = [
+        let without_a_row = [
             self.held_among(iter::empty(), &[], &handle, true, 1)?,
             self.held_among(iter::empty(), &past, &PAST_EVERY_HANDLE, false, 1)?,
         ];
-        neighbours.extend(rowless.concat().into_iter().map(|session| session.0));
+        neighbours.extend(without_a_row.concat().into_iter().map(|session| session.0));
         Ok(Printed::handle(&handle, neighbours))
     }
 
@@ -569,7 +569,7 @@ impl IndexDb {
     ) -> Result<Vec<SessionHandle>> {
         let mut stmt = self
             .conn
-            .prepare_cached(ROWLESS_PARENTS[usize::from(descending)])?;
+            .prepare_cached(PARENTS_WITHOUT_A_ROW[usize::from(descending)])?;
         let parents = stmt.query_map(named_params! { ":lo": lo, ":hi": hi }, |row| {
             row.get(0).map(SessionHandle)
         })?;
@@ -625,7 +625,7 @@ impl IndexDb {
     /// session is in that tree.
     fn tree_holds_a_main(&self, session: SessionHandle) -> Result<bool> {
         for member in SessionTree::of(self, session, Lsn::MAX)?.sessions() {
-            let mut stmt = self.conn.prepare_cached(MAIN_OF_A_DOC)?;
+            let mut stmt = self.conn.prepare_cached(IS_A_STORED_MAIN)?;
             if stmt.exists(named_params! { ":session": member.0 })? {
                 return Ok(true);
             }
@@ -1192,12 +1192,12 @@ const NEWEST_OF_MAIN: &str = concat!(
 );
 
 /// Whether a doc's stored main session is `:session`.
-const MAIN_OF_A_DOC: &str = "SELECT 1 FROM docs
+const IS_A_STORED_MAIN: &str = "SELECT 1 FROM docs
      WHERE main = (SELECT id FROM sessions WHERE handle = :session)";
 
-/// The sessions that parent links name as parent and no row holds, with
+/// The sessions that parent links name as parent that have no row, with
 /// handles in `[:lo, :hi)`: in handle order, then in reverse.
-const ROWLESS_PARENTS: [&str; 2] = [
+const PARENTS_WITHOUT_A_ROW: [&str; 2] = [
     "SELECT DISTINCT parent FROM links
      WHERE parent >= :lo AND parent < :hi
        AND NOT EXISTS (SELECT 1 FROM sessions WHERE handle = links.parent)
@@ -1898,8 +1898,8 @@ mod tests {
     use taipe_core::log::conformance::{push, stream};
 
     use super::{
-        CHILDREN, DROP_SESSION, ENTRIES_STARTING, FIRST_CALL, IndexDb, KEY_BYTES, LINK, LINKS_AT,
-        MAIN_OF_A_DOC, NEWEST_OF, NEWEST_OF_MAIN, PRINTED_ENTRY, ROWLESS_PARENTS,
+        CHILDREN, DROP_SESSION, ENTRIES_STARTING, FIRST_CALL, IS_A_STORED_MAIN, IndexDb, KEY_BYTES,
+        LINK, LINKS_AT, NEWEST_OF, NEWEST_OF_MAIN, PARENTS_WITHOUT_A_ROW, PRINTED_ENTRY,
         SESSION_NEIGHBOURS, SESSION_ROW, SESSIONS_STARTING, SqliteIndex, SqliteIndexReader,
         UNNAMED_SESSIONS,
     };
@@ -2093,21 +2093,21 @@ mod tests {
             ),
             (SESSION_ROW, &["sqlite_autoindex_sessions_1 (handle=?)"]),
             (
-                ROWLESS_PARENTS[0],
+                PARENTS_WITHOUT_A_ROW[0],
                 &[
                     "links_parents (parent>? AND parent<?)",
                     "sqlite_autoindex_sessions_1 (handle=?)",
                 ],
             ),
             (
-                ROWLESS_PARENTS[1],
+                PARENTS_WITHOUT_A_ROW[1],
                 &[
                     "links_parents (parent>? AND parent<?)",
                     "sqlite_autoindex_sessions_1 (handle=?)",
                 ],
             ),
             (
-                MAIN_OF_A_DOC,
+                IS_A_STORED_MAIN,
                 &[
                     "docs_mains (main=?)",
                     "sqlite_autoindex_sessions_1 (handle=?)",
