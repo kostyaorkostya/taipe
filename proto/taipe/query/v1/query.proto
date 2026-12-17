@@ -364,14 +364,19 @@ message Input {
   uint32 index = 2;
 }
 
-// A session or an entry an ambiguous input could name: a session by the
-// newest doc whose session or stored main session it is, an entry by its
-// first doc.
+// A session or an entry an ambiguous input could name: a session by a doc,
+// or by its handle alone, as docs/spec/search.md "Sessions" states; an
+// entry by its first doc.
 message Candidate {
   // The session's handle or the entry's reference as the server prints it,
   // to send in place of the input.
   string handle = 1;
+  // Unset for a doc without a time and for a session offered by its handle
+  // alone.
   optional int64 ts_ms = 2;
+  // The doc's kind. `KIND_UNSPECIFIED` only for a session offered by its
+  // handle alone, with `ts_ms` unset, `text` empty and `len` 0; refused on
+  // any other candidate.
   Kind kind = 3;
   // The start of the doc's text, at most 240 bytes, cut at a character
   // boundary.
