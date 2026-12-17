@@ -21,7 +21,7 @@ use crate::index::conformance::{
     harness, letters, link, output,
 };
 use crate::index::{
-    Checkpoint, DocId, EntryResolution, HandlePrefix, Header, IndexWrite, Kind, Printed,
+    Checkpoint, DocId, EntryResolution, HandlePrefix, Header, IndexWrite, Kind, Parsers, Printed,
     SessionHandle, Timestamp,
 };
 use crate::log::{Digest, Lsn, TopicId};
@@ -345,6 +345,27 @@ pub fn malformed_queries_are_refused(index: &mut dyn Searchable) {
             ..
         }
     ));
+    let tools = |len: usize| Query {
+        filter: Filter {
+            tools: vec!["t".repeat(len)],
+            ..Filter::default()
+        },
+        ..Query::default()
+    };
+    let max = Parsers::MAX_TOOL_AND_CALL_BYTES;
+    assert!(matches!(
+        refused(&tools(max + 1)),
+        SearchError::TooLong { list: "tools", len, max: refused_over }
+            if len == max + 1 && refused_over == max
+    ));
+    index
+        .search(
+            &tools(max),
+            &PlainSeal,
+            &Interrupt::NEVER,
+            &Counts::default(),
+        )
+        .expect("a tool as long as a parser keeps one");
 }
 
 pub fn excluded_terms_reject(index: &mut dyn Searchable) {
