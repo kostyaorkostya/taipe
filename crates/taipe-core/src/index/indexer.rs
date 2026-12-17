@@ -200,10 +200,11 @@ mod tests {
     use super::*;
     use crate::index::conformance::Words;
     use crate::index::{
-        Doc, DocId, IndexRead, Kind, Link, MAX_ID_BYTES, MemoryIndex, SessionHandle, Skips,
+        Doc, DocId, DocRef, IndexRead, KeyRef, Kind, Link, MAX_ID_BYTES, MemoryIndex, Parser,
+        SessionHandle, Skips, Timestamp,
     };
-    use crate::log::conformance::{losing, push, stream};
-    use crate::log::{Harness, MemoryLog, TopicId, TrainError, Trainable, Trained};
+    use crate::log::conformance::{losing, push, push_at, stream};
+    use crate::log::{Entry, Harness, Kept, MemoryLog, TopicId, TrainError, Trainable, Trained};
 
     const TOPIC: TopicId = TopicId([1; 16]);
 
@@ -443,6 +444,75 @@ mod tests {
         );
         run(&indexer, &rolled_back, &mut index);
         assert_eq!(docs(&index), docs(&built(&indexer, &rolled_back)));
+    }
+
+    /// Makes one doc of each line, dated by its entry's stored time.
+    struct Dated;
+
+    impl Parser for Dated {
+        fn parse<'b>(&self, entry: &'b Entry, _: &'b Bump, out: &mut Yielded<'b>) {
+            let Kept::Whole(bytes) = &entry.kept else {
+                panic!("test lines are whole");
+            };
+            out.docs.push(DocRef {
+                id: DocId {
+                    lsn: entry.lsn,
+                    n: 0,
+                },
+                key: KeyRef::Line {
+                    stream: &entry.stream,
+                    digest: entry.digest,
+                },
+                ts: Some(entry.stored),
+                harness: &entry.harness,
+                session: None,
+                main: None,
+                kind: Kind::Other,
+                tool: None,
+                call: None,
+                text: std::str::from_utf8(bytes).unwrap().trim_end(),
+                truncated: false,
+            });
+        }
+    }
+
+    #[test]
+    fn rewinds_past_entries_stored_again_at_a_later_time() {
+        let indexer = Indexer::new(
+            Parsers::new(1, 1 << 20).with("dated".into(), Box::new(Dated)),
+            ReadLimit::entries(2),
+        );
+        let stored_again_from = |n: usize| {
+            let mut log = MemoryLog::new(TOPIC);
+            for (i, line) in LINES.iter().enumerate() {
+                let at = Timestamp(if i < n { 10 } else { 20 });
+                push_at(
+                    &mut log,
+                    &stream(1, "a"),
+                    "dated",
+                    &[format!("{line}\n")],
+                    at,
+                );
+            }
+            log
+        };
+        let mut index = built(&indexer, &stored_again_from(LINES.len()));
+        let stored_again = stored_again_from(3);
+
+        assert_eq!(
+            indexer.recover(&stored_again, &mut index).unwrap(),
+            Recovery::Rewound {
+                from: Lsn(5),
+                to: Lsn(3)
+            }
+        );
+        run(&indexer, &stored_again, &mut index);
+        let rebuilt = docs(&built(&indexer, &stored_again));
+        assert_eq!(docs(&index), rebuilt);
+        assert_eq!(
+            rebuilt.iter().map(|doc| doc.ts).collect::<Vec<_>>(),
+            [10, 10, 10, 20, 20].map(|at| Some(Timestamp(at)))
+        );
     }
 
     #[test]
