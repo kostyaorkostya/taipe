@@ -67,8 +67,10 @@ A doc is one part of a conversation, parsed from one entry. `Doc` in
   128 bytes (`Parsers::MAX_TOOL_ID_BYTES`) are cut at a character
   boundary, for every harness alike, so that a doc's ids, and the tool an
   answer carries, stay small whatever a record claims. Two distinct
-  session ids of at most 1024 bytes under one harness are therefore two
-  sessions. Handles are derived from the ids as cut.
+  session ids of at most 1024 bytes that parsers give under one harness
+  are therefore two sessions; a parser that composes an id from the
+  agent's ids, as for a Claude Code subagent, gives the composed id.
+  Handles are derived from the ids as cut.
 
 ### Session handles
 
@@ -442,6 +444,11 @@ Anthropic Messages API (https://platform.claude.com/docs/en/api/messages):
 - Every record with both `sessionId` and `agentId`, whether it yields
   docs or not, states the parent link from `<sessionId>/<agentId>` to
   `sessionId`. A line that does not parse, and a stub, state none.
+- `<sessionId>/<agentId>` is cut as a whole, as any session id is
+  ([Docs](#docs)). The subagents of a `sessionId` of at least 1023 - p
+  bytes, where p is the length in bytes of their agent ids' common
+  prefix, share one session, and at 1024 bytes or more their link is a
+  self link and is not stored.
 - Of records without a `message`: `ai-title`, `summary` and `attachment`
   are each one `Other` doc of the record's strings outside the wrapper
   keys (`WRAPPER`), and `system` is one `Other` doc of its `content`. The
