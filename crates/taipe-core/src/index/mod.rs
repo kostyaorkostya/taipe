@@ -228,14 +228,7 @@ fn held_sessions<I: IndexRead + ?Sized>(
         .filter_map(|doc| doc.main)
         .collect();
     for main in mains {
-        let mut session = main;
-        for _ in 0..SessionTree::MAX_LINKS {
-            let Some(link) = index.link(session)? else {
-                break;
-            };
-            session = link.parent;
-            held.insert(session);
-        }
+        held.extend(SessionTree::walk_up(index, main, Lsn::MAX)?);
     }
     Ok(held)
 }

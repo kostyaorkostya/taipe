@@ -72,14 +72,36 @@ impl SessionTree {
         stored: SessionHandle,
         upto: Lsn,
     ) -> Result<SessionHandle, StorageError> {
+        Ok(Self::walk_up(index, stored, upto)?
+            .last()
+            .copied()
+            .unwrap_or(stored))
+    }
+
+    /// Returns the sessions reached from `stored` by following parent links
+    /// up to `upto`, in the order reached, up to a session without one, or
+    /// [`SessionTree::MAX_LINKS`] of them.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error `index` does.
+    pub fn walk_up<I: IndexRead + ?Sized>(
+        index: &I,
+        stored: SessionHandle,
+        upto: Lsn,
+    ) -> Result<Vec<SessionHandle>, StorageError> {
+        let mut reached = Vec::new();
         let mut session = stored;
         for _ in 0..Self::MAX_LINKS {
             match index.link(session)? {
-                Some(link) if link.lsn <= upto => session = link.parent,
+                Some(link) if link.lsn <= upto => {
+                    session = link.parent;
+                    reached.push(session);
+                }
                 _ => break,
             }
         }
-        Ok(session)
+        Ok(reached)
     }
 
     #[must_use]
