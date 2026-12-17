@@ -314,7 +314,7 @@ const NARROW: Batching = Batching {
     in_flight_bytes: 8 * KIB,
 };
 
-/// How many entries a section's first call holds in [`filled`].
+/// How many entries each full call of [`NARROW`] holds of [`entry_len`] bytes.
 const FIRST_CALL_ENTRIES: usize = 11;
 
 /// Returns the length of a line whose section's first call of
@@ -329,7 +329,7 @@ fn entry_len() -> usize {
         batch_bytes: 1 << 30,
         in_flight_bytes: 1 << 30,
     };
-    let now = SystemClock.now();
+    let now = Instant::from_nanos(0);
     let mut run = Run::new(unbounded, records, section, now);
     run.step(now);
     let call = InFlight::encoded_len(&run.channel.calls[0]);
@@ -624,7 +624,7 @@ fn a_training_ready_after_a_held_batch_waits_behind_it() {
 fn a_training_ready_before_a_batch_goes_first() {
     let now = SystemClock.now();
     let (mut in_flight, mut channel, mut storing, mut records) =
-        other_then_topic(now, 4 * per_call() + 1, 300);
+        other_then_topic(now, 4 * per_call() + 1, entry_len());
     let sent = channel.calls.len();
     channel.answer(stored(300 * KIB, Some(Ended::InPlace)));
     in_flight.take(&mut channel, now);
@@ -994,7 +994,7 @@ fn a_stop_while_a_store_ends_answers_it_unavailable_at_the_hang_ups_end() {
 fn a_stop_while_a_store_takes_or_waits_for_room_answers_it_unavailable_at_once() {
     for waiting in [false, true] {
         let now = SystemClock.now();
-        let mut served = Served::new(NARROW, 4 * per_call() + 1, 300, now);
+        let mut served = Served::new(NARROW, 4 * per_call() + 1, entry_len(), now);
         let records = if waiting { served.records.len() } else { 2 };
         served.send_store(records);
         served.step(now);
@@ -1032,7 +1032,7 @@ fn a_connection_idle_between_requests_or_within_a_store_ends_30_s_after_it_was_l
 #[test]
 fn a_wait_for_room_does_not_count_as_the_admin_cli_idling() {
     let now = SystemClock.now();
-    let mut served = Served::new(NARROW, 4 * per_call() + 1, 300, now);
+    let mut served = Served::new(NARROW, 4 * per_call() + 1, entry_len(), now);
     served.send_store(3 * per_call() + 1);
     assert!(matches!(served.step(now), Next::Wait { cli: false, .. }));
     let freed = now + Duration::from_secs(25);
@@ -1050,7 +1050,7 @@ fn a_wait_for_room_does_not_count_as_the_admin_cli_idling() {
 #[test]
 fn an_answer_to_an_ended_requests_call_reaches_no_later_request() {
     let now = SystemClock.now();
-    let mut served = Served::new(NARROW, 4 * per_call() + 1, 300, now);
+    let mut served = Served::new(NARROW, 4 * per_call() + 1, entry_len(), now);
     let records = served.records.len();
     served.send_store(records);
     served.step(now);
@@ -1108,7 +1108,7 @@ fn a_finish_asked_before_a_stop_is_relayed_once_the_worker_answers() {
 #[test]
 fn a_connection_cut_short_in_a_store_ends_and_drops_its_waiting_calls() {
     let now = SystemClock.now();
-    let mut served = Served::new(NARROW, 4 * per_call() + 1, 300, now);
+    let mut served = Served::new(NARROW, 4 * per_call() + 1, entry_len(), now);
     served.send_store(per_call() * 3 + 1);
     served.step(now);
     assert_eq!(served.in_flight.unanswered(), 2);
@@ -1279,7 +1279,7 @@ impl Served {
 #[test]
 fn a_hold_that_fails_at_its_bound_drains_the_section_and_answers_unavailable() {
     let now = SystemClock.now();
-    let mut served = Served::new(NARROW, 4 * per_call() + 1, 300, now);
+    let mut served = Served::new(NARROW, 4 * per_call() + 1, entry_len(), now);
     served.send_store(3 * per_call() + 1);
     assert!(matches!(served.step(now), Next::Wait { cli: false, .. }));
     let failed = now + TIMEOUT;
@@ -1325,7 +1325,7 @@ fn each_wait_for_room_in_a_row_gets_its_own_bound() {
 #[test]
 fn a_stop_after_the_section_end_with_the_last_call_waiting_for_room_answers_at_once() {
     let now = SystemClock.now();
-    let mut served = Served::new(NARROW, 4 * per_call() + 1, 300, now);
+    let mut served = Served::new(NARROW, 4 * per_call() + 1, entry_len(), now);
     let records = served.records.len();
     served.send_store(records);
     served.step(now);
@@ -1389,7 +1389,7 @@ fn a_stop_while_a_finish_waits_for_room_answers_it_at_once() {
     let now = SystemClock.now();
     let mut served = Served::new(NARROW, 3, 100, now);
     served.restoring();
-    let _other = served.other_store(3 * per_call() + 1, 300, now);
+    let _other = served.other_store(3 * per_call() + 1, entry_len(), now);
     served.send_finish();
     served.step(now);
     assert!(
@@ -1562,7 +1562,7 @@ fn the_bound_reports_that_the_ingest_worker_did_not_answer_in_time() {
 #[test]
 fn an_admin_cli_found_with_nothing_more_to_send_bounds_the_store_from_its_section_end() {
     let now = SystemClock.now();
-    let mut served = Served::new(NARROW, 4 * per_call() + 1, 300, now);
+    let mut served = Served::new(NARROW, 4 * per_call() + 1, entry_len(), now);
     served.send_store(3 * per_call() + 1);
     served.step(now);
     let freed = now + Duration::from_secs(20);
@@ -1910,7 +1910,7 @@ fn a_store_failed_past_its_end_is_not_stopped_at_once_for_a_training_not_yet_sen
     for record in records {
         first.record(record, &mut in_flight, now);
     }
-    let (records, section) = section(TOPIC, per_call() + 1, 300);
+    let (records, section) = section(TOPIC, per_call() + 1, entry_len());
     let id = in_flight.request_id();
     let mut storing = Storing::new(id, OPERATION, section, Ok(()), NARROW.batch_bytes, TIMEOUT);
     for record in records {
@@ -2198,7 +2198,7 @@ fn a_read_the_role_refuses_is_answered_and_the_next_request_is_taken() {
 #[test]
 fn a_store_whose_first_entry_no_log_would_store_hands_over_no_call() {
     let now = SystemClock.now();
-    let (mut records, section) = section(TOPIC, 4 * per_call() + 1, 300);
+    let (mut records, section) = section(TOPIC, 4 * per_call() + 1, entry_len());
     records[0] = changed(&records[0], |entry| entry.generation = 7);
     let mut run = Run::new(NARROW, records, section, now);
     run.step(now);
