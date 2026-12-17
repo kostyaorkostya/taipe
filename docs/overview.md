@@ -192,11 +192,11 @@ Backups and archives:
 Index and search:
 
 - The index's docs are a function of the log up to its position, the
-  parsers' version, the line ceiling and the entries skipped, but for the
-  stored times of rolled-back entries sent again, which an index that
-  folded the first copy keeps until it is built again, and are the same
-  however its entries were batched; its dictionaries depend on when it
-  trained ([spec/index.md](spec/index.md),
+  parsers' version, the line ceiling and the entries skipped, but for
+  stored times the index folded and its log no longer holds, which it
+  keeps until it is built again, and are the same however its entries
+  were batched; its dictionaries depend on when it trained
+  ([spec/index.md](spec/index.md#the-fold),
   [ADR 0007](decisions/0007-index-is-a-deterministic-fold-in-its-own-database.md)).
 - Every entry yields at least one doc or is left out by a rule, so an
   entry that does not parse is still searchable

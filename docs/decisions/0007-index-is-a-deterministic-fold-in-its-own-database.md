@@ -90,10 +90,11 @@ its own
 ## Update, 2026-12-17
 
 An index's docs are a function of the log up to its position but for
-the stored times of entries a power loss rolled back and the collector
-sent again: no chain covers the stored time
-([ADR 0003](0003-rolled-back-commits-and-the-topic-chain.md#update-2026-12-17)),
-so an index that folded the first copy does not rewind, and a doc it
-dated by the stored time keeps the first copy's where a rebuild from LSN
-0 dates it by the new one. The index and a rebuild can differ so until
-the index is built again. That is accepted.
+stored times: no chain covers the stored time
+([ADR 0043](0043-the-append-time-is-kept-with-the-head-and-out-of-backups.md#update-2026-12-17)),
+so an index can keep a stored time its log no longer holds for an entry,
+after a rolled-back entry is sent again or an unarchived log takes the
+place of one whose index survives, and date docs by it where a rebuild
+from LSN 0 dates them by the log's. The index and a rebuild can differ
+so until the index is built again
+([spec/index.md](../spec/index.md#the-fold)). That is accepted.

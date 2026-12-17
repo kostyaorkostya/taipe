@@ -82,8 +82,8 @@ would rewind an index and an unarchive would refuse an archive file with
 changed stored times; both consequences are accepted instead.
 
 - An entry that a power loss rolled back, and the collector sent again,
-  is stored with another stored time under the same topic chain, and an
-  index that folded the first copy keeps the first copy's stored time
+  can be stored with another stored time under the topic chain it had,
+  and an index that folded the first copy may then keep its stored time
   until it is built again
   ([ADR 0007](0007-index-is-a-deterministic-fold-in-its-own-database.md#update-2026-12-17)).
 - A restore or an unarchive stores the stored times its file holds
