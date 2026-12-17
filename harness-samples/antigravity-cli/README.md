@@ -49,7 +49,10 @@ number of function responses so far.
 - `logs/transcript_full.jsonl`, the transcript;
 - `steps/<n>/output.txt`, a tool's whole output;
 - `subagents/<child>.json`, in the parent's directory;
-- `messages/*.json` and `tasks/task-<n>.log`.
+- `messages/*.json` and `tasks/task-<n>.log`, which the root in
+  [docs/harnesses/antigravity-cli.md](../../docs/harnesses/antigravity-cli.md)
+  does not collect. The parser's test folds only the files that root
+  collects, and compares the docs and links with `docs.txt`.
 
 Left out: `logs/transcript.jsonl`, a shorter rendering of the transcript,
 and `logs/chunks/`, the same bytes again.

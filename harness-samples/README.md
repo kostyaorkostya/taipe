@@ -16,7 +16,8 @@ harness has a parser.
 | `opencode/` | OpenCode | 2.5.1 | SQLite, committed as a dump |
 
 A directory is named after the product. The name a collector's root gives
-a harness is settled when the harness gets a parser.
+a harness is settled when the harness gets a parser: `antigravity-cli` for
+Antigravity CLI.
 
 ## What a directory holds
 
@@ -32,6 +33,10 @@ a harness is settled when the harness gets a parser.
 - `dump/` and `export/`, for a harness that keeps sessions in SQLite: a
   text dump of the session tables and the harness's own export. The
   database file is not committed.
+- `docs.txt`, for a harness with a parser: the docs and parent links its
+  test expects from folding the files of `root/` that the harness's root
+  collects, one line each in fold order. The test rewrites it when
+  `TAIPE_BLESS` is set.
 
 ## Scenarios
 
