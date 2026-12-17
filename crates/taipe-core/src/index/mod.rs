@@ -858,7 +858,7 @@ pub struct Yielded<'b> {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct SessionRow {
     pub harness: Harness,
-    /// The id the agent gave the session.
+    /// The session's id as its parser gave it, cut to [`MAX_ID_BYTES`].
     pub session: String,
 }
 
@@ -880,7 +880,7 @@ pub trait Parser: Send + Sync {
     /// `path` is, from the path alone, or `None` if such an entry yields no
     /// doc.
     fn path_gives<'b>(&self, _path: &'b [u8]) -> Option<PathGives<'b>> {
-        Some(PathGives::NEITHER)
+        Some(PathGives::NOTHING)
     }
 }
 
@@ -895,7 +895,7 @@ pub struct PathGives<'b> {
 
 impl PathGives<'_> {
     /// What a path that gives no kind, session or call gives.
-    pub const NEITHER: Self = Self {
+    pub const NOTHING: Self = Self {
         kind: Kind::Other,
         session: None,
         call: None,
@@ -1031,7 +1031,7 @@ mod tests {
                     entry,
                     prefix,
                     suffix,
-                    PathGives::NEITHER,
+                    PathGives::NOTHING,
                     arena,
                 )),
                 Kept::Lost { .. } => None,

@@ -90,7 +90,7 @@ impl<'b> File<'b> {
 
     fn gives(self) -> Option<PathGives<'b>> {
         match self {
-            Self::Transcript | Self::Unknown => Some(PathGives::NEITHER),
+            Self::Transcript | Self::Unknown => Some(PathGives::NOTHING),
             Self::ToolOutput { session } => Some(PathGives {
                 kind: Kind::ToolOutput,
                 session: Some(session),

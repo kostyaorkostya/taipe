@@ -96,7 +96,7 @@ impl<'b> File<'b> {
                 session: Some(session),
                 call: Some(step),
             },
-            Self::Unknown => PathGives::NEITHER,
+            Self::Unknown => PathGives::NOTHING,
         }
     }
 }

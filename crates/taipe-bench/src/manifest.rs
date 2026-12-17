@@ -64,8 +64,6 @@ impl Manifest {
     /// The root under a synthetic corpus's directory.
     pub const SYNTHETIC_ROOT: &str = "projects";
 
-    /// The `harness` of the root docs/harnesses/claude-code.md gives.
-    const HARNESS: &str = "claude-code-cli";
     /// The `transcripts` of the root docs/harnesses/claude-code.md gives.
     const TRANSCRIPTS: &[&str] = &["**/*.jsonl"];
     /// The `write_once` of the root docs/harnesses/claude-code.md gives.
@@ -133,7 +131,7 @@ impl Manifest {
         found.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
         let mut manifest = Self {
             root,
-            harness: Self::HARNESS,
+            harness: taipe_parsers::CLAUDE_CODE,
             transcripts: Self::TRANSCRIPTS,
             write_once: Self::WRITE_ONCE,
             origin,
