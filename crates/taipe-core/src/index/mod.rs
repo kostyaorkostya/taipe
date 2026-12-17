@@ -964,8 +964,9 @@ impl Parsers {
     pub const MAX_TOOL_AND_CALL_BYTES: usize = 128;
 
     /// `version` and `line_ceiling` go into the index's [`Header`]; changing
-    /// either rebuilds every index. Bump `version` whenever any parser's
-    /// output changes. No doc's text is longer than `line_ceiling`.
+    /// either rebuilds every index. Bump `version` with any change to what
+    /// indexing makes of an entry. No doc's text is longer than
+    /// `line_ceiling`.
     ///
     /// # Panics
     ///
