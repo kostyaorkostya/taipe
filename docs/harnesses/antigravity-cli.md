@@ -33,7 +33,8 @@ harness's own keys in
     `workspaceUris`. `state` changes, so the file is rewritten.
   - `messages/<id>.json`, a message to the conversation, with `sender`,
     `recipient` and, unless the harness itself sent it,
-    `rootConversationId`.
+    `rootConversationId`; and `messages/read.json`, a map of message ids
+    to `true`.
 - Files are 0644 and directories 0755.
 - The harness has no option for its data directory.
 
@@ -60,12 +61,14 @@ copy of a long output.
 
 ## Records
 
+- The harness's records are the rows of its transcript, one per line.
 - A row has `step_index`, `source`, `type`, `status` and `created_at`, an
   RFC 3339 time to the second, and by type `content`, `thinking`,
   `tool_calls: [{name, args}]`, `model`, token counts, `exit_code` and
   `error`.
-- No row holds a conversation id, a record id or a call id. A call id the
-  model supplied was dropped.
+- No row holds a conversation id, a record id or a call id as a key;
+  conversation ids appear only in prose and in tool arguments. A call id
+  the model supplied was dropped.
 - Rows seen, as `source` / `type`:
   - `USER_EXPLICIT` / `USER_INPUT`: the prompt, wrapped in
     `<USER_REQUEST>`, with metadata blocks after it.
@@ -78,9 +81,12 @@ copy of a long output.
     written again; its `output.txt` holds the finished output, so it is
     written after the row.
   - `SYSTEM` / `SYSTEM_MESSAGE`: a message from another agent, with
-    `sender=<conversation>` in its prose, or a background task's result.
+    `sender=<conversation>` in its prose, a background task's result, or
+    a notice from the harness itself, with `sender=system`.
 - A subagent is a conversation of its own under `brain/`. Its transcript
-  names its parent only in the prose of its step 0. The parent's result
+  names its parent in the prose of its step 0, and as the `Recipient` of
+  a `send_message` call to it and in that call's result; no key names it
+  as the parent. The parent's result
   row for `invoke_subagent` holds the child's `conversationId` in its
   prose, and `spawnStepIndex` in the child's metadata file is the step of
   that row.
@@ -88,30 +94,27 @@ copy of a long output.
   `step_index`; a fork's transcript holds only the steps after the fork;
   `/compact` appends a `CHECKPOINT` row. These exist only in the
   interactive UI.
-- 1.3.x described the transcript's keys in its system prompt; 1.5.31 no
-  longer does. The logs hold no system prompt.
+- Not exercised: 1.3.x, which was not run here, is reported to have
+  described the transcript's keys in its system prompt. 1.5.31 does not,
+  and its logs hold no system prompt.
 
 ## What the parser reads
 
-`AntigravityCli` in `crates/taipe-parsers/src/antigravity_cli.rs`:
+`AntigravityCli` in `crates/taipe-parsers/src/antigravity_cli.rs`, by the
+rules of [spec/index.md](../spec/index.md#antigravity-cli):
 
 - From an entry's stream path: whether it is a transcript's row, a tool
   output file or a subagent's metadata file, the session, which is the
   conversation's directory, and a tool output file's step. Text in both a
   tool output file and its result row is found twice.
-- From a row: `step_index`, `source`, `type` and `created_at`; `content`
-  of a prompt, a system message and a planner row; `thinking` and
-  `tool_calls` (`name`, `args`) of a planner row; `content` and `error`
-  of a result row. A row of another `source` and `type`, such as the
-  third party's `CHECKPOINT`, is indexed whole.
-- From a subagent's metadata file: `conversationId`, as the child of the
-  parent link to the conversation whose directory holds the file.
-- A tool's output finds its call by position: the call of a result row
-  is its step, and that of a planner row's call its step + 1 + its index.
+- From a row: `step_index`, `source`, `type` and `created_at`; `content`,
+  `thinking`, `tool_calls` (`name`, `args`) and `error`, by the row's
+  `source` and `type`. A row of another `source` and `type`, such as the
+  third party's `CHECKPOINT`, is read for its strings.
+- From a subagent's metadata file: `conversationId`.
+- A tool's output finds its call by position, by the step pairing above.
   The pairing is observed, not documented. If it breaks, an output shows
-  no tool or the wrong one, and its text stays searchable. A reused
-  `step_index`, as the third party reports of `/rewind`, would show the
-  tool of the first call at that position.
+  no tool or the wrong one, and its text stays searchable.
 - Of the rows it lists, never `status`, `model`, token counts or
   `exit_code`. The root above collects neither the `tasks/` logs nor the
   `messages/` files.
