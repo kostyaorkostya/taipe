@@ -400,29 +400,29 @@ mod tests {
     #[test]
     fn ids_are_cut_at_a_character_boundary() {
         let long = |max: usize| format!("{}é{}", "a".repeat(max - 1), "b".repeat(10));
-        let (session, tool) = (
+        let (long_session, long_tool) = (
             long(Parsers::MAX_SESSION_ID_BYTES),
             long(Parsers::MAX_TOOL_AND_CALL_BYTES),
         );
-        let line = format!("k1@{session} call {tool} {tool} text");
-        let parent = "p".repeat(Parsers::MAX_SESSION_ID_BYTES + 10);
-        let links = format!("link {session}>{parent}");
+        let line = format!("k1@{long_session} call {long_tool} {long_tool} text");
+        let long_parent = "p".repeat(Parsers::MAX_SESSION_ID_BYTES + 10);
+        let links = format!("link {long_session}>{long_parent}");
         let index = built(&indexer(1, 1), &log_of(&[&line, &links]));
         let [doc] = &docs(&index)[..] else {
             panic!("one doc");
         };
         let cut = |max: usize| "a".repeat(max - 1);
-        let tool = cut(Parsers::MAX_TOOL_AND_CALL_BYTES);
-        assert_eq!(doc.call.as_deref(), Some(tool.as_str()));
-        assert_eq!(doc.tool.as_deref(), Some(tool.as_str()));
+        let cut_tool = cut(Parsers::MAX_TOOL_AND_CALL_BYTES);
+        assert_eq!(doc.call.as_deref(), Some(cut_tool.as_str()));
+        assert_eq!(doc.tool.as_deref(), Some(cut_tool.as_str()));
         let handle = |id: &str| SessionHandle::derive(TOPIC, &words(), id);
-        let session = handle(&cut(Parsers::MAX_SESSION_ID_BYTES));
-        assert_eq!(doc.session, Some(session));
+        let cut_session = handle(&cut(Parsers::MAX_SESSION_ID_BYTES));
+        assert_eq!(doc.session, Some(cut_session));
         assert_eq!(
-            index.link(session).unwrap(),
+            index.link(cut_session).unwrap(),
             Some(Link {
-                child: session,
-                parent: handle(&parent[..Parsers::MAX_SESSION_ID_BYTES]),
+                child: cut_session,
+                parent: handle(&long_parent[..Parsers::MAX_SESSION_ID_BYTES]),
                 lsn: Lsn(2),
             })
         );

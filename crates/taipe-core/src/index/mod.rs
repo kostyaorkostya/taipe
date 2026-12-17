@@ -914,8 +914,8 @@ impl Parsers {
     /// cut at a character boundary.
     pub const MAX_SESSION_ID_BYTES: usize = 1024;
 
-    /// Longest tool's name or call id that a parser gives, in bytes; longer
-    /// ones are cut at a character boundary.
+    /// Longest name of a tool, or call id, that a parser gives, in bytes;
+    /// longer ones are cut at a character boundary.
     pub const MAX_TOOL_AND_CALL_BYTES: usize = 128;
 
     /// `version` and `line_ceiling` go into the index's [`Header`]; changing
@@ -976,21 +976,21 @@ impl Parsers {
                 parser.parse(entry, arena, out);
             }
             let cut = |max: usize| move |id: &mut &'b str| *id = &id[..id.floor_char_boundary(max)];
-            let session = cut(Self::MAX_SESSION_ID_BYTES);
-            let tool = cut(Self::MAX_TOOL_AND_CALL_BYTES);
+            let cut_session_id = cut(Self::MAX_SESSION_ID_BYTES);
+            let cut_tool_or_call = cut(Self::MAX_TOOL_AND_CALL_BYTES);
             for doc in &mut out.docs[docs..] {
                 [&mut doc.session, &mut doc.main]
                     .into_iter()
                     .flatten()
-                    .for_each(session);
+                    .for_each(cut_session_id);
                 [&mut doc.tool, &mut doc.call]
                     .into_iter()
                     .flatten()
-                    .for_each(tool);
+                    .for_each(cut_tool_or_call);
             }
             for link in &mut out.links[links..] {
-                session(&mut link.child);
-                session(&mut link.parent);
+                cut_session_id(&mut link.child);
+                cut_session_id(&mut link.parent);
             }
         }
     }
