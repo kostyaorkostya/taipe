@@ -27,8 +27,8 @@ and taipe keeps working across releases without changes of its own.
 - A duplicate of a key the parser reads a record or a part into makes
   that record or part unparsable here even if the agent read it: the
   record is indexed as its raw text, the part as an `Other` doc of its
-  strings. Other repeated keys are not checked
-  ([spec/index.md](../spec/index.md#untrusted-input)).
+  strings. Other repeated keys are not checked, but as
+  [spec/index.md](../spec/index.md#untrusted-input) states.
 - A parser makes no security decision. The worst a hostile record can do
   is to be classified wrongly, or to crash or stall the indexer
   ([ADR 0025](0025-parser-crashes-are-handled-by-the-watchdog.md)).

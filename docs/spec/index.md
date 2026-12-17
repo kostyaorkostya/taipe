@@ -400,12 +400,12 @@ skip. Its limits:
   its set twice does not parse, even if the agent read it: a record is
   then a line that does not parse, and a message, a block or an item has
   an unexpected shape ([Parsers](#parsers)). An Antigravity CLI metadata
-  file kept whole that holds `conversationId` twice is one `Other` doc of its raw
-  text. A repeat of any other key is not checked: the parser passes over
-  it, or, where it takes the strings of a value, takes those of each
-  repeat, but for `type`: an object any of whose `type` keys is `image`
-  or `document` is an `image` or `document` object, and its strings are
-  left out.
+  file kept whole that holds `conversationId` twice is one `Other` doc of
+  its raw text. A repeat of any other key is not checked: the parser
+  passes over it, or, where it takes the strings of a value, takes those
+  of each repeat, but for `type`: an object any of whose `type` keys is
+  `image` or `document` is an `image` or `document` object, and its
+  strings are left out.
 - A parser does not panic, index out of bounds or overflow.
   `crates/taipe-parsers/src/lib.rs` denies the constructs that could, as
   `crates/taipe-core/src/index/ends.rs` does where doc text is cut from an
@@ -462,9 +462,9 @@ Anthropic Messages API (https://platform.claude.com/docs/en/api/messages):
 - A record parses when its line is JSON that holds no key of the record
   twice ([Untrusted input](#untrusted-input)), whose `type`, `uuid`,
   `sessionId`, `agentId` and `timestamp` are each a UTF-8 string or null
-  where present, whose `message` and `content` are UTF-8, and in which every
-  string the parser reads and every value it takes strings from can be
-  read: none holds a number out of range or an escape that is no
+  where present, whose `message` and `content` are UTF-8, and in which
+  every string the parser reads and every value it takes strings from
+  can be read: none holds a number out of range or an escape that is no
   character. A record whose doc is of its strings outside the wrapper
   keys parses only when its whole line is UTF-8. Any other is a line that
   does not parse: one `Other` doc of its raw text, dated by the entry's
