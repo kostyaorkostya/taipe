@@ -2169,29 +2169,43 @@ pub struct Lines;
 
 impl Parser for Lines {
     fn parse<'b>(&self, entry: &'b Entry, _: &'b Bump, out: &mut Yielded<'b>) {
-        let Kept::Whole(bytes) = &entry.kept else {
-            panic!("test lines are whole");
-        };
-        out.docs.push(DocRef {
-            id: DocId {
-                lsn: entry.lsn,
-                n: 0,
-            },
-            key: KeyRef::Line {
-                stream: &entry.stream,
-                digest: entry.digest,
-            },
-            ts: None,
-            harness: &entry.harness,
-            session: None,
-            main: None,
-            kind: Kind::Other,
-            tool: None,
-            call: None,
-            text: std::str::from_utf8(bytes).unwrap().trim_end(),
-            truncated: false,
-        });
+        line_doc(entry, None, out);
     }
+}
+
+/// Makes one doc of each line, as [`Lines`] does, dated by its entry's
+/// stored time.
+pub struct DatedLines;
+
+impl Parser for DatedLines {
+    fn parse<'b>(&self, entry: &'b Entry, _: &'b Bump, out: &mut Yielded<'b>) {
+        line_doc(entry, Some(entry.stored), out);
+    }
+}
+
+fn line_doc<'b>(entry: &'b Entry, ts: Option<Timestamp>, out: &mut Yielded<'b>) {
+    let Kept::Whole(bytes) = &entry.kept else {
+        panic!("test lines are whole");
+    };
+    out.docs.push(DocRef {
+        id: DocId {
+            lsn: entry.lsn,
+            n: 0,
+        },
+        key: KeyRef::Line {
+            stream: &entry.stream,
+            digest: entry.digest,
+        },
+        ts,
+        harness: &entry.harness,
+        session: None,
+        main: None,
+        kind: Kind::Other,
+        tool: None,
+        call: None,
+        text: std::str::from_utf8(bytes).unwrap().trim_end(),
+        truncated: false,
+    });
 }
 
 pub fn copy_of_finds_the_first_copy_stored(index: &mut dyn IndexWrite) {

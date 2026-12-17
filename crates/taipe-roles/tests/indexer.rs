@@ -9,13 +9,13 @@ use std::time::Duration;
 use taipe_core::clock::Instant;
 use taipe_core::clock::{Clock as _, SystemClock};
 
-use taipe_core::index::conformance::Lines;
+use taipe_core::index::conformance::{DatedLines, Lines};
 use taipe_core::index::{
     Batch, Checkpoint, Doc, DocId, Header, IndexError, IndexRead, IndexWrite, Indexer, Indexes,
     Indexing, Link, MemoryIndex, MemoryIndexes, Parsers, SessionHandle, SessionRow, Skips,
     Timestamp,
 };
-use taipe_core::log::conformance::{push, stream};
+use taipe_core::log::conformance::{push, push_at, stream};
 use taipe_core::log::{
     Digest, End, Entry, EntryMeta, Harness, IdentityStreams, LogRead, Lsn, MemoryLog, ReadLimit,
     Stopped, StorageError, StreamId, TopicId, TrainError, Trainable, Trained,
@@ -502,6 +502,57 @@ fn a_running_indexer_recovers_a_log_replaced_by_another() {
     topics.insert(A, log_of(A, &["a1", "x2"]));
     assert!(settle(&mut scheduler, &mut topics, &Unwatched).is_empty());
     assert_eq!(texts(&topics, A), ["a1", "x2"]);
+}
+
+#[test]
+fn an_index_over_a_log_replaced_by_the_same_entries_keeps_their_first_stored_times() {
+    let dated_log = |at| {
+        let mut log = MemoryLog::new(A);
+        for line in ["a1", "a2", "a3"] {
+            push_at(
+                &mut log,
+                &stream(1, "a"),
+                "dated",
+                &[format!("{line}\n")],
+                at,
+            );
+        }
+        log
+    };
+    let dates = |topics: &MemoryIndexes| -> Vec<Option<Timestamp>> {
+        topics
+            .index(A)
+            .unwrap()
+            .scan(None, Lsn::MAX, usize::MAX)
+            .unwrap()
+            .into_iter()
+            .map(|doc| doc.ts)
+            .collect()
+    };
+    let dating = || {
+        Scheduler::new(
+            Indexer::new(
+                Parsers::new(1, 1 << 20).with(Harness::from("dated"), Box::new(DatedLines)),
+                ReadLimit::entries(16),
+            ),
+            Box::new(taipe_core::clock::SystemClock),
+            Duration::ZERO,
+            &*METRICS,
+        )
+    };
+    let mut topics = MemoryIndexes::default();
+    topics.insert(A, dated_log(Timestamp(10)));
+    let mut scheduler = dating();
+    settle(&mut scheduler, &mut topics, &Unwatched);
+
+    topics.insert(A, dated_log(Timestamp(20)));
+    assert!(settle(&mut scheduler, &mut topics, &Unwatched).is_empty());
+    assert_eq!(dates(&topics), [Some(Timestamp(10)); 3]);
+
+    let mut rebuilt = MemoryIndexes::default();
+    rebuilt.insert(A, dated_log(Timestamp(20)));
+    settle(&mut dating(), &mut rebuilt, &Unwatched);
+    assert_eq!(dates(&rebuilt), [Some(Timestamp(20)); 3]);
 }
 
 #[test]
