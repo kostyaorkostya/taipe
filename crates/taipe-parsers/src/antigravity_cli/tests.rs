@@ -519,6 +519,9 @@ fn a_metadata_file_that_does_not_parse_is_one_other_doc_of_its_raw_text() {
         r#"{"conversationId":"C","conversationId":"D"}"#,
         r#"{"conversationId":"\udc00"}"#,
         r#"{"conversationId":"C"} trailing"#,
+        "[1,",
+        r#"{"conversationId":"#,
+        r#"{"x":"#,
     ] {
         let (entry, docs, links) = file(META, whole(meta));
         assert_eq!(links, [], "{meta}");
