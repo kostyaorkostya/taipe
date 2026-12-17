@@ -279,8 +279,8 @@ parser assumes as little as it can
   on that object, not on the agent's own wrapper around it, and reads from
   the wrapper only the record id, the ids its session is made of, and
   time, when present. Where a record embeds none, it reads the fewest keys
-  of the agent's own record that give each doc's kind and text, and the
-  record's time.
+  of the agent's own record that give each doc's kind, text and `call`,
+  and the record's time.
 - A doc's time is the time its record states, when the parser reads one,
   and the entry's stored time ([log.md](log.md#entries-and-lsns))
   otherwise: for example for a record that states no time or one the
@@ -293,33 +293,37 @@ parser assumes as little as it can
   `type`. The kind comes from the role and the block type alone.
 - Of an agent's own record, it yields the docs its harness's section
   lists for the record, each of the strings of the keys listed for it. A
-  record the section does not list is one `Other` doc of all its
-  strings.
+  record the section does not list is one `Other` doc of its strings but
+  the values of `type` keys, and none if it carries a key from the deny
+  list below.
 - An entry whose line does not parse is indexed as one `Other` doc of
   its raw text, and so is an entry whose stream path the parser does not
   know, such as a file a root's patterns collected by mistake. Within the
-  line ceiling, a malformed record cannot hide its content from search.
+  line ceiling, a malformed record of a transcript cannot hide its content
+  from search, and neither can a file other than one its harness's section
+  passes over whatever it keeps.
 - A stub, whose text is both its ends, is one doc, keyed as
   [Copies](#copies) says. Its kind is the one its stream path gives, and
-  `Other` when the path gives none; its session is the one the path
-  gives, and none when the path gives none. A stub of a file the parser
-  passes over is no doc. A stub states no link.
+  `Other` when the path gives none; its session and its `call` are the
+  ones the path gives, and none when the path gives none. A stub of a file
+  the parser passes over is no doc. A stub states no link.
 - The indexer does not give its parser the bytes of an entry whose kept
   bytes, with the line break between a stub's ends, are longer than the
   line ceiling, which only an entry appended under a higher line ceiling
   can be, including one a restore or an unarchive brought from such a
   server. Such an entry of a harness that has a parser is one doc of its
   first and last bytes with a line break between them, at most the line
-  ceiling in all, marked `truncated`, of the kind, the session and the
-  key a stub of the same entry would have, or no doc where such a stub
-  would be none; its middle is not searchable.
-- A record that parses but whose message, a block or a part of the
-  agent's own record has an unexpected shape keeps its id, session and
-  time; the odd part becomes an `Other` doc of its strings.
+  ceiling in all, marked `truncated`, of the kind, the session, the
+  `call` and the key a stub of the same entry would have, or no doc where
+  such a stub would be none; its middle is not searchable.
+- A record that parses, which for Antigravity CLI its section defines,
+  but whose message, a block or a part of the agent's own record that its
+  harness's section names has an unexpected shape keeps its id, session and time; the odd
+  part becomes an `Other` doc of its strings.
 - Every entry yields at least one doc or is passed over by a rule of the
-  parser: a metadata record or file, a block type that yields no doc, or
-  a block, part, record or file whose text is empty, a `ToolCall`
-  excepted.
+  parser: a metadata record or file, a block type that yields no doc, a
+  whole-record doc that is never indexed (below), or a block, part,
+  record or file whose text is empty, a `ToolCall` excepted.
 
 Never indexed:
 
@@ -432,40 +436,50 @@ The `antigravity-cli` parser (`crates/taipe-parsers/src/antigravity_cli.rs`,
 with its tests beside it) tells what an entry is from its stream path,
 whose components count from the root's name, `<root>`. Each conversation
 is a session, named by its directory, `<session>`, the second component
-of the path:
+of the path. The parser knows three layouts, each matched component by
+component:
 
-- An entry of the path
-  `<root>/<session>/.system_generated/logs/transcript_full.jsonl` is one
-  row of a transcript, read as below. The path gives it no kind and the
-  session `<session>`.
-- An entry of a path of six components,
-  `<root>/<session>/.system_generated/steps/<n>/output.txt`, is a tool
-  output file. It is one `ToolOutput` doc of its text, whose session is
-  `<session>` and whose `call` is `<n>`, or, for a stub or an entry over
-  the line ceiling, of its two ends, whose session is `<session>`, with
-  no `call`. It has no `tool`, and is keyed by its line within its
-  stream either way ([Copies](#copies)).
-- An entry of a path of five components whose last ends in `.json`,
-  `<root>/<session>/.system_generated/subagents/<name>.json`, is a
-  subagent's metadata file. It yields no doc, whatever it keeps. When it
-  is a JSON object whose `conversationId` is a string, it states the
-  parent link from the session `conversationId` to `<session>`; otherwise
-  it states none.
+- An entry of a path of five components whose third is
+  `.system_generated`, whose fourth is `logs` and whose last is
+  `transcript_full.jsonl`,
+  `<root>/<session>/.system_generated/logs/transcript_full.jsonl`, is one
+  record of a transcript, read as below. The path gives it the session
+  `<session>` and no kind.
+- An entry of a path of six components whose third is
+  `.system_generated`, whose fourth is `steps` and whose last is
+  `output.txt`, `<root>/<session>/.system_generated/steps/<n>/output.txt`,
+  is a tool output file, whatever its fifth component `<n>`. It is one
+  `ToolOutput` doc whose session is `<session>` and whose `call` is `<n>`
+  as written: of its text, or of its two ends for a stub or an entry over
+  the line ceiling. It has no `tool`, and is keyed by its line within its
+  stream either way ([Copies](#copies)). Its `call` is that of a record's
+  docs only when `<n>` is written as the record's is, in decimal.
+- An entry of a path of five components whose third is
+  `.system_generated`, whose fourth is `subagents` and whose last ends in
+  `.json`, `<root>/<session>/.system_generated/subagents/<name>.json`, is
+  a subagent's metadata file.
+  - When it is kept whole and is a JSON object whose `conversationId` is
+    a string, it states the parent link from the session `conversationId`
+    to `<session>` and yields no doc.
+  - Otherwise it states no link and is one `Other` doc whose session is
+    `<session>`, keyed by its line within its stream: of its strings when
+    it is JSON, of its raw text when it does not parse, and of its two
+    ends for a stub or an entry over the line ceiling.
 - Any other entry is one whose stream path the parser does not know
   ([Parsers](#parsers)).
 
-No entry states a main session. A transcript's rows embed no object of a
-documented API format, so the parser reads the agent's own keys
+No entry states a main session. A transcript's records embed no object of
+a documented API format, so the parser reads the agent's own keys
 ([Parsers](#parsers)): `step_index`, `source`, `type` and `created_at`,
 and the keys the table names.
 
-- Every doc of a row has the session `<session>` and is keyed by its line
-  within its stream.
-- A row that is not a JSON object whose `step_index` is an integer from 0
-  to 2^64 − 1 is one `Other` doc of its raw text, dated by the entry's
-  stored time, as a line that does not parse is.
-- The docs of any other row are dated by its `created_at` when that is an
-  RFC 3339 time, and by the entry's stored time otherwise.
+- Every doc of a record has the session `<session>` and is keyed by its
+  line within its stream.
+- A record parses when it is a JSON object whose `step_index` is an
+  integer from 0 to 2^64 − 1. Any other is a line that does not parse:
+  one `Other` doc of its raw text, dated by the entry's stored time.
+- The docs of a record that parses are dated by its `created_at` when that
+  is an RFC 3339 time, and by the entry's stored time otherwise.
 - A doc's text is the strings of the value of each key named for it, in
   the order named.
 
@@ -477,13 +491,19 @@ and the keys the table names.
 | | `Response` | text: `content` |
 | | `ToolCall`, one per item of `tool_calls` | `tool`: `name`; `call`: `step_index` + 1 + the item's index from 0; text: `name` and `args` |
 | `MODEL`, `GENERIC` | `ToolOutput` | `call`: `step_index`; text: `content` and `error` |
-| any other | `Other` | text: all the row's strings |
+| any other | `Other` | text: the record's strings ([Parsers](#parsers)) |
 
 - A `call` is written in decimal. A `ToolCall` whose `call` would be over
   2^64 − 1 has none.
-- A planner row's docs are numbered in the table's order: its `Thinking`
-  0, its `Response` 1, and the `ToolCall` of item `i` 2 + `i`.
-- A `ToolOutput`, of a row or of a tool output file, names no tool, so
+- The docs of a `MODEL`, `PLANNER_RESPONSE` record are numbered in the
+  table's order: its `Thinking` 0, its `Response` 1, and the `ToolCall` of
+  item `i` 2 + `i`.
+- `tool_calls` is expected to be an array whose items are objects with a
+  string `name`, or no `name`. A `tool_calls` that is not an array is one
+  `Other` doc of its strings, numbered 2; an item that is not such an
+  object is one `Other` doc of its strings, numbered as its `ToolCall`
+  would be.
+- A `ToolOutput`, of a record or of a tool output file, names no tool, so
   applying it takes the tool of the first `ToolCall` of its session and
   `call` ([Docs](#docs)).
 
