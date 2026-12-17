@@ -535,7 +535,7 @@ fn an_index_over_a_log_replaced_by_the_same_entries_keeps_their_first_stored_tim
                 Parsers::new(1, 1 << 20).with(Harness::from("dated"), Box::new(DatedLines)),
                 ReadLimit::entries(16),
             ),
-            Box::new(taipe_core::clock::SystemClock),
+            Box::new(Clock::new()),
             Duration::ZERO,
             &*METRICS,
         )
