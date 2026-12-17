@@ -556,9 +556,9 @@ impl IndexDb {
     }
 
     /// Returns up to `limit` of the sessions the index holds: `rows`, sessions
-    /// with a row in handle order, merged with the sessions without a row
-    /// whose handles lie in `[lo, hi)`, read in handle order, or in reverse
-    /// if `descending` and `rows` is empty.
+    /// with a row in ascending handle order, merged with the sessions without
+    /// a row whose handles lie in `[lo, hi)`, read in ascending handle order,
+    /// or in descending order if `descending`, which needs `rows` empty.
     fn held_among(
         &self,
         rows: impl Iterator<Item = rusqlite::Result<SessionHandle>>,
@@ -581,10 +581,10 @@ impl IndexDb {
         )
     }
 
-    /// Merges `rows`, which are held, and `parents`, each in one order, into
-    /// the first `limit` held sessions, reading each only as far as it needs
-    /// and testing a parent with `held` only once it comes before the next
-    /// row.
+    /// Merges `rows`, which are held, and `parents`, both in ascending handle
+    /// order unless `rows` is empty, into the first `limit` held sessions,
+    /// reading each only as far as it needs and testing a parent with `held`
+    /// only once it comes before the next row.
     fn first_held(
         mut rows: impl Iterator<Item = rusqlite::Result<SessionHandle>>,
         mut parents: impl Iterator<Item = rusqlite::Result<SessionHandle>>,

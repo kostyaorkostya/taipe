@@ -1162,12 +1162,16 @@ pub fn a_session_without_a_row_stays_held_once_it_has_a_parent(index: &mut dyn S
 /// session is in its tree.
 pub fn a_session_without_a_row_is_offered_by_its_tree_s_newest_doc(index: &mut dyn Searchable) {
     let [first, second] = crate::index::conformance::CROWDED;
-    for (unnamed, named) in [(first, second), (second, first)] {
-        crowded_with_a_parent_without_a_row(index, unnamed, named);
+    for (without_a_row, named) in [(first, second), (second, first)] {
+        crowded_with_a_parent_without_a_row(index, without_a_row, named);
     }
 }
 
-fn crowded_with_a_parent_without_a_row(index: &mut dyn Searchable, unnamed: &str, named: &str) {
+fn crowded_with_a_parent_without_a_row(
+    index: &mut dyn Searchable,
+    without_a_row: &str,
+    named: &str,
+) {
     index.reset(HEADER).expect("reset");
     apply_links(
         index,
@@ -1179,17 +1183,17 @@ fn crowded_with_a_parent_without_a_row(index: &mut dyn Searchable, unnamed: &str
             dated(5, Some(20), Some("i"), "under another main").of("i", Some("m")),
         ],
         [
-            link(4, "k", unnamed),
-            link(4, "j", unnamed),
-            link(5, "i", unnamed),
+            link(4, "k", without_a_row),
+            link(4, "j", without_a_row),
+            link(5, "i", without_a_row),
         ],
     );
-    let sessions = ["k", "j", named, "i", "m", unnamed];
+    let sessions = ["k", "j", named, "i", "m", without_a_row];
     let printed = |name: &str| printed_among(name, &sessions);
-    assert_eq!(printed(unnamed).0.len(), 9);
+    assert_eq!(printed(without_a_row).0.len(), 9);
     assert_eq!(
-        index.printed_session(handle(unnamed)).unwrap(),
-        printed(unnamed)
+        index.printed_session(handle(without_a_row)).unwrap(),
+        printed(without_a_row)
     );
     assert_eq!(
         index.printed_session(handle(named)).unwrap(),
@@ -1214,7 +1218,7 @@ fn crowded_with_a_parent_without_a_row(index: &mut dyn Searchable, unnamed: &str
         })
         .collect();
     let mut expected = vec![
-        (printed(unnamed), Some(Timestamp(9)), "newer child"),
+        (printed(without_a_row), Some(Timestamp(9)), "newer child"),
         (printed(named), Some(Timestamp(7)), "named"),
     ];
     expected.sort_by(|a, b| a.0.0.cmp(&b.0.0));
