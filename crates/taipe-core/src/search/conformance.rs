@@ -83,6 +83,7 @@ macro_rules! search_conformance {
             a_collapsed_search_lists_main_sessions,
             a_main_session_without_a_row_names_its_tree,
             a_start_naming_no_session_the_index_holds_is_stale,
+            a_session_prints_past_the_nearest_parent_without_a_row_below_it,
             a_session_without_a_row_stays_held_once_it_has_a_parent,
             a_session_without_a_row_is_offered_by_its_tree_s_newest_doc,
             a_link_stated_after_a_page_s_position_does_not_change_the_page_of_a_parent_without_a_row,
@@ -1133,6 +1134,32 @@ pub fn a_start_naming_no_session_the_index_holds_is_stale(index: &mut dyn Search
             stale(index, start);
         }
     }
+}
+
+/// A session with a row prints as long as it takes to tell it from the
+/// nearest parent no doc names below it, not from a farther one.
+pub fn a_session_prints_past_the_nearest_parent_without_a_row_below_it(index: &mut dyn Searchable) {
+    let mut crowded = crate::index::conformance::CROWDED;
+    crowded.sort_unstable_by_key(|name| handle(name));
+    let [nearer, named] = crowded;
+    let farther = (0..1000)
+        .map(|n| format!("p{n}"))
+        .find(|name| handle(name) < handle(nearer))
+        .expect("a session below");
+    index.reset(HEADER).expect("reset");
+    apply_links(
+        index,
+        3,
+        [
+            dated(1, Some(1), Some(named), "word"),
+            dated(2, Some(2), Some("k"), "word"),
+            dated(3, Some(3), Some("j"), "word"),
+        ],
+        [link(2, "k", nearer), link(3, "j", &farther)],
+    );
+    let expected = printed_among(named, &["k", "j", nearer, &farther, named]);
+    assert_eq!(expected.0.len(), 9);
+    assert_eq!(index.printed_session(handle(named)).unwrap(), expected);
 }
 
 /// A parent no doc names stays held once a later link gives it a parent of
