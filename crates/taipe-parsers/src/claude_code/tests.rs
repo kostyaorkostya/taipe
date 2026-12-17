@@ -509,13 +509,19 @@ fn a_stub_of_a_tool_output_file_is_a_tool_output_doc_of_its_two_ends() {
     assert_eq!(links, []);
 }
 
-#[test]
-fn a_tool_output_file_over_the_line_ceiling_keeps_its_kind_and_session() {
-    let entry = entry_at(TOOL_OUTPUT, whole(&"x".repeat(5000)));
+/// Returns the docs of an entry of `path` over the lowest line ceiling, as
+/// every parser makes them.
+fn over_the_line_ceiling(path: &[u8]) -> Vec<Doc> {
+    let entry = entry_at(path, whole(&"x".repeat(5000)));
     let arena = Bump::new();
     let mut out = Yielded::default();
     crate::parsers(4352).parse(&entry, &arena, &mut out);
-    let docs: Vec<Doc> = out.docs.iter().map(|doc| doc.to_doc(TOPIC)).collect();
+    out.docs.iter().map(|doc| doc.to_doc(TOPIC)).collect()
+}
+
+#[test]
+fn a_tool_output_file_over_the_line_ceiling_keeps_its_kind_and_session() {
+    let docs = over_the_line_ceiling(TOOL_OUTPUT);
     assert_eq!(docs.len(), 1, "{docs:?}");
     let doc = &docs[0];
     assert_eq!(
@@ -548,6 +554,7 @@ fn an_entry_of_a_path_the_parser_does_not_know_is_one_other_doc_of_its_text() {
         b"claude/p/tool-results/b7c1d2e3f.txt",
         b"claude/p/s-1/x/tool-results/b7c1d2e3f.txt",
         b"claude/p/s-1/tool-results/b7c1d2e3f.md",
+        b"claude/p/s-1/tool-results/b7c1d2e3f.txt/x.txt",
         b"claude/p/\xff/tool-results/b7c1d2e3f.txt",
         b"claude/p/s-1.json",
     ] {
@@ -565,6 +572,21 @@ fn an_entry_of_a_path_the_parser_does_not_know_is_one_other_doc_of_its_text() {
             }
         );
         assert_eq!(links, []);
+
+        let stub = Kept::Stub {
+            prefix: Bytes::from_static(b"first"),
+            suffix: Bytes::from_static(b"last"),
+            chaining_values: Bytes::new(),
+        };
+        let (entry, stub, _) = file(path, stub);
+        for docs in [stub, over_the_line_ceiling(path)] {
+            assert_eq!(docs.len(), 1, "{path:?}: {docs:?}");
+            let doc = &docs[0];
+            assert_eq!((doc.kind, doc.session), (Kind::Other, None), "{path:?}");
+            assert_eq!(doc.key, DocKey::Stub(entry.digest));
+            assert_eq!(doc.ts, Some(STORED));
+            assert!(doc.truncated);
+        }
     }
     let (_, docs, _) = file(b"claude/p/s-1/subagents/agent-a7.jsonl", whole(&record));
     assert_eq!(
