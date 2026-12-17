@@ -121,8 +121,20 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: uvx ruff check perf
-      - run: uv run --directory perf pytest
+      - run: uvx ruff format --check perf
+      - run: cargo build --locked -p taipe-server -p taipe-collector -p taipe-bench
+      - name: Test the perf harness against a server in a delegated cgroup
+        run: |
+          cg=/sys/fs/cgroup/ci
+          sudo mkdir "$cg"
+          echo "+cpu +memory +io" | sudo tee /sys/fs/cgroup/cgroup.subtree_control >/dev/null
+          sudo chown -R "$(id -u)" "$cg"
+          mkdir "$cg/harness" "$cg/perf"
+          echo "+cpu +memory +io" >"$cg/cgroup.subtree_control"
+          echo $$ | sudo tee "$cg/harness/cgroup.procs" >/dev/null
+          TAIPE_PERF_CGROUP=$cg/perf TAIPE_PERF_BINARIES=$PWD/target/debug uv run --directory perf pytest
 
   build:
     if: github.event_name == 'push'
