@@ -264,8 +264,6 @@ impl<P: Protocol> AsFd for PollClient<P> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::thread;
     use std::time::Duration;
 
@@ -344,6 +342,7 @@ mod tests {
     #[test]
     fn a_slow_reader_leaves_at_most_twice_the_unwritten_bytes_buffered() {
         let (stream, mut theirs) = UnixStream::pair().unwrap();
+        theirs.set_nonblocking(true).unwrap();
         let mut hello = Vec::new();
         Hello {
             incarnation: INCARNATION,
@@ -351,24 +350,10 @@ mod tests {
         }
         .write(&mut hello, MAX)
         .unwrap();
+        theirs.write_all(&hello).unwrap();
         let mut queued = hello.len();
-        let read = Arc::new(AtomicUsize::new(0));
-        let done = Arc::new(AtomicBool::new(false));
-        let server = thread::spawn({
-            let read = Arc::clone(&read);
-            let done = Arc::clone(&done);
-            move || {
-                theirs.write_all(&hello).unwrap();
-                let mut chunk = [0; 4096];
-                while !done.load(Ordering::Relaxed) {
-                    let Ok(got @ 1..) = theirs.read(&mut chunk) else {
-                        break;
-                    };
-                    read.fetch_add(got, Ordering::Relaxed);
-                    thread::sleep(Duration::from_millis(1));
-                }
-            }
-        });
+        let mut read = 0;
+        let mut chunk = [0; 12 << 10];
         let mut client = PollClient::<Echo>::new(stream, None, INCARNATION, MAX).unwrap();
         let mut calls = Vec::new();
         let mut most = 0;
@@ -377,8 +362,8 @@ mod tests {
             queued += call.frame_len();
             calls.push(call);
             assert!(client.flush().unwrap().is_some());
-            thread::sleep(Duration::from_millis(1));
-            let unwritten = queued - read.load(Ordering::Relaxed);
+            read += theirs.read(&mut chunk).unwrap();
+            let unwritten = queued - read;
             let held = client.unsent.len();
             assert!(
                 held - client.sent <= unwritten,
@@ -388,9 +373,6 @@ mod tests {
             most = most.max(held);
         }
         assert!(most > 0, "the reader kept up");
-        done.store(true, Ordering::Relaxed);
-        drop(client);
-        server.join().unwrap();
     }
 
     #[test]
