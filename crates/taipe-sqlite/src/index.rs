@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::io;
+use std::iter;
 use std::mem::DropGuard;
 use std::ops::Range;
 use std::path::Path;
@@ -536,8 +537,8 @@ impl IndexDb {
         }
         let past = [&handle[..], &[0]].concat();
         let rowless = [
-            self.rowless_held(&[], &handle, true, 1)?,
-            self.rowless_held(&past, &PAST_EVERY_HANDLE, false, 1)?,
+            self.held_among(iter::empty(), &[], &handle, true, 1)?,
+            self.held_among(iter::empty(), &past, &PAST_EVERY_HANDLE, false, 1)?,
         ];
         neighbours.extend(rowless.concat().into_iter().map(|session| session.0));
         Ok(Printed::handle(&handle, neighbours))
@@ -547,45 +548,77 @@ impl IndexDb {
         let (lo, hi) = prefix.range();
         let hi = hi.unwrap_or_else(|| PAST_EVERY_HANDLE.to_vec());
         let mut stmt = self.conn.prepare_cached(SESSIONS_STARTING)?;
-        let handles = stmt.query_map(
+        let rows = stmt.query_map(
             named_params! { ":lo": lo, ":hi": hi, ":limit": bound(limit) },
             |row| row.get(0).map(SessionHandle),
         )?;
-        let mut handles: Vec<SessionHandle> = handles.collect::<rusqlite::Result<_>>()?;
-        handles.extend(self.rowless_held(&lo, &hi, false, limit)?);
-        handles.sort_unstable();
-        handles.truncate(limit);
-        Ok(handles)
+        self.held_among(rows, &lo, &hi, false, limit)
     }
 
-    /// Returns up to `limit` of the sessions without a row that the index
-    /// holds, whose handles lie in `[lo, hi)`, in handle order, or in reverse
-    /// if `descending`.
-    fn rowless_held(
+    /// Returns up to `limit` of the sessions the index holds: `rows`, sessions
+    /// with a row in handle order, merged with the sessions without a row
+    /// whose handles lie in `[lo, hi)`, read in handle order, or in reverse
+    /// if `descending` and `rows` is empty.
+    fn held_among(
         &self,
+        rows: impl Iterator<Item = rusqlite::Result<SessionHandle>>,
         lo: &[u8],
         hi: &[u8],
         descending: bool,
         limit: usize,
     ) -> Result<Vec<SessionHandle>> {
-        let mut held = Vec::new();
-        if limit == 0 {
-            return Ok(held);
-        }
         let mut stmt = self
             .conn
             .prepare_cached(ROWLESS_PARENTS[usize::from(descending)])?;
-        let mut parents = stmt.query(named_params! { ":lo": lo, ":hi": hi })?;
-        while let Some(row) = parents.next()? {
-            let parent = SessionHandle(row.get(0)?);
-            if self.tree_holds_a_main(parent)? {
-                held.push(parent);
-                if held.len() == limit {
-                    break;
+        let parents = stmt.query_map(named_params! { ":lo": lo, ":hi": hi }, |row| {
+            row.get(0).map(SessionHandle)
+        })?;
+        Self::first_held(
+            rows,
+            parents,
+            |parent| self.tree_holds_a_main(parent),
+            limit,
+        )
+    }
+
+    /// Merges `rows`, which are held, and `parents`, each in one order, into
+    /// the first `limit` held sessions, reading each only as far as it needs
+    /// and testing a parent with `held` only once it comes before the next
+    /// row.
+    fn first_held(
+        mut rows: impl Iterator<Item = rusqlite::Result<SessionHandle>>,
+        mut parents: impl Iterator<Item = rusqlite::Result<SessionHandle>>,
+        mut held: impl FnMut(SessionHandle) -> Result<bool>,
+        limit: usize,
+    ) -> Result<Vec<SessionHandle>> {
+        let mut first = Vec::new();
+        let (mut row, mut parent) = (None, None);
+        while first.len() < limit {
+            if row.is_none() {
+                row = rows.next().transpose()?;
+            }
+            if parent.is_none() {
+                parent = parents.next().transpose()?;
+            }
+            match (row, parent) {
+                (Some(next), None) => {
+                    first.push(next);
+                    row = None;
                 }
+                (Some(next), Some(other)) if next < other => {
+                    first.push(next);
+                    row = None;
+                }
+                (_, Some(other)) => {
+                    if held(other)? {
+                        first.push(other);
+                    }
+                    parent = None;
+                }
+                (None, None) => break,
             }
         }
-        Ok(held)
+        Ok(first)
     }
 
     /// Returns whether the tree of `session` holds a doc whose stored main
@@ -1851,6 +1884,7 @@ impl TryFrom<StoredKey<'_>> for DocKey {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::collections::BTreeSet;
 
     use taipe_core::index::{
@@ -1864,7 +1898,7 @@ mod tests {
     use taipe_core::log::conformance::{push, stream};
 
     use super::{
-        CHILDREN, DROP_SESSION, ENTRIES_STARTING, FIRST_CALL, KEY_BYTES, LINK, LINKS_AT,
+        CHILDREN, DROP_SESSION, ENTRIES_STARTING, FIRST_CALL, IndexDb, KEY_BYTES, LINK, LINKS_AT,
         MAIN_OF_A_DOC, NEWEST_OF, NEWEST_OF_MAIN, PRINTED_ENTRY, ROWLESS_PARENTS,
         SESSION_NEIGHBOURS, SESSION_ROW, SESSIONS_STARTING, SqliteIndex, SqliteIndexReader,
         UNNAMED_SESSIONS,
@@ -2115,6 +2149,38 @@ mod tests {
             }
             assert!(!plan.contains("SCAN docs"), "{sql}: {plan}");
             assert!(!plan.contains("TEMP B-TREE"), "{sql}: {plan}");
+        }
+    }
+
+    #[test]
+    fn a_prefix_reads_at_most_one_held_session_past_those_it_takes() {
+        let session = |byte: u8| SessionHandle([byte; 16]);
+        let rows = [2, 4, 6, 8].map(session);
+        let parents = [1, 3, 5, 7].map(session);
+        for limit in 0..=9 {
+            let read = Cell::new(0);
+            let first = IndexDb::first_held(
+                rows.iter().map(|&row| {
+                    read.set(read.get() + 1);
+                    Ok(row)
+                }),
+                parents.iter().map(|&parent| Ok(parent)),
+                |parent| {
+                    let held = parent != session(5);
+                    read.set(read.get() + usize::from(held));
+                    Ok(held)
+                },
+                limit,
+            )
+            .unwrap();
+            let mut expected: Vec<SessionHandle> = (rows.iter().chain(&parents))
+                .copied()
+                .filter(|&held| held != session(5))
+                .collect();
+            expected.sort_unstable();
+            expected.truncate(limit);
+            assert_eq!(first, expected, "{limit}");
+            assert!(read.get() <= limit + 1, "{limit}: {}", read.get());
         }
     }
 
