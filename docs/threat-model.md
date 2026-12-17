@@ -27,6 +27,8 @@ decision records; this file states the positions and links both.
   ([ADR 0031](decisions/0031-backups-are-logical-and-restored-through-the-writers.md)).
 - The backup a restore is given. A full restore stores what it holds,
   checked only against itself.
+- The stored times of the archive file an unarchive is given, which no
+  chain checks (see Tampered archive file).
 - The operator's wiring: the collector's read access to its roots, the
   path from a sandbox to the server, and how credentials reach their
   hosts. taipe provides the tools and does none of this itself.
@@ -443,11 +445,12 @@ into new sessions, so every hit says what produced it.
 The ingest worker moves an unarchived log into place only if its entries
 end at the LSN and topic chain the registry recorded when the topic was
 archived, which commits to every entry but its stored time, and outside
-restore mode creates no other log for the topic. An archive file changed
-or swapped for another topic's is refused, and what it stored is removed.
-No chain covers an entry's stored time, so a file whose stored times were
-changed is moved into place with them, and the docs an index dates by
-the stored time take the changed times
+restore mode creates no other log for the topic. An archive file whose
+entries were changed but for their stored times, or one swapped for
+another topic's, is refused, and what it stored is removed. No chain
+covers an entry's stored time, so a file whose stored times were changed
+is moved into place with them, and an index built from the unarchived
+log dates docs by the changed times
 ([spec/log.md](spec/log.md#entries-and-lsns)): archive files, like
 backups, are the operator's to keep untampered. The topic chain commits
 to a lost entry's `stored_digest` and not to its bytes, so a file that

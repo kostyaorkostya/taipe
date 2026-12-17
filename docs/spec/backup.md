@@ -402,8 +402,8 @@ mode ([operations.md](../operations.md),
   removes the record of where it stopped, and stores again. The archive
   file, if written, is left where it is and archives nothing.
 - The archive file is the operator's to keep untampered, encrypt and
-  sign. The audit record of `ArchiveTopic` checks every entry it holds
-  but their stored times, which no chain covers
+  sign. The audit record of `ArchiveTopic` checks every entry the file
+  holds but its stored time, which no chain covers
   ([log.md](log.md#entries-and-lsns)): an unarchive stores the stored
   times the file holds.
 
@@ -457,9 +457,10 @@ mode ([operations.md](../operations.md),
 - An unarchived log holds the entries the archived one held, under the
   same LSNs and topic chains and with the stored times the file holds, so
   a checkpoint and an entry reference made before the topic was archived
-  stay good, and from a file kept as it was written the indexer rebuilds
-  the same index ([index.md](index.md)). It is another file, which every
-  process holding the old one closes ([storage.md](storage.md)).
+  stay good, and an index built from it dates docs by the stored times
+  the file holds ([index.md](index.md#the-fold)). It is another file,
+  which every process holding the old one closes
+  ([storage.md](storage.md)).
 - Unarchived entries keep the redaction they were stored with.
 
 ## Printing

@@ -105,6 +105,7 @@ time, which no chain covers
 ([ADR 0043](0043-the-append-time-is-kept-with-the-head-and-out-of-backups.md#update-2026-12-17)).
 An unarchive therefore stores the stored times the archive file holds
 unchecked, and a file whose stored times were changed brings its entries
-back with them, re-dating the docs dated by them. The archive file is the
-operator's to keep untampered, as a backup is
+back with them: an index built from the unarchived log dates docs by the
+changed times. The archive file is the operator's to keep untampered, as
+a backup is
 ([threat-model.md](../threat-model.md#tampered-archive-file)).
