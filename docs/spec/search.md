@@ -116,12 +116,10 @@ A session handle
 its derivation is in [index.md](index.md#session-handles)) is printed as
 hex digits, and a session the index holds is taken back as the start of
 its handle. The sessions the index holds are those it holds a row for,
-subagents included, and each session without a row that a parent link
-it holds names as parent ([index.md](index.md#parent-links)) and whose
-tree, as of the index's position
-([Filters and exclusions](#filters-and-exclusions)), holds a doc whose
-stored main session is in that tree. A session that only a link names as
-child is not one of them.
+subagents included, and each session without a row that is, as of the
+index's position, the main session of a doc
+([Filters and exclusions](#filters-and-exclusions)). No other session a
+parent link names ([index.md](index.md#parent-links)) is one of them.
 
 - The server prints a handle in lowercase hex: the shortest start that no
   other session handle the index holds in that read begins with,
@@ -137,22 +135,22 @@ child is not one of them.
   refused as stale; if more than one does, as ambiguous, offering the
   first of those sessions in the order of their handles, as many as
   `MAX_CANDIDATES`, and saying whether there are more. It reads at most
-  one session more than it offers.
+  one session the index holds more than it offers, passing over the
+  sessions parent links name that are not among them.
 - A session the log holds but the index has not folded yet, as while it is
   rebuilt, is refused as stale too: only a parse of its entries finds it.
-- A session that no doc names but a parent link names as parent, such as
-  a main session reached by a link alone, has no row. A hit of a
-  collapsed search prints its handle as any handle is printed, and a
-  start of it resolves to it as to any session the index holds, so it
-  names its tree.
+- A main session without a row is known from parent links alone. A hit
+  of a collapsed search whose main session it is prints its handle as any
+  handle is printed, and a start of it resolves to it as to any session
+  the index holds, so it names its tree.
 - Each session offered for an ambiguous start is given by its printed
   handle and a doc: that doc's time and kind, the start of its text, at
   most `SNIPPET_BYTES` cut at a character boundary, and the length of its
   text. A session with a row is given by the newest doc whose session or
   stored main session it is; this need not be the doc `sessions` prints
-  for it ([Query CLI](#query-cli)). A session without one is given by the
-  newest doc whose stored main session is in its tree, as of the index's
-  position. The answer fits one wire message.
+  for it ([Query CLI](#query-cli)). A session without a row is given by
+  the newest doc whose main session it is, as of the index's position.
+  The answer fits one wire message.
 - A search refused as stale or ambiguous names the one input it refuses,
   the first that fails, in this order: the sessions kept, each in order,
   then those excluded, then the cursor. A search refused as invalid is
