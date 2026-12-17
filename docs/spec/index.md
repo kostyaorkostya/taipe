@@ -392,9 +392,12 @@ skip. Its limits:
   the bytes it is parsed from, but for the line break between two ends. A
   line with raw NULs does not parse as JSON, so it becomes one `Other` doc
   of its raw text without them.
-- Duplicate keys and the other points where JSON parsers disagree make a
-  record unparseable here even if the agent read it, which only changes
-  its kind to `Other`.
+- A JSON object holding twice a key its parser reads from it does not
+  parse, even if the agent read it: a record is then a line that does not
+  parse, and a message, a block or a `tool_calls` item has an unexpected
+  shape ([Parsers](#parsers)). A repeat of any other key is not checked:
+  the parser passes over it, or takes the strings of each repeat where it
+  takes the strings of a value.
 - A parser does not panic, index out of bounds or overflow.
   `crates/taipe-parsers/src/lib.rs` denies the constructs that could, as
   `crates/taipe-core/src/index/ends.rs` does where doc text is cut from an
