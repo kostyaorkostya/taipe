@@ -14,10 +14,16 @@ use taipe_core::log::{Digest, Entry, Harness, IdentityId, Kept, Lsn, StreamId, T
 
 use super::{ClaudeCode, MAX_DOCS};
 
+const STORED: Timestamp = Timestamp(1_800_000_000_000);
+
 fn entry(kept: Kept) -> Entry {
+    entry_at(b"claude/p/s.jsonl", kept)
+}
+
+fn entry_at(path: &[u8], kept: Kept) -> Entry {
     Entry {
         lsn: Lsn(7),
-        stream: StreamId::new(IdentityId([1; 16]), "s.jsonl"),
+        stream: StreamId::new(IdentityId([1; 16]), path.to_vec()),
         harness: "claude-code-cli".into(),
         generation: 0,
         seq: 0,
@@ -28,7 +34,7 @@ fn entry(kept: Kept) -> Entry {
         redacted: false,
         stored_digest: Digest::EMPTY_CHAIN,
         topic_chain: Digest::EMPTY_CHAIN,
-        stored: Timestamp(0),
+        stored: STORED,
     }
 }
 
@@ -406,6 +412,7 @@ fn unparsable_lines_are_indexed_raw() {
         assert_eq!(doc.kind, Kind::Other);
         assert_eq!(doc.text, line.replace('\0', ""));
         assert!(matches!(doc.key, DocKey::Line { .. }));
+        assert_eq!(doc.ts, Some(STORED));
     }
 }
 
@@ -419,8 +426,151 @@ fn stubs_are_indexed_as_both_ends_keyed_by_digest() {
     let docs = parse_entry(&entry);
     assert_eq!(docs.len(), 1);
     assert_eq!(docs[0].key, DocKey::Stub(entry.digest));
+    assert_eq!((docs[0].kind, docs[0].session), (Kind::Other, None));
+    assert_eq!(docs[0].ts, Some(STORED));
     assert!(docs[0].truncated);
     assert!(docs[0].text.contains("start") && docs[0].text.contains("u-9"));
+}
+
+#[test]
+fn a_record_without_a_time_it_states_takes_the_stored_time() {
+    for wrapper in [
+        r#""uuid":"u-1","sessionId":"s-1""#,
+        r#""uuid":"u-1","sessionId":"s-1","timestamp":"yesterday""#,
+    ] {
+        let doc = one(&format!(
+            r#"{{"type":"user",{wrapper},"message":{{"role":"user","content":"hi"}}}}"#
+        ));
+        assert_eq!((doc.kind, doc.ts), (Kind::Prompt, Some(STORED)));
+    }
+}
+
+const TOOL_OUTPUT: &[u8] = b"claude/-home-a-work/s-1/tool-results/b7c1d2e3f.txt";
+
+fn file(path: &[u8], kept: Kept) -> (Entry, Vec<Doc>, Vec<Option<Link>>) {
+    let entry = entry_at(path, kept);
+    let (docs, links) = parse_with_links(&entry);
+    (entry, docs, links)
+}
+
+fn whole(text: &str) -> Kept {
+    Kept::Whole(Bytes::from(text.to_owned()))
+}
+
+#[test]
+fn a_tool_output_file_is_one_tool_output_doc_of_its_path_s_session() {
+    let text = "{\"type\":\"user\",\"sessionId\":\"s-9\",\"timestamp\":\"2026-10-06T06:03:34.806Z\"}\nfile.rs\n";
+    let (entry, docs, links) = file(TOOL_OUTPUT, whole(text));
+    assert_eq!(docs.len(), 1, "{docs:?}");
+    let doc = &docs[0];
+    assert_eq!(doc.kind, Kind::ToolOutput);
+    assert_eq!(doc.text, text);
+    assert_eq!(doc.session, Some(session("s-1")));
+    assert_eq!(doc.main, Some(session("s-1")));
+    assert_eq!((&doc.tool, &doc.call), (&None, &None));
+    assert_eq!(doc.ts, Some(STORED));
+    assert_eq!(
+        doc.key,
+        DocKey::Line {
+            stream: entry.stream.clone(),
+            digest: entry.digest
+        }
+    );
+    assert!(!doc.truncated);
+    assert_eq!(links, []);
+    assert_eq!(file(TOOL_OUTPUT, whole("")).1, []);
+}
+
+#[test]
+fn a_stub_of_a_tool_output_file_is_a_tool_output_doc_of_its_two_ends() {
+    let (entry, docs, links) = file(
+        TOOL_OUTPUT,
+        Kept::Stub {
+            prefix: Bytes::from_static(b"first"),
+            suffix: Bytes::from_static(b"last"),
+            chaining_values: Bytes::new(),
+        },
+    );
+    assert_eq!(docs.len(), 1, "{docs:?}");
+    let doc = &docs[0];
+    assert_eq!(doc.kind, Kind::ToolOutput);
+    assert_eq!(doc.text, "first\nlast");
+    assert_eq!(doc.session, Some(session("s-1")));
+    assert_eq!((&doc.tool, &doc.call), (&None, &None));
+    assert_eq!(doc.ts, Some(STORED));
+    assert_eq!(
+        doc.key,
+        DocKey::Line {
+            stream: entry.stream.clone(),
+            digest: entry.digest
+        }
+    );
+    assert!(doc.truncated);
+    assert_eq!(links, []);
+}
+
+#[test]
+fn a_tool_output_file_over_the_line_ceiling_keeps_its_kind_and_session() {
+    let entry = entry_at(TOOL_OUTPUT, whole(&"x".repeat(5000)));
+    let arena = Bump::new();
+    let mut out = Yielded::default();
+    crate::parsers(4352).parse(&entry, &arena, &mut out);
+    let docs: Vec<Doc> = out.docs.iter().map(|doc| doc.to_doc(TOPIC)).collect();
+    assert_eq!(docs.len(), 1, "{docs:?}");
+    let doc = &docs[0];
+    assert_eq!(
+        (doc.kind, doc.session, doc.truncated),
+        (Kind::ToolOutput, Some(session("s-1")), true)
+    );
+}
+
+#[test]
+fn a_subagent_s_metadata_file_yields_nothing() {
+    let path = b"claude/-home-a-work/s-1/subagents/agent-a7.meta.json";
+    let meta =
+        r#"{"agentType":"general-purpose","description":"look around","toolUseId":"toolu_1"}"#;
+    assert_eq!(file(path, whole(meta)).1, []);
+    assert_eq!(file(path, whole(meta)).2, []);
+    let stub = Kept::Stub {
+        prefix: Bytes::from_static(b"{\"agentType\""),
+        suffix: Bytes::from_static(b"}"),
+        chaining_values: Bytes::new(),
+    };
+    assert_eq!(file(path, stub).1, []);
+}
+
+#[test]
+fn an_entry_of_a_path_the_parser_does_not_know_is_one_other_doc_of_its_text() {
+    let record = record("user", r#"{"role":"user","content":"hi"}"#);
+    for path in [
+        &b"claude/p/config.meta.json"[..],
+        b"claude/p/s-1/subagents/agent-a7.json",
+        b"claude/p/tool-results/b7c1d2e3f.txt",
+        b"claude/p/s-1/x/tool-results/b7c1d2e3f.txt",
+        b"claude/p/s-1/tool-results/b7c1d2e3f.md",
+        b"claude/p/\xff/tool-results/b7c1d2e3f.txt",
+        b"claude/p/s-1.json",
+    ] {
+        let (entry, docs, links) = file(path, whole(&record));
+        assert_eq!(docs.len(), 1, "{docs:?}");
+        let doc = &docs[0];
+        assert_eq!((doc.kind, doc.session), (Kind::Other, None), "{path:?}");
+        assert_eq!(doc.text, record);
+        assert_eq!(doc.ts, Some(STORED));
+        assert_eq!(
+            doc.key,
+            DocKey::Line {
+                stream: entry.stream.clone(),
+                digest: entry.digest
+            }
+        );
+        assert_eq!(links, []);
+    }
+    let (_, docs, _) = file(b"claude/p/s-1/subagents/agent-a7.jsonl", whole(&record));
+    assert_eq!(
+        docs.iter().map(|doc| doc.kind).collect::<Vec<_>>(),
+        [Kind::Prompt]
+    );
 }
 
 #[test]

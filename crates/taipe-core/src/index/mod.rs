@@ -875,6 +875,29 @@ pub trait Parser: Send + Sync {
     /// Appends the docs and the parent links of `entry` to `out`, allocating
     /// what they cannot borrow from `entry` in `arena`.
     fn parse<'b>(&self, entry: &'b Entry, arena: &'b Bump, out: &mut Yielded<'b>);
+
+    /// Returns what the doc of the two ends of an entry of the stream at
+    /// `path` is, from the path alone, or `None` if such an entry yields no
+    /// doc.
+    fn ends<'b>(&self, _path: &'b [u8]) -> Option<Ends<'b>> {
+        Some(Ends::OTHER)
+    }
+}
+
+/// The kind and the session of the doc of an entry's two ends, as its
+/// stream path gives them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Ends<'b> {
+    pub kind: Kind,
+    pub session: Option<&'b str>,
+}
+
+impl Ends<'_> {
+    /// What a path that gives neither a kind nor a session gives.
+    pub const OTHER: Self = Self {
+        kind: Kind::Other,
+        session: None,
+    };
 }
 
 /// The parser for each harness. Entries of other harnesses yield no docs.
@@ -928,16 +951,21 @@ impl Parsers {
     /// Appends the docs and the parent links of `entry` to `out`, as its
     /// harness's parser makes them with their ids cut to [`MAX_ID_BYTES`];
     /// none for a harness without one. An entry whose doc could be longer
-    /// than the line ceiling is not parsed: its one doc is of its two ends,
-    /// within the ceiling, and it states no link.
+    /// than the line ceiling is not parsed: its parser is given only its
+    /// stream path, its doc is of its two ends, within the ceiling, and it
+    /// states no link.
     pub fn parse<'b>(&self, entry: &'b Entry, arena: &'b Bump, out: &mut Yielded<'b>) {
         if let Some(parser) = self.harnesses.get(&entry.harness) {
-            if let Some(doc) = self.ends(entry, arena) {
-                out.docs.push(doc);
-                return;
-            }
             let (docs, links) = (out.docs.len(), out.links.len());
-            parser.parse(entry, arena, out);
+            if let Some((first, last)) = self.two_ends(&entry.kept) {
+                out.docs.extend(
+                    parser
+                        .ends(&entry.stream.path)
+                        .map(|ends| DocRef::ends(entry, first, last, ends, arena)),
+                );
+            } else {
+                parser.parse(entry, arena, out);
+            }
             let cut = |id: &mut &'b str| *id = &id[..id.floor_char_boundary(MAX_ID_BYTES)];
             for doc in &mut out.docs[docs..] {
                 [
@@ -956,11 +984,6 @@ impl Parsers {
             }
         }
     }
-
-    fn ends<'b>(&self, entry: &'b Entry, arena: &'b Bump) -> Option<DocRef<'b>> {
-        let (first, last) = self.two_ends(&entry.kept)?;
-        Some(DocRef::ends(entry, first, last, arena))
-    }
 }
 
 #[cfg(test)]
@@ -968,7 +991,10 @@ mod tests {
     use bytes::Bytes;
     use proptest::prelude::*;
 
-    use super::{Bump, DocId, DocKey, DocRef, KeyRef, Kind, Parser, Parsers, Timestamp, Yielded};
+    use super::{
+        Bump, DocId, DocKey, DocRef, Ends, KeyRef, Kind, MAX_ID_BYTES, Parser, Parsers,
+        SessionHandle, Timestamp, Yielded,
+    };
     use crate::log::{Digest, Entry, IdentityId, Kept, Lsn, StreamId, TopicId};
 
     fn text_of(bytes: &[u8]) -> String {
@@ -1000,21 +1026,47 @@ mod tests {
                     truncated: false,
                 }),
                 Kept::Stub { prefix, suffix, .. } => {
-                    Some(DocRef::ends(entry, prefix, suffix, arena))
+                    Some(DocRef::ends(entry, prefix, suffix, Ends::OTHER, arena))
                 }
                 Kept::Lost { .. } => None,
             });
         }
     }
 
+    /// Gives the doc of an entry's two ends the kind `ToolOutput` and the
+    /// whole stream path as its session, and none for the path `none`.
+    struct Pathed;
+
+    impl Parser for Pathed {
+        fn parse<'b>(&self, _: &'b Entry, _: &'b Bump, _: &mut Yielded<'b>) {
+            panic!("an entry over the line ceiling is given to no parser");
+        }
+
+        fn ends<'b>(&self, path: &'b [u8]) -> Option<Ends<'b>> {
+            let path = str::from_utf8(path).unwrap();
+            (path != "none").then_some(Ends {
+                kind: Kind::ToolOutput,
+                session: Some(path),
+            })
+        }
+    }
+
+    const STORED: Timestamp = Timestamp(1_791_266_614_806);
+
     fn parsers() -> Parsers {
-        Parsers::new(1, CEILING).with("raw".into(), Box::new(Raw))
+        Parsers::new(1, CEILING)
+            .with("raw".into(), Box::new(Raw))
+            .with("pathed".into(), Box::new(Pathed))
     }
 
     fn entry(harness: &str, kept: Kept) -> Entry {
+        entry_at("s.jsonl", harness, kept)
+    }
+
+    fn entry_at(path: &str, harness: &str, kept: Kept) -> Entry {
         Entry {
             lsn: Lsn(3),
-            stream: StreamId::new(IdentityId([1; 16]), "s.jsonl"),
+            stream: StreamId::new(IdentityId([1; 16]), path.to_owned()),
             harness: harness.into(),
             generation: 0,
             seq: 0,
@@ -1025,7 +1077,7 @@ mod tests {
             redacted: false,
             stored_digest: Digest::EMPTY_CHAIN,
             topic_chain: Digest::EMPTY_CHAIN,
-            stored: Timestamp(0),
+            stored: STORED,
         }
     }
 
@@ -1082,6 +1134,8 @@ mod tests {
             assert_eq!(doc.id, DocId { lsn: Lsn(3), n: 0 });
             assert_eq!(doc.kind, Kind::Other);
             assert_eq!(doc.key, DocKey::Stub(entry.digest));
+            assert_eq!(doc.session, None);
+            assert_eq!(doc.ts, Some(STORED));
             assert!(doc.truncated);
             assert_eq!(doc.text.len(), C);
             let (first, last) = doc.text.split_once('\n').unwrap();
@@ -1089,6 +1143,40 @@ mod tests {
             assert_eq!(last.as_bytes(), &line[len - last.len()..]);
             assert_eq!(first.len(), (C - 1) / 2);
         }
+    }
+
+    #[test]
+    fn the_doc_of_two_ends_over_the_line_ceiling_has_the_kind_and_cut_session_its_path_gives() {
+        let path = "p".repeat(MAX_ID_BYTES + 72);
+        let entry = entry_at(&path, "pathed", Kept::Whole(Bytes::from(line(C + 1))));
+        let docs = parse(&entry);
+        assert_eq!(docs.len(), 1);
+        let doc = &docs[0];
+        assert_eq!(doc.kind, Kind::ToolOutput);
+        assert_eq!(
+            doc.session,
+            Some(SessionHandle::derive(
+                TopicId([2; 16]),
+                &"pathed".into(),
+                &path[..MAX_ID_BYTES]
+            ))
+        );
+        assert_eq!(
+            doc.key,
+            DocKey::Line {
+                stream: entry.stream.clone(),
+                digest: entry.digest
+            }
+        );
+        assert_eq!(doc.ts, Some(STORED));
+        assert!(doc.truncated);
+        assert_eq!(doc.text.len(), C);
+    }
+
+    #[test]
+    fn an_entry_over_the_line_ceiling_whose_path_gives_no_doc_yields_none() {
+        let entry = entry_at("none", "pathed", Kept::Whole(Bytes::from(line(C + 1))));
+        assert_eq!(parse(&entry), []);
     }
 
     #[test]

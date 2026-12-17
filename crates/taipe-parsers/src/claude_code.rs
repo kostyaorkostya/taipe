@@ -5,7 +5,9 @@ use bumpalo::collections::{String as BumpString, Vec as BumpVec};
 use serde::de::{Error as _, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
-use taipe_core::index::{Bump, DocId, DocRef, KeyRef, Kind, LinkRef, Parser, Timestamp, Yielded};
+use taipe_core::index::{
+    Bump, DocId, DocRef, Ends, KeyRef, Kind, LinkRef, Parser, Timestamp, Yielded,
+};
 use taipe_core::log::{Entry, Harness, Kept, Lsn};
 
 use crate::walk::Text;
@@ -37,12 +39,69 @@ const WRAPPER: &[&str] = &[
     "requestId",
 ];
 
-/// Claude Code transcripts. Anchors on the Anthropic Messages API message
-/// inside each record; of the record around it, reads only the id, the ids
-/// of the session and of the subagent, and the time. A subagent's records
-/// belong to the session `<sessionId>/<agentId>`, state `sessionId` as their
-/// main session and state the link to it.
+/// Claude Code's session logs. Tells a transcript's line from a tool output
+/// file and a subagent's metadata file by the stream path. Anchors on the
+/// Anthropic Messages API message inside each record; of the record around
+/// it, reads only the id, the ids of the session and of the subagent, and
+/// the time. A subagent's records belong to the session
+/// `<sessionId>/<agentId>`, state `sessionId` as their main session and
+/// state the link to it.
 pub struct ClaudeCode;
+
+/// What an entry is, by its stream path, counted from the root's name.
+#[derive(Clone, Copy)]
+enum Path<'b> {
+    Transcript,
+    ToolOutput { session: &'b str },
+    Meta,
+    Unknown,
+}
+
+impl<'b> Path<'b> {
+    #[expect(
+        clippy::case_sensitive_file_extension_comparisons,
+        reason = "Claude Code writes these names in lower case, as root patterns match them"
+    )]
+    fn of(path: &'b [u8]) -> Self {
+        let Ok(path) = std::str::from_utf8(path) else {
+            return Self::Unknown;
+        };
+        let mut parts = path.split('/');
+        let components = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        );
+        match components {
+            (Some(_), Some(_), Some(session), Some("tool-results"), Some(name), None)
+                if name.ends_with(".txt") =>
+            {
+                Self::ToolOutput { session }
+            }
+            (Some(_), Some(_), Some(_), Some("subagents"), Some(name), None)
+                if name.ends_with(".meta.json") =>
+            {
+                Self::Meta
+            }
+            _ if path.ends_with(".jsonl") => Self::Transcript,
+            _ => Self::Unknown,
+        }
+    }
+
+    fn ends(self) -> Option<Ends<'b>> {
+        match self {
+            Self::Transcript | Self::Unknown => Some(Ends::OTHER),
+            Self::ToolOutput { session } => Some(Ends {
+                kind: Kind::ToolOutput,
+                session: Some(session),
+            }),
+            Self::Meta => None,
+        }
+    }
+}
 
 #[derive(Deserialize)]
 struct Record<'a> {
@@ -119,19 +178,39 @@ impl std::ops::Deref for Str<'_> {
 impl Parser for ClaudeCode {
     fn parse<'b>(&self, entry: &'b Entry, arena: &'b Bump, out: &mut Yielded<'b>) {
         match &entry.kept {
-            Kept::Whole(line) => {
-                let (docs, links) = (out.docs.len(), out.links.len());
-                if parse_line(entry, line, arena, out).is_err() {
-                    out.docs.truncate(docs);
-                    out.links.truncate(links);
-                    out.docs.push(raw(entry, line, arena));
+            Kept::Whole(line) => match Path::of(&entry.stream.path) {
+                Path::Transcript => {
+                    let (docs, links) = (out.docs.len(), out.links.len());
+                    if parse_line(entry, line, arena, out).is_err() {
+                        out.docs.truncate(docs);
+                        out.links.truncate(links);
+                        out.docs.push(raw(entry, line, arena));
+                    }
                 }
-            }
+                Path::ToolOutput { session } => {
+                    let doc = DocRef {
+                        kind: Kind::ToolOutput,
+                        session: Some(session),
+                        ..raw(entry, line, arena)
+                    };
+                    out.docs
+                        .extend(Some(doc).filter(|doc| !doc.text.is_empty()));
+                }
+                Path::Meta => {}
+                Path::Unknown => out.docs.push(raw(entry, line, arena)),
+            },
             Kept::Stub { prefix, suffix, .. } => {
-                out.docs.push(DocRef::ends(entry, prefix, suffix, arena));
+                out.docs.extend(
+                    self.ends(&entry.stream.path)
+                        .map(|ends| DocRef::ends(entry, prefix, suffix, ends, arena)),
+                );
             }
             Kept::Lost { .. } => {}
         }
+    }
+
+    fn ends<'b>(&self, path: &'b [u8]) -> Option<Ends<'b>> {
+        Path::of(path).ends()
     }
 }
 
@@ -203,7 +282,13 @@ impl<'b> RecordDocs<'b> {
                 },
                 |uuid| KeyRef::Record(uuid.keep(arena)),
             ),
-            ts: record.timestamp.as_deref().and_then(timestamp),
+            ts: Some(
+                record
+                    .timestamp
+                    .as_deref()
+                    .and_then(timestamp)
+                    .unwrap_or(entry.stored),
+            ),
             harness: &entry.harness,
             session,
             main: main.filter(|_| record.agent.is_some()),
@@ -412,8 +497,9 @@ fn clean<'b>(text: Cow<'b, str>, arena: &'b Bump) -> &'b str {
     }
 }
 
-/// A line that does not parse, indexed as its text so that malformed records
-/// cannot hide their content.
+/// A line that does not parse, or an entry of a path the parser does not
+/// know, indexed as its text so that malformed records cannot hide their
+/// content.
 fn raw<'b>(entry: &'b Entry, line: &'b [u8], arena: &'b Bump) -> DocRef<'b> {
     DocRef {
         id: DocId {
@@ -424,7 +510,7 @@ fn raw<'b>(entry: &'b Entry, line: &'b [u8], arena: &'b Bump) -> DocRef<'b> {
             stream: &entry.stream,
             digest: entry.digest,
         },
-        ts: None,
+        ts: Some(entry.stored),
         harness: &entry.harness,
         session: None,
         main: None,

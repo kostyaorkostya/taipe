@@ -12,7 +12,7 @@
 
 use bumpalo::collections::String as BumpString;
 
-use super::{Bump, DocId, DocRef, KeyRef, Kind, Parsers};
+use super::{Bump, DocId, DocRef, Ends, KeyRef, Parsers};
 use crate::log::{Entry, Kept};
 
 impl<'b> DocRef<'b> {
@@ -45,11 +45,19 @@ impl<'b> DocRef<'b> {
         text.into_bump_str()
     }
 
-    /// Returns the one doc of a line's two ends, `first` and `last`: an
-    /// `Other` doc of their texts with a line break between them, keyed by
-    /// the whole line's digest across the topic and marked truncated.
+    /// Returns the one doc of a line's two ends, `first` and `last`: a doc of
+    /// their texts with a line break between them, of the kind and session
+    /// `ends` gives, dated by the entry's stored time and marked truncated.
+    /// It is keyed by the whole line's digest across the topic, or, if it
+    /// has a session, by its line within its stream.
     #[must_use]
-    pub fn ends(entry: &'b Entry, first: &'b [u8], last: &'b [u8], arena: &'b Bump) -> Self {
+    pub fn ends(
+        entry: &'b Entry,
+        first: &'b [u8],
+        last: &'b [u8],
+        ends: Ends<'b>,
+        arena: &'b Bump,
+    ) -> Self {
         let capacity = first.len().saturating_add(last.len()).saturating_add(1);
         let mut text = BumpString::with_capacity_in(capacity, arena);
         text.push_str(Self::text_of(first, arena));
@@ -60,12 +68,18 @@ impl<'b> DocRef<'b> {
                 lsn: entry.lsn,
                 n: 0,
             },
-            key: KeyRef::Stub(entry.digest),
-            ts: None,
+            key: match ends.session {
+                Some(_) => KeyRef::Line {
+                    stream: &entry.stream,
+                    digest: entry.digest,
+                },
+                None => KeyRef::Stub(entry.digest),
+            },
+            ts: Some(entry.stored),
             harness: &entry.harness,
-            session: None,
+            session: ends.session,
             main: None,
-            kind: Kind::Other,
+            kind: ends.kind,
             tool: None,
             call: None,
             text: text.into_bump_str(),

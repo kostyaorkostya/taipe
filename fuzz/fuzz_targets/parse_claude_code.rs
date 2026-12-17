@@ -2,13 +2,19 @@
 
 use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
-use taipe_core::index::{Bump, Parsers, Timestamp, Yielded};
+use taipe_core::index::{Bump, MAX_ID_BYTES, Parsers, Timestamp, Yielded};
 use taipe_core::log::{Digest, Entry, IdentityId, Kept, Lsn, StreamId};
 
-fn check(parsers: &Parsers, kept: Kept, limit: usize) {
+const PATHS: [&[u8]; 3] = [
+    b"claude/p/s.jsonl",
+    b"claude/p/s/tool-results/b1234abcd.txt",
+    b"claude/p/s/subagents/agent-a1.meta.json",
+];
+
+fn check(parsers: &Parsers, path: &[u8], kept: Kept, limit: usize) {
     let entry = Entry {
         lsn: Lsn(1),
-        stream: StreamId::new(IdentityId([1; 16]), "s.jsonl"),
+        stream: StreamId::new(IdentityId([1; 16]), path.to_vec()),
         harness: taipe_parsers::CLAUDE_CODE.into(),
         generation: 0,
         seq: 0,
@@ -32,6 +38,8 @@ fn check(parsers: &Parsers, kept: Kept, limit: usize) {
         assert_eq!(doc.id.lsn, entry.lsn);
         assert!(!doc.text.contains('\0'));
         assert!(doc.text.len() <= limit, "{} bytes of text", doc.text.len());
+        assert!(doc.ts.is_some());
+        assert!(doc.session.is_none_or(|session| session.len() <= MAX_ID_BYTES));
     }
 }
 
@@ -41,19 +49,23 @@ fuzz_target!(|data: &[u8]| {
     for line_ceiling in [1 << 20, 64] {
         let parsers = taipe_parsers::parsers(line_ceiling);
         let ceiling = usize::try_from(line_ceiling).unwrap();
-        check(
-            &parsers,
-            Kept::Whole(Bytes::copy_from_slice(data)),
-            data.len().min(ceiling),
-        );
-        check(
-            &parsers,
-            Kept::Stub {
-                prefix: Bytes::copy_from_slice(prefix),
-                suffix: Bytes::copy_from_slice(suffix),
-                chaining_values: Bytes::new(),
-            },
-            (data.len() + 1).min(ceiling),
-        );
+        for path in PATHS.into_iter().chain([prefix]) {
+            check(
+                &parsers,
+                path,
+                Kept::Whole(Bytes::copy_from_slice(data)),
+                data.len().min(ceiling),
+            );
+            check(
+                &parsers,
+                path,
+                Kept::Stub {
+                    prefix: Bytes::copy_from_slice(prefix),
+                    suffix: Bytes::copy_from_slice(suffix),
+                    chaining_values: Bytes::new(),
+                },
+                (data.len() + 1).min(ceiling),
+            );
+        }
     }
 });
