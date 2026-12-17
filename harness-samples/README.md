@@ -53,10 +53,10 @@ Every harness runs the same four, and some add their own:
 
     <harness>/generate.sh /path/to/harness-executable /path/to/empty-dir
 
-Then copy the files a collector would read into `root/`, as that
-harness's README lists them. A sample is a snapshot: session ids and
-times differ on every run, so regenerate one on purpose, for a new
-version of the harness, and review the result as a diff.
+Then copy into `root/` the files that harness's README lists: the files
+a collector would read, and any others it names. A sample is a snapshot:
+session ids and times differ on every run, so regenerate one on purpose,
+for a new version of the harness, and review the result as a diff.
 
 - Every generator runs the harness in `/tmp/taipe-sample-work`
   (`TAIPE_SAMPLE_WORK` overrides it), so that no path of the machine is
