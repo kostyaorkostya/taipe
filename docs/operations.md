@@ -476,8 +476,9 @@ Events an operator acts on:
   in agreement with the index at its position
   ([spec/processes.md](spec/processes.md#the-indexer)). While that keeps
   happening, the topic is indexed no further and the report comes back
-  with each such recovery but one that trains the index. A damaged log
-  also fails the verifier's scrub (`the log does not scrub clean`);
+  with each such recovery, except one after which the turn trains the
+  index. A damaged log also fails the verifier's scrub (`the log does not
+  scrub clean`);
 - from the verifier: a log that does not scrub clean (`the log does not
   scrub clean`, or `cannot scrub the log`), each way an index disagrees
   with its log, an entry a verifier failed parsing, and an index that
