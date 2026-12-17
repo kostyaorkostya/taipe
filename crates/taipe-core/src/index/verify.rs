@@ -28,7 +28,8 @@ pub enum Finding {
     /// The first of its copies.
     Missing(DocId),
     Unexplained(DocId),
-    /// In fields besides its tool.
+    /// In fields besides its tool, and besides its time where the time
+    /// expected is its entry's stored time, which no chain covers.
     Differs(DocId),
     LaterCopy(DocId),
     Tool(DocId),
@@ -160,7 +161,14 @@ impl Verifier {
             heartbeat.beat(Some(entry.lsn));
             let mut parsed = Yielded::default();
             self.parsers.parse(entry, &arena, &mut parsed);
-            compare(index, topic, &parsed.docs, &held, &mut checked.findings)?;
+            compare(
+                index,
+                topic,
+                entry,
+                &parsed.docs,
+                &held,
+                &mut checked.findings,
+            )?;
             if !links_agree(index, topic, entry.lsn, &parsed.links)? {
                 checked.findings.push(Finding::Links(entry.lsn));
             }
@@ -172,6 +180,7 @@ impl Verifier {
 fn compare(
     index: &dyn IndexRead,
     topic: TopicId,
+    entry: &Entry,
     parsed: &[DocRef<'_>],
     held: &[&Doc],
     findings: &mut Vec<Finding>,
@@ -195,11 +204,17 @@ fn compare(
                 if stored.tool != tool {
                     findings.push(Finding::Tool(doc.id));
                 }
-                let besides_tool = Doc {
+                let ts = if expected.ts == Some(entry.stored) {
+                    stored.ts
+                } else {
+                    expected.ts
+                };
+                let compared = Doc {
                     tool: stored.tool.clone(),
+                    ts,
                     ..expected
                 };
-                if besides_tool != *stored {
+                if compared != *stored {
                     findings.push(Finding::Differs(doc.id));
                 }
                 let Rows { session, main } = doc.rows(topic);
@@ -1004,5 +1019,88 @@ mod tests {
         let verifier = Verifier::new(parsers(), ReadLimit::UNLIMITED);
         let checked = verifier.check(&log, &index, Lsn(1), Lsn(9), &()).unwrap();
         assert_eq!(checked, Checked::at(Lsn(1)));
+    }
+
+    /// Parses `key time text` into an `Other` doc dated by `time`, or by the
+    /// entry's stored time for a `time` of `-`.
+    struct Dated;
+
+    impl crate::index::Parser for Dated {
+        fn parse<'b>(&self, entry: &'b Entry, _: &'b Bump, out: &mut Yielded<'b>) {
+            let crate::log::Kept::Whole(bytes) = &entry.kept else {
+                panic!("test lines are whole");
+            };
+            let line = std::str::from_utf8(bytes).unwrap().trim_end();
+            let [key, time, text] = line.splitn(3, ' ').collect::<Vec<_>>()[..] else {
+                panic!("malformed test line {line:?}");
+            };
+            out.docs.push(DocRef {
+                id: DocId {
+                    lsn: entry.lsn,
+                    n: 0,
+                },
+                key: crate::index::KeyRef::Record(key),
+                ts: Some(if time == "-" {
+                    entry.stored
+                } else {
+                    Timestamp(time.parse().unwrap())
+                }),
+                harness: &entry.harness,
+                session: None,
+                main: None,
+                kind: Kind::Other,
+                tool: None,
+                call: None,
+                text,
+                truncated: false,
+            });
+        }
+    }
+
+    /// Checks `held` against a log of `lines`, each stored at 10.
+    fn verify_dated(lines: &[&str], held: &[Parsed]) -> Vec<Finding> {
+        let mut log = MemoryLog::new(TOPIC);
+        for line in lines {
+            crate::log::conformance::push_at(
+                &mut log,
+                &stream(1, "a"),
+                "words",
+                &[format!("{line}\n")],
+                Timestamp(10),
+            );
+        }
+        let index = holding(&log, held);
+        let parsers = crate::index::Parsers::new(1, crate::index::conformance::LINE_CEILING)
+            .with(words(), Box::new(Dated));
+        let verifier = Verifier::new(parsers, ReadLimit::UNLIMITED);
+        verifier
+            .check(&log, &index, Lsn(0), index.position().unwrap().lsn, &())
+            .unwrap()
+            .findings
+    }
+
+    fn dated(lsn: u64, key: &str, ts: i64, text: &str) -> Parsed {
+        Parsed {
+            ts: Some(Timestamp(ts)),
+            ..doc(lsn, 0, key, text)
+        }
+    }
+
+    #[test]
+    fn a_doc_dated_by_its_entry_s_stored_time_is_not_checked_for_its_time() {
+        let lines = ["k1 - one", "k2 10 two", "k3 - three"];
+        let held = [
+            dated(1, "k1", 99, "one"),
+            dated(2, "k2", 99, "two"),
+            dated(3, "k3", 99, "altered"),
+        ];
+        assert_eq!(verify_dated(&lines, &held), [Finding::Differs(id(3, 0))]);
+    }
+
+    #[test]
+    fn a_doc_dated_by_its_record_at_another_time_than_its_entry_s_is_checked() {
+        let lines = ["k1 7 one", "k2 7 two"];
+        let held = [dated(1, "k1", 7, "one"), dated(2, "k2", 99, "two")];
+        assert_eq!(verify_dated(&lines, &held), [Finding::Differs(id(2, 0))]);
     }
 }

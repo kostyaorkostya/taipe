@@ -481,8 +481,9 @@ Events an operator acts on:
   scrub clean`);
 - from the verifier: a log that does not scrub clean (`the log does not
   scrub clean`, or `cannot scrub the log`), each way an index disagrees
-  with its log, an entry a verifier failed parsing, and an index that
-  awaits its build, or its rebuild for other parsers or another line
+  with its log but in the time of a doc whose expected time is its
+  entry's stored time, an entry a verifier failed parsing, and an index
+  that awaits its build, or its rebuild for other parsers or another line
   ceiling. Each index checked is reported as `verified the index`, with
   how far it was checked and how many findings were reported;
 - chaos stopping for the rest of the run because an entry or a training

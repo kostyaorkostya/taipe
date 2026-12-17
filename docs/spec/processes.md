@@ -917,7 +917,9 @@ reading them and writing nothing
   check of that index.
 - For each entry of a batch it relinks the topic chain and compares it
   with the index's checkpoint there, parses the entry again, and compares
-  the docs with those the index holds for it. A doc the index left out
+  the docs with those the index holds for it, but for the time of a doc
+  whose expected time is its entry's stored time, which an index can hold
+  otherwise ([index.md](index.md#the-fold)). A doc the index left out
   must have its first copy held earlier; a tool output's tool must be its
   own or that of the first tool call of its session with its call held
   before it, and one without a session has only its own. The index's
