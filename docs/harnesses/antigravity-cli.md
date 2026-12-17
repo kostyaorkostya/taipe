@@ -94,9 +94,10 @@ copy of a long output.
   `step_index`; a fork's transcript holds only the steps after the fork;
   `/compact` appends a `CHECKPOINT` row. These exist only in the
   interactive UI.
-- Not exercised: 1.3.x, which was not run here, is reported to have
-  described the transcript's keys in its system prompt. 1.5.31 does not,
-  and its logs hold no system prompt.
+- Not exercised, and of no named source: the survey that preceded this
+  note records that 1.3.x described the transcript's keys in its system
+  prompt; 1.3.x was not run. 1.5.31 does not, and its logs hold no
+  system prompt.
 
 ## What the parser reads
 
