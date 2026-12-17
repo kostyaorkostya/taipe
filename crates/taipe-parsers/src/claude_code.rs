@@ -97,6 +97,7 @@ impl<'b> File<'b> {
             Self::ToolOutput { session } => Some(PathGives {
                 kind: Kind::ToolOutput,
                 session: Some(session),
+                call: None,
             }),
             Self::Meta => None,
         }

@@ -884,12 +884,13 @@ pub trait Parser: Send + Sync {
     }
 }
 
-/// The kind and the session of the doc of an entry's two ends, as its
-/// stream path gives them.
+/// The kind, the session and the call of the doc of an entry's two ends,
+/// as its stream path gives them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct PathGives<'b> {
     pub kind: Kind,
     pub session: Option<&'b str>,
+    pub call: Option<&'b str>,
 }
 
 impl PathGives<'_> {
@@ -897,6 +898,7 @@ impl PathGives<'_> {
     pub const NEITHER: Self = Self {
         kind: Kind::Other,
         session: None,
+        call: None,
     };
 }
 
@@ -1038,7 +1040,8 @@ mod tests {
     }
 
     /// Gives the doc of an entry's two ends the kind `ToolOutput` and the
-    /// whole stream path as its session, and none for the path `none`.
+    /// whole stream path as its session and its call, and none for the path
+    /// `none`.
     struct Pathed;
 
     impl Parser for Pathed {
@@ -1051,6 +1054,7 @@ mod tests {
             (path != "none").then_some(PathGives {
                 kind: Kind::ToolOutput,
                 session: Some(path),
+                call: Some(path),
             })
         }
     }
@@ -1150,7 +1154,7 @@ mod tests {
     }
 
     #[test]
-    fn the_doc_of_two_ends_over_the_line_ceiling_has_the_kind_and_cut_session_its_path_gives() {
+    fn the_doc_of_two_ends_over_the_line_ceiling_has_the_kind_and_cut_ids_its_path_gives() {
         let path = "p".repeat(MAX_ID_BYTES + 72);
         let entry = entry_at(&path, "pathed", Kept::Whole(Bytes::from(line(C + 1))));
         let docs = parse(&entry);
@@ -1165,6 +1169,7 @@ mod tests {
                 &path[..MAX_ID_BYTES]
             ))
         );
+        assert_eq!(doc.call.as_deref(), Some(&path[..MAX_ID_BYTES]));
         assert_eq!(
             doc.key,
             DocKey::Line {

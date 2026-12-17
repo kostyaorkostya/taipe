@@ -46,8 +46,8 @@ impl<'b> DocRef<'b> {
     }
 
     /// Returns the one doc of a line's two ends, `first` and `last`: a doc of
-    /// their texts with a line break between them, of the kind and session
-    /// in `gives`, dated by the entry's stored time and marked truncated.
+    /// their texts with a line break between them, of the kind, session and
+    /// call in `gives`, dated by the entry's stored time and marked truncated.
     /// It is keyed by the whole line's digest across the topic, or, if it
     /// has a session, by its line within its stream.
     #[must_use]
@@ -81,7 +81,7 @@ impl<'b> DocRef<'b> {
             main: None,
             kind: gives.kind,
             tool: None,
-            call: None,
+            call: gives.call,
             text: text.into_bump_str(),
             truncated: true,
         }

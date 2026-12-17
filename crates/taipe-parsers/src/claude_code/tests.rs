@@ -528,6 +528,7 @@ fn a_tool_output_file_over_the_line_ceiling_keeps_its_kind_and_session() {
         (doc.kind, doc.session, doc.truncated),
         (Kind::ToolOutput, Some(session("s-1")), true)
     );
+    assert_eq!((&doc.tool, &doc.call), (&None, &None));
 }
 
 #[test]
