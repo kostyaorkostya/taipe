@@ -423,8 +423,9 @@ flags, such as making it non-blocking, is of the same kind.
 ### Hostile content in session logs
 
 Session logs carry text from web pages and tool output, and an agent can
-plant whole records in its own transcripts. A parser treats every line as
-hostile and makes no security decision, so the worst a record can do is to
+plant whole records in its own transcripts, and whole files beside them. A
+parser treats every entry, its stream path included, as hostile and makes
+no security decision, so the worst a record can do is to
 be classified wrongly, or to crash or stall the indexer, which the
 watchdog handles, or the verifier, which passes over the entry it crashed
 on ([spec/index.md](spec/index.md),
@@ -433,7 +434,7 @@ A line that does not parse is still searchable, so malformed records
 cannot hide their content. An entry appended under a higher line
 ceiling, here or on a server a restore or an unarchive brought it from,
 whose kept bytes do not fit the current one is searchable by its two
-ends only, as a stub is. Search carries this text into new sessions, so
+ends only, as a stub of the same file is. Search carries this text into new sessions, so
 every hit says what produced it.
 
 ### Tampered archive file
