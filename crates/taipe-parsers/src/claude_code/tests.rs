@@ -466,6 +466,141 @@ fn unparsable_lines_are_indexed_raw() {
     }
 }
 
+/// A doc's number, kind, text, tool and call.
+type Summary<'d> = (u32, Kind, &'d str, Option<&'d str>, Option<&'d str>);
+
+fn summary(docs: &[Doc]) -> Vec<Summary<'_>> {
+    docs.iter()
+        .map(|doc| {
+            (
+                doc.id.n,
+                doc.kind,
+                doc.text.as_str(),
+                doc.tool.as_deref(),
+                doc.call.as_deref(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_record_holding_a_key_of_its_set_twice_is_a_line_that_does_not_parse() {
+    let fields = [
+        r#""type":"user""#,
+        r#""uuid":"u-1""#,
+        r#""sessionId":"s-1""#,
+        r#""agentId":"a-7""#,
+        r#""timestamp":"2026-10-06T06:03:34.806Z""#,
+        r#""message":{"role":"user","content":"hi"}"#,
+        r#""content":"unread for a user record""#,
+    ];
+    let once = format!("{{{}}}", fields.join(","));
+    let (docs, links) = parse_with_links(&entry(Kept::Whole(Bytes::from(once))));
+    assert_eq!(summary(&docs), [(0, Kind::Prompt, "hi", None, None)]);
+    assert_eq!(links.len(), 1);
+    for field in fields {
+        let line = format!("{{{},{field}}}", fields.join(","));
+        let (docs, links) = parse_with_links(&entry(Kept::Whole(Bytes::from(line.clone()))));
+        assert_eq!(docs.len(), 1, "{line}: {docs:?}");
+        let doc = &docs[0];
+        assert_eq!((doc.kind, doc.text.as_str()), (Kind::Other, line.as_str()));
+        assert!(matches!(doc.key, DocKey::Line { .. }), "{line}");
+        assert_eq!((doc.session, doc.ts), (None, Some(STORED)), "{line}");
+        assert_eq!(links, [], "{line}");
+    }
+}
+
+#[test]
+fn a_message_or_block_holding_a_key_of_its_set_twice_is_an_other_doc_of_its_strings() {
+    for (message, text) in [
+        (
+            r#"{"role":"user","content":"hi","role":"user"}"#,
+            "user\nhi\nuser",
+        ),
+        (
+            r#"{"role":"assistant","content":"a","content":"b"}"#,
+            "assistant\na\nb",
+        ),
+    ] {
+        let doc = one(&record("user", message));
+        assert_eq!((doc.kind, doc.text.as_str()), (Kind::Other, text));
+        assert_eq!(doc.key, DocKey::Record("u-1".to_owned()));
+        assert_eq!(doc.session, Some(session("s-1")));
+        assert_eq!(doc.ts, Some(Timestamp(1_791_266_614_806)));
+    }
+    let docs = parse(&record(
+        "assistant",
+        r#"{"role":"assistant","content":[
+            {"type":"text","text":"a","text":"b"},
+            {"type":"tool_use","id":"t1","name":"Bash","name":"Sh","input":{"c":"ls"}},
+            {"type":"tool_result","tool_use_id":"t1","tool_use_id":"t2","content":"out"},
+            {"type":"text","type":"thinking","text":"x"},
+            {"type":"text","text":"fine"}
+        ]}"#,
+    ));
+    assert_eq!(
+        summary(&docs),
+        [
+            (0, Kind::Other, "a\nb", None, None),
+            (1, Kind::Other, "t1\nBash\nSh\nls", None, None),
+            (2, Kind::Other, "t1\nt2\nout", None, None),
+            (3, Kind::Other, "x", None, None),
+            (4, Kind::Response, "fine", None, None),
+        ]
+    );
+    assert!(
+        docs.iter()
+            .all(|doc| doc.key == DocKey::Record("u-1".to_owned()))
+    );
+}
+
+#[test]
+fn an_object_any_of_whose_types_is_image_or_document_has_no_strings() {
+    let docs = parse(&record(
+        "assistant",
+        r#"{"role":"assistant","content":[
+            {"type":"text","type":"image","text":"secret"},
+            {"type":"document","type":"text","text":"secret"},
+            {"type":"tool_use","id":"t1","name":"Bash","input":{"a":{"type":"x","type":"image","data":"secret"},"b":"kept"}},
+            {"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","type":"document","text":"secret"},{"type":"text","text":"kept"}]}
+        ]}"#,
+    ));
+    assert_eq!(
+        summary(&docs),
+        [
+            (2, Kind::ToolCall, "Bash\nkept", Some("Bash"), Some("t1")),
+            (3, Kind::ToolOutput, "kept", None, Some("t1")),
+        ]
+    );
+    let doc = one(&format!(
+        r#"{{"type":"attachment",{WRAPPER},"attachment":{{"type":"file","content":"secret","type":"image"}},"rendered":"kept"}}"#
+    ));
+    assert_eq!((doc.kind, doc.text.as_str()), (Kind::Other, "kept"));
+}
+
+#[test]
+fn a_repeat_of_any_other_key_is_passed_over_or_walked_each_time() {
+    let docs = parse(&format!(
+        r#"{{"type":"assistant",{WRAPPER},"cwd":"/b","message":{{"role":"assistant","model":"m","model":"n","content":[
+            {{"type":"text","text":"hi","citations":["c"],"citations":["d"]}},
+            {{"type":"tool_use","id":"t1","name":"Bash","input":{{"command":"a","command":"b"}}}},
+            {{"type":"server_tool_use","query":"a","query":"b"}}
+        ]}}}}"#
+    ));
+    assert_eq!(
+        summary(&docs),
+        [
+            (0, Kind::Response, "hi", None, None),
+            (1, Kind::ToolCall, "Bash\na\nb", Some("Bash"), Some("t1")),
+            (2, Kind::Other, "a\nb", None, None),
+        ]
+    );
+    let doc = one(&format!(
+        r#"{{"type":"attachment",{WRAPPER},"cwd":"/b","rendered":"a","rendered":"b"}}"#
+    ));
+    assert_eq!((doc.kind, doc.text.as_str()), (Kind::Other, "a\nb"));
+}
+
 #[test]
 fn stubs_are_indexed_as_both_ends_keyed_by_digest() {
     let entry = entry(Kept::Stub {

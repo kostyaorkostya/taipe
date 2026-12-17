@@ -348,6 +348,114 @@ fn a_listed_record_whose_named_key_holds_a_value_that_cannot_be_read_is_one_othe
     );
 }
 
+/// A doc's number, kind, text, tool and call.
+type Summary<'d> = (u32, Kind, &'d str, Option<&'d str>, Option<&'d str>);
+
+fn summary(docs: &[Doc]) -> Vec<Summary<'_>> {
+    docs.iter()
+        .map(|doc| {
+            (
+                doc.id.n,
+                doc.kind,
+                doc.text.as_str(),
+                doc.tool.as_deref(),
+                doc.call.as_deref(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_record_holding_a_key_of_its_set_twice_is_one_other_doc_of_its_raw_text() {
+    let fields = [
+        r#""step_index":1"#,
+        r#""source":"MODEL""#,
+        r#""type":"PLANNER_RESPONSE""#,
+        r#""created_at":"2026-12-16T12:49:11Z""#,
+        r#""content":"c""#,
+        r#""thinking":"t""#,
+        r#""tool_calls":[]"#,
+        r#""error":"unread for a planner record""#,
+    ];
+    let once = record(&format!("{{{}}}", fields.join(",")));
+    assert_eq!(
+        summary(&once),
+        [
+            (0, Kind::Thinking, "t", None, None),
+            (1, Kind::Response, "c", None, None),
+        ]
+    );
+    for field in fields {
+        let line = format!("{{{},{field}}}", fields.join(","));
+        let (entry, docs, links) = file(TRANSCRIPT, whole(&line));
+        assert_eq!(docs.len(), 1, "{line}: {docs:?}");
+        let doc = &docs[0];
+        assert_eq!((doc.kind, doc.text.as_str()), (Kind::Other, line.as_str()));
+        assert_eq!(doc.session, Some(session("S")));
+        assert_eq!(doc.key, line_key(&entry));
+        assert_eq!(doc.ts, Some(STORED), "{line}");
+        assert_eq!(links, [], "{line}");
+    }
+}
+
+#[test]
+fn a_tool_calls_item_holding_a_key_of_its_set_twice_is_an_other_doc_of_its_strings() {
+    let docs = record(
+        r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-12-16T12:49:11Z","tool_calls":[
+            {"name":"a","name":"b","args":{"x":"y"}},
+            {"name":"c","args":{"x":"1"},"args":{"x":"2"}},
+            {"name":"d"}
+        ]}"#,
+    );
+    assert_eq!(
+        summary(&docs),
+        [
+            (2, Kind::Other, "a\nb\ny", None, None),
+            (3, Kind::Other, "c\n1\n2", None, None),
+            (4, Kind::ToolCall, "d", Some("d"), Some("4")),
+        ]
+    );
+    assert!(docs.iter().all(|doc| doc.ts == Some(CREATED)));
+}
+
+#[test]
+fn an_object_any_of_whose_types_is_image_or_document_has_no_strings() {
+    let docs = record(
+        r#"{"step_index":9,"source":"MODEL","type":"CHECKPOINT","x":{"type":"inner","y":"secret","type":"image"},"content":"kept"}"#,
+    );
+    assert_eq!(
+        summary(&docs),
+        [(0, Kind::Other, "MODEL\nkept", None, None)]
+    );
+    let docs = record(
+        r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","tool_calls":[{"name":"run","args":{"a":{"type":"document","type":"x","b":"secret"},"c":"kept"}}]}"#,
+    );
+    assert_eq!(
+        summary(&docs),
+        [(2, Kind::ToolCall, "run\nkept", Some("run"), Some("2"))]
+    );
+}
+
+#[test]
+fn a_repeat_of_any_other_key_is_passed_over_or_walked_each_time() {
+    let docs = record(
+        r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"A","status":"B","content":"hi"}"#,
+    );
+    assert_eq!(summary(&docs), [(0, Kind::Prompt, "hi", None, None)]);
+    let docs = record(
+        r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","tool_calls":[{"name":"run","id":"1","id":"2","args":{"a":"b","a":"c"}}]}"#,
+    );
+    assert_eq!(
+        summary(&docs),
+        [(2, Kind::ToolCall, "run\nb\nc", Some("run"), Some("2"))]
+    );
+    let docs = record(r#"{"step_index":9,"source":"MODEL","type":"CHECKPOINT","x":"a","x":"b"}"#);
+    assert_eq!(
+        summary(&docs),
+        [(0, Kind::Other, "MODEL\na\nb", None, None)]
+    );
+}
+
 #[test]
 fn a_call_past_the_largest_step_has_none() {
     let calls = |step: u64| {
