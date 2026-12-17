@@ -134,7 +134,7 @@ pub struct Show {
 #[argh(subcommand, name = "session", help_triggers("-h", "--help"))]
 pub struct Session {
     /// the session's handle, or a prefix of it, as a hit or
-    /// `taipe --topic ID sessions` prints it, if a doc names the session
+    /// `taipe --topic ID sessions` prints it
     #[argh(positional)]
     pub handle: String,
     /// only this kind, as search takes it

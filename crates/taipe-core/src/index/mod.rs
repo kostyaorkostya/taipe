@@ -121,25 +121,28 @@ pub trait IndexRead {
     /// order of their children's handles.
     fn children(&self, parent: SessionHandle) -> Result<Vec<Link>, StorageError>;
 
-    /// Returns up to `limit` of the sessions that docs name whose handles
-    /// start with `prefix`, in handle order.
+    /// Returns up to `limit` of the sessions the index holds whose handles
+    /// start with `prefix`, in handle order: those it holds a row for, and
+    /// each session without one that a parent link names as parent and
+    /// whose tree holds a doc whose stored main session is in that tree.
     fn sessions_starting(
         &self,
         prefix: &HandlePrefix,
         limit: usize,
     ) -> Result<Vec<SessionHandle>, StorageError> {
-        Ok(named(self)?
+        Ok(held_sessions(self)?
             .into_iter()
             .filter(|handle| prefix.matches(&handle.0))
             .take(limit)
             .collect())
     }
 
-    /// Returns `handle` as printed among the sessions that docs name.
+    /// Returns `handle` as printed among the sessions the index holds, as
+    /// [`IndexRead::sessions_starting`] gives them.
     fn printed_session(&self, handle: SessionHandle) -> Result<Printed, StorageError> {
         Ok(Printed::handle(
             &handle.0,
-            named(self)?.into_iter().map(|session| session.0),
+            held_sessions(self)?.into_iter().map(|session| session.0),
         ))
     }
 
@@ -178,18 +181,28 @@ pub trait IndexRead {
     }
 
     /// Returns the newest doc in the time orders whose session or stored
-    /// main session is `session`.
+    /// main session is `session`, or, if no doc names `session`, whose
+    /// stored main session is in its tree.
     ///
     /// # Errors
     ///
-    /// Returns [`StorageError`] if no doc names `session`, as well as if the
+    /// Returns [`StorageError`] if no such doc exists, as well as if the
     /// store fails.
     fn newest_of(&self, session: SessionHandle) -> Result<Doc, StorageError> {
-        self.scan(None, Lsn::MAX, usize::MAX)?
-            .into_iter()
-            .filter(|doc| doc.session == Some(session) || doc.main == Some(session))
+        let docs = self.scan(None, Lsn::MAX, usize::MAX)?;
+        let names = |doc: &Doc| doc.session == Some(session) || doc.main == Some(session);
+        let tree = if docs.iter().any(names) {
+            None
+        } else {
+            Some(SessionTree::of(self, session, Lsn::MAX)?)
+        };
+        docs.into_iter()
+            .filter(|doc| match &tree {
+                None => names(doc),
+                Some(tree) => doc.main.is_some_and(|main| tree.contains(main)),
+            })
             .max_by_key(|doc| TimeKey::new(doc.ts, doc.id))
-            .ok_or_else(|| StorageError::new("no doc names the session"))
+            .ok_or_else(|| StorageError::new("no doc offers the session"))
     }
 }
 
@@ -202,6 +215,29 @@ fn named<I: IndexRead + ?Sized>(index: &I) -> Result<BTreeSet<SessionHandle>, St
         .flat_map(|doc| [doc.session, doc.main])
         .flatten()
         .collect())
+}
+
+/// Returns the sessions `index` holds, in handle order: those its docs
+/// name, and those parent links reach from a doc's stored main session,
+/// within [`SessionTree::MAX_LINKS`] of them.
+fn held_sessions<I: IndexRead + ?Sized>(
+    index: &I,
+) -> Result<BTreeSet<SessionHandle>, StorageError> {
+    let mut held = named(index)?;
+    let mains: BTreeSet<SessionHandle> = (index.scan(None, Lsn::MAX, usize::MAX)?.iter())
+        .filter_map(|doc| doc.main)
+        .collect();
+    for main in mains {
+        let mut session = main;
+        for _ in 0..SessionTree::MAX_LINKS {
+            let Some(link) = index.link(session)? else {
+                break;
+            };
+            session = link.parent;
+            held.insert(session);
+        }
+    }
+    Ok(held)
 }
 
 /// Returns the checkpoints of the entries `index` holds docs for, in LSN

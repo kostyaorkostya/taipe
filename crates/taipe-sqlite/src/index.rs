@@ -14,7 +14,7 @@ use rusqlite::{
 use taipe_core::index::{
     self, Batch, Checkpoint, Doc, DocId, DocKey, DocMeta, DocRef, EntryDocs, EntryResolution,
     HandlePrefix, Header, IndexRead, IndexWrite, KeyRef, Kind, Link, Printed, RefPrefix,
-    SessionHandle, SessionRow, Timestamp,
+    SessionHandle, SessionRow, SessionTree, TimeKey, Timestamp,
 };
 use taipe_core::log::Harness;
 use taipe_core::log::{
@@ -520,10 +520,10 @@ impl IndexDb {
         .collect()
     }
 
-    /// Returns `handle` as printed among the session handles: as long as it
-    /// takes to tell it from its two neighbours in handle order.
+    /// Returns `handle` as printed among the sessions the index holds: as
+    /// long as it takes to tell it from its two neighbours in handle order.
     fn printed(&self, handle: [u8; 16]) -> Result<Printed> {
-        let mut neighbours = Vec::with_capacity(2);
+        let mut neighbours = Vec::with_capacity(4);
         for sql in SESSION_NEIGHBOURS {
             let neighbour = self
                 .conn
@@ -534,6 +534,12 @@ impl IndexDb {
                 .optional()?;
             neighbours.extend(neighbour);
         }
+        let past = [&handle[..], &[0]].concat();
+        let rowless = [
+            self.rowless_held(&[], &handle, true, 1)?,
+            self.rowless_held(&past, &PAST_EVERY_HANDLE, false, 1)?,
+        ];
+        neighbours.extend(rowless.concat().into_iter().map(|session| session.0));
         Ok(Printed::handle(&handle, neighbours))
     }
 
@@ -545,7 +551,53 @@ impl IndexDb {
             named_params! { ":lo": lo, ":hi": hi, ":limit": bound(limit) },
             |row| row.get(0).map(SessionHandle),
         )?;
-        Ok(handles.collect::<rusqlite::Result<_>>()?)
+        let mut handles: Vec<SessionHandle> = handles.collect::<rusqlite::Result<_>>()?;
+        handles.extend(self.rowless_held(&lo, &hi, false, limit)?);
+        handles.sort_unstable();
+        handles.truncate(limit);
+        Ok(handles)
+    }
+
+    /// Returns up to `limit` of the sessions without a row that the index
+    /// holds, whose handles lie in `[lo, hi)`, in handle order, or in reverse
+    /// if `descending`.
+    fn rowless_held(
+        &self,
+        lo: &[u8],
+        hi: &[u8],
+        descending: bool,
+        limit: usize,
+    ) -> Result<Vec<SessionHandle>> {
+        let mut held = Vec::new();
+        if limit == 0 {
+            return Ok(held);
+        }
+        let mut stmt = self
+            .conn
+            .prepare_cached(ROWLESS_PARENTS[usize::from(descending)])?;
+        let mut parents = stmt.query(named_params! { ":lo": lo, ":hi": hi })?;
+        while let Some(row) = parents.next()? {
+            let parent = SessionHandle(row.get(0)?);
+            if self.tree_holds_a_main(parent)? {
+                held.push(parent);
+                if held.len() == limit {
+                    break;
+                }
+            }
+        }
+        Ok(held)
+    }
+
+    /// Returns whether the tree of `session` holds a doc whose stored main
+    /// session is in that tree.
+    fn tree_holds_a_main(&self, session: SessionHandle) -> Result<bool> {
+        for member in SessionTree::of(self, session, Lsn::MAX)?.sessions() {
+            let mut stmt = self.conn.prepare_cached(MAIN_OF_A_DOC)?;
+            if stmt.exists(named_params! { ":session": member.0 })? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn checkpoints_starting(&self, prefix: &RefPrefix, limit: usize) -> Result<Vec<Checkpoint>> {
@@ -590,13 +642,30 @@ impl IndexDb {
     }
 
     fn newest_doc(&self, session: SessionHandle) -> Result<Doc> {
-        Ok(self.conn.prepare_cached(NEWEST_OF)?.query_row(
-            named_params! {
-                ":session": session.0,
-                ":bound": bound(self.line_ceiling),
-            },
-            |row| self.doc(row),
-        )?)
+        let newest = |sql, session: SessionHandle| -> Result<Option<Doc>> {
+            Ok(self
+                .conn
+                .prepare_cached(sql)?
+                .query_row(
+                    named_params! {
+                        ":session": session.0,
+                        ":bound": bound(self.line_ceiling),
+                    },
+                    |row| self.doc(row),
+                )
+                .optional()?)
+        };
+        if let Some(doc) = newest(NEWEST_OF, session)? {
+            return Ok(doc);
+        }
+        let mut found = None;
+        for member in SessionTree::of(self, session, Lsn::MAX)?.sessions() {
+            found = found
+                .into_iter()
+                .chain(newest(NEWEST_OF_MAIN, member)?)
+                .max_by_key(|doc: &Doc| TimeKey::new(doc.ts, doc.id));
+        }
+        Ok(found.ok_or_else(|| StorageError::new("no doc offers the session"))?)
     }
 
     fn session_row(&self, handle: SessionHandle) -> Result<Option<SessionRow>> {
@@ -1072,6 +1141,39 @@ const NEWEST_OF: &str = concat!(
          ORDER BY t DESC, lsn DESC, n DESC
          LIMIT 1)"
 );
+
+/// The newest doc in the time orders of those whose stored main session is
+/// `:session`.
+const NEWEST_OF_MAIN: &str = concat!(
+    "SELECT ",
+    doc_columns!(),
+    " FROM docs",
+    handles!(),
+    "WHERE docs.id = (
+         SELECT id FROM docs
+         WHERE main = (SELECT id FROM sessions WHERE handle = :session)
+         ORDER BY ",
+    time_key!(),
+    " DESC, lsn DESC, n DESC
+         LIMIT 1)"
+);
+
+/// Whether a doc's stored main session is `:session`.
+const MAIN_OF_A_DOC: &str = "SELECT 1 FROM docs
+     WHERE main = (SELECT id FROM sessions WHERE handle = :session)";
+
+/// The sessions that parent links name as parent and no row holds, with
+/// handles in `[:lo, :hi)`: in handle order, then in reverse.
+const ROWLESS_PARENTS: [&str; 2] = [
+    "SELECT DISTINCT parent FROM links
+     WHERE parent >= :lo AND parent < :hi
+       AND NOT EXISTS (SELECT 1 FROM sessions WHERE handle = links.parent)
+     ORDER BY parent",
+    "SELECT DISTINCT parent FROM links
+     WHERE parent >= :lo AND parent < :hi
+       AND NOT EXISTS (SELECT 1 FROM sessions WHERE handle = links.parent)
+     ORDER BY parent DESC",
+];
 
 const LINK: &str = "SELECT parent, lsn FROM links WHERE child = :child";
 
@@ -1762,9 +1864,10 @@ mod tests {
     use taipe_core::log::conformance::{push, stream};
 
     use super::{
-        CHILDREN, DROP_SESSION, ENTRIES_STARTING, FIRST_CALL, KEY_BYTES, LINK, LINKS_AT, NEWEST_OF,
-        PRINTED_ENTRY, SESSION_NEIGHBOURS, SESSION_ROW, SESSIONS_STARTING, SqliteIndex,
-        SqliteIndexReader, UNNAMED_SESSIONS,
+        CHILDREN, DROP_SESSION, ENTRIES_STARTING, FIRST_CALL, KEY_BYTES, LINK, LINKS_AT,
+        MAIN_OF_A_DOC, NEWEST_OF, NEWEST_OF_MAIN, PRINTED_ENTRY, ROWLESS_PARENTS,
+        SESSION_NEIGHBOURS, SESSION_ROW, SESSIONS_STARTING, SqliteIndex, SqliteIndexReader,
+        UNNAMED_SESSIONS,
     };
     use crate::{SqliteLog, SqliteReader};
     use taipe_core::index::SessionHandle;
@@ -1955,6 +2058,34 @@ mod tests {
                 &["sqlite_autoindex_sessions_1 (handle>? AND handle<?)"],
             ),
             (SESSION_ROW, &["sqlite_autoindex_sessions_1 (handle=?)"]),
+            (
+                ROWLESS_PARENTS[0],
+                &[
+                    "links_parents (parent>? AND parent<?)",
+                    "sqlite_autoindex_sessions_1 (handle=?)",
+                ],
+            ),
+            (
+                ROWLESS_PARENTS[1],
+                &[
+                    "links_parents (parent>? AND parent<?)",
+                    "sqlite_autoindex_sessions_1 (handle=?)",
+                ],
+            ),
+            (
+                MAIN_OF_A_DOC,
+                &[
+                    "docs_mains (main=?)",
+                    "sqlite_autoindex_sessions_1 (handle=?)",
+                ],
+            ),
+            (
+                NEWEST_OF_MAIN,
+                &[
+                    "docs_mains (main=?)",
+                    "sqlite_autoindex_sessions_1 (handle=?)",
+                ],
+            ),
             (
                 SESSION_NEIGHBOURS[0],
                 &["sqlite_autoindex_sessions_1 (handle<?)"],

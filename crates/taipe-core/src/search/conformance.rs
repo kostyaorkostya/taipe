@@ -81,7 +81,11 @@ macro_rules! search_conformance {
             a_child_s_docs_wait_for_its_link,
             cycles_and_long_chains_end_the_walk,
             a_collapsed_search_lists_main_sessions,
-            a_collapsed_hit_prints_a_main_session_without_a_row,
+            a_main_session_without_a_row_names_its_tree,
+            a_start_naming_no_session_the_index_holds_is_stale,
+            a_session_without_a_row_stays_held_once_it_has_a_parent,
+            a_session_without_a_row_is_offered_by_its_tree_s_newest_doc,
+            a_link_stated_after_a_page_s_position_does_not_change_a_rowless_parent_s_page,
             a_link_stated_after_a_page_s_position_does_not_change_a_collapsed_page,
             a_collapsed_walk_ends_on_long_chains_and_cycles,
             a_claude_code_session_is_offered_by_the_doc_sessions_lists_it_by,
@@ -1023,9 +1027,10 @@ pub fn a_collapsed_search_lists_main_sessions(index: &mut dyn Searchable) {
     }
 }
 
-/// A main session reached by a link alone has no row: a collapsed hit
-/// prints its handle, and a start of it names no session.
-pub fn a_collapsed_hit_prints_a_main_session_without_a_row(index: &mut dyn Searchable) {
+/// Loads an Antigravity-shaped tree: `r`, a parent no doc names, whose
+/// child `k` has docs, and `x`, a session of its own. The link is stated by
+/// an entry without docs.
+fn rowless_parent(index: &mut dyn Searchable) {
     index.reset(HEADER).expect("reset");
     apply_links(
         index,
@@ -1036,26 +1041,196 @@ pub fn a_collapsed_hit_prints_a_main_session_without_a_row(index: &mut dyn Searc
         ],
         [link(2, "k", "r")],
     );
-    let hits = hits_with_handles(index, &collapsed(Order::Oldest, &[], 1));
-    let rowless = printed_among("r", &["k", "x"]);
+}
+
+fn search_ok(index: &dyn Searchable, query: &Query) -> Page {
+    index
+        .search(query, &PlainSeal, &Interrupt::NEVER, &Counts::default())
+        .expect("search")
+}
+
+/// A main session reached by a link alone has no row: a collapsed hit and
+/// `sessions` print its handle, and a start of it names its tree.
+pub fn a_main_session_without_a_row_names_its_tree(index: &mut dyn Searchable) {
+    rowless_parent(index);
+    let rowless = printed_among("r", &["k", "x", "r"]);
     assert_eq!(
-        hits,
+        hits_with_handles(index, &collapsed(Order::Oldest, &[], 1)),
         [
             (1, Some(rowless.clone())),
-            (3, Some(printed_among("x", &["k", "x"])))
+            (3, Some(printed_among("x", &["k", "x", "r"])))
+        ]
+    );
+    let listed = search_ok(index, &collapsed(Order::Newest, &[], super::MAX_LIMIT));
+    let printed: Vec<_> = listed.hits.iter().map(|hit| hit.session.clone()).collect();
+    assert_eq!(
+        printed,
+        [
+            Some(printed_among("x", &["k", "x", "r"])),
+            Some(rowless.clone())
         ]
     );
     let start: HandlePrefix = rowless.0.parse().unwrap();
+    let session = Query {
+        order: Order::Oldest,
+        ..sessions_query(vec![start.clone()], vec![])
+    };
+    assert_eq!(pages(index, &session).concat(), [1]);
+    for (order, terms, expected) in in_every_order(&[1]) {
+        let query = keeping(&["r"], order, terms, 1);
+        assert_eq!(pages(index, &query).concat(), expected, "{query:?}");
+    }
+    let excluded = Query {
+        order: Order::Oldest,
+        ..sessions_query(vec![], vec![start])
+    };
+    assert_eq!(pages(index, &excluded).concat(), [3]);
+    let offered = index.newest_of(handle("r")).expect("newest_of");
+    assert_eq!(offered.id.lsn.0, 1);
+}
+
+/// A start is stale when it begins no handle of a session with a row or of
+/// a parent no doc names whose tree holds a doc whose stored main session
+/// is in it.
+pub fn a_start_naming_no_session_the_index_holds_is_stale(index: &mut dyn Searchable) {
+    rowless_parent(index);
+    apply_links(index, 5, [], [link(4, "orphan", "r"), link(5, "c", "e")]);
+    for name in ["nobody", "orphan", "c", "e"] {
+        let refused = index.search(
+            &sessions_query(vec![whole(name)], vec![]),
+            &PlainSeal,
+            &Interrupt::NEVER,
+            &Counts::default(),
+        );
+        assert!(
+            matches!(refused, Err(SearchError::UnknownSession(Input::Session(0)))),
+            "{name}: {refused:?}"
+        );
+    }
+    assert_eq!(found(index, &keeping(&["r"], Order::Oldest, &[], 10)), [1]);
+    assert_eq!(
+        index.printed_session(handle("r")).unwrap(),
+        printed_among("r", &["k", "x"])
+    );
+}
+
+/// A parent no doc names stays held once a later link gives it a parent of
+/// its own, and that parent is held too.
+pub fn a_session_without_a_row_stays_held_once_it_has_a_parent(index: &mut dyn Searchable) {
+    rowless_parent(index);
+    apply_links(index, 4, [], [link(4, "r", "g")]);
+    for name in ["r", "g"] {
+        assert_eq!(
+            found(index, &keeping(&[name], Order::Oldest, &[], 10)),
+            [1],
+            "{name}"
+        );
+    }
+    let names = ["k", "x", "r", "g"];
+    let start: HandlePrefix = printed_among("r", &names).0.parse().unwrap();
+    assert_eq!(found(index, &sessions_query(vec![start], vec![])), [1]);
+    assert_eq!(
+        hits_with_handles(index, &collapsed(Order::Oldest, &[], 10))[0],
+        (1, Some(printed_among("g", &names)))
+    );
+}
+
+/// A parent no doc names, whose handle shares its first 8 hex places with
+/// that of a session with a row, prints one more than they share, and is
+/// offered for their start by the newest doc whose stored main session is
+/// in its tree.
+pub fn a_session_without_a_row_is_offered_by_its_tree_s_newest_doc(index: &mut dyn Searchable) {
+    let [first, second] = crate::index::conformance::CROWDED;
+    for (rowless, named) in [(first, second), (second, first)] {
+        crowded_with_a_rowless_parent(index, rowless, named);
+    }
+}
+
+fn crowded_with_a_rowless_parent(index: &mut dyn Searchable, rowless: &str, named: &str) {
+    index.reset(HEADER).expect("reset");
+    apply_links(
+        index,
+        5,
+        [
+            dated(1, Some(5), Some("k"), "older child"),
+            dated(2, Some(9), Some("j"), "newer child"),
+            dated(3, Some(7), Some(named), "named"),
+            dated(5, Some(20), Some("i"), "under another main").of("i", Some("m")),
+        ],
+        [
+            link(4, "k", rowless),
+            link(4, "j", rowless),
+            link(5, "i", rowless),
+        ],
+    );
+    let sessions = ["k", "j", named, "i", "m", rowless];
+    let printed = |name: &str| printed_among(name, &sessions);
+    assert_eq!(printed(rowless).0.len(), 9);
+    assert_eq!(
+        index.printed_session(handle(rowless)).unwrap(),
+        printed(rowless)
+    );
+    assert_eq!(
+        index.printed_session(handle(named)).unwrap(),
+        printed(named)
+    );
     let refused = index.search(
-        &sessions_query(vec![start], vec![]),
+        &sessions_query(vec!["08af2042".parse().unwrap()], vec![]),
         &PlainSeal,
         &Interrupt::NEVER,
         &Counts::default(),
     );
-    assert!(
-        matches!(refused, Err(SearchError::UnknownSession(Input::Session(0)))),
-        "{refused:?}"
+    let Err(SearchError::Ambiguous(ambiguous)) = refused else {
+        panic!("not ambiguous: {refused:?}");
+    };
+    let candidates: Vec<_> = (ambiguous.candidates.iter())
+        .map(|candidate| {
+            (
+                candidate.handle.clone(),
+                candidate.ts,
+                candidate.text.as_str(),
+            )
+        })
+        .collect();
+    let mut expected = vec![
+        (printed(rowless), Some(Timestamp(9)), "newer child"),
+        (printed(named), Some(Timestamp(7)), "named"),
+    ];
+    expected.sort_by(|a, b| a.0.0.cmp(&b.0.0));
+    assert_eq!(candidates, expected);
+    assert!(!ambiguous.more);
+}
+
+/// A link stated after a page's position does not change a page of a
+/// parent no doc names.
+pub fn a_link_stated_after_a_page_s_position_does_not_change_a_rowless_parent_s_page(
+    index: &mut dyn Searchable,
+) {
+    index.reset(HEADER).expect("reset");
+    apply_links(
+        index,
+        3,
+        [
+            dated(1, Some(1), Some("k"), "word"),
+            dated(3, Some(3), Some("k"), "word"),
+        ],
+        [link(2, "k", "r")],
     );
+    let query = keeping(&["r"], Order::Oldest, &[], 1);
+    let first = search_ok(index, &query);
+    assert_eq!(lsns(&first), [1]);
+    apply_links(
+        index,
+        5,
+        [dated(4, Some(2), Some("l"), "word")],
+        [link(5, "l", "r")],
+    );
+    let later = Query {
+        after: first.next,
+        ..query.clone()
+    };
+    assert_eq!(pages(index, &later).concat(), [3]);
+    assert_eq!(pages(index, &query).concat(), [1, 4, 3]);
 }
 
 pub fn a_link_stated_after_a_page_s_position_does_not_change_a_collapsed_page(
