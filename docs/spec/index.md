@@ -143,6 +143,10 @@ kept, and later ones are skipped. The doc key (`DocKey`) is
   the middle it lacks, the whole line's digest, across the topic;
 - for a doc of a line's two ends with a session, which its stream path
   gave it, its line within its stream: the stream and the line's digest;
+- for a skipped or a lost entry's placeholder ([Skips](#skips)), its line
+  within its stream, as a key of its own kind: it is the key of another
+  entry's placeholder for the same line, and never the key of any other
+  doc;
 - for any other doc, the agent's id for the record, when it has one;
 - for a record without one, its line within its stream: the stream and the
   line's digest.
@@ -562,9 +566,11 @@ The index's side of that contract:
   no entry's. One indexer serves every topic and LSNs are per topic, so a
   beat names the topic with the LSN.
 - In place of an entry in its skip set, the indexer applies one `Other`
-  doc, numbered 0 and keyed by the entry's line, whose text is
-  `[SKPPD]`, which does not say why. The entry's checkpoint is recorded
-  as for any other.
+  doc, numbered 0 and keyed as a placeholder ([Copies](#copies)), whose
+  text is `[SKPPD]`, which does not say why. It is a copy only of an
+  earlier placeholder of the same line, and a doc a parser yields for that
+  line, before or after it, is never a copy of it. The entry's checkpoint
+  is recorded as for any other.
 - The indexer applies the same doc in place of a lost entry
   ([log.md](log.md#entries-and-lsns)), which it does not parse.
 - The doc is stored with its batch, so an entry's skip needs no state of
