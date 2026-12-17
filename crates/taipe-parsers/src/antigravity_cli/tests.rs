@@ -311,8 +311,8 @@ fn odd_tool_calls_become_other_docs_numbered_as_their_calls_would_be() {
 }
 
 #[test]
-fn a_listed_record_whose_named_key_holds_a_value_the_walk_rejects_is_one_other_doc_of_its_raw_text()
-{
+fn a_listed_record_whose_named_key_holds_a_value_that_cannot_be_read_is_one_other_doc_of_its_raw_text()
+ {
     let planner = r#""source":"MODEL","type":"PLANNER_RESPONSE""#;
     let result = r#""source":"MODEL","type":"GENERIC""#;
     let prompt = r#""source":"USER_EXPLICIT","type":"USER_INPUT""#;
@@ -585,7 +585,8 @@ fn an_entry_of_a_path_the_parser_does_not_know_is_one_other_doc_of_its_raw_text(
 }
 
 #[test]
-fn a_record_or_metadata_file_holding_a_value_the_walk_rejects_is_one_other_doc_of_its_raw_text() {
+fn a_record_or_metadata_file_holding_a_value_that_cannot_be_read_is_one_other_doc_of_its_raw_text()
+{
     let bad: [&[u8]; 3] = [b"1e400", b"\"\\udc00\"", b"\"\xff\""];
     let mut cases: Vec<(&[u8], Vec<u8>)> = Vec::new();
     for value in bad {

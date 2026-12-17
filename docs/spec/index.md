@@ -470,9 +470,8 @@ component:
     `<session>`, keyed by its line within its stream: of its strings when
     it is UTF-8 JSON whose strings can be read, of its raw text when it is
     not, and of its two ends for a stub or an entry over the line
-    ceiling. It is no doc
-    where its text is empty or the doc is never indexed
-    ([Parsers](#parsers)).
+    ceiling. It is no doc where its text is empty or the doc is never
+    indexed ([Parsers](#parsers)).
 - Any other entry is one whose stream path the parser does not know
   ([Parsers](#parsers)).
 
@@ -512,9 +511,10 @@ and the keys the table names.
   item `i` 2 + `i`.
 - `tool_calls` is expected to be an array of objects whose `name`, if
   present and not null, is a string; an item without `name`, or with a
-  null one, is a `ToolCall` with no `tool`. A `tool_calls` that is not an array is one `Other` doc of its
-  strings, numbered 2; an item that is not such an object is one `Other`
-  doc of its strings, numbered as its `ToolCall` would be.
+  null one, is a `ToolCall` with no `tool`. A `tool_calls` that is not
+  an array is one `Other` doc of its strings, numbered 2; an item that is
+  not such an object is one `Other` doc of its strings, numbered as its
+  `ToolCall` would be.
 - A `ToolOutput`, of a record or of a tool output file, names no tool, so
   applying it takes the tool of the first `ToolCall` of its session and
   `call` ([Docs](#docs)).

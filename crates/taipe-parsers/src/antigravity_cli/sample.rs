@@ -183,6 +183,7 @@ fn folding_the_sample_gives_its_docs_txt() {
 
 #[test]
 fn the_sample_s_long_output_is_cut_in_its_record_and_whole_in_its_file() {
+    let (root_name, _) = documented_root();
     let session = "6b20551e-ec7e-4027-beb4-0b17af87a12e";
     let dir = sample_dir()
         .join("root")
@@ -196,7 +197,7 @@ fn the_sample_s_long_output_is_cut_in_its_record_and_whole_in_its_file() {
     let file = std::fs::read(dir.join("steps/2/output.txt")).unwrap();
     let parse = |path: &str, bytes: &[u8]| {
         let entry = entry_at(
-            format!("agy/{session}/.system_generated/{path}").as_bytes(),
+            format!("{root_name}/{session}/.system_generated/{path}").as_bytes(),
             Kept::Whole(Bytes::copy_from_slice(bytes)),
         );
         let arena = Bump::new();

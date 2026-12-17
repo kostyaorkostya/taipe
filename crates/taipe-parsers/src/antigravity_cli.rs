@@ -21,10 +21,10 @@ const FIRST_CALL: usize = 2;
 
 /// Antigravity CLI's session logs. Tells a transcript's record from a tool
 /// output file and a subagent's metadata file by the stream path, whose
-/// conversation directory is the session of every doc of those three. Its records embed no
-/// API object, so it reads the keys of the harness's own rows that give the
-/// kind, the text and the call, and names a tool's call by its position in
-/// the conversation.
+/// conversation directory is the session of every doc of those three. Its
+/// records embed no API object, so it reads the keys of the harness's own
+/// rows that give the kind, the text and the call, and names a tool's call
+/// by its position in the conversation.
 pub struct AntigravityCli;
 
 /// What an entry is, by its stream path, counted from the root's name.
@@ -177,7 +177,7 @@ impl Parser for AntigravityCli {
 }
 
 /// Reads a metadata file: the `conversationId` of a JSON object when it is a
-/// string that decodes, or `None` for any other JSON value. A second
+/// string that can be read, or `None` for any other JSON value. A second
 /// `conversationId` is an error.
 struct ChildSeed<'b>(&'b Bump);
 

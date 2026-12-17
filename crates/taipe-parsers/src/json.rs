@@ -21,7 +21,7 @@ impl<'b> Str<'b> {
         }
     }
 
-    /// Returns `value` if it is a JSON string that decodes.
+    /// Returns `value` if it is a JSON string that can be read.
     pub fn of(value: Option<&'b RawValue>) -> Option<Self> {
         value.and_then(|value| serde_json::from_str(value.get()).ok())
     }
