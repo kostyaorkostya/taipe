@@ -73,16 +73,19 @@ jobs:
             runner: ubuntu-26.04
           - browser: firefox
             runner: ubuntu-26.04
-          - browser: safari
-            runner: macos-26
+          - browser: webkit
+            runner: ubuntu-26.04
     name: browser (${{ matrix.browser }})
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - if: matrix.browser == 'safari'
-        run: sudo safaridriver --enable
+      - if: matrix.browser == 'webkit'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends webkit2gtk-driver xvfb
+          sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
       - run: rustup target add wasm32-unknown-unknown
       - id: lock
         run: echo "wasm-bindgen=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')" >>"$GITHUB_OUTPUT"
@@ -93,12 +96,16 @@ jobs:
       - env:
           BROWSER: ${{ matrix.browser }}
         run: |
+          run=()
           case $BROWSER in
             chrome) export CHROMEDRIVER=$CHROMEWEBDRIVER/chromedriver ;;
             firefox) export GECKODRIVER=$GECKOWEBDRIVER/geckodriver ;;
-            safari) export SAFARIDRIVER=/usr/bin/safaridriver ;;
+            webkit)
+              export SAFARIDRIVER=/usr/bin/WebKitWebDriver
+              run=(xvfb-run --auto-servernum)
+              ;;
           esac
-          cargo test-browser --locked
+          "${run[@]}" cargo test-browser --locked
 
   fuzz:
     runs-on: ubuntu-26.04
