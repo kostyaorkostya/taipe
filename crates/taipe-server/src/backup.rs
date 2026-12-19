@@ -835,6 +835,8 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("backup.sock");
         let listener = UnixListener::bind(&path).unwrap();
+        let client = UnixStream::connect(&path).unwrap();
+        client.set_read_timeout(Some(WITHIN)).unwrap();
         let (ours, theirs) = UnixStream::pair().unwrap();
         worker(theirs);
         let (stopper, stop) = UnixStream::pair().unwrap();
@@ -853,8 +855,6 @@ mod tests {
                 Serving::new(role, client, limits, &SystemClock).run(&listener, stop.as_fd());
             let _ = done.send(served);
         });
-        let client = UnixStream::connect(&path).unwrap();
-        client.set_read_timeout(Some(WITHIN)).unwrap();
         Served {
             dir,
             client,
