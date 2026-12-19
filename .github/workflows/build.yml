@@ -72,3 +72,60 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
         run: sudo scripts/units-check.sh "dist/taipe-$TARGET" "dist/taipe-server-$TARGET" "dist/taipe-collector-$TARGET"
+
+  perf:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [smoke, large]
+        platform:
+          - runner: ubuntu-26.04
+            target: x86_64-unknown-linux-musl
+          - runner: ubuntu-26.04-arm
+            target: aarch64-unknown-linux-musl
+    name: perf (${{ matrix.scenario }}, ${{ matrix.platform.target }})
+    runs-on: ${{ matrix.platform.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts
+            perf
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - run: chmod +x dist/taipe-*
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv sync --project perf --locked
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: inferno@0.12.8
+      - name: Install perf and let it record
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends "linux-tools-$(uname -r)"
+          sudo sysctl kernel.perf_event_paranoid=2
+          perf --version
+      - name: Run the scenario on the release binaries, then profiled on those with symbols
+        env:
+          SCENARIO: ${{ matrix.scenario }}
+          TARGET: ${{ matrix.platform.target }}
+        run: |
+          cg=/sys/fs/cgroup/ci
+          sudo mkdir "$cg"
+          echo "+cpu +memory +io" | sudo tee /sys/fs/cgroup/cgroup.subtree_control >/dev/null
+          sudo chown -R "$(id -u)" "$cg"
+          mkdir "$cg/harness" "$cg/perf"
+          echo "+cpu +memory +io" >"$cg/cgroup.subtree_control"
+          echo $$ | sudo tee "$cg/harness/cgroup.procs" >/dev/null
+          scripts/perf-scenario.sh "$SCENARIO" dist "$TARGET" "$cg/perf" perf/runs
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: perf-${{ matrix.scenario }}-${{ matrix.platform.target }}
+          path: perf/runs/
+          if-no-files-found: ignore
+          retention-days: 30

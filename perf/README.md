@@ -125,6 +125,14 @@ indexing, for two minutes. Its corpus and query set are made as the smoke
 scenario's, with `--bytes 200000000`, `perf/corpora/large` and
 `large-index.toml`.
 
+`scripts/perf-scenario.sh` takes these steps for either scenario on the
+binaries of `scripts/release-build.sh`: it makes the corpus and the query
+set, runs the scenario on the stripped binaries, then profiled on the
+`.symbols` ones. CI runs it for both scenarios on each architecture on
+every push and keeps the run directories as the artifacts
+`perf-<scenario>-<target>`; its runners are shared machines, so their
+numbers compare with no other run's.
+
 The run ends by writing its report, unless it was stopped at once. Write
 the report of a run directory, again or for a run stopped at once or whose
 perf harness died, with:
