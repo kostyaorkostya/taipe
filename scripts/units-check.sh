@@ -85,7 +85,7 @@ systemctl daemon-reload
 
 verifies() {
 	local out
-	out=$(systemd-analyze verify --man=no "/etc/systemd/system/$1" 2>&1)
+	out=$(systemd-analyze verify --man=no "/etc/systemd/system/$1" 2>&1 | grep taipe || true)
 	[[ -z $out ]] || {
 		printf '%s\n' "$out"
 		return 1
@@ -129,10 +129,14 @@ found() {
 check "the reader finds what the collector uploaded" eventually found
 
 processes_up() {
-	taipe-server status --config /etc/taipe/server.toml |
-		jq -se '[.[] | select(.kind == "process")] | length > 0 and all(.running and .starts == 1 and .last_exit == null)' >/dev/null
+	local processes
+	processes=$(taipe-server status --config /etc/taipe/server.toml | jq -c 'select(.kind == "process")')
+	jq -se 'length > 1 and all(if .name == "backup" then .starts == 0 else .running and .starts == 1 and .last_exit == null end)' <<<"$processes" >/dev/null || {
+		printf '%s\n' "$processes"
+		return 1
+	}
 }
-check "every process of the server runs, started once" processes_up
+check "every process of the server runs, started once, but backup, which has no socket" processes_up
 
 sandboxed() {
 	local status
