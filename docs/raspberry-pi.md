@@ -44,8 +44,8 @@ These ask only for a line in `/boot/firmware/cmdline.txt` and a reboot.
 - systemd 258 or later: so that a unit can combine `DelegateSubgroup=` with
   `ProtectControlGroups=private` (systemd commit f8f67eab70); 257 roots the
   cgroup namespace at the subgroup. The example unit,
-  docs/taipe-server.service, sets no `DelegateSubgroup=` and works with
-  either.
+  docs/systemd/taipe-server.service, sets no `DelegateSubgroup=` and works
+  with either.
 
 ## What a backup and a restore hold in memory
 

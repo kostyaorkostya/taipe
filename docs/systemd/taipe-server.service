@@ -1,0 +1,56 @@
+[Unit]
+Description=taipe server
+Requires=taipe-ingest.socket taipe-query.socket taipe-admin.socket taipe-metrics.socket
+After=taipe-ingest.socket taipe-query.socket taipe-admin.socket taipe-metrics.socket
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/taipe-server run --config /etc/taipe/server.toml
+Sockets=taipe-ingest.socket taipe-query.socket taipe-admin.socket taipe-metrics.socket
+DynamicUser=yes
+StateDirectory=taipe
+StateDirectoryMode=0700
+LoadCredential=server.key:/etc/taipe/server.key
+KillMode=mixed
+Restart=on-failure
+OOMScoreAdjust=-500
+Delegate=cpu memory
+# Not DelegateSubgroup=: before systemd 258 (f8f67eab70) it roots the cgroup
+# namespace at the subgroup, where the starter cannot make the processes'
+# cgroups.
+ProtectControlGroups=private
+#MemoryMax=2G
+#MemoryLow=64M
+#CPUQuota=200%
+
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+PrivateUsers=self
+PrivateNetwork=yes
+PrivateDevices=yes
+PrivateIPC=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+RestrictAddressFamilies=AF_UNIX
+SocketBindDeny=any
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

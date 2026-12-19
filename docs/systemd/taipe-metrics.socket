@@ -1,0 +1,12 @@
+[Unit]
+Description=taipe metrics socket
+
+[Socket]
+ListenStream=/run/taipe/metrics.sock
+SocketMode=0600
+DirectoryMode=0700
+FileDescriptorName=metrics
+Service=taipe-server.service
+
+[Install]
+WantedBy=sockets.target

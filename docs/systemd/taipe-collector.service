@@ -1,0 +1,50 @@
+[Unit]
+Description=taipe collector
+Wants=network-online.target
+After=network-online.target
+RequiresMountsFor=/srv/taipe/roots/claude
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/taipe-collector --config /etc/taipe/collector.toml
+User=taipe-collector
+Group=taipe-collector
+LoadCredential=collector.credential:/etc/taipe/collector.credential
+Restart=on-failure
+RestartPreventExitStatus=2 3 4
+TemporaryFileSystem=/srv:ro
+BindReadOnlyPaths=/srv/taipe/roots/claude
+IPAddressDeny=any
+IPAddressAllow=192.0.2.10
+
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+PrivateUsers=self
+PrivateDevices=yes
+PrivateIPC=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SocketBindDeny=any
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

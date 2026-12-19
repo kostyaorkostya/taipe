@@ -1,0 +1,9 @@
+server = "192.0.2.10:4433"
+credential = "collector.credential"
+
+[[root]]
+name = "claude"
+path = "/srv/taipe/roots/claude"
+harness = "claude-code-cli"
+transcripts = ["**/*.jsonl"]
+write_once = ["**/subagents/*.meta.json", "**/tool-results/*.txt"]

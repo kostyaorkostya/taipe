@@ -1,0 +1,10 @@
+[Unit]
+Description=taipe query listener
+
+[Socket]
+ListenStream=4434
+FileDescriptorName=query
+Service=taipe-server.service
+
+[Install]
+WantedBy=sockets.target

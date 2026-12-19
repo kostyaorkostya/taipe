@@ -1,0 +1,8 @@
+[Unit]
+Description=Claude Code transcripts of agent, owned by taipe-collector
+
+[Mount]
+What=/home/agent/.claude/projects
+Where=/srv/taipe/roots/claude
+Options=bind,ro,X-mount.idmap=u:1000:990:1 g:1000:990:1
+DirectoryMode=0700

@@ -1,0 +1,12 @@
+[Unit]
+Description=taipe admin socket
+
+[Socket]
+ListenStream=/run/taipe/admin.sock
+SocketMode=0600
+DirectoryMode=0700
+FileDescriptorName=admin
+Service=taipe-server.service
+
+[Install]
+WantedBy=sockets.target

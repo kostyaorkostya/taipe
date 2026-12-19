@@ -174,8 +174,15 @@ issued again.
 
 ## Running the server
 
-`docs/taipe-server.service` is an example unit. Its main process is the
-starter.
+`docs/systemd/` holds example units for systemd 257 or later, which
+`scripts/units-check.sh` installs and runs on a disposable machine.
+`taipe-server.service` runs the server as a dynamic user, its main process
+the starter, with the sockets of `taipe-ingest.socket`,
+`taipe-query.socket`, `taipe-admin.socket` and `taipe-metrics.socket`.
+Handed its sockets, the server needs no network of its own, and the unit
+gives it none (`PrivateNetwork=`). The admin and metrics sockets are in
+`/run/taipe`, reachable by root alone. `server.toml` is the configuration
+it reads.
 
 - The executable. The user the server runs as must be able to read the
   server's executable, not only run it: the starter reads it for its
@@ -848,6 +855,26 @@ runs the collector as a user of its own, with its roots bound read-only
 user's) into an otherwise empty tree (`TemporaryFileSystem=`), its
 credential from `LoadCredential=`, and `IPAddressDeny=any` with
 `IPAddressAllow=` the server's address.
+
+`docs/systemd/` holds such a unit, `taipe-collector.service`, with what it
+needs:
+
+- `sysusers.d/taipe-collector.conf`: the collector's user, with a fixed
+  uid, since an idmapped mount names uids, not users, and is made before
+  the service starts.
+- `srv-taipe-roots-claude.mount`: the agent's `~/.claude/projects` at
+  `/srv/taipe/roots/claude`, read-only, its owner shown as the collector's
+  user (`X-mount.idmap=` in mount(8), util-linux 2.39 or later). Through
+  it, a file of any other owner shows as the overflow uid and cannot be
+  read, even by the agent. The file system of the root must support
+  idmapped mounts, as ext4, xfs, btrfs and tmpfs do and NFS and CIFS do
+  not.
+- `tmpfiles.d/taipe-collector.conf`: `/srv/taipe` as root's alone, so that
+  no other user reaches the mount.
+- `collector.toml`: the configuration it reads.
+
+Replace the example's uids, home directory and server address with the
+host's own, one mount for each root.
 
 What the collector reads and sends is in
 [spec/collector.md](spec/collector.md).

@@ -1,0 +1,10 @@
+[Unit]
+Description=taipe ingest listener
+
+[Socket]
+ListenStream=4433
+FileDescriptorName=ingest
+Service=taipe-server.service
+
+[Install]
+WantedBy=sockets.target
