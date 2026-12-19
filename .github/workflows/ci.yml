@@ -84,7 +84,9 @@ jobs:
       - if: matrix.browser == 'webkit'
         run: |
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends webkit2gtk-driver xvfb
+          sudo apt-get install --yes --no-install-recommends webkitgtk-webdriver libwebkitgtk-6.0-4 xvfb
+          minibrowser=$(grep -m1 '/MiniBrowser$' < <(strings /usr/bin/WebKitWebDriver))
+          ls -l "$minibrowser"
           sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
       - run: rustup target add wasm32-unknown-unknown
       - id: lock
