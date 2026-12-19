@@ -58,9 +58,11 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           sha256sum --check SHA256SUMS
-          for bin in taipe taipe-server taipe-collector; do
-            chmod +x "$bin-$TARGET"
-            "./$bin-$TARGET" --help >/dev/null
+          for bin in taipe taipe-server taipe-collector taipe-bench; do
+            for file in "$bin-$TARGET" "$bin-$TARGET.symbols"; do
+              chmod +x "$file"
+              "./$file" --help >/dev/null
+            done
           done
       - name: Check the server's cgroups under systemd
         env:

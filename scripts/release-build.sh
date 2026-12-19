@@ -2,19 +2,15 @@
 set -euo pipefail
 
 usage() {
-	echo "usage: ${0##*/} [--keep-symbols] [TARGET...]" >&2
+	echo "usage: ${0##*/} [TARGET...]" >&2
 	exit 2
 }
 
-keep_symbols=false
-if [[ ${1-} == --keep-symbols ]]; then
-	keep_symbols=true
-	shift
-fi
 [[ ${1-} != -* ]] || usage
 
 declare -A profiles=(
 	["taipe-server"]=release
+	["taipe-bench"]=release
 	["taipe"]=release-small
 	["taipe-collector"]=release-small
 )
@@ -81,11 +77,9 @@ rustflags=(
 for remap in "${remaps[@]}"; do
 	rustflags+=("--remap-path-prefix=$remap")
 done
-# zig cc drops the symbol table too when asked to strip debug info, so a
-# build that keeps symbols strips nothing here and its debug info below.
-if $keep_symbols; then
-	rustflags+=(-Cstrip=none)
-fi
+# zig cc drops the symbol table too when asked to strip debug info, so the
+# link strips nothing and each binary's two copies are stripped below.
+rustflags+=(-Cstrip=none)
 unset RUSTFLAGS CARGO_BUILD_RUSTFLAGS
 CARGO_ENCODED_RUSTFLAGS=$(
 	IFS=$'\x1f'
@@ -114,18 +108,26 @@ mkdir -p "$dist"
 
 for target in "${targets[@]}"; do
 	for bin in "${!profiles[@]}"; do
+		built=$target_dir/$target/${profiles[$bin]}/$bin
 		out=$dist/$bin-$target
-		if $keep_symbols; then
-			"$llvm_objcopy" --strip-debug "$target_dir/$target/${profiles[$bin]}/$bin" "$out"
-		else
-			cp "$target_dir/$target/${profiles[$bin]}/$bin" "$out"
-		fi
-		headers=$("$llvm_readelf" --file-header --program-headers "$out")
-		if ! grep -qE '^ *Type: +DYN' <<<"$headers" || grep -q INTERP <<<"$headers"; then
-			echo "${0##*/}: $out is not a static PIE" >&2
+		"$llvm_objcopy" --strip-all "$built" "$out"
+		"$llvm_objcopy" --strip-debug "$built" "$out.symbols"
+		for file in "$out" "$out.symbols"; do
+			headers=$("$llvm_readelf" --file-header --program-headers "$file")
+			if ! grep -qE '^ *Type: +DYN' <<<"$headers" || grep -q INTERP <<<"$headers"; then
+				echo "${0##*/}: $file is not a static PIE" >&2
+				exit 1
+			fi
+			printf '%s: %d bytes\n' "${file##*/}" "$(stat -c%s "$file")"
+		done
+		if ! cmp -s <("$llvm_objcopy" -O binary "$out" -) <("$llvm_objcopy" -O binary "$out.symbols" -); then
+			echo "${0##*/}: $out and $out.symbols load different bytes" >&2
 			exit 1
 		fi
-		printf '%s: %d bytes\n' "${out##*/}" "$(stat -c%s "$out")"
+		if ! grep -q ' main$' < <("$llvm_readelf" --symbols "$out.symbols"); then
+			echo "${0##*/}: $out.symbols has no symbol table" >&2
+			exit 1
+		fi
 	done
 done
 

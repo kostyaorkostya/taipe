@@ -31,6 +31,9 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
+          rm dist/taipe-bench-*
+          sed -i '/ taipe-bench-/d' dist/SHA256SUMS
+          (cd dist && sha256sum --check SHA256SUMS && [[ $(wc -l <SHA256SUMS) -eq $(($(find . -type f | wc -l) - 1)) ]])
           prerelease=()
           [[ $TAG != *-* ]] || prerelease=(--prerelease)
           gh release create "$TAG" --verify-tag --draft --generate-notes "${prerelease[@]}" dist/*

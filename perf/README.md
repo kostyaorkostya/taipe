@@ -110,8 +110,8 @@ A profiled run needs `perf`, `inferno-collapse-perf` and `inferno-flamegraph`
 harness installs none of them. `perf` must be allowed to record the
 processes its user starts, which `kernel.perf_event_paranoid` up to 2
 allows; it records user space only. The server's binary must have a symbol
-table, which the `profiling` profile and `scripts/release-build.sh
---keep-symbols` keep; `--allow-stripped` profiles one without, and its
+table, which the `profiling` profile and the `.symbols` binaries of
+`scripts/release-build.sh` keep; `--allow-stripped` profiles one without, and its
 flame graphs then name addresses. `perf` samples 999 times a second of
 the server's user CPU time, or `--profile-frequency N` times; it refuses a
 frequency above `kernel.perf_event_max_sample_rate`, which the kernel
