@@ -226,6 +226,7 @@ resources.memory = "2GiB"           # bytes, or a number with B, kB, MB, GB, TB,
 resources.cpus = 2
 resources.indexer.memory = "512MiB"
 config."query.worker.lanes" = 2     # any key of the server's configuration
+rules = "../../crates/taipe-redact/rules.toml"  # redaction rules, as [[rules]]
 
 [corpus]
 path = "../corpora/smoke"           # made by `taipe-bench corpus`
@@ -260,8 +261,12 @@ no_progress = "2m"                  # the default
 (`docs/operations.md`) and their values. The perf harness sets `data`,
 `key`, `previous_keys`, `listen`, `log.format` and `starter.cgroups =
 "require"` itself, and refuses a scenario that sets one of them or a table
-holding one, such as an empty `starter`; `ingest.worker.rules` is `[]` unless
-the scenario sets it.
+holding one, such as an empty `starter`. `server.rules` names a file of
+redaction rules, an array of tables `rules`, which becomes
+`ingest.worker.rules`; without it, or that key in `server.config`, the rules
+are `[]`. The scenarios here take the starter rules of
+`crates/taipe-redact/rules.toml`, so that a run pays for redaction as a
+deployment does.
 
 So that runs behave alike, the perf harness also renders, unless the
 scenario sets them, `verifier.enabled = false`, and the query front's

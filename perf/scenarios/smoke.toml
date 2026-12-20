@@ -2,6 +2,7 @@
 resources.memory = "2GiB"
 resources.cpus = 2
 config."query.worker.lanes" = 2
+rules = "../../crates/taipe-redact/rules.toml"
 
 [corpus]
 path = "../corpora/smoke"

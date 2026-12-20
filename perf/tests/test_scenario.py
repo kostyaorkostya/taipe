@@ -131,6 +131,62 @@ def test_a_scenario_that_is_wrong_is_refused_saying_why(
     assert str(refused.value).startswith(f"{path}: ")
 
 
+def test_a_scenario_takes_its_redaction_rules_from_the_file_it_names(tmp_path: Path) -> None:
+    (tmp_path / "rules.toml").write_text(
+        '[[rules]]\nid = "a"\nregex = "aaa[0-9]{5}"\n[[rules]]\nid = "b"\nregex = "bbb.{5}"\n'
+    )
+    path = write(
+        tmp_path, '[server]\nrules = "rules.toml"\n[corpus]\npath = "c"\n[run]\ndata = "/d"\n'
+    )
+    assert Scenario.load(path).settings == {
+        ("ingest", "worker", "rules"): [
+            {"id": "a", "regex": "aaa[0-9]{5}"},
+            {"id": "b", "regex": "bbb.{5}"},
+        ]
+    }
+
+
+@pytest.mark.parametrize(
+    ("rules", "error"),
+    [
+        (None, "cannot read server.rules .*missing.toml"),
+        ("[[rules]\n", "server.rules .* is not TOML"),
+        ("rules = 1\n", "holds an array of tables rules and nothing else"),
+        ("rules = [1]\n", "holds an array of tables rules and nothing else"),
+        ('other = 1\n[[rules]]\nid = "a"\n', "holds an array of tables rules and nothing else"),
+        ("", "holds an array of tables rules and nothing else"),
+    ],
+)
+def test_a_scenario_whose_rules_file_holds_no_rules_is_refused(
+    tmp_path: Path, rules: str | None, error: str
+) -> None:
+    name = "missing.toml"
+    if rules is not None:
+        name = "rules.toml"
+        (tmp_path / name).write_text(rules)
+    path = write(tmp_path, f'[server]\nrules = "{name}"\n[corpus]\npath = "c"\n')
+    with pytest.raises(UsageError, match=error):
+        Scenario.load(path)
+
+
+def test_a_scenario_that_sets_rules_both_ways_is_refused(tmp_path: Path) -> None:
+    (tmp_path / "rules.toml").write_text("rules = []\n")
+    path = write(
+        tmp_path,
+        '[server]\nrules = "rules.toml"\nconfig."ingest.worker.rules" = []\n[corpus]\npath = "c"\n',
+    )
+    with pytest.raises(UsageError, match=r"ingest\.worker\.rules is set twice"):
+        Scenario.load(path)
+
+
+def test_the_scenarios_take_the_starter_rules() -> None:
+    starter = Path(__file__).parents[2] / "crates" / "taipe-redact" / "rules.toml"
+    for path in sorted((Path(__file__).parents[1] / "scenarios").glob("*.toml")):
+        rules = Scenario.load(path).settings[("ingest", "worker", "rules")]
+        assert rules == Scenario.rules(starter), path
+        assert len(rules) > 1
+
+
 def test_a_scenario_that_is_not_toml_or_missing_is_refused(tmp_path: Path) -> None:
     with pytest.raises(UsageError, match="is not TOML"):
         Scenario.load(write(tmp_path, "[corpus\n"))

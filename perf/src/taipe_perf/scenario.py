@@ -27,7 +27,7 @@ class Scenario:
     no_progress: float
 
     SECTIONS = frozenset({"server", "corpus", "task", "run"})
-    SERVER = frozenset({"resources", "config"})
+    SERVER = frozenset({"resources", "config", "rules"})
     CORPUS = frozenset({"path", "queries"})
     TASK = frozenset({"name", "kind", "start"})
     QUERIES = frozenset(
@@ -69,6 +69,9 @@ class Scenario:
         limits = cls.resources(cls.section(server, "resources", "server."))
         config = cls.section(server, "config", "server.")
         tables = [(tuple(name.split(".")), value) for name, value in config.items()]
+        if "rules" in server:
+            rules = cls.rules(cls.beside(path, cls.string(server["rules"], "server.rules")))
+            tables.append((("ingest", "worker", "rules"), rules))
         if limits:
             tables.append((("resources",), limits))
         settings = ServerConfig.settings(tables)
@@ -242,6 +245,24 @@ class Scenario:
     @staticmethod
     def beside(scenario: Path, path: str) -> Path:
         return (scenario.parent / Path(path).expanduser()).resolve()
+
+    @staticmethod
+    def rules(path: Path) -> list[Table]:
+        """Returns the redaction rules in the file at `path`, an array of tables `rules`."""
+        try:
+            table = tomllib.loads(path.read_text())
+        except OSError as error:
+            raise UsageError(f"cannot read server.rules {path}: {error.strerror}") from error
+        except (UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+            raise UsageError(f"server.rules {path} is not TOML: {error}") from error
+        rules = table.get("rules")
+        if (
+            table.keys() != {"rules"}
+            or not isinstance(rules, list)
+            or not all(isinstance(rule, dict) for rule in rules)
+        ):
+            raise UsageError(f"server.rules {path} holds an array of tables rules and nothing else")
+        return rules
 
     @staticmethod
     def resources(table: Table) -> Table:
