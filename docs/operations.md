@@ -837,9 +837,9 @@ fields are refused.
   from, so after the forwarder makes a new socket the collector would
   find the old one, which nothing listens on, and retry for ever.
 - With a Unix socket, on a kernel whose Landlock is older than ABI 9, it
-  also warns `cannot narrow to the server's socket`, with the path: it
-  can connect to any Unix stream socket its user may reach
-  ([threat-model.md](threat-model.md#accepted-costs)). Without Landlock
+  also warns `cannot narrow to the server's socket`, with the path
+  ([threat-model.md](threat-model.md#accepted-costs) states what it can
+  then reach). Without Landlock
   it reports `sandboxed` as not enforced and gives no such warning. A
   forwarder listening on a TCP port the collector reaches instead keeps
   it to that port from Landlock ABI 4 (Linux 6.7).
