@@ -830,7 +830,12 @@ fields are refused.
   other forwarder, make the socket exist before the collector starts, or
   give its unit a longer `RestartSec=`: under the defaults it is started
   again 100 ms after it exits, and left failed after 5 starts within
-  10 s (systemd.service(5), systemd-system.conf(5)).
+  10 s (systemd.service(5), systemd-system.conf(5)). Where its unit
+  hides the socket's directory, as the shipped unit hides `/tmp`,
+  `/run/user` and `/srv`, bind the directory that holds the socket into
+  the unit, not the socket file: a bind mount keeps the file it was made
+  from, so after the forwarder makes a new socket the collector would
+  find the old one, which nothing listens on, and retry for ever.
 - With a Unix socket, on a kernel whose Landlock is older than ABI 9, it
   also warns `cannot narrow to the server's socket`, with the path: it
   can connect to any Unix stream socket its user may reach
