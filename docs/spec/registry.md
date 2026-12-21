@@ -346,4 +346,5 @@ beyond that:
   a printed credential is the only copy.
 - `identity issue` prints the identity with `private_key` and
   `server_key`. `identity grant` takes the public key of a pair made on
-  the client host. With `--replace`, each prints the identity it added.
+  the client host, and prints the identity with `server_key`. With
+  `--replace`, each prints the identity it added.
