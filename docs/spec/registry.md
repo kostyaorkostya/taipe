@@ -119,12 +119,12 @@ refuse alike, and a refused change stores nothing. The changes and what
   (`admin.proto`) and finds a live identity of its name makes two:
   `RevokeIdentity` of that identity, then `AddIdentity`. If the add is
   refused, as for a key the registry ever held, that identity stays
-  live. `check` decides each against the registry the one before it
-  leaves.
+  live. `check` decides each against the registry as the change before
+  it leaves it.
 - A request's changes and their audit records commit in one
   transaction. If one is refused, or the store fails to apply one, the
-  request changes and records nothing. Outside a replay, its records take
-  consecutive `seq`s, each with the request's time and user.
+  request changes and records nothing. Its records take consecutive
+  `seq`s and, outside a replay, each has the request's time and user.
 - A restore replays a backup's audit records: each is applied with its
   own `seq`, time and user, if its `seq` is one past the last applied and
   `check` admits its change. The records of one replay are applied all
@@ -340,8 +340,8 @@ beyond that:
   request as `admin.proto` states.
 - No command gives `list` unless it is told to.
 - A command that succeeds prints its outcome as one line of JSON on
-  standard output: the topic or identity it changed, or an array for a
-  list. Ids and keys are in hex.
+  standard output: the topic or identity it changed or, for a replace,
+  added, or an array for a list. Ids and keys are in hex.
 - A command that fails prints a line of text on standard error, nothing
   on standard output, and exits with status 1.
 - Once the answer is printed the command succeeds. A connection that then
@@ -349,5 +349,4 @@ beyond that:
   a printed credential is the only copy.
 - `identity issue` prints the identity with `private_key` and
   `server_key`. `identity grant` takes the public key of a pair made on
-  the client host, and prints the identity with `server_key`. With
-  `--replace`, each prints the identity it added.
+  the client host, and prints the identity with `server_key`.
