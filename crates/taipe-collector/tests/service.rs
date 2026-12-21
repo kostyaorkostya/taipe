@@ -141,6 +141,25 @@ fn keygen_prints_a_credential_and_its_public_key_apart_reading_no_configuration(
 }
 
 #[test]
+fn an_argument_that_is_not_utf8_is_refused_and_nothing_is_written() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let dir = TempDir::new().unwrap();
+    let output = Command::new(BIN)
+        .current_dir(dir.path())
+        .args(["keygen", "--server-key", KEY, "-o"])
+        .arg(std::ffi::OsStr::from_bytes(b"c\xff.json"))
+        .output()
+        .unwrap();
+    assert_exit(output.status, Exit::Refused);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "an argument is not UTF-8\n"
+    );
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[test]
 fn keygen_given_a_configuration_is_refused_and_writes_nothing() {
     let dir = TempDir::new().unwrap();
     let output = Command::new(BIN)

@@ -1,4 +1,5 @@
 use std::env;
+use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -23,9 +24,13 @@ struct Args {
 
 impl Args {
     fn parse() -> Result<Self, ExitCode> {
-        let args: Vec<String> = env::args_os()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect();
+        let Ok(args) = env::args_os()
+            .map(OsString::into_string)
+            .collect::<Result<Vec<String>, _>>()
+        else {
+            eprintln!("an argument is not UTF-8");
+            return Err(Exit::Refused.into());
+        };
         let Some((name, rest)) = args.split_first() else {
             return Err(Exit::Refused.into());
         };
