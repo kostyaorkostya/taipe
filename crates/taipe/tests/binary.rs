@@ -351,13 +351,22 @@ fn a_credential_keygen_cannot_write_is_left_as_made_and_no_public_key_is_printed
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // Under coverage the profiler runtime cannot write its profile under the
+    // limit either, and says so on standard error.
+    let own: Vec<_> = stderr
+        .lines()
+        .filter(|line| !line.starts_with("LLVM Profile "))
+        .collect();
     assert_eq!(
-        String::from_utf8_lossy(&output.stderr),
-        format!(
-            "cannot write the credential cli.json: {}\n",
+        own,
+        [format!(
+            "cannot write the credential cli.json: {}",
             std::io::Error::from_raw_os_error(libc::EFBIG)
-        )
+        )],
+        "{stderr}"
     );
+    assert!(stderr.ends_with('\n'), "{stderr}");
     assert_eq!(std::fs::read(dir.path().join("cli.json")).unwrap(), b"");
 }
 
