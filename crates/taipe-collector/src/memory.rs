@@ -64,6 +64,9 @@ pub enum Fault {
     /// Carries the request out, then ends the connection before answering
     /// it, so that its outcome is unknown to the sender.
     Drop,
+    /// Ends the connection before the request reaches the destination, so
+    /// that it is never carried out and its sender cannot tell.
+    Cut,
     /// As [`Fault::Drop`], and reconnecting never completes.
     Vanish,
     /// Carries the request out, and answers neither it nor any after it.
@@ -166,6 +169,14 @@ impl MemoryUpload {
         self.restarts += 1;
     }
 
+    /// Restarts the destination now, as a power loss does: it loses its
+    /// newest `losing` commits, the connection ends, and the next
+    /// connection's reply carries another start nonce.
+    pub fn crash(&mut self, losing: usize) {
+        self.restart(losing);
+        self.connection = Connection::Ended;
+    }
+
     fn ended(&self) -> bool {
         matches!(self.connection, Connection::Ended | Connection::Vanished)
     }
@@ -185,10 +196,16 @@ impl MemoryUpload {
             Connection::Hung => Fault::Hang,
             _ => self.faults.pop_front().unwrap_or(Fault::Pass),
         };
-        if let Fault::Restart(losing) = fault {
-            self.restart(losing);
-            self.connection = Connection::Ended;
-            return Ok(());
+        match fault {
+            Fault::Restart(losing) => {
+                self.crash(losing);
+                return Ok(());
+            }
+            Fault::Cut => {
+                self.connection = Connection::Ended;
+                return Ok(());
+            }
+            _ => {}
         }
         let answer = match fault {
             Fault::Busy(retry_after) => Answer::Busy { retry_after },
@@ -202,7 +219,7 @@ impl MemoryUpload {
             Fault::Drop => self.connection = Connection::Ended,
             Fault::Vanish => self.connection = Connection::Vanished,
             Fault::Hang => self.connection = Connection::Hung,
-            Fault::Restart(_) => unreachable!("a restart carries nothing out"),
+            Fault::Restart(_) | Fault::Cut => unreachable!("carried nothing out"),
         }
         Ok(())
     }
@@ -368,6 +385,40 @@ mod tests {
             upload.answer().await.unwrap(),
             Answer::Head(Some(_))
         ));
+    }
+
+    #[compio::test]
+    async fn a_memory_upload_cut_short_carries_nothing_out_and_keeps_its_nonce() {
+        let mut upload = MemoryUpload::new(limits());
+        let stream = b"claude/p/s.jsonl";
+        let before = upload.start_nonce();
+        upload.fault(Fault::Cut);
+        upload
+            .append(stream, &append(Head::empty(0), "a\n"))
+            .unwrap();
+        assert!(upload.head(stream).is_err(), "nothing goes past a cut");
+        assert!(matches!(upload.answer().await, Err(UploadError::Ended(_))));
+        upload.reconnect().await;
+        assert_eq!(upload.stored_head(stream), None);
+        assert_eq!(upload.start_nonce(), before);
+    }
+
+    #[compio::test]
+    async fn a_memory_upload_crashing_loses_its_newest_commits_at_once_and_ends_the_connection() {
+        let mut upload = MemoryUpload::new(limits());
+        let stream = b"claude/p/s.jsonl";
+        let first = append(Head::empty(0), "a\n");
+        upload.append(stream, &first).unwrap();
+        let Answer::Appended(Appended::Committed(kept)) = upload.answer().await.unwrap() else {
+            panic!("not committed");
+        };
+        upload.append(stream, &append(kept, "b\n")).unwrap();
+        let before = upload.start_nonce();
+        upload.crash(1);
+        assert_eq!(upload.stored_head(stream), Some(kept));
+        assert!(upload.head(stream).is_err(), "the connection ended");
+        upload.reconnect().await;
+        assert_ne!(upload.start_nonce(), before);
     }
 
     #[compio::test]
