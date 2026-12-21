@@ -2490,6 +2490,7 @@ version = "0.1.0"
 dependencies = [
  "hex",
  "jiff",
+ "rustix",
  "serde",
  "serde_json",
  "taipe-client",

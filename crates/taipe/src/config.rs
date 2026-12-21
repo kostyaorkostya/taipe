@@ -5,14 +5,15 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+use taipe_client::ServerAddress;
 
 use crate::token::HexTopicId;
 
 #[derive(Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    /// The query listener, as `host:port`.
-    pub server: String,
+    /// The query listener, as `host:port` or a forwarder's Unix socket.
+    pub server: ServerAddress,
     /// The credential `taipe-server admin identity issue` printed.
     pub credential: PathBuf,
     /// The topic every command but `topics` reads when `--topic` names
@@ -124,7 +125,7 @@ mod tests {
         assert_eq!(
             Config::load(&path).unwrap(),
             Config {
-                server: "archive:4434".to_owned(),
+                server: ServerAddress::Tcp("archive:4434".to_owned()),
                 credential: dir.path().join("cli.json"),
                 topic: None,
             }
@@ -171,6 +172,35 @@ mod tests {
             source
                 .to_string()
                 .contains("invalid type: integer `5`, expected a string"),
+            "{source}"
+        );
+    }
+
+    #[test]
+    fn a_server_is_a_unix_socket_only_after_unix_and_a_slash() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("query.toml");
+        let server = |server: &str| {
+            std::fs::write(
+                &path,
+                format!("server = \"{server}\"\ncredential = \"c\"\n"),
+            )
+            .unwrap();
+            Config::load(&path)
+        };
+        assert_eq!(
+            server("unix:/run/taipe/query.sock").unwrap().server,
+            ServerAddress::Unix("/run/taipe/query.sock".into())
+        );
+        assert_eq!(
+            server("unix:7420").unwrap().server,
+            ServerAddress::Tcp("unix:7420".to_owned())
+        );
+        let Err(ConfigError::Toml { source, .. }) = server("taipe.example") else {
+            panic!("a server of neither form is refused");
+        };
+        assert!(
+            source.to_string().contains("`server` is neither"),
             "{source}"
         );
     }

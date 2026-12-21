@@ -1,9 +1,10 @@
 //! A connection against a query listener made of the wire's own server
 //! ends, mostly over in-process streams.
 
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener};
-use std::os::unix::net::UnixStream;
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -11,7 +12,7 @@ use taipe_core::clock::Instant;
 use taipe_core::clock::{Clock as _, SystemClock};
 
 use taipe_client::testing::{self, Request, Server};
-use taipe_client::{ConnectError, Connection, Credential, Error};
+use taipe_client::{ConnectError, Connection, Credential, Error, connect_unix};
 use taipe_core::log::TopicId;
 use taipe_core::registry::PublicKey;
 use taipe_core::search::{Page, Query};
@@ -72,6 +73,48 @@ fn listen(serve: impl FnOnce(std::net::TcpStream) + Send + 'static) -> SocketAdd
     let address = listener.local_addr().unwrap();
     thread::spawn(move || serve(listener.accept().unwrap().0));
     address
+}
+
+/// Takes one connection on a Unix socket at `path` and forwards it to
+/// `listener`, as a forwarder the operator runs would.
+fn forward(path: &Path, listener: SocketAddr) {
+    let socket = UnixListener::bind(path).unwrap();
+    thread::spawn(move || {
+        let (client, _) = socket.accept().unwrap();
+        let server = TcpStream::connect(listener).unwrap();
+        let (mut client_in, mut server_out) =
+            (client.try_clone().unwrap(), server.try_clone().unwrap());
+        thread::spawn(move || {
+            let _ = io::copy(&mut client_in, &mut server_out);
+            let _ = server_out.shutdown(Shutdown::Write);
+        });
+        let (mut server_in, mut client_out) = (server, client);
+        let _ = io::copy(&mut server_in, &mut client_out);
+        let _ = client_out.shutdown(Shutdown::Write);
+    });
+}
+
+/// Binds a Unix socket at `path` that listens with a backlog of none and
+/// accepts nothing, and fills that backlog with one connection, which it
+/// returns with the listener.
+fn full(path: &Path) -> (rustix::fd::OwnedFd, UnixStream) {
+    use rustix::net::{AddressFamily, SocketAddrUnix, SocketType, bind, listen, socket};
+
+    let listener = socket(AddressFamily::UNIX, SocketType::STREAM, None).unwrap();
+    bind(&listener, &SocketAddrUnix::new(path).unwrap()).unwrap();
+    listen(&listener, 0).unwrap();
+    let queued = connect_unix(path, Duration::ZERO).unwrap();
+    (listener, queued)
+}
+
+/// Runs `connect` on a thread of its own, failing the test rather than
+/// hanging it if the connect never returns.
+fn bounded<T: Send + 'static>(connect: impl FnOnce() -> T + Send + 'static) -> T {
+    let (done, finished) = mpsc::channel();
+    thread::spawn(move || done.send(connect()));
+    finished
+        .recv_timeout(ANSWERED)
+        .expect("the connect returned")
 }
 
 fn answering(stream: impl Read + Write) {
@@ -412,4 +455,99 @@ fn a_response_without_its_mac_fails_the_connection() {
         ),
         "{error}"
     );
+}
+
+#[test]
+fn connects_through_a_unix_socket_forwarded_to_the_listener() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("query.sock");
+    forward(&path, listen(answering));
+    let deadline = SystemClock.now() + ANSWERED;
+    let mut connection = Connection::connect_unix(
+        &path,
+        &credential(PublicKey::of(&SERVER).0),
+        deadline,
+        std::sync::Arc::new(taipe_wire::OsRandom),
+        std::rc::Rc::new(taipe_core::clock::SystemClock),
+    )
+    .unwrap();
+    connection
+        .client()
+        .search(Some(TOPIC), &search("page"))
+        .unwrap();
+    assert!(matches!(
+        connection.next_event(deadline).unwrap(),
+        Some(Event::Search { answer: Ok(_), .. })
+    ));
+}
+
+#[test]
+fn a_missing_unix_socket_is_a_failure_to_connect() {
+    let dir = tempfile::tempdir().unwrap();
+    let error = Connection::connect_unix(
+        &dir.path().join("missing.sock"),
+        &credential(PublicKey::of(&SERVER).0),
+        SystemClock.now() + ANSWERED,
+        std::sync::Arc::new(taipe_wire::OsRandom),
+        std::rc::Rc::new(taipe_core::clock::SystemClock),
+    )
+    .err()
+    .unwrap();
+    let ConnectError::Connect(cause) = &error else {
+        panic!("{error}");
+    };
+    assert_eq!(cause.kind(), io::ErrorKind::NotFound);
+    assert!(!error.is_silence());
+}
+
+#[test]
+fn a_connect_to_a_full_backlog_waits_at_most_its_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("full.sock");
+    let _full = full(&path);
+    for wait in [Duration::ZERO, Duration::from_millis(1)] {
+        let path = path.clone();
+        let error = bounded(move || connect_unix(&path, wait)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{wait:?}: {error}");
+    }
+}
+
+#[test]
+fn a_query_connect_to_a_full_backlog_fails_by_its_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("full.sock");
+    let _full = full(&path);
+    let error = bounded(move || {
+        Connection::connect_unix(
+            &path,
+            &credential(PublicKey::of(&SERVER).0),
+            SystemClock.now() + UNANSWERED,
+            std::sync::Arc::new(taipe_wire::OsRandom),
+            std::rc::Rc::new(taipe_core::clock::SystemClock),
+        )
+        .err()
+        .unwrap()
+        .to_string()
+    });
+    assert!(error.starts_with("cannot connect"), "{error}");
+}
+
+#[test]
+fn a_unix_connect_past_its_deadline_is_not_tried() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("query.sock");
+    let _listener = UnixListener::bind(&path).unwrap();
+    let error = Connection::connect_unix(
+        &path,
+        &credential(PublicKey::of(&SERVER).0),
+        SystemClock.now(),
+        std::sync::Arc::new(taipe_wire::OsRandom),
+        std::rc::Rc::new(taipe_core::clock::SystemClock),
+    )
+    .err()
+    .unwrap();
+    let ConnectError::Connect(cause) = &error else {
+        panic!("{error}");
+    };
+    assert_eq!(cause.kind(), io::ErrorKind::TimedOut);
 }

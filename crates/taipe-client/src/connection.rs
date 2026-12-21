@@ -1,6 +1,7 @@
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -136,6 +137,59 @@ impl Connection<TcpStream> {
         let stream = connect_any(addresses, deadline, &*clock).map_err(ConnectError::Connect)?;
         Self::handshake(stream, credential, deadline, random, clock)
     }
+}
+
+impl Connection<UnixStream> {
+    /// Connects to the Unix socket at `path` and completes the handshake
+    /// with the query listener it is forwarded to, as
+    /// [`Connection::connect`] does.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConnectError`] if no connection is made, the handshake
+    /// fails, or the server does not answer by `deadline`.
+    pub fn connect_unix(
+        path: &Path,
+        credential: &Credential,
+        deadline: Instant,
+        random: Arc<dyn Random + Send + Sync>,
+        clock: Rc<dyn Clock>,
+    ) -> Result<Self, ConnectError> {
+        let left = left(deadline, &*clock)
+            .ok_or_else(|| ConnectError::Connect(io::ErrorKind::TimedOut.into()))?;
+        let stream = connect_unix(path, left).map_err(ConnectError::Connect)?;
+        Self::handshake(stream, credential, deadline, random, clock)
+    }
+}
+
+/// Connects a Unix stream socket to `path`, waiting at most `wait` while
+/// the listener's backlog is full (`SO_SNDTIMEO`, unix(7)); with a zero
+/// `wait`, such a connect fails at once with `EAGAIN`. The stream returned
+/// blocks.
+///
+/// # Errors
+///
+/// Returns the error of making the socket or of connecting it.
+pub fn connect_unix(path: &Path, wait: Duration) -> io::Result<UnixStream> {
+    use rustix::net::{
+        AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with, sockopt,
+    };
+
+    let at_once = wait.is_zero();
+    let flags = if at_once {
+        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK
+    } else {
+        SocketFlags::CLOEXEC
+    };
+    let socket = socket_with(AddressFamily::UNIX, SocketType::STREAM, flags, None)?;
+    if !at_once {
+        sockopt::set_socket_timeout(&socket, sockopt::Timeout::Send, Some(wait))?;
+    }
+    connect(&socket, &SocketAddrUnix::new(path)?)?;
+    if at_once {
+        rustix::io::ioctl_fionbio(&socket, false)?;
+    }
+    Ok(UnixStream::from(socket))
 }
 
 impl<S: Stream> Connection<S> {

@@ -3,7 +3,9 @@
 //! loopback.
 
 use std::env;
-use std::net::{SocketAddr, TcpListener};
+use std::io;
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::process::{Command, Output};
 use std::thread;
@@ -105,6 +107,86 @@ fn searches_from_its_configuration_under_its_sandbox() {
     assert!(output.status.success(), "{err}");
     assert!(out.contains("connection refused"), "{out}");
     assert!(out.starts_with("1. "), "{out}");
+}
+
+/// Takes one connection on a Unix socket at `path` and forwards it to
+/// `listener`, as a forwarder the operator runs would.
+fn forward(path: &Path, listener: SocketAddr) {
+    let socket = UnixListener::bind(path).unwrap();
+    thread::spawn(move || {
+        let (client, _) = socket.accept().unwrap();
+        let server = TcpStream::connect(listener).unwrap();
+        let (mut client_in, mut server_out) =
+            (client.try_clone().unwrap(), server.try_clone().unwrap());
+        thread::spawn(move || {
+            let _ = io::copy(&mut client_in, &mut server_out);
+            let _ = server_out.shutdown(Shutdown::Write);
+        });
+        let (mut server_in, mut client_out) = (server, client);
+        let _ = io::copy(&mut server_in, &mut client_out);
+        let _ = client_out.shutdown(Shutdown::Write);
+    });
+}
+
+/// Returns whether the kernel runs Landlock at all.
+fn landlock() -> bool {
+    std::fs::read_to_string("/sys/kernel/security/lsm")
+        .is_ok_and(|lsm| lsm.split(',').any(|name| name.trim() == "landlock"))
+}
+
+#[test]
+fn searches_through_a_unix_socket_forwarded_to_the_listener_under_its_sandbox() {
+    let xdg = tempfile::tempdir().unwrap();
+    let socket = xdg.path().join("query.sock");
+    forward(&socket, listen("forwarded"));
+    configure(
+        xdg.path(),
+        &format!("unix:{}", socket.display()),
+        PublicKey::of(&SERVER).0,
+    );
+    let output = taipe(xdg.path(), &["search", "forwarded"]);
+    let (out, err) = (
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert!(output.status.success(), "{err}");
+    assert!(out.contains("forwarded"), "{out}");
+    assert_eq!(
+        err.contains("this kernel enforces no Landlock"),
+        !landlock(),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_unix_socket_missing_as_it_narrows_itself_fails_the_cli() {
+    let xdg = tempfile::tempdir().unwrap();
+    let socket = xdg.path().join("missing.sock");
+    configure(
+        xdg.path(),
+        &format!("unix:{}", socket.display()),
+        PublicKey::of(&SERVER).0,
+    );
+    let output = taipe(xdg.path(), &["search", "forwarded"]);
+    assert_eq!(output.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        err.contains(&format!(
+            "cannot sandbox the CLI: Landlock cannot open {}",
+            socket.display()
+        )),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_server_of_neither_form_is_refused_naming_the_key() {
+    let xdg = tempfile::tempdir().unwrap();
+    configure(xdg.path(), "taipe.example", PublicKey::of(&SERVER).0);
+    let output = taipe(xdg.path(), &["search", "refused"]);
+    assert_eq!(output.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(err.contains("`server` is neither"), "{err}");
 }
 
 #[test]
