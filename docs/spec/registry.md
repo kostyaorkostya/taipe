@@ -203,9 +203,9 @@ allowed topic, and for `Write`, the identity's write topic, or denies:
   operation in progress archives.
 
 An identity's only allowed topic is the one live topic it holds an
-allowance of, whatever the allowance's capabilities, when it holds an
-allowance of exactly one: the topic a page of Listing would hold alone.
-An allowance of an archived or deleted topic does not count, so whether
+allowance of, whatever the allowance's capabilities, when exactly one of
+the topics it holds an allowance of is live. An allowance of an archived
+or deleted topic does not count, so whether
 a request that names no topic is denied, and which topic it runs on,
 depends only on the topics `authorize` authorizes the identity to read
 or search, and tells nothing of a topic it denies. The topic taken is
