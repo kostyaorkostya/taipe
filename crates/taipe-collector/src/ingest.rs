@@ -1461,7 +1461,7 @@ mod tests {
         ingestion.offer(lines(dir.path(), "s.jsonl"));
         let settled = ingestion.settle().await;
         assert!(
-            matches!(settled, Err(UploadError::Refused { .. })),
+            matches!(settled, Err(UploadError::NotPermitted { .. })),
             "{settled:?}"
         );
     }
@@ -1478,7 +1478,10 @@ mod tests {
         let ran = Ingestion::new(&mut upload, &taipe_core::clock::SystemClock)
             .run(Box::new(changes), stop_after(Duration::from_secs(10)))
             .await;
-        assert!(matches!(ran, Err(UploadError::Refused { .. })), "{ran:?}");
+        assert!(
+            matches!(ran, Err(UploadError::NotPermitted { .. })),
+            "{ran:?}"
+        );
         assert_eq!(upload.finished, 1);
     }
 

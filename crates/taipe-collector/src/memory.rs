@@ -143,10 +143,10 @@ impl MemoryUpload {
         self.restart_on_reconnect = Some(losing);
     }
 
-    /// Has the next reconnect fail as a connect to a Unix socket refused
-    /// with `EACCES` does.
+    /// Has the next reconnect fail as one to a Unix socket the collector
+    /// may not connect to does.
     pub fn refuse_reconnect(&mut self) {
-        self.refused = Some(UploadError::Refused {
+        self.refused = Some(UploadError::NotPermitted {
             path: "/run/taipe/ingest.sock".into(),
             source: std::io::ErrorKind::PermissionDenied.into(),
         });

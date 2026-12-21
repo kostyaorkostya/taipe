@@ -865,8 +865,9 @@ fields are refused.
   ([spec/collector.md](spec/collector.md#reconnecting-before-the-lifetime-ends)).
   It gives up only when the server's worker, in an answer MAC'd under the
   connection's response key, says its identity is denied or fenced, or
-  when a connect to its Unix socket is refused with `EACCES`
-  ([spec/collector.md](spec/collector.md#giving-up) gives its causes).
+  when it may not make or connect to its Unix socket, refused with
+  `EACCES` or `EPERM`
+  ([spec/collector.md](spec/collector.md#giving-up) gives the causes).
   On that refusal it exits with status 1 for its unit to start it again;
   where nothing starts it again on that status, it stays down. A
   forwarder whose socket a socket unit holds keeps the socket across the

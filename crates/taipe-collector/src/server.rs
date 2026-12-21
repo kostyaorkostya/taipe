@@ -141,8 +141,8 @@ impl Server {
     ///
     /// # Errors
     ///
-    /// Returns [`UploadError::Refused`] if a connect to the Unix socket is
-    /// refused with `EACCES`, which the collector does not try again.
+    /// Returns [`UploadError::NotPermitted`] if the collector may not make
+    /// or connect to its Unix socket, which it does not try again.
     pub async fn connect(
         reach: Reach,
         credential: Credential,
@@ -279,7 +279,7 @@ impl Dialer {
     const STABLE: Duration = Duration::from_secs(60);
 
     /// Connects, at once and then after each failed attempt's backoff,
-    /// until a connect to the Unix socket is refused with `EACCES`.
+    /// unless the collector may not make or connect to its Unix socket.
     async fn dial(&mut self) -> Result<Connected, UploadError> {
         loop {
             match self.connect_any().await {
@@ -289,7 +289,7 @@ impl Dialer {
                     self.last_read = self.connected_at;
                     return Ok(connected);
                 }
-                Err(error @ UploadError::Refused { .. }) => return Err(error),
+                Err(error @ UploadError::NotPermitted { .. }) => return Err(error),
                 Err(error) => warn!(%error, "cannot connect"),
             }
             compio::time::sleep(self.backoff.next(&*self.random)).await;
@@ -334,7 +334,7 @@ impl Dialer {
     fn open_unix(path: &Path) -> Result<UnixStream, UploadError> {
         let stream = taipe_client::connect_unix_without_waiting(path).map_err(|source| {
             if source.kind() == io::ErrorKind::PermissionDenied {
-                UploadError::Refused {
+                UploadError::NotPermitted {
                     path: path.to_owned(),
                     source,
                 }
@@ -2763,7 +2763,7 @@ mod tests {
         let Some(Err(error)) = dialed else {
             panic!("the dial ends at once");
         };
-        let UploadError::Refused { path: refused, .. } = &error else {
+        let UploadError::NotPermitted { path: refused, .. } = &error else {
             panic!("{error}");
         };
         assert_eq!(refused, &path);

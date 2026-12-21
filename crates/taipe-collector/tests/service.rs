@@ -210,7 +210,7 @@ fn a_connect_to_the_unix_socket_refused_with_eacces_fails_the_collector() {
     assert_exit(status, Exit::Failed);
     let mut text = String::new();
     reports.read_to_string(&mut text).unwrap();
-    assert!(text.contains("is refused"), "{text}");
+    assert!(text.contains("may not connect to"), "{text}");
 }
 
 #[test]

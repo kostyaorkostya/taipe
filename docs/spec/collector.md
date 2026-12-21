@@ -187,12 +187,13 @@ collector give up, with the exit status
 [operations.md](../operations.md) gives each. On a message the server
 sends without a `Mac`, and on a connection that fails, it sends again or
 reconnects: it neither gives up nor leaves a stream on one. The one
-exception is a connect to its Unix socket refused with `EACCES`: by
-Landlock, for a socket put at the path after the collector narrowed
-itself (see Narrowing), by the file permissions of what is at the path
-or on the way to it, or by another security module. On that it exits
-with the status [operations.md](../operations.md) gives a failure, so
-that, started again, it narrows itself to what is at the path then.
+exception is a Unix socket it may not make or connect to, refused with
+`EACCES` or `EPERM`: by Landlock, for a socket put at the path after the
+collector narrowed itself (see Narrowing), by the file permissions of
+what is at the path or on the way to it, or by another security module
+or a cgroup program. On that it exits with the status
+[operations.md](../operations.md) gives a failure, so that, started
+again, it narrows itself to what is at the path then.
 
 ## Fencing
 

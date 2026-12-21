@@ -44,7 +44,8 @@ pub trait Upload {
     ///
     /// # Errors
     ///
-    /// Returns [`UploadError::Refused`] if a connect is refused for good.
+    /// Returns [`UploadError::NotPermitted`] if the collector may not make or
+    /// connect to its Unix socket.
     fn reconnect(&mut self) -> Waiting<'_, Result<(), UploadError>>;
 
     /// Ends the connection before the collector stops or reconnects: the
@@ -92,10 +93,14 @@ pub enum UploadError {
     Busy(Duration),
     #[error("the connection ended: {0}")]
     Ended(String),
-    /// A connect to the Unix socket at `path` was refused with `EACCES`:
-    /// started again, the collector narrows itself to what is there then.
-    #[error("connecting to {} is refused: {source}", path.display())]
-    Refused { path: PathBuf, source: io::Error },
+    /// The collector may not make or connect to the Unix socket at `path`
+    /// (`EACCES` or `EPERM`): Landlock refuses a socket put at the path after
+    /// the collector narrowed itself, and file permissions of what is at the
+    /// path or on the way to it, another security module or a cgroup program
+    /// can refuse any. Started again, the collector narrows itself to what
+    /// is at the path then.
+    #[error("the collector may not connect to {}: {source}", path.display())]
+    NotPermitted { path: PathBuf, source: io::Error },
     #[error(transparent)]
     Io(#[from] io::Error),
 }
