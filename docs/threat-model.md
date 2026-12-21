@@ -421,10 +421,20 @@ key and connection-key root, and the query worker its cursor key, which
 give it no request it does not already run, no answer it does not
 already make and no cursor it does not already seal.
 
+Like every process, each holds its own heartbeat page, and where Landlock
+holds it no other. What it writes there can get it killed and its group
+restarted, as its own exit can, and say whether it serves. The verifier's
+can make the next verifier pass over an entry or topics it could leave
+unchecked itself, and the indexer's names what the starter blames
+([ADR 0025](decisions/0025-parser-crashes-are-handled-by-the-watchdog.md)).
+Nothing on a heartbeat page makes the starter act on another process
+([spec/processes.md](spec/processes.md#heartbeat-pages)).
+
 ### Compromised metrics server
 
-Holds the metrics socket, its own metrics page, and every other page as
-a read-only mapping, with no descriptor for any page. Besides the pages
+Holds the metrics socket, its own metrics page and heartbeat page, and
+every other metrics page as a read-only mapping, with no descriptor for
+any page. Besides the pages
 it holds what every process is handed: the configuration, which names
 the server's paths and settings and holds no key, the incarnation id and
 the server's public key, and, handed to it alone, the SHA-256 of the
@@ -443,8 +453,8 @@ or a key, and it writes no page but its own; Landlock grants it no path
 but the journal's socket when it reports there, and it has no channel
 but its control channel, so it reaches no other process. What it serves
 ends with its restart, but for the counters of its own page and its
-exits, as for every process. The starter acts on nothing a page holds
-([spec/processes.md](spec/processes.md#metrics-pages)).
+exits, as for every process. The starter acts on nothing a metrics page
+holds ([spec/processes.md](spec/processes.md#metrics-pages)).
 
 It can also make the metrics socket serve nothing past its own restarts,
 forging nothing. It shares the listening socket with the starter, and
@@ -463,8 +473,10 @@ plant whole records in its own transcripts, and whole files beside them. A
 parser treats every entry, its stream path included, as hostile and makes
 no security decision, so the worst a record can do is to be classified
 wrongly, or to crash or stall the indexer, which the watchdog handles, or
-the verifier, which passes over the entry it crashed on
-([spec/index.md](spec/index.md),
+the verifier, which passes over the entry it crashed on, and passes over
+for that pass a topic in which two verifiers in a row ended
+([spec/processes.md](spec/processes.md#the-verifier),
+[spec/index.md](spec/index.md),
 [ADR 0025](decisions/0025-parser-crashes-are-handled-by-the-watchdog.md)).
 A line that does not parse is still searchable, so malformed records
 cannot hide their content. An entry appended under a higher line
@@ -555,8 +567,9 @@ collide with one whose streams the logs still hold
   files can then reopen another's memfd through `/proc/<pid>/fd`, which
   exposes the group keys and lets it write any metrics page, the starter's
   included, so that the metrics socket serves whatever it chooses as any
-  process's metrics and state, and, unless Yama's `ptrace_scope` is 1 or
-  more, read and write another's memory through `/proc/<pid>/mem`, which
+  process's metrics and state, and any heartbeat page, so that the starter
+  kills that page's process, as a signal it can send anyway does, and,
+  unless Yama's `ptrace_scope` is 1 or more, read and write another's memory through `/proc/<pid>/mem`, which
   gives it whatever that process holds, the backup server's channel to the
   ingest worker included
   ([ADR 0035](decisions/0035-the-backup-servers-channel-carries-no-key.md)).
