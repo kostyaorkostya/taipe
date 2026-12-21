@@ -345,6 +345,31 @@ mod tests {
     }
 
     #[test]
+    fn a_batch_takes_lines_whose_headers_take_exactly_what_one_request_carries() {
+        let short = "\n";
+        let longer = format!("{}\n", "x".repeat(127));
+        let short_len = IngestClient::line_header_len(&whole(short));
+        let longer_len = IngestClient::line_header_len(&whole(&longer));
+        assert_eq!(longer_len, short_len + 1);
+        let longer_lines = IngestClient::MAX_LINE_HEADERS % short_len;
+        let short_lines = (IngestClient::MAX_LINE_HEADERS - longer_lines * longer_len) / short_len;
+        let filling = format!(
+            "{}{}",
+            longer.repeat(longer_lines),
+            short.repeat(short_lines)
+        );
+        let file = file(format!("{filling}{short}").as_bytes());
+        let mut reader = LineReader::new(limit(16 << 20), 0);
+        let first = reader.next_batch(&file, false).unwrap();
+        assert_eq!(
+            (first.lines.len(), first.end, first.stop),
+            (longer_lines + short_lines, filling.len() as u64, Stop::Full)
+        );
+        let second = reader.next_batch(&file, false).unwrap();
+        assert_eq!(second.lines, [whole(short)]);
+    }
+
+    #[test]
     fn a_line_past_the_limit_is_a_stub_of_its_ends_and_whole_digest() {
         let limit = limit(MIN_LINE_CEILING);
         let at_limit = format!("{}\n", "x".repeat(4095));

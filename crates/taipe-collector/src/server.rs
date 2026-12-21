@@ -551,14 +551,15 @@ mod tests {
 
     use compio::net::TcpListener;
     use taipe_core::clock::SystemClock;
-    use taipe_core::log::{Corrupt, Digest, Head, Line};
+    use taipe_core::log::{Appended, Corrupt, Digest, Head, Line};
     use taipe_proto::ingest::v1::{
-        self, IngestServerMessage, ingest_response, ingest_server_message,
+        self, IngestClientMessage, IngestServerMessage, ingest_client_message, ingest_request,
+        ingest_response, ingest_server_message, line_header,
     };
     use taipe_wire::auth::Sent;
     use taipe_wire::auth::{Authenticated, ConnectionKeys, RequestKey, ResponseKey};
     use taipe_wire::ingest::{Budget, IngestServer, Reply, Request};
-    use taipe_wire::message::{write_encoded, write_message};
+    use taipe_wire::message::{MessageReader, write_encoded, write_message};
     use taipe_wire::noise::{self, HelloReader, ServerKey, ServerKeys, StartNonce};
     use taipe_wire::{OsRandom, RandomError};
 
@@ -1583,6 +1584,123 @@ mod tests {
         assert!(matches!(server.answer().await, Err(UploadError::Denied)));
         drop(server);
         serving.await.unwrap();
+    }
+
+    /// Returns the lines of the append `sent`, as its client sent them.
+    fn lines_of(sent: &Sent) -> Vec<Line> {
+        let mut reader = MessageReader::new();
+        reader.push(&sent.bytes);
+        let Some(IngestClientMessage {
+            body:
+                Some(ingest_client_message::Body::Request(v1::IngestRequest {
+                    body: Some(ingest_request::Body::Append(append)),
+                    ..
+                })),
+        }) = reader.next_message().unwrap()
+        else {
+            panic!("an append's request comes first");
+        };
+        let mut data = Vec::new();
+        while let Some(IngestClientMessage {
+            body: Some(ingest_client_message::Body::Data(more)),
+        }) = reader.next_message().unwrap()
+        {
+            data.extend_from_slice(&more.data);
+        }
+        let mut data = bytes::Bytes::from(data);
+        append
+            .lines
+            .iter()
+            .map(|header| {
+                let Some(line_header::Kind::Whole(len)) = header.kind else {
+                    panic!("the lines are whole");
+                };
+                Line::Whole(data.split_to(usize::try_from(len).unwrap()))
+            })
+            .collect()
+    }
+
+    #[compio::test]
+    async fn short_lines_past_what_one_request_carries_reach_the_front_whole_and_in_order() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let fit = IngestClient::MAX_LINE_HEADERS / 4;
+        let written: Vec<String> = (0..2 * fit + 10).map(|n| format!("{}\n", n % 10)).collect();
+        std::fs::write(&path, written.concat()).unwrap();
+        let file = File::open(&path).unwrap();
+        let mut changes = Changes::default();
+        changes.push(vec![Changed {
+            stream: "claude/s.jsonl".into(),
+            harness: "claude-code-cli".into(),
+            kind: FileKind::Lines,
+            id: FileId::of(&file).unwrap(),
+            file,
+        }]);
+        let limits = ingest::Limits {
+            line_ceiling: 16 << 20,
+            max_in_flight: 4,
+        };
+        let received = Rc::new(RefCell::new(Vec::new()));
+        let appends = Rc::new(Cell::new(0));
+        let (listener, address) = listener().await;
+        let serving = compio::runtime::spawn({
+            let (received, appends) = (Rc::clone(&received), Rc::clone(&appends));
+            let mut head = Head::empty(0);
+            serve(listener, limits, move |server, _| {
+                while let Some(request) = server.next_request(Instant::from_nanos(0)).unwrap() {
+                    let (sent, reply, answer) = match request {
+                        Request::Head { sent, reply, .. } => {
+                            (sent, reply, ingest::Answer::Head(None))
+                        }
+                        Request::Append { sent, reply, .. } => {
+                            let lines = lines_of(&sent);
+                            head = head.extended(&lines);
+                            received.borrow_mut().extend(lines);
+                            appends.set(appends.get() + 1);
+                            let committed = ingest::Answer::Appended(Appended::Committed(head));
+                            (sent, reply, committed)
+                        }
+                    };
+                    server.answer(
+                        reply,
+                        answer.authenticate(&response_key(), sent.id, &sent.hash),
+                    );
+                }
+            })
+        });
+        let clock = Still(Instant::from_nanos(0));
+        let connecting = Server::connect(
+            vec![address],
+            dialer(address).credential,
+            Arc::new(Seeded(AtomicU64::new(0))),
+            Box::new(Still(Instant::from_nanos(0))),
+        );
+        let mut server = timeout(Duration::from_secs(10), connecting)
+            .await
+            .expect("the collector connects");
+        let all = Rc::clone(&received);
+        let stop: Waiting<'static, ()> = Box::pin(std::future::poll_fn(move |_| {
+            if all.borrow().len() >= written.len() {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        }));
+        let ran = timeout(
+            Duration::from_secs(10),
+            Ingestion::new(&mut server, &clock).run(Box::new(changes), stop),
+        )
+        .await;
+        assert!(matches!(ran, Ok(Ok(()))), "{ran:?}");
+        drop(server);
+        serving.await.unwrap();
+        let expected: Vec<Line> = std::fs::read_to_string(&path)
+            .unwrap()
+            .split_inclusive('\n')
+            .map(|line| Line::Whole(line.to_owned().into()))
+            .collect();
+        assert_eq!(*received.borrow(), expected);
+        assert_eq!(appends.get(), 3);
     }
 
     /// Returns the limits a collector takes from a server whose reply
