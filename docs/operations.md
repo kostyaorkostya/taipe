@@ -100,8 +100,8 @@ Each front also has an `accepting` section (`ingest.front.accepting`,
 
 Behind a forwarder, every client's connection comes from the forwarder's
 address, one source: `max_handshakes_per_source` bounds their handshakes
-together, and they are admitted recently together
-([spec/processes.md](spec/processes.md)).
+together ([spec/wire.md](spec/wire.md#handshake)), and they are admitted
+recently together ([spec/processes.md](spec/processes.md)).
 
 An ACL server's capabilities are not configurable: the server sets them
 per listener, `write` for ingest and `read`, `search` and `list` for
