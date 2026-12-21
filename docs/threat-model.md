@@ -214,7 +214,8 @@ process's restarts
 An agent can write anything beneath the collector's roots. The collector
 follows no symlink, opens regular files only and nothing outside its
 roots, does not parse what it reads, and narrows itself to reading the
-roots and connecting to the server
+roots and connecting to the server, or to the Unix socket its
+configuration names
 ([spec/collector.md](spec/collector.md),
 [ADR 0024](decisions/0024-every-process-narrows-itself.md)). A compromised
 collector holds one `write` credential and is a holder of it, as above.

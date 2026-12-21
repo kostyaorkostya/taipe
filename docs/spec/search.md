@@ -676,14 +676,18 @@ What it promises beyond the help text:
   agent can read the key it holds; what keeps it to the topics its
   identity is allowed is that the identity can only read and search
   those.
-- Once it has read its configuration and credential and resolved the
+- It reaches the query listener over TCP, or through a Unix socket that
+  the operator forwards to it, as its configuration names. Once it has
+  read its configuration and credential and, for TCP, resolved the
   server's name, it narrows itself as the server's processes do
   ([ADR 0024](../decisions/0024-every-process-narrows-itself.md)): to no
-  file, and to TCP connections to the server's port. Landlock checks
-  connecting for TCP sockets alone, so its seccomp filter refuses a stream
-  socket of any other protocol, such as MPTCP or SCTP, which could reach
-  any port. On a kernel without Landlock it says so on standard error and
-  runs under seccomp alone.
+  file, and to TCP connections to the server's port or to connecting to
+  the Unix socket found at the configured path as it narrows itself.
+  Landlock checks connecting for TCP sockets alone, so for TCP its seccomp
+  filter refuses a stream socket of any other protocol, such as MPTCP or
+  SCTP, which could reach any port; for a Unix socket it refuses every
+  socket but a Unix stream socket. On a kernel without Landlock it says so
+  on standard error and runs under seccomp alone.
 
 ### Terms of the JSON output
 

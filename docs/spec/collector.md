@@ -201,19 +201,25 @@ loudly.
 
 ## Narrowing
 
-Once it has read its configuration and credential, set up its reports and
-resolved the server's name, the collector narrows itself as the server's
-processes do, while it has one thread and before its runtime exists
+The collector reaches the ingest listener over TCP, or through a Unix
+socket that the operator forwards to it, as its configuration names. Once
+it has read its configuration and credential, set up its reports and, for
+TCP, resolved the server's name, the collector narrows itself as the
+server's processes do, while it has one thread and before its runtime
+exists
 ([ADR 0024](../decisions/0024-every-process-narrows-itself.md),
 [processes.md](processes.md)).
 
 - Landlock leaves it reading its roots, the journal's socket when it
-  reports there, and TCP connections to the server's port.
+  reports there, and either TCP connections to the server's port or
+  connecting to the Unix socket found at the configured path as it
+  narrows itself. A socket put at that path later is not reachable.
 - Seccomp leaves it what every process needs, opening and listing files
   and directories, inotify, waiting on many descriptors, sending and
   receiving messages that can carry descriptors (`sendmsg`, `recvmsg`),
-  and making TCP sockets and connecting them. `io_uring_setup` fails in it
-  as in the fronts.
+  and making sockets and connecting them: TCP sockets, or Unix stream
+  sockets alone for a Unix socket. `io_uring_setup` fails in it as in the
+  fronts.
 - It can create, change or remove no file and make no process.
 - It reports `sandboxed` with how fully the kernel enforces Landlock.
   Without Landlock it runs under seccomp alone.
