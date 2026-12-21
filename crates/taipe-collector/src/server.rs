@@ -547,6 +547,7 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::fs::File;
     use std::rc::Rc;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use compio::net::TcpListener;
     use taipe_core::clock::SystemClock;
@@ -614,6 +615,40 @@ mod tests {
                 *byte = from;
             }
             Ok(())
+        }
+    }
+
+    /// A random source that draws the same bytes in every run: splitmix64
+    /// from its state.
+    struct Seeded(AtomicU64);
+
+    impl Random for Seeded {
+        fn fill(&self, bytes: &mut [u8]) -> Result<(), RandomError> {
+            const GAMMA: u64 = 0x9e37_79b9_7f4a_7c15;
+            for chunk in bytes.chunks_mut(8) {
+                let mut z = self
+                    .0
+                    .fetch_add(GAMMA, Ordering::Relaxed)
+                    .wrapping_add(GAMMA);
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^= z >> 31;
+                chunk.copy_from_slice(&z.to_le_bytes()[..chunk.len()]);
+            }
+            Ok(())
+        }
+    }
+
+    /// A clock that stands still, at a fixed instant and wall time.
+    struct Still(Instant);
+
+    impl Clock for Still {
+        fn now(&self) -> Instant {
+            self.0
+        }
+
+        fn wall(&self) -> jiff::Timestamp {
+            jiff::Timestamp::constant(1_800_000_000, 0)
         }
     }
 
@@ -697,7 +732,8 @@ mod tests {
                         },
                         lifetime,
                         start_nonce,
-                        &(Arc::new(OsRandom) as Arc<dyn Random + Send + Sync>),
+                        &(Arc::new(Seeded(AtomicU64::new(1 << 40)))
+                            as Arc<dyn Random + Send + Sync>),
                     )
                     .unwrap()
                     .expect("the collector's hello decrypts");
@@ -847,21 +883,31 @@ mod tests {
         serving.await.unwrap();
     }
 
+    /// Answers the hellos of `nonces.len()` connections from `listener`,
+    /// each with a reply carrying the next of `nonces`, and returns the
+    /// connections, open.
+    async fn reply_announcing(listener: TcpListener, nonces: &[StartNonce]) -> Vec<TcpStream> {
+        let mut open = Vec::new();
+        for &start_nonce in nonces {
+            let (mut stream, answered) =
+                hello_announcing(&listener, &LIMITS, LIFETIME, start_nonce).await;
+            let (_, reply) = answered.into_parts(Rc::new(Seeded(AtomicU64::new(2 << 40))));
+            let BufResult(written, _) = stream.write_all(reply).await;
+            written.unwrap();
+            open.push(stream);
+        }
+        open
+    }
+
     #[compio::test]
     async fn each_connection_takes_the_start_nonce_its_reply_carries() {
         let (listener, address) = listener().await;
         let nonces = [START_NONCE, StartNonce([6; StartNonce::LEN])];
-        let serving = compio::runtime::spawn(async move {
-            for start_nonce in nonces {
-                let (stream, answered) =
-                    hello_announcing(&listener, &LIMITS, LIFETIME, start_nonce).await;
-                let (_, reply) = answered.into_parts(Rc::new(OsRandom));
-                let mut stream = stream;
-                let BufResult(written, _) = stream.write_all(reply).await;
-                written.unwrap();
-            }
-        });
+        let serving =
+            compio::runtime::spawn(async move { reply_announcing(listener, &nonces).await });
         let mut dialer = dialer(address);
+        dialer.random = Arc::new(Seeded(AtomicU64::new(0)));
+        dialer.clock = Box::new(Still(Instant::from_nanos(0)));
         for start_nonce in nonces {
             let Connected {
                 start_nonce: taken, ..
@@ -870,6 +916,30 @@ mod tests {
                 .expect("the collector connects");
             assert_eq!(taken, start_nonce);
         }
+        serving.await.unwrap();
+    }
+
+    #[compio::test]
+    async fn a_reconnect_takes_the_start_nonce_its_new_reply_carries() {
+        let (listener, address) = listener().await;
+        let nonces = [START_NONCE, StartNonce([6; StartNonce::LEN])];
+        let serving =
+            compio::runtime::spawn(async move { reply_announcing(listener, &nonces).await });
+        let connecting = Server::connect(
+            vec![address],
+            dialer(address).credential,
+            Arc::new(Seeded(AtomicU64::new(0))),
+            Box::new(Still(Instant::from_nanos(0))),
+        );
+        let mut server = timeout(Duration::from_secs(10), connecting)
+            .await
+            .expect("the collector connects");
+        assert_eq!(server.start_nonce(), nonces[0]);
+        server.dialer.backoff = Backoff::new(Duration::ZERO, Duration::ZERO);
+        timeout(Duration::from_secs(10), server.reconnect())
+            .await
+            .expect("the collector connects again");
+        assert_eq!(server.start_nonce(), nonces[1]);
         serving.await.unwrap();
     }
 

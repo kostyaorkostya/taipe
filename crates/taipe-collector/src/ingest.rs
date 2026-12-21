@@ -1306,7 +1306,8 @@ mod tests {
     }
 
     /// Offers its files under `dir`, opened anew, at the first ask after each
-    /// time it forgot what it offered, and nothing otherwise.
+    /// time it forgot what it offered, and at the first ask if it starts
+    /// `forgotten`, and nothing otherwise.
     struct Reoffer {
         dir: std::path::PathBuf,
         files: Vec<&'static str>,
@@ -1401,6 +1402,92 @@ mod tests {
             [line(0, 0, "a\n"), line(0, 0, "x\n"), line(0, 1, "b\n")]
         );
         assert_eq!(upload.duplicates, 0);
+    }
+
+    #[compio::test]
+    async fn running_sends_again_what_a_restarted_server_lost_once_discovery_offers_it_again() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(dir.path().join("s.jsonl"), "a\nb\n").unwrap();
+        let mut upload = MemoryUpload::new(limits());
+        let stream = b"claude/s.jsonl";
+        upload
+            .append(stream, &crate::conformance::append(Head::empty(0), "a\n"))
+            .unwrap();
+        let Ok(Answer::Appended(Appended::Committed(head))) = upload.answer().await else {
+            panic!("not committed");
+        };
+        upload
+            .append(stream, &crate::conformance::append(head, "b\n"))
+            .unwrap();
+        upload.answer().await.unwrap();
+        upload.fault(Fault::Restart(1));
+        let forgets = Rc::new(Cell::new(0));
+        let discover = Reoffer {
+            dir: dir.path().to_owned(),
+            files: vec!["s.jsonl"],
+            forgotten: true,
+            forgets: Rc::clone(&forgets),
+        };
+        let forgot = Rc::clone(&forgets);
+        let stop: Waiting<'static, ()> = Box::pin(std::future::poll_fn(move |_| {
+            if forgot.get() > 0 {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        }));
+        let clock = Stepped::new();
+        compio::time::timeout(
+            Duration::from_secs(10),
+            Ingestion::new(&mut upload, &clock).run(Box::new(discover), stop),
+        )
+        .await
+        .expect("discovery offers the file again")
+        .unwrap();
+        assert_eq!(forgets.get(), 1);
+        assert_eq!(stored(&upload), [line(0, 0, "a\n"), line(0, 1, "b\n")]);
+        assert_eq!(upload.duplicates, 0);
+    }
+
+    #[compio::test]
+    async fn a_connection_replaced_at_its_last_start_by_a_restarted_servers_starts_over() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(dir.path().join("s.jsonl"), "a\n").unwrap();
+        let mut upload = MemoryUpload::new(limits());
+        upload.last_start_after(2);
+        upload.restart_on_reconnect(1);
+        let clock = Stepped::new();
+        let mut ingestion = Ingestion::new(&mut upload, &clock);
+        ingestion.offer(lines(dir.path(), "s.jsonl"));
+        ingestion.settle().await.unwrap();
+        assert!(ingestion.streams.is_empty(), "every stream is forgotten");
+        assert!(ingestion.offers.forgetting.get());
+        ingestion.offer(lines(dir.path(), "s.jsonl"));
+        ingestion.settle().await.unwrap();
+        drop(ingestion);
+        assert_eq!(upload.finished, 2);
+        assert_eq!(stored(&upload), [line(0, 0, "a\n")]);
+        assert_eq!(upload.duplicates, 0);
+    }
+
+    #[compio::test]
+    async fn a_wait_a_busy_server_named_does_not_hold_the_first_request_after_it_restarted() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(dir.path().join("s.jsonl"), "a\n").unwrap();
+        let mut upload = MemoryUpload::new(limits());
+        upload.fault(Fault::Busy(Duration::from_secs(10)));
+        upload.last_start_after(1);
+        upload.restart_on_reconnect(0);
+        let clock = Stepped::new();
+        let mut ingestion = Ingestion::new(&mut upload, &clock);
+        ingestion.offer(lines(dir.path(), "s.jsonl"));
+        ingestion.pump().unwrap();
+        answer_next(&mut ingestion).await;
+        assert!(ingestion.is_due_for_replacement());
+        ingestion.replace_connection().await.unwrap();
+        ingestion.offer(lines(dir.path(), "s.jsonl"));
+        ingestion.pump().unwrap();
+        assert_eq!(ingestion.in_flight.len(), 1);
     }
 
     #[compio::test]

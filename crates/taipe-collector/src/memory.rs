@@ -23,6 +23,9 @@ pub struct MemoryUpload {
     /// How many times the destination restarted, which its start nonce
     /// tells.
     restarts: u64,
+    /// The commits the destination loses as it restarts on the next
+    /// reconnect, if it does.
+    restart_on_reconnect: Option<usize>,
     answers: VecDeque<Answer>,
     faults: VecDeque<Fault>,
     connection: Connection,
@@ -89,6 +92,7 @@ impl MemoryUpload {
             committed: Vec::new(),
             limits,
             restarts: 0,
+            restart_on_reconnect: None,
             answers: VecDeque::new(),
             faults: VecDeque::new(),
             connection: Connection::Up,
@@ -121,6 +125,12 @@ impl MemoryUpload {
 
     pub fn fault(&mut self, fault: Fault) {
         self.faults.push_back(fault);
+    }
+
+    /// Has the destination restart between the connection's end and the
+    /// next one, losing its newest `losing` commits.
+    pub fn restart_on_reconnect(&mut self, losing: usize) {
+        self.restart_on_reconnect = Some(losing);
     }
 
     pub fn reconnect_with(&mut self, limits: Limits) {
@@ -273,6 +283,9 @@ impl Upload for MemoryUpload {
         }
         self.answers.clear();
         self.connection = Connection::Up;
+        if let Some(losing) = self.restart_on_reconnect.take() {
+            self.restart(losing);
+        }
         self.requests = 0;
         self.last_start = None;
         if let Some(limits) = self.next_limits.take() {
