@@ -214,8 +214,9 @@ process's restarts
 An agent can write anything beneath the collector's roots. The collector
 follows no symlink, opens regular files only and nothing outside its
 roots, does not parse what it reads, and narrows itself to reading the
-roots and connecting to the server, or to the Unix socket its
-configuration names
+roots and connecting to the server, through its Unix socket when its
+configuration names one (see Accepted costs for kernels older than
+Landlock ABI 9)
 ([spec/collector.md](spec/collector.md),
 [ADR 0024](decisions/0024-every-process-narrows-itself.md)). A compromised
 collector holds one `write` credential and is a holder of it, as above.
@@ -548,6 +549,20 @@ collide with one whose streams the logs still hold
   gives it whatever that process holds, the backup server's channel to the
   ingest worker included
   ([ADR 0035](decisions/0035-the-backup-servers-channel-carries-no-key.md)).
+- Where the kernel's Landlock is older than ABI 9 (Linux 7.1), a
+  collector or a query CLI configured with a Unix socket can connect to
+  any pathname Unix stream socket its user may reach, not only its
+  server's, and, where it is older than ABI 6 (Linux 6.12) or absent, to
+  any abstract one. Such sockets include a message bus, systemd's varlink
+  services, a container runtime and an ssh control socket, and through
+  one of them it reaches what that service reaches, such as name lookups
+  past a unit's IP allowlist or a TCP connection through ssh. It still
+  makes no socket but a Unix stream socket, and says so as it narrows
+  itself ([spec/collector.md](spec/collector.md#narrowing),
+  [spec/search.md](spec/search.md#query-cli)). Whatever its server, a
+  collector that reports to the journal can likewise send datagrams to
+  any datagram socket at a path its user may write, through the socket it
+  holds for the journal.
 
 ## Not defended
 
