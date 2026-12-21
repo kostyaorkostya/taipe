@@ -143,7 +143,11 @@ impl Invocation {
     /// Takes `topic`, the configuration's, as the topic `request` reads and
     /// the commands the CLI prints name, if `request` is a search or a show
     /// and `--topic` named none.
-    pub fn default_topic(&mut self, request: &mut Request, topic: Option<token::HexTopicId>) {
+    pub fn take_configured_topic(
+        &mut self,
+        request: &mut Request,
+        topic: Option<token::HexTopicId>,
+    ) {
         let Some(topic) = topic.filter(|_| self.topic.is_none()) else {
             return;
         };

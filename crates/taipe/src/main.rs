@@ -65,7 +65,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    invocation.default_topic(&mut request, topic);
+    invocation.take_configured_topic(&mut request, topic);
     execute(
         request,
         &invocation,

@@ -531,7 +531,7 @@ fn run_configured(fake: &mut Fake, args: &[&str], topic: Option<&str>) -> Ran {
         topic: parsed.topic,
     };
     let mut request = parsed.command.request(now(), &invocation).unwrap();
-    invocation.default_topic(&mut request, topic.map(|topic| topic.parse().unwrap()));
+    invocation.take_configured_topic(&mut request, topic.map(|topic| topic.parse().unwrap()));
     let code = execute(request, &invocation, fake, &mut out, &mut err);
     Ran {
         code,
