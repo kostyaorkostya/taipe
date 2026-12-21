@@ -128,10 +128,24 @@ fn forward(path: &Path, listener: SocketAddr) {
     });
 }
 
-/// Returns whether the kernel runs Landlock at all.
-fn landlock() -> bool {
-    std::fs::read_to_string("/sys/kernel/security/lsm")
-        .is_ok_and(|lsm| lsm.split(',').any(|name| name.trim() == "landlock"))
+/// `LANDLOCK_CREATE_RULESET_VERSION` in the kernel's
+/// `include/uapi/linux/landlock.h`.
+const LANDLOCK_CREATE_RULESET_VERSION: libc::c_uint = 1;
+
+/// Returns the Landlock ABI the kernel supports, 0 without Landlock.
+#[allow(unsafe_code)]
+fn landlock_abi() -> i64 {
+    // SAFETY: with LANDLOCK_CREATE_RULESET_VERSION the kernel reads neither
+    // pointer argument and returns the ABI version.
+    let abi = unsafe {
+        libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            std::ptr::null::<u8>(),
+            0,
+            LANDLOCK_CREATE_RULESET_VERSION,
+        )
+    };
+    abi.max(0)
 }
 
 #[test]
@@ -151,10 +165,19 @@ fn searches_through_a_unix_socket_forwarded_to_the_listener_under_its_sandbox() 
     );
     assert!(output.status.success(), "{err}");
     assert!(out.contains("forwarded"), "{out}");
+    let abi = landlock_abi();
     assert_eq!(
-        err.contains("this kernel enforces no Landlock"),
-        !landlock(),
-        "{err}"
+        err.contains("warning: this kernel enforces no Landlock"),
+        abi == 0,
+        "ABI {abi}: {err}"
+    );
+    assert_eq!(
+        err.contains(&format!(
+            "warning: this kernel's Landlock cannot narrow the CLI to {}",
+            socket.display()
+        )),
+        (1..9).contains(&abi),
+        "ABI {abi}: {err}"
     );
 }
 

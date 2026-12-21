@@ -22,6 +22,7 @@ thiserror.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
+libc.workspace = true
 taipe-client = { workspace = true, features = ["testing"] }
 taipe-proto.workspace = true
 proptest.workspace = true
