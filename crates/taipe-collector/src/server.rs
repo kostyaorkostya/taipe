@@ -12,7 +12,7 @@ use taipe_core::clock::Clock;
 use taipe_core::log::Append;
 use taipe_wire::ingest::{self, AppendFailure, Event, Failure, IngestClient, Reason, SendError};
 use taipe_wire::noise::{
-    ClientHandshake, Finished, HandshakeError, StartNonce, Transport, TransportError,
+    ClientHandshake, Established, HandshakeError, StartNonce, Transport, TransportError,
 };
 use taipe_wire::{Backoff, Random};
 use tracing::{info, warn};
@@ -284,7 +284,7 @@ impl Dialer {
                     .into(),
             ));
         };
-        let Finished {
+        let Established {
             transport,
             limits: announced,
             keys,

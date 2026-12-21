@@ -37,7 +37,7 @@ use taipe_roles::key_holder::KeyHolder;
 use taipe_roles::query::front::{Accepting, Config, Front};
 use taipe_roles::query::{Queries, Worker};
 use taipe_wire::auth::{self, Method};
-use taipe_wire::noise::{ClientHandshake, Finished, Transport};
+use taipe_wire::noise::{ClientHandshake, Established, Transport};
 use taipe_wire::query::{
     Event, Failure, Limits, ListArgs, QueryClient, Reason, SearchArgs, ShowArgs,
 };
@@ -579,7 +579,7 @@ async fn shake_sending<S: AsyncRead + AsyncWrite>(
     .unwrap();
     let BufResult(written, _) = stream.write_all(hello).await;
     written.unwrap();
-    let Finished {
+    let Established {
         transport,
         limits,
         keys: key,

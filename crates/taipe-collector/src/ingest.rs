@@ -1450,7 +1450,7 @@ mod tests {
     }
 
     #[compio::test]
-    async fn a_connection_replaced_at_its_last_start_by_a_restarted_servers_starts_over() {
+    async fn a_collector_whose_connection_is_replaced_by_one_to_a_restarted_server_starts_over() {
         let dir = tempfile::TempDir::new().unwrap();
         fs::write(dir.path().join("s.jsonl"), "a\n").unwrap();
         let mut upload = MemoryUpload::new(limits());

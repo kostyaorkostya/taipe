@@ -13,7 +13,7 @@ use taipe_wire::auth::{ConnectionKeys, Method, RequestKey, ResponseKey};
 use taipe_wire::ingest::{Answer, Event, IngestClient};
 use taipe_wire::message::{Framed, MessageReader, write_encoded, write_message};
 use taipe_wire::noise::{
-    Answered, ClientHandshake, Finished, HandshakeError, HelloReader, KEY_LEN, Limits, Reached,
+    Answered, ClientHandshake, Established, HandshakeError, HelloReader, KEY_LEN, Limits, Reached,
     ServerKey, ServerKeys, StartNonce, Transport, TransportError,
 };
 use taipe_wire::{OsRandom, Random, RandomError, ingest, query};
@@ -126,7 +126,7 @@ fn established(first: &[u8]) -> (Transport, Transport, Vec<u8>) {
     let (mut server, mut reply) = answered.answer.into_parts(Rc::new(OsRandom));
     server.seal(first, &mut reply).unwrap();
     client.push(&reply);
-    let Finished {
+    let Established {
         transport: mut client,
         limits,
         keys,
@@ -796,7 +796,7 @@ fn a_hello_to_each_key_is_answered_under_it_and_completes() {
         let (mut server, mut reply) = answered.answer.into_parts(Rc::new(OsRandom));
         server.seal(b"first", &mut reply).unwrap();
         client.push(&reply);
-        let Finished {
+        let Established {
             transport: mut client,
             ..
         } = client.finish().unwrap().expect("the reply arrived whole");
@@ -1039,7 +1039,7 @@ fn a_finished_client_verifies_what_is_macd_under_the_key_holders_response_key() 
     let (mut handshake, hello) = hello_to::<ingest::Limits>(&client_keys, &server_keys.public);
     let reply = answer(&server_keys, &hello, &LIMITS).unwrap().answer.reply;
     handshake.push(&reply);
-    let Finished { limits, keys, .. } = handshake.finish().unwrap().unwrap();
+    let Established { limits, keys, .. } = handshake.finish().unwrap().unwrap();
     let mut client = IngestClient::new(limits, keys);
     let id = client.head(b"/a").unwrap();
     let mut sent = Vec::new();

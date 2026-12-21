@@ -8,7 +8,7 @@ use taipe_core::clock::Instant;
 
 use taipe_core::clock::Clock;
 use taipe_wire::Random;
-use taipe_wire::noise::{ClientHandshake, Finished, HandshakeError, Transport, TransportError};
+use taipe_wire::noise::{ClientHandshake, Established, HandshakeError, Transport, TransportError};
 use taipe_wire::query::{self, Event, QueryClient};
 
 use crate::Credential;
@@ -160,7 +160,7 @@ impl<S: Stream> Connection<S> {
         )?;
         write_by(&mut stream, &hello, deadline, &*clock)?;
         let mut chunk = vec![0; READ_CHUNK];
-        let Finished {
+        let Established {
             transport,
             limits,
             keys,

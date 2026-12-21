@@ -6,7 +6,7 @@ use std::sync::Arc;
 use curve25519_dalek::MontgomeryPoint;
 use taipe_wire::auth::{ConnectionKeys, RequestKey, ResponseKey};
 use taipe_wire::noise::{
-    ClientHandshake, Finished, HelloReader, KEY_LEN, ServerKey, ServerKeys, StartNonce,
+    ClientHandshake, Established, HelloReader, KEY_LEN, ServerKey, ServerKeys, StartNonce,
 };
 use taipe_wire::{OsRandom, Random, query};
 use wasm_bindgen_test::{wasm_bindgen_test, wasm_bindgen_test_configure};
@@ -75,7 +75,7 @@ fn a_browser_completes_a_query_handshake_and_carries_data_both_ways() {
     server.seal(b"from the server", &mut reply).unwrap();
 
     client.push(&reply);
-    let Finished {
+    let Established {
         transport: mut client,
         limits,
         ..

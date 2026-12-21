@@ -346,7 +346,7 @@ impl<L: Limits> ClientHandshake<L> {
     /// Returns [`HandshakeError`] if the reply is malformed, fails to
     /// decrypt or announces a zero limit, or the transport was returned
     /// already; the connection is then of no further use.
-    pub fn finish(&mut self) -> Result<Option<Finished<L>>, HandshakeError> {
+    pub fn finish(&mut self) -> Result<Option<Established<L>>, HandshakeError> {
         if self.noise.is_none() {
             return Err(HandshakeError::Finished);
         }
@@ -378,7 +378,7 @@ impl<L: Limits> ClientHandshake<L> {
         let mut transport = Transport::new(&split, &hash, seed, true, random);
         transport.push(&self.inbound[wire_len..]);
         self.inbound = Vec::new();
-        Ok(Some(Finished {
+        Ok(Some(Established {
             transport,
             limits,
             keys,
@@ -390,7 +390,7 @@ impl<L: Limits> ClientHandshake<L> {
 
 /// What a client's finished handshake gives: the transport, holding the bytes
 /// that followed the reply, and what the reply announces.
-pub struct Finished<L> {
+pub struct Established<L> {
     pub transport: Transport,
     pub limits: L,
     pub keys: ConnectionKeys,
@@ -1041,7 +1041,7 @@ mod tests {
             .unwrap()
             .answer;
         client.push(&answer.reply);
-        let Finished {
+        let Established {
             lifetime,
             start_nonce,
             ..

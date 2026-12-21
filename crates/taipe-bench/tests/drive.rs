@@ -23,7 +23,7 @@ use taipe_core::clock::{Clock, Instant, SystemClock};
 use taipe_core::log::{self, Harness, TopicId};
 use taipe_core::search::{Counts, Interrupt, Order, Page, PlainSeal, Query, Search};
 use taipe_sqlite::{SqliteIndexReader, index_path};
-use taipe_wire::noise::{ClientHandshake, Finished, ServerKey, Transport};
+use taipe_wire::noise::{ClientHandshake, Established, ServerKey, Transport};
 use taipe_wire::query::{Event, Failure, Reason};
 use taipe_wire::{OsRandom, Random, ingest};
 use tempfile::TempDir;
@@ -239,7 +239,7 @@ impl Ingest {
         .unwrap();
         stream.write_all(&hello).ok()?;
         let mut chunk = vec![0; 1 << 16];
-        let Finished {
+        let Established {
             transport,
             limits,
             keys,

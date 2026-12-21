@@ -10,7 +10,8 @@ use taipe_wire::Random;
 use taipe_wire::auth::{ConnectionKeys, RequestKey, ResponseKey};
 use taipe_wire::ingest;
 use taipe_wire::noise::{
-    ClientHandshake, Finished, HelloReader, KEY_LEN, ServerKey, ServerKeys, StartNonce, Transport,
+    ClientHandshake, Established, HelloReader, KEY_LEN, ServerKey, ServerKeys, StartNonce,
+    Transport,
 };
 use zeroize::Zeroizing;
 
@@ -175,7 +176,7 @@ fn session() -> (Transport, Transport) {
         .unwrap();
     let (server, reply) = answered.answer.into_parts(Rc::new(random));
     client.push(&reply);
-    let Finished {
+    let Established {
         transport: client, ..
     } = client.finish().unwrap().unwrap();
     (client, server)

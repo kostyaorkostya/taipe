@@ -1444,7 +1444,7 @@ mod tests {
     use taipe_ipc::IncarnationId;
     use taipe_wire::auth::{ConnectionKeyRoot, ConnectionKeys, TicketKey, VoucherKey};
     use taipe_wire::ingest::{self, Budget, IngestServer, Reason};
-    use taipe_wire::noise::{self, ClientHandshake, Finished, ServerKey};
+    use taipe_wire::noise::{self, ClientHandshake, Established, ServerKey};
     use taipe_wire::query;
     use zeroize::Zeroizing;
 
@@ -1838,7 +1838,7 @@ mod tests {
         peer.read_to_end(&mut written).unwrap();
         let rest = written.strip_prefix(&reply[..]).expect("the reply first");
         client.push(&reply);
-        let Finished {
+        let Established {
             mut transport,
             limits,
             keys: key,
@@ -1912,7 +1912,7 @@ mod tests {
         let (mut client, transport, reply) = handshaken(LIMITS);
         let connection = Connection::new(session(), transport, reply.clone());
         client.push(&reply);
-        let Finished {
+        let Established {
             mut transport,
             limits,
             keys: key,

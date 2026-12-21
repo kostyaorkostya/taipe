@@ -14,7 +14,7 @@ use taipe_ipc::{Client, Error, IncarnationId, Protocol};
 use taipe_roles::key_holder::{Handshake, Handshaken, KeyHolder, Server};
 use taipe_wire::auth::{ConnectionId, Listener, Method};
 use taipe_wire::noise::{
-    ClientHandshake, Finished, HelloReader, Lifetime, ServerKey, ServerKeys, StartNonce,
+    ClientHandshake, Established, HelloReader, Lifetime, ServerKey, ServerKeys, StartNonce,
 };
 use taipe_wire::{Random, RandomError, ingest, query};
 use zeroize::Zeroizing;
@@ -128,7 +128,7 @@ fn complete<L: taipe_wire::noise::Limits>(
         .into_parts(std::rc::Rc::new(Seeded(AtomicU64::new(2 << 40))));
     server.seal(b"from the server", &mut wire).unwrap();
     client.push(&wire);
-    let Finished {
+    let Established {
         transport: mut client,
         limits,
         keys: key,
