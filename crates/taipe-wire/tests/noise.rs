@@ -13,8 +13,8 @@ use taipe_wire::auth::{ConnectionKeys, Method, RequestKey, ResponseKey};
 use taipe_wire::ingest::{Answer, Event, IngestClient};
 use taipe_wire::message::{Framed, MessageReader, write_encoded, write_message};
 use taipe_wire::noise::{
-    Answered, ClientHandshake, HandshakeError, HelloReader, KEY_LEN, Limits, Reached, ServerKey,
-    ServerKeys, StartNonce, Transport, TransportError,
+    Answered, ClientHandshake, Finished, HandshakeError, HelloReader, KEY_LEN, Limits, Reached,
+    ServerKey, ServerKeys, StartNonce, Transport, TransportError,
 };
 use taipe_wire::{OsRandom, Random, RandomError, ingest, query};
 use zeroize::Zeroizing;
@@ -126,8 +126,13 @@ fn established(first: &[u8]) -> (Transport, Transport, Vec<u8>) {
     let (mut server, mut reply) = answered.answer.into_parts(Rc::new(OsRandom));
     server.seal(first, &mut reply).unwrap();
     client.push(&reply);
-    let (mut client, limits, keys, _, start_nonce) =
-        client.finish().unwrap().expect("the reply arrived whole");
+    let Finished {
+        transport: mut client,
+        limits,
+        keys,
+        start_nonce,
+        ..
+    } = client.finish().unwrap().expect("the reply arrived whole");
     assert_eq!(limits, LIMITS);
     assert_eq!(start_nonce, START_NONCE);
     assert_eq!(
@@ -564,7 +569,7 @@ fn announce<L: Limits>(limits: &L) -> (Vec<u8>, Result<L, HandshakeError>) {
     client.push(&reply);
     let read = client
         .finish()
-        .map(|finished| finished.expect("the reply arrived whole").1);
+        .map(|finished| finished.expect("the reply arrived whole").limits);
     (reply, read)
 }
 
@@ -791,7 +796,10 @@ fn a_hello_to_each_key_is_answered_under_it_and_completes() {
         let (mut server, mut reply) = answered.answer.into_parts(Rc::new(OsRandom));
         server.seal(b"first", &mut reply).unwrap();
         client.push(&reply);
-        let (mut client, ..) = client.finish().unwrap().expect("the reply arrived whole");
+        let Finished {
+            transport: mut client,
+            ..
+        } = client.finish().unwrap().expect("the reply arrived whole");
         let mut data = Vec::new();
         client.open(&mut data).unwrap();
         assert_eq!(data, b"first");
@@ -1031,7 +1039,7 @@ fn a_finished_client_verifies_what_is_macd_under_the_key_holders_response_key() 
     let (mut handshake, hello) = hello_to::<ingest::Limits>(&client_keys, &server_keys.public);
     let reply = answer(&server_keys, &hello, &LIMITS).unwrap().answer.reply;
     handshake.push(&reply);
-    let (_, limits, keys, ..) = handshake.finish().unwrap().unwrap();
+    let Finished { limits, keys, .. } = handshake.finish().unwrap().unwrap();
     let mut client = IngestClient::new(limits, keys);
     let id = client.head(b"/a").unwrap();
     let mut sent = Vec::new();

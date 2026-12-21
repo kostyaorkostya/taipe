@@ -27,7 +27,7 @@ use taipe_core::registry::{Change, PublicKey, RegistryWrite};
 use taipe_proto::backup::v1::{Record, record};
 use taipe_sqlite::SqliteRegistry;
 use taipe_wire::ingest::{self, Event, IngestClient, Reason};
-use taipe_wire::noise::{ClientHandshake, Transport};
+use taipe_wire::noise::{ClientHandshake, Finished, Transport};
 
 pub const BIN: &str = env!("CARGO_BIN_EXE_taipe-server");
 pub const TOPIC: TopicId = TopicId([1; 16]);
@@ -385,7 +385,12 @@ impl Collector {
         .unwrap();
         let BufResult(written, _) = stream.write_all(hello).await;
         written.ok()?;
-        let (transport, limits, key, ..) = loop {
+        let Finished {
+            transport,
+            limits,
+            keys: key,
+            ..
+        } = loop {
             let BufResult(read, chunk) = stream.read(Vec::with_capacity(1 << 16)).await;
             if read.ok()? == 0 {
                 return None;

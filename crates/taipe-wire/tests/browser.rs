@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use curve25519_dalek::MontgomeryPoint;
 use taipe_wire::auth::{ConnectionKeys, RequestKey, ResponseKey};
-use taipe_wire::noise::{ClientHandshake, HelloReader, KEY_LEN, ServerKey, ServerKeys, StartNonce};
+use taipe_wire::noise::{
+    ClientHandshake, Finished, HelloReader, KEY_LEN, ServerKey, ServerKeys, StartNonce,
+};
 use taipe_wire::{OsRandom, Random, query};
 use wasm_bindgen_test::{wasm_bindgen_test, wasm_bindgen_test_configure};
 use zeroize::Zeroizing;
@@ -73,7 +75,11 @@ fn a_browser_completes_a_query_handshake_and_carries_data_both_ways() {
     server.seal(b"from the server", &mut reply).unwrap();
 
     client.push(&reply);
-    let (mut client, limits, ..) = client.finish().unwrap().expect("the reply is whole");
+    let Finished {
+        transport: mut client,
+        limits,
+        ..
+    } = client.finish().unwrap().expect("the reply is whole");
     assert_eq!(limits, LIMITS);
     let mut data = Vec::new();
     client.open(&mut data).unwrap();

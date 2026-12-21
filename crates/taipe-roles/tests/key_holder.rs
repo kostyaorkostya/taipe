@@ -13,7 +13,7 @@ use taipe_ipc::{Client, Error, IncarnationId, Protocol};
 use taipe_roles::key_holder::{Handshake, Handshaken, KeyHolder, Server};
 use taipe_wire::auth::{ConnectionId, Listener, Method};
 use taipe_wire::noise::{
-    ClientHandshake, HelloReader, Lifetime, ServerKey, ServerKeys, StartNonce,
+    ClientHandshake, Finished, HelloReader, Lifetime, ServerKey, ServerKeys, StartNonce,
 };
 use taipe_wire::{OsRandom, Random, RandomError, ingest, query};
 use zeroize::Zeroizing;
@@ -113,7 +113,13 @@ fn complete<L: taipe_wire::noise::Limits>(
         .into_parts(std::rc::Rc::new(taipe_wire::OsRandom));
     server.seal(b"from the server", &mut wire).unwrap();
     client.push(&wire);
-    let (mut client, limits, key, lifetime, start_nonce) = client.finish().unwrap().unwrap();
+    let Finished {
+        transport: mut client,
+        limits,
+        keys: key,
+        lifetime,
+        start_nonce,
+    } = client.finish().unwrap().unwrap();
     assert_eq!(
         key.request.mac(Method::Head, 1, &[2; 32]),
         mac_of(connection)

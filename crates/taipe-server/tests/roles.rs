@@ -55,7 +55,7 @@ use taipe_wire::auth::{
     VoucherKey, WorkerKeys,
 };
 use taipe_wire::ingest::{self as wire, Event, IngestClient, IngestServer, Reason};
-use taipe_wire::noise::{ClientHandshake, Hello, Limits, ServerKey, Transport};
+use taipe_wire::noise::{ClientHandshake, Finished, Hello, Limits, ServerKey, Transport};
 use taipe_wire::query::{
     Event as QueryEvent, Limits as QueryLimits, QueryClient, QueryServer, Reason as QueryReason,
     SearchArgs, ShowArgs,
@@ -1940,7 +1940,12 @@ async fn a_collector_appends_through_the_assembled_ingest_server() {
     .unwrap();
     let BufResult(written, _) = stream.write_all(hello).await;
     written.unwrap();
-    let (mut transport, limits, key, ..) = loop {
+    let Finished {
+        mut transport,
+        limits,
+        keys: key,
+        ..
+    } = loop {
         let BufResult(read, chunk) = stream.read(Vec::with_capacity(1 << 16)).await;
         assert_ne!(read.unwrap(), 0, "the server answered the hello");
         handshake.push(&chunk);
@@ -2131,7 +2136,12 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
     .unwrap();
     let BufResult(written, _) = stream.write_all(hello).await;
     written.unwrap();
-    let (mut transport, limits, key, ..) = loop {
+    let Finished {
+        mut transport,
+        limits,
+        keys: key,
+        ..
+    } = loop {
         let BufResult(read, chunk) = stream.read(Vec::with_capacity(1 << 16)).await;
         assert_ne!(read.unwrap(), 0, "the server answered the hello");
         handshake.push(&chunk);

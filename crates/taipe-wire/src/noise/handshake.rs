@@ -338,23 +338,15 @@ impl<L: Limits> ClientHandshake<L> {
         self.inbound.extend_from_slice(bytes);
     }
 
-    /// Returns the transport once the server's reply has arrived, with the
-    /// bytes that followed it in the transport's input, and the limits, the
-    /// connection's keys, its lifetime and the start nonce the reply
-    /// announces.
+    /// Returns the transport and what the reply announces, once the server's
+    /// reply has arrived.
     ///
     /// # Errors
     ///
     /// Returns [`HandshakeError`] if the reply is malformed, fails to
     /// decrypt or announces a zero limit, or the transport was returned
     /// already; the connection is then of no further use.
-    #[allow(
-        clippy::type_complexity,
-        reason = "the transport and each field of the reply its caller keeps"
-    )]
-    pub fn finish(
-        &mut self,
-    ) -> Result<Option<(Transport, L, ConnectionKeys, Lifetime, StartNonce)>, HandshakeError> {
+    pub fn finish(&mut self) -> Result<Option<Finished<L>>, HandshakeError> {
         if self.noise.is_none() {
             return Err(HandshakeError::Finished);
         }
@@ -386,8 +378,24 @@ impl<L: Limits> ClientHandshake<L> {
         let mut transport = Transport::new(&split, &hash, seed, true, random);
         transport.push(&self.inbound[wire_len..]);
         self.inbound = Vec::new();
-        Ok(Some((transport, limits, keys, lifetime, start_nonce)))
+        Ok(Some(Finished {
+            transport,
+            limits,
+            keys,
+            lifetime,
+            start_nonce,
+        }))
     }
+}
+
+/// What a client's finished handshake gives: the transport, holding the bytes
+/// that followed the reply, and what the reply announces.
+pub struct Finished<L> {
+    pub transport: Transport,
+    pub limits: L,
+    pub keys: ConnectionKeys,
+    pub lifetime: Lifetime,
+    pub start_nonce: StartNonce,
 }
 
 /// Returns the transport keys of `noise`'s end of its finished handshake,
@@ -1013,7 +1021,11 @@ mod tests {
             .unwrap()
             .answer;
         client.push(&answer.reply);
-        let (_, _, _, lifetime, start_nonce) = client.finish().unwrap().unwrap();
+        let Finished {
+            lifetime,
+            start_nonce,
+            ..
+        } = client.finish().unwrap().unwrap();
         assert_eq!(lifetime, Lifetime(Duration::from_millis(LIFETIME_MS)));
         assert_eq!(start_nonce, START_NONCE);
     }

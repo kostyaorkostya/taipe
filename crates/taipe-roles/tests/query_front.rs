@@ -37,7 +37,7 @@ use taipe_roles::key_holder::KeyHolder;
 use taipe_roles::query::front::{Accepting, Config, Front};
 use taipe_roles::query::{Queries, Worker};
 use taipe_wire::auth::{self, Method};
-use taipe_wire::noise::{ClientHandshake, Transport};
+use taipe_wire::noise::{ClientHandshake, Finished, Transport};
 use taipe_wire::query::{
     Event, Failure, Limits, ListArgs, QueryClient, Reason, SearchArgs, ShowArgs,
 };
@@ -579,7 +579,12 @@ async fn shake_sending<S: AsyncRead + AsyncWrite>(
     .unwrap();
     let BufResult(written, _) = stream.write_all(hello).await;
     written.unwrap();
-    let (transport, limits, key, ..) = loop {
+    let Finished {
+        transport,
+        limits,
+        keys: key,
+        ..
+    } = loop {
         let BufResult(read, chunk) = within_limit(stream.read(Vec::with_capacity(1 << 16))).await;
         assert_ne!(read.unwrap(), 0, "the server answered the hello");
         handshake.push(&chunk);
