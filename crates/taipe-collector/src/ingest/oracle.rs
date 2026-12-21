@@ -9,6 +9,7 @@ use std::fs::{self, File, OpenOptions};
 use std::future::poll_fn;
 use std::io;
 use std::ops::Range;
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::rc::Rc;
@@ -852,10 +853,18 @@ async fn the_destination_holds_exactly_the_lines_each_file_holds_whatever_the_st
     let mut failed = Vec::new();
     for seed in seeds() {
         let plan = Plan::new(seed);
-        let ingested = compio::time::timeout(Duration::from_secs(60), ingest(&plan)).await;
+        let ingesting = AssertUnwindSafe(ingest(&plan)).catch_unwind();
+        let ingested = compio::time::timeout(Duration::from_secs(60), ingesting).await;
         let failure = match ingested {
-            Ok(Ok(())) => continue,
-            Ok(Err(failure)) => failure,
+            Ok(Ok(Ok(()))) => continue,
+            Ok(Ok(Err(failure))) => failure,
+            Ok(Err(panic)) => match panic.downcast::<String>() {
+                Ok(message) => format!("panicked: {message}"),
+                Err(panic) => match panic.downcast::<&str>() {
+                    Ok(message) => format!("panicked: {message}"),
+                    Err(_) => "panicked".to_owned(),
+                },
+            },
             Err(_) => "no end within 60 s".to_owned(),
         };
         let steps: Vec<String> = plan
