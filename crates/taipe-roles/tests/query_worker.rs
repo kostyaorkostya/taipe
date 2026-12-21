@@ -876,6 +876,39 @@ fn show_refuses_a_value_that_is_no_entry_reference_as_invalid() {
 }
 
 #[test]
+fn a_show_whose_topic_field_is_neither_empty_nor_16_bytes_is_answered_invalid_under_a_voucher_naming_none()
+ {
+    let mut readers = readers(STREAMS, true);
+    let mut worker = Worker::new(
+        &mut readers,
+        &PlainSeal,
+        std::sync::Arc::new(taipe_core::clock::SystemClock),
+        std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+    );
+    let body = query_request::Body::Show(v1::ShowRequest {
+        entry: "zyxwvuts".to_owned(),
+        ..v1::ShowRequest::default()
+    });
+    let sent = raw_sent_naming(body, Method::Show, &[1; 17]);
+    let hash = sent.hash;
+    let voucher = voucher_key().issue(Authorized {
+        named: false,
+        ..forwarded(sent.clone(), TOPIC, u64::MAX).voucher.authorized
+    });
+    let answered = worker.serving(&KEYS).show(Show {
+        forwarded: Forwarded::new(voucher, sent),
+    });
+    let Ok(Answered::Authenticated(answer)) = answered else {
+        panic!("not answered with a MAC: {answered:?}");
+    };
+    let invalid = wire::Answer::Invalid("the topic id is 17 bytes, not 16 or none".to_owned())
+        .authenticate(&connection_key_root().response_key(CONNECTION), 0, &hash)
+        .unwrap();
+    assert_eq!(answer.message(), invalid.message());
+    assert_eq!(answer.tag(), invalid.tag());
+}
+
+#[test]
 fn show_resolves_a_printed_reference_or_any_start_of_the_chain_and_marks_the_entry() {
     let mut log = MemoryLog::new(TOPIC);
     fill(&mut log, STREAMS);
