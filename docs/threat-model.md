@@ -531,8 +531,15 @@ collide with one whose streams the logs still hold
   handshake's cipher key and its own copy of the transport keys when
   dropped, libcrux the ephemeral ML-KEM private key and BLAKE3 the state
   of a mask stream; curve25519-dalek takes private keys, and snow's split
-  returns the transport keys, by value, so copies stay on the stack. The
-  X25519 private keys and the transport keys taipe itself holds are wiped.
+  returns the transport keys, by value, so copies stay on the stack. A
+  client's private key is left unwiped where a crate copies the text that
+  holds it: toml copies the whole of a configuration it refuses, and
+  decodes a string value with an escape into a string of its own;
+  serde_json decodes a credential file's string with an escape into its
+  own buffer; and reading a configuration or a credential file longer
+  than its size as stated when opened, such as a pipe, frees the buffers
+  it outgrows. The X25519 private keys and the transport keys taipe itself
+  holds are wiped.
 - The backup server is in the ingest group, so an ingest front that
   exits interrupts a backup, an archiving or an unarchiving in progress,
   and a backup server that exits ends every collector connection
