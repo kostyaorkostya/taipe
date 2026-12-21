@@ -676,18 +676,25 @@ What it promises beyond the help text:
   agent can read the key it holds; what keeps it to the topics its
   identity is allowed is that the identity can only read and search
   those.
-- It reaches the query listener over TCP, or through a Unix socket that
-  the operator forwards to it, as its configuration names. Once it has
+- It reaches the query listener over TCP or through a Unix socket
+  ([wire.md](wire.md#handshake)), as its configuration names. Once it has
   read its configuration and credential and, for TCP, resolved the
   server's name, it narrows itself as the server's processes do
-  ([ADR 0024](../decisions/0024-every-process-narrows-itself.md)): to no
-  file, and to TCP connections to the server's port or to connecting to
-  the Unix socket found at the configured path as it narrows itself.
-  Landlock checks connecting for TCP sockets alone, so for TCP its seccomp
-  filter refuses a stream socket of any other protocol, such as MPTCP or
-  SCTP, which could reach any port; for a Unix socket it refuses every
-  socket but a Unix stream socket. On a kernel without Landlock it says so
-  on standard error and runs under seccomp alone.
+  ([ADR 0024](../decisions/0024-every-process-narrows-itself.md)). For
+  TCP it keeps no file, and TCP connections to the server's port. For a
+  Unix socket it keeps no file but connecting to the Unix socket found at
+  the configured path as it narrows itself, and does not start when
+  nothing is there.
+- Landlock checks connecting only for TCP sockets and, from its ABI 9
+  (Linux 7.1), for Unix sockets at a path. For TCP its seccomp filter
+  refuses a stream socket of any other protocol, such as MPTCP or SCTP,
+  which Landlock would let reach any port. For a Unix socket its seccomp
+  filter refuses every socket but a Unix stream socket.
+- On a kernel without Landlock it says so on standard error and runs
+  under seccomp alone. With a Unix socket, on a kernel whose Landlock is
+  older than ABI 9, it says on standard error that it can connect to any
+  Unix stream socket its user may reach
+  ([threat-model.md](../threat-model.md#accepted-costs)).
 
 ### Terms of the JSON output
 
