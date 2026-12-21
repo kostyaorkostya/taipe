@@ -916,16 +916,18 @@ The starter watches every process it runs through a heartbeat page
   the process's exit is then handled as any exit ([Restarts](#restarts)).
 - The starter reads the count and the serving slot of every page, and the
   rest only of the indexer's page; on the verifier's it only clears the
-  entry named. It loads each slot it reads once. The one value it takes
-  as a length, the indexer's count of skips, it takes as at most 64, and
-  it takes no value as an index or a time. A page's deadline moves only at
-  a wake that saw its count move, to that wake plus the page's timeout;
-  only the indexer's page can bring it nearer meanwhile, by naming
-  something, from `starter.heartbeat_timeout` to
-  `starter.suspect_timeout` after that wake. So no value on a page makes
-  the starter act on another process beyond what the page's process's own
-  exit causes, nor wake for the page sooner than its shorter timeout
-  after the wake at which it last saw the count move.
+  entry named. Each read of a slot is one atomic load. The one value it
+  takes as a length, the indexer's count of skips, it takes as at most
+  64, and it takes no value as an index or a time. A page's deadline
+  moves at a wake that saw its count move, to that wake plus the page's
+  timeout. Between two such wakes only the indexer's page can move it, in
+  either direction: a last beat that names something brings it to
+  `starter.suspect_timeout` after the earlier wake, and one that names
+  nothing takes it back to `starter.heartbeat_timeout` after it. So no
+  value on a page makes the starter act on another process but through
+  the page's process's own exit, and, for the indexer, a skip
+  ([Chaos](#chaos)), nor wake for the page sooner than its shorter
+  timeout after the wake at which it last saw the count move.
 - Where Landlock holds a process, it can reach no page but its own:
   opening another process's descriptor through `/proc/<pid>/fd` takes
   ptrace access to that process, which Landlock refuses unless that
