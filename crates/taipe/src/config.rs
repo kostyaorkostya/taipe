@@ -160,6 +160,22 @@ mod tests {
     }
 
     #[test]
+    fn a_topic_that_is_not_a_string_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("query.toml");
+        std::fs::write(&path, "server = \"a:1\"\ncredential = \"c\"\ntopic = 5\n").unwrap();
+        let Err(ConfigError::Toml { source, .. }) = Config::load(&path) else {
+            panic!("a topic that is not a string is refused");
+        };
+        assert!(
+            source
+                .to_string()
+                .contains("invalid type: integer `5`, expected a string"),
+            "{source}"
+        );
+    }
+
+    #[test]
     fn an_unknown_key_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("query.toml");

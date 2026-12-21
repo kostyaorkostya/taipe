@@ -697,6 +697,28 @@ fn a_denial_of_a_topic_the_flag_or_the_configuration_named_names_both() {
 }
 
 #[test]
+fn a_denied_show_says_what_its_topic_or_its_lack_of_one_calls_for() {
+    let entry = reference(4);
+    for (args, configured, said) in [
+        (&["--topic", TOPIC, "show", &entry][..], None, DENIED_NAMED),
+        (&["show", &entry][..], Some(CONFIGURED), DENIED_NAMED),
+        (
+            &["show", &entry][..],
+            None,
+            "denied: this identity is revoked, is allowed no live topic or several, or may not \
+             do this on its only one; pass --topic, or set topic in the configuration, or report \
+             it to the operator\n",
+        ),
+    ] {
+        let mut fake = Fake::new([Script::Show(Err(Failure::Denied))]);
+        let ran = run_configured(&mut fake, args, configured);
+        assert_eq!(ran.code, ExitCode::FAILURE, "{args:?}");
+        assert_eq!(ran.err, said, "{args:?}");
+        assert_eq!(ran.out, "", "{args:?}");
+    }
+}
+
+#[test]
 fn a_topic_that_is_no_topic_id_is_refused() {
     let mut fake = Fake::new([]);
     let short = run(&mut fake, &["--topic", "0011", "search", "refused"]);
