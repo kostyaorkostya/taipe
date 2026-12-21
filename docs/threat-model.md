@@ -320,11 +320,15 @@ backup server alone. A compromised ingest front therefore can make none
 of them, whatever protocol it names in its channel hello
 ([ADR 0035](decisions/0035-the-backup-servers-channel-carries-no-key.md)).
 It can still hold the ingest worker's thread, which serves both channels,
-with no exit or restart, reported only as the ingest worker not
-answering the backup server in time: it sends part of a request once its
-channel is next, and the worker waits for the rest and runs no other
-request, or it reads no answers until the worker's write of one blocks.
-For as long as it holds it, the backup server's calls, trainings
+in two ways. It sends part of a request once its channel is next, and the
+worker waits for the rest and runs no other request, with no exit or
+restart, reported only as the ingest worker not answering the backup
+server in time. Or it reads no answers until the worker's write of one
+blocks; the worker then beats no more, and the starter kills it between
+one and two `starter.heartbeat_timeout` after its last beat, reports the
+kill and restarts the ingest group, after which the front can do it
+again ([spec/processes.md](spec/processes.md#heartbeat-pages)). For as
+long as it holds it, the backup server's calls, trainings
 included, wait, and every unarchiving fails as unavailable at the backup
 server's bound on its wait. While the worker's write of an answer is
 blocked, the worker does not sync either, so an archiving's end stays
@@ -339,9 +343,14 @@ It holds a channel to the ingest worker, which decodes what it sends and
 serves it on the thread that serves the ingest front. It can hold that
 thread for as long as it runs, with no exit, restart or report: it sends
 part of a request once its channel is next, and the worker waits for the
-rest and runs no other request, or it reads no answers until the worker's
-write of one blocks. Ingest then stops until the operator acts, and
-collectors wait rather than reconnect, as appends carry no deadline.
+rest and runs no other request. Ingest then stops until the operator
+acts, and collectors wait rather than reconnect, as appends carry no
+deadline. It can also read no answers until the worker's write of one
+blocks: the worker then beats no more, and the starter kills it between
+one and two `starter.heartbeat_timeout` after its last beat, reports the
+kill and restarts the ingest group, the backup server with it; ingest
+stops meanwhile, and again each time a backup server does it again
+([spec/processes.md](spec/processes.md#heartbeat-pages)).
 Short of that it takes up to `ingest.worker.backup_share` of the
 worker's time, and can make the worker train the logs its operation
 stored when they are due. It ranks just before the ingest worker for the
@@ -560,7 +569,10 @@ collide with one whose streams the logs still hold
   thread, so a compromised ingest front can stall every unarchiving and
   archiving by holding it (see Compromised front), and a compromised
   backup server can stop ingest the same way (see Compromised backup
-  server) ([spec/processes.md](spec/processes.md#serving-several-channels)).
+  server): for as long as it runs by leaving a request half sent, and
+  until the ingest worker is killed for not beating and the ingest group
+  restarts by leaving its answers unread
+  ([spec/processes.md](spec/processes.md#serving-several-channels)).
 - Where the kernel lacks Landlock, as the Raspberry Pi kernels do, a
   process is held by seccomp and the unit's sandbox alone, and reports so
   ([raspberry-pi.md](raspberry-pi.md)). A server process allowed to open

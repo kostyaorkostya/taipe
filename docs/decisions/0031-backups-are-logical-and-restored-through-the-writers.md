@@ -200,3 +200,14 @@ The topic chain no longer covers the stored time
 ([ADR 0043](0043-the-append-time-is-kept-with-the-head-and-out-of-backups.md#update-2026-12-17)).
 A restored log still has the topic chain of the one backed up, and holds
 the stored times the backup holds, which a restore cannot check.
+
+## Update, 2026-12-21
+
+The starter now kills a process whose heartbeat stops
+([spec/processes.md](../spec/processes.md#heartbeat-pages)). A backup
+server that leaves its answers unread blocks the ingest worker's write,
+which stops the worker's beats, so the worker is killed between one and
+two `starter.heartbeat_timeout` after its last beat and the ingest group
+restarts. Only a request left half sent still holds the worker's thread
+for as long as the backup server runs, with no exit or restart
+([the threat model](../threat-model.md)).
