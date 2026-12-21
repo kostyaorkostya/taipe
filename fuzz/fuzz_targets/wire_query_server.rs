@@ -2,13 +2,16 @@
 
 use std::sync::LazyLock;
 
+use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
-use taipe_core::log::IdentityId;
+use taipe_core::log::{IdentityId, TopicId};
 use taipe_core::registry::TopicPage;
 use taipe_core::search::{Page, Shown};
-use taipe_proto::query::v1::{QueryServerMessage, query_server_message};
+use taipe_proto::query::v1::{
+    QueryClientMessage, QueryServerMessage, query_client_message, query_server_message,
+};
 use taipe_wire::auth::{
-    Authorized, ConnectionId, ConnectionKeyRoot, Forwarded, Method, VoucherKey, WorkerKeys,
+    Authorized, ConnectionId, ConnectionKeyRoot, Forwarded, Method, Sent, VoucherKey, WorkerKeys,
 };
 use taipe_wire::message::MessageReader;
 use taipe_wire::noise::HASH_LEN;
@@ -32,12 +35,28 @@ fn voucher_key() -> VoucherKey {
 
 static KEYS: LazyLock<WorkerKeys> = LazyLock::new(|| WorkerKeys::new(voucher_key(), root()));
 
+/// Returns the topic field of the request `sent` holds.
+fn topic_field(sent: &Sent) -> Bytes {
+    let mut reader = MessageReader::new();
+    reader.push(&sent.bytes);
+    let Ok(Some(QueryClientMessage {
+        body: Some(query_client_message::Body::Request(request)),
+    })) = reader.next_message::<QueryClientMessage>()
+    else {
+        panic!("the server hands out only requests");
+    };
+    request.topic
+}
+
 /// Checks that the worker reads a request the server hands out, once its
 /// MAC is genuine and its ACL server answered it, as the request it is,
-/// refusing none: a search or a show under a voucher for the topic it names,
-/// or as invalid under a denial voucher if it names none, and a list as the
-/// page of its list voucher. Checks too that the worker accepts a search's
-/// time range only if it does not run backwards.
+/// refusing none: a search or a show under a voucher for the topic it names;
+/// one naming none, under a denial voucher naming none, as denied if its
+/// topic field is empty and as invalid otherwise, and under a voucher
+/// saying its front named none, as what it asks if its topic field is empty
+/// and as invalid otherwise; and a list as the page of its list voucher.
+/// Checks too that the worker accepts a search's time range only if it does
+/// not run backwards.
 fn check(request: &Request) {
     let sent = request.sent();
     let mac = root()
@@ -72,13 +91,28 @@ fn check(request: &Request) {
             .err()
             .map(|error| format!("{error:?}")),
         (Request::Search { .. } | Request::Show { .. }, None) => {
+            let empty = topic_field(sent).is_empty();
             let denied = Forwarded {
                 voucher: voucher_key().deny(CONNECTION, None, sent.method, sent.id, sent.hash),
                 bytes: sent.bytes.clone(),
                 mac,
             };
-            match open_denied(&KEYS, &denied) {
-                Ok(Answer::Invalid(_)) => None,
+            let unnamed = Forwarded {
+                voucher: voucher_key().issue(Authorized {
+                    named: false,
+                    ..forwarded(TopicId([5; 16])).voucher.authorized
+                }),
+                ..forwarded(TopicId([5; 16]))
+            };
+            let vouched = match request {
+                Request::Search { .. } => {
+                    open_search(&KEYS, &unnamed, 0).map(|opened| opened.map(drop))
+                }
+                _ => open_show(&KEYS, &unnamed, 0).map(|opened| opened.map(drop)),
+            };
+            match (open_denied(&KEYS, &denied), vouched) {
+                (Ok(Answer::Denied), Ok(_)) if empty => None,
+                (Ok(Answer::Invalid(_)), Ok(Err(_))) if !empty => None,
                 answered => Some(format!("{answered:?}")),
             }
         }
