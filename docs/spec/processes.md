@@ -167,8 +167,8 @@ of a run is the starter's own build, with a fresh address space
 A process starts in this order: it adopts its descriptors, reads its
 configuration, sets up its reporting, takes its metrics page and its
 heartbeat page ([Heartbeat pages](#heartbeat-pages)), narrows itself, and
-then waits for its start signal. It reads nothing from a
-peer before it has narrowed itself.
+then waits for its start signal. It reads nothing from a peer before it
+has narrowed itself.
 
 ## Narrowing
 
@@ -1122,8 +1122,9 @@ metrics into a metrics page
   renders what it reads and acts on no value.
 - Where Landlock holds a process, it can write no page but its own, as
   Landlock's ptrace rule keeps it from another process's descriptors
-  ([Heartbeat pages](#heartbeat-pages)). Where the kernel lacks it, a process allowed to open files can reopen any
-  page writable through `/proc/<pid>/fd`, the starter's included
+  ([Heartbeat pages](#heartbeat-pages)). Where the kernel lacks it, a
+  process allowed to open files can reopen any page writable through
+  `/proc/<pid>/fd`, the starter's included
   ([threat-model.md](../threat-model.md#accepted-costs)).
 - Every label value of a page's metric is listed in the table, so no such
   metric names a topic, an identity, a path, an entry's text or a query's
@@ -1179,12 +1180,13 @@ The metrics server answers on the metrics socket over HTTP/1.0 or 1.1
 
 - A process that exits, or that the starter killed for not beating
   ([Heartbeat pages](#heartbeat-pages)), is restarted, after a backoff,
-  together with its group: every process holding the other end of one of its channels, which
-  needs a fresh socketpair. A front, its worker, its ACL server and its key
-  holder are a group, and the backup server is in the ingest group, as it
-  holds a channel to the ingest worker. In restore mode the ingest group
-  is the ingest worker and the backup server. The admin server, the
-  indexer, the verifier and the metrics server are each alone.
+  together with its group: every process holding the other end of one of
+  its channels, which needs a fresh socketpair. A front, its worker, its
+  ACL server and its key holder are a group, and the backup server is in
+  the ingest group, as it holds a channel to the ingest worker. In restore
+  mode the ingest group is the ingest worker and the backup server. The
+  admin server, the indexer, the verifier and the metrics server are each
+  alone.
 - The starter kills the rest of a failed group and restarts it once all of
   it is down.
 - No group's restart causes another's.
