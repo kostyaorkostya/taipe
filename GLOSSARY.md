@@ -497,6 +497,12 @@ The random bytes in a reply from which the masks over frame lengths
 derive.
 _Avoid_: seed alone
 
+**Start nonce**:
+The random value the ingest key holder draws once as it starts and puts
+in every reply, by which a collector tells that the ingest key holder
+restarted since the last reply it read.
+_Avoid_: incarnation id, epoch, boot id
+
 **Source**:
 Where a connection comes from: an IPv4 address or an IPv6 /64.
 _Avoid_: source for a file or a harness

@@ -105,12 +105,14 @@ exactly one writing process
   loss or kernel crash can roll back the newest commits but cannot
   corrupt the database. A crash of a server process alone loses nothing.
 - Nothing outside a log may therefore take an LSN as permanent: the
-  heads roll back with the entries, so the collector sends them again,
-  and every reference held outside the log is checked against the topic
-  chain: an entry reference, which holds only a prefix of the chain at
-  its entry, through the checkpoint it resolves to, and a cursor, which
-  holds the first 8 bytes of the chain at its LSN, against the index's
-  checkpoint there
+  heads roll back with the entries, so the collector sends them again
+  once the start nonce changes
+  ([collector.md](collector.md#the-start-nonce)), and every reference
+  held outside the log is checked against the topic chain: an entry
+  reference, which holds only a prefix of the chain at its entry,
+  through the checkpoint it resolves to, and a cursor, which holds the
+  first 8 bytes of the chain at its LSN, against the index's checkpoint
+  there
   ([ADR 0003](../decisions/0003-rolled-back-commits-and-the-topic-chain.md),
   [log.md](log.md)).
 - The control database alone uses `synchronous=FULL`: an issued

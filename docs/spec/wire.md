@@ -98,10 +98,11 @@ The reply, Noise message 2, has this rest:
 | Bytes | Content |
 |---|---|
 | 1088 + 16 | The KEM ciphertext, encrypted |
-| (116 for ingest, 108 for query) + padding + 16 | The payload, encrypted |
+| (124 for ingest, 116 for query) + padding + 16 | The payload, encrypted |
 
 Its payload is the mask seed, the connection's request key and response
-key, its lifetime, and the limits the client must keep, then padding:
+key, its lifetime, the start nonce, and the limits the client must keep,
+then padding:
 
 | Bytes | Content |
 |---|---|
@@ -109,10 +110,16 @@ key, its lifetime, and the limits the client must keep, then padding:
 | 32 | The request key |
 | 32 | The response key |
 | 8 | The connection's lifetime in whole milliseconds, rounded down, big-endian `u64` |
+| 8 | The start nonce |
 | 8 | The line ceiling in bytes, big-endian `u64`; ingest only |
 | 4 | `max_in_flight`, big-endian `u32` |
 
-The rest is 1236 to 2259 bytes long for ingest and 1228 to 2251 for query.
+The rest is 1244 to 2267 bytes long for ingest and 1236 to 2259 for query.
+
+On the ingest listener the start nonce is 8 bytes the key holder draws at
+random once, as it starts, and writes in every reply until it exits. On
+the query listener it is 8 zero bytes, and a client ignores it. The
+collector reads it as [collector.md](collector.md#the-start-nonce) states.
 
 Padding is a uniformly random 0 to 1023 bytes in each message. A receiver
 ignores its content.
