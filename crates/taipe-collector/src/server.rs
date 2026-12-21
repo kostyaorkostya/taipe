@@ -2679,7 +2679,6 @@ mod tests {
         serving.await.unwrap();
     }
 
-    /// Returns a dialer of the Unix socket at `path`.
     /// Returns a dialer of the Unix socket at `path`, drawing from a
     /// seeded source and telling the time by a clock that stands still.
     fn unix_dialer(path: &Path) -> Dialer {

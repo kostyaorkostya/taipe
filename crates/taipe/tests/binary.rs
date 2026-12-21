@@ -241,6 +241,29 @@ fn a_missing_configuration_names_where_it_looked() {
     assert!(err.contains("taipe/query.toml"), "{err}");
 }
 
+#[test]
+fn a_credential_that_cannot_be_loaded_names_its_file() {
+    let xdg = tempfile::tempdir().unwrap();
+    std::fs::create_dir(xdg.path().join("taipe")).unwrap();
+    std::fs::write(
+        xdg.path().join("taipe/query.toml"),
+        "server = \"127.0.0.1:1\"\ncredential = \"missing.json\"\n",
+    )
+    .unwrap();
+    let credential = xdg.path().join("taipe/missing.json");
+    let output = taipe(xdg.path(), &["search", "refused"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!(
+            "cannot read the credential {}: {}\n",
+            credential.display(),
+            std::fs::read(&credential).unwrap_err()
+        )
+    );
+}
+
 /// Runs `taipe keygen` with `args` after `--server-key` and the key of
 /// [`SERVER`], in `dir`, with no configuration to read.
 fn keygen(dir: &Path, args: &[&str]) -> Output {

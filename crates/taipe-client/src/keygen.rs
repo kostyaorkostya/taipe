@@ -197,6 +197,75 @@ mod tests {
         assert_eq!((out.len(), err.len()), (0, 0));
     }
 
+    enum Refusing {
+        Write,
+        Flush,
+    }
+
+    impl Write for Refusing {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            match self {
+                Self::Write => Err(io::Error::other("write refused")),
+                Self::Flush => Ok(bytes.len()),
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            match self {
+                Self::Write => Ok(()),
+                Self::Flush => Err(io::Error::other("flush refused")),
+            }
+        }
+    }
+
+    #[test]
+    fn a_credential_that_cannot_be_printed_fails_and_its_public_key_is_not_printed() {
+        for (mut out, says) in [
+            (Refusing::Write, "cannot print: write refused"),
+            (Refusing::Flush, "cannot print: flush refused"),
+        ] {
+            let mut err = Vec::new();
+            let refused = keygen(&["--server-key", SERVER])
+                .run(&Alice, &mut out, &mut err)
+                .unwrap_err();
+            assert_eq!(refused.to_string(), says);
+            assert_eq!(err.len(), 0);
+        }
+    }
+
+    #[test]
+    fn a_public_key_that_cannot_be_printed_fails_after_the_credential_is_printed() {
+        for (mut err, says) in [
+            (Refusing::Write, "cannot print: write refused"),
+            (Refusing::Flush, "cannot print: flush refused"),
+        ] {
+            let mut out = Vec::new();
+            let refused = keygen(&["--server-key", SERVER])
+                .run(&Alice, &mut out, &mut err)
+                .unwrap_err();
+            assert_eq!(refused.to_string(), says);
+            assert_eq!(String::from_utf8(out).unwrap(), credential_json());
+        }
+    }
+
+    #[test]
+    fn a_public_key_that_cannot_be_printed_fails_and_leaves_the_file_made() {
+        for (mut out, says) in [
+            (Refusing::Write, "cannot print: write refused"),
+            (Refusing::Flush, "cannot print: flush refused"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("cli.json");
+            let mut err = Vec::new();
+            let refused = keygen(&["--server-key", SERVER, "-o", path.to_str().unwrap()])
+                .run(&Alice, &mut out, &mut err)
+                .unwrap_err();
+            assert_eq!(refused.to_string(), says);
+            assert_eq!(fs::read_to_string(&path).unwrap(), credential_json());
+            assert_eq!(err.len(), 0);
+        }
+    }
+
     #[test]
     fn a_server_key_that_is_not_64_hex_digits_is_refused() {
         for bad in [

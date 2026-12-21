@@ -77,6 +77,24 @@ fn a_configuration_refused_exits_with_its_own_status() {
 }
 
 #[test]
+fn a_configuration_that_cannot_be_read_is_refused_naming_it() {
+    let dir = TempDir::new().unwrap();
+    let config = dir.path().join("collector.toml");
+    let (child, mut reports) = start_reporting(&config);
+    assert_exit(exited(child, Duration::from_secs(10)), Exit::Refused);
+    let mut reported = String::new();
+    reports.read_to_string(&mut reported).unwrap();
+    assert_eq!(
+        reported,
+        format!(
+            "taipe-collector: the collector failed: cannot read the configuration {}: {}\n",
+            config.display(),
+            fs::read_to_string(&config).unwrap_err()
+        )
+    );
+}
+
+#[test]
 fn a_root_without_a_pattern_or_with_one_that_does_not_parse_is_refused_at_start() {
     let dir = TempDir::new().unwrap();
     let config = configure(dir.path(), "127.0.0.1:1");
@@ -182,6 +200,29 @@ fn keygen_given_a_configuration_is_refused_and_writes_nothing() {
         "keygen reads no configuration, and takes no --config\n"
     );
     assert!(!dir.path().join("collector.json").exists());
+}
+
+#[test]
+fn keygen_to_a_file_that_exists_fails_printing_nothing_and_leaves_it_as_it_was() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("collector.json"), "kept").unwrap();
+    let output = Command::new(BIN)
+        .current_dir(dir.path())
+        .args(["keygen", "--server-key", KEY, "-o", "collector.json"])
+        .output()
+        .unwrap();
+    assert_exit(output.status, Exit::Failed);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        err.starts_with("cannot write the credential collector.json: "),
+        "{err}"
+    );
+    assert_eq!(err.lines().count(), 1, "{err}");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("collector.json")).unwrap(),
+        "kept"
+    );
 }
 
 #[test]
