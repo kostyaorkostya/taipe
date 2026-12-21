@@ -33,3 +33,17 @@ configured and what it reports.
 - The verifier parses hostile input like the indexer, so it is narrowed
   like the query worker, reading the logs and the indexes and nothing
   else.
+
+## Update, 2026-12-21
+
+The starter now kills a verifier that stops beating, as it does any
+process ([spec/processes.md](../spec/processes.md#heartbeat-pages)). A
+verifier that started its pass again from the first topic after each end
+would, if something kept ending it within one topic, never verify the
+topics after it. So a verifier goes on with the pass of the one before it,
+from the topic that one was in, and once two verifiers in a row began a
+topic without finishing it, passes over that topic for that pass and
+reports it, whatever ended them. The topic and the count are kept on the
+verifier's heartbeat page, which the starter keeps; the verifier still
+writes no file. A topic passed over is not verified in that pass; the next
+pass begins it again.

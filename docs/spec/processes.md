@@ -994,7 +994,8 @@ reading them and writing nothing
 `verifier.enabled` is false, and starts a pass over every topic every
 `verifier.every`.
 
-- A pass scrubs every topic's log. Before the scrub it checks the topic's
+- A pass scrubs every topic's log, but a topic it passes over (below).
+  Before the scrub it checks the topic's
   index up to the index's position, one batch at a time, the batch bounded
   as the indexer's is, if the index has a header naming the parsers'
   version the verifier runs and the line ceiling it runs under; one built
@@ -1044,6 +1045,18 @@ reading them and writing nothing
   otherwise. A verifier that starts with an entry named there reports that
   the verifier before it failed parsing that entry, and passes over it
   once.
+- The page also holds the topic the verifier's pass is in and how many
+  verifiers began that topic. A pass takes the topics in the order of
+  their ids. A verifier that starts with a topic named there goes on with
+  the pass of the verifier before it, from that topic: it begins that
+  topic again, unless two verifiers began it already, in which case it
+  passes over that topic for that pass, reports it, and goes on with the
+  next. A pass that ends
+  clears both slots. So a topic is passed over once two verifiers in a row
+  began it and neither finished it, whatever ended them: a parser's
+  failure, a kill of any cause, or an exit. A server that stops ends its
+  incarnation, and the next incarnation's verifier starts with a fresh
+  page and a full pass.
 
 ## Metrics pages
 
