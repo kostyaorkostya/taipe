@@ -66,9 +66,6 @@ impl RegistryWrite for MemoryRegistry {
         }) {
             registry.set_operation(None);
         }
-        if changes.is_empty() {
-            return Ok(());
-        }
         shared.registry = registry;
         shared.version += 1;
         let first = shared.audit.len() as u64 + 1;
