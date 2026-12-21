@@ -152,9 +152,11 @@ list does, so that a query CLI whose identity is allowed one topic runs
 without `--topic`. The ACL server then takes the identity's only allowed
 topic: the one live topic it holds an allowance of, the topic its list
 would give alone. An identity allowed no live topic or several is denied
-as for a topic it may not use, with the same answer, so the client
-cannot tell the cases apart, and, as for a list, an allowance of an
-archived or deleted topic counts for nothing. A field neither empty nor
+as for a topic it may not use, with the same message, and, as for a
+list, an allowance of an archived or deleted topic counts for nothing.
+A client still learns what the threat model's "Holder of a credential"
+states: whether its identity is allowed exactly one live topic and, if
+it can name one, whether it is allowed another. A field neither empty nor
 16 bytes is still refused as invalid. The query CLI takes the topic from
 `--topic`, else from its configuration's `topic`, and else names none.
 Names still never go on the wire.
@@ -167,7 +169,8 @@ worker runs a request naming no topic only under a voucher saying the
 front named none, so a front that names a topic to its ACL server for
 such a request still gets no answer the worker MACs. A front learns,
 from the voucher of a request naming no topic, the id of the identity's
-only allowed topic.
+only allowed topic, and from a denial voucher naming no topic that there
+is none it may use for the request.
 
 The invariant "a query request runs only on the topic its client named"
 now reads: a query request runs only on the topic its client named or,

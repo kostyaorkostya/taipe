@@ -95,12 +95,18 @@ each allowance gives, or on its write topic with `write`, and no others
 ([ADR 0001](decisions/0001-topic-is-the-isolation-unit.md),
 [ADR 0040](decisions/0040-a-query-names-its-topic-by-id.md)). A search
 or a show names its topic, and a denial of it does not tell whether that
-topic exists; one that names none runs on the identity's only allowed
-topic, and a denial of it does not tell whether the identity is allowed
-no live topic or several; a list gives only the topics the identity may use now
+topic exists; a list gives only the topics the identity may use now
 ([spec/wire.md](spec/wire.md),
 [spec/registry.md](spec/registry.md#listing),
-[ADR 0040](decisions/0040-a-query-names-its-topic-by-id.md)). It cannot
+[ADR 0040](decisions/0040-a-query-names-its-topic-by-id.md)). A search or
+a show that names no topic runs on the identity's only allowed topic
+([spec/registry.md](spec/registry.md#authorization)), and is otherwise
+denied with the same message whether the identity is allowed no live
+topic or several. So a holder without `list` learns whether its identity
+is allowed exactly one live topic; one that can name a live topic it is
+allowed learns, from a denial of a request naming none, that it is
+allowed another; and by sending such a request again it learns when
+either changes. It cannot
 read another client's traffic. From the start nonce of each reply on the
 ingest listener it learns whether the ingest group restarted since its
 last connection ([spec/wire.md](spec/wire.md#handshake-messages)).
@@ -223,8 +229,8 @@ list's page from the list voucher
 ([ADR 0034](decisions/0034-a-key-holder-per-group.md)). It runs a search
 or a show, or answers it denied, only if the topic its client named is
 the one the voucher or denial voucher names, and one whose client named
-none only under a voucher that says its front named none, or a denial
-voucher naming none
+none only under a voucher that says its front named none, or under a
+denial voucher naming none
 ([ADR 0040](decisions/0040-a-query-names-its-topic-by-id.md)). The
 worker MACs under the connection's response key, which no front holds
 either, every answer a client acts on that does not leave a request's
@@ -236,18 +242,20 @@ act as an identity that has not connected, or reach a topic or
 capability the identity lacks. For a search or a show, naming its ACL
 server another topic than its client named, none when its client named
 one, or one when its client named none, gets it no answer the worker
-MACs; for a head or an append,
-the ACL server vouches only for the identity's write topic whatever the
-front names, and the worker answers no denial that names a topic. It
+MACs; for a head or an append, the ACL server vouches only for the
+identity's write topic whatever the front names, and the worker answers
+no denial that names a topic. It
 cannot forge or alter an acknowledgement, a head, `Corrupt`, a denial, a
 fencing, a hit, a doc, a list's page or the limits a client keeps, nor
 make a collector exit or stop sending a stream. It still reads every
 connection's traffic. For any connection, it learns whether its identity
 may read or search each topic id it names in a search or a show it makes
 up, from the voucher or denial voucher its ACL server answers, each such
-request using up an id of the connection, and, from the voucher of one
-naming no topic, the id of the identity's only allowed topic, if it has
-one; for a connection whose
+request using up an id of the connection. From the answer to one it
+makes up naming no topic it learns, likewise, the id of the identity's
+only allowed topic from a voucher, and from a denial voucher naming no
+topic that the identity is allowed no live topic or several, or lacks
+the request's capability on its only one. For a connection whose
 identity holds `list`, it also learns the ids, names and capabilities of
 the topics that identity may use, from the list voucher of a list
 request it makes up and its ACL server answers. With an answer of those
