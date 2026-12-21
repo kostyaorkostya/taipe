@@ -484,10 +484,7 @@ impl IdentityCommand {
         let printed = identity_json(identity, &allowances, &names);
         admin.print(&match &added {
             Added::Issued(issued) => issued_json(issued, &printed),
-            Added::Granted(granted) => json!({
-                "identity": printed,
-                "server_key": hex::encode(granted.server_key),
-            }),
+            Added::Granted(granted) => granted_json(granted, &printed),
         });
         Ok(())
     }
@@ -760,6 +757,15 @@ fn issued_json(issued: &Issued, identity: &Value) -> Value {
         "identity": identity,
         "private_key": hex::encode(issued.private_key.as_slice()),
         "server_key": hex::encode(issued.server_key),
+    })
+}
+
+/// Returns what `grant` prints: the identity and the server's public key,
+/// which credentials the admin server issues pin.
+fn granted_json(granted: &Granted, identity: &Value) -> Value {
+    json!({
+        "identity": identity,
+        "server_key": hex::encode(granted.server_key),
     })
 }
 
