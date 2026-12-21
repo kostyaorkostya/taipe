@@ -144,3 +144,38 @@ of an archived or deleted topic is left off, and counts toward neither
 the topics of a page nor whether more follow: such a topic is denied
 alike with one the registry does not hold, so listing it would tell the
 client what a denial does not.
+
+## Update, 2026-12-21
+
+A search or a show may name no topic, leaving the topic field empty as a
+list does, so that a query CLI whose identity is allowed one topic runs
+without `--topic`. The ACL server then takes the identity's only allowed
+topic: the one live topic it holds an allowance of, the topic its list
+would give alone. An identity allowed no live topic or several is denied
+as for a topic it may not use, with the same answer, so the client
+cannot tell the cases apart, and, as for a list, an allowance of an
+archived or deleted topic counts for nothing. A field neither empty nor
+16 bytes is still refused as invalid. The query CLI takes the topic from
+`--topic`, else from its configuration's `topic`, and else names none.
+Names still never go on the wire.
+
+The ACL server, not the CLI, picks the topic: the CLI could find it only
+by a list, which needs `list`, and only the operator gives that.
+
+The voucher gains a byte saying whether the front named the topic. The
+worker runs a request naming no topic only under a voucher saying the
+front named none, so a front that names a topic to its ACL server for
+such a request still gets no answer the worker MACs. A front learns,
+from the voucher of a request naming no topic, the id of the identity's
+only allowed topic.
+
+The invariant "a query request runs only on the topic its client named"
+now reads: a query request runs only on the topic its client named or,
+if it named none, on its identity's only allowed topic, and only if its
+identity is allowed that topic with the request's capability.
+
+This amends ADR 0016 and ADR 0034 where they state that a request runs
+only on the topic its client named, and ADR 0034's invariant on what a
+worker MACs under a denial voucher naming no topic: `DENIED` also to a
+search or a show whose topic field is empty, and `INVALID` only to one
+whose topic field is neither empty nor 16 bytes.
