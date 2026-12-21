@@ -1054,7 +1054,8 @@ fn a_replay_whose_end_cannot_be_recorded_is_answered_unavailable() {
     assert!(admin.holds_operation());
 }
 
-/// A registry that cannot be read once a change is applied.
+/// A registry that cannot be read while `changed`, which applying a change
+/// sets.
 struct UnreadableOnceChanged {
     registry: MemoryRegistry,
     changed: bool,
@@ -1468,4 +1469,20 @@ fn without_replace_a_name_a_live_identity_has_is_refused() {
         );
     }
     assert_eq!(registry.audit(0, 100).unwrap(), before);
+}
+
+#[test]
+fn a_replace_that_cannot_read_the_registry_is_answered_unavailable_and_changes_nothing() {
+    let random = seeded();
+    let mut memory = MemoryRegistry::new();
+    answer_from(&random, &mut memory, issue("agent", None, &[], true)).unwrap();
+    let before = memory.audit(0, 100).unwrap();
+    let mut registry = UnreadableOnceChanged {
+        registry: memory,
+        changed: true,
+    };
+    let answered = Admin::new(&mut registry, SERVER_KEY, Mode::Serving, &random)
+        .answer(replacing(issue("agent", None, &[], true)), STAMP);
+    assert_eq!(answered, Err(Failure::Unavailable));
+    assert_eq!(registry.registry.audit(0, 100).unwrap(), before);
 }
