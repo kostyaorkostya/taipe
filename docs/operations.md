@@ -786,15 +786,11 @@ are the same:
   again.
 
 `identity grant` prints the identity it added and, as `server_key`, the
-server's public key, which the credential the client made must pin.
+public key of `key`, which the credentials the admin server issues pin.
 
-A name a live identity has is refused to `identity issue` and `identity
-grant`, unless they are given `--replace`: the command then revokes that
-identity and adds the new one, both or neither, and `audit` shows the
-revoke and the add with one time and user. A key the registry ever held is
-still refused, the old identity's own included, and the old identity then
-stays live. With no live identity of the name, `--replace` adds as the
-command does without it.
+`identity issue` and `identity grant` take `--replace` to give a name that a
+live identity has to the new identity: what the request changes is in
+[spec/registry.md](spec/registry.md#audit-log).
 
 A configuration's `credential` names a credential file, or holds the
 credential inline as a table of the same two keys:
