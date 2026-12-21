@@ -102,14 +102,16 @@ topic exists; a list gives only the topics the identity may use now
 a show that names no topic runs on the identity's only allowed topic
 ([spec/registry.md](spec/registry.md#authorization)), and is otherwise
 denied with the same message whether the identity is allowed no live
-topic or several. So a holder without `list` learns whether its identity
-is allowed exactly one live topic; one that can name a live topic it is
-allowed learns, from a denial of a request naming none, that it is
-allowed another; and by sending such a request again it learns when
-either changes. It cannot
-read another client's traffic. From the start nonce of each reply on the
-ingest listener it learns whether the ingest group restarted since its
-last connection ([spec/wire.md](spec/wire.md#handshake-messages)).
+topic or several, or lacks the request's capability on its only one. So
+a holder without `list` learns whether its identity is allowed exactly
+one live topic and holds the request's capability on it; one that can
+name a live topic it is allowed learns, from a denial of a request
+naming none whose capability it holds on that topic, that it is allowed
+another live topic; and by sending such a request again it learns when
+either changes. It cannot read another client's traffic. From the start
+nonce of each reply on the ingest listener it learns whether the ingest
+group restarted since its last connection
+([spec/wire.md](spec/wire.md#handshake-messages)).
 Every request is authorized again, so revoking the identity cuts off its
 open connections, but for requests already authorized (see Accepted
 costs), and a registry that cannot be read denies the request
@@ -244,10 +246,10 @@ server another topic than its client named, none when its client named
 one, or one when its client named none, gets it no answer the worker
 MACs; for a head or an append, the ACL server vouches only for the
 identity's write topic whatever the front names, and the worker answers
-no denial that names a topic. It
-cannot forge or alter an acknowledgement, a head, `Corrupt`, a denial, a
-fencing, a hit, a doc, a list's page or the limits a client keeps, nor
-make a collector exit or stop sending a stream. It still reads every
+no denial that names a topic. It cannot forge or alter an
+acknowledgement, a head, `Corrupt`, a denial, a fencing, a hit, a doc, a
+list's page or the limits a client keeps, nor make a collector exit or
+stop sending a stream. It still reads every
 connection's traffic. For any connection, it learns whether its identity
 may read or search each topic id it names in a search or a show it makes
 up, from the voucher or denial voucher its ACL server answers, each such

@@ -154,9 +154,9 @@ topic: the one live topic it holds an allowance of, when exactly one of
 the topics it holds an allowance of is live. An identity allowed no live
 topic or several is denied as for a topic it may not use, with the same
 message, and, as for a list, an allowance of an archived or deleted
-topic counts for nothing. A client still learns what the threat model's
-"Holder of a credential" states: whether its identity is allowed exactly
-one live topic and, if it can name one, whether it is allowed another.
+topic counts for nothing. What a client still learns from such a denial
+is in the threat model
+([Holder of a credential](../threat-model.md#holder-of-a-credential)).
 A field neither empty nor 16 bytes is authorized as naming no topic, and
 refused as invalid in place of running or being denied; vouched for to
 run, it can expire first and be answered unavailable, as any vouched

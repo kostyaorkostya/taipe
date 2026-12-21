@@ -656,9 +656,9 @@ voucher. The worker runs the request only if, checked in this order:
   an honest front; every other failed check it reports as an error.
 - The query worker answers `INVALID` itself, and bounds a search's time
   by its voucher ([search.md](search.md)). Under a voucher saying the
-  front named no topic, it answers `INVALID` a search or a show whose
-  topic field is neither empty nor 16 bytes, which passed checks 1 to 6,
-  so one whose voucher expired is answered `UNAVAILABLE` instead.
+  front named no topic, a search or a show whose topic field is neither
+  empty nor 16 bytes is answered `UNAVAILABLE` if its voucher expired
+  (check 2), and otherwise, once checks 1 to 6 pass, `INVALID`.
 - The ingest worker answers `DENIED` itself to a request whose topic is
   gone when it runs it.
 

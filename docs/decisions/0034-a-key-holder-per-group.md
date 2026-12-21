@@ -371,9 +371,10 @@ the front named the topic, 0 for a head and an append
 A search or a show whose topic field is not 16 bytes no longer always
 goes under a denial voucher. An empty field names no topic: the ACL
 server authorizes the request on the identity's only allowed topic, and
-denies it under a denial voucher naming no topic if there is none. A
-field neither empty nor 16 bytes is authorized likewise, and the worker
-answers it `INVALID` under either voucher. The invariant on what a
+otherwise denies it under a denial voucher naming no topic. A field
+neither empty nor 16 bytes is authorized likewise, and the worker
+answers it `INVALID` under either voucher, or `UNAVAILABLE` if a
+voucher expires first. The invariant on what a
 worker MACs under a denial voucher naming no topic now reads: `DENIED`
 to a search or a show whose topic field is empty and to a head or an
 append, and `INVALID` to a search or a show whose topic field is
