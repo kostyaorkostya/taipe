@@ -124,7 +124,9 @@ refuse alike, and a refused change stores nothing. The changes and what
   consecutive `seq`s, each with the request's time and user.
 - A restore replays a backup's audit records: each is applied with its
   own `seq`, time and user, if its `seq` is one past the last applied and
-  `check` admits its change. The admin server takes a replay only within
+  `check` admits its change. The records of one replay are applied all
+  or none, and the changes of one request may fall in different
+  replays. The admin server takes a replay only within
   a restore whose replay has not ended, and no other change in restore
   mode
   ([backup.md](backup.md)).

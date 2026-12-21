@@ -331,7 +331,8 @@ mode ([operations.md](../operations.md),
    socket, in order. The admin server applies a record as recorded, with
    its `seq`, time and user, if its `seq` is one past the last applied and
    `check` admits its change, and only within a restore whose replay has
-   not ended. The records of one request are applied all or none.
+   not ended ([registry.md](registry.md#audit-log) states which records
+   are applied all or none).
 4. The admin CLI sends each section through the backup socket. In restore
    mode the ingest worker creates no log of its own accord: it creates a
    topic's log with the section's first store call, if the registry marks
