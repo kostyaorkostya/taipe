@@ -36,19 +36,34 @@ pub trait RegistryWrite {
         self.apply_by(change, at, None)
     }
 
-    /// Applies `change` if [`Registry::check`] admits it, recording it in the
-    /// audit log at `at`, made by the Unix user `uid` when it is known, in the
-    /// same transaction, which also ends the operation in progress if
-    /// `change` completes it.
+    /// Applies `change` alone, as [`Self::apply_all_by`] does.
     ///
     /// # Errors
     ///
-    /// Returns [`ChangeError::Refused`] if the registry refuses `change`, and
-    /// [`ChangeError::Storage`] if the store fails. In both cases nothing is
-    /// changed or recorded.
+    /// As for [`Self::apply_all_by`].
     fn apply_by(
         &mut self,
         change: Change,
+        at: Timestamp,
+        uid: Option<u32>,
+    ) -> Result<(), ChangeError> {
+        self.apply_all_by(&[change], at, uid)
+    }
+
+    /// Applies `changes` in order, each if [`Registry::check`] admits it on
+    /// the registry the changes before it leave, recording each in the audit
+    /// log under the next `seq`, at `at`, made by the Unix user `uid` when it
+    /// is known, all in one transaction, which also ends the operation in
+    /// progress if one of `changes` completes it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChangeError::Refused`] if the registry refuses one of
+    /// `changes`, and [`ChangeError::Storage`] if the store fails. In both
+    /// cases nothing is changed or recorded.
+    fn apply_all_by(
+        &mut self,
+        changes: &[Change],
         at: Timestamp,
         uid: Option<u32>,
     ) -> Result<(), ChangeError>;

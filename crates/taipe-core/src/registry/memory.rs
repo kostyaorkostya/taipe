@@ -47,30 +47,38 @@ impl RegistryWrite for MemoryRegistry {
         Ok(self.shared().registry.clone())
     }
 
-    fn apply_by(
+    fn apply_all_by(
         &mut self,
-        change: Change,
+        changes: &[Change],
         at: Timestamp,
         uid: Option<u32>,
     ) -> Result<(), ChangeError> {
         let mut shared = self.shared();
-        shared.registry.check(&change)?;
-        shared.registry.apply(&change);
-        if shared
-            .registry
-            .operation()
-            .is_some_and(|operation| operation.is_completed_by(&change))
-        {
-            shared.registry.set_operation(None);
+        let mut registry = shared.registry.clone();
+        for change in changes {
+            registry.check(change)?;
+            registry.apply(change);
         }
+        if registry.operation().is_some_and(|operation| {
+            changes
+                .iter()
+                .any(|change| operation.is_completed_by(change))
+        }) {
+            registry.set_operation(None);
+        }
+        if changes.is_empty() {
+            return Ok(());
+        }
+        shared.registry = registry;
         shared.version += 1;
-        let seq = shared.audit.len() as u64 + 1;
-        shared.audit.push(Audited {
+        let first = shared.audit.len() as u64 + 1;
+        let records = (first..).zip(changes).map(|(seq, change)| Audited {
             seq,
             at,
             uid,
-            change,
+            change: change.clone(),
         });
+        shared.audit.extend(records);
         Ok(())
     }
 

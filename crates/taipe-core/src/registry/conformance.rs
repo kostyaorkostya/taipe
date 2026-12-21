@@ -61,6 +61,9 @@ macro_rules! registry_conformance {
             authorize_denies_revoked_and_unknown_identities,
             refused_change_changes_nothing,
             audit_records_applied_changes_in_order,
+            changes_applied_together_are_audited_under_consecutive_seqs,
+            changes_applied_together_with_one_refused_change_nothing,
+            changes_applied_together_end_the_operation_one_of_them_completes,
             audit_respects_after_and_limit,
             reader_sees_the_registry_on_first_refresh,
             reader_sees_each_change_once,
@@ -1322,6 +1325,171 @@ pub fn audit_records_applied_changes_in_order(registries: &mut dyn Registries) {
         })
         .collect();
     assert_eq!(registries.writer().audit(0, 100).unwrap(), expected);
+}
+
+const REQUEST_AT: Timestamp = Timestamp(2_000);
+const REQUEST_UID: Option<u32> = Some(1000);
+
+fn apply_all(registries: &mut dyn Registries, changes: &[Change]) -> Result<(), ChangeError> {
+    registries
+        .writer()
+        .apply_all_by(changes, REQUEST_AT, REQUEST_UID)
+}
+
+/// The two changes that replace identity `1`, named `w`, with identity `2`
+/// of the same name, writing topic `1`.
+fn replace_writer() -> [Change; 2] {
+    [
+        Change::RevokeIdentity { id: identity_id(1) },
+        add_writer(2, "w", topic_id(1)),
+    ]
+}
+
+pub fn changes_applied_together_are_audited_under_consecutive_seqs(
+    registries: &mut dyn Registries,
+) {
+    topic_with_writer(registries);
+    read(registries);
+    apply_all(registries, &replace_writer()).expect("applied");
+    let registry = registry(registries);
+    assert!(registry.identity(identity_id(1)).expect("kept").revoked);
+    assert_eq!(
+        registry.live_identity("w").map(|identity| identity.id),
+        Some(identity_id(2))
+    );
+    let expected: Vec<_> = (3..)
+        .zip(replace_writer())
+        .map(|(seq, change)| Audited {
+            seq,
+            at: REQUEST_AT,
+            uid: REQUEST_UID,
+            change,
+        })
+        .collect();
+    assert_eq!(registries.writer().audit(2, 10).unwrap(), expected);
+    assert_eq!(read(registries), Some(registry));
+    assert_eq!(read(registries), None);
+    apply(registries, create_topic(2, "b"));
+    assert_eq!(registries.writer().audit(4, 10).unwrap()[0].seq, 5);
+}
+
+pub fn changes_applied_together_with_one_refused_change_nothing(registries: &mut dyn Registries) {
+    topic_with_writer(registries);
+    apply(registries, create_topic(2, "gone"));
+    apply(registries, Change::DeleteTopic { id: topic_id(2) });
+    let before = registry(registries);
+    let audit = registries.writer().audit(0, 10).unwrap();
+    read(registries);
+    let add = |key: PublicKey, write_topic, allowances: BTreeMap<_, _>, list| Change::AddIdentity {
+        id: identity_id(2),
+        name: "w".into(),
+        key,
+        write_topic,
+        allowances,
+        list,
+    };
+    let too_many = (0..=MAX_FIRST_ALLOWANCES)
+        .map(|n| {
+            let mut id = [3; 16];
+            id[..8].copy_from_slice(&u64::try_from(n).unwrap().to_be_bytes());
+            (TopicId(id), Capabilities::READ)
+        })
+        .collect();
+    let revoke = Change::RevokeIdentity { id: identity_id(1) };
+    for (added, refusal) in [
+        (
+            add(key(1), Some(topic_id(1)), BTreeMap::new(), false),
+            Refusal::KeyTaken,
+        ),
+        (
+            Change::AddIdentity {
+                id: identity_id(1),
+                name: "w".into(),
+                key: key(2),
+                write_topic: Some(topic_id(1)),
+                allowances: BTreeMap::new(),
+                list: false,
+            },
+            Refusal::IdentityExists,
+        ),
+        (
+            add(
+                PublicKey([0; 32]),
+                Some(topic_id(1)),
+                BTreeMap::new(),
+                false,
+            ),
+            Refusal::SmallOrderKey,
+        ),
+        (
+            add(key(2), None, BTreeMap::new(), false),
+            Refusal::NoCapabilities,
+        ),
+        (
+            add(
+                key(2),
+                None,
+                [(topic_id(1), Capabilities::NONE)].into(),
+                false,
+            ),
+            Refusal::NoCapabilities,
+        ),
+        (
+            add(key(2), Some(topic_id(1)), BTreeMap::new(), true),
+            Refusal::WriteIdentity,
+        ),
+        (
+            add(key(2), None, too_many, false),
+            Refusal::TooManyAllowances,
+        ),
+        (
+            add(key(2), Some(topic_id(9)), BTreeMap::new(), false),
+            Refusal::UnknownTopic,
+        ),
+        (
+            add(key(2), Some(topic_id(2)), BTreeMap::new(), false),
+            Refusal::TopicDeleted,
+        ),
+    ] {
+        assert!(
+            matches!(
+                apply_all(registries, &[revoke.clone(), added]),
+                Err(ChangeError::Refused(refused)) if refused == refusal
+            ),
+            "{refusal:?}"
+        );
+        assert_eq!(registry(registries), before, "{refusal:?}");
+        assert_eq!(registries.writer().audit(0, 10).unwrap(), audit);
+        assert_eq!(read(registries), None, "{refusal:?}");
+    }
+    assert!(matches!(
+        apply_all(
+            registries,
+            &[
+                Change::RevokeIdentity { id: identity_id(9) },
+                add(key(2), Some(topic_id(1)), BTreeMap::new(), false),
+            ]
+        ),
+        Err(ChangeError::Refused(Refusal::UnknownIdentity))
+    ));
+    assert_eq!(registry(registries), before);
+    assert_eq!(registries.writer().audit(0, 10).unwrap(), audit);
+}
+
+pub fn changes_applied_together_end_the_operation_one_of_them_completes(
+    registries: &mut dyn Registries,
+) {
+    topic_with_writer(registries);
+    begin(
+        registries,
+        Operation::Archiving {
+            id: operation_id(1),
+            topic: topic_id(1),
+        },
+    );
+    apply_all(registries, &[create_topic(2, "b"), archive_topic(1)]).expect("applied");
+    assert_eq!(operation(registries), None);
+    assert_eq!(state(registries, 1), TopicState::Archived(end(1)));
 }
 
 pub fn audit_respects_after_and_limit(registries: &mut dyn Registries) {

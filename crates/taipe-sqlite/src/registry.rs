@@ -190,9 +190,9 @@ impl RegistryWrite for SqliteRegistry {
         Ok(Tables(&tx).load()?)
     }
 
-    fn apply_by(
+    fn apply_all_by(
         &mut self,
-        change: Change,
+        changes: &[Change],
         at: Timestamp,
         uid: Option<u32>,
     ) -> Result<(), ChangeError> {
@@ -202,15 +202,20 @@ impl RegistryWrite for SqliteRegistry {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(Error::from)?;
         let tables = Tables(&tx);
-        let registry = tables.load()?;
-        registry.check(&change)?;
-        tables.write(&change)?;
-        let seq = tables.last_seq()? + 1;
-        tables.record(seq, &change, at, uid)?;
-        if registry
-            .operation()
-            .is_some_and(|operation| operation.is_completed_by(&change))
-        {
+        let mut registry = tables.load()?;
+        let mut seq = tables.last_seq()?;
+        for change in changes {
+            registry.check(change)?;
+            registry.apply(change);
+            tables.write(change)?;
+            seq += 1;
+            tables.record(seq, change, at, uid)?;
+        }
+        if registry.operation().is_some_and(|operation| {
+            changes
+                .iter()
+                .any(|change| operation.is_completed_by(change))
+        }) {
             tables.end_operation()?;
         }
         tx.commit().map_err(Error::from)?;
