@@ -2489,6 +2489,7 @@ dependencies = [
 name = "taipe-client"
 version = "0.1.0"
 dependencies = [
+ "argh",
  "hex",
  "jiff",
  "rustix",
@@ -2500,6 +2501,7 @@ dependencies = [
  "taipe-wire",
  "tempfile",
  "thiserror",
+ "toml",
  "zeroize",
 ]
 

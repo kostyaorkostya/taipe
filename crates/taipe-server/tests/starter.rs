@@ -1083,6 +1083,62 @@ async fn an_identity_issued_with_the_admin_cli_appends_until_revoked() {
     );
 }
 
+/// Draws `self.0` for every byte.
+struct Fixed(u8);
+
+impl taipe_wire::Random for Fixed {
+    fn fill(&self, bytes: &mut [u8]) -> Result<(), taipe_wire::RandomError> {
+        bytes.fill(self.0);
+        Ok(())
+    }
+}
+
+#[compio::test]
+async fn a_credential_keygen_made_and_the_admin_cli_granted_completes_a_handshake() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    let server = Server::start(dir.path(), "");
+    let socket = dir.path().join("admin.sock");
+    let deadline = SystemClock.now() + WITHIN;
+    while !socket.exists() {
+        assert!(SystemClock.now() < deadline, "no admin socket");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let path = dir.path().join("laptop.json");
+    let server_key = hex::encode(server.public());
+    let keygen = <taipe_client::Keygen as argh::FromArgs>::from_args(
+        &["keygen"],
+        &["--server-key", &server_key, "-o", path.to_str().unwrap()],
+    )
+    .unwrap();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    keygen.run(&Fixed(0x5a), &mut out, &mut err).unwrap();
+    let public = String::from_utf8(out).unwrap();
+    let credential = taipe_client::Credential::load(&path).unwrap();
+    assert_eq!(credential.server_key, server.public());
+
+    cli(&socket, &["topic", "create", "work"]);
+    let granted: serde_json::Value = serde_json::from_str(&cli(
+        &socket,
+        &[
+            "identity",
+            "grant",
+            "laptop",
+            "--key",
+            public.trim_end(),
+            "--write",
+            "work",
+        ],
+    ))
+    .unwrap();
+    assert_eq!(granted["name"], "laptop");
+    let mut collector = Collector::connect_as(&server, &credential.private_key).await;
+    collector
+        .append(log::Head::empty(0), "{\"granted\":1}\n")
+        .await;
+    collector.finish().await;
+}
+
 #[test]
 fn the_admin_cli_allows_and_disallows_topics_and_list_by_name() {
     let dir = TempDir::new().unwrap();
