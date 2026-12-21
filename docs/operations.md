@@ -73,7 +73,7 @@ and how to turn each on.
 | `indexer.batch_entries`, `indexer.batch_bytes` | Bounds of one batch: entries, and bytes of stored entries. | 1000, 8 MiB |
 | `indexer.poll` | Wait when no topic has work. The indexer also reads every topic's log end again for the `taipe_index_*_behind` gauges, at the start of the first round once this has passed since it last did. Besides, it reads a topic's log end when it finds the topic, and a turn raises it to the last entry it indexed, reading nothing; so those gauges can lag the logs by up to this plus a round. | `250ms` |
 | `starter.suspect_timeout` | How long the indexer may work on what its heartbeat names, parsing one entry or running one training, before it is killed and that suspect blamed. | `30s` |
-| `starter.heartbeat_timeout` | How long the indexer may go without a heartbeat while its heartbeat names nothing. At least twice `indexer.poll` and at least `starter.suspect_timeout`. | `10m` |
+| `starter.heartbeat_timeout` | How long a process may go without a heartbeat before it is killed and restarted with its group, and the indexer while its heartbeat names nothing ([spec/processes.md](spec/processes.md#heartbeat-pages)). An idle process beats at least every quarter of it, the indexer every `indexer.poll`. At least twice `indexer.poll` and at least `starter.suspect_timeout`. | `10m` |
 | `starter.cgroups` | `auto`, `require` or `off`. See Resource limits. | `auto` |
 | `starter.build_label` | Text the operator names the running build by, such as a revision or a release; the server gives it no meaning. At most 4096 bytes, the longest label value VictoriaMetrics keeps by default; Prometheus keeps any by default. Reported beside the SHA-256 of the server's executable, and served beside it in `taipe_build_info` ([Metrics](#metrics)). | empty |
 | `verifier.enabled` | Whether the verifier checks every log and index while the server runs ([spec/processes.md](spec/processes.md)). | true |
@@ -390,7 +390,11 @@ per process, named as the process is: `ingest-front`, `ingest-worker`,
   indexing yields to serving.
 - The verifier's cgroup has `cpu.idle` (Linux 5.15), so it runs only on CPU
   no other process wants. A kernel without it is reported, and the
-  verifier then runs at its `cpu_weight`.
+  verifier then runs at its `cpu_weight`. While the other processes, or
+  load from outside the server, keep the server's CPUs busy, one entry
+  can take the verifier longer than `starter.heartbeat_timeout`; the
+  verifier is then killed for not beating, and the next one goes on in
+  the same topic ([What the server reports](#what-the-server-reports)).
 
 ### Running out of memory
 
@@ -459,6 +463,9 @@ Events an operator acts on:
   them, and each limit the kernel refused;
 - a process that exited with a failure, was killed by a signal, or was
   killed by the out-of-memory killer, and the restart of its group;
+- a process the starter killed because its heartbeat stopped for longer
+  than its timeout (`the process stopped beating, killing it`, and for the
+  indexer `the indexer stopped beating, killing it`), with its process id;
 - a process killed because the server stalled on memory;
 - an entry the indexer failed parsing or a training it failed running,
   and one skipped after it failed twice;
@@ -499,6 +506,11 @@ Events an operator acts on:
   that awaits its build, or its rebuild for other parsers or another line
   ceiling. Each index checked is reported as `verified the index`, with
   how far it was checked and how many findings were reported;
+- from the verifier, `the verifier passed over a topic two verifiers began
+  and did not finish`, with the topic: two verifiers in a row ended within
+  that topic, whatever ended them (the starter reports each exit), and the
+  topic's log and index are not verified in that pass
+  ([spec/processes.md](spec/processes.md#the-verifier));
 - chaos stopping for the rest of the run because an entry or a training
   was skipped;
 - a log whose topic the registry has never held, reported as an orphan and
@@ -722,11 +734,12 @@ This term holds only within the output of `status`:
 
 ## Restarts
 
-- A process that exits is restarted with its group: a front with its
-  worker, its ACL server and its key holder, and the ingest front's group
-  also holds the backup server, when one runs. In restore mode the ingest
-  worker and the backup server restart together. The admin server, the
-  indexer, the verifier and the metrics server restart alone.
+- A process that exits, or that the starter kills for not beating, is
+  restarted with its group: a front with its worker, its ACL server and
+  its key holder, and the ingest front's group also holds the backup
+  server, when one runs. In restore mode the ingest worker and the backup
+  server restart together. The admin server, the indexer, the verifier
+  and the metrics server restart alone.
 - A restart of the ingest group interrupts the backup, archiving,
   unarchiving or restore in progress ([spec/backup.md](spec/backup.md)
   states what each leaves).
