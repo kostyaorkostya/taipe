@@ -18,7 +18,7 @@ The server is a starter and the processes it runs. A service, `ingest` or
 
 | Process | Holds | Talks to |
 |---|---|---|
-| starter | the cgroups, every channel, the heartbeat page, the verifier's page, every metrics page | each process, over its control channel |
+| starter | the cgroups, every channel, every heartbeat page, every metrics page | each process, over its control channel |
 | ingest front | the ingest listener, the server's public keys | collectors, the ingest worker, the ingest ACL server, the ingest key holder |
 | ingest worker | the logs read-write, the control database read-only, the ingest voucher key and connection-key root | the ingest front, the backup server |
 | ingest ACL server | the control database read-only, the ingest ticket key and voucher key | the ingest front |
@@ -29,11 +29,11 @@ The server is a starter and the processes it runs. A service, `ingest` or
 | query key holder | the server's private keys, the query ticket key and connection-key root | the query front |
 | admin server | the admin socket, the control database read-write | admin CLIs |
 | backup server | the backup socket, the logs and the control database read-only | admin CLIs, the ingest worker |
-| indexer | the logs read-only, the indexes read-write, the heartbeat page | the starter alone |
-| verifier | the logs and the indexes, read-only, a page like the heartbeat | the starter alone |
+| indexer | the logs read-only, the indexes read-write | the starter alone |
+| verifier | the logs and the indexes, read-only | the starter alone |
 | metrics server | the metrics socket, every other metrics page read-only | scrapers |
 
-Every process also holds its own metrics page.
+Every process also holds its own metrics page and its own heartbeat page.
 
 Processes are named `ingest-front`, `ingest-worker`, `ingest-acl`,
 `ingest-key-holder`, `query-front`, `query-worker`, `query-acl`,
@@ -165,8 +165,9 @@ of a run is the starter's own build, with a fresh address space
   (`crates/taipe-server/src/control.rs`).
 
 A process starts in this order: it adopts its descriptors, reads its
-configuration, sets up its reporting, takes its metrics page, narrows
-itself, and then waits for its start signal. It reads nothing from a
+configuration, sets up its reporting, takes its metrics page and its
+heartbeat page ([Heartbeat pages](#heartbeat-pages)), narrows itself, and
+then waits for its start signal. It reads nothing from a
 peer before it has narrowed itself.
 
 ## Narrowing
@@ -845,19 +846,97 @@ or runs one training of the index.
   recovery after the next step that diverges. While steps keep diverging
   and recoveries keep resuming, the topic is indexed no further.
 
+## Heartbeat pages
+
+The starter watches every process it runs through a heartbeat page
+(`Page` in `crates/taipe-server/src/watchdog.rs`).
+
+- A heartbeat page is a table of 64-bit atomic slots in a memfd, sealed
+  against resizing. It holds a count of beats and a serving slot; the
+  indexer's and the verifier's also hold what [The watchdog](#the-watchdog)
+  and [The verifier](#the-verifier) state. Every page has the same slots.
+- Before it starts any process, the starter makes a page for each process
+  this incarnation runs, and keeps each for as long as it runs. It hands
+  the page, named `heartbeat`, writable, to every start of that process
+  and to no other process. A process checks the page's seals and size,
+  maps it and closes its descriptor before it narrows itself.
+- Before each start of a process, the starter sets the page's count to
+  zero and clears its serving slot. It keeps the rest of the page, but for
+  what [The watchdog](#the-watchdog) states of the indexer's.
+- A process beats by adding one to its count. It beats from its work loop
+  each time the loop comes round, and every process but the indexer and
+  the fronts, while it waits for work, at least every quarter of
+  `starter.heartbeat_timeout` ([operations.md](../operations.md)). The
+  query worker counts a beat once each of its lanes has beaten since the
+  last it counted.
+- Within work whose steps grow with what the databases hold, a process
+  beats at each step: the verifier at each row it scrubs and each
+  dictionary it checks, the ingest worker at each entry it reads for a
+  training's sample and at each topic it syncs with the registry or
+  finishes restoring. Every SQLite statement that a process but the
+  indexer runs on its work's thread beats every 1000 instructions of
+  SQLite's program, through SQLite's progress callback. Between two beats
+  there is then one step no beat divides, such as one entry's decoding,
+  hashing and parsing, one training of a dictionary, or one operation of
+  SQLite's program that runs long in itself, such as a sort, a checkpoint
+  or a full-text match.
+- A front beats from a task of its own on its one thread, at least every
+  quarter of `starter.heartbeat_timeout`. Its beats show that no task
+  holds the thread. They do not show that its accept loop, its dispatch
+  loop or a connection's task will wake again: a task that waits for ever
+  while the thread turns is not noticed.
+- No other thread beats: neither a thread that waits for the request to
+  stop nor one that checkpoints a database.
+- A process sets its serving slot once it has narrowed itself, is in its
+  loop and has opened every store it reads for every request: the ACL
+  servers, the backup server and the ingest worker once a read of the
+  registry succeeded, which they try again until one does; the admin
+  server once it opened the control database; a front once it exchanged
+  channel hellos with its worker, its ACL server and its key holder; the
+  query worker once each of its lanes is in its loop; the indexer, the
+  verifier, the key holders and the metrics server as they enter their
+  loops. A database a process opens for a request, such as a topic's log
+  or index, is not one of them: failing to open it is that request's
+  failure.
+- The starter takes a process to serve while it runs, the starter is not
+  killing it, and its serving slot is set. It reports nothing from it.
+- The starter reads each page's count when it wakes, for any reason, and
+  kills with `SIGKILL` a process whose count has not moved for longer than
+  its timeout: `starter.heartbeat_timeout`, and for the indexer the
+  timeout [The watchdog](#the-watchdog) states. It times from the start of
+  the process and from each wake at which it saw the count move, by
+  `CLOCK_MONOTONIC`, so a suspend of the system does not count. It wakes
+  at the earliest deadline among the processes it runs, and so kills a
+  process between one timeout and two after its last beat. It times the
+  pages while the server stops too. It reports each such kill, and the
+  process's exit is then handled as any exit
+  ([Restarts](#restarts)).
+- The starter reads the count and the serving slot of every page, and the
+  rest only of the indexer's page; on the verifier's it only clears the
+  entry named. It uses no value it reads as an index, a length or a time,
+  and a page's deadline only moves forward, by its timeout from a wake. So
+  what a process writes into its page can get that process killed, as an
+  exit would, and say whether it serves; it makes the starter act on no
+  other process, nor wake more than once a timeout for that page.
+- Where Landlock holds a process, it can reach no page but its own:
+  opening another process's descriptor through `/proc/<pid>/fd` takes
+  ptrace access to that process, which Landlock refuses unless that
+  process is in the opener's Landlock domain or one nested in it, and each
+  process narrows itself in a domain of its own. Where the kernel lacks
+  Landlock, see [threat-model.md](../threat-model.md#accepted-costs).
+
 ## The watchdog
 
-The starter watches the indexer through a heartbeat
+The starter watches the indexer through its heartbeat page
 ([ADR 0025](../decisions/0025-parser-crashes-are-handled-by-the-watchdog.md);
 `Watchdog` and `Suspect` in `crates/taipe-roles/src/indexer.rs`,
 `crates/taipe-server/src/watchdog.rs`). The indexer's side of the contract
 as a fold is in [index.md](index.md).
 
-- The heartbeat is a page of atomic slots in a memfd the starter made,
-  sealed against resizing and handed to the indexer. The starter keeps the
-  page, so it outlives the indexer. It holds a count of beats, the entry
-  or the training the last beat named if any, and the skips, at most 64:
-  past them the oldest is left out. A skip the starter makes is the
+- The indexer's heartbeat page also holds the entry or the training the
+  last beat named if any, and the skips, at most 64: past them the oldest
+  is left out. The starter keeps the page, so it outlives the indexer. A
+  skip the starter makes is the
   newest, also when it held it already or it replaces a topic's earlier
   training skip, so it is on the page the next indexer reads, unless the
   starter drops it as one the indexer before cleared (below).
@@ -956,10 +1035,11 @@ reading them and writing nothing
 - A batch with findings is checked again, and only the findings found
   again are reported, so that the index changing between two reads is
   not.
-- Like the indexer, the verifier beats a page the starter made with each
-  entry before it parses it, and with none once a batch is parsed. The
-  starter keeps the page, and clears it when the verifier was killed with
-  `SIGKILL`, by the starter (for chaos, memory pressure or a stop) or by the
+- Like the indexer, the verifier beats its heartbeat page with each entry
+  before it parses it, and with none once a batch is parsed; its other
+  beats leave the entry named as it was. The starter clears the entry
+  named when the verifier was killed with `SIGKILL`, by the starter (for
+  chaos, memory pressure, a stop or for not beating) or by the
   out-of-memory killer, so such a kill is no entry's; a parser fails
   otherwise. A verifier that starts with an entry named there reports that
   the verifier before it failed parsing that entry, and passes over it
@@ -974,7 +1054,7 @@ metrics into a metrics page
 `crates/taipe-metrics/src/table.rs`).
 
 - A page is a table of 64-bit atomic slots in a memfd, sealed against
-  resizing as the heartbeat page is. It holds numbers alone: which metric
+  resizing as a heartbeat page is. It holds numbers alone: which metric
   each slot is, and which processes own it, is fixed by the table the
   build holds, and every page of an incarnation has the same slots.
 - Before it starts any process, the starter makes a page for itself and
@@ -990,7 +1070,7 @@ metrics into a metrics page
   starts at zero with the incarnation.
 - A process only stores into its page and adds to it, and uses no value
   an addition returns, so nothing its predecessor wrote there reaches it.
-  The starter reads no process's page.
+  The starter reads no process's metrics page.
 - Each slot is written and read with one atomic operation. Nothing orders
   one slot against another, so a reader may see two related slots a few
   recordings apart.
@@ -1012,8 +1092,9 @@ metrics into a metrics page
   reopen a page for writing, unless that peer runs as the server's user
   or as root, which can reach every page through `/proc` anyway. It
   renders what it reads and acts on no value.
-- Where Landlock holds a process, it can write no page but its own. Where
-  the kernel lacks it, a process allowed to open files can reopen any
+- Where Landlock holds a process, it can write no page but its own, as
+  Landlock's ptrace rule keeps it from another process's descriptors
+  ([Heartbeat pages](#heartbeat-pages)). Where the kernel lacks it, a process allowed to open files can reopen any
   page writable through `/proc/<pid>/fd`, the starter's included
   ([threat-model.md](../threat-model.md#accepted-costs)).
 - Every label value of a page's metric is listed in the table, so no such
@@ -1068,8 +1149,9 @@ The metrics server answers on the metrics socket over HTTP/1.0 or 1.1
 
 ## Restarts
 
-- A process that exits is restarted, after a backoff, together with its
-  group: every process holding the other end of one of its channels, which
+- A process that exits, or that the starter killed for not beating
+  ([Heartbeat pages](#heartbeat-pages)), is restarted, after a backoff,
+  together with its group: every process holding the other end of one of its channels, which
   needs a fresh socketpair. A front, its worker, its ACL server and its key
   holder are a group, and the backup server is in the ingest group, as it
   holds a channel to the ingest worker. In restore mode the ingest group

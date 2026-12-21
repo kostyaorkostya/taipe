@@ -553,14 +553,15 @@ begins another.
 _Avoid_: build
 
 **Watchdog**:
-The starter's watch over the indexer: it reads the indexer's heartbeat and
-decides when to restart it and which entry or training to skip. Not a
-process of its own.
+The starter's watch over every process's heartbeat: it kills a process
+that stopped beating, and decides which of the indexer's entries or
+trainings to skip. Not a process of its own.
 _Avoid_: watchdog for the starter as a whole
 
 **Heartbeat**:
-The indexer's signal that it is alive, naming the entry it is about to
-parse, the training it is about to run, or nothing.
+A process's signal to the starter that it has not hung. The indexer's and
+the verifier's also name the entry each is about to parse, the indexer's
+the training it is about to run, or nothing.
 
 **Metrics page**:
 Memory in which a process records its metrics, as numbers alone. Which
