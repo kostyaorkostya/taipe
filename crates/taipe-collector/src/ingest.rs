@@ -675,6 +675,9 @@ impl From<UploadError> for Failed {
 }
 
 #[cfg(test)]
+mod oracle;
+
+#[cfg(test)]
 mod tests {
     use std::fs;
     use std::path::Path;
