@@ -572,7 +572,7 @@ little-endian.
 | 16 | The connection id |
 | 16 | The identity's id |
 | 16 | The topic's id |
-| 1 | 1 if the front named the topic, 0 if not |
+| 1 | 1 if the front named the topic, 0 if not, and 0 for a head or an append |
 | 1 | The method, numbered as in a `Mac` ([wire.md](wire.md)) |
 | 8 | The request's id |
 | 32 | The request's hash |
