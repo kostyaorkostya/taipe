@@ -221,8 +221,8 @@ exists
   connecting to the Unix socket found at the configured path as it
   narrows itself. Landlock checks connecting to a Unix socket at a path
   from its ABI 9 (Linux 7.1) on; there, it refuses a connect to a socket
-  put at the path later (see Giving up). Where the kernel's Landlock is older or
-  absent, the collector is not held to its socket
+  put at the path later (see Giving up). Where the kernel's Landlock is
+  older or absent, the collector is not held to its socket
   ([threat-model.md](../threat-model.md#accepted-costs) states what it
   can reach). With an older Landlock it warns so as it narrows itself;
   without one it reports `sandboxed` as below.

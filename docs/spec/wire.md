@@ -45,9 +45,10 @@ The admin socket carries layers 3 and 4 alone, without Noise
 - The protocol is `Noise_IKhfs_25519+Kyber1024_ChaChaPoly_BLAKE2s` over
   TCP, the client as initiator. A client may instead connect to the Unix
   socket of a forwarder, a program the operator runs that forwards each
-  connection made to that socket to the ingest or the query listener, and
-  sends and receives the same bytes there. A client pins the server's
-  static public key, and its own static key pair is its credential
+  connection made to that socket to the ingest or the query listener. The
+  client sends and receives the same bytes there. A client pins the
+  server's static public key, and its own static key pair is its
+  credential
   ([ADR 0017](../decisions/0017-noise-ik-with-pinned-keys-and-a-silent-server.md)).
 - The KEM of `hfs` is ML-KEM-768 (FIPS 203), with a public key of 1184
   bytes and a ciphertext of 1088. The protocol name says `Kyber1024`

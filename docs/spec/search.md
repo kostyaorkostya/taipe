@@ -687,10 +687,10 @@ What it promises beyond the help text:
   nothing is there.
 - Landlock checks connecting only for TCP sockets, from its ABI 6
   (Linux 6.12) for abstract Unix sockets, and from its ABI 9 (Linux 7.1)
-  for Unix sockets at a path. For TCP its seccomp filter
-  refuses a stream socket of any other protocol, such as MPTCP or SCTP,
-  which Landlock would let reach any port. For a Unix socket its seccomp
-  filter refuses every socket but a Unix stream socket.
+  for Unix sockets at a path. For TCP its seccomp filter refuses a stream
+  socket of any other protocol, such as MPTCP or SCTP, which Landlock
+  would let reach any port. For a Unix socket its seccomp filter refuses
+  every socket but a Unix stream socket.
 - On a kernel without Landlock it says so on standard error and runs
   under seccomp alone. With a Unix socket, on a kernel whose Landlock is
   older than ABI 9, it says on standard error that it can connect to any

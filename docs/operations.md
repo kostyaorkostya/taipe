@@ -832,9 +832,12 @@ fields are refused.
   again 100 ms after it exits, and left failed after 5 starts within
   10 s (systemd.service(5), systemd-system.conf(5)). Where its unit
   hides the socket's directory, as the shipped unit hides `/tmp`,
-  `/run/user` and `/srv`, bind the directory that holds the socket into
-  the unit, not the socket file: a bind mount keeps the file it was made
-  from, so after the forwarder makes a new socket the collector would
+  `/run/user` and `/srv`, bind into the unit (`BindReadOnlyPaths=` will
+  do) a directory that holds the socket and outlives the forwarder's
+  restarts, not the socket file, and not a directory the forwarder's unit
+  makes anew, such as a `RuntimeDirectory=` removed when it stops. A bind
+  mount keeps the file or directory it was made from, so after the
+  forwarder makes a new socket, or a new directory, the collector would
   find the old one, which nothing listens on, and retry for ever.
 - With a Unix socket, on a kernel whose Landlock is older than ABI 9, it
   also warns `cannot narrow to the server's socket`, with the path
