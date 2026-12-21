@@ -11,6 +11,8 @@ use std::thread;
 use std::time::Duration;
 use taipe_core::clock::Instant;
 
+use hex::FromHex;
+
 use taipe::args::parse;
 use taipe::{Dial, Invocation, execute};
 use taipe_client::testing::{self, Request, Server};
@@ -63,6 +65,7 @@ enum Script {
 /// What the server read, each request with the topic it names.
 #[derive(Debug)]
 enum Seen {
+    /// The topic the request named, if any, and what it asked.
     Search(Option<TopicId>, Box<SearchArgs>),
     Show(Option<TopicId>, ShowArgs),
     List(ListArgs),
@@ -514,12 +517,170 @@ fn each_request_names_the_topic_given_and_each_command_printed_names_it_too() {
     assert_eq!((*searched, *shown), (Some(topic), Some(topic)));
 }
 
+/// The topic [`run_configured`]'s configuration names.
+const CONFIGURED: &str = "ffeeddccbbaa99887766554433221100";
+
+/// Runs the CLI with `args` as they are, with a configuration whose topic
+/// is `topic`.
+fn run_configured(fake: &mut Fake, args: &[&str], topic: Option<&str>) -> Ran {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let parsed = parse("taipe", args).unwrap();
+    let mut invocation = Invocation {
+        program: "taipe".to_owned(),
+        config: None,
+        topic: parsed.topic,
+    };
+    let mut request = parsed.command.request(now(), &invocation).unwrap();
+    invocation.default_topic(&mut request, topic.map(|topic| topic.parse().unwrap()));
+    let code = execute(request, &invocation, fake, &mut out, &mut err);
+    Ran {
+        code,
+        out: String::from_utf8(out).unwrap(),
+        err: String::from_utf8(err).unwrap(),
+    }
+}
+
+fn topic_id(hex: &str) -> TopicId {
+    TopicId::from_hex(hex).unwrap()
+}
+
+/// Returns a show's answer holding the entry of `lsn` alone.
+fn shown_of(lsn: u64) -> Shown {
+    Shown {
+        entries: vec![ShownEntry {
+            reference: Printed(reference(lsn)),
+            named: true,
+            redacted: false,
+            docs: Vec::new(),
+            more: None,
+        }],
+        more_before: false,
+        more_after: false,
+    }
+}
+
+/// Returns the command the output of `ran` gives for the next page.
+fn next_of(ran: &Ran) -> &str {
+    ran.out
+        .lines()
+        .find_map(|line| line.strip_prefix("-- next: "))
+        .expect("a next page")
+}
+
 #[test]
-fn a_command_without_a_topic_or_with_one_that_is_no_topic_id_is_refused() {
+fn the_flags_topic_goes_over_the_configurations() {
+    let mut fake = Fake::new([
+        Script::Search(Ok(page(vec![hit(4, "refused")], Some(cursor())))),
+        Script::Show(Ok(shown_of(4))),
+    ]);
+    let searched = run_configured(
+        &mut fake,
+        &["--topic", TOPIC, "search", "refused"],
+        Some(CONFIGURED),
+    );
+    assert_eq!(searched.code, ExitCode::SUCCESS, "{}", searched.err);
+    assert!(
+        next_of(&searched).starts_with(&format!("taipe --topic {TOPIC} search ")),
+        "{}",
+        searched.out
+    );
+    let shown = run_configured(
+        &mut fake,
+        &["--topic", TOPIC, "show", &reference(4)],
+        Some(CONFIGURED),
+    );
+    assert_eq!(shown.code, ExitCode::SUCCESS, "{}", shown.err);
+    let read = fake.read();
+    let [Seen::Search(searched, _), Seen::Show(shown, _)] = &read[..] else {
+        panic!("{read:?}");
+    };
+    let topic = Some(topic_id(TOPIC));
+    assert_eq!((*searched, *shown), (topic, topic));
+}
+
+#[test]
+fn the_configurations_topic_is_read_without_the_flag() {
+    let mut fake = Fake::new([
+        Script::Search(Ok(page(vec![hit(4, "refused")], Some(cursor())))),
+        Script::Show(Ok(shown_of(4))),
+    ]);
+    let searched = run_configured(&mut fake, &["search", "refused"], Some(CONFIGURED));
+    assert_eq!(searched.code, ExitCode::SUCCESS, "{}", searched.err);
+    assert!(
+        next_of(&searched).starts_with(&format!("taipe --topic {CONFIGURED} search ")),
+        "{}",
+        searched.out
+    );
+    let shown = run_configured(&mut fake, &["show", &reference(4)], Some(CONFIGURED));
+    assert_eq!(shown.code, ExitCode::SUCCESS, "{}", shown.err);
+    let read = fake.read();
+    let [Seen::Search(searched, _), Seen::Show(shown, _)] = &read[..] else {
+        panic!("{read:?}");
+    };
+    let topic = Some(topic_id(CONFIGURED));
+    assert_eq!((*searched, *shown), (topic, topic));
+}
+
+#[test]
+fn without_the_flag_or_the_configurations_topic_a_request_names_none() {
+    let mut fake = Fake::new([
+        Script::Search(Ok(page(vec![hit(4, "refused")], Some(cursor())))),
+        Script::Show(Ok(shown_of(4))),
+    ]);
+    let searched = run_configured(&mut fake, &["search", "refused"], None);
+    assert_eq!(searched.code, ExitCode::SUCCESS, "{}", searched.err);
+    assert!(
+        next_of(&searched).starts_with("taipe search "),
+        "{}",
+        searched.out
+    );
+    let shown = run_configured(&mut fake, &["show", &reference(4)], None);
+    assert_eq!(shown.code, ExitCode::SUCCESS, "{}", shown.err);
+    let read = fake.read();
+    let [Seen::Search(searched, _), Seen::Show(shown, _)] = &read[..] else {
+        panic!("{read:?}");
+    };
+    assert_eq!((*searched, *shown), (None, None));
+}
+
+#[test]
+fn topics_reads_no_configured_topic() {
+    let topics = TopicPage {
+        topics: vec![ListedTopic {
+            id: topic_id(TOPIC),
+            name: "work".to_owned(),
+            capabilities: Capabilities::ALL,
+        }],
+        more: true,
+    };
+    let mut fake = Fake::new([Script::List(Ok(topics))]);
+    let listed = run_configured(&mut fake, &["topics"], Some(CONFIGURED));
+    assert_eq!(listed.code, ExitCode::SUCCESS, "{}", listed.err);
+    assert_eq!(
+        next_of(&listed),
+        format!("taipe topics --after {TOPIC}"),
+        "{}",
+        listed.out
+    );
+}
+
+#[test]
+fn a_denial_of_a_request_naming_no_topic_says_to_name_one() {
+    let mut fake = Fake::new([Script::Search(Err(Failure::Denied))]);
+    let ran = run_configured(&mut fake, &["search", "refused"], None);
+    assert_eq!(ran.code, ExitCode::FAILURE);
+    assert_eq!(
+        ran.err,
+        "denied: this identity is revoked, is allowed no live topic or several, or may not do \
+         this on its only one; pass --topic, or set topic in the configuration, or report it to \
+         the operator\n"
+    );
+    assert!(!ran.err.contains("check --topic"));
+}
+
+#[test]
+fn a_topic_that_is_no_topic_id_is_refused() {
     let mut fake = Fake::new([]);
-    let missing = run_as_given(&mut fake, &["search", "refused"]);
-    assert_eq!(missing.code, ExitCode::from(2));
-    assert!(missing.err.contains("--topic"), "{}", missing.err);
     let short = run(&mut fake, &["--topic", "0011", "search", "refused"]);
     assert_eq!(short.code, ExitCode::from(2));
     assert!(
@@ -1784,7 +1945,7 @@ fn a_topic_name_prints_on_its_own_line_with_every_control_character_escaped() {
 }
 
 #[test]
-fn topics_takes_no_topic_and_every_other_command_needs_one() {
+fn topics_takes_no_topic() {
     let mut fake = Fake::new([]);
     for args in [
         &["--topic", TOPIC, "topics"][..],
@@ -1795,23 +1956,6 @@ fn topics_takes_no_topic_and_every_other_command_needs_one() {
         assert_eq!(
             ran.err.trim_end(),
             "topics lists every topic this identity may use, and takes no --topic",
-            "{args:?}"
-        );
-    }
-    for (args, listed) in [
-        (&["search", "refused"][..], "taipe topics"),
-        (&["sessions", "--json"][..], "taipe topics --json"),
-        (&["show", "zyxw"][..], "taipe topics"),
-        (&["session", "0d54d8fc"][..], "taipe topics"),
-    ] {
-        let ran = run_as_given(&mut fake, args);
-        assert_eq!(ran.code, ExitCode::from(2), "{args:?}");
-        assert_eq!(
-            ran.err,
-            format!(
-                "give the id of the topic to read with --topic, before the command; list the \
-                 topics this identity may use with: {listed}"
-            ),
             "{args:?}"
         );
     }

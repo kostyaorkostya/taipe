@@ -155,3 +155,60 @@ fn a_missing_configuration_names_where_it_looked() {
     let err = String::from_utf8_lossy(&output.stderr);
     assert!(err.contains("taipe/query.toml"), "{err}");
 }
+
+/// Answers one search with a hit whose text is the id of the topic it
+/// names in hex, or `none`.
+fn listen_echoing_topic() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        testing::serve(
+            stream,
+            &ServerKey::new(SERVER.into()),
+            |request, queries| {
+                let Request::Search { topic, reply, .. } = request else {
+                    panic!("only searches are sent");
+                };
+                let named = topic.map_or_else(|| "none".to_owned(), |topic| hex::encode(topic.0));
+                reply.search(queries, Ok(page(&named)));
+            },
+        );
+    });
+    address
+}
+
+/// Runs the CLI with `args` as they are, its configuration naming the
+/// topic `configured` if any, and returns what it printed.
+fn searched_with(configured: Option<&str>, args: &[&str]) -> String {
+    let xdg = tempfile::tempdir().unwrap();
+    let address = listen_echoing_topic();
+    configure(xdg.path(), &address.to_string(), PublicKey::of(&SERVER).0);
+    if let Some(topic) = configured {
+        let path = xdg.path().join("taipe/query.toml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("{text}topic = \"{topic}\"\n")).unwrap();
+    }
+    let mut command = Command::new(BIN);
+    command.env_clear().env("XDG_CONFIG_HOME", xdg.path());
+    if let Some(profile) = env::var_os(PROFILE_VAR) {
+        command.env(PROFILE_VAR, profile);
+    }
+    let output = command.args(args).output().unwrap();
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{err}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// The topic [`searched_with`]'s configuration names.
+const CONFIGURED: &str = "ffeeddccbbaa99887766554433221100";
+
+#[test]
+fn the_flags_topic_goes_over_the_configurations_and_the_configurations_over_none() {
+    let flagged = searched_with(Some(CONFIGURED), &["--topic", TOPIC, "search", "refused"]);
+    assert!(flagged.contains(TOPIC), "{flagged}");
+    let configured = searched_with(Some(CONFIGURED), &["search", "refused"]);
+    assert!(configured.contains(CONFIGURED), "{configured}");
+    let neither = searched_with(None, &["search", "refused"]);
+    assert!(neither.contains("none"), "{neither}");
+}

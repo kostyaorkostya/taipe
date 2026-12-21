@@ -25,6 +25,14 @@ impl fmt::Display for HexTopicId {
     }
 }
 
+impl<'de> serde::Deserialize<'de> for HexTopicId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
 impl FromStr for HexTopicId {
     type Err = String;
 

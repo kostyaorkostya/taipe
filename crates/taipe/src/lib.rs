@@ -140,6 +140,22 @@ impl Invocation {
         shell::command(&all)
     }
 
+    /// Takes `topic`, the configuration's, as the topic `request` reads and
+    /// the commands the CLI prints name, if `request` is a search or a show
+    /// and `--topic` named none.
+    pub fn default_topic(&mut self, request: &mut Request, topic: Option<token::HexTopicId>) {
+        let Some(topic) = topic.filter(|_| self.topic.is_none()) else {
+            return;
+        };
+        match request {
+            Request::Search { topic: read, .. } | Request::Show { topic: read, .. } => {
+                *read = Some(topic.0);
+                self.topic = Some(topic);
+            }
+            Request::Topics { .. } => {}
+        }
+    }
+
     /// Returns the command line that runs the CLI with `words`, and with
     /// `--json` if `json`.
     pub fn command_as<S: AsRef<str>>(&self, words: &[S], json: bool) -> String {
@@ -469,10 +485,7 @@ trait Ask {
     fn listing(&self) -> Option<&Listing>;
 
     /// Says what to do once the request is denied.
-    fn denied(&self) -> &'static str {
-        "denied: this identity is revoked, or may not do this on the topic --topic names; check \
-         --topic, or report it to the operator"
-    }
+    fn denied(&self) -> &'static str;
 
     /// Says what to do once the request stayed unavailable.
     fn unavailable(&self) -> &'static str {
@@ -485,9 +498,26 @@ trait Ask {
     fn late(&self) -> String;
 }
 
-/// A search of `topic`, and the command the agent gave for it.
+/// Says what to do once a search or a show of `topic`, or of the
+/// identity's only allowed topic if `None`, is denied.
+fn denied_on(topic: Option<TopicId>) -> &'static str {
+    match topic {
+        Some(_) => {
+            "denied: this identity is revoked, or may not do this on the topic --topic names; \
+             check --topic, or report it to the operator"
+        }
+        None => {
+            "denied: this identity is revoked, is allowed no live topic or several, or may not do \
+             this on its only one; pass --topic, or set topic in the configuration, or report \
+             it to the operator"
+        }
+    }
+}
+
+/// A search of `topic`, or of the identity's only allowed topic if `None`,
+/// and the command the agent gave for it.
 struct Searching<'a> {
-    topic: TopicId,
+    topic: Option<TopicId>,
     args: &'a SearchArgs,
     listing: &'a Listing,
 }
@@ -496,7 +526,7 @@ impl Ask for Searching<'_> {
     type Answer = Page;
 
     fn send(&self, client: &mut QueryClient) -> Result<u64, SendError> {
-        client.search(Some(self.topic), self.args)
+        client.search(self.topic, self.args)
     }
 
     fn take(event: Event) -> Result<Result<Self::Answer, Failure>, Event> {
@@ -542,11 +572,16 @@ impl Ask for Searching<'_> {
     fn late(&self) -> String {
         self.listing.first_page_past_budget()
     }
+
+    fn denied(&self) -> &'static str {
+        denied_on(self.topic)
+    }
 }
 
-/// A show in `topic`, and the command the agent gave for it.
+/// A show in `topic`, or in the identity's only allowed topic if `None`,
+/// and the command the agent gave for it.
 struct Showing<'a> {
-    topic: TopicId,
+    topic: Option<TopicId>,
     args: &'a ShowArgs,
     show: &'a Show,
 }
@@ -555,7 +590,7 @@ impl Ask for Showing<'_> {
     type Answer = Shown;
 
     fn send(&self, client: &mut QueryClient) -> Result<u64, SendError> {
-        client.show(Some(self.topic), self.args)
+        client.show(self.topic, self.args)
     }
 
     fn take(event: Event) -> Result<Result<Self::Answer, Failure>, Event> {
@@ -579,6 +614,10 @@ impl Ask for Showing<'_> {
 
     fn late(&self) -> String {
         "the server did not show the entry in time; try again".to_owned()
+    }
+
+    fn denied(&self) -> &'static str {
+        denied_on(self.topic)
     }
 }
 

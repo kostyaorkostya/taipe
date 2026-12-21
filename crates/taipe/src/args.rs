@@ -33,8 +33,9 @@ pub struct Args {
     /// given
     #[argh(option)]
     pub config: Option<PathBuf>,
-    /// the id of the topic to read, as the admin CLI or topics prints it;
-    /// every command but topics needs it
+    /// the id of the topic to read, as the admin CLI or topics prints it,
+    /// over the configuration's topic; without either, the only topic this
+    /// identity may use. topics takes none
     #[argh(option)]
     pub topic: Option<HexTopicId>,
     #[argh(subcommand)]
@@ -209,13 +210,15 @@ impl Topics {
 #[allow(clippy::large_enum_variant, reason = "made once per run")]
 pub enum Request {
     Search {
-        topic: TopicId,
+        /// `None` for the identity's only allowed topic.
+        topic: Option<TopicId>,
         args: SearchArgs,
         /// The command as the agent gave it.
         listing: Listing,
     },
     Show {
-        topic: TopicId,
+        /// `None` for the identity's only allowed topic.
+        topic: Option<TopicId>,
         args: ShowArgs,
         /// The command as the agent gave it.
         show: Show,
@@ -374,25 +377,9 @@ impl Command {
     ///
     /// Returns [`Usage`] for a command line past the core's caps, one that
     /// gives a cursor with a time flag, one that gives a value of the wrong
-    /// kind, and one that gives `--topic` to `topics` or none to another
-    /// command.
+    /// kind, and one that gives `--topic` to `topics`.
     pub fn request(self, now: jiff::Timestamp, invocation: &Invocation) -> Result<Request, Usage> {
-        let json = match &self {
-            Self::Search(search) => search.json,
-            Self::Show(show) => show.json,
-            Self::Session(session) => session.json,
-            Self::Sessions(sessions) => sessions.json,
-            Self::Topics(topics) => topics.json,
-        };
-        let topic = || {
-            invocation.topic.map(|topic| topic.0).ok_or_else(|| {
-                Usage(format!(
-                    "give the id of the topic to read with --topic, before the command; list \
-                     the topics this identity may use with: {}",
-                    invocation.command_as(&["topics"], json)
-                ))
-            })
-        };
+        let topic = invocation.topic.map(|topic| topic.0);
         match self {
             Self::Topics(topics) => {
                 if invocation.topic.is_some() {
@@ -405,9 +392,9 @@ impl Command {
             }
             Self::Search(search) => {
                 let listing = Listing::Search(search.clone());
-                search.request(now, listing, topic()?, invocation)
+                search.request(now, listing, topic, invocation)
             }
-            Self::Show(show) => show.request(topic()?, invocation),
+            Self::Show(show) => show.request(topic, invocation),
             Self::Session(session) => {
                 let listing = Listing::Session(session.clone());
                 Search {
@@ -419,7 +406,7 @@ impl Command {
                     json: session.json,
                     ..Search::empty()
                 }
-                .request(now, listing, topic()?, invocation)
+                .request(now, listing, topic, invocation)
             }
             Self::Sessions(sessions) => {
                 let listing = Listing::Sessions(sessions.clone());
@@ -433,7 +420,7 @@ impl Command {
                     json: sessions.json,
                     ..Search::empty()
                 }
-                .request(now, listing, topic()?, invocation)
+                .request(now, listing, topic, invocation)
             }
         }
     }
@@ -518,7 +505,7 @@ impl Search {
         self,
         now: jiff::Timestamp,
         listing: Listing,
-        topic: TopicId,
+        topic: Option<TopicId>,
         invocation: &Invocation,
     ) -> Result<Request, Usage> {
         let (terms, kinds) = (self.terms(), self.kinds());
@@ -674,7 +661,7 @@ impl Show {
         words
     }
 
-    fn request(self, topic: TopicId, invocation: &Invocation) -> Result<Request, Usage> {
+    fn request(self, topic: Option<TopicId>, invocation: &Invocation) -> Result<Request, Usage> {
         let side = |given: Option<u32>| {
             let count = given.or(self.context).unwrap_or(DEFAULT_CONTEXT);
             if count > MAX_CONTEXT {

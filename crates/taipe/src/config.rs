@@ -1,10 +1,12 @@
-//! The CLI's configuration file: where the server listens for queries, and
-//! the credential to connect with.
+//! The CLI's configuration file: where the server listens for queries, the
+//! credential to connect with, and the topic to read by default.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+
+use crate::token::HexTopicId;
 
 #[derive(Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -13,6 +15,10 @@ pub struct Config {
     pub server: String,
     /// The credential `taipe-server admin identity issue` printed.
     pub credential: PathBuf,
+    /// The topic every command but `topics` reads when `--topic` names
+    /// none.
+    #[serde(default)]
+    pub topic: Option<HexTopicId>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -78,6 +84,8 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    use taipe_core::log::TopicId;
+
     use super::*;
 
     #[test]
@@ -118,7 +126,36 @@ mod tests {
             Config {
                 server: "archive:4434".to_owned(),
                 credential: dir.path().join("cli.json"),
+                topic: None,
             }
+        );
+    }
+
+    #[test]
+    fn a_topic_is_read_as_a_topic_id_in_hex() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("query.toml");
+        let write = |topic: &str| {
+            std::fs::write(
+                &path,
+                format!("server = \"a:1\"\ncredential = \"c\"\ntopic = \"{topic}\"\n"),
+            )
+            .unwrap();
+            Config::load(&path)
+        };
+        assert_eq!(
+            write("00112233445566778899AABBCCDDEEFF").unwrap().topic,
+            Some(HexTopicId(TopicId([
+                0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+                0xee, 0xff
+            ])))
+        );
+        let Err(ConfigError::Toml { source, .. }) = write("research") else {
+            panic!("a topic that is not an id is refused");
+        };
+        assert!(
+            source.to_string().contains("`research` is not a topic id"),
+            "{source}"
         );
     }
 

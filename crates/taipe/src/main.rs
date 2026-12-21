@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use taipe::args;
 use taipe::config::Config;
+use taipe::token::HexTopicId;
 use taipe::{Invocation, TcpDial, execute};
 use taipe_client::Credential;
 use taipe_core::clock::{Clock, SystemClock};
@@ -42,7 +43,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let invocation = Invocation {
+    let mut invocation = Invocation {
         program: program.to_owned(),
         config: parsed
             .config
@@ -50,20 +51,21 @@ fn main() -> ExitCode {
             .map(|config| config.display().to_string()),
         topic: parsed.topic,
     };
-    let request = match parsed.command.request(SystemClock.wall(), &invocation) {
+    let mut request = match parsed.command.request(SystemClock.wall(), &invocation) {
         Ok(request) => request,
         Err(usage) => {
             eprintln!("{usage}");
             return ExitCode::from(2);
         }
     };
-    let mut dial = match prepare(parsed.config) {
-        Ok(dial) => dial,
+    let (mut dial, topic) = match prepare(parsed.config) {
+        Ok(prepared) => prepared,
         Err(message) => {
             eprintln!("{message}");
             return ExitCode::FAILURE;
         }
     };
+    invocation.default_topic(&mut request, topic);
     execute(
         request,
         &invocation,
@@ -75,8 +77,9 @@ fn main() -> ExitCode {
 
 /// Reads the configuration and the credential and resolves the server's
 /// address, then narrows the process to connecting to that port: past
-/// here it reads no file and resolves no name.
-fn prepare(config: Option<PathBuf>) -> Result<TcpDial, String> {
+/// here it reads no file and resolves no name. Returns the dial and the
+/// configuration's topic.
+fn prepare(config: Option<PathBuf>) -> Result<(TcpDial, Option<HexTopicId>), String> {
     let path = match config {
         Some(path) => path,
         None => Config::default_path(|name| std::env::var_os(name))
@@ -100,11 +103,12 @@ fn prepare(config: Option<PathBuf>) -> Result<TcpDial, String> {
     if enforced == Enforced::Not {
         eprintln!("warning: this kernel enforces no Landlock; only seccomp narrows the CLI");
     }
-    Ok(TcpDial {
+    let dial = TcpDial {
         server: config.server,
         addresses,
         credential,
         random: Arc::new(OsRandom),
         clock: Rc::new(SystemClock),
-    })
+    };
+    Ok((dial, config.topic))
 }
