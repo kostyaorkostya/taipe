@@ -329,6 +329,39 @@ fn a_credential_keygen_wrote_beside_the_configuration_connects_and_is_not_overwr
 }
 
 #[test]
+fn a_credential_keygen_cannot_write_is_left_as_made_and_no_public_key_is_printed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut command = Command::new("/bin/sh");
+    command.env_clear().current_dir(dir.path());
+    if let Some(profile) = env::var_os(PROFILE_VAR) {
+        command.env(PROFILE_VAR, profile);
+    }
+    let output = command
+        .args([
+            "-c",
+            "ulimit -f 0; trap '' XFSZ; exec \"$0\" \"$@\"",
+            BIN,
+            "keygen",
+            "--server-key",
+            &hex::encode(PublicKey::of(&SERVER).0),
+            "-o",
+            "cli.json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!(
+            "cannot write the credential cli.json: {}\n",
+            std::io::Error::from_raw_os_error(libc::EFBIG)
+        )
+    );
+    assert_eq!(std::fs::read(dir.path().join("cli.json")).unwrap(), b"");
+}
+
+#[test]
 fn keygen_given_a_configuration_or_a_topic_is_a_usage_error() {
     let dir = tempfile::tempdir().unwrap();
     let server_key = hex::encode(PublicKey::of(&SERVER).0);
