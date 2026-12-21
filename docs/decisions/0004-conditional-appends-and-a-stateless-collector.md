@@ -54,10 +54,11 @@ stored with the lines the files held.
 
 The collector verified a stream again only when it first found the
 stream, after a connection ended with a request of the stream unanswered,
-when an append was answered with a head other than the one it sent, or
-after a rewrite it detected, not on every connect. So commits lost to a
-power loss were not sent again for a stream at rest until its file
-changed or the collector restarted, against the consequence above.
+when an append was answered with a head other than the one the append
+ended at, on any `Conflict`, or after a rewrite it detected, not on every
+connect. So commits lost to a power loss were not sent again for a stream
+at rest until its file changed or the collector restarted, against the
+consequence above.
 
 The reply now carries a start nonce, which the ingest key holder draws at
 random once as it starts. A log left consistent but shorter than what was
@@ -65,10 +66,10 @@ acknowledged needs a power loss or kernel crash, or a restore, each of
 which ends with every server process started anew, so the reply after one
 carries another nonce. A revert of the host's memory and disk together,
 such as a virtual machine's snapshot taken while it ran, also leaves such
-a log, with no process restarted, and the start nonce does not cover it.
-A collector that reads another nonce than in its last reply starts over
-as at its own start and verifies every stream in full; the first reply
-after its start only records the nonce
+a log, with no process restarted, and the start nonce does not cover it
+([spec/storage.md](../spec/storage.md#durability)). A collector that
+reads another nonce than in its last reply starts over as at its own
+start; the first reply after its start only records the nonce
 ([spec/collector.md](../spec/collector.md#the-start-nonce)). The
 collector still keeps no state of its own: the nonce lives in its memory
 only.

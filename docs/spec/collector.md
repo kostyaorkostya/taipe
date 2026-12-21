@@ -115,12 +115,10 @@ its head, which the server commits in the same transaction as the entries
   reads, when discovery first offers its file, after a connection ends
   with a request of the stream unanswered ([wire.md](wire.md#ingest)),
   and after a rewrite it detects; and with the head the answer carries,
-  when an append is answered with a head other than the one it sent,
-  `Conflict` included.
+  when an append is answered with a head other than the one the append
+  ends at, and on any `Conflict`.
 - A write-once stream takes its head in the same cases but a detected
-  rewrite. Each time it reads the file, the collector sends the whole
-  content as the next generation unless the head's generation holds just
-  that content.
+  rewrite, and then follows [Write-once files](#write-once-files).
 - While reading, the collector keeps a running generation chain, so each
   append carries `before` and `after` without re-reading old bytes.
 - A file rewritten in place behind the read position is caught at the

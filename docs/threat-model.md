@@ -101,10 +101,10 @@ topic exists; a list gives only the topics the identity may use now
 [ADR 0040](decisions/0040-a-query-names-its-topic-by-id.md)). It cannot
 read another client's traffic. From the start nonce of each reply on the
 ingest listener it learns whether the ingest group restarted since its
-last connection ([spec/wire.md](spec/wire.md#handshake-messages)). Every request is authorized again, so
-revoking the identity cuts off its open connections, but for requests
-already authorized (see Accepted costs), and a registry that cannot be
-read denies the request
+last connection ([spec/wire.md](spec/wire.md#handshake-messages)).
+Every request is authorized again, so revoking the identity cuts off its
+open connections, but for requests already authorized (see Accepted
+costs), and a registry that cannot be read denies the request
 ([ADR 0016](decisions/0016-authorize-every-request-and-fail-closed.md)).
 A public key of small order is refused, since anyone who knows the
 server's public key could complete a handshake as its identity
@@ -276,7 +276,7 @@ A query front that exits restarts its worker, which makes every cursor
 stale: a denial of service, as cutting connections is. An ingest front
 that exits, as any process of the ingest group can, restarts the ingest
 key holder, which draws another start nonce: every collector then
-verifies all its files in full, once per restart of the group
+starts over as at its own start, once per restart of the group
 ([spec/collector.md](spec/collector.md#the-start-nonce)).
 
 A front asks for trainings, and the ingest worker refuses one the topic
