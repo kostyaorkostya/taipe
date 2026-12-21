@@ -316,6 +316,9 @@ impl<'a> Ingestion<'a> {
                     warn!(stream = %String::from_utf8_lossy(&path), %error, "cannot read");
                 }
                 Err(Failed::Upload(error)) => {
+                    if let Some(stream) = self.streams.get_mut(&path) {
+                        stream.read_again(self.limits.line);
+                    }
                     self.enqueue(path);
                     return Err(error);
                 }
@@ -408,13 +411,10 @@ impl<'a> Ingestion<'a> {
         };
         let sent = stream.sent.take();
         let resolved = match (answer, &mut stream.state) {
-            (Answer::Busy { retry_after }, state) => {
+            (Answer::Busy { retry_after }, _) => {
                 let until = self.clock.now() + retry_after;
                 self.busy_until = Some(self.busy_until.map_or(until, |busy| busy.max(until)));
-                if let State::Lines { head, reader } = state {
-                    *reader = LineReader::new(self.limits.line, head.end);
-                }
-                stream.stale = true;
+                stream.read_again(self.limits.line);
                 Ok(())
             }
             (Answer::Corrupt, state) => {
@@ -541,6 +541,13 @@ impl Stream {
             FileKind::WriteOnce => State::Written { head },
         };
         Ok(())
+    }
+
+    fn read_again(&mut self, limit: LineLimit) {
+        if let State::Lines { head, reader } = &mut self.state {
+            *reader = LineReader::new(limit, head.end);
+        }
+        self.stale = true;
     }
 
     fn rest(&mut self) {
@@ -833,6 +840,90 @@ mod tests {
         ];
         ingest(&mut upload, changes).await;
         assert_eq!(texts(&upload), ["a\n", "b\n"]);
+    }
+
+    /// Has the connection drop as it carries out its fifth request, which
+    /// fails every request after it untaken.
+    fn dropping_the_fifth_request() -> MemoryUpload {
+        let mut upload = MemoryUpload::new(limits());
+        for fault in [
+            Fault::Pass,
+            Fault::Pass,
+            Fault::Pass,
+            Fault::Pass,
+            Fault::Drop,
+        ] {
+            upload.fault(fault);
+        }
+        upload
+    }
+
+    #[compio::test]
+    async fn lines_read_for_an_append_the_connection_never_took_are_sent_once() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(dir.path().join("a.jsonl"), "a\n").unwrap();
+        fs::write(dir.path().join("b.jsonl"), "b\n").unwrap();
+        let both = |dir: &Path| {
+            vec![
+                changed(dir, "a.jsonl", FileKind::Lines),
+                changed(dir, "b.jsonl", FileKind::Lines),
+            ]
+        };
+        let mut upload = dropping_the_fifth_request();
+        let clock = Stepped::new();
+        let mut ingestion = Ingestion::new(&mut upload, &clock);
+        ingestion.offer(both(dir.path()));
+        ingestion.settle().await.unwrap();
+        append(&dir.path().join("a.jsonl"), "a2\n");
+        append(&dir.path().join("b.jsonl"), "b2\n");
+        ingestion.offer(both(dir.path()));
+        ingestion.settle().await.unwrap();
+        drop(ingestion);
+        assert_eq!(
+            stored(&upload),
+            [
+                line(0, 0, "a\n"),
+                line(0, 0, "b\n"),
+                line(0, 1, "a2\n"),
+                line(0, 1, "b2\n"),
+            ]
+        );
+        assert_eq!(upload.duplicates, 0);
+    }
+
+    #[compio::test]
+    async fn a_write_once_file_read_for_an_append_the_connection_never_took_is_sent() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let relative = "s/tool-results/t.txt";
+        fs::write(dir.path().join("a.jsonl"), "a\n").unwrap();
+        fs::create_dir_all(dir.path().join("s/tool-results")).unwrap();
+        fs::write(dir.path().join(relative), "out").unwrap();
+        let both = |dir: &Path| {
+            vec![
+                changed(dir, "a.jsonl", FileKind::Lines),
+                changed(dir, relative, FileKind::WriteOnce),
+            ]
+        };
+        let mut upload = dropping_the_fifth_request();
+        let clock = Stepped::new();
+        let mut ingestion = Ingestion::new(&mut upload, &clock);
+        ingestion.offer(both(dir.path()));
+        ingestion.settle().await.unwrap();
+        append(&dir.path().join("a.jsonl"), "a2\n");
+        fs::write(dir.path().join(relative), "more").unwrap();
+        ingestion.offer(both(dir.path()));
+        ingestion.settle().await.unwrap();
+        drop(ingestion);
+        assert_eq!(
+            stored(&upload),
+            [
+                line(0, 0, "a\n"),
+                line(0, 0, "out"),
+                line(0, 1, "a2\n"),
+                line(1, 0, "more"),
+            ]
+        );
+        assert_eq!(upload.duplicates, 0);
     }
 
     #[compio::test]
