@@ -43,3 +43,10 @@ identity is allowed; a head or an append runs only on its identity's
 write topic; a list request runs on no topic. Moving a reader to another
 topic is an allow, not a new identity; moving a collector still takes a
 new identity.
+
+## Update, 2026-12-21
+
+A search or a show no longer always names the topic it runs on: one that
+names none runs on its identity's only allowed topic
+([ADR 0040](0040-a-query-names-its-topic-by-id.md#update-2026-12-21)).
+It still runs on one topic, and only on one its identity is allowed.

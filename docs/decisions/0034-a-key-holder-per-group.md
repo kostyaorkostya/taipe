@@ -362,3 +362,20 @@ connection gets at most one of a voucher, a list voucher and a denial
 voucher, and no request of a connection whose lifetime has ended gets
 any of them. A list voucher expires within the show cap, so a page
 outlives a disallow or a revocation until then.
+
+## Update, 2026-12-21
+
+The voucher no longer keeps its layout: it gains a byte saying whether
+the front named the topic, 0 for a head and an append
+([ADR 0040](0040-a-query-names-its-topic-by-id.md#update-2026-12-21)).
+A search or a show whose topic field is not 16 bytes no longer always
+goes under a denial voucher. An empty field names no topic: the ACL
+server authorizes the request on the identity's only allowed topic, and
+denies it under a denial voucher naming no topic if there is none. A
+field neither empty nor 16 bytes is authorized likewise, and the worker
+answers it `INVALID` under either voucher. The invariant on what a
+worker MACs under a denial voucher naming no topic now reads: `DENIED`
+to a search or a show whose topic field is empty and to a head or an
+append, and `INVALID` to a search or a show whose topic field is
+neither empty nor 16 bytes; lists as before. The ACL server, alone, can
+vouch for a search or a show naming no topic on any topic.

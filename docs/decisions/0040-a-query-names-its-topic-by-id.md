@@ -185,8 +185,21 @@ now reads: a query request runs only on the topic its client named or,
 if it named none, on its identity's only allowed topic, and only if its
 identity is allowed that topic with the request's capability.
 
-This amends ADR 0016 and ADR 0034 where they state that a request runs
-only on the topic its client named, and ADR 0034's invariant on what a
-worker MACs under a denial voucher naming no topic: `DENIED` also to a
-search or a show whose topic field is empty, and `INVALID` only to one
-whose topic field is neither empty nor 16 bytes.
+This amends the following; ADR 0001, ADR 0016 and ADR 0034 each carry
+an update saying so.
+
+- This record's "The voucher keeps its layout", and ADR 0034's: the
+  voucher gains the byte above.
+- This record's "An entry reference resolves only in the topic named":
+  it resolves only in the topic the request runs on, the one named or,
+  if none is, the identity's only allowed topic.
+- This record's "a query request runs only on the topic its client
+  named", in Invariants, as above, and ADR 0016's and ADR 0034's
+  statements that a request runs only on the topic its client named.
+- ADR 0001's "every search or show names the one topic it runs on by its
+  id".
+- ADR 0034's statement that a search or a show whose topic field is not
+  16 bytes goes under a denial voucher naming no topic, and its invariant
+  on what a worker MACs under one: `DENIED` also to a search or a show
+  whose topic field is empty, and `INVALID` only to one whose topic
+  field is neither empty nor 16 bytes.

@@ -88,3 +88,16 @@ hashes it itself, checks `list` for each list request against the
 registry as it is now, and builds the page from that registry. An
 identity that holds `write` holds nothing else, so no identity is
 accepted by both listeners.
+
+## Update, 2026-12-21
+
+A search or a show may name no topic, and then runs on its identity's
+only allowed topic, which the ACL server takes from the registry
+([ADR 0040](0040-a-query-names-its-topic-by-id.md#update-2026-12-21)).
+The voucher says whether the front named the topic, and the worker runs
+a request whose client named none only under a voucher saying the front
+named none. A front that names another topic than its client named,
+none when its client named one, or one when its client named none,
+still gets no answer the worker MACs. A request whose client named no
+topic runs on the topic the ACL server took, not on one its client
+named.
