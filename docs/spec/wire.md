@@ -421,7 +421,8 @@ An `End` with `FENCED` answers no request, and its tag is over:
   bytes or, if fewer are left, the rest, and a `Mac` that breaks a rule of
   Request MACs.
 - After a connection ends with requests unanswered, the collector reads
-  each stream's head again; conditional appends make the resend safe
+  again the head of each stream that had a request unanswered;
+  conditional appends make the resend safe
   ([ADR 0004](../decisions/0004-conditional-appends-and-a-stateless-collector.md)).
   [Collector](collector.md) states what the collector sends, and
   [log](log.md) what an append's outcomes mean.

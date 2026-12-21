@@ -125,8 +125,8 @@ its head, which the server commits in the same transaction as the entries
   where it was, and the rewrite is caught only at the stream's next full
   verification. Until then the stream holds, after the earlier content,
   the new content's bytes past the earlier size.
-- An append whose answer was lost is sent again as it was; the server
-  answers `Duplicate`.
+- An append whose answer was lost with its connection is not sent again
+  as it was: the collector reads the stream's head and goes on from it.
 
 ### The start nonce
 
