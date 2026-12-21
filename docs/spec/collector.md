@@ -201,8 +201,8 @@ loudly.
 
 ## Narrowing
 
-The collector reaches the ingest listener over TCP, or through a Unix
-socket that the operator forwards to it, as its configuration names. Once
+The collector reaches the ingest listener over TCP or through a Unix
+socket ([wire.md](wire.md#handshake)), as its configuration names. Once
 it has read its configuration and credential, set up its reports and, for
 TCP, resolved the server's name, the collector narrows itself as the
 server's processes do, while it has one thread and before its runtime
@@ -213,7 +213,14 @@ exists
 - Landlock leaves it reading its roots, the journal's socket when it
   reports there, and either TCP connections to the server's port or
   connecting to the Unix socket found at the configured path as it
-  narrows itself. A socket put at that path later is not reachable.
+  narrows itself. Landlock checks connecting to a Unix socket at a path
+  from its ABI 9 (Linux 7.1) on; there, a socket put at the path later
+  is refused with `EACCES`. Where the kernel's Landlock is older, the
+  collector is not held to its socket
+  ([threat-model.md](../threat-model.md#accepted-costs) states what it
+  can reach) and warns so as it narrows itself.
+- With nothing at the configured path as it narrows itself, it does not
+  start.
 - Seccomp leaves it what every process needs, opening and listing files
   and directories, inotify, waiting on many descriptors, sending and
   receiving messages that can carry descriptors (`sendmsg`, `recvmsg`),
