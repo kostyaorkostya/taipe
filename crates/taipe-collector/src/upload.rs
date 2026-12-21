@@ -4,11 +4,15 @@ use std::time::Duration;
 use taipe_core::clock::Instant;
 
 use taipe_core::log::{Append, Appended, Head};
+use taipe_wire::noise::StartNonce;
 
 use crate::{LineLimit, Waiting};
 
 pub trait Upload {
     fn limits(&self) -> Limits;
+
+    /// Returns the start nonce of the reply the connection was made with.
+    fn start_nonce(&self) -> StartNonce;
 
     /// Returns the time past which the collector starts no request on the
     /// connection.

@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io;
@@ -15,7 +15,8 @@ use futures_util::future::{Either, Fuse, FusedFuture, FutureExt, select};
 use local_event::Event;
 use taipe_core::clock::Clock;
 use taipe_core::log::{self, Append, Appended, Head};
-use tracing::{error, warn};
+use taipe_wire::noise::StartNonce;
+use tracing::{error, info, warn};
 
 use crate::{
     Answer, Changed, Discover, FileId, FileKind, Limits, LineLimit, LineReader, Stop, Upload,
@@ -25,6 +26,9 @@ use crate::{
 pub struct Ingestion<'a> {
     upload: &'a mut dyn Upload,
     limits: Limits,
+    /// The start nonce of the last reply read.
+    start_nonce: StartNonce,
+    offers: Rc<Offers>,
     streams: HashMap<Bytes, Stream>,
     turns: VecDeque<Bytes>,
     in_flight: VecDeque<Bytes>,
@@ -80,6 +84,8 @@ impl<'a> Ingestion<'a> {
     pub fn new(upload: &'a mut dyn Upload, clock: &'a dyn Clock) -> Self {
         Self {
             limits: upload.limits(),
+            start_nonce: upload.start_nonce(),
+            offers: Rc::default(),
             upload,
             streams: HashMap::new(),
             turns: VecDeque::new(),
@@ -166,7 +172,7 @@ impl<'a> Ingestion<'a> {
         discover: Box<dyn Discover>,
         stop: Waiting<'static, ()>,
     ) -> Result<(), UploadError> {
-        let found = Rc::new(Offers::default());
+        let found = Rc::clone(&self.offers);
         let _discovery = compio::runtime::spawn(Rc::clone(&found).discover(discover));
         let mut stop = stop.fuse();
         while !stop.is_terminated() {
@@ -274,7 +280,7 @@ impl<'a> Ingestion<'a> {
         match self.upload.finish().await {
             Ok(()) => {
                 self.upload.reconnect().await;
-                self.adopt(self.upload.limits());
+                self.reconnected();
                 Ok(())
             }
             Err(error) => self.lost(error).await,
@@ -461,8 +467,29 @@ impl<'a> Ingestion<'a> {
             self.enqueue(path);
         }
         self.upload.reconnect().await;
-        self.adopt(self.upload.limits());
+        self.reconnected();
         Ok(())
+    }
+
+    /// Takes the new connection's limits, and starts over as at the
+    /// collector's start if its reply carries another start nonce than the
+    /// last one: the server may then have lost commits it acknowledged.
+    fn reconnected(&mut self) {
+        self.adopt(self.upload.limits());
+        let start_nonce = self.upload.start_nonce();
+        if start_nonce != self.start_nonce {
+            info!("the server restarted; verifying every stream again");
+            self.start_nonce = start_nonce;
+            self.start_over();
+        }
+    }
+
+    /// Forgets every stream, and has discovery offer every file again.
+    fn start_over(&mut self) {
+        self.streams.clear();
+        self.turns.clear();
+        self.busy_until = None;
+        self.offers.forget();
     }
 
     fn adopt(&mut self, limits: Limits) {
@@ -564,14 +591,32 @@ impl State {
 struct Offers {
     changed: RefCell<HashMap<Bytes, Changed>>,
     ready: Event,
+    /// Whether discovery is to forget what it offered.
+    forgetting: Cell<bool>,
+    forget: Event,
 }
 
 impl Offers {
     const RETRY: Duration = Duration::from_secs(1);
 
+    /// Has discovery forget what it offered, so that it offers every file
+    /// again.
+    fn forget(&self) {
+        self.forgetting.set(true);
+        self.forget.notify(1);
+    }
+
     async fn discover(self: Rc<Self>, mut discover: Box<dyn Discover>) {
         loop {
-            match discover.changed().await {
+            let forget = self.forget.listen();
+            if self.forgetting.take() {
+                discover.forget();
+            }
+            let changed = match select(discover.changed(), forget).await {
+                Either::Left((changed, _)) => changed,
+                Either::Right(((), _)) => continue,
+            };
+            match changed {
                 Ok(changed) => {
                     let mut offers = self.changed.borrow_mut();
                     for changed in changed {
@@ -1257,6 +1302,148 @@ mod tests {
         answer_next(&mut ingestion).await;
         ingestion.pump().unwrap();
         assert!(ingestion.in_flight.is_empty());
+        drop(ingestion);
+        assert_eq!(texts(&upload), ["a\n"]);
+    }
+
+    /// Offers its files under `dir`, opened anew, at the first ask after each
+    /// time it forgot what it offered, and nothing otherwise.
+    struct Reoffer {
+        dir: std::path::PathBuf,
+        files: Vec<&'static str>,
+        forgotten: bool,
+        forgets: Rc<Cell<usize>>,
+    }
+
+    impl Discover for Reoffer {
+        fn changed(&mut self) -> Waiting<'_, io::Result<Vec<Changed>>> {
+            if !std::mem::take(&mut self.forgotten) {
+                return Box::pin(std::future::pending());
+            }
+            let changed = self
+                .files
+                .iter()
+                .map(|relative| changed(&self.dir, relative, FileKind::Lines))
+                .collect();
+            Box::pin(async { Ok(changed) })
+        }
+
+        fn forget(&mut self) {
+            self.forgotten = true;
+            self.forgets.set(self.forgets.get() + 1);
+        }
+    }
+
+    /// Starts discovery over `files` under `dir` for `ingestion` as running
+    /// it does, and returns how many times discovery forgot what it offered.
+    fn reoffering(
+        ingestion: &Ingestion<'_>,
+        dir: &Path,
+        files: Vec<&'static str>,
+    ) -> (Rc<Cell<usize>>, compio::runtime::JoinHandle<()>) {
+        let forgets = Rc::new(Cell::new(0));
+        let discover = Reoffer {
+            dir: dir.to_owned(),
+            files,
+            forgotten: false,
+            forgets: Rc::clone(&forgets),
+        };
+        let discovery =
+            compio::runtime::spawn(Rc::clone(&ingestion.offers).discover(Box::new(discover)));
+        (forgets, discovery)
+    }
+
+    /// Offers what discovery found, once it found something.
+    async fn take_offers(ingestion: &mut Ingestion<'_>) {
+        let offers = Rc::clone(&ingestion.offers);
+        loop {
+            let ready = offers.ready.listen();
+            if offers.any() {
+                break;
+            }
+            ready.await;
+        }
+        ingestion.offer(offers.take());
+    }
+
+    #[compio::test]
+    async fn a_resting_streams_lines_a_restarted_server_lost_go_again_once_discovery_offers_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("s.jsonl");
+        fs::write(&path, "a\n").unwrap();
+        let mut upload = MemoryUpload::new(limits());
+        for _ in 0..3 {
+            upload.fault(Fault::Pass);
+        }
+        upload.fault(Fault::Restart(1));
+        let clock = Stepped::new();
+        let mut ingestion = Ingestion::new(&mut upload, &clock);
+        let (forgets, discovery) = reoffering(&ingestion, dir.path(), vec!["s.jsonl", "t.jsonl"]);
+        ingestion.offer(lines(dir.path(), "s.jsonl"));
+        ingestion.settle().await.unwrap();
+        append(&path, "b\n");
+        ingestion.offer(lines(dir.path(), "s.jsonl"));
+        ingestion.settle().await.unwrap();
+        fs::write(dir.path().join("t.jsonl"), "x\n").unwrap();
+        ingestion.offer(lines(dir.path(), "t.jsonl"));
+        ingestion.settle().await.unwrap();
+        assert!(ingestion.streams.is_empty(), "every stream is forgotten");
+        compio::time::timeout(Duration::from_secs(10), take_offers(&mut ingestion))
+            .await
+            .expect("discovery offers every file again");
+        ingestion.settle().await.unwrap();
+        drop(ingestion);
+        drop(discovery);
+        assert_eq!(forgets.get(), 1);
+        let mut stored = stored(&upload);
+        stored.sort();
+        assert_eq!(
+            stored,
+            [line(0, 0, "a\n"), line(0, 0, "x\n"), line(0, 1, "b\n")]
+        );
+        assert_eq!(upload.duplicates, 0);
+    }
+
+    #[compio::test]
+    async fn a_reconnect_with_the_same_start_nonce_reads_again_only_the_heads_in_flight() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(dir.path().join("s.jsonl"), "a\n").unwrap();
+        fs::write(dir.path().join("t.jsonl"), "x\n").unwrap();
+        let mut upload = MemoryUpload::new(limits());
+        for fault in [Fault::Pass, Fault::Pass, Fault::Pass, Fault::Drop] {
+            upload.fault(fault);
+        }
+        let clock = Stepped::new();
+        let mut ingestion = Ingestion::new(&mut upload, &clock);
+        ingestion.offer(vec![
+            changed(dir.path(), "s.jsonl", FileKind::Lines),
+            changed(dir.path(), "t.jsonl", FileKind::Lines),
+        ]);
+        ingestion.settle().await.unwrap();
+        assert!(!ingestion.offers.forgetting.get());
+        assert_eq!(ingestion.streams.len(), 2);
+        drop(ingestion);
+        assert_eq!(upload.heads, 3, "s once, t again after the drop");
+        assert_eq!(texts(&upload), ["a\n", "x\n"]);
+    }
+
+    #[compio::test]
+    async fn the_first_reply_after_the_collectors_start_only_records_its_start_nonce() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(dir.path().join("s.jsonl"), "a\n").unwrap();
+        let mut upload = MemoryUpload::new(limits());
+        upload.fault(Fault::Restart(0));
+        upload.head(b"claude/s.jsonl").unwrap();
+        upload.reconnect().await;
+        for fault in [Fault::Pass, Fault::Drop] {
+            upload.fault(fault);
+        }
+        let clock = Stepped::new();
+        let mut ingestion = Ingestion::new(&mut upload, &clock);
+        ingestion.offer(lines(dir.path(), "s.jsonl"));
+        ingestion.settle().await.unwrap();
+        assert!(!ingestion.offers.forgetting.get());
+        assert_eq!(ingestion.streams.len(), 1);
         drop(ingestion);
         assert_eq!(texts(&upload), ["a\n"]);
     }

@@ -10,12 +10,19 @@ use taipe_core::log::{
     Append, AppendError, Appended, Head, IdentityId, LogWrite, MemoryLog, StreamId, TopicId,
     Unredacted,
 };
+use taipe_wire::noise::StartNonce;
 
 use crate::{Answer, Limits, Upload, UploadError, Waiting};
 
 pub struct MemoryUpload {
     log: MemoryLog,
+    /// Every append committed, in order, with the time it was stored at, so
+    /// that a restart can lose the newest of them.
+    committed: Vec<(StreamId, Append, Timestamp)>,
     limits: Limits,
+    /// How many times the destination restarted, which its start nonce
+    /// tells.
+    restarts: u64,
     answers: VecDeque<Answer>,
     faults: VecDeque<Fault>,
     connection: Connection,
@@ -33,6 +40,8 @@ pub struct MemoryUpload {
     pub dropped: usize,
     /// Appends answered as duplicates.
     pub duplicates: usize,
+    /// Head requests taken.
+    pub heads: usize,
     /// Requests made past their connection's [`Upload::last_start`].
     pub past_last_start: usize,
     /// Whether finishing finds the connection fenced.
@@ -56,6 +65,10 @@ pub enum Fault {
     Vanish,
     /// Carries the request out, and answers neither it nor any after it.
     Hang,
+    /// Restarts the destination before it carries the request out, as a
+    /// power loss does: it loses its newest commits, as many as named, and
+    /// the next connection's reply carries another start nonce.
+    Restart(usize),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -73,7 +86,9 @@ impl MemoryUpload {
     pub fn new(limits: Limits) -> Self {
         Self {
             log: MemoryLog::new(Self::TOPIC),
+            committed: Vec::new(),
             limits,
+            restarts: 0,
             answers: VecDeque::new(),
             faults: VecDeque::new(),
             connection: Connection::Up,
@@ -85,6 +100,7 @@ impl MemoryUpload {
             finished: 0,
             dropped: 0,
             duplicates: 0,
+            heads: 0,
             past_last_start: 0,
             fenced: false,
             vanish_on_finish: false,
@@ -126,6 +142,20 @@ impl MemoryUpload {
         }
     }
 
+    /// Loses the newest `losing` commits, as a log rolled back to an earlier
+    /// commit holds the ones before it, and counts a restart.
+    fn restart(&mut self, losing: usize) {
+        self.committed
+            .truncate(self.committed.len().saturating_sub(losing));
+        self.log = MemoryLog::new(Self::TOPIC);
+        for (stream, append, at) in &self.committed {
+            self.log
+                .append(stream, append.clone(), &Unredacted, *at)
+                .expect("a commit is committed again in its order");
+        }
+        self.restarts += 1;
+    }
+
     fn ended(&self) -> bool {
         matches!(self.connection, Connection::Ended | Connection::Vanished)
     }
@@ -145,6 +175,11 @@ impl MemoryUpload {
             Connection::Hung => Fault::Hang,
             _ => self.faults.pop_front().unwrap_or(Fault::Pass),
         };
+        if let Fault::Restart(losing) = fault {
+            self.restart(losing);
+            self.connection = Connection::Ended;
+            return Ok(());
+        }
         let answer = match fault {
             Fault::Busy(retry_after) => Answer::Busy { retry_after },
             _ => carry_out(&mut self.log)?,
@@ -157,6 +192,7 @@ impl MemoryUpload {
             Fault::Drop => self.connection = Connection::Ended,
             Fault::Vanish => self.connection = Connection::Vanished,
             Fault::Hang => self.connection = Connection::Hung,
+            Fault::Restart(_) => unreachable!("a restart carries nothing out"),
         }
         Ok(())
     }
@@ -165,6 +201,10 @@ impl MemoryUpload {
 impl Upload for MemoryUpload {
     fn limits(&self) -> Limits {
         self.limits
+    }
+
+    fn start_nonce(&self) -> StartNonce {
+        StartNonce(self.restarts.to_be_bytes())
     }
 
     fn last_start(&self) -> Instant {
@@ -178,6 +218,7 @@ impl Upload for MemoryUpload {
 
     fn head(&mut self, stream: &[u8]) -> Result<(), UploadError> {
         let stream = Self::stream(stream);
+        self.heads += 1;
         self.request(|log| {
             Ok(Answer::Head(
                 log.head(&stream).map_err(|_| UploadError::Unavailable)?,
@@ -187,13 +228,22 @@ impl Upload for MemoryUpload {
 
     fn append(&mut self, stream: &[u8], append: &Append) -> Result<(), UploadError> {
         let stream = Self::stream(stream);
-        let append = append.clone();
         let at = Timestamp(SystemClock.wall().as_millisecond());
-        self.request(|log| match log.append(&stream, append, &Unredacted, at) {
-            Ok((appended, _)) => Ok(Answer::Appended(appended)),
-            Err(AppendError::Corrupt(_)) => Ok(Answer::Corrupt),
-            Err(_) => Err(UploadError::Unavailable),
-        })
+        let mut committed = false;
+        self.request(
+            |log| match log.append(&stream, append.clone(), &Unredacted, at) {
+                Ok((appended, _)) => {
+                    committed = matches!(appended, Appended::Committed(_));
+                    Ok(Answer::Appended(appended))
+                }
+                Err(AppendError::Corrupt(_)) => Ok(Answer::Corrupt),
+                Err(_) => Err(UploadError::Unavailable),
+            },
+        )?;
+        if committed {
+            self.committed.push((stream, append.clone(), at));
+        }
+        Ok(())
     }
 
     fn answer(&mut self) -> Waiting<'_, Result<Answer, UploadError>> {
@@ -305,5 +355,27 @@ mod tests {
             upload.answer().await.unwrap(),
             Answer::Head(Some(_))
         ));
+    }
+
+    #[compio::test]
+    async fn a_memory_upload_restarting_loses_its_newest_commits_and_draws_another_nonce() {
+        let mut upload = MemoryUpload::new(limits());
+        let stream = b"claude/p/s.jsonl";
+        let first = append(Head::empty(0), "a\n");
+        upload.append(stream, &first).unwrap();
+        let Answer::Appended(Appended::Committed(kept)) = upload.answer().await.unwrap() else {
+            panic!("not committed");
+        };
+        upload.append(stream, &append(kept, "b\n")).unwrap();
+        upload.append(stream, &first).unwrap();
+        upload.answer().await.unwrap();
+        upload.answer().await.unwrap();
+        let before = upload.start_nonce();
+        upload.fault(Fault::Restart(1));
+        upload.head(stream).unwrap();
+        assert!(matches!(upload.answer().await, Err(UploadError::Ended(_))));
+        upload.reconnect().await;
+        assert_ne!(upload.start_nonce(), before);
+        assert_eq!(upload.stored_head(stream), Some(kept));
     }
 }

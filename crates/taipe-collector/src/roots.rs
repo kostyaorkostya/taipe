@@ -238,6 +238,11 @@ impl Discover for Roots {
             }
         })
     }
+
+    fn forget(&mut self) {
+        self.offered.clear();
+        self.to_walk = Self::every_root(self.opened.len());
+    }
 }
 
 struct Watches<'a> {
@@ -396,6 +401,18 @@ mod tests {
             next(&mut roots, WITHIN).await,
             [("claude/p/s.jsonl".to_owned(), FileKind::Lines)]
         );
+    }
+
+    #[compio::test]
+    async fn after_forgetting_a_look_offers_every_file_again_unchanged_or_not() {
+        let tree = tempfile::TempDir::new().unwrap();
+        let dir = tree.path();
+        write(dir, "p/s.jsonl", "a\n");
+        let mut roots = roots(dir, HOUR);
+        let offered = [("claude/p/s.jsonl".to_owned(), FileKind::Lines)];
+        assert_eq!(next(&mut roots, WITHIN).await, offered);
+        roots.forget();
+        assert_eq!(next(&mut roots, WITHIN).await, offered);
     }
 
     #[compio::test]

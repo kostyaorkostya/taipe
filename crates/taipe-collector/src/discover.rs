@@ -17,6 +17,10 @@ pub type Waiting<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 pub trait Discover {
     /// Dropping the future before it is ready loses nothing.
     fn changed(&mut self) -> Waiting<'_, io::Result<Vec<Changed>>>;
+
+    /// Forgets what it offered, so that from the next [`Discover::changed`]
+    /// it offers every file again, as at its start.
+    fn forget(&mut self);
 }
 
 #[derive(Debug)]
@@ -47,4 +51,6 @@ impl Discover for Changes {
             None => Box::pin(std::future::pending()),
         }
     }
+
+    fn forget(&mut self) {}
 }

@@ -11,7 +11,7 @@ use taipe_client::Credential;
 use taipe_core::clock::Clock;
 use taipe_core::log::Append;
 use taipe_wire::ingest::{self, AppendFailure, Event, Failure, IngestClient, Reason, SendError};
-use taipe_wire::noise::{ClientHandshake, HandshakeError, Transport, TransportError};
+use taipe_wire::noise::{ClientHandshake, HandshakeError, StartNonce, Transport, TransportError};
 use taipe_wire::{Backoff, Random};
 use tracing::{info, warn};
 
@@ -22,6 +22,7 @@ pub struct Server {
     live: Option<Live>,
     limits: Limits,
     last_start: Instant,
+    start_nonce: StartNonce,
     /// How long the server may take with the next answer, or with its `End`
     /// once it has begun to send one or the collector finished.
     answer_wait: Duration,
@@ -85,13 +86,14 @@ impl Server {
             random,
             clock,
         };
-        let (live, limits, last_start) = dialer.dial().await;
+        let (live, limits, last_start, start_nonce) = dialer.dial().await;
         let unavailable_until = dialer.clock.now();
         Self {
             dialer,
             live: Some(live),
             limits,
             last_start,
+            start_nonce,
             answer_wait: Self::ANSWER,
             gone: None,
             unavailable: Backoff::new(Self::UNAVAILABLE_FIRST, Self::UNAVAILABLE_MAX),
@@ -198,16 +200,16 @@ impl Dialer {
     const STABLE: Duration = Duration::from_secs(60);
 
     /// Connects, at once and then after each failed attempt's backoff, and
-    /// returns the connection with its limits and the time past which it
-    /// starts no request on it.
-    async fn dial(&mut self) -> (Live, Limits, Instant) {
+    /// returns the connection with its limits, the time past which it starts
+    /// no request on it and the start nonce of its reply.
+    async fn dial(&mut self) -> (Live, Limits, Instant, StartNonce) {
         loop {
             match self.connect_any().await {
-                Ok((live, limits, last_start)) => {
-                    info!(?limits, "connected");
+                Ok(connected) => {
+                    info!(limits = ?connected.1, "connected");
                     self.connected_at = self.clock.now();
                     self.last_read = self.connected_at;
-                    return (live, limits, last_start);
+                    return connected;
                 }
                 Err(error) => warn!(%error, "cannot connect"),
             }
@@ -217,12 +219,12 @@ impl Dialer {
 
     /// Connects again after the connection ended, once [`Self::wait`] has
     /// passed.
-    async fn redial(&mut self) -> (Live, Limits, Instant) {
+    async fn redial(&mut self) -> (Live, Limits, Instant, StartNonce) {
         compio::time::sleep(self.wait()).await;
         self.dial().await
     }
 
-    async fn connect_any(&mut self) -> Result<(Live, Limits, Instant), UploadError> {
+    async fn connect_any(&mut self) -> Result<(Live, Limits, Instant, StartNonce), UploadError> {
         let mut last = UploadError::Ended("no address to connect to".into());
         for index in 0..self.addresses.len() {
             match self.connect_to(self.addresses[index]).await {
@@ -236,7 +238,7 @@ impl Dialer {
     async fn connect_to(
         &mut self,
         address: SocketAddr,
-    ) -> Result<(Live, Limits, Instant), UploadError> {
+    ) -> Result<(Live, Limits, Instant, StartNonce), UploadError> {
         let mut stream = timeout(Self::CONNECT, TcpStream::connect(address))
             .await
             .map_err(|_| UploadError::Ended(format!("connecting to {address} timed out")))??;
@@ -271,7 +273,7 @@ impl Dialer {
                     .into(),
             ));
         };
-        let (transport, announced, keys, lifetime, _) = shaken?;
+        let (transport, announced, keys, lifetime, start_nonce) = shaken?;
         self.handshake_wait = Self::HANDSHAKE_FIRST;
         let last_start = lifetime.last_start(self.clock.now());
         let in_flight = usize::try_from(announced.max_in_flight).unwrap_or(usize::MAX);
@@ -285,7 +287,7 @@ impl Dialer {
             unread: None,
             send_failed: false,
         };
-        Ok((live, limits, last_start))
+        Ok((live, limits, last_start, start_nonce))
     }
 
     /// Starts the backoff over if something was read from the connection
@@ -401,6 +403,10 @@ impl Upload for Server {
         self.last_start
     }
 
+    fn start_nonce(&self) -> StartNonce {
+        self.start_nonce
+    }
+
     fn head(&mut self, stream: &[u8]) -> Result<(), UploadError> {
         self.live()?.0.client.head(stream)?;
         Ok(())
@@ -442,10 +448,11 @@ impl Upload for Server {
     fn reconnect(&mut self) -> Waiting<'_, ()> {
         Box::pin(async move {
             self.live = None;
-            let (live, limits, last_start) = self.dialer.redial().await;
+            let (live, limits, last_start, start_nonce) = self.dialer.redial().await;
             self.live = Some(live);
             self.limits = limits;
             self.last_start = last_start;
+            self.start_nonce = start_nonce;
         })
     }
 
@@ -635,6 +642,17 @@ mod tests {
         limits: &ingest::Limits,
         lifetime: u64,
     ) -> (TcpStream, noise::Answer) {
+        hello_announcing(listener, limits, lifetime, START_NONCE).await
+    }
+
+    /// Answers a hello as [`hello_lasting`] does, with a reply carrying
+    /// `start_nonce`.
+    async fn hello_announcing(
+        listener: &TcpListener,
+        limits: &ingest::Limits,
+        lifetime: u64,
+        start_nonce: StartNonce,
+    ) -> (TcpStream, noise::Answer) {
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut reader = HelloReader::new(&[*server_key().public()]);
         loop {
@@ -651,7 +669,7 @@ mod tests {
                             response: response_key(),
                         },
                         lifetime,
-                        START_NONCE,
+                        start_nonce,
                         &(Arc::new(OsRandom) as Arc<dyn Random + Send + Sync>),
                     )
                     .unwrap()
@@ -795,10 +813,34 @@ mod tests {
         let mut dialer = dialer(address);
         let short = Duration::from_millis(100);
         dialer.backoff = Backoff::new(short, short);
-        let (_, limits, _) = timeout(Duration::from_secs(10), dialer.dial())
+        let (_, limits, ..) = timeout(Duration::from_secs(10), dialer.dial())
             .await
             .expect("the collector connects");
         assert_eq!(limits, Limits::new(LIMITS.line_ceiling, 4).unwrap());
+        serving.await.unwrap();
+    }
+
+    #[compio::test]
+    async fn each_connection_takes_the_start_nonce_its_reply_carries() {
+        let (listener, address) = listener().await;
+        let nonces = [START_NONCE, StartNonce([6; StartNonce::LEN])];
+        let serving = compio::runtime::spawn(async move {
+            for start_nonce in nonces {
+                let (stream, answered) =
+                    hello_announcing(&listener, &LIMITS, LIFETIME, start_nonce).await;
+                let (_, reply) = answered.into_parts(Rc::new(OsRandom));
+                let mut stream = stream;
+                let BufResult(written, _) = stream.write_all(reply).await;
+                written.unwrap();
+            }
+        });
+        let mut dialer = dialer(address);
+        for start_nonce in nonces {
+            let (.., taken) = timeout(Duration::from_secs(10), dialer.dial())
+                .await
+                .expect("the collector connects");
+            assert_eq!(taken, start_nonce);
+        }
         serving.await.unwrap();
     }
 
@@ -953,7 +995,7 @@ mod tests {
         dialer.backoff.next(&*dialer.random);
         dialer.clock = Box::new(At::new(dialer.connected_at + Dialer::STABLE));
         dialer.last_read = dialer.connected_at + Dialer::STABLE * 2;
-        let (live, _, _) = timeout(Duration::from_secs(10), dialer.dial())
+        let (live, ..) = timeout(Duration::from_secs(10), dialer.dial())
             .await
             .expect("the collector connects");
         dialer.random = Arc::new(Failing);
@@ -1472,7 +1514,7 @@ mod tests {
         });
         let mut dialer = dialer(address);
         dialer.handshake_wait = handshake_wait;
-        let connected = dialer.connect_to(address).await.map(|(_, taken, _)| taken);
+        let connected = dialer.connect_to(address).await.map(|(_, taken, ..)| taken);
         serving.await.unwrap();
         (connected, dialer.handshake_wait)
     }

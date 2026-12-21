@@ -91,9 +91,15 @@ async fn finishing_carries_out_what_was_sent_and_takes_no_more(upload: &mut dyn 
     let stream = stream("finish");
     let first = append(Head::empty(0), "a\n");
     upload.append(&stream, &first).unwrap();
+    let start_nonce = upload.start_nonce();
     upload.finish().await.expect("a clean end");
     assert!(upload.head(&stream).is_err(), "a request after finishing");
     upload.reconnect().await;
+    assert_eq!(
+        upload.start_nonce(),
+        start_nonce,
+        "a destination that did not restart keeps its start nonce"
+    );
     upload.head(&stream).unwrap();
     let Answer::Head(Some(head)) = answer(upload).await else {
         panic!("the append sent before finishing was dropped");
