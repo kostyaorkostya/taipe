@@ -481,6 +481,45 @@ fn a_missing_unix_socket_is_a_failure_to_connect() {
     assert!(!error.is_silence());
 }
 
+/// Returns a path in `dir` longer than a Unix socket address holds
+/// (unix(7): `sun_path` is 108 bytes).
+fn too_long(dir: &Path) -> std::path::PathBuf {
+    dir.join("s".repeat(108))
+}
+
+#[test]
+fn a_unix_socket_path_too_long_for_an_address_is_a_failure_to_connect() {
+    let dir = tempfile::tempdir().unwrap();
+    let error = Connection::connect_unix(
+        &too_long(dir.path()),
+        &credential(PublicKey::of(&SERVER).0),
+        SystemClock.now() + ANSWERED,
+        std::sync::Arc::new(taipe_wire::OsRandom),
+        std::rc::Rc::new(taipe_core::clock::SystemClock),
+    )
+    .err()
+    .unwrap();
+    let ConnectError::Connect(cause) = &error else {
+        panic!("{error}");
+    };
+    assert_eq!(
+        cause.raw_os_error(),
+        Some(rustix::io::Errno::NAMETOOLONG.raw_os_error()),
+        "{cause}"
+    );
+}
+
+#[test]
+fn a_connect_without_waiting_to_a_path_too_long_for_an_address_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let error = connect_unix_without_waiting(&too_long(dir.path())).unwrap_err();
+    assert_eq!(
+        error.raw_os_error(),
+        Some(rustix::io::Errno::NAMETOOLONG.raw_os_error()),
+        "{error}"
+    );
+}
+
 #[test]
 fn a_connect_without_waiting_to_a_full_backlog_fails_as_it_would_block() {
     let dir = tempfile::tempdir().unwrap();

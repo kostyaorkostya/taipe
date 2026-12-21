@@ -2753,6 +2753,44 @@ mod tests {
     }
 
     #[compio::test]
+    async fn a_reconnect_to_the_unix_socket_refused_with_eacces_ends_the_collector() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let (listener, address) = listener().await;
+        let serving = compio::runtime::spawn(serve(listener, LIMITS, |_, _| {}));
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("ingest.sock");
+        taipe_client::testing::forward(&path, address);
+        let connecting = Server::connect(
+            Reach::Unix(path.clone()),
+            dialer(address).credential,
+            Arc::new(Seeded(AtomicU64::new(0))),
+            Box::new(Still(Instant::from_nanos(0))),
+        );
+        let mut server = timeout(Duration::from_secs(10), connecting)
+            .await
+            .expect("the collector connects")
+            .expect("the dial is not refused");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        server.dialer.busy = Some(Duration::ZERO);
+        let reconnected = timeout(Duration::from_secs(10), server.reconnect())
+            .await
+            .expect("the reconnect ends");
+        serving.await.unwrap();
+        let Err(error) = reconnected else {
+            panic!("the reconnect is refused");
+        };
+        let UploadError::NotPermitted { path: refused, .. } = &error else {
+            panic!("{error}");
+        };
+        assert_eq!(refused, &path);
+        assert_eq!(RunError::Upload(error).exit(), Exit::Failed);
+    }
+
+    #[compio::test]
     async fn a_unix_socket_missing_or_with_a_full_backlog_is_tried_again() {
         use rustix::net::{AddressFamily, SocketAddrUnix, SocketType, bind, listen, socket};
 

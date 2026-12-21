@@ -977,24 +977,42 @@ mod tests {
         );
     }
 
+    struct Sevens;
+
+    impl Random for Sevens {
+        fn fill(&self, bytes: &mut [u8]) -> Result<(), taipe_wire::RandomError> {
+            bytes.fill(7);
+            Ok(())
+        }
+    }
+
+    fn zero_credential() -> Credential {
+        Credential {
+            private_key: zeroize::Zeroizing::new([0; 32]),
+            server_key: [0; 32],
+        }
+    }
+
     #[test]
     fn a_tcp_dial_draws_from_the_random_it_was_given() {
-        struct Sevens;
-
-        impl Random for Sevens {
-            fn fill(&self, bytes: &mut [u8]) -> Result<(), taipe_wire::RandomError> {
-                bytes.fill(7);
-                Ok(())
-            }
-        }
-
         let dial = TcpDial {
             server: "taipe.example:7443".to_owned(),
             addresses: Vec::new(),
-            credential: Credential {
-                private_key: zeroize::Zeroizing::new([0; 32]),
-                server_key: [0; 32],
-            },
+            credential: zero_credential(),
+            random: Arc::new(Sevens),
+            clock: Rc::new(taipe_core::clock::SystemClock),
+        };
+        let mut bytes = [0; 16];
+        dial.random().fill(&mut bytes).unwrap();
+        assert_eq!(bytes, [7; 16]);
+    }
+
+    #[test]
+    fn a_unix_dial_draws_from_the_random_it_was_given() {
+        let dial = UnixDial {
+            server: "/run/taipe/query.sock".to_owned(),
+            path: PathBuf::from("/run/taipe/query.sock"),
+            credential: zero_credential(),
             random: Arc::new(Sevens),
             clock: Rc::new(taipe_core::clock::SystemClock),
         };
