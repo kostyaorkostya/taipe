@@ -42,6 +42,10 @@ fn main() -> ExitCode {
         }
     };
     if let Command::Keygen(keygen) = &parsed.command {
+        if parsed.config.is_some() || parsed.topic.is_some() {
+            eprintln!("{}", Command::KEYGEN_TAKES_NEITHER);
+            return ExitCode::from(2);
+        }
         return match keygen.run(&OsRandom, &mut io::stdout().lock(), &mut io::stderr()) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {

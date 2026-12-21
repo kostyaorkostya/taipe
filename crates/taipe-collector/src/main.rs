@@ -45,8 +45,15 @@ impl Args {
 fn main() -> ExitCode {
     match Args::parse() {
         Ok(Args {
+            config: Some(_),
+            keygen: Some(_),
+        }) => {
+            eprintln!("keygen reads no configuration, and takes no --config");
+            Exit::Refused.into()
+        }
+        Ok(Args {
+            config: None,
             keygen: Some(keygen),
-            ..
         }) => match keygen.run(&OsRandom, &mut io::stdout().lock(), &mut io::stderr()) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
@@ -56,9 +63,12 @@ fn main() -> ExitCode {
         },
         Ok(Args {
             config: Some(config),
-            ..
+            keygen: None,
         }) => taipe_collector::run(&config),
-        Ok(Args { .. }) => {
+        Ok(Args {
+            config: None,
+            keygen: None,
+        }) => {
             eprintln!("--config is required unless keygen is given");
             Exit::Refused.into()
         }

@@ -768,7 +768,9 @@ are the same:
 - `keygen --server-key <hex>` takes the server's public key, as each front
   reports it and `taipe-server public-key` prints it. It reads no
   configuration, connects to nothing and does not narrow itself; the
-  client narrows itself as before when it runs.
+  client narrows itself as before when it runs. A command line that gives
+  `taipe keygen` a `--config` or a `--topic`, or `taipe-collector keygen`
+  a `--config`, is refused.
 - With `-o <file>` (`--output`) it writes the credential to a new file of
   mode 0600, less the umask, and syncs it and its directory. It refuses a
   file that exists, leaving it as it is. It then prints the public key on

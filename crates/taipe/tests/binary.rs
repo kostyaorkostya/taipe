@@ -306,6 +306,31 @@ fn a_credential_keygen_wrote_beside_the_configuration_connects_and_is_not_overwr
 }
 
 #[test]
+fn keygen_given_a_configuration_or_a_topic_is_a_usage_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let server_key = hex::encode(PublicKey::of(&SERVER).0);
+    for before in [["--config", "query.toml"], ["--topic", TOPIC]] {
+        let mut command = Command::new(BIN);
+        command.env_clear().current_dir(dir.path());
+        if let Some(profile) = env::var_os(PROFILE_VAR) {
+            command.env(PROFILE_VAR, profile);
+        }
+        let output = command
+            .args(before)
+            .args(["keygen", "--server-key", &server_key, "-o", "cli.json"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{before:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            format!("{}\n", taipe::args::Command::KEYGEN_TAKES_NEITHER)
+        );
+        assert!(!dir.path().join("cli.json").exists(), "{before:?}");
+    }
+}
+
+#[test]
 fn a_credential_keygen_printed_connects_when_the_configuration_holds_it() {
     let xdg = tempfile::tempdir().unwrap();
     let made = keygen(xdg.path(), &[]);

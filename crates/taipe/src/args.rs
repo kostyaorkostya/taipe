@@ -372,6 +372,11 @@ impl Listing {
 pub struct Usage(pub String);
 
 impl Command {
+    /// What a command line that gives `keygen` a `--config` or a `--topic`
+    /// is told.
+    pub const KEYGEN_TAKES_NEITHER: &str =
+        "keygen reads no configuration, and takes neither --config nor --topic";
+
     /// Returns the request the command makes, its times resolved against
     /// `now`. The commands a refusal names run the CLI as `invocation` says.
     ///

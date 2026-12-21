@@ -141,6 +141,31 @@ fn keygen_prints_a_credential_and_its_public_key_apart_reading_no_configuration(
 }
 
 #[test]
+fn keygen_given_a_configuration_is_refused_and_writes_nothing() {
+    let dir = TempDir::new().unwrap();
+    let output = Command::new(BIN)
+        .current_dir(dir.path())
+        .args([
+            "--config",
+            "collector.toml",
+            "keygen",
+            "--server-key",
+            KEY,
+            "-o",
+            "collector.json",
+        ])
+        .output()
+        .unwrap();
+    assert_exit(output.status, Exit::Refused);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "keygen reads no configuration, and takes no --config\n"
+    );
+    assert!(!dir.path().join("collector.json").exists());
+}
+
+#[test]
 fn a_collector_holding_its_credential_inline_sends_its_hello() {
     let dir = TempDir::new().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
