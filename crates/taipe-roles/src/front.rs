@@ -2904,6 +2904,8 @@ mod tests {
                 INCARNATION,
                 MAX_FRAME,
                 &taipe_core::clock::SystemClock,
+                &(),
+                Duration::MAX,
             )
         });
         let stream = compio::net::UnixStream::from_std(ours).unwrap();

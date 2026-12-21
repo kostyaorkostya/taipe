@@ -1,5 +1,5 @@
-use std::io::{Read, Write};
 use std::sync::Arc;
+use std::time::Duration;
 use taipe_core::clock::{Clock, Instant};
 
 use taipe_core::index::{Checkpoint, EntryResolution, RefPrefix};
@@ -8,7 +8,7 @@ use taipe_core::search::{
     self, Ambiguous, Counts, CursorSeal, Input, Interrupt, MAX_READ_AROUND, MAX_READ_PAST, Page,
     Readers, Shown,
 };
-use taipe_ipc::{Cancels, IncarnationId, serve};
+use taipe_ipc::{Cancels, IncarnationId, Stream, serve_ticking};
 use taipe_metrics::MetricsWrite;
 use taipe_metrics::table::{self, QueryMethod};
 use taipe_wire::auth::{Authenticated, ConnectionId, Method, WorkerKeys};
@@ -22,6 +22,7 @@ use super::{
     dispatch,
 };
 use crate::Unchecked;
+use crate::heartbeat::{Beating, Heartbeat};
 
 /// Searches and reads every topic in `readers`, one request at a time,
 /// sealing and opening cursors with `seal`, telling a search's deadline
@@ -50,27 +51,36 @@ impl<'a> Worker<'a> {
 
     /// Answers the query front's requests on `stream` until it closes, as
     /// [`Self::serving`] with `keys` does, stopping those the
-    /// front marks in `cancels`.
+    /// front marks in `cancels`. It beats `heartbeat` at least `every` while
+    /// it waits, and serves from its first tick: its readers open each
+    /// topic's databases for a request.
     ///
     /// # Errors
     ///
-    /// Returns what [`serve`] returns.
+    /// Returns what [`serve_ticking`] returns.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each is a part its lane hands the worker"
+    )]
     pub fn serve(
         &mut self,
-        stream: &mut (impl Read + Write),
+        stream: &mut dyn Stream,
         cancels: Option<&Cancels>,
         keys: &WorkerKeys,
         incarnation: IncarnationId,
         max_frame: usize,
+        heartbeat: &dyn Heartbeat,
+        every: Duration,
     ) -> Result<(), taipe_ipc::Error> {
         let clock = Arc::clone(&self.clock);
         let mut serving = self.serving(keys);
-        serve::<Queries>(
+        serve_ticking::<Queries>(
             stream,
             cancels,
             incarnation,
             max_frame,
             &*clock,
+            &mut Beating::serving(heartbeat, every),
             |request, reply| dispatch(&mut serving, request, reply, &clock),
         )
     }

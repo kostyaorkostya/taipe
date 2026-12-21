@@ -85,6 +85,8 @@ pub async fn key_holder<L: Limits + Send + 'static>(
             incarnation,
             max_frame,
             &taipe_core::clock::SystemClock,
+            &(),
+            std::time::Duration::MAX,
         )
         .unwrap();
     });

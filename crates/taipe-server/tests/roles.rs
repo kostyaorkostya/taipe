@@ -848,6 +848,8 @@ async fn query_searches_and_shows_from_sqlite() {
             MAX_FRAME,
             &shared_clock(),
             &unread_metrics(),
+            std::sync::Arc::new(()),
+            std::time::Duration::MAX,
         )
     });
     let mut clients = Vec::new();
@@ -1620,6 +1622,8 @@ async fn an_acl_server_answers_from_the_control_database_as_it_changes() {
             INCARNATION,
             MAX_FRAME,
             &taipe_core::clock::SystemClock,
+            &(),
+            std::time::Duration::MAX,
         )
     });
     let (client, driver) =
@@ -1709,6 +1713,23 @@ async fn an_acl_server_answers_from_the_control_database_as_it_changes() {
 /// Returns how the tests' ACL servers on the control database under `data`
 /// serve `listener`, admitting a hello of an identity that holds one of
 /// `capabilities`.
+/// Runs an ACL server under `config` on `stream`, with the test keys and
+/// no heartbeat.
+fn acl_on(config: AclConfig, stream: &mut net::UnixStream) -> Result<(), taipe_ipc::Error> {
+    taipe_server::acl(
+        config,
+        ticket_key(),
+        voucher_key(),
+        server_public(),
+        stream,
+        INCARNATION,
+        MAX_FRAME,
+        &taipe_core::clock::SystemClock,
+        &(),
+        Duration::MAX,
+    )
+}
+
 fn acl_config(data: &Path, listener: auth::Listener, capabilities: Vec<Capability>) -> AclConfig {
     AclConfig {
         data: data.to_owned(),
@@ -1774,6 +1795,8 @@ fn key_holder<L: Limits + Send + 'static>(
             INCARNATION,
             MAX_FRAME,
             &taipe_core::clock::SystemClock,
+            &(),
+            std::time::Duration::MAX,
         )
     });
     (ours, served)
@@ -1903,6 +1926,8 @@ async fn a_collector_appends_through_the_assembled_ingest_server() {
             INCARNATION,
             MAX_FRAME,
             &taipe_core::clock::SystemClock,
+            &(),
+            std::time::Duration::MAX,
         )
     });
     let (key_holder_ours, key_holder) = key_holder(front::Config::default().limits());
@@ -2081,6 +2106,8 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
             MAX_FRAME,
             &shared_clock(),
             &unread_metrics(),
+            std::sync::Arc::new(()),
+            std::time::Duration::MAX,
         )
     });
     let (acl_ours, mut acl_theirs) = net::UnixStream::pair().unwrap();
@@ -2099,6 +2126,8 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
             INCARNATION,
             MAX_FRAME,
             &taipe_core::clock::SystemClock,
+            &(),
+            std::time::Duration::MAX,
         )
     });
     let (key_holder_ours, key_holder) = key_holder(query::front::Config::default().limits());
@@ -2231,18 +2260,7 @@ async fn front_beside(
     register(data.path(), TOPIC);
     let (acl_ours, mut acl_theirs) = net::UnixStream::pair().unwrap();
     let acl_config = acl_config(data.path(), auth::Listener::Ingest, vec![Capability::Write]);
-    let acl_server = thread::spawn(move || {
-        taipe_server::acl(
-            acl_config,
-            ticket_key(),
-            voucher_key(),
-            server_public(),
-            &mut acl_theirs,
-            INCARNATION,
-            MAX_FRAME,
-            &taipe_core::clock::SystemClock,
-        )
-    });
+    let acl_server = thread::spawn(move || acl_on(acl_config, &mut acl_theirs));
     let acl = UnixStream::from_std(acl_ours).unwrap();
     let key_holder = UnixStream::from_std(key_holder).unwrap();
     let keys = vec![server_public()];
@@ -2292,6 +2310,8 @@ async fn front_beside(
                 MAX_FRAME,
                 &shared_clock(),
                 &unread_metrics(),
+                std::sync::Arc::new(()),
+                std::time::Duration::MAX,
             )
         });
         let channels = QueryFrontChannels {

@@ -38,7 +38,7 @@ use zeroize::Zeroizing;
 
 use crate::control::Control;
 use crate::temp::TempDirs;
-use crate::watchdog::{Page, Watched};
+use crate::watchdog::{Beats, Page, Watched};
 use crate::{FrontError, IngestFrontChannels, Process, QueryFrontChannels, RunError, ServerConfig};
 
 /// Names the starter's pid, which a process checks is its parent's.
@@ -254,6 +254,7 @@ impl Child {
                 let mut key = Zeroizing::new([0; CursorKey::LEN]);
                 OsRandom.fill(&mut *key)?;
                 let seal = WorkerSeal::new(CursorKey::new(key), Box::new(OsRandom));
+                let every = self.config.starter.beat_every();
                 crate::query(
                     &self.config.into_query_worker(),
                     lanes,
@@ -263,6 +264,8 @@ impl Child {
                     ServerConfig::CHANNEL_FRAME,
                     &(Arc::new(SystemClock) as Arc<dyn Clock + Send + Sync>),
                     &(Arc::new(self.metrics) as Arc<dyn MetricsWrite + Send + Sync>),
+                    Arc::new(Beats(self.heartbeat)),
+                    every,
                 )?;
                 Ok(())
             }
@@ -413,6 +416,7 @@ impl Child {
             .and_then(|hex| <[u8; KEY_LEN]>::from_hex(hex).ok())
             .ok_or(ChildError::Environment(SERVER_KEY_VAR))?;
         let mut front = self.fds.take_stream(fds::FRONT)?;
+        let every = self.config.starter.beat_every();
         let config = if self.process == Process::IngestAcl {
             self.config.into_ingest_acl()
         } else {
@@ -427,6 +431,8 @@ impl Child {
             self.incarnation,
             ServerConfig::CHANNEL_FRAME,
             &SystemClock,
+            &Beats(self.heartbeat),
+            every,
         )?;
         Ok(())
     }
@@ -437,6 +443,8 @@ impl Child {
         let root = ConnectionKeyRoot::new(self.take_group_key(fds::CONNECTION_KEY_ROOT)?);
         let mut front = self.fds.take_stream(fds::FRONT)?;
         let incarnation = self.incarnation;
+        let every = self.config.starter.beat_every();
+        let heartbeat = Beats(self.heartbeat);
         if self.process == Process::IngestKeyHolder {
             let config = self.config.into_ingest_key_holder();
             let server = key_holder::Server::new(
@@ -452,6 +460,8 @@ impl Child {
                 incarnation,
                 ServerConfig::CHANNEL_FRAME,
                 &SystemClock,
+                &heartbeat,
+                every,
             )?;
         } else {
             let config = self.config.into_query_key_holder();
@@ -468,6 +478,8 @@ impl Child {
                 incarnation,
                 ServerConfig::CHANNEL_FRAME,
                 &SystemClock,
+                &heartbeat,
+                every,
             )?;
         }
         Ok(())

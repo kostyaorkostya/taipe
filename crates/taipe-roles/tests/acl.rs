@@ -29,6 +29,7 @@ use taipe_wire::noise::Hello;
 use taipe_wire::query::{self as wire, QueryServer};
 use zeroize::Zeroizing;
 
+mod counted;
 pub mod keys;
 mod reported;
 
@@ -2505,4 +2506,54 @@ fn a_list_on_the_ingest_listener_is_refused_as_another_listeners_and_its_id_cons
         Err(Unvouched::Refused)
     );
     assert!(authorize(&mut server, &request(connection, Method::Append, 2)).is_ok());
+}
+
+/// A registry that fails to be read while `failing` holds.
+struct Unready<'a> {
+    registry: &'a mut dyn RegistryRead,
+    failing: &'a std::sync::atomic::AtomicBool,
+}
+
+impl RegistryRead for Unready<'_> {
+    fn refresh(&mut self) -> Result<Option<taipe_core::registry::Registry>, StorageError> {
+        if self.failing.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(StorageError::new("unreadable"));
+        }
+        self.registry.refresh()
+    }
+}
+
+#[test]
+fn an_acl_server_beats_while_it_waits_and_serves_once_it_read_the_registry() {
+    let registry = registry();
+    let mut reader = registry.reader();
+    let failing = std::sync::atomic::AtomicBool::new(true);
+    let mut unready = Unready {
+        registry: &mut reader,
+        failing: &failing,
+    };
+    let (heartbeat, telling) = counted::Counted::new();
+    let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    let telling = std::thread::scope(|scope| {
+        let watching = scope.spawn(|| {
+            assert_eq!(telling.take(3), [counted::Told::Beat; 3]);
+            failing.store(false, std::sync::atomic::Ordering::Relaxed);
+            let mut beats = 0;
+            while telling.next() == counted::Told::Beat {
+                beats += 1;
+                assert!(beats < 1_000_000, "no serving once the registry reads");
+            }
+            drop(ours);
+            telling
+        });
+        let _ = server(&mut unready, ingest()).serve(
+            &mut theirs,
+            INCARNATION,
+            1 << 16,
+            &heartbeat,
+            Duration::ZERO,
+        );
+        watching.join().unwrap()
+    });
+    assert!(!telling.rest().contains(&counted::Told::Serving));
 }

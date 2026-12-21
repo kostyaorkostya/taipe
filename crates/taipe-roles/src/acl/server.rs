@@ -1,5 +1,5 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::io::{Read, Write};
+
 use std::num::NonZeroUsize;
 use std::time::Duration;
 use taipe_core::clock::{Clock, Instant};
@@ -7,7 +7,7 @@ use taipe_core::clock::{Clock, Instant};
 use serde::Deserialize;
 use taipe_core::log::IdentityId;
 use taipe_core::registry::{Access, Capability, Denied, Registry, RegistryRead};
-use taipe_ipc::{IncarnationId, serve};
+use taipe_ipc::{Handler, IncarnationId, Reply, Sent, Share, Stream, Tick};
 use taipe_wire::auth::{
     Authorized, ConnectionId, DenialVoucher, ListVoucher, Listener, Method, Ticket, TicketKey,
     Unopened, Voucher, VoucherKey,
@@ -16,9 +16,11 @@ use taipe_wire::noise::{HASH_LEN, Hello, KEY_LEN};
 use taipe_wire::query::ListArgs;
 use tracing::{debug, error, info};
 
+use crate::heartbeat::{Beating, Heartbeat};
+
 use super::{
-    Acl, Admit, Admitted, Authorize, AuthorizeList, Closed, Refused, Service, Unauthorized,
-    dispatch,
+    Acl, Admit, Admitted, Authorize, AuthorizeList, Closed, Refused, Request, Service,
+    Unauthorized, dispatch,
 };
 
 #[derive(Debug, Deserialize)]
@@ -366,26 +368,33 @@ impl<'a> Server<'a> {
         }
     }
 
-    /// Answers the front's requests on `stream` until it closes.
+    /// Answers the front's requests on `stream` until it closes, beating
+    /// `heartbeat` at least `every` while it waits. It serves once it has
+    /// read the registry, which it tries again at each tick until it can.
     ///
     /// # Errors
     ///
-    /// Returns what [`serve`] returns.
+    /// Returns what [`taipe_ipc::serve`] returns, and the error of a poll.
     pub fn serve(
         &mut self,
-        stream: &mut (impl Read + Write),
+        stream: &mut dyn Stream,
         incarnation: IncarnationId,
         max_frame: usize,
+        heartbeat: &dyn Heartbeat,
+        every: Duration,
     ) -> Result<(), taipe_ipc::Error> {
         let clock = self.clock;
-        serve::<Acl>(
-            stream,
-            None,
-            incarnation,
-            max_frame,
-            clock,
-            |request, reply| dispatch(self, request, reply),
-        )
+        let mut serving = Serving {
+            server: self,
+            beating: Beating::new(heartbeat, every),
+            read: false,
+        };
+        let mut channels = taipe_ipc::Server::new(clock);
+        channels.channel::<Acl>(stream, incarnation, Share::WHOLE, None, max_frame)?;
+        channels
+            .serve(&mut serving)
+            .map(|_| ())
+            .map_err(|failed| *failed.error)
     }
 
     /// Answers `admit` as [`Service::admit`] does, with `now` as the server's
@@ -659,6 +668,39 @@ impl<'a> Server<'a> {
         } else {
             debug!(method, error = %refused, "request refused");
         }
+    }
+}
+
+/// An ACL server serving its front: its ticks beat, and read the registry
+/// until it has been read once.
+struct Serving<'s, 'a> {
+    server: &'s mut Server<'a>,
+    beating: Beating<'s>,
+    read: bool,
+}
+
+impl Handler<Acl> for Serving<'_, '_> {
+    fn handle<'r>(
+        &mut self,
+        request: Request,
+        reply: Reply<'r, Acl>,
+    ) -> Result<Sent<'r>, taipe_ipc::Error> {
+        dispatch(self.server, request, reply)
+    }
+}
+
+impl Tick for Serving<'_, '_> {
+    fn tick(&mut self, now: Instant) -> Result<(), taipe_ipc::Error> {
+        self.beating.tick(now)?;
+        if !self.read && self.server.refresh().is_ok() {
+            self.read = true;
+            self.beating.serve();
+        }
+        Ok(())
+    }
+
+    fn next_tick(&self, now: Instant) -> Option<Duration> {
+        self.beating.next_tick(now)
     }
 }
 

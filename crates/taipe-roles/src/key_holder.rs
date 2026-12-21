@@ -4,17 +4,18 @@
 //! holder's start nonce, and mints a ticket for each hello it answers, for
 //! the ACL server to admit.
 
-use std::io::{Read, Write};
 use std::sync::Arc;
 use std::time::Duration;
 use taipe_core::clock::{Clock, Instant};
 
 use serde::{Deserialize, Serialize};
-use taipe_ipc::{IncarnationId, Method, Protocol, serve};
+use taipe_ipc::{IncarnationId, Method, Protocol, Stream, serve_ticking};
 use taipe_wire::auth::{ConnectionId, ConnectionKeyRoot, Ticket, TicketKey};
 use taipe_wire::noise::{Answer, Limits, ServerKeys, StartNonce};
 use taipe_wire::{Random, RandomError};
 use tracing::error;
+
+use crate::heartbeat::{Beating, Heartbeat};
 
 /// The channel between a front and its key holder.
 pub struct KeyHolder;
@@ -99,25 +100,29 @@ impl<L: Limits> Server<L> {
         })
     }
 
-    /// Answers the front's requests on `stream` until it closes. Blocks the
-    /// calling thread.
+    /// Answers the front's requests on `stream` until it closes, beating
+    /// `heartbeat` at least `every` while it waits and serving from its
+    /// first tick. Blocks the calling thread.
     ///
     /// # Errors
     ///
-    /// Returns what [`serve`] returns.
+    /// Returns what [`serve_ticking`] returns.
     pub fn serve(
         &self,
-        stream: &mut (impl Read + Write),
+        stream: &mut dyn Stream,
         incarnation: IncarnationId,
         max_frame: usize,
         clock: &dyn Clock,
+        heartbeat: &dyn Heartbeat,
+        every: Duration,
     ) -> Result<(), taipe_ipc::Error> {
-        serve::<KeyHolder>(
+        serve_ticking::<KeyHolder>(
             stream,
             None,
             incarnation,
             max_frame,
             clock,
+            &mut Beating::serving(heartbeat, every),
             |request, reply| match request {
                 Request::Handshake(handshake) => reply.answer(handshake, |handshake| {
                     self.handshake(&handshake, clock.now())

@@ -9,8 +9,10 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use taipe_core::clock::Instant;
 
+use taipe_core::Beat;
 use taipe_core::index::Skips;
 use taipe_core::log::{Lsn, TopicId};
+use taipe_roles::heartbeat::Heartbeat;
 use taipe_roles::indexer::{Suspect, Watchdog};
 use taipe_sys::SharedTable;
 
@@ -89,6 +91,20 @@ impl Page {
     pub fn beats(&self) -> (u64, bool) {
         let word = self.0[BEATS].load(Ordering::Acquire);
         (word >> 1, word & 1 == 1)
+    }
+
+    /// Counts a beat, keeping what the last beat named.
+    pub fn beat_count(&self) {
+        self.0[BEATS].fetch_add(2, Ordering::Release);
+    }
+
+    /// Records that the process serves.
+    pub fn set_serving(&self) {
+        self.0[SERVING].store(1, Ordering::Release);
+    }
+
+    pub fn is_serving(&self) -> bool {
+        self.0[SERVING].load(Ordering::Acquire) != 0
     }
 
     /// Readies the page for the next start of its process: no beats and
@@ -177,6 +193,22 @@ impl Page {
             self.0[at + KIND].load(Ordering::Relaxed),
             self.0[at + VALUE].load(Ordering::Relaxed),
         )
+    }
+}
+
+/// The side of a process but the indexer and the verifier: beats into its
+/// page, naming nothing, and says there that it serves.
+pub struct Beats(pub Page);
+
+impl Beat for Beats {
+    fn beat(&self) {
+        self.0.beat_count();
+    }
+}
+
+impl Heartbeat for Beats {
+    fn serving(&self) {
+        self.0.set_serving();
     }
 }
 
@@ -464,6 +496,13 @@ impl Watch {
         })
     }
 
+    /// Returns whether `process` serves: whether `watched` holds it, as a
+    /// process that runs and that the starter is not killing, and its page
+    /// says it serves.
+    pub fn serving(&self, process: Process, watched: &dyn Fn(Process) -> bool) -> bool {
+        watched(process) && self.page(process).is_some_and(Page::is_serving)
+    }
+
     pub fn indexer(&mut self) -> &mut Supervisor {
         &mut self.indexer
     }
@@ -552,7 +591,7 @@ impl Watch {
 
     /// Returns whether `process` beats its page, and so is timed.
     fn beats(process: Process) -> bool {
-        matches!(process, Process::Indexer)
+        matches!(process, Process::IngestKeyHolder | Process::QueryKeyHolder)
     }
 }
 
@@ -1107,7 +1146,7 @@ mod tests {
         let indexer = Page::map(watch.hand_over(Process::Indexer).unwrap()).unwrap();
         watch.started(Process::Indexer, AT);
         let starter = timeouts(MINUTE / 2, MINUTE);
-        let all = |_: Process| true;
+        let all = |process: Process| process == Process::Indexer;
         assert_eq!(watch.deadline(AT, &all, &starter), Some(AT + MINUTE));
         assert_eq!(watch.stalled(AT + MINUTE / 2, &all, &starter), []);
         indexer.beat(Some((A, Suspect::Entry(Lsn(1)))));
@@ -1125,8 +1164,46 @@ mod tests {
             watch.stalled(seen + MINUTE / 2, &all, &starter),
             [Process::Indexer]
         );
-        let killing = |process: Process| process != Process::Indexer;
+        let killing = |_: Process| false;
         assert_eq!(watch.stalled(seen + MINUTE, &killing, &starter), []);
         assert_eq!(watch.deadline(seen + MINUTE, &killing, &starter), None);
+    }
+
+    #[test]
+    fn the_watch_finds_a_silent_process_hung_at_the_heartbeat_timeout_alone() {
+        let mut watch = watch();
+        let (silent, beating) = (Process::IngestKeyHolder, Process::QueryKeyHolder);
+        let beats = Beats(Page::map(watch.hand_over(beating).unwrap()).unwrap());
+        watch.started(silent, AT);
+        watch.started(beating, AT);
+        let starter = timeouts(MINUTE / 2, MINUTE);
+        let all = |_: Process| true;
+        assert_eq!(watch.stalled(AT + MINUTE / 2, &all, &starter), []);
+        beats.beat();
+        let mut stalled = watch.stalled(AT + MINUTE / 2, &all, &starter);
+        assert_eq!(stalled, []);
+        stalled = watch.stalled(AT + MINUTE, &all, &starter);
+        stalled.retain(|&process| process != Process::Indexer);
+        assert_eq!(stalled, [silent]);
+        let killing = |process: Process| process != silent && process != Process::Indexer;
+        assert_eq!(watch.stalled(AT + MINUTE, &killing, &starter), []);
+        assert_eq!(
+            watch.deadline(AT + MINUTE, &killing, &starter),
+            Some(AT + MINUTE / 2 + MINUTE)
+        );
+    }
+
+    #[test]
+    fn a_process_serves_once_it_says_so_until_its_page_is_handed_over_again() {
+        let watch = watch();
+        let process = Process::QueryKeyHolder;
+        let beats = Beats(Page::map(watch.hand_over(process).unwrap()).unwrap());
+        let all = |_: Process| true;
+        assert!(!watch.serving(process, &all));
+        beats.serving();
+        assert!(watch.serving(process, &all));
+        assert!(!watch.serving(process, &|other| other != process));
+        let _ = watch.hand_over(process);
+        assert!(!watch.serving(process, &all));
     }
 }

@@ -23,7 +23,7 @@ mod temp;
 mod watchdog;
 
 use std::future::Future;
-use std::io::{self, Read, Write};
+use std::io;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -35,10 +35,11 @@ use serde::Deserialize;
 use taipe_core::clock::Clock;
 use taipe_core::log::{Lsn, ReadLimit, StorageError, TopicId};
 use taipe_core::search::CursorSeal;
-use taipe_ipc::{Cancels, Client, IncarnationId, Server, Share};
+use taipe_ipc::{Cancels, Client, IncarnationId, Server, Share, Stream};
 use taipe_metrics::{MetricsWrite, table};
 use taipe_redact::RuleError;
 use taipe_roles::acl::Acl;
+use taipe_roles::heartbeat::{Heartbeat, Lanes};
 use taipe_roles::indexer::Watchdog;
 use taipe_roles::ingest::Ingest;
 use taipe_roles::ingest::backup::Backup;
@@ -336,15 +337,19 @@ pub fn query(
     max_frame: usize,
     clock: &Arc<dyn Clock + Send + Sync>,
     metrics: &Arc<dyn MetricsWrite + Send + Sync>,
+    heartbeat: Arc<dyn Heartbeat + Send + Sync>,
+    every: Duration,
 ) -> Result<(), taipe_ipc::Error> {
+    let lanes = Lanes::of(heartbeat, channels.len());
     thread::scope(|scope| {
         let threads: Vec<_> = channels
             .into_iter()
+            .zip(lanes)
             .enumerate()
-            .map(|(lane, (mut stream, cancels))| {
+            .map(|(at, ((mut stream, cancels), lane))| {
                 let clock = Arc::clone(clock);
                 scope.spawn(move || {
-                    let _span = info_span!("query", lane).entered();
+                    let _span = info_span!("query", lane = at).entered();
                     let mut readers = SqliteReaders::new(&config.data, config.line_ceiling);
                     query::Worker::new(&mut readers, seal, clock, Arc::clone(metrics)).serve(
                         &mut stream,
@@ -352,6 +357,8 @@ pub fn query(
                         keys,
                         incarnation,
                         max_frame,
+                        &lane,
+                        every,
                     )
                 })
             })
@@ -386,10 +393,12 @@ pub fn acl(
     ticket_key: TicketKey,
     voucher_key: VoucherKey,
     primary: [u8; KEY_LEN],
-    stream: &mut (impl Read + Write),
+    stream: &mut dyn Stream,
     incarnation: IncarnationId,
     max_frame: usize,
     clock: &dyn Clock,
+    heartbeat: &dyn Heartbeat,
+    every: Duration,
 ) -> Result<(), taipe_ipc::Error> {
     let _span = info_span!("acl").entered();
     let mut registry = SqliteRegistryReader::new(&config.data);
@@ -414,7 +423,7 @@ pub fn acl(
         clock.wall(),
         clock,
     )
-    .serve(stream, incarnation, max_frame)
+    .serve(stream, incarnation, max_frame, heartbeat, every)
 }
 
 /// The ingest front's channels to its worker, its ACL server and its key

@@ -392,6 +392,8 @@ async fn workers(lanes: usize, searched: &Searched) -> Vec<Client<Queries>> {
                 &support::worker_keys(),
                 INCARNATION,
                 MAX_FRAME,
+                &(),
+                Duration::MAX,
             )
             .unwrap();
         });

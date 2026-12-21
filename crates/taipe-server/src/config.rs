@@ -141,6 +141,13 @@ impl StarterSection {
     /// `taipe_build_info` alike.
     pub const MAX_BUILD_LABEL: usize = 4096;
 
+    /// How often a process beats while it waits for work: a quarter of
+    /// `heartbeat_timeout`, which leaves three quarters for the longest step
+    /// between two beats.
+    pub fn beat_every(&self) -> Duration {
+        self.heartbeat_timeout / 4
+    }
+
     fn default_suspect_timeout() -> Duration {
         Duration::from_secs(30)
     }

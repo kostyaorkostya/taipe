@@ -19,6 +19,7 @@ use taipe_wire::noise::{
 use taipe_wire::{Random, RandomError, ingest, query};
 use zeroize::Zeroizing;
 
+mod counted;
 pub mod keys;
 mod seeded;
 
@@ -292,6 +293,8 @@ fn serve(mut stream: net::UnixStream) -> thread::JoinHandle<Result<(), Error>> {
             INCARNATION,
             MAX_FRAME,
             &taipe_core::clock::SystemClock,
+            &(),
+            std::time::Duration::MAX,
         )
     })
 }
@@ -335,4 +338,31 @@ fn a_key_holder_decodes_no_request_but_a_handshake() {
     .unwrap();
     ours.write_all(&out).unwrap();
     assert!(matches!(served.join().unwrap(), Err(Error::Decode(_))));
+}
+
+#[test]
+fn a_key_holder_serves_from_its_first_tick_and_beats_while_it_waits() {
+    let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+    let (heartbeat, telling) = counted::Counted::new();
+    let serving = thread::spawn(move || {
+        key_holder().serve(
+            &mut theirs,
+            INCARNATION,
+            MAX_FRAME,
+            &SystemClock,
+            &heartbeat,
+            Duration::ZERO,
+        )
+    });
+    assert_eq!(
+        telling.take(3),
+        [
+            counted::Told::Beat,
+            counted::Told::Serving,
+            counted::Told::Beat
+        ]
+    );
+    drop(ours);
+    let _ = serving.join().unwrap();
+    assert!(!telling.rest().contains(&counted::Told::Serving));
 }

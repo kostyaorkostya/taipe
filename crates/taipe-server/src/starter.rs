@@ -942,6 +942,15 @@ impl Starter {
         )
     }
 
+    /// Returns whether `process` serves: whether it runs, the starter is not
+    /// killing it, and its page says it serves.
+    #[expect(dead_code, reason = "nothing reports whether a process serves")]
+    fn serving(&self, process: Process) -> bool {
+        let groups = &self.groups;
+        self.watch
+            .serving(process, &|process| Self::watched(groups, process).is_some())
+    }
+
     /// Kills each process that runs, is not being killed and counts as hung
     /// at `now`. Its exit is then reaped as any exit.
     fn kill_stalled(&mut self, now: Instant) {

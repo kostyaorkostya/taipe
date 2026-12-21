@@ -72,6 +72,63 @@ pub fn serve<P: Protocol>(
     }
 }
 
+/// Answers `P`'s requests on `stream` as [`serve`] does, and runs `tick`'s
+/// [`Tick::tick`] after each request and whenever its
+/// [`Tick::next_tick`] comes due with no request to run, as a [`Server`]
+/// does.
+///
+/// # Errors
+///
+/// Returns what [`serve`] returns, and the error of a tick or a poll.
+pub fn serve_ticking<P: Protocol>(
+    stream: &mut dyn Stream,
+    cancels: Option<&Cancels>,
+    incarnation: IncarnationId,
+    max_frame: usize,
+    clock: &dyn Clock,
+    tick: &mut dyn Tick,
+    handle: impl FnMut(P::Request, Reply<'_, P>) -> Result<Sent<'_>, Error>,
+) -> Result<(), Error> {
+    let mut ticking = Ticking {
+        handler: Closure(handle),
+        tick,
+    };
+    let mut server = Server::new(clock);
+    server.channel::<P>(
+        stream,
+        incarnation,
+        Share::WHOLE,
+        cancels.cloned(),
+        max_frame,
+    )?;
+    server
+        .serve(&mut ticking)
+        .map(|_| ())
+        .map_err(|failed| *failed.error)
+}
+
+/// A handler with the ticks [`serve_ticking`] runs between its requests.
+struct Ticking<'t, H> {
+    handler: H,
+    tick: &'t mut dyn Tick,
+}
+
+impl<P: Protocol, H: Handler<P>> Handler<P> for Ticking<'_, H> {
+    fn handle<'a>(&mut self, request: P::Request, reply: Reply<'a, P>) -> Result<Sent<'a>, Error> {
+        self.handler.handle(request, reply)
+    }
+}
+
+impl<H> Tick for Ticking<'_, H> {
+    fn tick(&mut self, now: Instant) -> Result<(), Error> {
+        self.tick.tick(now)
+    }
+
+    fn next_tick(&self, now: Instant) -> Option<Duration> {
+        self.tick.next_tick(now)
+    }
+}
+
 /// Answers the requests of protocol `P` on the channels bound to it.
 pub trait Handler<P: Protocol> {
     /// Answers `request` through `reply`, as [`serve`]'s `handle` does.

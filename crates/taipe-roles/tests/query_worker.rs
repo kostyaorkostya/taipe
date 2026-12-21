@@ -48,6 +48,7 @@ use taipe_wire::query::{
 use taipe_wire::{Random, RandomError};
 use zeroize::Zeroizing;
 
+mod counted;
 pub mod keys;
 mod reported;
 
@@ -1794,7 +1795,15 @@ async fn search_and_show_answer_over_the_channel() {
             std::sync::Arc::new(taipe_core::clock::SystemClock),
             std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
         )
-        .serve(&mut theirs, None, &KEYS, INCARNATION, MAX_FRAME)
+        .serve(
+            &mut theirs,
+            None,
+            &KEYS,
+            INCARNATION,
+            MAX_FRAME,
+            &(),
+            Duration::MAX,
+        )
     });
     let (client, driver) =
         Client::<Queries>::connect(UnixStream::from_std(ours).unwrap(), INCARNATION, MAX_FRAME)
@@ -1854,7 +1863,15 @@ async fn a_search_past_its_deadline_is_unanswered_and_the_next_answered() {
                 std::sync::Arc::new(taipe_core::clock::SystemClock),
                 std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
             )
-            .serve(&mut theirs, Some(&cancels), &KEYS, INCARNATION, MAX_FRAME)
+            .serve(
+                &mut theirs,
+                Some(&cancels),
+                &KEYS,
+                INCARNATION,
+                MAX_FRAME,
+                &(),
+                Duration::MAX,
+            )
         }
     });
     let (client, driver) = Client::<Queries>::connect_cancellable(
@@ -3136,4 +3153,39 @@ fn each_search_moves_the_counters_by_what_it_took_checked_and_returned_and_each_
         assert_eq!(observed(&metrics, runs), (1, 0), "{method:?}");
     }
     assert_eq!(counted(&metrics), [21, 21, 12]);
+}
+
+#[test]
+fn a_query_worker_lane_serves_from_its_first_tick_and_beats_while_it_waits() {
+    let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+    let (heartbeat, telling) = counted::Counted::new();
+    let server = thread::spawn(move || {
+        let mut readers = readers(STREAMS, true);
+        Worker::new(
+            &mut readers,
+            &PlainSeal,
+            Arc::new(taipe_core::clock::SystemClock),
+            Arc::new(taipe_metrics::MemoryMetrics::new()),
+        )
+        .serve(
+            &mut theirs,
+            None,
+            &KEYS,
+            INCARNATION,
+            MAX_FRAME,
+            &heartbeat,
+            Duration::ZERO,
+        )
+    });
+    assert_eq!(
+        telling.take(3),
+        [
+            counted::Told::Beat,
+            counted::Told::Serving,
+            counted::Told::Beat
+        ]
+    );
+    drop(ours);
+    let _ = server.join().unwrap();
+    assert!(!telling.rest().contains(&counted::Told::Serving));
 }

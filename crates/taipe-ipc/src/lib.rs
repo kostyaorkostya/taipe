@@ -17,7 +17,7 @@ pub use client::{Client, Pending, PollClient, Submitted};
 pub use hello::{Hello, IncarnationId};
 pub use serve::{
     ChannelId, Channels, Ended, Failed, Handler, Interest, Ran, Reply, Sent, Server, Share, Stream,
-    Tick, serve,
+    Tick, serve, serve_ticking,
 };
 pub use stop::{CANCEL_SLOTS, Cancels, Stop, Unanswered};
 

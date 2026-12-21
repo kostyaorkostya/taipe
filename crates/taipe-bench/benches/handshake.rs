@@ -105,6 +105,8 @@ fn key_holder_call(bencher: Bencher, keys: u8) {
             INCARNATION,
             MAX_FRAME,
             &taipe_core::clock::SystemClock,
+            &(),
+            std::time::Duration::MAX,
         )
     });
     let runtime = Runtime::new().expect("a runtime");
@@ -179,7 +181,7 @@ fn acl_server(writer: IdentityId, started: jiff::Timestamp) -> (Runtime, Client<
             started,
             &taipe_core::clock::SystemClock,
         )
-        .serve(&mut theirs, INCARNATION, MAX_FRAME)
+        .serve(&mut theirs, INCARNATION, MAX_FRAME, &(), Duration::MAX)
     });
     let runtime = Runtime::new().expect("a runtime");
     let client = runtime.block_on(async {
