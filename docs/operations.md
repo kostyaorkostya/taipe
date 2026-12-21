@@ -856,12 +856,10 @@ fields are refused.
   It gives up only when the server's worker, in an answer MAC'd under the
   connection's response key, says its identity is denied or fenced, or
   when a connect to its Unix socket is refused with `EACCES`
-  ([spec/collector.md](spec/collector.md#giving-up)). From Landlock ABI 9
-  (Linux 7.1) a socket the forwarder makes anew at the path is refused
-  so, and file permissions or another security module can refuse one
-  too. It then exits with status 1 for its unit to start it again; where
-  nothing starts it again on that status, it stays down. A forwarder
-  whose socket a socket unit holds keeps the socket across the
+  ([spec/collector.md](spec/collector.md#giving-up) gives its causes).
+  On that refusal it exits with status 1 for its unit to start it again;
+  where nothing starts it again on that status, it stays down. A
+  forwarder whose socket a socket unit holds keeps the socket across the
   forwarder's restarts (systemd.socket(5)).
 - SIGTERM or SIGINT stops it: it waits up to 10 s for the answer it is
   awaiting, says it is done, waits up to 10 s more for the server to end
