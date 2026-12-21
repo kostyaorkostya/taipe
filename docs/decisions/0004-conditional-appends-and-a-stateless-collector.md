@@ -52,30 +52,33 @@ stored with the lines the files held.
 
 ## Update, 2026-12-21
 
-The collector read a stream's head again only when it first found the
+The collector verified a stream again only when it first found the
 stream, after a connection ended with a request of the stream unanswered,
-on `Conflict` or after a rewrite it detected, not on every connect. So
-commits lost to a power loss were not sent again for a stream at rest
-until its file changed or the collector restarted, against the
-consequence above.
+when an append was answered with a head other than the one it sent, or
+after a rewrite it detected, not on every connect. So commits lost to a
+power loss were not sent again for a stream at rest until its file
+changed or the collector restarted, against the consequence above.
 
 The reply now carries a start nonce, which the ingest key holder draws at
-random once as it starts. A rollback needs a power loss or kernel crash,
-which restarts every server process, so the reply after one carries
-another nonce. A collector that reads another nonce than in its last
-reply starts over as at its own start and verifies every stream in full;
-the first reply after its start only records the nonce
+random once as it starts. A log left consistent but shorter than what was
+acknowledged needs a power loss or kernel crash, or a restore, each of
+which ends with every server process started anew, so the reply after one
+carries another nonce. A revert of the host's memory and disk together,
+such as a virtual machine's snapshot taken while it ran, also leaves such
+a log, with no process restarted, and the start nonce does not cover it.
+A collector that reads another nonce than in its last reply starts over
+as at its own start and verifies every stream in full; the first reply
+after its start only records the nonce
 ([spec/collector.md](../spec/collector.md#the-start-nonce)). The
 collector still keeps no state of its own: the nonce lives in its memory
 only.
 
-- A key holder that restarts alone also changes the nonce, and every
-  collector then verifies all its files once, as at its own start. That
-  cost is accepted.
-- A credential holder can tell from the nonce that the ingest key holder
-  restarted. That is accepted.
-- A transcript rewritten in place to a longer content on the same inode
-  is still read on as if appended, and caught only at the stream's next
-  full verification. A check of the last line's digest before reading on
-  was considered and left out, as the operator judged such a rewrite
-  unlikely.
+- Any restart of the ingest group, whichever of its processes exits, also
+  changes the nonce, and every collector then verifies all its files
+  once, as at its own start. That cost is accepted. What this lets a
+  credential holder learn and a compromised process cause is in
+  [threat-model.md](../threat-model.md).
+- A check of the last line's digest before reading on, which would catch
+  a transcript rewritten in place to a longer content
+  ([spec/collector.md](../spec/collector.md#resuming)), was considered and
+  left out, as the operator judged such a rewrite unlikely.
