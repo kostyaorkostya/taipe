@@ -839,11 +839,13 @@ fields are refused.
   mount keeps the file or directory it was made from, so after the
   forwarder makes a new socket, or a new directory, the collector would
   find the old one, which nothing listens on, and retry for ever.
-- With a Unix socket, on a kernel whose Landlock is older than ABI 9, it
-  also warns `cannot narrow to the server's socket`, with the path
+- With a Unix socket, it also warns `cannot narrow to the server's
+  socket`, with the path, whenever it reports `sandboxed` as partly
+  enforced: so on every kernel whose Landlock is older than ABI 9
   ([threat-model.md](threat-model.md#accepted-costs) states what it can
-  then reach). Without Landlock
-  it reports `sandboxed` as not enforced and gives no such warning. A
+  then reach), and on any kernel for a root that names a file, which then
+  fails the start. Without Landlock it reports `sandboxed` as not
+  enforced and gives no such warning. A
   forwarder listening on a TCP port the collector reaches instead keeps
   it to that port from Landlock ABI 4 (Linux 6.7).
 - It gives the server 2 s to answer its hello, twice as long after each

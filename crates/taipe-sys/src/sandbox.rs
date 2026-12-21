@@ -63,9 +63,10 @@ impl Enforced {
         }
     }
 
-    /// Returns whether the kernel's Landlock checks connecting to a Unix
-    /// socket at a path, which only a kernel that enforces every right of the
-    /// sandbox does: that right is the newest of them.
+    /// Returns whether the sandbox's Landlock ruleset is fully enforced,
+    /// which it is only where the kernel checks connecting to a Unix socket
+    /// at a path, the newest right of the ruleset. A ruleset can also be
+    /// partial for a tree that names a file.
     #[must_use]
     pub fn checks_unix_paths(self) -> bool {
         self == Self::Fully
@@ -95,7 +96,7 @@ pub struct Sandbox {
     trees: Vec<(PathBuf, Tree)>,
     sockets: Vec<PathBuf>,
     ports: Vec<u16>,
-    unix_servers: Vec<PathBuf>,
+    unix_sockets: Vec<PathBuf>,
     syscalls: Vec<Syscalls>,
 }
 
@@ -135,7 +136,7 @@ impl Sandbox {
     /// connected to.
     #[must_use]
     pub fn connect_unix(mut self, path: impl Into<PathBuf>) -> Self {
-        self.unix_servers.push(path.into());
+        self.unix_sockets.push(path.into());
         self
     }
 
@@ -186,7 +187,7 @@ impl Sandbox {
         for (path, tree) in &self.trees {
             ruleset = ruleset.add_rule(PathBeneath::new(open(path)?, tree.access()))?;
         }
-        for path in self.sockets.iter().chain(&self.unix_servers) {
+        for path in self.sockets.iter().chain(&self.unix_sockets) {
             ruleset = ruleset.add_rule(PathBeneath::new(open(path)?, AccessFs::ResolveUnix))?;
         }
         for &port in &self.ports {
@@ -213,7 +214,7 @@ impl Sandbox {
             allowed.all(&syscalls.allowed());
             unsupported.extend(syscalls.unsupported());
         }
-        allowed.clients(!self.ports.is_empty(), !self.unix_servers.is_empty());
+        allowed.clients(&self.ports, &self.unix_sockets);
         if !self.syscalls.contains(&Syscalls::Files) {
             unsupported.extend(Syscalls::ACCESS);
         }
@@ -371,21 +372,21 @@ impl Allowed {
     }
 
     /// Allows making stream sockets, whatever their flags, and connecting
-    /// sockets: TCP sockets over IPv4 or IPv6 for `tcp`, and Unix sockets of
-    /// the default protocol for `unix`. A TCP socket's protocol must be TCP,
-    /// named or the default: Landlock checks connecting only for TCP sockets,
-    /// so a stream socket of another protocol, such as MPTCP or SCTP, could
-    /// connect to any port.
-    fn clients(&mut self, tcp: bool, unix: bool) {
+    /// sockets: TCP sockets over IPv4 or IPv6 when any port is granted, and
+    /// Unix sockets of the default protocol when any Unix socket is. A TCP
+    /// socket's protocol must be TCP, named or the default: Landlock checks
+    /// connecting to ports only for TCP sockets, so a stream socket of
+    /// another protocol, such as MPTCP or SCTP, could connect to any port.
+    fn clients(&mut self, ports: &[u16], unix_sockets: &[PathBuf]) {
         let mut sockets = Vec::new();
-        if tcp {
+        if !ports.is_empty() {
             for domain in [libc::AF_INET, libc::AF_INET6] {
                 for protocol in [0, libc::IPPROTO_TCP] {
                     sockets.push((domain, protocol));
                 }
             }
         }
-        if unix {
+        if !unix_sockets.is_empty() {
             sockets.push((libc::AF_UNIX, 0));
         }
         if sockets.is_empty() {
