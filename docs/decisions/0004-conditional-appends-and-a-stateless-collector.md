@@ -49,3 +49,33 @@ stored with the lines the files held.
   https://cwiki.apache.org/confluence/display/KAFKA/KIP-618%3A+Exactly-Once+Support+for+Source+Connectors
 - Exact recovery testing with a generation-aware oracle:
   https://arxiv.org/abs/2608.01564
+
+## Update, 2026-12-21
+
+The collector read a stream's head again only when it first found the
+stream, after a connection ended with a request of the stream unanswered,
+on `Conflict` or after a rewrite it detected, not on every connect. So
+commits lost to a power loss were not sent again for a stream at rest
+until its file changed or the collector restarted, against the
+consequence above.
+
+The reply now carries a start nonce, which the ingest key holder draws at
+random once as it starts. A rollback needs a power loss or kernel crash,
+which restarts every server process, so the reply after one carries
+another nonce. A collector that reads another nonce than in its last
+reply starts over as at its own start and verifies every stream in full;
+the first reply after its start only records the nonce
+([spec/collector.md](../spec/collector.md#the-start-nonce)). The
+collector still keeps no state of its own: the nonce lives in its memory
+only.
+
+- A key holder that restarts alone also changes the nonce, and every
+  collector then verifies all its files once, as at its own start. That
+  cost is accepted.
+- A credential holder can tell from the nonce that the ingest key holder
+  restarted. That is accepted.
+- A transcript rewritten in place to a longer content on the same inode
+  is still read on as if appended, and caught only at the stream's next
+  full verification. A check of the last line's digest before reading on
+  was considered and left out, as the operator judged such a rewrite
+  unlikely.
