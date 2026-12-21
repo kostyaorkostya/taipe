@@ -904,6 +904,35 @@ mod tests {
     }
 
     #[compio::test]
+    async fn short_lines_past_what_one_request_carries_are_sent_in_several_appends_in_order() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let fit = taipe_wire::ingest::IngestClient::MAX_LINE_HEADERS / 4;
+        let written: Vec<String> = (0..fit + 10).map(|n| format!("{}\n", n % 10)).collect();
+        fs::write(dir.path().join("s.jsonl"), written.concat()).unwrap();
+        let mut upload = MemoryUpload::new(Limits::new(16 << 20, 4).unwrap());
+        let clock = Stepped::new();
+        let mut ingestion = Ingestion::new(&mut upload, &clock);
+        ingestion.offer(lines(dir.path(), "s.jsonl"));
+        ingestion.pump().unwrap();
+        answer_next(&mut ingestion).await;
+        ingestion.pump().unwrap();
+        answer_next(&mut ingestion).await;
+        let State::Lines { head, .. } = &ingestion.streams[&Bytes::from("claude/s.jsonl")].state
+        else {
+            panic!("the stream's lines are being read");
+        };
+        assert_eq!(head.seq, fit as u64, "the first append's lines");
+        ingestion.settle().await.unwrap();
+        drop(ingestion);
+        let expected: Vec<_> = written
+            .iter()
+            .enumerate()
+            .map(|(seq, text)| line(0, seq as u64, text))
+            .collect();
+        assert_eq!(stored(&upload), expected);
+    }
+
+    #[compio::test]
     async fn a_write_once_file_is_one_generation_per_version() {
         let dir = tempfile::TempDir::new().unwrap();
         let relative = "s/tool-results/t.txt";

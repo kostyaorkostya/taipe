@@ -854,6 +854,45 @@ fn the_client_refuses_an_append_over_the_ceiling() {
     assert_eq!(out, []);
 }
 
+#[test]
+fn an_append_fits_one_message_while_its_line_headers_take_at_most_their_bound() {
+    let limits = Limits {
+        line_ceiling: 16 << 20,
+        max_in_flight: 4,
+    };
+    let short = whole(b"\n");
+    let longer = whole(&[b'x'; 128]);
+    let (short_len, longer_len) = (
+        IngestClient::line_header_len(&short),
+        IngestClient::line_header_len(&longer),
+    );
+    assert_eq!((short_len, longer_len), (4, 5));
+    let longer_lines = IngestClient::MAX_LINE_HEADERS % short_len;
+    let short_lines = (IngestClient::MAX_LINE_HEADERS - longer_lines * longer_len) / short_len;
+    let mut lines = vec![longer; longer_lines];
+    lines.extend(vec![short.clone(); short_lines]);
+    let widest = |lines: Vec<Line>| log::Append {
+        harness: Harness("h".repeat(MAX_HARNESS)),
+        generation: u32::MAX,
+        start: u64::MAX,
+        before: Digest::of(b"before"),
+        after: Digest::of(b"after"),
+        lines,
+    };
+    let path = vec![b'p'; MAX_PATH];
+    let mut client = IngestClient::new(limits, connection_keys());
+    client.append(&path, &widest(lines.clone())).unwrap();
+    // The first request's id, 0, takes none of the 11 bytes the bound
+    // leaves for the widest.
+    let widest_id = 1 + 10;
+    lines.extend(vec![short; widest_id / short_len + 1]);
+    let mut client = IngestClient::new(limits, connection_keys());
+    assert!(matches!(
+        client.append(&path, &widest(lines)),
+        Err(SendError::TooLarge)
+    ));
+}
+
 /// Returns a client with the requests `make` sends in flight, and those
 /// requests as its front read them.
 fn in_flight(make: impl FnOnce(&mut IngestClient)) -> (IngestClient, Vec<Sent>) {

@@ -100,6 +100,30 @@ impl IngestClient {
     /// `AppendData`, as `ingest.proto` numbers them.
     const DATA_FIELD: u32 = 2;
     const DATA_BYTES_FIELD: u32 = 1;
+    /// Field of the lines' headers in `AppendRequest`, as `ingest.proto`
+    /// numbers it.
+    const LINES_FIELD: u32 = 7;
+
+    /// Most bytes the headers of an append's lines take, as
+    /// [`Self::line_header_len`] counts them, in a request that fits one
+    /// message whatever its path, harness name and numbers: [`MAX_MESSAGE`]
+    /// less the keys and the lengths, three bytes each, of the request and
+    /// its append, the widest id, the longest path and harness name, the
+    /// widest generation and start, and `before` and `after`.
+    pub const MAX_LINE_HEADERS: usize = MAX_MESSAGE
+        - 2 * (1 + 3)
+        - (1 + 10)
+        - (1 + 2 + MAX_PATH)
+        - (1 + 1 + MAX_HARNESS)
+        - (1 + 5)
+        - (1 + 10)
+        - 2 * (1 + 1 + 32);
+
+    /// Returns the bytes `line`'s header takes in its append's request.
+    #[must_use]
+    pub fn line_header_len(line: &Line) -> usize {
+        prost::encoding::message::encoded_len(Self::LINES_FIELD, &Shape::of(line).to_wire())
+    }
 
     /// Opens a connection whose reply announced `limits` and `keys`, the
     /// keys its requests and its server's answers are MAC'd under.
@@ -175,8 +199,9 @@ impl IngestClient {
     /// [`SendError::PathTooLong`] or [`SendError::HarnessTooLong`] past
     /// [`MAX_PATH`] or [`MAX_HARNESS`], [`SendError::Shape`] if the lines do
     /// not fit the server's line ceiling, and [`SendError::TooLarge`] if the
-    /// request without its data does not fit one message. Nothing is sent
-    /// then.
+    /// request without its data does not fit one message, which it does
+    /// when its lines' headers take at most [`Self::MAX_LINE_HEADERS`]
+    /// bytes. Nothing is sent on an error.
     pub fn append(&mut self, path: &[u8], append: &log::Append) -> Result<u64, SendError> {
         if !self.can_send() {
             return Err(SendError::NotReady);
@@ -518,6 +543,35 @@ mod tests {
     use bytes::Bytes;
 
     use super::*;
+
+    #[test]
+    fn the_widest_append_whose_line_headers_take_their_bound_is_one_message_long() {
+        let header = |len| v1::LineHeader {
+            kind: Some(v1::line_header::Kind::Whole(len)),
+        };
+        let (short, longer) = (header(1), header(128));
+        let short_len = prost::encoding::message::encoded_len(IngestClient::LINES_FIELD, &short);
+        let longer_len = prost::encoding::message::encoded_len(IngestClient::LINES_FIELD, &longer);
+        let longer_lines = IngestClient::MAX_LINE_HEADERS % short_len;
+        let short_lines = (IngestClient::MAX_LINE_HEADERS - longer_lines * longer_len) / short_len;
+        let mut lines = vec![longer; longer_lines];
+        lines.extend(vec![short; short_lines]);
+        let message = IngestClientMessage {
+            body: Some(ingest_client_message::Body::Request(v1::IngestRequest {
+                id: u64::MAX,
+                body: Some(ingest_request::Body::Append(v1::AppendRequest {
+                    path: vec![b'p'; MAX_PATH].into(),
+                    harness: "h".repeat(MAX_HARNESS),
+                    generation: u32::MAX,
+                    start: u64::MAX,
+                    before: vec![1; 32].into(),
+                    after: vec![2; 32].into(),
+                    lines,
+                })),
+            })),
+        };
+        assert_eq!(prost::Message::encoded_len(&message), MAX_MESSAGE);
+    }
 
     #[test]
     fn data_framing_matches_prosts_encoding() {

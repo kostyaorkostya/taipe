@@ -5,7 +5,7 @@ use std::os::unix::fs::FileExt;
 use bytes::Bytes;
 use taipe_core::log::Line;
 use taipe_core::log::stub::Prover;
-use taipe_wire::ingest::{LINE_COST, MIN_LINE_CEILING};
+use taipe_wire::ingest::{IngestClient, LINE_COST, MIN_LINE_CEILING};
 
 /// The longest line an append carries whole, and how a longer one is cut,
 /// from the line ceiling the server announces.
@@ -43,8 +43,8 @@ impl LineLimit {
 pub enum Stop {
     /// The file holds no further complete line.
     End,
-    /// The next line would take the append past the ceiling; it is kept for
-    /// the next read.
+    /// The next line would take the append past the ceiling, or its
+    /// request past one message; it is kept for the next read.
     Full,
     /// The next line holds a NUL byte, as zeroes a crash or NFS can leave
     /// look; it was not read.
@@ -104,6 +104,7 @@ impl LineReader {
     pub fn next_batch(&mut self, file: &File, nul: bool) -> io::Result<Batch> {
         let mut lines = Vec::new();
         let mut cost = 0;
+        let mut headers = 0;
         let mut end = self.offset;
         let mut ahead = ReadAhead::new(file);
         let stop = loop {
@@ -118,11 +119,15 @@ impl LineReader {
                 break Stop::Nul;
             };
             let line_cost = LineLimit::cost(&line);
-            if cost + line_cost > self.limit.ceiling {
+            let header = IngestClient::line_header_len(&line);
+            if cost + line_cost > self.limit.ceiling
+                || headers + header > IngestClient::MAX_LINE_HEADERS
+            {
                 self.carried = Some((line, len));
                 break Stop::Full;
             }
             cost += line_cost;
+            headers += header;
             end += len;
             lines.push(line);
         };
@@ -324,6 +329,19 @@ mod tests {
         let second = reader.next_batch(&file, false).unwrap();
         assert_eq!(second.lines, [whole(&c)]);
         assert_eq!((second.end, second.stop), (5400, Stop::End));
+    }
+
+    #[test]
+    fn a_batch_stops_before_its_lines_headers_pass_what_one_request_carries() {
+        let line = "x\n";
+        let fit = IngestClient::MAX_LINE_HEADERS / IngestClient::line_header_len(&whole(line));
+        let file = file(line.repeat(fit + 1).as_bytes());
+        let mut reader = LineReader::new(limit(16 << 20), 0);
+        let first = reader.next_batch(&file, false).unwrap();
+        assert_eq!((first.lines.len(), first.stop), (fit, Stop::Full));
+        let second = reader.next_batch(&file, false).unwrap();
+        assert_eq!(second.lines, [whole(line)]);
+        assert_eq!((second.end, second.stop), (2 * (fit as u64 + 1), Stop::End));
     }
 
     #[test]
