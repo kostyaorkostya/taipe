@@ -3,9 +3,7 @@
 //! loopback.
 
 use std::env;
-use std::io;
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::os::unix::net::UnixListener;
+use std::net::{SocketAddr, TcpListener};
 use std::path::Path;
 use std::process::{Command, Output};
 use std::thread;
@@ -109,25 +107,6 @@ fn searches_from_its_configuration_under_its_sandbox() {
     assert!(out.starts_with("1. "), "{out}");
 }
 
-/// Takes one connection on a Unix socket at `path` and forwards it to
-/// `listener`, as a forwarder the operator runs would.
-fn forward(path: &Path, listener: SocketAddr) {
-    let socket = UnixListener::bind(path).unwrap();
-    thread::spawn(move || {
-        let (client, _) = socket.accept().unwrap();
-        let server = TcpStream::connect(listener).unwrap();
-        let (mut client_in, mut server_out) =
-            (client.try_clone().unwrap(), server.try_clone().unwrap());
-        thread::spawn(move || {
-            let _ = io::copy(&mut client_in, &mut server_out);
-            let _ = server_out.shutdown(Shutdown::Write);
-        });
-        let (mut server_in, mut client_out) = (server, client);
-        let _ = io::copy(&mut server_in, &mut client_out);
-        let _ = client_out.shutdown(Shutdown::Write);
-    });
-}
-
 /// `LANDLOCK_CREATE_RULESET_VERSION` in the kernel's
 /// `include/uapi/linux/landlock.h`.
 const LANDLOCK_CREATE_RULESET_VERSION: libc::c_uint = 1;
@@ -152,7 +131,7 @@ fn landlock_abi() -> i64 {
 fn searches_through_a_unix_socket_forwarded_to_the_listener_under_its_sandbox() {
     let xdg = tempfile::tempdir().unwrap();
     let socket = xdg.path().join("query.sock");
-    forward(&socket, listen("forwarded"));
+    testing::forward(&socket, listen("forwarded"));
     configure(
         xdg.path(),
         &format!("unix:{}", socket.display()),

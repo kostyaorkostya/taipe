@@ -2679,28 +2679,6 @@ mod tests {
         serving.await.unwrap();
     }
 
-    /// Takes one connection on a Unix socket at `path` and forwards it to
-    /// `listener`, as a forwarder the operator runs would.
-    fn forward(path: &Path, listener: SocketAddr) {
-        use std::io::copy;
-        use std::net::Shutdown;
-
-        let socket = std::os::unix::net::UnixListener::bind(path).unwrap();
-        std::thread::spawn(move || {
-            let (client, _) = socket.accept().unwrap();
-            let server = std::net::TcpStream::connect(listener).unwrap();
-            let (mut client_in, mut server_out) =
-                (client.try_clone().unwrap(), server.try_clone().unwrap());
-            std::thread::spawn(move || {
-                let _ = copy(&mut client_in, &mut server_out);
-                let _ = server_out.shutdown(Shutdown::Write);
-            });
-            let (mut server_in, mut client_out) = (server, client);
-            let _ = copy(&mut server_in, &mut client_out);
-            let _ = client_out.shutdown(Shutdown::Write);
-        });
-    }
-
     /// Returns a dialer of the Unix socket at `path`.
     fn unix_dialer(path: &Path) -> Dialer {
         let mut dialer = dialer(SocketAddr::from(([127, 0, 0, 1], 0)));
@@ -2721,7 +2699,7 @@ mod tests {
         }));
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("ingest.sock");
-        forward(&path, address);
+        taipe_client::testing::forward(&path, address);
         let connecting = Server::connect(
             Reach::Unix(path),
             dialer(address).credential,

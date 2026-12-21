@@ -1,9 +1,14 @@
 //! A query listener made of the wire's own server ends, for testing
-//! clients without a server.
+//! clients without a server, and a forwarder to reach a listener through a
+//! Unix socket.
 
 use std::io::{self, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::os::unix::net::UnixListener;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::thread;
 
 use taipe_core::log::{IdentityId, TopicId};
 use taipe_core::registry::TopicPage;
@@ -19,6 +24,31 @@ use taipe_wire::query::{
 };
 use taipe_wire::{OsRandom, Random};
 use zeroize::Zeroizing;
+
+/// Takes one connection on a Unix socket bound at `path` and forwards it,
+/// both ways, to the TCP `listener`, as a forwarder the operator runs
+/// would.
+///
+/// # Panics
+///
+/// Panics, on its own thread past the bind, if the socket cannot be bound,
+/// accept or the listener cannot be reached.
+pub fn forward(path: &Path, listener: SocketAddr) {
+    let socket = UnixListener::bind(path).unwrap();
+    thread::spawn(move || {
+        let (client, _) = socket.accept().unwrap();
+        let server = TcpStream::connect(listener).unwrap();
+        let (mut client_in, mut server_out) =
+            (client.try_clone().unwrap(), server.try_clone().unwrap());
+        thread::spawn(move || {
+            let _ = io::copy(&mut client_in, &mut server_out);
+            let _ = server_out.shutdown(Shutdown::Write);
+        });
+        let (mut server_in, mut client_out) = (server, client);
+        let _ = io::copy(&mut server_in, &mut client_out);
+        let _ = client_out.shutdown(Shutdown::Write);
+    });
+}
 
 /// The limits [`hello`]'s reply announces: 4 requests in flight.
 pub const LIMITS: query::Limits = query::Limits { max_in_flight: 4 };

@@ -2,7 +2,7 @@
 //! ends, mostly over in-process streams.
 
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::mpsc;
@@ -73,25 +73,6 @@ fn listen(serve: impl FnOnce(std::net::TcpStream) + Send + 'static) -> SocketAdd
     let address = listener.local_addr().unwrap();
     thread::spawn(move || serve(listener.accept().unwrap().0));
     address
-}
-
-/// Takes one connection on a Unix socket at `path` and forwards it to
-/// `listener`, as a forwarder the operator runs would.
-fn forward(path: &Path, listener: SocketAddr) {
-    let socket = UnixListener::bind(path).unwrap();
-    thread::spawn(move || {
-        let (client, _) = socket.accept().unwrap();
-        let server = TcpStream::connect(listener).unwrap();
-        let (mut client_in, mut server_out) =
-            (client.try_clone().unwrap(), server.try_clone().unwrap());
-        thread::spawn(move || {
-            let _ = io::copy(&mut client_in, &mut server_out);
-            let _ = server_out.shutdown(Shutdown::Write);
-        });
-        let (mut server_in, mut client_out) = (server, client);
-        let _ = io::copy(&mut server_in, &mut client_out);
-        let _ = client_out.shutdown(Shutdown::Write);
-    });
 }
 
 /// Binds a Unix socket at `path` that listens with a backlog of none and
@@ -461,7 +442,7 @@ fn a_response_without_its_mac_fails_the_connection() {
 fn connects_through_a_unix_socket_forwarded_to_the_listener() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("query.sock");
-    forward(&path, listen(answering));
+    testing::forward(&path, listen(answering));
     let deadline = SystemClock.now() + ANSWERED;
     let mut connection = Connection::connect_unix(
         &path,
