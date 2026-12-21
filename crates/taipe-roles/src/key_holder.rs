@@ -1,7 +1,8 @@
 //! Key holder: the process beside a front that holds the server's private
 //! keys. It answers the hellos its front reads, with a reply carrying the
-//! connection's request and response keys and its lifetime, and mints a
-//! ticket for each hello it answers, for the ACL server to admit.
+//! connection's request and response keys, its lifetime and the key
+//! holder's start nonce, and mints a ticket for each hello it answers, for
+//! the ACL server to admit.
 
 use std::io::{Read, Write};
 use std::sync::Arc;
@@ -10,9 +11,9 @@ use taipe_core::clock::{Clock, Instant};
 
 use serde::{Deserialize, Serialize};
 use taipe_ipc::{IncarnationId, Method, Protocol, serve};
-use taipe_wire::Random;
 use taipe_wire::auth::{ConnectionId, ConnectionKeyRoot, Ticket, TicketKey};
-use taipe_wire::noise::{Answer, Limits, ServerKeys};
+use taipe_wire::noise::{Answer, Limits, ServerKeys, StartNonce};
+use taipe_wire::{Random, RandomError};
 use tracing::error;
 
 /// The channel between a front and its key holder.
@@ -65,14 +66,20 @@ pub struct Server<L> {
     limits: L,
     /// The connection TTL, in nanoseconds.
     ttl: u64,
+    start_nonce: StartNonce,
     random: Arc<dyn Random + Send + Sync>,
 }
 
 impl<L: Limits> Server<L> {
     /// Answers hellos to `keys` with replies announcing `limits`, each
-    /// connection's request and response keys, derived from `root`, and its
-    /// lifetime, drawn between half of `ttl` and `ttl`, and seals their
-    /// tickets under `ticket_key`. It draws what it needs from `random`.
+    /// connection's request and response keys, derived from `root`, its
+    /// lifetime, drawn between half of `ttl` and `ttl`, and the start nonce
+    /// it draws now, and seals their tickets under `ticket_key`. It draws
+    /// what it needs from `random`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RandomError`] if it cannot draw the start nonce.
     pub fn new(
         keys: ServerKeys,
         ticket_key: TicketKey,
@@ -80,15 +87,16 @@ impl<L: Limits> Server<L> {
         limits: L,
         ttl: Duration,
         random: Arc<dyn Random + Send + Sync>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, RandomError> {
+        Ok(Self {
             keys,
             ticket_key,
             root,
             limits,
             ttl: u64::try_from(ttl.as_nanos()).unwrap_or(u64::MAX),
+            start_nonce: StartNonce::draw(L::LISTENER, &*random)?,
             random,
-        }
+        })
     }
 
     /// Answers the front's requests on `stream` until it closes. Blocks the
@@ -143,6 +151,7 @@ impl<L: Limits> Server<L> {
             &self.limits,
             &connection_keys,
             lifetime,
+            self.start_nonce,
             &self.random,
         ) {
             Ok(answered) => answered?,
@@ -197,6 +206,7 @@ mod tests {
             ttl,
             Arc::new(OsRandom),
         )
+        .unwrap()
     }
 
     proptest! {

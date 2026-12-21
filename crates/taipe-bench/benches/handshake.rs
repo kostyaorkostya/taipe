@@ -80,7 +80,8 @@ fn hello(count: u8) -> (key_holder::Server<ingest::Limits>, Handshake) {
         LIMITS,
         ttl,
         Arc::new(OsRandom),
-    );
+    )
+    .expect("a start nonce");
     (server, request)
 }
 

@@ -82,6 +82,32 @@ impl Lifetime {
     }
 }
 
+/// The value a key holder puts in every reply it writes, by which a
+/// collector tells that the ingest key holder restarted since the last reply
+/// it read.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct StartNonce(pub [u8; Self::LEN]);
+
+impl StartNonce {
+    pub const LEN: usize = 8;
+
+    /// Returns the start nonce a key holder of `listener` writes as it
+    /// starts: drawn from `random` on the ingest listener, zero on the query
+    /// listener, whose clients ignore it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RandomError`] if `random` fails.
+    pub fn draw(listener: Listener, random: &dyn Random) -> Result<Self, RandomError> {
+        let mut nonce = [0; Self::LEN];
+        match listener {
+            Listener::Ingest => random.fill(&mut nonce)?,
+            Listener::Query => {}
+        }
+        Ok(Self(nonce))
+    }
+}
+
 /// The Noise protocol the listener of `L`'s service speaks, its prologue
 /// naming the service.
 struct Protocol<L> {
@@ -93,9 +119,13 @@ impl<L: Limits> Protocol<L> {
     const PARAMS: &str = "Noise_IKhfs_25519+Kyber1024_ChaChaPoly_BLAKE2s";
     const MAJOR: u32 = 1;
     /// The reply's payload without padding: the mask seed, the request key,
-    /// the response key, the lifetime, then the limits.
-    const REPLY_PAYLOAD: usize =
-        Transport::MASK_SEED_LEN + RequestKey::LEN + ResponseKey::LEN + Lifetime::LEN + L::LEN;
+    /// the response key, the lifetime, the start nonce, then the limits.
+    const REPLY_PAYLOAD: usize = Transport::MASK_SEED_LEN
+        + RequestKey::LEN
+        + ResponseKey::LEN
+        + Lifetime::LEN
+        + StartNonce::LEN
+        + L::LEN;
     /// Message 2 after its representative, without padding: the KEM
     /// ciphertext and the payload, each encrypted.
     const REPLY_REST: usize = MlKem::CIPHERTEXT_LEN + TAG_LEN + Self::REPLY_PAYLOAD + TAG_LEN;
@@ -107,31 +137,33 @@ impl<L: Limits> Protocol<L> {
         }
     }
 
-    /// Returns the mask seed, the connection's keys, its lifetime and the
-    /// limits at the front of a reply's `payload`.
+    /// Returns the mask seed, the connection's keys, its lifetime, the start
+    /// nonce and the limits at the front of a reply's `payload`.
     fn reply_fields(
         payload: &[u8],
     ) -> (
         &[u8; Transport::MASK_SEED_LEN],
         ConnectionKeys,
         Lifetime,
+        StartNonce,
         &[u8],
     ) {
         const FIELDS: &str = "a reply of a length it can have holds the mask seed, the keys, the \
-                              lifetime and the limits";
+                              lifetime, the start nonce and the limits";
         let (seed, rest) = payload
             .get(..Self::REPLY_PAYLOAD)
             .and_then(<[u8]>::split_first_chunk)
             .expect(FIELDS);
         let (request, rest) = rest.split_first_chunk().expect(FIELDS);
         let (response, rest) = rest.split_first_chunk().expect(FIELDS);
-        let (lifetime, limits) = rest.split_first_chunk().expect(FIELDS);
+        let (lifetime, rest) = rest.split_first_chunk().expect(FIELDS);
+        let (start_nonce, limits) = rest.split_first_chunk().expect(FIELDS);
         let keys = ConnectionKeys {
             request: RequestKey::new(Zeroizing::new(*request)),
             response: ResponseKey::new(Zeroizing::new(*response)),
         };
         let lifetime = Lifetime(Duration::from_millis(u64::from_be_bytes(*lifetime)));
-        (seed, keys, lifetime, limits)
+        (seed, keys, lifetime, StartNonce(*start_nonce), limits)
     }
 
     fn builder(&self, random: &Arc<dyn Random + Send + Sync>) -> Result<Builder<'_>, snow::Error> {
@@ -308,16 +340,21 @@ impl<L: Limits> ClientHandshake<L> {
 
     /// Returns the transport once the server's reply has arrived, with the
     /// bytes that followed it in the transport's input, and the limits, the
-    /// connection's keys and its lifetime the reply announces.
+    /// connection's keys, its lifetime and the start nonce the reply
+    /// announces.
     ///
     /// # Errors
     ///
     /// Returns [`HandshakeError`] if the reply is malformed, fails to
     /// decrypt or announces a zero limit, or the transport was returned
     /// already; the connection is then of no further use.
+    #[allow(
+        clippy::type_complexity,
+        reason = "the transport and each field of the reply its caller keeps"
+    )]
     pub fn finish(
         &mut self,
-    ) -> Result<Option<(Transport, L, ConnectionKeys, Lifetime)>, HandshakeError> {
+    ) -> Result<Option<(Transport, L, ConnectionKeys, Lifetime, StartNonce)>, HandshakeError> {
         if self.noise.is_none() {
             return Err(HandshakeError::Finished);
         }
@@ -341,14 +378,15 @@ impl<L: Limits> ClientHandshake<L> {
                 + HelloFraming::MAX_PADDING
         ]);
         let len = noise.read_message(reply, &mut payload)?;
-        let (seed, keys, lifetime, limits) = Protocol::<L>::reply_fields(&payload[..len]);
+        let (seed, keys, lifetime, start_nonce, limits) =
+            Protocol::<L>::reply_fields(&payload[..len]);
         let limits = L::read(limits).ok_or(HandshakeError::Malformed)?;
         let (split, hash) = split(&mut noise);
         let random: Rc<dyn Random> = Rc::new(Arc::clone(&self.random));
         let mut transport = Transport::new(&split, &hash, seed, true, random);
         transport.push(&self.inbound[wire_len..]);
         self.inbound = Vec::new();
-        Ok(Some((transport, limits, keys, lifetime)))
+        Ok(Some((transport, limits, keys, lifetime, start_nonce)))
     }
 }
 
@@ -483,10 +521,10 @@ impl Answer {
 
 impl ServerKeys {
     /// Answers `hello`, a hello as [`HelloReader`] passes it on, with a reply
-    /// announcing `limits`, the connection's `keys` and its `lifetime`, in
-    /// nanoseconds, if it decrypts under one of the keys whose indices are
-    /// `candidates`, tried in turn. It draws what the reply needs from
-    /// `random`.
+    /// announcing `limits`, the connection's `keys`, its `lifetime`, in
+    /// nanoseconds, and `start_nonce`, if it decrypts under one of the keys
+    /// whose indices are `candidates`, tried in turn. It draws what the
+    /// reply needs from `random`.
     /// Returns `None` if it decrypts under none, if it is longer than any
     /// hello, or if a candidate names no key or the same key as another.
     ///
@@ -494,6 +532,10 @@ impl ServerKeys {
     ///
     /// Returns [`HandshakeError`] if snow or randomness fails writing the
     /// reply.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the hello, the keys to try, each field of the reply and its randomness"
+    )]
     pub fn answer<L: Limits>(
         &self,
         hello: &[u8],
@@ -501,6 +543,7 @@ impl ServerKeys {
         limits: &L,
         connection_keys: &ConnectionKeys,
         lifetime: u64,
+        start_nonce: StartNonce,
         random: &Arc<dyn Random + Send + Sync>,
     ) -> Result<Option<Answered>, HandshakeError> {
         if hello.len() > KEY_LEN + HelloFraming::HELLO_REST + HelloFraming::MAX_PADDING {
@@ -519,8 +562,16 @@ impl ServerKeys {
         let protocol = Protocol::<L>::new();
         for at in keys {
             if let Some((noise, hello)) = Self::decrypt(&protocol, &self.0[at], hello, random) {
-                return Self::reply(noise, hello, limits, connection_keys, lifetime, &**random)
-                    .map(Some);
+                return Self::reply(
+                    noise,
+                    hello,
+                    limits,
+                    connection_keys,
+                    lifetime,
+                    start_nonce,
+                    &**random,
+                )
+                .map(Some);
             }
         }
         Ok(None)
@@ -564,6 +615,7 @@ impl ServerKeys {
         limits: &L,
         connection_keys: &ConnectionKeys,
         lifetime: u64,
+        start_nonce: StartNonce,
         random: &dyn Random,
     ) -> Result<Answered, HandshakeError> {
         let framing = HelloFraming {
@@ -584,6 +636,8 @@ impl ServerKeys {
         response_field.copy_from_slice(connection_keys.response.as_bytes());
         let (lifetime_field, rest) = rest.split_at_mut(Lifetime::LEN);
         lifetime_field.copy_from_slice(&Lifetime::announced(lifetime).to_be_bytes());
+        let (start_nonce_field, rest) = rest.split_at_mut(StartNonce::LEN);
+        start_nonce_field.copy_from_slice(&start_nonce.0);
         limits.write(&mut rest[..L::LEN]);
         let payload = &payload[..Protocol::<L>::REPLY_PAYLOAD + HelloFraming::padding(random)?];
         let reply = framing.write(
@@ -761,6 +815,7 @@ mod tests {
                 limits,
                 &connection_keys(),
                 LIFETIME,
+                START_NONCE,
                 &random(),
             )
             .unwrap()
@@ -780,6 +835,8 @@ mod tests {
     const LIFETIME_MS: u64 = 0x0102_0304_0506;
     /// A lifetime of [`LIFETIME_MS`] and a fraction of a millisecond.
     const LIFETIME: u64 = LIFETIME_MS * 1_000_000 + 999_999;
+
+    const START_NONCE: StartNonce = StartNonce([0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28]);
 
     const LIMITS: ingest::Limits = ingest::Limits {
         line_ceiling: 1,
@@ -820,6 +877,7 @@ mod tests {
                     &LIMITS,
                     &connection_keys(),
                     LIFETIME,
+                    START_NONCE,
                     &random(),
                 )
                 .unwrap();
@@ -844,6 +902,7 @@ mod tests {
                     &LIMITS,
                     &connection_keys(),
                     LIFETIME,
+                    START_NONCE,
                     &random(),
                 )
                 .unwrap();
@@ -869,6 +928,7 @@ mod tests {
                 &LIMITS,
                 &connection_keys(),
                 LIFETIME,
+                START_NONCE,
                 &random(),
             )
             .unwrap()
@@ -885,9 +945,31 @@ mod tests {
     }
 
     #[test]
-    fn an_ingest_reply_carries_the_mask_seed_both_keys_the_lifetime_the_ceiling_and_the_cap() {
+    fn an_ingest_reply_carries_the_seed_the_keys_the_lifetime_the_nonce_and_the_limits() {
         let payload = payload_of(&ingest::Limits {
             line_ceiling: 0x1112_1314_1516_1718,
+            max_in_flight: 0x090a_0b0c,
+        });
+        assert!(
+            (124..=124 + 1023).contains(&payload.len()),
+            "{}",
+            payload.len()
+        );
+        assert_eq!(payload[32..64], [3; 32]);
+        assert_eq!(payload[64..96], [4; 32]);
+        assert_eq!(payload[96..104], [0, 0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(payload[104..112], START_NONCE.0);
+        assert_eq!(
+            payload[112..124],
+            [
+                0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 9, 10, 11, 12
+            ]
+        );
+    }
+
+    #[test]
+    fn a_query_reply_carries_the_mask_seed_both_keys_the_lifetime_the_nonce_and_the_cap() {
+        let payload = payload_of(&query::Limits {
             max_in_flight: 0x090a_0b0c,
         });
         assert!(
@@ -898,34 +980,14 @@ mod tests {
         assert_eq!(payload[32..64], [3; 32]);
         assert_eq!(payload[64..96], [4; 32]);
         assert_eq!(payload[96..104], [0, 0, 1, 2, 3, 4, 5, 6]);
-        assert_eq!(
-            payload[104..116],
-            [
-                0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 9, 10, 11, 12
-            ]
-        );
+        assert_eq!(payload[104..112], START_NONCE.0);
+        assert_eq!(payload[112..116], [9, 10, 11, 12]);
     }
 
     #[test]
-    fn a_query_reply_carries_the_mask_seed_both_keys_the_lifetime_and_the_cap() {
-        let payload = payload_of(&query::Limits {
-            max_in_flight: 0x090a_0b0c,
-        });
-        assert!(
-            (108..=108 + 1023).contains(&payload.len()),
-            "{}",
-            payload.len()
-        );
-        assert_eq!(payload[32..64], [3; 32]);
-        assert_eq!(payload[64..96], [4; 32]);
-        assert_eq!(payload[96..104], [0, 0, 1, 2, 3, 4, 5, 6]);
-        assert_eq!(payload[104..108], [9, 10, 11, 12]);
-    }
-
-    #[test]
-    fn a_client_reads_the_lifetime_its_reply_announces_to_the_millisecond() {
+    fn a_client_reads_the_lifetime_to_the_millisecond_and_the_start_nonce_of_its_reply() {
         let server = ServerKey::new(Zeroizing::new([42; KEY_LEN]));
-        let (mut client, hello) = ClientHandshake::<query::Limits>::start(
+        let (mut client, hello) = ClientHandshake::<ingest::Limits>::start(
             &[7; KEY_LEN],
             server.public(),
             jiff::Timestamp::now(),
@@ -933,7 +995,10 @@ mod tests {
         )
         .unwrap();
         let reached = HelloReader::new(&[*server.public()]).push(&hello).unwrap();
-        let limits = query::Limits { max_in_flight: 1 };
+        let limits = ingest::Limits {
+            line_ceiling: 1 << 20,
+            max_in_flight: 1,
+        };
         let answer = ServerKeys::from(server)
             .answer(
                 &reached.hello,
@@ -941,14 +1006,37 @@ mod tests {
                 &limits,
                 &connection_keys(),
                 LIFETIME,
+                START_NONCE,
                 &random(),
             )
             .unwrap()
             .unwrap()
             .answer;
         client.push(&answer.reply);
-        let (_, _, _, lifetime) = client.finish().unwrap().unwrap();
+        let (_, _, _, lifetime, start_nonce) = client.finish().unwrap().unwrap();
         assert_eq!(lifetime, Lifetime(Duration::from_millis(LIFETIME_MS)));
+        assert_eq!(start_nonce, START_NONCE);
+    }
+
+    struct Repeating(u8);
+
+    impl Random for Repeating {
+        fn fill(&self, bytes: &mut [u8]) -> Result<(), RandomError> {
+            bytes.fill(self.0);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn an_ingest_start_nonce_is_drawn_and_a_query_one_is_zero() {
+        assert_eq!(
+            StartNonce::draw(Listener::Ingest, &Repeating(9)).unwrap(),
+            StartNonce([9; StartNonce::LEN])
+        );
+        assert_eq!(
+            StartNonce::draw(Listener::Query, &Repeating(9)).unwrap(),
+            StartNonce([0; StartNonce::LEN])
+        );
     }
 
     #[test]

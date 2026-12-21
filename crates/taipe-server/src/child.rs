@@ -443,7 +443,7 @@ impl Child {
                 config.limits,
                 config.connection_ttl,
                 Arc::new(OsRandom),
-            );
+            )?;
             server.serve(
                 &mut front,
                 incarnation,
@@ -459,7 +459,7 @@ impl Child {
                 config.limits,
                 config.connection_ttl,
                 Arc::new(OsRandom),
-            );
+            )?;
             server.serve(
                 &mut front,
                 incarnation,

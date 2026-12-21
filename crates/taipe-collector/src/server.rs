@@ -271,7 +271,7 @@ impl Dialer {
                     .into(),
             ));
         };
-        let (transport, announced, keys, lifetime) = shaken?;
+        let (transport, announced, keys, lifetime, _) = shaken?;
         self.handshake_wait = Self::HANDSHAKE_FIRST;
         let last_start = lifetime.last_start(self.clock.now());
         let in_flight = usize::try_from(announced.max_in_flight).unwrap_or(usize::MAX);
@@ -524,7 +524,7 @@ mod tests {
     use taipe_wire::auth::{Authenticated, ConnectionKeys, RequestKey, ResponseKey};
     use taipe_wire::ingest::{Budget, IngestServer, Reply, Request};
     use taipe_wire::message::{write_encoded, write_message};
-    use taipe_wire::noise::{self, HelloReader, ServerKey, ServerKeys};
+    use taipe_wire::noise::{self, HelloReader, ServerKey, ServerKeys, StartNonce};
     use taipe_wire::{OsRandom, RandomError};
 
     use super::*;
@@ -534,6 +534,7 @@ mod tests {
     const SERVER: [u8; 32] = [42; 32];
     /// The lifetime, in nanoseconds, every connection's reply announces.
     const LIFETIME: u64 = 3_600_000_000_000;
+    const START_NONCE: StartNonce = StartNonce([5; StartNonce::LEN]);
     const LIMITS: ingest::Limits = ingest::Limits {
         line_ceiling: 1 << 20,
         max_in_flight: 4,
@@ -650,6 +651,7 @@ mod tests {
                             response: response_key(),
                         },
                         lifetime,
+                        START_NONCE,
                         &(Arc::new(OsRandom) as Arc<dyn Random + Send + Sync>),
                     )
                     .unwrap()

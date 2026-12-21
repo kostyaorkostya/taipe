@@ -48,6 +48,7 @@ static KEY_HOLDER: LazyLock<key_holder::Server<wire::Limits>> = LazyLock::new(||
         Duration::from_secs(1800),
         Arc::new(Repeating::default()),
     )
+    .expect("a start nonce")
 });
 
 fn root() -> ConnectionKeyRoot {

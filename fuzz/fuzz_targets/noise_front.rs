@@ -9,7 +9,9 @@ use taipe_fuzz::Repeating;
 use taipe_wire::Random;
 use taipe_wire::auth::{ConnectionKeys, RequestKey, ResponseKey};
 use taipe_wire::ingest;
-use taipe_wire::noise::{ClientHandshake, HelloReader, KEY_LEN, ServerKey, ServerKeys, Transport};
+use taipe_wire::noise::{
+    ClientHandshake, HelloReader, KEY_LEN, ServerKey, ServerKeys, StartNonce, Transport,
+};
 use zeroize::Zeroizing;
 
 const LIMITS: ingest::Limits = ingest::Limits {
@@ -166,6 +168,7 @@ fn session() -> (Transport, Transport) {
                 response: ResponseKey::new(Zeroizing::new([4; ResponseKey::LEN])),
             },
             60_000_000_000,
+            StartNonce([1; StartNonce::LEN]),
             &random,
         )
         .unwrap()

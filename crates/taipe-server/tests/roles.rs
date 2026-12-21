@@ -1767,6 +1767,7 @@ fn key_holder<L: Limits + Send + 'static>(
             ttl,
             std::sync::Arc::new(taipe_wire::OsRandom),
         )
+        .unwrap()
         .serve(
             &mut theirs,
             INCARNATION,
@@ -1939,7 +1940,7 @@ async fn a_collector_appends_through_the_assembled_ingest_server() {
     .unwrap();
     let BufResult(written, _) = stream.write_all(hello).await;
     written.unwrap();
-    let (mut transport, limits, key, _) = loop {
+    let (mut transport, limits, key, ..) = loop {
         let BufResult(read, chunk) = stream.read(Vec::with_capacity(1 << 16)).await;
         assert_ne!(read.unwrap(), 0, "the server answered the hello");
         handshake.push(&chunk);
@@ -2130,7 +2131,7 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
     .unwrap();
     let BufResult(written, _) = stream.write_all(hello).await;
     written.unwrap();
-    let (mut transport, limits, key, _) = loop {
+    let (mut transport, limits, key, ..) = loop {
         let BufResult(read, chunk) = stream.read(Vec::with_capacity(1 << 16)).await;
         assert_ne!(read.unwrap(), 0, "the server answered the hello");
         handshake.push(&chunk);

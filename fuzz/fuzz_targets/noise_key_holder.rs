@@ -8,7 +8,9 @@ use taipe_core::registry::PublicKey;
 use taipe_fuzz::Repeating;
 use taipe_wire::Random;
 use taipe_wire::auth::{ConnectionKeys, RequestKey, ResponseKey};
-use taipe_wire::noise::{ClientHandshake, HelloReader, KEY_LEN, Limits, ServerKey, ServerKeys};
+use taipe_wire::noise::{
+    ClientHandshake, HelloReader, KEY_LEN, Limits, ServerKey, ServerKeys, StartNonce,
+};
 use taipe_wire::{ingest, query};
 use zeroize::Zeroizing;
 
@@ -18,6 +20,7 @@ const INGEST: ingest::Limits = ingest::Limits {
 };
 /// The lifetime every answered hello's reply carries, in nanoseconds.
 const LIFETIME: u64 = 1_800_000_000_000;
+const START_NONCE: StartNonce = StartNonce([1; StartNonce::LEN]);
 
 struct Keys {
     private: [u8; KEY_LEN],
@@ -123,6 +126,7 @@ fn raw_hello(bytes: &[u8], candidates: &[u32]) {
             &INGEST,
             &CONNECTION_KEYS,
             LIFETIME,
+            START_NONCE,
             &random(),
         )
         .unwrap();
@@ -146,6 +150,7 @@ fn mutated_hello(input: &[u8], candidates: &[u32]) {
             &INGEST,
             &CONNECTION_KEYS,
             LIFETIME,
+            START_NONCE,
             &random(),
         )
         .unwrap()

@@ -1758,7 +1758,8 @@ mod tests {
             limits,
             TTL,
             std::sync::Arc::new(taipe_wire::OsRandom),
-        );
+        )
+        .unwrap();
         let (client, hello) = ClientHandshake::<L>::start(
             &[7; 32],
             &server,
@@ -1837,7 +1838,7 @@ mod tests {
         peer.read_to_end(&mut written).unwrap();
         let rest = written.strip_prefix(&reply[..]).expect("the reply first");
         client.push(&reply);
-        let (mut transport, limits, key, _) = client.finish().unwrap().unwrap();
+        let (mut transport, limits, key, ..) = client.finish().unwrap().unwrap();
         transport.push(rest);
         let mut opened = Vec::new();
         transport.open(&mut opened).unwrap();
@@ -1906,7 +1907,7 @@ mod tests {
         let (mut client, transport, reply) = handshaken(LIMITS);
         let connection = Connection::new(session(), transport, reply.clone());
         client.push(&reply);
-        let (mut transport, limits, key, _) = client.finish().unwrap().unwrap();
+        let (mut transport, limits, key, ..) = client.finish().unwrap().unwrap();
         let mut ended = session();
         ended.fence();
         ended.fenced(Some(ingest::fenced(&key.response, HELLO)));
@@ -2887,6 +2888,7 @@ mod tests {
                 TTL,
                 std::sync::Arc::new(taipe_wire::OsRandom),
             )
+            .unwrap()
             .serve(
                 &mut theirs,
                 INCARNATION,

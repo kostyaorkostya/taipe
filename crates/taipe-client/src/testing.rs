@@ -11,7 +11,9 @@ use taipe_core::search::{Ambiguous, Page, Shown};
 use taipe_wire::auth::{
     Authorized, ConnectionId, ConnectionKeyRoot, Forwarded, VoucherKey, WorkerKeys,
 };
-use taipe_wire::noise::{Answer, HASH_LEN, HelloReader, ServerKey, ServerKeys, Transport};
+use taipe_wire::noise::{
+    Answer, HASH_LEN, HelloReader, ServerKey, ServerKeys, StartNonce, Transport,
+};
 use taipe_wire::query::{
     self, Failure, ListArgs, QueryServer, SearchArgs, ShowArgs, Unauthenticated,
 };
@@ -238,6 +240,7 @@ pub fn hello_announcing(
                     limits,
                     &connection_keys,
                     LIFETIME,
+                    StartNonce([0; StartNonce::LEN]),
                     &(Arc::new(OsRandom) as Arc<dyn Random + Send + Sync>),
                 )
                 .expect("a reply");

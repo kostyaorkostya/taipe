@@ -160,7 +160,7 @@ impl<S: Stream> Connection<S> {
         )?;
         write_by(&mut stream, &hello, deadline, &*clock)?;
         let mut chunk = vec![0; READ_CHUNK];
-        let (transport, limits, keys, lifetime) = loop {
+        let (transport, limits, keys, lifetime, _) = loop {
             let read = read_by(&mut stream, &mut chunk, deadline, &*clock)?;
             if read == 0 {
                 return Err(ConnectError::Closed);

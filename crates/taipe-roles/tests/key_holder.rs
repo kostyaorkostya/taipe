@@ -1,5 +1,6 @@
 use std::io::Write;
 use std::os::unix::net;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 use taipe_core::clock::Instant;
@@ -11,8 +12,10 @@ use taipe_ipc::frame::write_frame;
 use taipe_ipc::{Client, Error, IncarnationId, Protocol};
 use taipe_roles::key_holder::{Handshake, Handshaken, KeyHolder, Server};
 use taipe_wire::auth::{ConnectionId, Listener, Method};
-use taipe_wire::noise::{ClientHandshake, HelloReader, Lifetime, ServerKey, ServerKeys};
-use taipe_wire::{ingest, query};
+use taipe_wire::noise::{
+    ClientHandshake, HelloReader, Lifetime, ServerKey, ServerKeys, StartNonce,
+};
+use taipe_wire::{OsRandom, Random, RandomError, ingest, query};
 use zeroize::Zeroizing;
 
 pub mod keys;
@@ -35,14 +38,47 @@ fn server_key(byte: u8) -> ServerKey {
 /// A key holder of the ingest listener holding the primary key of 42 bytes
 /// and the previous key of 43.
 fn key_holder() -> Server<ingest::Limits> {
+    started(std::sync::Arc::new(taipe_wire::OsRandom))
+}
+
+/// A key holder as [`key_holder`], drawing from `random`.
+fn started(random: Arc<dyn Random + Send + Sync>) -> Server<ingest::Limits> {
     Server::new(
         ServerKeys::new(vec![server_key(42), server_key(43)]),
         ticket_key(),
         connection_key_root(),
         LIMITS,
         TTL,
-        std::sync::Arc::new(taipe_wire::OsRandom),
+        random,
     )
+    .unwrap()
+}
+
+/// Fills its first draw of a start nonce's length with `first`, and every
+/// other one from the operating system's source.
+struct FirstDraw(Mutex<Option<[u8; StartNonce::LEN]>>);
+
+impl FirstDraw {
+    fn of(first: [u8; StartNonce::LEN]) -> Arc<Self> {
+        Arc::new(Self(Mutex::new(Some(first))))
+    }
+}
+
+impl Random for FirstDraw {
+    fn fill(&self, bytes: &mut [u8]) -> Result<(), RandomError> {
+        let first = self
+            .0
+            .lock()
+            .unwrap()
+            .take_if(|_| bytes.len() == StartNonce::LEN);
+        match first {
+            Some(first) => {
+                bytes.copy_from_slice(&first);
+                Ok(())
+            }
+            None => OsRandom.fill(bytes),
+        }
+    }
 }
 
 /// Starts a client of `L`'s service pinning `server`, and returns it with the
@@ -65,19 +101,19 @@ fn hello<L: taipe_wire::noise::Limits>(server: &ServerKey) -> (ClientHandshake<L
 
 /// Completes the handshake of `client` with `handshaken`, and checks that a
 /// frame each way arrives and that the reply carries the request key of the
-/// connection its ticket names. Returns the limits and the lifetime the
-/// reply carries.
+/// connection its ticket names. Returns the limits, the lifetime and the
+/// start nonce the reply carries.
 fn complete<L: taipe_wire::noise::Limits>(
     mut client: ClientHandshake<L>,
     handshaken: Handshaken,
-) -> (L, Lifetime) {
+) -> (L, Lifetime, StartNonce) {
     let connection = handshaken.ticket.connection;
     let (mut server, mut wire) = handshaken
         .answer
         .into_parts(std::rc::Rc::new(taipe_wire::OsRandom));
     server.seal(b"from the server", &mut wire).unwrap();
     client.push(&wire);
-    let (mut client, limits, key, lifetime) = client.finish().unwrap().unwrap();
+    let (mut client, limits, key, lifetime, start_nonce) = client.finish().unwrap().unwrap();
     assert_eq!(
         key.request.mac(Method::Head, 1, &[2; 32]),
         mac_of(connection)
@@ -91,7 +127,7 @@ fn complete<L: taipe_wire::noise::Limits>(
     data.clear();
     server.open(&mut data).unwrap();
     assert_eq!(data, b"from the client");
-    (limits, lifetime)
+    (limits, lifetime, start_nonce)
 }
 
 /// Returns the MAC of a head request 1 hashing to `[2; 32]` under the
@@ -120,7 +156,7 @@ fn a_key_holder_answers_a_hello_with_a_ticket_naming_its_client_and_key() {
 }
 
 #[test]
-fn a_query_key_holder_mints_tickets_for_the_query_listener() {
+fn a_query_key_holder_mints_tickets_for_the_query_listener_and_replies_a_zero_nonce() {
     let limits = query::Limits { max_in_flight: 3 };
     let key_holder = Server::new(
         server_key(42).into(),
@@ -128,15 +164,32 @@ fn a_query_key_holder_mints_tickets_for_the_query_listener() {
         connection_key_root(),
         limits,
         TTL,
-        std::sync::Arc::new(taipe_wire::OsRandom),
-    );
+        FirstDraw::of([9; StartNonce::LEN]),
+    )
+    .unwrap();
     let (client, mut request) = hello::<query::Limits>(&server_key(42));
     request.candidates = vec![0];
     let handshaken = key_holder
         .handshake(&request, Instant::from_nanos(0))
         .unwrap();
     assert_eq!(handshaken.ticket.listener, Listener::Query);
-    assert_eq!(complete(client, handshaken).0, limits);
+    let (announced, _, start_nonce) = complete(client, handshaken);
+    assert_eq!(announced, limits);
+    assert_eq!(start_nonce, StartNonce([0; StartNonce::LEN]));
+}
+
+#[test]
+fn an_ingest_key_holder_replies_the_nonce_it_drew_as_it_started_in_every_reply() {
+    for drawn in [[1, 2, 3, 4, 5, 6, 7, 8], [8, 7, 6, 5, 4, 3, 2, 1]] {
+        let key_holder = started(FirstDraw::of(drawn));
+        for _ in 0..2 {
+            let (client, request) = hello::<ingest::Limits>(&server_key(42));
+            let handshaken = key_holder
+                .handshake(&request, Instant::from_nanos(0))
+                .unwrap();
+            assert_eq!(complete(client, handshaken).2, StartNonce(drawn));
+        }
+    }
 }
 
 #[test]
@@ -148,7 +201,7 @@ fn a_ticket_carries_a_lifetime_within_the_ttl_that_its_reply_carries_to_the_mill
     let lifetime = handshaken.ticket.lifetime;
     let ttl = u64::try_from(TTL.as_nanos()).unwrap();
     assert!(ttl / 2 <= lifetime && lifetime <= ttl, "{lifetime}");
-    let (_, announced) = complete(client, handshaken);
+    let (_, announced, _) = complete(client, handshaken);
     let replied = SystemClock.now();
     let lasting = Duration::from_millis(lifetime / 1_000_000)
         .checked_sub(Lifetime::MARGIN)

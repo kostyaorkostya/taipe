@@ -14,7 +14,7 @@ use taipe_wire::ingest::{Answer, Event, IngestClient};
 use taipe_wire::message::{Framed, MessageReader, write_encoded, write_message};
 use taipe_wire::noise::{
     Answered, ClientHandshake, HandshakeError, HelloReader, KEY_LEN, Limits, Reached, ServerKey,
-    ServerKeys, Transport, TransportError,
+    ServerKeys, StartNonce, Transport, TransportError,
 };
 use taipe_wire::{OsRandom, Random, RandomError, ingest, query};
 use zeroize::Zeroizing;
@@ -22,6 +22,8 @@ use zeroize::Zeroizing;
 const PARAMS: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
 /// The lifetime every reply announces, in nanoseconds.
 const LIFETIME: u64 = 60_000_000_000;
+/// The start nonce every reply announces.
+const START_NONCE: StartNonce = StartNonce([0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7]);
 const LIMITS: ingest::Limits = ingest::Limits {
     line_ceiling: 1 << 20,
     max_in_flight: 8,
@@ -100,6 +102,7 @@ fn answer<L: Limits>(server: &Keys, hello: &[u8], limits: &L) -> Option<Answered
             limits,
             &connection_keys(),
             LIFETIME,
+            START_NONCE,
             &random(),
         )
         .unwrap()
@@ -123,8 +126,10 @@ fn established(first: &[u8]) -> (Transport, Transport, Vec<u8>) {
     let (mut server, mut reply) = answered.answer.into_parts(Rc::new(OsRandom));
     server.seal(first, &mut reply).unwrap();
     client.push(&reply);
-    let (mut client, limits, keys, _) = client.finish().unwrap().expect("the reply arrived whole");
+    let (mut client, limits, keys, _, start_nonce) =
+        client.finish().unwrap().expect("the reply arrived whole");
     assert_eq!(limits, LIMITS);
+    assert_eq!(start_nonce, START_NONCE);
     assert_eq!(
         keys.request.mac(Method::Head, 1, &[2; 32]),
         request_key().mac(Method::Head, 1, &[2; 32])
@@ -185,6 +190,7 @@ fn a_hello_to_another_servers_key_is_never_answered() {
                         &LIMITS,
                         &connection_keys(),
                         LIFETIME,
+                        START_NONCE,
                         &random()
                     )
                     .unwrap()
@@ -293,6 +299,7 @@ fn a_server_without_randomness_sends_no_reply() {
             &LIMITS,
             &connection_keys(),
             LIFETIME,
+            START_NONCE,
             &failing,
         ),
         Err(HandshakeError::Random(_))
@@ -344,6 +351,7 @@ fn a_reply_whose_randomness_fails_at_any_draw_fails_with_it() {
             &LIMITS,
             &connection_keys(),
             LIFETIME,
+            START_NONCE,
             &random,
         ) {
             Ok(answered) => {
@@ -632,13 +640,13 @@ fn replies_vary_in_length_between_their_services_shortest_and_longest() {
     let ingest = reply_rests(&LIMITS);
     assert!(ingest.len() > 1, "{ingest:?}");
     assert!(
-        ingest.iter().all(|rest| (1236..=2259).contains(rest)),
+        ingest.iter().all(|rest| (1244..=2267).contains(rest)),
         "{ingest:?}"
     );
     let query = reply_rests(&QUERY_LIMITS);
     assert!(query.len() > 1, "{query:?}");
     assert!(
-        query.iter().all(|rest| (1228..=2251).contains(rest)),
+        query.iter().all(|rest| (1236..=2259).contains(rest)),
         "{query:?}"
     );
 }
@@ -654,12 +662,12 @@ fn reply_header_to<L: Limits>(rest: u16) -> Result<(), HandshakeError> {
 
 #[test]
 fn reply_lengths_are_bounded_by_each_services_shortest_and_longest_reply() {
-    for (rest, waits) in [(1235, false), (1236, true), (2259, true), (2260, false)] {
+    for (rest, waits) in [(1243, false), (1244, true), (2267, true), (2268, false)] {
         let read = reply_header_to::<ingest::Limits>(rest);
         assert_eq!(read.is_ok(), waits, "an ingest reply's rest of {rest}");
         assert!(read.is_ok() || matches!(read, Err(HandshakeError::Malformed)));
     }
-    for (rest, waits) in [(1227, false), (1228, true), (2251, true), (2252, false)] {
+    for (rest, waits) in [(1235, false), (1236, true), (2259, true), (2260, false)] {
         let read = reply_header_to::<query::Limits>(rest);
         assert_eq!(read.is_ok(), waits, "a query reply's rest of {rest}");
         assert!(read.is_ok() || matches!(read, Err(HandshakeError::Malformed)));
@@ -773,6 +781,7 @@ fn a_hello_to_each_key_is_answered_under_it_and_completes() {
                 &LIMITS,
                 &connection_keys(),
                 LIFETIME,
+                START_NONCE,
                 &random(),
             )
             .unwrap()
@@ -803,6 +812,7 @@ fn a_key_holder_tries_each_candidate_until_one_decrypts() {
                 &LIMITS,
                 &connection_keys(),
                 LIFETIME,
+                START_NONCE,
                 &random(),
             )
             .unwrap();
@@ -815,6 +825,7 @@ fn a_key_holder_tries_each_candidate_until_one_decrypts() {
             &LIMITS,
             &connection_keys(),
             LIFETIME,
+            START_NONCE,
             &random()
         )
         .unwrap()
@@ -827,6 +838,7 @@ fn a_key_holder_tries_each_candidate_until_one_decrypts() {
             &LIMITS,
             &connection_keys(),
             LIFETIME,
+            START_NONCE,
             &random()
         )
         .unwrap()
@@ -847,6 +859,7 @@ fn a_key_holder_answers_nothing_for_a_candidate_naming_no_key_or_a_key_twice() {
             &LIMITS,
             &connection_keys(),
             LIFETIME,
+            START_NONCE,
             &random()
         )
         .unwrap()
@@ -860,6 +873,7 @@ fn a_key_holder_answers_nothing_for_a_candidate_naming_no_key_or_a_key_twice() {
                 &LIMITS,
                 &connection_keys(),
                 LIFETIME,
+                START_NONCE,
                 &random()
             )
             .unwrap()
@@ -888,6 +902,7 @@ fn a_key_holder_answers_nothing_for_a_hello_longer_than_any() {
             &LIMITS,
             &connection_keys(),
             LIFETIME,
+            START_NONCE,
             &random()
         )
         .unwrap()
@@ -901,6 +916,7 @@ fn a_key_holder_answers_nothing_for_a_hello_longer_than_any() {
             &LIMITS,
             &connection_keys(),
             LIFETIME,
+            START_NONCE,
             &random()
         )
         .unwrap()
@@ -929,6 +945,7 @@ fn a_hello_to_neither_key_is_discarded() {
                     &LIMITS,
                     &connection_keys(),
                     LIFETIME,
+                    START_NONCE,
                     &random()
                 )
                 .unwrap()
@@ -994,6 +1011,7 @@ fn a_hello_hashes_alike_when_replayed_and_apart_to_each_key() {
             &LIMITS,
             &connection_keys(),
             LIFETIME,
+            START_NONCE,
             &random(),
         )
         .unwrap()
@@ -1013,7 +1031,7 @@ fn a_finished_client_verifies_what_is_macd_under_the_key_holders_response_key() 
     let (mut handshake, hello) = hello_to::<ingest::Limits>(&client_keys, &server_keys.public);
     let reply = answer(&server_keys, &hello, &LIMITS).unwrap().answer.reply;
     handshake.push(&reply);
-    let (_, limits, keys, _) = handshake.finish().unwrap().unwrap();
+    let (_, limits, keys, ..) = handshake.finish().unwrap().unwrap();
     let mut client = IngestClient::new(limits, keys);
     let id = client.head(b"/a").unwrap();
     let mut sent = Vec::new();

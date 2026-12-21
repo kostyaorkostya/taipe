@@ -239,7 +239,7 @@ impl Ingest {
         .unwrap();
         stream.write_all(&hello).ok()?;
         let mut chunk = vec![0; 1 << 16];
-        let (transport, limits, keys, _) = loop {
+        let (transport, limits, keys, ..) = loop {
             let read = stream.read(&mut chunk).ok()?;
             if read == 0 {
                 return None;

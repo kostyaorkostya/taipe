@@ -79,6 +79,7 @@ pub async fn key_holder<L: Limits + Send + 'static>(
             ttl,
             std::sync::Arc::new(taipe_wire::OsRandom),
         )
+        .unwrap()
         .serve(
             &mut theirs,
             incarnation,
