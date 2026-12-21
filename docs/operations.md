@@ -759,16 +759,16 @@ This term holds only within the output of `status`:
 
 ## A client's credential
 
-The admin server's `identity issue` makes a credential and prints it.
+The admin CLI's `identity issue` makes a credential and prints it.
 Instead, `taipe keygen` and `taipe-collector keygen` make the key pair on
-the client host, and the operator grants its public key with `identity
-grant --key`, so the private key never leaves that host. Both commands
+the client host, and the operator grants an identity for its public key
+with `identity grant --key`, so the private key never leaves that host. Both commands
 are the same:
 
 - `keygen --server-key <hex>` takes the server's public key, as each front
   reports it and `taipe-server public-key` prints it. It reads no
   configuration, connects to nothing and does not narrow itself; the
-  client narrows itself as before when it runs. A command line that gives
+  client narrows itself when it runs. A command line that gives
   `taipe keygen` a `--config` or a `--topic`, or `taipe-collector keygen`
   a `--config`, is refused.
 - With `-o <file>` (`--output`) it writes the credential to a new file of
@@ -780,7 +780,10 @@ are the same:
   `server_key` that `identity issue` prints, without the `identity`. The
   public key is 64 hex digits, as `identity grant --key` takes it.
 - It exits 0 once both are written, 1 when it cannot draw random bytes,
-  write the file or print, and 2 for a command line it refuses.
+  write or sync the file or its directory, or print, and 2 for a command
+  line it refuses. A file it made before such a failure is left, without
+  its public key printed, and must be removed before keygen writes there
+  again.
 
 A configuration's `credential` names a credential file, or holds the
 credential inline as a table of the same two keys:
