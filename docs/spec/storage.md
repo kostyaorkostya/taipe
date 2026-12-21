@@ -298,8 +298,7 @@ not stop at the first:
 - gaps in the LSNs.
 
 It reads one generation per read transaction, and the topic chain in
-batches, each in its own. It sees a consistent head and entries without
-holding a snapshot long enough to stall checkpoints.
+batches, each in its own.
 
 ## References
 
