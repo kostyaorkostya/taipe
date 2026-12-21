@@ -94,7 +94,7 @@ async fn finishing_carries_out_what_was_sent_and_takes_no_more(upload: &mut dyn 
     let start_nonce = upload.start_nonce();
     upload.finish().await.expect("a clean end");
     assert!(upload.head(&stream).is_err(), "a request after finishing");
-    upload.reconnect().await;
+    upload.reconnect().await.expect("a destination reconnects");
     assert_eq!(
         upload.start_nonce(),
         start_nonce,

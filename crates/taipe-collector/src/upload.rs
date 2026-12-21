@@ -1,5 +1,6 @@
 use std::io;
 use std::num::NonZeroUsize;
+use std::path::PathBuf;
 use std::time::Duration;
 use taipe_core::clock::Instant;
 
@@ -39,7 +40,12 @@ pub trait Upload {
     /// with why. Not to be dropped before it is ready.
     fn take_end(&mut self) -> Waiting<'_, ()>;
 
-    fn reconnect(&mut self) -> Waiting<'_, ()>;
+    /// Connects again, after a wait, until it connects.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UploadError::Refused`] if a connect is refused for good.
+    fn reconnect(&mut self) -> Waiting<'_, Result<(), UploadError>>;
 
     /// Ends the connection before the collector stops or reconnects: the
     /// destination answers what it was sent, and those answers are dropped.
@@ -86,6 +92,10 @@ pub enum UploadError {
     Busy(Duration),
     #[error("the connection ended: {0}")]
     Ended(String),
+    /// A connect to the Unix socket at `path` was refused with `EACCES`:
+    /// started again, the collector narrows itself to what is there then.
+    #[error("connecting to {} is refused: {source}", path.display())]
+    Refused { path: PathBuf, source: io::Error },
     #[error(transparent)]
     Io(#[from] io::Error),
 }

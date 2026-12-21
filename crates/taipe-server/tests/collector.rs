@@ -34,12 +34,13 @@ fn served(dir: &Path) -> (Server, Credential) {
 
 async fn connect(server: &Server, credential: Credential) -> Upload {
     Upload::connect(
-        vec![server.address("ingest")],
+        taipe_collector::Reach::Tcp(vec![server.address("ingest")]),
         credential,
         std::sync::Arc::new(taipe_wire::OsRandom),
         Box::new(taipe_core::clock::SystemClock),
     )
     .await
+    .expect("a TCP dial is not refused")
 }
 
 fn stored(dir: &Path) -> Vec<(String, u32, String)> {

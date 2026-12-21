@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
+use taipe_client::ServerAddress;
 use taipe_core::log;
 use taipe_log::LogConfig;
 use taipe_wire::ingest::MAX_HARNESS;
@@ -14,9 +15,9 @@ use crate::{BadPattern, FilePatterns};
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CollectorConfig {
-    /// The ingest listener, `host:port`, resolved once as the collector
-    /// starts.
-    pub server: String,
+    /// The ingest listener, `host:port` resolved once as the collector
+    /// starts, or a forwarder's Unix socket.
+    pub server: ServerAddress,
     /// The file of the collector's credential: as given if absolute, else in
     /// `$CREDENTIALS_DIRECTORY` when systemd sets it, else beside this file.
     pub credential: PathBuf,
@@ -294,6 +295,23 @@ write_once = ["**/subagents/*.meta.json", "**/tool-results/*.txt"]
             config.credential_path(path, credentials),
             Path::new("/c.json")
         );
+    }
+
+    #[test]
+    fn a_server_is_a_unix_socket_only_after_unix_and_a_slash() {
+        let server = |server: &str| {
+            config(&ONE_ROOT.replace("taipe.example.net:7420", server)).map(|config| config.server)
+        };
+        assert_eq!(
+            server("unix:/run/taipe/ingest.sock").unwrap(),
+            ServerAddress::Unix("/run/taipe/ingest.sock".into())
+        );
+        assert_eq!(
+            server("unix:7420").unwrap(),
+            ServerAddress::Tcp("unix:7420".to_owned())
+        );
+        let refused = server("taipe.example.net").unwrap_err().to_string();
+        assert!(refused.contains("`server` is neither"), "{refused}");
     }
 
     #[test]

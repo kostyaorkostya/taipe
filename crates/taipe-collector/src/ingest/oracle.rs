@@ -216,7 +216,10 @@ impl Plan {
             world: Rc::clone(&world),
         };
         loop {
-            destination.reconnect().await;
+            destination
+                .reconnect()
+                .await
+                .expect("the in-memory destination reconnects");
             let mut ingestion = Ingestion::new(&mut destination, &Fixed);
             world.borrow_mut().start(Rc::clone(&ingestion.offers));
             let driver = Rc::clone(&world);
@@ -865,11 +868,11 @@ impl Upload for Destination {
         Box::pin(std::future::pending())
     }
 
-    fn reconnect(&mut self) -> Waiting<'_, ()> {
+    fn reconnect(&mut self) -> Waiting<'_, Result<(), UploadError>> {
         self.world.borrow_mut().expired = false;
         let reconnected = self.upload.borrow_mut().reconnect().now_or_never();
-        reconnected.expect("the in-memory destination reconnects at once");
-        Box::pin(async {})
+        let reconnected = reconnected.expect("the in-memory destination reconnects at once");
+        Box::pin(async { reconnected })
     }
 
     fn finish(&mut self) -> Waiting<'_, Result<(), UploadError>> {

@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::io;
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::process::ExitCode;
@@ -18,7 +18,7 @@ use taipe_sys::{Sandbox, SandboxError, SignalFd, Syscalls, Tree};
 use taipe_wire::OsRandom;
 use tracing::{info, warn};
 
-use crate::{CollectorConfig, ConfigError, Ingestion, Roots, Server, UploadError, Waiting};
+use crate::{CollectorConfig, ConfigError, Ingestion, Reach, Roots, Server, UploadError, Waiting};
 
 /// How the collector ended, as its exit status. Those that starting it
 /// again would only repeat have statuses of their own, for systemd's
@@ -110,7 +110,7 @@ struct Service {
     config: CollectorConfig,
     sink: Sink,
     credential: Credential,
-    addresses: Vec<SocketAddr>,
+    reach: Reach,
 }
 
 impl Service {
@@ -126,22 +126,20 @@ impl Service {
         let sink = config.log.init(Self::ROLE)?;
         let credentials = env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
         let credential = Credential::load(&config.credential_path(path, credentials.as_deref()))?;
-        let addresses: Vec<_> = config
-            .server
-            .to_socket_addrs()
-            .map_err(|error| RunError::Resolve(config.server.clone(), error))?
-            .collect();
-        info!(server = config.server, ?addresses, "resolved the server");
+        let reach = Reach::resolve(&config.server)
+            .map_err(|error| RunError::Resolve(config.server.to_string(), error))?;
+        if let Reach::Tcp(addresses) = &reach {
+            info!(server = %config.server, ?addresses, "resolved the server");
+        }
         Ok(Self {
             config,
             sink,
             credential,
-            addresses,
+            reach,
         })
     }
 
     fn sandbox(&self) -> Sandbox {
-        let ports: BTreeSet<u16> = self.addresses.iter().map(SocketAddr::port).collect();
         let sandbox = self
             .config
             .roots
@@ -149,9 +147,16 @@ impl Service {
             .fold(Sandbox::new(), |sandbox, root| {
                 sandbox.tree(&root.path, Tree::Read)
             });
-        let sandbox = ports
-            .into_iter()
-            .fold(sandbox, Sandbox::connect)
+        let sandbox = match &self.reach {
+            Reach::Tcp(addresses) => addresses
+                .iter()
+                .map(SocketAddr::port)
+                .collect::<BTreeSet<u16>>()
+                .into_iter()
+                .fold(sandbox, Sandbox::connect),
+            Reach::Unix(path) => sandbox.connect_unix(path),
+        };
+        let sandbox = sandbox
             .allow(Syscalls::ReadFiles)
             .allow(Syscalls::Watch)
             .allow(Syscalls::Poll)
@@ -165,6 +170,9 @@ impl Service {
     fn run(self, signals: SignalFd) -> Result<(), RunError> {
         let landlock = self.sandbox().apply()?;
         info!(landlock = landlock.name(), "sandboxed");
+        if let Some(path) = self.reach.unheld(landlock) {
+            warn!(path = %path.display(), "cannot narrow to the server's socket");
+        }
         compio::runtime::Runtime::new()?.block_on(async {
             let mut stop: Waiting<'static, ()> = Box::pin(signalled(PollFd::new(signals)?));
             let roots = Roots::open(
@@ -174,13 +182,13 @@ impl Service {
             )
             .map_err(RunError::Roots)?;
             let connecting = pin!(Server::connect(
-                self.addresses,
+                self.reach,
                 self.credential,
                 Arc::new(OsRandom),
                 Box::new(SystemClock),
             ));
             let mut server = match select(connecting, stop.as_mut()).await {
-                Either::Left((server, _)) => server,
+                Either::Left((server, _)) => server?,
                 Either::Right(((), _)) => return Ok(()),
             };
             Ingestion::new(&mut server, &SystemClock)
@@ -204,5 +212,59 @@ async fn signalled(signals: PollFd<SignalFd>) {
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Returns a collector of one root, `/srv/roots/claude`, reaching
+    /// `server`, reporting to standard error.
+    fn service(server: &str) -> Service {
+        let config: CollectorConfig = toml::from_str(&format!(
+            "server = \"{server}\"\ncredential = \"c\"\n\n[[root]]\nname = \"claude\"\n\
+             path = \"/srv/roots/claude\"\nharness = \"claude-code-cli\"\n\
+             transcripts = [\"**/*.jsonl\"]\n"
+        ))
+        .unwrap();
+        let reach = Reach::resolve(&config.server).unwrap();
+        Service {
+            config,
+            sink: Sink::Stderr,
+            credential: Credential {
+                private_key: [7; 32].into(),
+                server_key: [42; 32],
+            },
+            reach,
+        }
+    }
+
+    fn reading_the_root() -> Sandbox {
+        Sandbox::new().tree("/srv/roots/claude", Tree::Read)
+    }
+
+    fn the_rest(sandbox: Sandbox) -> Sandbox {
+        sandbox
+            .allow(Syscalls::ReadFiles)
+            .allow(Syscalls::Watch)
+            .allow(Syscalls::Poll)
+            .allow(Syscalls::Ancillary)
+    }
+
+    #[test]
+    fn a_unix_server_is_narrowed_to_its_socket_and_no_port() {
+        assert_eq!(
+            service("unix:/run/taipe/ingest.sock").sandbox(),
+            the_rest(reading_the_root().connect_unix("/run/taipe/ingest.sock"))
+        );
+    }
+
+    #[test]
+    fn a_tcp_server_is_narrowed_to_its_port_as_before() {
+        assert_eq!(
+            service("127.0.0.1:7420").sandbox(),
+            the_rest(reading_the_root().connect(7420))
+        );
     }
 }

@@ -1,8 +1,11 @@
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 use taipe_core::clock::{Clock as _, SystemClock};
@@ -128,4 +131,96 @@ fn a_signal_stops_a_collector_still_reaching_for_its_server() {
     kill_process(pid, Signal::TERM).unwrap();
     let status = exited(child, Duration::from_secs(5));
     assert_exit(status, Exit::Stopped);
+}
+
+/// Starts the collector on `config` with its reports on a pipe, and returns
+/// it and the reports.
+fn start_reporting(config: &Path) -> (Child, BufReader<std::process::ChildStderr>) {
+    let mut child = Command::new(BIN)
+        .arg("--config")
+        .arg(config)
+        .env_remove("CREDENTIALS_DIRECTORY")
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let reports = BufReader::new(child.stderr.take().unwrap());
+    (child, reports)
+}
+
+#[test]
+fn a_collector_narrowed_to_a_unix_socket_sends_its_hello_through_it() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("ingest.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let config = configure(dir.path(), &format!("unix:{}", path.display()));
+    let (child, mut reports) = start_reporting(&config);
+    let (taken, hello) = mpsc::channel();
+    thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut byte = [0];
+        let read = stream.read(&mut byte).unwrap();
+        let _ = taken.send((read, stream));
+    });
+    let (read, _stream) = hello
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the collector connected and sent its hello");
+    assert_eq!(read, 1);
+    kill_process(Pid::from_child(&child), Signal::TERM).unwrap();
+    let status = exited(child, Duration::from_secs(5));
+    assert_exit(status, Exit::Stopped);
+    let mut text = String::new();
+    reports.read_to_string(&mut text).unwrap();
+    let sandboxed = text
+        .lines()
+        .find(|line| line.contains("\"sandboxed\""))
+        .expect("the collector reports how it is sandboxed");
+    let partially = sandboxed.contains("\"partially\"");
+    assert_eq!(
+        text.contains("cannot narrow to the server's socket"),
+        partially,
+        "{text}"
+    );
+}
+
+#[test]
+fn a_unix_socket_missing_as_the_collector_narrows_itself_fails_it() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("missing.sock");
+    let config = configure(dir.path(), &format!("unix:{}", path.display()));
+    let (child, mut reports) = start_reporting(&config);
+    let status = exited(child, Duration::from_secs(10));
+    assert_exit(status, Exit::Failed);
+    let mut text = String::new();
+    reports.read_to_string(&mut text).unwrap();
+    assert!(text.contains("Landlock cannot open"), "{text}");
+}
+
+#[test]
+fn a_connect_to_the_unix_socket_refused_with_eacces_fails_the_collector() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("ingest.sock");
+    let _listener = UnixListener::bind(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    let config = configure(dir.path(), &format!("unix:{}", path.display()));
+    let (child, mut reports) = start_reporting(&config);
+    let status = exited(child, Duration::from_secs(10));
+    assert_exit(status, Exit::Failed);
+    let mut text = String::new();
+    reports.read_to_string(&mut text).unwrap();
+    assert!(text.contains("is refused"), "{text}");
+}
+
+#[test]
+fn a_server_of_neither_form_is_refused_as_a_configuration() {
+    let dir = TempDir::new().unwrap();
+    let config = configure(dir.path(), "taipe.example.net");
+    let (child, mut reports) = start_reporting(&config);
+    let status = exited(child, Duration::from_secs(10));
+    assert_exit(status, Exit::Refused);
+    let mut text = String::new();
+    reports.read_to_string(&mut text).unwrap();
+    assert!(text.contains("`server` is neither"), "{text}");
 }

@@ -1,15 +1,19 @@
-use std::net::SocketAddr;
+use std::io;
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use taipe_core::clock::Instant;
 
 use compio::BufResult;
-use compio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use compio::net::TcpStream;
+use compio::buf::{IoBuf, IoBufMut};
+use compio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use compio::net::{TcpStream, UnixStream};
 use compio::time::timeout;
-use taipe_client::Credential;
+use taipe_client::{Credential, ServerAddress};
 use taipe_core::clock::Clock;
 use taipe_core::log::Append;
+use taipe_sys::Enforced;
 use taipe_wire::ingest::{self, AppendFailure, Event, Failure, IngestClient, Reason, SendError};
 use taipe_wire::noise::{
     ClientHandshake, Established, HandshakeError, StartNonce, Transport, TransportError,
@@ -36,8 +40,45 @@ pub struct Server {
     unavailable_until: Instant,
 }
 
+/// How the collector reaches the ingest listener once it has read its
+/// configuration: the addresses its server's name resolved to, or a
+/// forwarder's Unix socket.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Reach {
+    Tcp(Vec<SocketAddr>),
+    Unix(PathBuf),
+}
+
+impl Reach {
+    /// Resolves `server`'s name, if it has one.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of resolving the name.
+    pub fn resolve(server: &ServerAddress) -> io::Result<Self> {
+        Ok(match server {
+            ServerAddress::Tcp(name) => Self::Tcp(name.to_socket_addrs()?.collect()),
+            ServerAddress::Unix(path) => Self::Unix(path.clone()),
+        })
+    }
+
+    /// Returns the Unix socket the collector cannot be held to where the
+    /// kernel enforced its sandbox as `enforced` tells: one Landlock runs
+    /// without checking connecting to a Unix socket at a path. Without
+    /// Landlock the sandbox's own report says as much.
+    #[must_use]
+    pub fn unheld(&self, enforced: Enforced) -> Option<&Path> {
+        match self {
+            Self::Unix(path) if enforced != Enforced::Not && !enforced.checks_unix_paths() => {
+                Some(path)
+            }
+            Self::Tcp(_) | Self::Unix(_) => None,
+        }
+    }
+}
+
 struct Dialer {
-    addresses: Vec<SocketAddr>,
+    reach: Reach,
     credential: Credential,
     backoff: Backoff,
     handshake_wait: Duration,
@@ -61,8 +102,61 @@ struct Connected {
     start_nonce: StartNonce,
 }
 
+/// A connection's stream, over TCP or a Unix socket.
+enum Socket {
+    Tcp(TcpStream),
+    Unix(UnixStream),
+}
+
+impl Socket {
+    /// Resolves once something can be read, or the stream failed: by a peek
+    /// over TCP, which returns the error, and by readiness over a Unix
+    /// socket, whose error the next read returns.
+    async fn readable(&self) -> io::Result<()> {
+        match self {
+            Self::Tcp(stream) => {
+                let BufResult(peeked, _) = stream.peek(Vec::with_capacity(1)).await;
+                peeked.map(drop)
+            }
+            Self::Unix(stream) => stream.to_poll_fd()?.read_ready().await,
+        }
+    }
+}
+
+impl AsyncRead for Socket {
+    async fn read<B: IoBufMut>(&mut self, buf: B) -> BufResult<usize, B> {
+        match self {
+            Self::Tcp(stream) => stream.read(buf).await,
+            Self::Unix(stream) => stream.read(buf).await,
+        }
+    }
+}
+
+impl AsyncWrite for Socket {
+    async fn write<T: IoBuf>(&mut self, buf: T) -> BufResult<usize, T> {
+        match self {
+            Self::Tcp(stream) => stream.write(buf).await,
+            Self::Unix(stream) => stream.write(buf).await,
+        }
+    }
+
+    async fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Tcp(stream) => stream.flush().await,
+            Self::Unix(stream) => stream.flush().await,
+        }
+    }
+
+    async fn shutdown(&mut self) -> io::Result<()> {
+        match self {
+            Self::Tcp(stream) => stream.shutdown().await,
+            Self::Unix(stream) => stream.shutdown().await,
+        }
+    }
+}
+
 struct Live {
-    stream: TcpStream,
+    stream: Socket,
     transport: Transport,
     client: IngestClient,
     plain: Vec<u8>,
@@ -80,14 +174,21 @@ impl Server {
     const UNAVAILABLE_FIRST: Duration = Duration::from_secs(1);
     const UNAVAILABLE_MAX: Duration = Duration::from_secs(60);
 
+    /// Connects to the ingest listener by `reach`, at once and then after
+    /// each failed attempt's backoff.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UploadError::Refused`] if a connect to the Unix socket is
+    /// refused with `EACCES`, which the collector does not try again.
     pub async fn connect(
-        addresses: Vec<SocketAddr>,
+        reach: Reach,
         credential: Credential,
         random: Arc<dyn Random + Send + Sync>,
         clock: Box<dyn Clock>,
-    ) -> Self {
+    ) -> Result<Self, UploadError> {
         let mut dialer = Dialer {
-            addresses,
+            reach,
             credential,
             backoff: Backoff::new(Dialer::BACKOFF_FIRST, Dialer::BACKOFF_MAX),
             handshake_wait: Dialer::HANDSHAKE_FIRST,
@@ -102,9 +203,9 @@ impl Server {
             limits,
             last_start,
             start_nonce,
-        } = dialer.dial().await;
+        } = dialer.dial().await?;
         let unavailable_until = dialer.clock.now();
-        Self {
+        Ok(Self {
             dialer,
             live: Some(live),
             limits,
@@ -114,7 +215,7 @@ impl Server {
             gone: None,
             unavailable: Backoff::new(Self::UNAVAILABLE_FIRST, Self::UNAVAILABLE_MAX),
             unavailable_until,
-        }
+        })
     }
 
     /// Returns the connection and the dialer that made it, or why there is
@@ -215,16 +316,18 @@ impl Dialer {
     /// the backoff over for the next wait.
     const STABLE: Duration = Duration::from_secs(60);
 
-    /// Connects, at once and then after each failed attempt's backoff.
-    async fn dial(&mut self) -> Connected {
+    /// Connects, at once and then after each failed attempt's backoff,
+    /// until a connect to the Unix socket is refused with `EACCES`.
+    async fn dial(&mut self) -> Result<Connected, UploadError> {
         loop {
             match self.connect_any().await {
                 Ok(connected) => {
                     info!(limits = ?connected.limits, "connected");
                     self.connected_at = self.clock.now();
                     self.last_read = self.connected_at;
-                    return connected;
+                    return Ok(connected);
                 }
+                Err(error @ UploadError::Refused { .. }) => return Err(error),
                 Err(error) => warn!(%error, "cannot connect"),
             }
             compio::time::sleep(self.backoff.next(&*self.random)).await;
@@ -233,15 +336,22 @@ impl Dialer {
 
     /// Connects again after the connection ended, once [`Self::wait`] has
     /// passed.
-    async fn redial(&mut self) -> Connected {
+    async fn redial(&mut self) -> Result<Connected, UploadError> {
         compio::time::sleep(self.wait()).await;
         self.dial().await
     }
 
     async fn connect_any(&mut self) -> Result<Connected, UploadError> {
+        let addresses = match &self.reach {
+            Reach::Tcp(addresses) => addresses.clone(),
+            Reach::Unix(path) => {
+                let stream = Self::connect_unix(path)?;
+                return self.handshake(Socket::Unix(stream)).await;
+            }
+        };
         let mut last = UploadError::Ended("no address to connect to".into());
-        for index in 0..self.addresses.len() {
-            match self.connect_to(self.addresses[index]).await {
+        for address in addresses {
+            match self.connect_to(address).await {
                 Ok(connected) => return Ok(connected),
                 Err(error) => last = error,
             }
@@ -250,9 +360,30 @@ impl Dialer {
     }
 
     async fn connect_to(&mut self, address: SocketAddr) -> Result<Connected, UploadError> {
-        let mut stream = timeout(Self::CONNECT, TcpStream::connect(address))
+        let stream = timeout(Self::CONNECT, TcpStream::connect(address))
             .await
             .map_err(|_| UploadError::Ended(format!("connecting to {address} timed out")))??;
+        self.handshake(Socket::Tcp(stream)).await
+    }
+
+    /// Connects to the Unix socket at `path` without waiting: a listener
+    /// whose backlog is full fails it at once, to be tried again after the
+    /// backoff.
+    fn connect_unix(path: &Path) -> Result<UnixStream, UploadError> {
+        let stream = taipe_client::connect_unix(path, Duration::ZERO).map_err(|source| {
+            if source.kind() == io::ErrorKind::PermissionDenied {
+                UploadError::Refused {
+                    path: path.to_owned(),
+                    source,
+                }
+            } else {
+                UploadError::Ended(format!("connecting to {}: {source}", path.display()))
+            }
+        })?;
+        Ok(UnixStream::from_std(stream)?)
+    }
+
+    async fn handshake(&mut self, mut stream: Socket) -> Result<Connected, UploadError> {
         let (mut handshake, hello) = ClientHandshake::<ingest::Limits>::start(
             &self.credential.private_key,
             &self.credential.server_key,
@@ -399,11 +530,10 @@ impl Live {
     /// may be a reset, dropping it loses that error.
     async fn spoken(&mut self) {
         self.unread = self.decode().transpose();
-        if self.unread.is_none() {
-            let BufResult(peeked, _) = self.stream.peek(Vec::with_capacity(1)).await;
-            if let Err(error) = peeked {
-                self.unread = Some(Err(error.into()));
-            }
+        if self.unread.is_none()
+            && let Err(error) = self.stream.readable().await
+        {
+            self.unread = Some(Err(error.into()));
         }
     }
 
@@ -467,7 +597,7 @@ impl Upload for Server {
         })
     }
 
-    fn reconnect(&mut self) -> Waiting<'_, ()> {
+    fn reconnect(&mut self) -> Waiting<'_, Result<(), UploadError>> {
         Box::pin(async move {
             self.live = None;
             let Connected {
@@ -475,11 +605,12 @@ impl Upload for Server {
                 limits,
                 last_start,
                 start_nonce,
-            } = self.dialer.redial().await;
+            } = self.dialer.redial().await?;
             self.live = Some(live);
             self.limits = limits;
             self.last_start = last_start;
             self.start_nonce = start_nonce;
+            Ok(())
         })
     }
 
@@ -582,7 +713,7 @@ mod tests {
 
     fn dialer(address: SocketAddr) -> Dialer {
         Dialer {
-            addresses: vec![address],
+            reach: Reach::Tcp(vec![address]),
             credential: Credential {
                 private_key: [7; 32].into(),
                 server_key: *server_key().public(),
@@ -854,14 +985,15 @@ mod tests {
     async fn connect_by(address: SocketAddr, clock: Box<dyn Clock>) -> Server {
         let wait = Duration::from_secs(10);
         let connecting = Server::connect(
-            vec![address],
+            Reach::Tcp(vec![address]),
             dialer(address).credential,
             Arc::new(OsRandom),
             clock,
         );
         let mut server = timeout(wait, connecting)
             .await
-            .expect("the collector connects");
+            .expect("the collector connects")
+            .expect("the dial is not refused");
         server.answer_wait = wait;
         server
     }
@@ -879,7 +1011,8 @@ mod tests {
         dialer.backoff = Backoff::new(short, short);
         let Connected { limits, .. } = timeout(Duration::from_secs(10), dialer.dial())
             .await
-            .expect("the collector connects");
+            .expect("the collector connects")
+            .expect("the dial is not refused");
         assert_eq!(limits, Limits::new(LIMITS.line_ceiling, 4).unwrap());
         serving.await.unwrap();
     }
@@ -914,7 +1047,8 @@ mod tests {
                 start_nonce: taken, ..
             } = timeout(Duration::from_secs(10), dialer.dial())
                 .await
-                .expect("the collector connects");
+                .expect("the collector connects")
+                .expect("the dial is not refused");
             assert_eq!(taken, start_nonce);
         }
         serving.await.unwrap();
@@ -927,19 +1061,21 @@ mod tests {
         let serving =
             compio::runtime::spawn(async move { reply_announcing(listener, &nonces).await });
         let connecting = Server::connect(
-            vec![address],
+            Reach::Tcp(vec![address]),
             dialer(address).credential,
             Arc::new(Seeded(AtomicU64::new(0))),
             Box::new(Still(Instant::from_nanos(0))),
         );
         let mut server = timeout(Duration::from_secs(10), connecting)
             .await
-            .expect("the collector connects");
+            .expect("the collector connects")
+            .expect("the dial is not refused");
         assert_eq!(server.start_nonce(), nonces[0]);
         server.dialer.backoff = Backoff::new(Duration::ZERO, Duration::ZERO);
         timeout(Duration::from_secs(10), server.reconnect())
             .await
-            .expect("the collector connects again");
+            .expect("the collector connects again")
+            .expect("the dial is not refused");
         assert_eq!(server.start_nonce(), nonces[1]);
         serving.await.unwrap();
     }
@@ -974,7 +1110,7 @@ mod tests {
     async fn closing_for(
         listener: &TcpListener,
         period: Duration,
-        dialing: impl Future<Output = ()>,
+        dialing: impl Future,
     ) -> Vec<Duration> {
         let accepted = RefCell::new(Vec::new());
         let started = SystemClock.now();
@@ -994,7 +1130,7 @@ mod tests {
     async fn the_first_dial_is_at_once_and_each_after_a_failure_waits_the_drawn_backoff() {
         let wait = Duration::from_millis(300);
         let (_, accepted) = dial_closing(wait, Duration::from_secs(1), async |dialer| {
-            dialer.dial().await;
+            dialer.dial().await.unwrap();
         })
         .await;
         assert!(accepted.len() >= 2, "{accepted:?}");
@@ -1012,7 +1148,7 @@ mod tests {
             Duration::from_secs(1),
             async |dialer| {
                 dialer.busy = Some(named);
-                dialer.redial().await;
+                dialer.redial().await.unwrap();
             },
         )
         .await;
@@ -1097,7 +1233,8 @@ mod tests {
         dialer.last_read = dialer.connected_at + Dialer::STABLE * 2;
         let Connected { live, .. } = timeout(Duration::from_secs(10), dialer.dial())
             .await
-            .expect("the collector connects");
+            .expect("the collector connects")
+            .expect("the dial is not refused");
         dialer.random = Arc::new(Failing);
         assert_eq!(dialer.wait(), Dialer::BACKOFF_FIRST * 2);
         drop(live);
@@ -1285,7 +1422,7 @@ mod tests {
         let first = server.last_start();
         server.dialer.backoff = Backoff::new(Duration::ZERO, Duration::ZERO);
         let before = SystemClock.now();
-        server.reconnect().await;
+        server.reconnect().await.unwrap();
         let after = SystemClock.now();
         let lasting = Duration::from_nanos(LIFETIME / 2)
             .checked_sub(noise::Lifetime::MARGIN)
@@ -1670,14 +1807,15 @@ mod tests {
         });
         let clock = Still(Instant::from_nanos(0));
         let connecting = Server::connect(
-            vec![address],
+            Reach::Tcp(vec![address]),
             dialer(address).credential,
             Arc::new(Seeded(AtomicU64::new(0))),
             Box::new(Still(Instant::from_nanos(0))),
         );
         let mut server = timeout(Duration::from_secs(10), connecting)
             .await
-            .expect("the collector connects");
+            .expect("the collector connects")
+            .expect("the dial is not refused");
         let all = Rc::clone(&received);
         let stop: Waiting<'static, ()> = Box::pin(std::future::poll_fn(move |_| {
             if all.borrow().len() >= written.len() {
@@ -2567,7 +2705,8 @@ mod tests {
         server.dialer.random = Arc::new(OsRandom);
         timeout(Duration::from_secs(10), server.reconnect())
             .await
-            .expect("the collector connects again");
+            .expect("the collector connects again")
+            .expect("the dial is not refused");
         server.dialer.random = Arc::new(Failing);
         let passed = start + Duration::from_secs(1);
         assert_eq!(
@@ -2576,5 +2715,176 @@ mod tests {
         );
         drop(server);
         serving.await.unwrap();
+    }
+
+    /// Takes one connection on a Unix socket at `path` and forwards it to
+    /// `listener`, as a forwarder the operator runs would.
+    fn forward(path: &Path, listener: SocketAddr) {
+        use std::io::copy;
+        use std::net::Shutdown;
+
+        let socket = std::os::unix::net::UnixListener::bind(path).unwrap();
+        std::thread::spawn(move || {
+            let (client, _) = socket.accept().unwrap();
+            let server = std::net::TcpStream::connect(listener).unwrap();
+            let (mut client_in, mut server_out) =
+                (client.try_clone().unwrap(), server.try_clone().unwrap());
+            std::thread::spawn(move || {
+                let _ = copy(&mut client_in, &mut server_out);
+                let _ = server_out.shutdown(Shutdown::Write);
+            });
+            let (mut server_in, mut client_out) = (server, client);
+            let _ = copy(&mut server_in, &mut client_out);
+            let _ = client_out.shutdown(Shutdown::Write);
+        });
+    }
+
+    /// Returns a dialer of the Unix socket at `path`.
+    fn unix_dialer(path: &Path) -> Dialer {
+        let mut dialer = dialer(SocketAddr::from(([127, 0, 0, 1], 0)));
+        dialer.reach = Reach::Unix(path.to_owned());
+        dialer
+    }
+
+    #[compio::test]
+    async fn a_collector_is_answered_through_a_unix_socket_forwarded_to_the_listener() {
+        let (listener, address) = listener().await;
+        let serving = compio::runtime::spawn(serve(listener, LIMITS, |server, out| {
+            while let Some(request) = server.next_request(SystemClock.now()).unwrap() {
+                let Request::Head { sent, .. } = request else {
+                    panic!("the collector sent only a head");
+                };
+                failed(out, sent.id, Failure::Busy { retry_after_ms: 0 });
+            }
+        }));
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("ingest.sock");
+        forward(&path, address);
+        let connecting = Server::connect(
+            Reach::Unix(path),
+            dialer(address).credential,
+            Arc::new(OsRandom),
+            Box::new(SystemClock),
+        );
+        let mut server = timeout(Duration::from_secs(10), connecting)
+            .await
+            .expect("the collector connects")
+            .expect("the dial is not refused");
+        assert_eq!(
+            server.limits(),
+            Limits::new(LIMITS.line_ceiling, 4).unwrap()
+        );
+        server.head(b"/head").unwrap();
+        assert_eq!(
+            server.answer().await.unwrap(),
+            Answer::Busy {
+                retry_after: Dialer::BACKOFF_FIRST
+            }
+        );
+        drop(server);
+        serving.await.unwrap();
+    }
+
+    #[compio::test]
+    async fn a_connect_to_the_unix_socket_refused_with_eacces_ends_the_dial() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("ingest.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let mut dialer = unix_dialer(&path);
+        let dialed = futures_util::FutureExt::now_or_never(dialer.dial());
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let Some(Err(error)) = dialed else {
+            panic!("the dial ends at once");
+        };
+        let UploadError::Refused { path: refused, .. } = &error else {
+            panic!("{error}");
+        };
+        assert_eq!(refused, &path);
+        assert_eq!(RunError::Upload(error).exit(), Exit::Failed);
+    }
+
+    #[compio::test]
+    async fn a_unix_socket_missing_or_with_a_full_backlog_is_tried_again() {
+        use rustix::net::{AddressFamily, SocketAddrUnix, SocketType, bind, listen, socket};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let missing = dir.path().join("missing.sock");
+        let full = dir.path().join("full.sock");
+        let listener = socket(AddressFamily::UNIX, SocketType::STREAM, None).unwrap();
+        bind(&listener, &SocketAddrUnix::new(&full).unwrap()).unwrap();
+        listen(&listener, 0).unwrap();
+        let _queued = taipe_client::connect_unix(&full, Duration::ZERO).unwrap();
+        for (path, says) in [(missing, "No such file"), (full, "temporarily unavailable")] {
+            let error = Dialer::connect_unix(&path).err().unwrap();
+            assert!(
+                matches!(&error, UploadError::Ended(message) if message.contains(says)),
+                "{error}"
+            );
+            let mut dialer = unix_dialer(&path);
+            assert!(
+                futures_util::FutureExt::now_or_never(dialer.dial()).is_none(),
+                "the dial backs off rather than end"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_unix_socket_under_landlock_that_cannot_check_it_is_unheld() {
+        let path = PathBuf::from("/run/taipe/ingest.sock");
+        let unix = Reach::Unix(path.clone());
+        assert_eq!(unix.unheld(Enforced::Partially), Some(path.as_path()));
+        assert_eq!(unix.unheld(Enforced::Fully), None);
+        assert_eq!(unix.unheld(Enforced::Not), None);
+        let tcp = Reach::Tcp(vec![SocketAddr::from(([127, 0, 0, 1], 7420))]);
+        for enforced in [Enforced::Fully, Enforced::Partially, Enforced::Not] {
+            assert_eq!(tcp.unheld(enforced), None);
+        }
+    }
+
+    /// Returns the two ends of a connection over TCP and over a Unix socket,
+    /// each as the collector's [`Socket`] and its peer's blocking stream.
+    async fn socket_pairs() -> Vec<(Socket, Box<dyn ReadWrite>)> {
+        let (listener, address) = listener().await;
+        let peer = std::net::TcpStream::connect(address).unwrap();
+        let (tcp, _) = listener.accept().await.unwrap();
+        let (unix, unix_peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        vec![
+            (Socket::Tcp(tcp), Box::new(peer)),
+            (
+                Socket::Unix(UnixStream::from_std(unix).unwrap()),
+                Box::new(unix_peer),
+            ),
+        ]
+    }
+
+    trait ReadWrite: std::io::Read + std::io::Write {}
+
+    impl<T: std::io::Read + std::io::Write> ReadWrite for T {}
+
+    #[compio::test]
+    async fn a_socket_over_tcp_or_unix_reads_writes_and_says_when_it_can_be_read() {
+        for (mut socket, mut peer) in socket_pairs().await {
+            assert!(
+                futures_util::FutureExt::now_or_never(socket.readable()).is_none(),
+                "nothing to read yet"
+            );
+            peer.write_all(b"in").unwrap();
+            socket.readable().await.unwrap();
+            let BufResult(read, bytes) = socket.read(Vec::with_capacity(2)).await;
+            assert_eq!(read.unwrap(), 2);
+            assert_eq!(bytes, b"in");
+            let BufResult(written, _) = socket.write_all(b"out".to_vec()).await;
+            written.unwrap();
+            socket.flush().await.unwrap();
+            socket.shutdown().await.unwrap();
+            let mut out = Vec::new();
+            peer.read_to_end(&mut out).unwrap();
+            assert_eq!(out, b"out");
+        }
     }
 }

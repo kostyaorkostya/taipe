@@ -54,6 +54,8 @@ pub struct MemoryUpload {
     /// Whether the destination, with nothing in flight, says something but
     /// never its end.
     pub speaks_without_ending: bool,
+    /// What the next reconnect fails with, if anything.
+    refused: Option<UploadError>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -116,6 +118,7 @@ impl MemoryUpload {
             fenced: false,
             vanish_on_finish: false,
             speaks_without_ending: false,
+            refused: None,
         }
     }
 
@@ -138,6 +141,15 @@ impl MemoryUpload {
     /// next one, losing its newest `losing` commits.
     pub fn restart_on_reconnect(&mut self, losing: usize) {
         self.restart_on_reconnect = Some(losing);
+    }
+
+    /// Has the next reconnect fail as a connect to a Unix socket refused
+    /// with `EACCES` does.
+    pub fn refuse_reconnect(&mut self) {
+        self.refused = Some(UploadError::Refused {
+            path: "/run/taipe/ingest.sock".into(),
+            source: std::io::ErrorKind::PermissionDenied.into(),
+        });
     }
 
     pub fn reconnect_with(&mut self, limits: Limits) {
@@ -303,9 +315,12 @@ impl Upload for MemoryUpload {
         Box::pin(std::future::pending())
     }
 
-    fn reconnect(&mut self) -> Waiting<'_, ()> {
+    fn reconnect(&mut self) -> Waiting<'_, Result<(), UploadError>> {
         if self.connection == Connection::Vanished {
             return Box::pin(std::future::pending());
+        }
+        if let Some(refused) = self.refused.take() {
+            return Box::pin(async { Err(refused) });
         }
         self.answers.clear();
         self.connection = Connection::Up;
@@ -317,7 +332,7 @@ impl Upload for MemoryUpload {
         if let Some(limits) = self.next_limits.take() {
             self.limits = limits;
         }
-        Box::pin(async {})
+        Box::pin(async { Ok(()) })
     }
 
     fn finish(&mut self) -> Waiting<'_, Result<(), UploadError>> {
@@ -363,7 +378,7 @@ mod tests {
         assert_eq!(upload.past_last_start, 0);
         upload.head(stream).unwrap();
         assert_eq!(upload.past_last_start, 1);
-        upload.reconnect().await;
+        upload.reconnect().await.unwrap();
         upload.head(stream).unwrap();
         assert_eq!(upload.past_last_start, 1);
     }
@@ -388,7 +403,7 @@ mod tests {
             upload.stored_head(stream).is_some(),
             "carried out unanswered"
         );
-        upload.reconnect().await;
+        upload.reconnect().await.unwrap();
         upload.head(stream).unwrap();
         assert!(matches!(
             upload.answer().await.unwrap(),
@@ -407,7 +422,7 @@ mod tests {
             .unwrap();
         assert!(upload.head(stream).is_err(), "nothing goes past a cut");
         assert!(matches!(upload.answer().await, Err(UploadError::Ended(_))));
-        upload.reconnect().await;
+        upload.reconnect().await.unwrap();
         assert_eq!(upload.stored_head(stream), None);
         assert_eq!(upload.start_nonce(), before);
     }
@@ -426,7 +441,7 @@ mod tests {
         upload.crash(1);
         assert_eq!(upload.stored_head(stream), Some(kept));
         assert!(upload.head(stream).is_err(), "the connection ended");
-        upload.reconnect().await;
+        upload.reconnect().await.unwrap();
         assert_ne!(upload.start_nonce(), before);
     }
 
@@ -470,7 +485,7 @@ mod tests {
         upload.fault(Fault::Restart(1));
         upload.head(stream).unwrap();
         assert!(matches!(upload.answer().await, Err(UploadError::Ended(_))));
-        upload.reconnect().await;
+        upload.reconnect().await.unwrap();
         assert_ne!(upload.start_nonce(), before);
         assert_eq!(upload.stored_head(stream), Some(kept));
     }

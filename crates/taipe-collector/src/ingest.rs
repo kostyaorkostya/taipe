@@ -280,7 +280,7 @@ impl<'a> Ingestion<'a> {
     async fn replace_connection(&mut self) -> Result<(), UploadError> {
         match self.upload.finish().await {
             Ok(()) => {
-                self.upload.reconnect().await;
+                self.upload.reconnect().await?;
                 self.reconnected();
                 Ok(())
             }
@@ -468,7 +468,7 @@ impl<'a> Ingestion<'a> {
             }
             self.enqueue(path);
         }
-        self.upload.reconnect().await;
+        self.upload.reconnect().await?;
         self.reconnected();
         Ok(())
     }
@@ -1451,6 +1451,38 @@ mod tests {
     }
 
     #[compio::test]
+    async fn a_reconnect_refused_after_a_lost_connection_ends_ingestion() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(dir.path().join("s.jsonl"), "a\n").unwrap();
+        let mut upload = MemoryUpload::new(limits());
+        upload.fault(Fault::Drop);
+        upload.refuse_reconnect();
+        let mut ingestion = Ingestion::new(&mut upload, &taipe_core::clock::SystemClock);
+        ingestion.offer(lines(dir.path(), "s.jsonl"));
+        let settled = ingestion.settle().await;
+        assert!(
+            matches!(settled, Err(UploadError::Refused { .. })),
+            "{settled:?}"
+        );
+    }
+
+    #[compio::test]
+    async fn a_reconnect_refused_replacing_a_connection_past_its_last_start_ends_ingestion() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut changes = crate::Changes::default();
+        fs::write(dir.path().join("s.jsonl"), "a\n").unwrap();
+        changes.push(lines(dir.path(), "s.jsonl"));
+        let mut upload = MemoryUpload::new(limits());
+        upload.last_start_after(1);
+        upload.refuse_reconnect();
+        let ran = Ingestion::new(&mut upload, &taipe_core::clock::SystemClock)
+            .run(Box::new(changes), stop_after(Duration::from_secs(10)))
+            .await;
+        assert!(matches!(ran, Err(UploadError::Refused { .. })), "{ran:?}");
+        assert_eq!(upload.finished, 1);
+    }
+
+    #[compio::test]
     async fn a_stop_does_not_wait_for_a_connection_being_replaced() {
         let dir = tempfile::TempDir::new().unwrap();
         fs::write(dir.path().join("s.jsonl"), "a\n").unwrap();
@@ -1813,7 +1845,7 @@ mod tests {
         let mut upload = MemoryUpload::new(limits());
         upload.fault(Fault::Restart(0));
         upload.head(b"claude/s.jsonl").unwrap();
-        upload.reconnect().await;
+        upload.reconnect().await.unwrap();
         for fault in [Fault::Pass, Fault::Drop] {
             upload.fault(fault);
         }
