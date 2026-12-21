@@ -113,11 +113,14 @@ refuse alike, and a refused change stores nothing. The changes and what
   `seq`, counted from 1, the time it was applied and the Unix user that
   made it, when known. The admin server takes the user from the admin
   socket's peer credentials (`SO_PEERCRED`).
-- A request over the admin socket makes at most one change, except a
-  replay (below) and an issue or a grant with `--replace` that finds a
-  live identity of its name, which makes two: `RevokeIdentity` of that
-  identity, then `AddIdentity`. `check` decides each against the
-  registry the one before it leaves.
+- A request over the admin socket makes at most one change, with two
+  exceptions. A replay applies the records it is sent (below). An
+  `IssueIdentity` or a `GrantIdentity` that asks to replace
+  (`admin.proto`) and finds a live identity of its name makes two:
+  `RevokeIdentity` of that identity, then `AddIdentity`. If the add is
+  refused, as for a key the registry ever held, that identity stays
+  live. `check` decides each against the registry the one before it
+  leaves.
 - A request's changes and their audit records commit in one
   transaction. If one is refused, or the store fails to apply one, the
   request changes and records nothing. Outside a replay, its records take
@@ -329,11 +332,9 @@ beyond that:
 - `identity issue` and `identity grant` take a write topic, any number of
   first allowances and `list`, each optional, and the registry admits or
   refuses what they give.
-- A name a live identity has is refused to `identity issue` and
-  `identity grant`, unless `--replace` is given: the command then revokes
-  that identity and adds the new one, all or none (see Audit log). With
-  no live identity of the name, `--replace` adds as the command does
-  without it.
+- `--replace` on `identity issue` and `identity grant` asks to replace
+  the live identity of the name, if there is one
+  ([Audit log](#audit-log)).
 - An identity command that names a topic empty, or allows one topic
   twice, fails before it connects. The admin server answers such a
   request as `admin.proto` states.
