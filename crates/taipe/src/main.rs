@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use taipe::args;
+use taipe::args::{self, Command};
 use taipe::config::Config;
 use taipe::token::HexTopicId;
 use taipe::{Invocation, TcpDial, UnixDial, execute, narrowing, narrowing_warning};
@@ -41,6 +41,15 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if let Command::Keygen(keygen) = &parsed.command {
+        return match keygen.run(&OsRandom, &mut io::stdout().lock(), &mut io::stderr()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let mut invocation = Invocation {
         program: program.to_owned(),
         config: parsed

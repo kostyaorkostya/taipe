@@ -7,6 +7,7 @@
 use std::path::PathBuf;
 
 use argh::{EarlyExit, FromArgs};
+use taipe_client::Keygen;
 use taipe_core::index::{HandlePrefix, Kind, PrefixError, RefPrefix, Timestamp};
 use taipe_core::log::TopicId;
 use taipe_core::search::{
@@ -25,8 +26,8 @@ pub const DEFAULT_LIMIT: u16 = 20;
 /// Entries `show` gives on each side of the named one unless given.
 pub const DEFAULT_CONTEXT: u32 = 3;
 
-/// Searches and reads the session logs kept in a topic, and lists the
-/// topics this identity may use.
+/// Searches and reads the session logs kept in a topic, lists the topics
+/// this identity may use, and makes a credential for this host.
 #[derive(FromArgs, Debug)]
 pub struct Args {
     /// the configuration file; $XDG_CONFIG_HOME/taipe/query.toml unless
@@ -51,6 +52,7 @@ pub enum Command {
     Session(Session),
     Sessions(Sessions),
     Topics(Topics),
+    Keygen(Keygen),
 }
 
 /// Finds docs that hold every term, ignoring case, as `grep -F -i` would:
@@ -378,6 +380,10 @@ impl Command {
     /// Returns [`Usage`] for a command line past the core's caps, one that
     /// gives a cursor with a time flag, one that gives a value of the wrong
     /// kind, and one that gives `--topic` to `topics`.
+    ///
+    /// # Panics
+    ///
+    /// Panics for `keygen`, which makes no request.
     pub fn request(self, now: jiff::Timestamp, invocation: &Invocation) -> Result<Request, Usage> {
         let topic = invocation.topic.map(|topic| topic.0);
         match self {
@@ -422,6 +428,7 @@ impl Command {
                 }
                 .request(now, listing, topic, invocation)
             }
+            Self::Keygen(_) => unreachable!("keygen asks nothing of the server"),
         }
     }
 }

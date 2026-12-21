@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::net::TcpListener;
@@ -98,6 +99,45 @@ fn a_root_without_a_pattern_or_with_one_that_does_not_parse_is_refused_at_start(
 fn a_command_line_refused_exits_as_a_configuration_refused() {
     let child = Command::new(BIN).arg("--confg").arg("x").spawn().unwrap();
     assert_exit(exited(child, Duration::from_secs(10)), Exit::Refused);
+}
+
+#[test]
+fn neither_a_configuration_nor_keygen_exits_as_a_configuration_refused() {
+    let output = Command::new(BIN).output().unwrap();
+    assert_exit(output.status, Exit::Refused);
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("--config is required"),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn keygen_prints_a_credential_and_its_public_key_apart_reading_no_configuration() {
+    let dir = TempDir::new().unwrap();
+    let output = Command::new(BIN)
+        .current_dir(dir.path())
+        .args(["keygen", "--server-key", KEY])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let credential = dir.path().join("collector.json");
+    fs::write(&credential, &output.stdout).unwrap();
+    let credential = taipe_client::Credential::load(&credential).unwrap();
+    assert_eq!(credential.server_key, [7; 32]);
+    let public = credential
+        .public_key()
+        .0
+        .iter()
+        .fold(String::new(), |mut hex, byte| {
+            write!(hex, "{byte:02x}").unwrap();
+            hex
+        });
+    assert_eq!(String::from_utf8(output.stderr).unwrap(), public + "\n");
+    let output = Command::new(BIN)
+        .args(["keygen", "--server-key", &KEY[2..]])
+        .output()
+        .unwrap();
+    assert_exit(output.status, Exit::Refused);
 }
 
 #[test]

@@ -8,6 +8,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 use std::thread;
 
+use hex::FromHex as _;
 use taipe_client::testing::{self, Request};
 use taipe_core::index::{Kind, Printed, Timestamp};
 use taipe_core::registry::PublicKey;
@@ -238,6 +239,105 @@ fn a_missing_configuration_names_where_it_looked() {
     assert_eq!(output.status.code(), Some(1));
     let err = String::from_utf8_lossy(&output.stderr);
     assert!(err.contains("taipe/query.toml"), "{err}");
+}
+
+/// Runs `taipe keygen` with `args` after `--server-key` and the key of
+/// [`SERVER`], in `dir`, with no configuration to read.
+fn keygen(dir: &Path, args: &[&str]) -> Output {
+    let mut command = Command::new(BIN);
+    command.env_clear().current_dir(dir);
+    if let Some(profile) = env::var_os(PROFILE_VAR) {
+        command.env(PROFILE_VAR, profile);
+    }
+    command
+        .args([
+            "keygen",
+            "--server-key",
+            &hex::encode(PublicKey::of(&SERVER).0),
+        ])
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn a_credential_keygen_wrote_beside_the_configuration_connects_and_is_not_overwritten() {
+    let xdg = tempfile::tempdir().unwrap();
+    let dir = xdg.path().join("taipe");
+    std::fs::create_dir(&dir).unwrap();
+    let made = keygen(&dir, &["-o", "cli.json"]);
+    assert!(
+        made.status.success(),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&made.stderr), "");
+    let public = String::from_utf8(made.stdout).unwrap();
+    let credential = taipe_client::Credential::load(&dir.join("cli.json")).unwrap();
+    assert_eq!(
+        public,
+        format!("{}\n", hex::encode(credential.public_key().0))
+    );
+    assert_eq!(credential.server_key, PublicKey::of(&SERVER).0);
+    let written = std::fs::read(dir.join("cli.json")).unwrap();
+
+    let again = keygen(&dir, &["--output", "cli.json"]);
+    assert_eq!(again.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&again.stdout), "");
+    assert!(
+        String::from_utf8_lossy(&again.stderr).contains("cannot write the credential cli.json"),
+        "{again:?}"
+    );
+    assert_eq!(std::fs::read(dir.join("cli.json")).unwrap(), written);
+
+    let address = listen("made here");
+    std::fs::write(
+        dir.join("query.toml"),
+        format!("server = \"{address}\"\ncredential = \"cli.json\"\n"),
+    )
+    .unwrap();
+    let output = taipe(xdg.path(), &["search", "made"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("made here"));
+}
+
+#[test]
+fn a_credential_keygen_printed_connects_when_the_configuration_holds_it() {
+    let xdg = tempfile::tempdir().unwrap();
+    let made = keygen(xdg.path(), &[]);
+    assert!(
+        made.status.success(),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+    let printed: serde_json::Value = serde_json::from_slice(&made.stdout).unwrap();
+    let public = String::from_utf8(made.stderr).unwrap();
+    let private = <[u8; 32]>::from_hex(printed["private_key"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        public,
+        format!("{}\n", hex::encode(PublicKey::of(&private).0))
+    );
+    let address = listen("held inline");
+    std::fs::create_dir(xdg.path().join("taipe")).unwrap();
+    std::fs::write(
+        xdg.path().join("taipe/query.toml"),
+        format!(
+            "server = \"{address}\"\n\n[credential]\nprivate_key = {}\nserver_key = {}\n",
+            printed["private_key"], printed["server_key"]
+        ),
+    )
+    .unwrap();
+    let output = taipe(xdg.path(), &["search", "held"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("held inline"));
 }
 
 /// Answers one search with a hit whose text is the id of the topic it

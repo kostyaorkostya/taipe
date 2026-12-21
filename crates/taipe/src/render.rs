@@ -593,7 +593,7 @@ mod tests {
             Command::Search(search) => Listing::Search(search),
             Command::Session(session) => Listing::Session(session),
             Command::Sessions(sessions) => Listing::Sessions(sessions),
-            Command::Show(_) | Command::Topics(_) => panic!("not a listing"),
+            Command::Show(_) | Command::Topics(_) | Command::Keygen(_) => panic!("not a listing"),
         }
     }
 

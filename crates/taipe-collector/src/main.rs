@@ -1,9 +1,12 @@
 use std::env;
+use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use argh::FromArgs;
+use taipe_client::Keygen;
 use taipe_collector::Exit;
+use taipe_wire::OsRandom;
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -11,9 +14,11 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 /// The taipe collector: sends the session logs agents write to the server.
 #[derive(FromArgs)]
 struct Args {
-    /// the configuration file
+    /// the configuration file, required unless keygen is given
     #[argh(option)]
-    config: PathBuf,
+    config: Option<PathBuf>,
+    #[argh(subcommand)]
+    keygen: Option<Keygen>,
 }
 
 impl Args {
@@ -39,7 +44,24 @@ impl Args {
 
 fn main() -> ExitCode {
     match Args::parse() {
-        Ok(args) => taipe_collector::run(&args.config),
+        Ok(Args {
+            keygen: Some(keygen),
+            ..
+        }) => match keygen.run(&OsRandom, &mut io::stdout().lock(), &mut io::stderr()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                Exit::Failed.into()
+            }
+        },
+        Ok(Args {
+            config: Some(config),
+            ..
+        }) => taipe_collector::run(&config),
+        Ok(Args { .. }) => {
+            eprintln!("--config is required unless keygen is given");
+            Exit::Refused.into()
+        }
         Err(exit) => exit,
     }
 }
