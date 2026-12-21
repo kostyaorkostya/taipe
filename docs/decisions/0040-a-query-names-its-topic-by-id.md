@@ -170,7 +170,12 @@ front named none, so a front that names a topic to its ACL server for
 such a request still gets no answer the worker MACs. A front learns,
 from the voucher of a request naming no topic, the id of the identity's
 only allowed topic, and from a denial voucher naming no topic that there
-is none it may use for the request.
+is none it may use for the request. A compromised ACL server, which
+could already vouch for a search or a show on the topic its client
+named even if the identity may not use it, can vouch for one naming no
+topic on any topic it picks. That reaches only a client that names no
+topic: one that names its topic, by `--topic` or its configuration's
+`topic`, is still served only that topic.
 
 The invariant "a query request runs only on the topic its client named"
 now reads: a query request runs only on the topic its client named or,

@@ -365,8 +365,11 @@ a topic, give a capability or answer the other front. It holds its
 group's voucher key, so it can vouch for a request its client sent as
 another identity, for a search or a show on the topic its client named,
 or on any topic when its client named none, even one the identity may
-not use, for a head or an append on any topic,
-and for one id twice. With a list voucher it can make up the page that answers a
+not use, for a head or an append on any topic, and for one id twice.
+Only a client that names no topic can thus get an answer the worker
+MACs on a topic the ACL server picks; one that names its topic, by
+`--topic` or its configuration's `topic`, is served only that topic.
+With a list voucher it can make up the page that answers a
 list request of its front's clients: topics the identity is not allowed,
 their names and capabilities, and whether more follow.
 With a denial or a fence voucher it can have the worker deny any
