@@ -552,16 +552,20 @@ collide with one whose streams the logs still hold
   gives it whatever that process holds, the backup server's channel to the
   ingest worker included
   ([ADR 0035](decisions/0035-the-backup-servers-channel-carries-no-key.md)).
-- Where the kernel's Landlock is older than ABI 9 (Linux 7.1), a
-  collector or a query CLI configured with a Unix socket can connect to
-  any pathname Unix stream socket its user may reach, not only its
-  server's, and, where it is older than ABI 6 (Linux 6.12) or absent, to
-  any abstract one. Such sockets include a message bus, systemd's varlink
-  services, a container runtime and an ssh control socket, and through
-  one of them it reaches what that service reaches, such as name lookups
-  past a unit's IP allowlist or a TCP connection through ssh. It still
-  makes no socket but a Unix stream socket, and warns as it narrows
-  itself ([spec/collector.md](spec/collector.md#narrowing),
+- Where the kernel's Landlock is older than ABI 9 (Linux 7.1), or where
+  the kernel has no Landlock, a collector or a query CLI configured with a
+  Unix socket can connect to any pathname Unix stream socket its user may
+  reach, not only its server's, and, where Landlock is older than ABI 6
+  (Linux 6.12) or absent, to any abstract one. Such sockets include a
+  message bus, systemd's varlink services, a container runtime and an ssh
+  control socket, and through one of them it reaches what that service
+  reaches, such as name lookups past a unit's IP allowlist or a TCP
+  connection through ssh. It still makes no socket but a Unix stream
+  socket. As it narrows itself, with an older Landlock each warns that it
+  is not held to its socket; without Landlock the collector reports
+  `sandboxed` as not enforced and the query CLI says that the kernel
+  enforces no Landlock
+  ([spec/collector.md](spec/collector.md#narrowing),
   [spec/search.md](spec/search.md#query-cli)). Whatever its server, a
   collector that reports to the journal can likewise send datagrams,
   through the socket it holds for the journal, to any datagram socket at
