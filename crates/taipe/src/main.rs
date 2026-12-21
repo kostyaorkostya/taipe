@@ -8,8 +8,8 @@ use std::sync::Arc;
 use taipe::args;
 use taipe::config::Config;
 use taipe::token::HexTopicId;
-use taipe::{Invocation, Reach, TcpDial, UnixDial, execute};
-use taipe_client::{Credential, ServerAddress};
+use taipe::{Invocation, TcpDial, UnixDial, execute, narrowing, narrowing_warning};
+use taipe_client::{Credential, Reach, ServerAddress};
 use taipe_core::clock::{Clock, SystemClock};
 use taipe_wire::OsRandom;
 
@@ -67,7 +67,7 @@ fn main() -> ExitCode {
     let (random, clock) = (Arc::new(OsRandom), Rc::new(SystemClock));
     let (out, err) = (&mut io::stdout().lock(), &mut io::stderr());
     match prepared.reach {
-        Reach::Tcp { addresses, .. } => {
+        Reach::Tcp(addresses) => {
             let mut dial = TcpDial {
                 server: prepared.server.to_string(),
                 addresses,
@@ -109,12 +109,15 @@ fn prepare(config: Option<PathBuf>) -> Result<Prepared, String> {
     };
     let config = Config::load(&path).map_err(|error| error.to_string())?;
     let credential = Credential::load(&config.credential).map_err(|error| error.to_string())?;
-    let reach = Reach::of(&config.server)?;
-    let enforced = reach
-        .sandbox()
+    let reach = Reach::resolve(&config.server)
+        .map_err(|error| format!("cannot resolve {}: {error}", config.server))?;
+    if matches!(&reach, Reach::Tcp(addresses) if addresses.is_empty()) {
+        return Err(format!("{} resolves to no address", config.server));
+    }
+    let enforced = narrowing(&reach)
         .apply()
         .map_err(|error| format!("cannot sandbox the CLI: {error}"))?;
-    if let Some(warning) = reach.warning(enforced) {
+    if let Some(warning) = narrowing_warning(&reach, enforced) {
         eprintln!("{warning}");
     }
     Ok(Prepared {

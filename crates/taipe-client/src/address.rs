@@ -1,7 +1,11 @@
+use std::collections::BTreeSet;
 use std::fmt;
-use std::path::PathBuf;
+use std::io;
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+use taipe_sys::{Enforced, Sandbox};
 
 /// Where a client reaches its listener, as the `server` key of its
 /// configuration names it.
@@ -41,6 +45,57 @@ impl ServerAddress {
                 Ok(Self::Tcp(value.to_owned()))
             }
             _ => Err(ServerAddressError(value.to_owned())),
+        }
+    }
+}
+
+/// How a client reaches its listener once it has read its configuration:
+/// the addresses its server's name resolved to, or a forwarder's Unix
+/// socket.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Reach {
+    Tcp(Vec<SocketAddr>),
+    Unix(PathBuf),
+}
+
+impl Reach {
+    /// Resolves `server`'s name, if it has one.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of resolving the name.
+    pub fn resolve(server: &ServerAddress) -> io::Result<Self> {
+        Ok(match server {
+            ServerAddress::Tcp(name) => Self::Tcp(name.to_socket_addrs()?.collect()),
+            ServerAddress::Unix(path) => Self::Unix(path.clone()),
+        })
+    }
+
+    /// Grants `sandbox` connecting to the listener: to each address's port,
+    /// or to the Unix socket.
+    #[must_use]
+    pub fn grant(&self, sandbox: Sandbox) -> Sandbox {
+        match self {
+            Self::Tcp(addresses) => addresses
+                .iter()
+                .map(SocketAddr::port)
+                .collect::<BTreeSet<u16>>()
+                .into_iter()
+                .fold(sandbox, Sandbox::connect),
+            Self::Unix(path) => sandbox.connect_unix(path),
+        }
+    }
+
+    /// Returns the Unix socket that Landlock, enforced as `enforced` tells,
+    /// runs without holding the client to. Without Landlock the sandbox's
+    /// own report says as much, so none is returned.
+    #[must_use]
+    pub fn unheld(&self, enforced: Enforced) -> Option<&Path> {
+        match self {
+            Self::Unix(path) if enforced != Enforced::Not && !enforced.checks_unix_paths() => {
+                Some(path)
+            }
+            Self::Tcp(_) | Self::Unix(_) => None,
         }
     }
 }
@@ -102,6 +157,46 @@ mod tests {
             let error = ServerAddress::parse(neither).unwrap_err().to_string();
             assert!(error.starts_with("`server` is neither"), "{error}");
             assert!(error.ends_with(&format!("`{neither}`")), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_reach_grants_each_port_once_or_its_socket_and_no_port() {
+        let tcp = Reach::Tcp(vec![
+            SocketAddr::from(([127, 0, 0, 1], 7420)),
+            SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 7420)),
+        ]);
+        assert_eq!(tcp.grant(Sandbox::new()), Sandbox::new().connect(7420));
+        let unix = Reach::Unix("/run/taipe/query.sock".into());
+        assert_eq!(
+            unix.grant(Sandbox::new()),
+            Sandbox::new().connect_unix("/run/taipe/query.sock")
+        );
+    }
+
+    #[test]
+    fn a_unix_reach_resolves_to_its_path() {
+        let path = PathBuf::from("/run/taipe/query.sock");
+        assert_eq!(
+            Reach::resolve(&ServerAddress::Unix(path.clone())).unwrap(),
+            Reach::Unix(path)
+        );
+        assert_eq!(
+            Reach::resolve(&ServerAddress::Tcp("127.0.0.1:7420".to_owned())).unwrap(),
+            Reach::Tcp(vec![SocketAddr::from(([127, 0, 0, 1], 7420))])
+        );
+    }
+
+    #[test]
+    fn only_a_unix_socket_under_landlock_that_cannot_check_it_is_unheld() {
+        let path = PathBuf::from("/run/taipe/ingest.sock");
+        let unix = Reach::Unix(path.clone());
+        assert_eq!(unix.unheld(Enforced::Partially), Some(path.as_path()));
+        assert_eq!(unix.unheld(Enforced::Fully), None);
+        assert_eq!(unix.unheld(Enforced::Not), None);
+        let tcp = Reach::Tcp(vec![SocketAddr::from(([127, 0, 0, 1], 7420))]);
+        for enforced in [Enforced::Fully, Enforced::Partially, Enforced::Not] {
+            assert_eq!(tcp.unheld(enforced), None);
         }
     }
 

@@ -157,38 +157,50 @@ impl Connection<UnixStream> {
     ) -> Result<Self, ConnectError> {
         let left = left(deadline, &*clock)
             .ok_or_else(|| ConnectError::Connect(io::ErrorKind::TimedOut.into()))?;
-        let stream = connect_unix(path, left).map_err(ConnectError::Connect)?;
+        let stream = connect_unix_within(path, left).map_err(ConnectError::Connect)?;
         Self::handshake(stream, credential, deadline, random, clock)
     }
 }
 
-/// Connects a Unix stream socket to `path`, waiting at most `wait` while
-/// the listener's backlog is full (`SO_SNDTIMEO`, unix(7)); with a zero
-/// `wait`, such a connect fails at once with `EAGAIN`. The stream returned
-/// blocks.
-///
-/// # Errors
-///
-/// Returns the error of making the socket or of connecting it.
-pub fn connect_unix(path: &Path, wait: Duration) -> io::Result<UnixStream> {
+/// Connects a Unix stream socket to `path`, waiting at most `wait`, which
+/// is not zero, while the listener's backlog is full (`SO_SNDTIMEO`,
+/// unix(7)).
+fn connect_unix_within(path: &Path, wait: Duration) -> io::Result<UnixStream> {
     use rustix::net::{
         AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with, sockopt,
     };
 
-    let at_once = wait.is_zero();
-    let flags = if at_once {
-        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK
-    } else {
-        SocketFlags::CLOEXEC
-    };
-    let socket = socket_with(AddressFamily::UNIX, SocketType::STREAM, flags, None)?;
-    if !at_once {
-        sockopt::set_socket_timeout(&socket, sockopt::Timeout::Send, Some(wait))?;
-    }
+    let socket = socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC,
+        None,
+    )?;
+    sockopt::set_socket_timeout(&socket, sockopt::Timeout::Send, Some(wait))?;
     connect(&socket, &SocketAddrUnix::new(path)?)?;
-    if at_once {
-        rustix::io::ioctl_fionbio(&socket, false)?;
-    }
+    Ok(UnixStream::from(socket))
+}
+
+/// Connects a Unix stream socket to `path` without waiting: a listener
+/// whose backlog is full fails it with `EAGAIN` (unix(7)). The stream
+/// returned blocks.
+///
+/// # Errors
+///
+/// Returns the error of making the socket or of connecting it.
+pub fn connect_unix_without_waiting(path: &Path) -> io::Result<UnixStream> {
+    use rustix::net::{
+        AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with,
+    };
+
+    let socket = socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+        None,
+    )?;
+    connect(&socket, &SocketAddrUnix::new(path)?)?;
+    rustix::io::ioctl_fionbio(&socket, false)?;
     Ok(UnixStream::from(socket))
 }
 

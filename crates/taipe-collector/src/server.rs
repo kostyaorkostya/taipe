@@ -1,6 +1,6 @@
 use std::io;
-use std::net::{SocketAddr, ToSocketAddrs};
-use std::path::{Path, PathBuf};
+use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use taipe_core::clock::Instant;
@@ -10,10 +10,9 @@ use compio::buf::{IoBuf, IoBufMut};
 use compio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use compio::net::{TcpStream, UnixStream};
 use compio::time::timeout;
-use taipe_client::{Credential, ServerAddress};
+use taipe_client::{Credential, Reach};
 use taipe_core::clock::Clock;
 use taipe_core::log::Append;
-use taipe_sys::Enforced;
 use taipe_wire::ingest::{self, AppendFailure, Event, Failure, IngestClient, Reason, SendError};
 use taipe_wire::noise::{
     ClientHandshake, Established, HandshakeError, StartNonce, Transport, TransportError,
@@ -38,43 +37,6 @@ pub struct Server {
     unavailable: Backoff,
     /// Until when the last wait drawn after an `UNAVAILABLE` answer holds.
     unavailable_until: Instant,
-}
-
-/// How the collector reaches the ingest listener once it has read its
-/// configuration: the addresses its server's name resolved to, or a
-/// forwarder's Unix socket.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub enum Reach {
-    Tcp(Vec<SocketAddr>),
-    Unix(PathBuf),
-}
-
-impl Reach {
-    /// Resolves `server`'s name, if it has one.
-    ///
-    /// # Errors
-    ///
-    /// Returns the error of resolving the name.
-    pub fn resolve(server: &ServerAddress) -> io::Result<Self> {
-        Ok(match server {
-            ServerAddress::Tcp(name) => Self::Tcp(name.to_socket_addrs()?.collect()),
-            ServerAddress::Unix(path) => Self::Unix(path.clone()),
-        })
-    }
-
-    /// Returns the Unix socket the collector cannot be held to where the
-    /// kernel enforced its sandbox as `enforced` tells: one Landlock runs
-    /// without checking connecting to a Unix socket at a path. Without
-    /// Landlock the sandbox's own report says as much.
-    #[must_use]
-    pub fn unheld(&self, enforced: Enforced) -> Option<&Path> {
-        match self {
-            Self::Unix(path) if enforced != Enforced::Not && !enforced.checks_unix_paths() => {
-                Some(path)
-            }
-            Self::Tcp(_) | Self::Unix(_) => None,
-        }
-    }
 }
 
 struct Dialer {
@@ -345,7 +307,7 @@ impl Dialer {
         let addresses = match &self.reach {
             Reach::Tcp(addresses) => addresses.clone(),
             Reach::Unix(path) => {
-                let stream = Self::connect_unix(path)?;
+                let stream = Self::open_unix(path)?;
                 return self.handshake(Socket::Unix(stream)).await;
             }
         };
@@ -369,8 +331,8 @@ impl Dialer {
     /// Connects to the Unix socket at `path` without waiting: a listener
     /// whose backlog is full fails it at once, to be tried again after the
     /// backoff.
-    fn connect_unix(path: &Path) -> Result<UnixStream, UploadError> {
-        let stream = taipe_client::connect_unix(path, Duration::ZERO).map_err(|source| {
+    fn open_unix(path: &Path) -> Result<UnixStream, UploadError> {
+        let stream = taipe_client::connect_unix_without_waiting(path).map_err(|source| {
             if source.kind() == io::ErrorKind::PermissionDenied {
                 UploadError::Refused {
                     path: path.to_owned(),
@@ -2818,9 +2780,9 @@ mod tests {
         let listener = socket(AddressFamily::UNIX, SocketType::STREAM, None).unwrap();
         bind(&listener, &SocketAddrUnix::new(&full).unwrap()).unwrap();
         listen(&listener, 0).unwrap();
-        let _queued = taipe_client::connect_unix(&full, Duration::ZERO).unwrap();
+        let _queued = taipe_client::connect_unix_without_waiting(&full).unwrap();
         for (path, says) in [(missing, "No such file"), (full, "temporarily unavailable")] {
-            let error = Dialer::connect_unix(&path).err().unwrap();
+            let error = Dialer::open_unix(&path).err().unwrap();
             assert!(
                 matches!(&error, UploadError::Ended(message) if message.contains(says)),
                 "{error}"
@@ -2830,19 +2792,6 @@ mod tests {
                 futures_util::FutureExt::now_or_never(dialer.dial()).is_none(),
                 "the dial backs off rather than end"
             );
-        }
-    }
-
-    #[test]
-    fn only_a_unix_socket_under_landlock_that_cannot_check_it_is_unheld() {
-        let path = PathBuf::from("/run/taipe/ingest.sock");
-        let unix = Reach::Unix(path.clone());
-        assert_eq!(unix.unheld(Enforced::Partially), Some(path.as_path()));
-        assert_eq!(unix.unheld(Enforced::Fully), None);
-        assert_eq!(unix.unheld(Enforced::Not), None);
-        let tcp = Reach::Tcp(vec![SocketAddr::from(([127, 0, 0, 1], 7420))]);
-        for enforced in [Enforced::Fully, Enforced::Partially, Enforced::Not] {
-            assert_eq!(tcp.unheld(enforced), None);
         }
     }
 

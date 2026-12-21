@@ -34,7 +34,7 @@ fn served(dir: &Path) -> (Server, Credential) {
 
 async fn connect(server: &Server, credential: Credential) -> Upload {
     Upload::connect(
-        taipe_collector::Reach::Tcp(vec![server.address("ingest")]),
+        taipe_client::Reach::Tcp(vec![server.address("ingest")]),
         credential,
         std::sync::Arc::new(taipe_wire::OsRandom),
         Box::new(taipe_core::clock::SystemClock),

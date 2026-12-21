@@ -1,8 +1,6 @@
-use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::io;
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::process::ExitCode;
@@ -11,14 +9,14 @@ use std::sync::Arc;
 use compio::runtime::fd::PollFd;
 use futures_util::future::{Either, select};
 use rustix::process::Signal;
-use taipe_client::{Credential, CredentialError};
+use taipe_client::{Credential, CredentialError, Reach};
 use taipe_core::clock::SystemClock;
 use taipe_log::{LogError, Sink, report_failure};
 use taipe_sys::{Sandbox, SandboxError, SignalFd, Syscalls, Tree};
 use taipe_wire::OsRandom;
 use tracing::{info, warn};
 
-use crate::{CollectorConfig, ConfigError, Ingestion, Reach, Roots, Server, UploadError, Waiting};
+use crate::{CollectorConfig, ConfigError, Ingestion, Roots, Server, UploadError, Waiting};
 
 /// How the collector ended, as its exit status. Those that starting it
 /// again would only repeat have statuses of their own, for systemd's
@@ -147,16 +145,9 @@ impl Service {
             .fold(Sandbox::new(), |sandbox, root| {
                 sandbox.tree(&root.path, Tree::Read)
             });
-        let sandbox = match &self.reach {
-            Reach::Tcp(addresses) => addresses
-                .iter()
-                .map(SocketAddr::port)
-                .collect::<BTreeSet<u16>>()
-                .into_iter()
-                .fold(sandbox, Sandbox::connect),
-            Reach::Unix(path) => sandbox.connect_unix(path),
-        };
-        let sandbox = sandbox
+        let sandbox = self
+            .reach
+            .grant(sandbox)
             .allow(Syscalls::ReadFiles)
             .allow(Syscalls::Watch)
             .allow(Syscalls::Poll)

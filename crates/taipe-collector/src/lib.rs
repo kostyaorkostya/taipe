@@ -29,6 +29,6 @@ use read::{LineReader, Stop, read_whole};
 pub use root::FileId;
 use root::Root;
 pub use roots::Roots;
-pub use server::{Reach, Server};
+pub use server::Server;
 pub use service::{Exit, RunError, run};
 pub use upload::{Answer, Limits, Upload, UploadError};

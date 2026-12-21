@@ -9,7 +9,7 @@ mod time;
 pub mod token;
 
 use std::io::{self, Write};
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::SocketAddr;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -19,7 +19,7 @@ use std::thread;
 use std::time::Duration;
 use taipe_core::clock::Instant;
 
-use taipe_client::{ConnectError, Connection, Credential, ServerAddress, Stream};
+use taipe_client::{ConnectError, Connection, Credential, Reach, Stream};
 use taipe_core::clock::Clock;
 use taipe_core::log::TopicId;
 use taipe_core::registry::TopicPage;
@@ -153,71 +153,29 @@ impl Dial for UnixDial {
     }
 }
 
-/// How the CLI reaches the query listener once it has read its
-/// configuration: the addresses its server's name resolved to, or a
-/// forwarder's Unix socket.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Reach {
-    /// The addresses, and the port of the first, which the sandbox grants.
-    Tcp {
-        addresses: Vec<SocketAddr>,
-        port: u16,
-    },
-    Unix(PathBuf),
+/// Returns what the CLI narrows itself to before it dials by `reach`.
+#[must_use]
+pub fn narrowing(reach: &Reach) -> Sandbox {
+    reach.grant(Sandbox::new()).allow(Syscalls::Ancillary)
 }
 
-impl Reach {
-    /// Resolves `server`'s name, if it has one.
-    ///
-    /// # Errors
-    ///
-    /// Returns the message for a name that does not resolve, or resolves to
-    /// no address.
-    pub fn of(server: &ServerAddress) -> Result<Self, String> {
-        match server {
-            ServerAddress::Unix(path) => Ok(Self::Unix(path.clone())),
-            ServerAddress::Tcp(name) => {
-                let addresses: Vec<_> = name
-                    .to_socket_addrs()
-                    .map_err(|error| format!("cannot resolve {name}: {error}"))?
-                    .collect();
-                let port = addresses
-                    .first()
-                    .map(SocketAddr::port)
-                    .ok_or_else(|| format!("{name} resolves to no address"))?;
-                Ok(Self::Tcp { addresses, port })
-            }
-        }
+/// Returns what the CLI says on standard error once the kernel enforced
+/// its narrowing as `enforced` tells: that Landlock narrows nothing, or
+/// that it cannot hold the CLI to its Unix socket.
+#[must_use]
+pub fn narrowing_warning(reach: &Reach, enforced: Enforced) -> Option<String> {
+    if enforced == Enforced::Not {
+        return Some(
+            "warning: this kernel enforces no Landlock; only seccomp narrows the CLI".to_owned(),
+        );
     }
-
-    /// Returns what the CLI narrows itself to before it dials.
-    #[must_use]
-    pub fn sandbox(&self) -> Sandbox {
-        match self {
-            Self::Tcp { port, .. } => Sandbox::new().connect(*port),
-            Self::Unix(path) => Sandbox::new().connect_unix(path),
-        }
-        .allow(Syscalls::Ancillary)
-    }
-
-    /// Returns what the CLI says on standard error once the kernel enforced
-    /// its sandbox as `enforced` tells: that Landlock narrows nothing, or
-    /// that it cannot hold the CLI to its Unix socket.
-    #[must_use]
-    pub fn warning(&self, enforced: Enforced) -> Option<String> {
-        match (self, enforced) {
-            (_, Enforced::Not) => Some(
-                "warning: this kernel enforces no Landlock; only seccomp narrows the CLI"
-                    .to_owned(),
-            ),
-            (Self::Unix(path), enforced) if !enforced.checks_unix_paths() => Some(format!(
-                "warning: this kernel's Landlock cannot narrow the CLI to {}; it can connect \
-                 to any Unix stream socket its user may reach",
-                path.display()
-            )),
-            _ => None,
-        }
-    }
+    reach.unheld(enforced).map(|path| {
+        format!(
+            "warning: this kernel's Landlock cannot narrow the CLI to {}; it can connect to \
+             any Unix stream socket its user may reach",
+            path.display()
+        )
+    })
 }
 
 /// The topic id the CLI's unit tests name.
@@ -952,10 +910,8 @@ mod tests {
 
     #[test]
     fn a_unix_reach_narrows_to_its_socket_and_no_port() {
-        let reach = Reach::of(&ServerAddress::Unix("/run/taipe/query.sock".into())).unwrap();
-        assert_eq!(reach, Reach::Unix("/run/taipe/query.sock".into()));
         assert_eq!(
-            reach.sandbox(),
+            narrowing(&Reach::Unix("/run/taipe/query.sock".into())),
             Sandbox::new()
                 .connect_unix("/run/taipe/query.sock")
                 .allow(Syscalls::Ancillary)
@@ -964,9 +920,8 @@ mod tests {
 
     #[test]
     fn a_tcp_reach_narrows_to_its_port_as_before() {
-        let reach = Reach::of(&ServerAddress::Tcp("127.0.0.1:7443".to_owned())).unwrap();
         assert_eq!(
-            reach.sandbox(),
+            narrowing(&Reach::Tcp(vec!["127.0.0.1:7443".parse().unwrap()])),
             Sandbox::new().connect(7443).allow(Syscalls::Ancillary)
         );
     }
@@ -974,9 +929,9 @@ mod tests {
     #[test]
     fn a_unix_reach_warns_where_landlock_cannot_hold_it_to_its_socket() {
         let unix = Reach::Unix("/run/taipe/query.sock".into());
-        assert_eq!(unix.warning(Enforced::Fully), None);
+        assert_eq!(narrowing_warning(&unix, Enforced::Fully), None);
         assert_eq!(
-            unix.warning(Enforced::Partially).as_deref(),
+            narrowing_warning(&unix, Enforced::Partially).as_deref(),
             Some(
                 "warning: this kernel's Landlock cannot narrow the CLI to \
                  /run/taipe/query.sock; it can connect to any Unix stream socket its user may \
@@ -984,21 +939,18 @@ mod tests {
             )
         );
         assert_eq!(
-            unix.warning(Enforced::Not).as_deref(),
+            narrowing_warning(&unix, Enforced::Not).as_deref(),
             Some("warning: this kernel enforces no Landlock; only seccomp narrows the CLI")
         );
     }
 
     #[test]
     fn a_tcp_reach_warns_only_without_landlock() {
-        let tcp = Reach::Tcp {
-            addresses: vec!["127.0.0.1:7443".parse().unwrap()],
-            port: 7443,
-        };
-        assert_eq!(tcp.warning(Enforced::Fully), None);
-        assert_eq!(tcp.warning(Enforced::Partially), None);
+        let tcp = Reach::Tcp(vec!["127.0.0.1:7443".parse().unwrap()]);
+        assert_eq!(narrowing_warning(&tcp, Enforced::Fully), None);
+        assert_eq!(narrowing_warning(&tcp, Enforced::Partially), None);
         assert_eq!(
-            tcp.warning(Enforced::Not).as_deref(),
+            narrowing_warning(&tcp, Enforced::Not).as_deref(),
             Some("warning: this kernel enforces no Landlock; only seccomp narrows the CLI")
         );
     }

@@ -12,7 +12,7 @@ use taipe_core::clock::Instant;
 use taipe_core::clock::{Clock as _, SystemClock};
 
 use taipe_client::testing::{self, Request, Server};
-use taipe_client::{ConnectError, Connection, Credential, Error, connect_unix};
+use taipe_client::{ConnectError, Connection, Credential, Error, connect_unix_without_waiting};
 use taipe_core::log::TopicId;
 use taipe_core::registry::PublicKey;
 use taipe_core::search::{Page, Query};
@@ -103,7 +103,7 @@ fn full(path: &Path) -> (rustix::fd::OwnedFd, UnixStream) {
     let listener = socket(AddressFamily::UNIX, SocketType::STREAM, None).unwrap();
     bind(&listener, &SocketAddrUnix::new(path).unwrap()).unwrap();
     listen(&listener, 0).unwrap();
-    let queued = connect_unix(path, Duration::ZERO).unwrap();
+    let queued = connect_unix_without_waiting(path).unwrap();
     (listener, queued)
 }
 
@@ -501,19 +501,26 @@ fn a_missing_unix_socket_is_a_failure_to_connect() {
 }
 
 #[test]
-fn a_connect_to_a_full_backlog_waits_at_most_its_wait() {
+fn a_connect_without_waiting_to_a_full_backlog_fails_as_it_would_block() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("full.sock");
     let _full = full(&path);
-    for wait in [Duration::ZERO, Duration::from_millis(1)] {
-        let path = path.clone();
-        let error = bounded(move || connect_unix(&path, wait)).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{wait:?}: {error}");
-    }
+    let error = bounded(move || connect_unix_without_waiting(&path)).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
 }
 
 #[test]
-fn a_query_connect_to_a_full_backlog_fails_by_its_deadline() {
+fn a_connect_without_waiting_returns_a_stream_that_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("query.sock");
+    let _listener = UnixListener::bind(&path).unwrap();
+    let stream = connect_unix_without_waiting(&path).unwrap();
+    let flags = rustix::fs::fcntl_getfl(&stream).unwrap();
+    assert!(!flags.contains(rustix::fs::OFlags::NONBLOCK), "{flags:?}");
+}
+
+#[test]
+fn a_query_connect_to_a_full_backlog_is_a_failure_to_connect() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("full.sock");
     let _full = full(&path);
