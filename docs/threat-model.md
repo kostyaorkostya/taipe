@@ -570,9 +570,9 @@ collide with one whose streams the logs still hold
   thread, so a compromised ingest front can stall every unarchiving and
   archiving by holding it (see Compromised front), and a compromised
   backup server can stop ingest the same way (see Compromised backup
-  server): for as long as it runs by leaving a request half sent, and
-  until the ingest worker is killed for not beating and the ingest group
-  restarts by leaving its answers unread
+  server): by leaving a request half sent, for as long as it runs, and by
+  leaving its answers unread, until the ingest worker is killed for not
+  beating and the ingest group restarts
   ([spec/processes.md](spec/processes.md#serving-several-channels)).
 - Where the kernel lacks Landlock, as the Raspberry Pi kernels do, a
   process is held by seccomp and the unit's sandbox alone, and reports so
