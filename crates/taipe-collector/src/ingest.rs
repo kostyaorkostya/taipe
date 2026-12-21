@@ -381,11 +381,12 @@ impl<'a> Ingestion<'a> {
                     return Ok(false);
                 }
                 let line = read_whole(file, self.limits.line)?;
+                let id = FileId::of(file)?;
                 stream.stale = false;
                 let Some(line) = line else {
                     return Ok(false);
                 };
-                if FileId::of(file)? != stream.id {
+                if id != stream.id {
                     return Ok(false);
                 }
                 let line = slice::from_ref(&line);
