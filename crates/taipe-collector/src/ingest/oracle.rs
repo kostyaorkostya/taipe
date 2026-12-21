@@ -855,6 +855,7 @@ async fn the_destination_holds_exactly_the_lines_each_file_holds_whatever_the_st
         let plan = Plan::new(seed);
         let ingesting = AssertUnwindSafe(ingest(&plan)).catch_unwind();
         let ingested = compio::time::timeout(Duration::from_secs(60), ingesting).await;
+        let hung = ingested.is_err();
         let failure = match ingested {
             Ok(Ok(Ok(()))) => continue,
             Ok(Ok(Err(failure))) => failure,
@@ -878,6 +879,9 @@ async fn the_destination_holds_exactly_the_lines_each_file_holds_whatever_the_st
             plan.window,
             steps.join("\n"),
         ));
+        if hung {
+            break;
+        }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n\n"));
 }
