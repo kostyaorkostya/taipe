@@ -861,25 +861,26 @@ The starter watches every process it runs through a heartbeat page
   and to no other process. A process checks the page's seals and size,
   maps it and closes its descriptor before it narrows itself.
 - Before each start of a process, the starter sets the page's count to
-  zero and clears its serving slot. It keeps the rest of the page, but for
-  what [The watchdog](#the-watchdog) states of the indexer's.
-- A process beats by adding one to its count. It beats from its work loop
-  each time the loop comes round, and every process but the indexer and
-  the fronts, while it waits for work, at least every quarter of
-  `starter.heartbeat_timeout` ([operations.md](../operations.md)). The
-  query worker counts a beat once each of its lanes has beaten since the
-  last it counted.
-- Within work whose steps grow with what the databases hold, a process
-  beats at each step: the verifier at each row it scrubs and each
-  dictionary it checks, the ingest worker at each entry it reads for a
-  training's sample and at each topic it syncs with the registry or
-  finishes restoring. Every SQLite statement that a process but the
-  indexer runs on its work's thread beats every 1000 instructions of
-  SQLite's program, through SQLite's progress callback. Between two beats
-  there is then one step no beat divides, such as one entry's decoding,
-  hashing and parsing, one training of a dictionary, or one operation of
-  SQLite's program that runs long in itself, such as a sort, a checkpoint
-  or a full-text match.
+  zero and clears its serving slot. For the indexer it also forgets what
+  the last beat named and writes the skips
+  ([The watchdog](#the-watchdog)). It keeps the rest of the page.
+- A process beats by adding one to its count. Every process but the
+  fronts beats from its work loop each time the loop comes round, and
+  every process but the indexer and the fronts beats while it waits for
+  work, at least every quarter of `starter.heartbeat_timeout`
+  ([operations.md](../operations.md)). The query worker counts a beat once
+  each of its lanes has beaten since the last it counted. The indexer
+  beats as [The watchdog](#the-watchdog) and [index.md](index.md) state.
+- Every process but the indexer beats within work whose steps grow with
+  what the databases hold, at each step: the verifier at each row it
+  scrubs and each dictionary it checks, the ingest worker at each entry it
+  reads for a training's sample and at each topic it syncs with the
+  registry or finishes restoring. Each SQLite statement it runs on its
+  work's thread also beats at intervals within the statement, through
+  SQLite's progress callback. Between two of its beats there is then one
+  step no beat divides, such as one entry's decoding, hashing and parsing,
+  one training of a dictionary, or one operation of SQLite's program that
+  runs long in itself, such as a sort, a checkpoint or a full-text match.
 - A front beats from a task of its own on its one thread, at least every
   quarter of `starter.heartbeat_timeout`. Its beats show that no task
   holds the thread. They do not show that its accept loop, its dispatch
@@ -895,29 +896,36 @@ The starter watches every process it runs through a heartbeat page
   channel hellos with its worker, its ACL server and its key holder; the
   query worker once each of its lanes is in its loop; the indexer, the
   verifier, the key holders and the metrics server as they enter their
-  loops. A database a process opens for a request, such as a topic's log
-  or index, is not one of them: failing to open it is that request's
-  failure.
+  loops. A topic's database is not one of them: failing to open one is
+  the failure of the request that opens it, or, for a log the ingest
+  worker opens as it syncs with the registry, that topic's.
 - The starter takes a process to serve while it runs, the starter is not
   killing it, and its serving slot is set. It reports nothing from it.
 - The starter reads each page's count when it wakes, for any reason, and
   kills with `SIGKILL` a process whose count has not moved for longer than
   its timeout: `starter.heartbeat_timeout`, and for the indexer the
-  timeout [The watchdog](#the-watchdog) states. It times from the start of
-  the process and from each wake at which it saw the count move, by
-  `CLOCK_MONOTONIC`, so a suspend of the system does not count. It wakes
-  at the earliest deadline among the processes it runs, and so kills a
-  process between one timeout and two after its last beat. It times the
-  pages while the server stops too. It reports each such kill, and the
-  process's exit is then handled as any exit
-  ([Restarts](#restarts)).
+  timeout its last beat chooses ([The watchdog](#the-watchdog)). It times
+  from the start of the process and from each wake at which it saw the
+  count move, by `CLOCK_MONOTONIC`, so a suspend of the system does not
+  count. It wakes at the earliest deadline among the processes it runs,
+  so at most `starter.heartbeat_timeout` after its last wake, and so
+  kills a process between its timeout and its timeout plus
+  `starter.heartbeat_timeout` after its last beat: for every process but
+  the indexer, between one and two `starter.heartbeat_timeout`. It times
+  the pages while the server stops too. It reports each such kill, and
+  the process's exit is then handled as any exit ([Restarts](#restarts)).
 - The starter reads the count and the serving slot of every page, and the
   rest only of the indexer's page; on the verifier's it only clears the
-  entry named. It uses no value it reads as an index, a length or a time,
-  and a page's deadline only moves forward, by its timeout from a wake. So
-  what a process writes into its page can get that process killed, as an
-  exit would, and say whether it serves; it makes the starter act on no
-  other process, nor wake more than once a timeout for that page.
+  entry named. It loads each slot it reads once. The one value it takes
+  as a length, the indexer's count of skips, it takes as at most 64, and
+  it takes no value as an index or a time. A page's deadline moves only at
+  a wake that saw its count move, to that wake plus the page's timeout;
+  only the indexer's page can bring it nearer meanwhile, by naming
+  something, from `starter.heartbeat_timeout` to
+  `starter.suspect_timeout` after that wake. So no value on a page makes
+  the starter act on another process beyond what the page's process's own
+  exit causes, nor wake for the page sooner than its shorter timeout
+  after the wake at which it last saw the count move.
 - Where Landlock holds a process, it can reach no page but its own:
   opening another process's descriptor through `/proc/<pid>/fd` takes
   ptrace access to that process, which Landlock refuses unless that
@@ -927,7 +935,10 @@ The starter watches every process it runs through a heartbeat page
 
 ## The watchdog
 
-The starter watches the indexer through its heartbeat page
+Besides timing the indexer as it times every process
+([Heartbeat pages](#heartbeat-pages)), the watchdog blames an indexer's
+failure on the entry or the training its last beat named, and skips one
+that failed it twice
 ([ADR 0025](../decisions/0025-parser-crashes-are-handled-by-the-watchdog.md);
 `Watchdog` and `Suspect` in `crates/taipe-roles/src/indexer.rs`,
 `crates/taipe-server/src/watchdog.rs`). The indexer's side of the contract
@@ -936,10 +947,10 @@ as a fold is in [index.md](index.md).
 - The indexer's heartbeat page also holds the entry or the training the
   last beat named if any, and the skips, at most 64: past them the oldest
   is left out. The starter keeps the page, so it outlives the indexer. A
-  skip the starter makes is the
-  newest, also when it held it already or it replaces a topic's earlier
-  training skip, so it is on the page the next indexer reads, unless the
-  starter drops it as one the indexer before cleared (below).
+  skip the starter makes is the newest, also when it held it already or it
+  replaces a topic's earlier training skip, so it is on the page the next
+  indexer reads, unless the starter drops it as one the indexer before
+  cleared (below).
 - Besides the beats [index.md](index.md) states, the indexer beats with a
   training before it trains a topic's index: the topic and the trainable
   bytes it trains at. A training's beat covers its compression of its
