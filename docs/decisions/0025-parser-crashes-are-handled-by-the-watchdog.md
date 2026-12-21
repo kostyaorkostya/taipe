@@ -94,3 +94,19 @@ row ([spec/processes.md](../spec/processes.md), "The watchdog").
   A starter that dies forgets only the training skips no indexer has
   recorded yet. A power loss can roll back a recorded one, which then
   costs two more failures.
+
+## Update, 2026-12-21
+
+The watchdog now watches every process the starter runs, each through a
+heartbeat page of its own with one layout, the indexer's page among them
+([spec/processes.md](../spec/processes.md#heartbeat-pages)). A process
+whose count of beats stops moving for `starter.heartbeat_timeout` is
+killed, and its group restarted, as an indexer that stopped beating is.
+
+- Suspects, skips and `starter.suspect_timeout` stay the indexer's alone.
+  The indexer's timeouts, blame and skips are as above.
+- The verifier names the entry it is about to parse, as before, but a
+  verifier killed for not beating blames nothing: the starter counts each
+  of its own kills as no entry's, and a verifier, which runs only on CPU
+  no other process wants, can be starved on a healthy entry for longer
+  than its timeout.
