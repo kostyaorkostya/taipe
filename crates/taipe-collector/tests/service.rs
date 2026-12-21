@@ -147,6 +147,28 @@ fn start_reporting(config: &Path) -> (Child, BufReader<std::process::ChildStderr
     (child, reports)
 }
 
+/// A collector the test killed if it leaves before the collector exited.
+struct Running(Option<Child>);
+
+impl Running {
+    fn pid(&self) -> Pid {
+        Pid::from_child(self.0.as_ref().expect("the collector runs"))
+    }
+
+    fn take(&mut self) -> Child {
+        self.0.take().expect("the collector runs")
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 #[test]
 fn a_collector_narrowed_to_a_unix_socket_sends_its_hello_through_it() {
     let dir = TempDir::new().unwrap();
@@ -154,6 +176,7 @@ fn a_collector_narrowed_to_a_unix_socket_sends_its_hello_through_it() {
     let listener = UnixListener::bind(&path).unwrap();
     let config = configure(dir.path(), &format!("unix:{}", path.display()));
     let (child, mut reports) = start_reporting(&config);
+    let mut running = Running(Some(child));
     let (taken, hello) = mpsc::channel();
     thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
@@ -165,8 +188,8 @@ fn a_collector_narrowed_to_a_unix_socket_sends_its_hello_through_it() {
         .recv_timeout(Duration::from_secs(10))
         .expect("the collector connected and sent its hello");
     assert_eq!(read, 1);
-    kill_process(Pid::from_child(&child), Signal::TERM).unwrap();
-    let status = exited(child, Duration::from_secs(5));
+    kill_process(running.pid(), Signal::TERM).unwrap();
+    let status = exited(running.take(), Duration::from_secs(5));
     assert_exit(status, Exit::Stopped);
     let mut text = String::new();
     reports.read_to_string(&mut text).unwrap();

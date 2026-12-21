@@ -2680,9 +2680,13 @@ mod tests {
     }
 
     /// Returns a dialer of the Unix socket at `path`.
+    /// Returns a dialer of the Unix socket at `path`, drawing from a
+    /// seeded source and telling the time by a clock that stands still.
     fn unix_dialer(path: &Path) -> Dialer {
         let mut dialer = dialer(SocketAddr::from(([127, 0, 0, 1], 0)));
         dialer.reach = Reach::Unix(path.to_owned());
+        dialer.random = Arc::new(Seeded(AtomicU64::new(0)));
+        dialer.clock = Box::new(Still(Instant::from_nanos(0)));
         dialer
     }
 
@@ -2703,8 +2707,8 @@ mod tests {
         let connecting = Server::connect(
             Reach::Unix(path),
             dialer(address).credential,
-            Arc::new(OsRandom),
-            Box::new(SystemClock),
+            Arc::new(Seeded(AtomicU64::new(0))),
+            Box::new(Still(Instant::from_nanos(0))),
         );
         let mut server = timeout(Duration::from_secs(10), connecting)
             .await
