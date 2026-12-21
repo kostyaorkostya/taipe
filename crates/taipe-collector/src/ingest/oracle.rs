@@ -1,7 +1,10 @@
 //! The ingestion oracle: generated sequences of file changes and faults,
-//! run through [`Ingestion::run`], after which the destination must hold
-//! for every file exactly the lines it holds.
+//! run through [`Ingestion::run`], after which the destination must hold,
+//! for every file that holds a complete line, exactly the lines it holds
+//! as the stream's newest generation. For a file that holds none, the
+//! newest generation need only be a beginning of what the file once held.
 
+use std::any::Any;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
@@ -9,7 +12,7 @@ use std::fs::{self, File, OpenOptions};
 use std::future::poll_fn;
 use std::io;
 use std::ops::Range;
-use std::panic::AssertUnwindSafe;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::rc::Rc;
@@ -38,7 +41,9 @@ enum Step {
         kind: FileKind,
         text: String,
     },
-    /// Replaces the file with a new one of `text`, through another inode.
+    /// Replaces the file with a new one of `text`, through another inode,
+    /// so that no rewrite is one in place: a rewrite in place meets the
+    /// limits `docs/spec/collector.md` states in Resuming.
     Rewrite {
         file: usize,
         text: String,
@@ -184,6 +189,70 @@ impl Plan {
         *numbered += 1;
         whole
     }
+
+    fn seeds() -> Range<u64> {
+        match std::env::var(Self::SEED_VAR) {
+            Ok(seed) => {
+                let seed: u64 = seed.parse().expect("a seed is a number");
+                seed..seed + 1
+            }
+            Err(_) => Self::SEEDS,
+        }
+    }
+
+    /// Takes the plan's steps through as many collectors as it restarts,
+    /// and checks what the destination holds.
+    async fn ingest(&self) -> Result<(), String> {
+        let dir = tempfile::TempDir::new().unwrap();
+        let limits = Limits::new(MIN_LINE_CEILING, self.in_flight).unwrap();
+        let upload = Rc::new(RefCell::new(MemoryUpload::new(limits)));
+        let world = Rc::new(RefCell::new(World::new(
+            dir.path(),
+            self.steps.clone(),
+            Rc::clone(&upload),
+        )));
+        let mut destination = Destination {
+            upload: Rc::clone(&upload),
+            world: Rc::clone(&world),
+        };
+        loop {
+            destination.reconnect().await;
+            let mut ingestion = Ingestion::new(&mut destination, &Fixed);
+            world.borrow_mut().start(Rc::clone(&ingestion.offers));
+            let driver = Rc::clone(&world);
+            let stop: Waiting<'static, ()> =
+                Box::pin(poll_fn(move |cx| driver.borrow_mut().drive(cx)));
+            let killing = Rc::clone(&world);
+            let killed = poll_fn(move |_| {
+                if killing.borrow().killed {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            });
+            let discovery = Box::new(Discovery(Rc::clone(&world)));
+            let running = pin!(ingestion.run(discovery, stop));
+            if let Either::Left((ran, _)) = select(running, pin!(killed)).await {
+                ran.map_err(|error| format!("ingestion ended: {error}"))?;
+            }
+            let world = world.borrow();
+            if let Some(said) = &world.panicked {
+                return Err(format!("discovery panicked: {said}"));
+            }
+            if world.answers > World::MOST_ANSWERS {
+                return Err(format!(
+                    "ingestion took {} answers and the oracle did not conclude",
+                    World::MOST_ANSWERS
+                ));
+            }
+            match world.concluded {
+                Conclusion::Concluded => break,
+                Conclusion::Look(_) => return Err("discovery kept finding changes".into()),
+                Conclusion::Expire => {}
+            }
+        }
+        world.borrow().check(&upload.borrow())
+    }
 }
 
 /// A clock that never moves: the oracle's steps take no time.
@@ -216,16 +285,18 @@ struct Written {
 }
 
 impl Written {
-    /// Whether an append waits for the collector to be offered the file:
-    /// the one case the oracle leaves out is the limit
-    /// `docs/spec/collector.md` states in Resuming, a transcript rewritten
-    /// in place to a longer content, which the collector reads on from
-    /// where it was. A truncated file grown back past where the collector
-    /// had read, before it is offered the file truncated, is that case.
-    /// Where it had read is hidden from the oracle and may lie below the
-    /// size last offered, so once the file is truncated every append to it
-    /// waits until the collector is offered it from a later look. Rewrites
-    /// go through another inode for the same reason.
+    /// Whether an append waits for the collector to be offered the file,
+    /// which keeps the oracle clear of two limits `docs/spec/collector.md`
+    /// states in Resuming. A file truncated behind where the collector had
+    /// read and grown back past it before the collector is offered it is "a
+    /// file rewritten in place behind the read position", caught only at
+    /// the next full verification: until then the collector reads on into
+    /// the new content. Grown back past the size last offered, it is also
+    /// "a transcript rewritten in place to a longer content", taken for one
+    /// that grew. Where the collector had read is hidden from the oracle
+    /// and may lie below the size last offered, so once the file is
+    /// truncated every append to it waits until the collector is offered it
+    /// from a later look.
     fn held_back(&self) -> bool {
         self.truncated.is_some()
     }
@@ -281,10 +352,10 @@ impl Gate {
     }
 }
 
-enum Settling {
+enum Conclusion {
     Expire,
     Look(usize),
-    Settled,
+    Concluded,
 }
 
 /// The files, the destination's faults, discovery's state, and what drives
@@ -315,11 +386,13 @@ struct World {
     expired: bool,
     killed: bool,
     answers: usize,
-    settled: Settling,
+    /// What a panic in discovery's task said, which its task would swallow.
+    panicked: Option<String>,
+    concluded: Conclusion,
 }
 
 impl World {
-    const LOOKS_TO_SETTLE: usize = 8;
+    const LOOKS_TO_CONCLUDE: usize = 8;
     /// More answers than any seed needs: past them ingestion is taken to
     /// go round without end, and the collector is killed.
     const MOST_ANSWERS: usize = 100_000;
@@ -345,7 +418,8 @@ impl World {
             expired: false,
             killed: false,
             answers: 0,
-            settled: Settling::Expire,
+            panicked: None,
+            concluded: Conclusion::Expire,
         }
     }
 
@@ -432,29 +506,29 @@ impl World {
     /// that the collector learns of a restart it has not met, then
     /// discovery looks until it finds nothing to offer.
     fn conclude(&mut self) -> Poll<()> {
-        match self.settled {
-            Settling::Expire => {
+        match self.concluded {
+            Conclusion::Expire => {
                 self.expired = true;
                 self.permit(Permit::Nothing);
-                self.settled = Settling::Look(0);
+                self.concluded = Conclusion::Look(0);
                 Poll::Pending
             }
-            Settling::Look(mut looks) => {
-                while looks < Self::LOOKS_TO_SETTLE {
+            Conclusion::Look(mut looks) => {
+                while looks < Self::LOOKS_TO_CONCLUDE {
                     looks += 1;
-                    self.settled = Settling::Look(looks);
+                    self.concluded = Conclusion::Look(looks);
                     self.look();
                     if self.permit_offer() {
                         return Poll::Pending;
                     }
                     if self.settling.is_empty() {
-                        self.settled = Settling::Settled;
+                        self.concluded = Conclusion::Concluded;
                         break;
                     }
                 }
                 Poll::Ready(())
             }
-            Settling::Settled => Poll::Ready(()),
+            Conclusion::Concluded => Poll::Ready(()),
         }
     }
 
@@ -629,8 +703,9 @@ impl World {
 
     /// Returns the first way the destination departs from the files: an
     /// entry kept as a stub, a seq out of its order, a newest generation
-    /// other than the lines the file holds, a generation no content of the
-    /// file began with, more generations than the file's truncations and
+    /// other than the lines the file holds, for a file that holds a
+    /// complete line, a generation no content of the file began with,
+    /// which is all a file that holds none is checked for, more generations than the file's truncations and
     /// rewrites can start, or a stream of no file.
     fn check(&self, upload: &MemoryUpload) -> Result<(), String> {
         let entries = upload.log().read(Lsn(1), ReadLimit::UNLIMITED).unwrap();
@@ -718,7 +793,15 @@ struct Discovery(Rc<RefCell<World>>);
 impl Discover for Discovery {
     fn changed(&mut self) -> Waiting<'_, io::Result<Vec<Changed>>> {
         let world = Rc::clone(&self.0);
-        Box::pin(poll_fn(move |cx| world.borrow_mut().discovered(cx)))
+        Box::pin(poll_fn(move |cx| {
+            let discovered = catch_unwind(AssertUnwindSafe(|| world.borrow_mut().discovered(cx)));
+            discovered.unwrap_or_else(|panic| {
+                let mut world = world.borrow_mut();
+                world.panicked = Some(said(panic));
+                world.killed = true;
+                Poll::Pending
+            })
+        }))
     }
 
     fn forget(&mut self) {
@@ -796,66 +879,13 @@ impl Upload for Destination {
     }
 }
 
-impl Plan {
-    fn seeds() -> Range<u64> {
-        match std::env::var(Self::SEED_VAR) {
-            Ok(seed) => {
-                let seed: u64 = seed.parse().expect("a seed is a number");
-                seed..seed + 1
-            }
-            Err(_) => Self::SEEDS,
-        }
-    }
-
-    /// Takes the plan's steps through as many collectors as it restarts,
-    /// and checks what the destination holds.
-    async fn ingest(&self) -> Result<(), String> {
-        let dir = tempfile::TempDir::new().unwrap();
-        let limits = Limits::new(MIN_LINE_CEILING, self.in_flight).unwrap();
-        let upload = Rc::new(RefCell::new(MemoryUpload::new(limits)));
-        let world = Rc::new(RefCell::new(World::new(
-            dir.path(),
-            self.steps.clone(),
-            Rc::clone(&upload),
-        )));
-        let mut destination = Destination {
-            upload: Rc::clone(&upload),
-            world: Rc::clone(&world),
-        };
-        loop {
-            destination.reconnect().await;
-            let mut ingestion = Ingestion::new(&mut destination, &Fixed);
-            world.borrow_mut().start(Rc::clone(&ingestion.offers));
-            let driver = Rc::clone(&world);
-            let stop: Waiting<'static, ()> =
-                Box::pin(poll_fn(move |cx| driver.borrow_mut().drive(cx)));
-            let killing = Rc::clone(&world);
-            let killed = poll_fn(move |_| {
-                if killing.borrow().killed {
-                    Poll::Ready(())
-                } else {
-                    Poll::Pending
-                }
-            });
-            let discovery = Box::new(Discovery(Rc::clone(&world)));
-            let running = pin!(ingestion.run(discovery, stop));
-            if let Either::Left((ran, _)) = select(running, pin!(killed)).await {
-                ran.map_err(|error| format!("ingestion ended: {error}"))?;
-            }
-            let world = world.borrow();
-            if world.answers > World::MOST_ANSWERS {
-                return Err(format!(
-                    "ingestion took {} answers without settling",
-                    World::MOST_ANSWERS
-                ));
-            }
-            match world.settled {
-                Settling::Settled => break,
-                Settling::Look(_) => return Err("discovery kept finding changes".into()),
-                Settling::Expire => {}
-            }
-        }
-        world.borrow().check(&upload.borrow())
+/// Returns what a panic said.
+fn said(panic: Box<dyn Any + Send>) -> String {
+    match panic.downcast::<String>() {
+        Ok(message) => *message,
+        Err(panic) => panic
+            .downcast::<&str>()
+            .map_or_else(|_| "nothing".to_owned(), |message| (*message).to_owned()),
     }
 }
 
@@ -870,13 +900,7 @@ async fn the_destination_holds_exactly_the_lines_each_file_holds_whatever_the_st
         let failure = match ingested {
             Ok(Ok(Ok(()))) => continue,
             Ok(Ok(Err(failure))) => failure,
-            Ok(Err(panic)) => match panic.downcast::<String>() {
-                Ok(message) => format!("panicked: {message}"),
-                Err(panic) => match panic.downcast::<&str>() {
-                    Ok(message) => format!("panicked: {message}"),
-                    Err(_) => "panicked".to_owned(),
-                },
-            },
+            Ok(Err(panic)) => format!("panicked: {}", said(panic)),
             Err(_) => "no end within 60 s".to_owned(),
         };
         let steps: Vec<String> = plan
