@@ -13,6 +13,10 @@ use taipe_wire::admin::{
     AdminAnswer, AdminRequest, Begun, Failure, Granted, Listed, OperationRefusal, PAGE,
 };
 
+mod seeded;
+
+use seeded::Seeded;
+
 const SERVER_KEY: [u8; 32] = [42; 32];
 const STAMP: Stamp = Stamp {
     uid: Some(1000),
@@ -25,6 +29,32 @@ fn answer(registry: &mut MemoryRegistry, request: AdminRequest) -> Result<AdminA
 
 fn create(registry: &mut MemoryRegistry, name: &str) -> TopicId {
     match answer(registry, AdminRequest::CreateTopic { name: name.into() }) {
+        Ok(AdminAnswer::Topic(topic)) => topic.id,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Returns a random source that draws the same bytes in every run.
+fn seeded() -> Seeded {
+    Seeded(std::sync::atomic::AtomicU64::new(0))
+}
+
+/// Answers `request` as [`answer`] does, drawing from `random`.
+fn answer_from(
+    random: &Seeded,
+    registry: &mut MemoryRegistry,
+    request: AdminRequest,
+) -> Result<AdminAnswer, Failure> {
+    Admin::new(registry, SERVER_KEY, Mode::Serving, random).answer(request, STAMP)
+}
+
+/// Creates a topic as [`create`] does, drawing from `random`.
+fn create_from(random: &Seeded, registry: &mut MemoryRegistry, name: &str) -> TopicId {
+    match answer_from(
+        random,
+        registry,
+        AdminRequest::CreateTopic { name: name.into() },
+    ) {
         Ok(AdminAnswer::Topic(topic)) => topic.id,
         other => panic!("{other:?}"),
     }
@@ -1073,31 +1103,21 @@ impl RegistryWrite for UnreadableOnceChanged {
 #[test]
 fn an_identity_added_is_answered_though_the_registry_cannot_be_read_after() {
     let mut memory = MemoryRegistry::new();
-    create(&mut memory, "work");
+    let random = seeded();
+    create_from(&random, &mut memory, "work");
     let mut registry = UnreadableOnceChanged {
         registry: memory,
         changed: false,
     };
-    let issued = Admin::new(
-        &mut registry,
-        SERVER_KEY,
-        Mode::Serving,
-        &taipe_wire::OsRandom,
-    )
-    .answer(issue("laptop", Some("work"), &[], false), STAMP);
+    let issued = Admin::new(&mut registry, SERVER_KEY, Mode::Serving, &random)
+        .answer(issue("laptop", Some("work"), &[], false), STAMP);
     let Ok(AdminAnswer::Issued(issued)) = issued else {
         panic!("{issued:?}");
     };
     assert_eq!(issued.identity.key, PublicKey::of(&issued.private_key));
     registry.changed = false;
     let key = PublicKey::of(&[7; 32]);
-    let granted = Admin::new(
-        &mut registry,
-        SERVER_KEY,
-        Mode::Serving,
-        &taipe_wire::OsRandom,
-    )
-    .answer(
+    let granted = Admin::new(&mut registry, SERVER_KEY, Mode::Serving, &random).answer(
         grant("agent", key, &[("work", Capabilities::READ)], true),
         STAMP,
     );
@@ -1266,12 +1286,19 @@ fn a_replace_revokes_the_live_identity_of_the_name_and_adds_the_new_one_in_one_r
     };
     for kind in ["issue", "grant"] {
         let mut registry = MemoryRegistry::new();
-        create(&mut registry, "work");
-        let old = added(answer(
+        let random = seeded();
+        create_from(&random, &mut registry, "work");
+        let old = added(answer_from(
+            &random,
             &mut registry,
             issue("laptop", Some("work"), &[], false),
         ));
-        answer(&mut registry, issue("other", Some("work"), &[], false)).unwrap();
+        answer_from(
+            &random,
+            &mut registry,
+            issue("other", Some("work"), &[], false),
+        )
+        .unwrap();
         let before = registry.audit(0, 100).unwrap();
         let request = match kind {
             "issue" => issue("laptop", None, &[("work", Capabilities::READ)], false),
@@ -1283,13 +1310,8 @@ fn a_replace_revokes_the_live_identity_of_the_name_and_adds_the_new_one_in_one_r
             ),
         };
         let new = added(
-            Admin::new(
-                &mut registry,
-                SERVER_KEY,
-                Mode::Serving,
-                &taipe_wire::OsRandom,
-            )
-            .answer(replacing(request), stamp),
+            Admin::new(&mut registry, SERVER_KEY, Mode::Serving, &random)
+                .answer(replacing(request), stamp),
         );
         assert_ne!(new.id, old.id, "{kind}");
         let snapshot = registry.registry().unwrap();
@@ -1322,12 +1344,15 @@ fn a_replace_revokes_the_live_identity_of_the_name_and_adds_the_new_one_in_one_r
 #[test]
 fn a_replace_with_no_live_identity_of_the_name_is_a_plain_add() {
     let mut registry = MemoryRegistry::new();
-    create(&mut registry, "work");
-    let revoked = added(answer(
+    let random = seeded();
+    create_from(&random, &mut registry, "work");
+    let revoked = added(answer_from(
+        &random,
         &mut registry,
         issue("laptop", Some("work"), &[], false),
     ));
-    answer(
+    answer_from(
+        &random,
         &mut registry,
         AdminRequest::RevokeIdentity {
             name: "laptop".into(),
@@ -1339,7 +1364,7 @@ fn a_replace_with_no_live_identity_of_the_name_is_a_plain_add() {
         ("agent", grant("agent", PublicKey::of(&[7; 32]), &[], true)),
     ] {
         let before = registry.audit(0, 100).unwrap();
-        let new = added(answer(&mut registry, replacing(request)));
+        let new = added(answer_from(&random, &mut registry, replacing(request)));
         let audit = registry.audit(0, 100).unwrap();
         assert_eq!(audit.len(), before.len() + 1, "{name}");
         assert!(
@@ -1361,9 +1386,11 @@ fn a_replace_with_no_live_identity_of_the_name_is_a_plain_add() {
 #[test]
 fn a_replace_whose_add_is_refused_leaves_the_live_identity_and_the_audit_log() {
     let mut registry = MemoryRegistry::new();
-    create(&mut registry, "work");
+    let random = seeded();
+    create_from(&random, &mut registry, "work");
     let key = PublicKey::of(&[7; 32]);
-    let old = added(answer(
+    let old = added(answer_from(
+        &random,
         &mut registry,
         grant("agent", key, &[("work", Capabilities::READ)], false),
     ));
@@ -1395,7 +1422,10 @@ fn a_replace_whose_add_is_refused_leaves_the_live_identity_and_the_audit_log() {
             Refusal::UnknownTopic,
         ),
     ] {
-        assert_eq!(answer(&mut registry, replacing(request)), refused(refusal));
+        assert_eq!(
+            answer_from(&random, &mut registry, replacing(request)),
+            refused(refusal)
+        );
         assert_eq!(
             (
                 registry.registry().unwrap(),
@@ -1414,8 +1444,14 @@ fn a_replace_whose_add_is_refused_leaves_the_live_identity_and_the_audit_log() {
 #[test]
 fn without_replace_a_name_a_live_identity_has_is_refused() {
     let mut registry = MemoryRegistry::new();
-    create(&mut registry, "work");
-    answer(&mut registry, issue("laptop", Some("work"), &[], false)).unwrap();
+    let random = seeded();
+    create_from(&random, &mut registry, "work");
+    answer_from(
+        &random,
+        &mut registry,
+        issue("laptop", Some("work"), &[], false),
+    )
+    .unwrap();
     let before = registry.audit(0, 100).unwrap();
     for request in [
         issue("laptop", Some("work"), &[], false),
@@ -1427,7 +1463,7 @@ fn without_replace_a_name_a_live_identity_has_is_refused() {
         ),
     ] {
         assert_eq!(
-            answer(&mut registry, request),
+            answer_from(&random, &mut registry, request),
             refused(Refusal::IdentityNameTaken)
         );
     }
