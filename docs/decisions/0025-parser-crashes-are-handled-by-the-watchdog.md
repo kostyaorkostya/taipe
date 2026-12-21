@@ -99,14 +99,16 @@ row ([spec/processes.md](../spec/processes.md), "The watchdog").
 
 The watchdog now watches every process the starter runs, each through a
 heartbeat page of its own with one layout, the indexer's page among them
-([spec/processes.md](../spec/processes.md#heartbeat-pages)). A process
-whose count of beats stops moving for `starter.heartbeat_timeout` is
-killed, and its group restarted, as an indexer that stopped beating is.
+([spec/processes.md](../spec/processes.md#heartbeat-pages)), so that a
+process whose work stops is noticed, not only the indexer. Any other
+process whose count of beats stops moving is killed between one and two
+`starter.heartbeat_timeout` after its last beat, and its group
+restarted, as an indexer that stopped beating is.
 
-- Suspects, skips and `starter.suspect_timeout` stay the indexer's alone.
+- Blame, skips and `starter.suspect_timeout` stay the indexer's alone.
   The indexer's timeouts, blame and skips are as above.
 - The verifier names the entry it is about to parse, as before, but a
   verifier killed for not beating blames nothing: the starter counts each
-  of its own kills as no entry's, and a verifier, which runs only on CPU
-  no other process wants, can be starved on a healthy entry for longer
-  than its timeout.
+  of its own kills as no entry's, and a verifier, which runs at the lowest
+  CPU priority where `cpu.idle` is set, can be starved on a healthy entry
+  for longer than its timeout.
