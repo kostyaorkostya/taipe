@@ -98,6 +98,11 @@ Each front also has an `accepting` section (`ingest.front.accepting`,
 | `drain_timeout` | How long a stopping front waits for its connections before it drops them. On the ingest front, also how long past the end of a connection's lifetime the ingest worker still runs a head or an append vouched for on it ([spec/processes.md](spec/processes.md)). | `10s` |
 | `write_timeout` | How long one write to a client may take before the connection is dropped. | `30s` |
 
+Behind a forwarder, every client's connection comes from the forwarder's
+address, one source: `max_handshakes_per_source` bounds their handshakes
+together, and they are admitted recently together
+([spec/processes.md](spec/processes.md)).
+
 An ACL server's capabilities are not configurable: the server sets them
 per listener, `write` for ingest and `read`, `search` and `list` for
 query. A listener admits an identity that holds one of its capabilities
