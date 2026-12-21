@@ -436,7 +436,8 @@ restarted, as its own exit can, and say whether it serves. The verifier's
 can make the next verifier pass over an entry or topics it could leave
 unchecked itself, and the indexer's names what the starter blames
 ([ADR 0025](decisions/0025-parser-crashes-are-handled-by-the-watchdog.md)).
-Nothing on a heartbeat page makes the starter act on another process
+It reaches no other process through its page beyond what its own exit
+causes, its group's restart
 ([spec/processes.md](spec/processes.md#heartbeat-pages)).
 
 ### Compromised metrics server
