@@ -358,7 +358,8 @@ out-of-memory killer, and the starter never kills it to relieve memory,
 so only its own limit caps its memory: `memory.max`, which charges all
 of it, or without the memory controller `RLIMIT_DATA`, which caps its
 private writable memory but not memory it shares through a memfd
-([operations.md](operations.md)). The ingest worker stores its batches
+([operations.md](operations.md)). Where the kernel lacks Landlock it can
+raise its own `memory.max` (see Accepted costs). The ingest worker stores its batches
 only within an operation the admin server recorded: as a restore in
 restore mode, when no network listener runs, or as an unarchive of the
 topic the operation names, where nothing but the archived entries end at
@@ -586,10 +587,12 @@ collide with one whose streams the logs still hold
   ingest worker included
   ([ADR 0035](decisions/0035-the-backup-servers-channel-carries-no-key.md)).
   Where the starter makes cgroups, it can kill or freeze any server
-  process by writing its cgroup's `cgroup.kill` or `cgroup.freeze`: the
-  starter makes each process's cgroup, and so its files, as the one user
-  every process runs as, and the kernel checks nothing of a writer of
-  those files but their mode ([Delegation](operations.md#delegation)). It
+  process by writing its cgroup's `cgroup.kill` or `cgroup.freeze`, and
+  set any process's limits, its own included, such as `memory.max`,
+  `memory.high`, `cpu.max` and `cpu.weight`: the starter makes each
+  process's cgroup, and so its files, as the one user every process runs
+  as, and the kernel checks nothing of a writer of those files but their
+  mode ([Delegation](operations.md#delegation)). It
   can also write any process's heartbeat page
   ([spec/processes.md](spec/processes.md#heartbeat-pages)): stop that
   process's count, so that the starter kills it and restarts its group,
