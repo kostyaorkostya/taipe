@@ -75,8 +75,9 @@ pub enum Fault {
     /// the request is carried out.
     Restart(usize),
     /// Loses the newest commits, as many as named, before the request is
-    /// carried out, as a revert of the host's memory and disk together
-    /// does: the connection and the start nonce stay.
+    /// carried out, and keeps the connection and the start nonce. A stream
+    /// at rest is then as a revert of the host's memory and disk together
+    /// leaves it.
     Revert(usize),
 }
 
@@ -171,7 +172,6 @@ impl MemoryUpload {
         }
     }
 
-    /// Rolls back the newest `losing` commits and counts a restart.
     fn restart(&mut self, losing: usize) {
         self.roll_back(losing);
         self.restarts += 1;

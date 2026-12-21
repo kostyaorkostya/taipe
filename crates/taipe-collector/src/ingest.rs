@@ -540,8 +540,9 @@ impl Stream {
                     .ok_or_else(|| io::Error::other("the stream's file is closed"))?;
                 State::lines(file, limit, head)?
             }
-            // A `Conflict` on a stream that does not exist reports an empty
-            // generation 0 (docs/spec/log.md, Appends), the head of no stream.
+            // `docs/spec/log.md` states in Appends that a stream exists only
+            // with entries, so `Head::empty(0)` is the head a `Conflict`
+            // reports for a stream that does not exist.
             FileKind::WriteOnce => State::Written {
                 head: head.filter(|&head| head != Head::empty(0)),
             },
