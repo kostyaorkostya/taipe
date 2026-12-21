@@ -190,9 +190,9 @@ reconnects: it neither gives up nor leaves a stream on one. The one
 exception is a connect to its Unix socket refused with `EACCES`: by
 Landlock, for a socket put at the path after the collector narrowed
 itself (see Narrowing), by the file permissions of what is at the path
-or on the way to it, or by another security module. On that it exits with the status
-[operations.md](../operations.md) gives a failure, so that, started
-again, it narrows itself to what is at the path then.
+or on the way to it, or by another security module. On that it exits
+with the status [operations.md](../operations.md) gives a failure, so
+that, started again, it narrows itself to what is at the path then.
 
 ## Fencing
 
@@ -221,10 +221,11 @@ exists
   connecting to the Unix socket found at the configured path as it
   narrows itself. Landlock checks connecting to a Unix socket at a path
   from its ABI 9 (Linux 7.1) on; there, a socket put at the path later
-  is refused with `EACCES`. Where the kernel's Landlock is older, the
-  collector is not held to its socket
+  is refused with `EACCES`. Where the kernel's Landlock is older or
+  absent, the collector is not held to its socket
   ([threat-model.md](../threat-model.md#accepted-costs) states what it
-  can reach) and warns so as it narrows itself.
+  can reach). With an older Landlock it warns so as it narrows itself;
+  without one it reports `sandboxed` as below.
 - With nothing at the configured path as it narrows itself, it does not
   start.
 - Seccomp leaves it what every process needs, opening and listing files
