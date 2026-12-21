@@ -11,5 +11,5 @@ pub mod testing;
 
 pub use address::{Reach, ServerAddress, ServerAddressError};
 pub use connection::{ConnectError, Connection, Error, Stream, connect_unix_without_waiting};
-pub use credential::{Credential, CredentialError, CredentialSetting};
+pub use credential::{Credential, CredentialError, CredentialSetting, TomlError};
 pub use keygen::{Keygen, KeygenError};

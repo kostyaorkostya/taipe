@@ -206,6 +206,41 @@ impl<'de> Deserialize<'de> for CredentialSetting {
     }
 }
 
+/// A configuration's TOML refused, said with the line and column it points
+/// at but without quoting the configuration, which may hold a credential.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct TomlError(String);
+
+impl TomlError {
+    /// Returns `error`, refusing the configuration `text`, said with the
+    /// line and column toml gives it and without the copy of `text` it
+    /// holds.
+    #[must_use]
+    pub fn new(mut error: toml::de::Error, text: &str) -> Self {
+        error.set_input(None);
+        let said = error.to_string();
+        let said = said.trim_end();
+        Self(match error.span() {
+            Some(span) => {
+                let bytes = text.as_bytes();
+                let start = span.start.min(bytes.len());
+                let line_start = bytes[..start]
+                    .iter()
+                    .rposition(|byte| *byte == b'\n')
+                    .map_or(0, |newline| newline + 1);
+                let line = text[..line_start].matches('\n').count() + 1;
+                let column = text
+                    .get(line_start..start)
+                    .map_or(start - line_start, |before| before.chars().count())
+                    + 1;
+                format!("at line {line}, column {column}: {said}")
+            }
+            None => said.to_owned(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Write;
@@ -395,5 +430,35 @@ mod tests {
             let error = setting(&toml).unwrap_err();
             assert!(error.message().contains(says), "{error}");
         }
+    }
+
+    #[test]
+    fn a_refusal_says_where_toml_does_without_quoting_the_configuration() {
+        let key = "0a".repeat(32);
+        for text in [
+            "x = 1\ncredential = \"c.json\"\ny = [1,\n".to_owned(),
+            format!("x = 1\n[credential]\nprivate_key = \"{key}\"\nserver_key = 5\n"),
+            format!("credential = {{ \"é\" = 1, private_key = \"{key}\" }}\n"),
+        ] {
+            let error = setting(&text).unwrap_err();
+            let quoted = error.to_string();
+            let place = quoted
+                .lines()
+                .next()
+                .and_then(|line| line.strip_prefix("TOML parse error "))
+                .unwrap();
+            let said = TomlError::new(error.clone(), &text).to_string();
+            assert!(
+                said.starts_with(&format!("{place}: {}", error.message())),
+                "{said} / {quoted}"
+            );
+            assert!(!said.contains(&key[..16]), "{said}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_without_a_place_says_only_what_is_wrong() {
+        let error = <toml::de::Error as de::Error>::custom("no place");
+        assert_eq!(TomlError::new(error, "x = 1\n").to_string(), "no place");
     }
 }

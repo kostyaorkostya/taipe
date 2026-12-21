@@ -9,7 +9,7 @@ use std::sync::Arc;
 use compio::runtime::fd::PollFd;
 use futures_util::future::{Either, select};
 use rustix::process::Signal;
-use taipe_client::{Credential, CredentialError, Reach};
+use taipe_client::{Credential, CredentialError, Reach, TomlError};
 use taipe_core::clock::SystemClock;
 use taipe_log::{LogError, Sink, report_failure};
 use taipe_sys::{Sandbox, SandboxError, SignalFd, Syscalls, Tree};
@@ -50,7 +50,7 @@ pub enum RunError {
     #[error("cannot read the configuration {}: {source}", path.display())]
     ReadConfig { path: PathBuf, source: io::Error },
     #[error("the configuration is refused: {0}")]
-    Parse(#[from] toml::de::Error),
+    Parse(TomlError),
     #[error("the configuration is refused: {0}")]
     Config(#[from] ConfigError),
     #[error(transparent)]
@@ -123,10 +123,8 @@ impl Service {
                     source,
                 })?,
             );
-        let config: CollectorConfig = toml::from_str(&text).map_err(|mut error| {
-            error.set_input(None);
-            error
-        })?;
+        let config: CollectorConfig =
+            toml::from_str(&text).map_err(|error| RunError::Parse(TomlError::new(error, &text)))?;
         config.validate()?;
         let sink = config.log.init(Self::ROLE)?;
         let credentials = env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);

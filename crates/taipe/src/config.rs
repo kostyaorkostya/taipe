@@ -5,7 +5,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
-use taipe_client::{Credential, CredentialError, CredentialSetting, ServerAddress};
+use taipe_client::{Credential, CredentialError, CredentialSetting, ServerAddress, TomlError};
 use zeroize::Zeroizing;
 
 use crate::token::HexTopicId;
@@ -34,10 +34,7 @@ pub enum ConfigError {
         source: std::io::Error,
     },
     #[error("the configuration {} is not valid: {source}", path.display())]
-    Toml {
-        path: PathBuf,
-        source: toml::de::Error,
-    },
+    Toml { path: PathBuf, source: TomlError },
 }
 
 impl Config {
@@ -63,8 +60,8 @@ impl Config {
             .ok_or(ConfigError::NoPath)
     }
 
-    /// Reads the configuration at `path`. A refusal does not quote the
-    /// file, which may hold a credential.
+    /// Reads the configuration at `path`. A refusal names the line and
+    /// column but does not quote the file, which may hold a credential.
     ///
     /// # Errors
     ///
@@ -78,12 +75,9 @@ impl Config {
                     source,
                 })?,
             );
-        toml::from_str(&text).map_err(|mut source| {
-            source.set_input(None);
-            ConfigError::Toml {
-                path: path.to_owned(),
-                source,
-            }
+        toml::from_str(&text).map_err(|error| ConfigError::Toml {
+            path: path.to_owned(),
+            source: TomlError::new(error, &text),
         })
     }
 
@@ -164,6 +158,28 @@ mod tests {
             assert_eq!(hex::encode(*credential.private_key), PRIVATE);
             assert_eq!(hex::encode(credential.server_key), SERVER);
         }
+    }
+
+    #[test]
+    fn a_syntax_error_is_refused_with_its_line_and_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("query.toml");
+        std::fs::write(
+            &path,
+            "server = \"a:1\"\ncredential = \"cli.json\"\ntopic = [1,\n",
+        )
+        .unwrap();
+        let Err(refused @ ConfigError::Toml { .. }) = Config::load(&path) else {
+            panic!("a syntax error is refused");
+        };
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "the configuration {} is not valid: at line 3, column 12: unclosed array, \
+                 expected `]`",
+                path.display()
+            )
+        );
     }
 
     #[test]

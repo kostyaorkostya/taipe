@@ -175,6 +175,27 @@ fn a_collector_holding_its_credential_inline_sends_its_hello() {
 }
 
 #[test]
+fn a_syntax_error_is_refused_with_its_line_and_column() {
+    let dir = TempDir::new().unwrap();
+    let config = configure(dir.path(), "127.0.0.1:1");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        text.replace("\"claude-code-cli\"", "\"claude-code-cli"),
+    )
+    .unwrap();
+    let (child, mut reports) = start_reporting(&config);
+    assert_exit(exited(child, Duration::from_secs(10)), Exit::Refused);
+    let mut reported = String::new();
+    reports.read_to_string(&mut reported).unwrap();
+    assert!(
+        reported
+            .contains("the configuration is refused: at line 10, column 27: invalid basic string"),
+        "{reported}"
+    );
+}
+
+#[test]
 fn a_configuration_naming_a_file_and_holding_the_credential_is_refused_without_quoting_it() {
     let dir = TempDir::new().unwrap();
     let config = configure(dir.path(), "127.0.0.1:1");

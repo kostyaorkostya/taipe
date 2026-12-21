@@ -20,13 +20,13 @@ taipe-core.workspace = true
 taipe-sys.workspace = true
 taipe-wire.workspace = true
 thiserror.workspace = true
+toml.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
 rustix = { workspace = true, features = ["fs"] }
 taipe-client = { path = ".", features = ["testing"] }
 tempfile.workspace = true
-toml.workspace = true
 
 [lints]
 workspace = true
