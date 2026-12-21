@@ -62,6 +62,14 @@ impl Enforced {
             Self::Not => "not",
         }
     }
+
+    /// Returns whether the kernel's Landlock checks connecting to a Unix
+    /// socket at a path, which only a kernel that enforces every right of the
+    /// sandbox does: that right is the newest of them.
+    #[must_use]
+    pub fn checks_unix_paths(self) -> bool {
+        self == Self::Fully
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -87,6 +95,7 @@ pub struct Sandbox {
     trees: Vec<(PathBuf, Tree)>,
     sockets: Vec<PathBuf>,
     ports: Vec<u16>,
+    unix_servers: Vec<PathBuf>,
     syscalls: Vec<Syscalls>,
 }
 
@@ -116,6 +125,17 @@ impl Sandbox {
     #[must_use]
     pub fn connect(mut self, port: u16) -> Self {
         self.ports.push(port);
+        self
+    }
+
+    /// Grants making Unix stream sockets and connecting them to the socket
+    /// found at `path` as the sandbox is applied. Where the kernel's Landlock
+    /// does not check connecting to a Unix socket at a path, as
+    /// [`Enforced::checks_unix_paths`] tells, any Unix stream socket can be
+    /// connected to.
+    #[must_use]
+    pub fn connect_unix(mut self, path: impl Into<PathBuf>) -> Self {
+        self.unix_servers.push(path.into());
         self
     }
 
@@ -166,7 +186,7 @@ impl Sandbox {
         for (path, tree) in &self.trees {
             ruleset = ruleset.add_rule(PathBeneath::new(open(path)?, tree.access()))?;
         }
-        for path in &self.sockets {
+        for path in self.sockets.iter().chain(&self.unix_servers) {
             ruleset = ruleset.add_rule(PathBeneath::new(open(path)?, AccessFs::ResolveUnix))?;
         }
         for &port in &self.ports {
@@ -193,9 +213,7 @@ impl Sandbox {
             allowed.all(&syscalls.allowed());
             unsupported.extend(syscalls.unsupported());
         }
-        if !self.ports.is_empty() {
-            allowed.tcp_clients();
-        }
+        allowed.clients(!self.ports.is_empty(), !self.unix_servers.is_empty());
         if !self.syscalls.contains(&Syscalls::Files) {
             unsupported.extend(Syscalls::ACCESS);
         }
@@ -352,22 +370,37 @@ impl Allowed {
         self.0.insert(number, rules);
     }
 
-    /// Allows making TCP sockets over IPv4 or IPv6, whatever their flags,
-    /// and connecting sockets. The protocol must be TCP, named or the
-    /// default: Landlock checks connecting only for TCP sockets, so a stream
-    /// socket of another protocol, such as MPTCP or SCTP, could connect to
-    /// any port.
-    fn tcp_clients(&mut self) {
+    /// Allows making stream sockets, whatever their flags, and connecting
+    /// sockets: TCP sockets over IPv4 or IPv6 for `tcp`, and Unix sockets of
+    /// the default protocol for `unix`. A TCP socket's protocol must be TCP,
+    /// named or the default: Landlock checks connecting only for TCP sockets,
+    /// so a stream socket of another protocol, such as MPTCP or SCTP, could
+    /// connect to any port.
+    fn clients(&mut self, tcp: bool, unix: bool) {
+        let mut sockets = Vec::new();
+        if tcp {
+            for domain in [libc::AF_INET, libc::AF_INET6] {
+                for protocol in [0, libc::IPPROTO_TCP] {
+                    sockets.push((domain, protocol));
+                }
+            }
+        }
+        if unix {
+            sockets.push((libc::AF_UNIX, 0));
+        }
+        if sockets.is_empty() {
+            return;
+        }
         let stream = (
             1,
             SeccompCmpArgLen::Dword,
             SeccompCmpOp::MaskedEq(Self::SOCK_TYPE_MASK),
             libc::SOCK_STREAM.cast_unsigned().into(),
         );
-        let mut rules = Vec::new();
-        for domain in [libc::AF_INET, libc::AF_INET6] {
-            for protocol in [0, libc::IPPROTO_TCP] {
-                rules.push(Self::rule(&[
+        let rules = sockets
+            .into_iter()
+            .map(|(domain, protocol)| {
+                Self::rule(&[
                     (
                         0,
                         SeccompCmpArgLen::Dword,
@@ -381,9 +414,9 @@ impl Allowed {
                         SeccompCmpOp::Eq,
                         protocol.cast_unsigned().into(),
                     ),
-                ]));
-            }
-        }
+                ])
+            })
+            .collect();
         self.0.insert(libc::SYS_socket, rules);
         self.any(libc::SYS_connect);
     }
@@ -478,5 +511,20 @@ impl Allowed {
             ],
         );
         self.when(libc::SYS_tgkill, 0, &[std::process::id()]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connecting_to_a_unix_socket_at_a_path_is_the_newest_right_the_sandbox_handles() {
+        assert_eq!(LANDLOCK, ABI::V9);
+        assert!(AccessFs::from_all(LANDLOCK).contains(AccessFs::ResolveUnix));
+        assert!(!AccessFs::from_all(ABI::V8).contains(AccessFs::ResolveUnix));
+        assert!(Enforced::Fully.checks_unix_paths());
+        assert!(!Enforced::Partially.checks_unix_paths());
+        assert!(!Enforced::Not.checks_unix_paths());
     }
 }

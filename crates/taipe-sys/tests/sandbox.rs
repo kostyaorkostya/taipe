@@ -9,7 +9,7 @@ use std::io::{self, IoSlice, IoSliceMut};
 use std::mem::MaybeUninit;
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Command, ExitCode, ExitStatus};
@@ -80,6 +80,31 @@ const CASES: &[(&str, Case, Outcome)] = &[
         "a_socket_without_a_port_kills",
         tcp_without_a_port,
         Outcome::KilledBySigsys,
+    ),
+    (
+        "unix_connects_only_to_the_named_socket",
+        connect_to_named_socket,
+        Outcome::Exits,
+    ),
+    (
+        "a_tcp_socket_kills_under_a_unix_server",
+        tcp_with_a_unix_server,
+        Outcome::KilledBySigsys,
+    ),
+    (
+        "a_unix_datagram_socket_kills_under_a_unix_server",
+        unix_datagram_with_a_unix_server,
+        Outcome::KilledBySigsys,
+    ),
+    (
+        "a_unix_socket_kills_under_a_tcp_port",
+        unix_with_a_port,
+        Outcome::KilledBySigsys,
+    ),
+    (
+        "a_unix_server_missing_fails_the_sandbox",
+        missing_unix_server,
+        Outcome::Exits,
     ),
     (
         "the_clock_is_read_after_narrowing",
@@ -386,6 +411,52 @@ fn tcp_without_a_port(_: &Path) {
     let address = listener.local_addr().unwrap();
     Sandbox::new().apply().unwrap();
     let _ = TcpStream::connect(address);
+}
+
+fn connect_to_named_socket(dir: &Path) {
+    let (named, other) = (dir.join("named.sock"), dir.join("other.sock"));
+    let _named = UnixListener::bind(&named).unwrap();
+    let _other = UnixListener::bind(&other).unwrap();
+    let paths_enforced = landlock_abi() >= 9;
+    let enforced = Sandbox::new().connect_unix(&named).apply().unwrap();
+    assert_eq!(enforced.checks_unix_paths(), paths_enforced);
+    UnixStream::connect(&named).unwrap();
+    if paths_enforced {
+        assert_denied(UnixStream::connect(&other));
+    } else {
+        eprintln!("Landlock ABI below 9 checks no Unix socket paths; only connecting was checked");
+    }
+}
+
+fn tcp_with_a_unix_server(dir: &Path) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let path = dir.join("server.sock");
+    let _server = UnixListener::bind(&path).unwrap();
+    Sandbox::new().connect_unix(&path).apply().unwrap();
+    let _ = TcpStream::connect(address);
+}
+
+fn unix_datagram_with_a_unix_server(dir: &Path) {
+    let path = dir.join("server.sock");
+    let _server = UnixListener::bind(&path).unwrap();
+    Sandbox::new().connect_unix(&path).apply().unwrap();
+    let _ = UnixDatagram::unbound();
+}
+
+fn unix_with_a_port(dir: &Path) {
+    let path = dir.join("server.sock");
+    let _server = UnixListener::bind(&path).unwrap();
+    Sandbox::new().connect(1).apply().unwrap();
+    let _ = UnixStream::connect(&path);
+}
+
+fn missing_unix_server(dir: &Path) {
+    let missing = dir.join("missing.sock");
+    assert!(matches!(
+        Sandbox::new().connect_unix(&missing).apply(),
+        Err(SandboxError::Path(path, _)) if path == missing
+    ));
 }
 
 fn monotonic_clock(_: &Path) {
