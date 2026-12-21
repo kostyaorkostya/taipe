@@ -59,8 +59,10 @@ pub trait RegistryWrite {
     /// # Errors
     ///
     /// Returns [`ChangeError::Refused`] if the registry refuses one of
-    /// `changes`, and [`ChangeError::Storage`] if the store fails. In both
-    /// cases nothing is changed or recorded.
+    /// `changes`, and [`ChangeError::Storage`] if the store fails. A refusal,
+    /// or a failure before the commit, changes and records nothing; if the
+    /// commit itself fails, the changes may have been made, all of them or
+    /// none.
     fn apply_all_by(
         &mut self,
         changes: &[Change],
@@ -84,8 +86,9 @@ pub trait RegistryWrite {
     /// Returns [`Refusal::ReplayEnded`] if the restore's replay has ended,
     /// even for no records, [`Refusal::OutOfOrder`] if a record does not
     /// follow the one before, the refusal of a record's change, and
-    /// [`ChangeError::Storage`] if the store fails. In every case nothing is
-    /// changed or recorded.
+    /// [`ChangeError::Storage`] if the store fails. A refusal, or a failure
+    /// before the commit, changes and records nothing; if the commit itself
+    /// fails, the records may have been applied, all of them or none.
     fn replay(&mut self, records: &[Audited]) -> Result<u64, ChangeError>;
 
     /// Records that the replay of the restore begun in the data directory
