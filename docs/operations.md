@@ -390,11 +390,16 @@ per process, named as the process is: `ingest-front`, `ingest-worker`,
   indexing yields to serving.
 - The verifier's cgroup has `cpu.idle` (Linux 5.15), so it runs only on CPU
   no other process wants. A kernel without it is reported, and the
-  verifier then runs at its `cpu_weight`. While the other processes, or
-  load from outside the server, keep the server's CPUs busy, one entry
-  can take the verifier longer than `starter.heartbeat_timeout`; the
-  verifier is then killed for not beating, and the next one goes on in
-  the same topic ([What the server reports](#what-the-server-reports)).
+  verifier then runs at its `cpu_weight`. With `cpu.idle`, under load
+  from the other processes or from outside the server, or with
+  `resources.cpus` below 1, one entry can take the verifier longer than
+  `starter.heartbeat_timeout` between two beats, and the verifier may
+  then be killed for not beating. The next verifier resumes in the same
+  topic and meets the same entry; after a second unfinished try the topic
+  is passed over for that pass and reported
+  ([What the server reports](#what-the-server-reports)). While the load
+  lasts, that can repeat in every pass, and the topic is then not
+  verified.
 
 ### Running out of memory
 
