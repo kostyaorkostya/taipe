@@ -779,6 +779,81 @@ fn a_begun_answer_naming_no_valid_operation_topic_or_end_breaks_the_protocol() {
 }
 
 #[test]
+fn an_issued_or_granted_answer_with_no_identity_or_a_key_not_32_bytes_breaks_the_protocol() {
+    let issue = || AdminRequest::IssueIdentity {
+        name: "agent".into(),
+        write_topic: None,
+        allowances: BTreeMap::new(),
+        list: true,
+        replace: false,
+    };
+    let grant = || AdminRequest::GrantIdentity {
+        name: "agent".into(),
+        key: PublicKey([9; 32]),
+        write_topic: None,
+        allowances: BTreeMap::new(),
+        list: true,
+        replace: false,
+    };
+    let issued = |with_identity: bool, private_key: usize, server_key: usize| {
+        admin_response::Body::Issued(v1::IssuedIdentity {
+            identity: with_identity.then(|| identity(4).into_wire()),
+            private_key: vec![5; private_key].into(),
+            server_key: vec![6; server_key].into(),
+        })
+    };
+    let granted = |with_identity: bool, server_key: usize| {
+        admin_response::Body::Granted(v1::GrantedIdentity {
+            identity: with_identity.then(|| identity(3).into_wire()),
+            server_key: vec![6; server_key].into(),
+        })
+    };
+    let missing = |answered: Result<Event, Error>| {
+        assert!(
+            matches!(
+                answered,
+                Err(Error::Violation(Violation::Missing("identity")))
+            ),
+            "{answered:?}"
+        );
+    };
+    let key_length = |answered: Result<Event, Error>| {
+        assert!(
+            matches!(answered, Err(Error::Violation(Violation::KeyLength))),
+            "{answered:?}"
+        );
+    };
+    missing(answered_with(issue(), issued(false, 32, 32)));
+    key_length(answered_with(issue(), issued(true, 31, 32)));
+    key_length(answered_with(issue(), issued(true, 32, 33)));
+    missing(answered_with(grant(), granted(false, 32)));
+    key_length(answered_with(grant(), granted(true, 31)));
+    key_length(answered_with(grant(), granted(true, 33)));
+
+    assert_eq!(
+        answered_with(issue(), issued(true, 32, 32)).unwrap(),
+        Event::Answer {
+            id: 0,
+            answer: Ok(AdminAnswer::Issued(Issued {
+                identity: identity(4),
+                private_key: Zeroizing::new([5; 32]),
+                server_key: [6; 32],
+            })),
+        }
+    );
+    assert_eq!(
+        answered_with(grant(), granted(true, 32)).unwrap(),
+        Event::Answer {
+            id: 0,
+            answer: Ok(AdminAnswer::Granted(Granted {
+                identity: identity(3),
+                server_key: [6; 32],
+            })),
+        }
+    );
+}
+
+#[test]
 fn an_audit_page_holds_at_most_a_page_and_stops_before_its_byte_bound() {
     let length = |record: &Audited| prost::Message::encoded_len(&record.clone().into_wire());
     let largest = added(0, MAX_FIRST_ALLOWANCES);
