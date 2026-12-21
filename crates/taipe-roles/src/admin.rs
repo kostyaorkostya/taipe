@@ -40,6 +40,24 @@ struct Adding {
     replace: bool,
 }
 
+impl Adding {
+    fn new(
+        name: String,
+        write_topic: Option<String>,
+        allowances: BTreeMap<String, Capabilities>,
+        list: bool,
+        replace: bool,
+    ) -> Self {
+        Self {
+            name,
+            write_topic,
+            allowances,
+            list,
+            replace,
+        }
+    }
+}
+
 /// Who made a request and when, as the audit log records each change.
 #[derive(Clone, Copy, Debug)]
 pub struct Stamp {
@@ -113,8 +131,26 @@ impl<'a> Admin<'a> {
                     .filter(|topic| after.is_none_or(|after| topic.id > after))
                     .cloned(),
             ))),
-            AdminRequest::IssueIdentity { .. } | AdminRequest::GrantIdentity { .. } => {
-                self.issue_or_grant(request, stamp)
+            AdminRequest::IssueIdentity {
+                name,
+                write_topic,
+                allowances,
+                list,
+                replace,
+            } => self.issue(
+                Adding::new(name, write_topic, allowances, list, replace),
+                stamp,
+            ),
+            AdminRequest::GrantIdentity {
+                name,
+                key,
+                write_topic,
+                allowances,
+                list,
+                replace,
+            } => {
+                let adding = Adding::new(name, write_topic, allowances, list, replace);
+                self.grant(adding, key, stamp)
             }
             AdminRequest::Allow { name, allowance } => {
                 let id = self.identity(&name)?.id;
@@ -317,53 +353,6 @@ impl<'a> Admin<'a> {
         self.answer_topic(id)
     }
 
-    /// Carries out `request`, an issue or a grant.
-    fn issue_or_grant(
-        &mut self,
-        request: AdminRequest,
-        stamp: Stamp,
-    ) -> Result<AdminAnswer, Failure> {
-        match request {
-            AdminRequest::IssueIdentity {
-                name,
-                write_topic,
-                allowances,
-                list,
-                replace,
-            } => {
-                let adding = Adding {
-                    name,
-                    write_topic,
-                    allowances,
-                    list,
-                    replace,
-                };
-                self.issue(adding, stamp)
-            }
-            AdminRequest::GrantIdentity {
-                name,
-                key,
-                write_topic,
-                allowances,
-                list,
-                replace,
-            } => {
-                let adding = Adding {
-                    name,
-                    write_topic,
-                    allowances,
-                    list,
-                    replace,
-                };
-                Ok(AdminAnswer::Granted(Granted {
-                    identity: self.add(adding, key, stamp)?,
-                    server_key: self.server_key,
-                }))
-            }
-            other => unreachable!("{other:?} is neither an issue nor a grant"),
-        }
-    }
-
     /// Adds an identity under a fresh key pair, as [`Self::add`] does, whose
     /// private key goes back in the answer and is kept nowhere.
     fn issue(&mut self, adding: Adding, stamp: Stamp) -> Result<AdminAnswer, Failure> {
@@ -374,6 +363,20 @@ impl<'a> Admin<'a> {
         Ok(AdminAnswer::Issued(Issued {
             identity,
             private_key,
+            server_key: self.server_key,
+        }))
+    }
+
+    /// Adds an identity holding `key`, a public key made on the client host,
+    /// as [`Self::add`] does.
+    fn grant(
+        &mut self,
+        adding: Adding,
+        key: PublicKey,
+        stamp: Stamp,
+    ) -> Result<AdminAnswer, Failure> {
+        Ok(AdminAnswer::Granted(Granted {
+            identity: self.add(adding, key, stamp)?,
             server_key: self.server_key,
         }))
     }
