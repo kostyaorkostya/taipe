@@ -685,8 +685,9 @@ What it promises beyond the help text:
   Unix socket it keeps no file but connecting to the Unix socket found at
   the configured path as it narrows itself, and does not start when
   nothing is there.
-- Landlock checks connecting only for TCP sockets and, from its ABI 9
-  (Linux 7.1), for Unix sockets at a path. For TCP its seccomp filter
+- Landlock checks connecting only for TCP sockets, from its ABI 6
+  (Linux 6.12) for abstract Unix sockets, and from its ABI 9 (Linux 7.1)
+  for Unix sockets at a path. For TCP its seccomp filter
   refuses a stream socket of any other protocol, such as MPTCP or SCTP,
   which Landlock would let reach any port. For a Unix socket its seccomp
   filter refuses every socket but a Unix stream socket.
