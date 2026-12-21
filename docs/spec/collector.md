@@ -105,16 +105,22 @@ The collector keeps no state of its own. How far each stream has got is
 its head, which the server commits in the same transaction as the entries
 ([ADR 0004](../decisions/0004-conditional-appends-and-a-stateless-collector.md)).
 
-- A full verification of a stream reads its head and recomputes the
-  generation chain over that much of its file, which verifies the whole
-  prefix.
+- A full verification of a transcript's stream takes the stream's head
+  and recomputes the generation chain over that much of its file, which
+  verifies the whole prefix.
   - If the chains match, it resumes at the head's end.
   - If they differ, or the file is shorter than the head's end, it starts
     the next generation from offset 0.
-- The collector verifies a stream in full when discovery first offers its
-  file, after a connection ends with a request of the stream unanswered
-  ([wire.md](wire.md#ingest)), on `Conflict`, after a rewrite it
-  detects, and after a change of start nonce (below).
+- The collector verifies a transcript's stream in full, with the head it
+  reads, when discovery first offers its file, after a connection ends
+  with a request of the stream unanswered ([wire.md](wire.md#ingest)),
+  and after a rewrite it detects; and with the head the answer carries,
+  when an append is answered with a head other than the one it sent,
+  `Conflict` included.
+- A write-once stream takes its head in the same cases but a detected
+  rewrite. Each time it reads the file, the collector sends the whole
+  content as the next generation unless the head's generation holds just
+  that content.
 - While reading, the collector keeps a running generation chain, so each
   append carries `before` and `after` without re-reading old bytes.
 - A file rewritten in place behind the read position is caught at the
@@ -123,23 +129,21 @@ its head, which the server commits in the same transaction as the entries
 - A transcript rewritten in place to a longer content, on the same device
   and inode, is taken for one that grew: the collector reads on from
   where it was, and the rewrite is caught only at the stream's next full
-  verification. Until then the stream holds, after the earlier content,
-  the new content's bytes past the earlier size.
+  verification.
 - An append whose answer was lost with its connection is not sent again
   as it was: the collector reads the stream's head and goes on from it.
 
 ### The start nonce
 
 The reply carries the ingest key holder's start nonce
-([wire.md](wire.md#handshake-messages)), drawn anew each time that
-process starts. The power loss or kernel crash that can roll back the
-newest commits ([storage.md](storage.md#durability)) restarts it.
+([wire.md](wire.md#handshake-messages),
+[ADR 0004](../decisions/0004-conditional-appends-and-a-stateless-collector.md#update-2026-12-21)).
 
 - The collector keeps the start nonce of the last reply it read, in
   memory only. The first reply after its start only records it.
 - When a reply carries another start nonce, the collector starts over as
-  at its own start: it forgets every stream, discovery offers every file
-  again, and each stream is verified in full.
+  at its own start: it forgets every stream, and discovery offers every
+  file again, each then a first offer (above).
 
 ## Order and concurrency
 

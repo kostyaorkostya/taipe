@@ -366,8 +366,9 @@ handshake ([ADR 0034](../decisions/0034-a-key-holder-per-group.md));
   16 random bytes and the connection's lifetime, uniformly between half
   `<service>.connection_ttl` and the whole of it
   ([operations.md](../operations.md)), derives the connection's request
-  key and response key, writes the reply with both keys, the lifetime and
-  its service's limits from the configuration, and answers with the
+  key and response key, writes the reply with both keys, the lifetime,
+  the start nonce ([wire.md](wire.md#handshake-messages)) and its
+  service's limits from the configuration, and answers with the
   reply, the connection's transport keys, the handshake hash after the
   reply, the mask seed and a ticket.
 - A front that, before it sends the reply, reads a byte past the length

@@ -99,7 +99,9 @@ topic exists; a list gives only the topics the identity may use now
 ([spec/wire.md](spec/wire.md),
 [spec/registry.md](spec/registry.md#listing),
 [ADR 0040](decisions/0040-a-query-names-its-topic-by-id.md)). It cannot
-read another client's traffic. Every request is authorized again, so
+read another client's traffic. From the start nonce of each reply on the
+ingest listener it learns whether the ingest group restarted since its
+last connection ([spec/wire.md](spec/wire.md#handshake-messages)). Every request is authorized again, so
 revoking the identity cuts off its open connections, but for requests
 already authorized (see Accepted costs), and a registry that cannot be
 read denies the request
@@ -271,7 +273,11 @@ The query worker alone holds the cursor key
 can neither open nor forge a cursor, nor alter one so that it pages
 ([ADR 0038](decisions/0038-cursors-are-sealed-by-the-query-worker.md)).
 A query front that exits restarts its worker, which makes every cursor
-stale: a denial of service, as cutting connections is.
+stale: a denial of service, as cutting connections is. An ingest front
+that exits, as any process of the ingest group can, restarts the ingest
+key holder, which draws another start nonce: every collector then
+verifies all its files in full, once per restart of the group
+([spec/collector.md](spec/collector.md#the-start-nonce)).
 
 A front asks for trainings, and the ingest worker refuses one the topic
 is not due for, by the log's numbers and the worker's own record of the

@@ -498,10 +498,10 @@ derive.
 _Avoid_: seed alone
 
 **Start nonce**:
-The random value the ingest key holder draws once as it starts and puts
-in every reply, by which a collector tells that the ingest key holder
-restarted since the last reply it read.
-_Avoid_: incarnation id, epoch, boot id
+The value in every reply by which a collector tells that the ingest key
+holder restarted since the last reply it read. The ingest key holder
+draws it at random once as it starts; on the query listener it is zero.
+_Avoid_: incarnation id (the starter's, another value), epoch, boot id
 
 **Source**:
 Where a connection comes from: an IPv4 address or an IPv6 /64.
