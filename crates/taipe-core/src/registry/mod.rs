@@ -522,7 +522,9 @@ pub enum Denied {
     Revoked,
     #[error("the identity lacks {0:?} access")]
     Lacks(Access),
-    #[error("the request names no topic the identity may use")]
+    #[error(
+        "the identity may not use the topic named, or none is named and it has no only allowed topic"
+    )]
     NoUsableTopic,
     #[error("the identity does not hold list")]
     NoList,

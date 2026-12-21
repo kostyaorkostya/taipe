@@ -1073,7 +1073,7 @@ fn a_query_on_a_topic_not_its_identitys_is_denied_alike_whether_the_topic_exists
             let logged = log.take();
             assert_eq!(denied, Err(Unvouched::Denied), "{method:?} {named:?}");
             assert!(
-                logged.contains("names no topic the identity may use"),
+                logged.contains("the identity may not use the topic named"),
                 "{logged}"
             );
         }
@@ -1175,7 +1175,7 @@ fn a_query_naming_no_topic_of_an_identity_allowed_none_or_several_gets_a_denial_
             let logged = log.take();
             assert_eq!(denied, Err(Unvouched::Denied), "{key:?} {method:?}");
             assert!(
-                logged.contains("names no topic the identity may use"),
+                logged.contains("the identity may not use the topic named"),
                 "{logged}"
             );
         }
@@ -1196,6 +1196,7 @@ fn a_topic_named_for_a_write_is_left_out_of_its_voucher_and_named_in_its_denial(
         panic!("not vouched for");
     };
     assert_eq!(authorized.topic, TOPIC);
+    assert!(!authorized.named);
     apply(&mut registry, Change::RevokeIdentity { id: WRITER });
     assert_eq!(authorize(&mut server, &named(2)), Err(Unvouched::Denied));
 }
