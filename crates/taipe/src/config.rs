@@ -15,8 +15,8 @@ use crate::token::HexTopicId;
 pub struct Config {
     /// The query listener, as `host:port` or a forwarder's Unix socket.
     pub server: ServerAddress,
-    /// The file of the credential `taipe-server admin identity issue` or
-    /// `taipe keygen` wrote, or the credential itself.
+    /// The file holding the credential `taipe-server admin identity issue`
+    /// printed or `taipe keygen` wrote, or the credential itself.
     pub credential: CredentialSetting,
     /// The topic every command but `topics` reads when `--topic` names
     /// none.
