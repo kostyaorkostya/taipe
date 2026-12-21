@@ -434,8 +434,9 @@ What it promises beyond the help text:
   printed command that names no topic runs, when the agent runs it, on
   the identity's only allowed topic at that time, which need not be the
   one the command that printed it ran on. `topics` takes no `--topic`,
-  and a command line that gives one with it is refused; it does not read
-  the configuration's `topic`.
+  and a command line that gives one with it is refused; it does not use
+  the configuration's `topic`, though a `topic` that is not a topic id
+  makes the configuration refused for every command.
 - Terms are written as for `grep`: positional arguments, `-e TERM` for one
   that starts with a dash, and everything after `--`. A term is never
   interpreted, so `error: ENOENT`, `/etc/hosts` and a lowercase `and` are
