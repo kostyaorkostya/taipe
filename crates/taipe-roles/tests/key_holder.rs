@@ -1,5 +1,6 @@
 use std::io::Write;
 use std::os::unix::net;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -15,12 +16,14 @@ use taipe_wire::auth::{ConnectionId, Listener, Method};
 use taipe_wire::noise::{
     ClientHandshake, Finished, HelloReader, Lifetime, ServerKey, ServerKeys, StartNonce,
 };
-use taipe_wire::{OsRandom, Random, RandomError, ingest, query};
+use taipe_wire::{Random, RandomError, ingest, query};
 use zeroize::Zeroizing;
 
 pub mod keys;
+mod seeded;
 
 use keys::{connection_key_root, ticket_key};
+use seeded::Seeded;
 
 const INCARNATION: IncarnationId = IncarnationId([3; 32]);
 const MAX_FRAME: usize = 1 << 16;
@@ -38,7 +41,7 @@ fn server_key(byte: u8) -> ServerKey {
 /// A key holder of the ingest listener holding the primary key of 42 bytes
 /// and the previous key of 43.
 fn key_holder() -> Server<ingest::Limits> {
-    started(std::sync::Arc::new(taipe_wire::OsRandom))
+    started(Arc::new(Seeded(AtomicU64::new(0))))
 }
 
 /// A key holder as [`key_holder`], drawing from `random`.
@@ -55,12 +58,12 @@ fn started(random: Arc<dyn Random + Send + Sync>) -> Server<ingest::Limits> {
 }
 
 /// Fills its first draw of a start nonce's length with `first`, and every
-/// other one from the operating system's source.
-struct FirstDraw(Mutex<Option<[u8; StartNonce::LEN]>>);
+/// other one from a [`Seeded`] source.
+struct FirstDraw(Mutex<Option<[u8; StartNonce::LEN]>>, Seeded);
 
 impl FirstDraw {
     fn of(first: [u8; StartNonce::LEN]) -> Arc<Self> {
-        Arc::new(Self(Mutex::new(Some(first))))
+        Arc::new(Self(Mutex::new(Some(first)), Seeded(AtomicU64::new(0))))
     }
 }
 
@@ -76,10 +79,22 @@ impl Random for FirstDraw {
                 bytes.copy_from_slice(&first);
                 Ok(())
             }
-            None => OsRandom.fill(bytes),
+            None => self.1.fill(bytes),
         }
     }
 }
+
+/// Fails every draw.
+struct Failing;
+
+impl Random for Failing {
+    fn fill(&self, _: &mut [u8]) -> Result<(), RandomError> {
+        Err(RandomError("no randomness".into()))
+    }
+}
+
+/// When every hello is sent, by its client's clock.
+const SENT: jiff::Timestamp = jiff::Timestamp::constant(1_800_000_000, 0);
 
 /// Starts a client of `L`'s service pinning `server`, and returns it with the
 /// request a front makes of its hello, naming both keys of [`key_holder`].
@@ -87,8 +102,8 @@ fn hello<L: taipe_wire::noise::Limits>(server: &ServerKey) -> (ClientHandshake<L
     let (client, hello) = ClientHandshake::<L>::start(
         &CLIENT,
         server.public(),
-        jiff::Timestamp::now(),
-        std::sync::Arc::new(taipe_wire::OsRandom),
+        SENT,
+        Arc::new(Seeded(AtomicU64::new(1 << 40))),
     )
     .unwrap();
     let reached = HelloReader::new(&[*server.public()]).push(&hello).unwrap();
@@ -110,7 +125,7 @@ fn complete<L: taipe_wire::noise::Limits>(
     let connection = handshaken.ticket.connection;
     let (mut server, mut wire) = handshaken
         .answer
-        .into_parts(std::rc::Rc::new(taipe_wire::OsRandom));
+        .into_parts(std::rc::Rc::new(Seeded(AtomicU64::new(2 << 40))));
     server.seal(b"from the server", &mut wire).unwrap();
     client.push(&wire);
     let Finished {
@@ -185,6 +200,19 @@ fn a_query_key_holder_mints_tickets_for_the_query_listener_and_replies_a_zero_no
 }
 
 #[test]
+fn a_key_holder_that_cannot_draw_its_start_nonce_does_not_start() {
+    let started = Server::new(
+        server_key(42).into(),
+        ticket_key(),
+        connection_key_root(),
+        LIMITS,
+        TTL,
+        Arc::new(Failing),
+    );
+    assert!(started.is_err());
+}
+
+#[test]
 fn an_ingest_key_holder_replies_the_nonce_it_drew_as_it_started_in_every_reply() {
     for drawn in [[1, 2, 3, 4, 5, 6, 7, 8], [8, 7, 6, 5, 4, 3, 2, 1]] {
         let key_holder = started(FirstDraw::of(drawn));
@@ -208,7 +236,7 @@ fn a_ticket_carries_a_lifetime_within_the_ttl_that_its_reply_carries_to_the_mill
     let ttl = u64::try_from(TTL.as_nanos()).unwrap();
     assert!(ttl / 2 <= lifetime && lifetime <= ttl, "{lifetime}");
     let (_, announced, _) = complete(client, handshaken);
-    let replied = SystemClock.now();
+    let replied = Instant::from_nanos(1_000_000_000);
     let lasting = Duration::from_millis(lifetime / 1_000_000)
         .checked_sub(Lifetime::MARGIN)
         .unwrap();

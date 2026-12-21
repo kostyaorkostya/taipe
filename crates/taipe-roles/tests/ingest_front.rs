@@ -3,7 +3,7 @@ use std::net::IpAddr;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::os::unix::net;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::task::Poll;
 use std::thread;
 use std::time::Duration;
@@ -39,7 +39,10 @@ use zeroize::Zeroizing;
 
 pub mod keys;
 mod reported;
+mod seeded;
 mod support;
+
+use seeded::Seeded;
 
 use reported::Log;
 use support::{Arrivals, received, within_limit};
@@ -2075,27 +2078,6 @@ fn writer_hello_at(
         std::sync::Arc::new(random),
     )
     .unwrap()
-}
-
-/// A random source that draws the same bytes in every run: splitmix64 from
-/// its state.
-struct Seeded(AtomicU64);
-
-impl taipe_wire::Random for Seeded {
-    fn fill(&self, bytes: &mut [u8]) -> Result<(), taipe_wire::RandomError> {
-        const GAMMA: u64 = 0x9e37_79b9_7f4a_7c15;
-        for chunk in bytes.chunks_mut(8) {
-            let mut z = self
-                .0
-                .fetch_add(GAMMA, Ordering::Relaxed)
-                .wrapping_add(GAMMA);
-            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            z ^= z >> 31;
-            chunk.copy_from_slice(&z.to_le_bytes()[..chunk.len()]);
-        }
-        Ok(())
-    }
 }
 
 #[compio::test]

@@ -808,13 +808,9 @@ mod tests {
     /// returns the reply's payload as the client's snow state reads it.
     fn payload_of<L: Limits>(limits: &L) -> Vec<u8> {
         let server = ServerKey::new(Zeroizing::new([42; KEY_LEN]));
-        let (mut client, hello) = ClientHandshake::<L>::start(
-            &[7; KEY_LEN],
-            server.public(),
-            jiff::Timestamp::now(),
-            Arc::new(OsRandom),
-        )
-        .unwrap();
+        let (mut client, hello) =
+            ClientHandshake::<L>::start(&[7; KEY_LEN], server.public(), SENT, Counted::from(0))
+                .unwrap();
         let reached = HelloReader::new(&[*server.public()]).push(&hello).unwrap();
         let mut reply = ServerKeys::from(server)
             .answer(
@@ -824,7 +820,7 @@ mod tests {
                 &connection_keys(),
                 LIFETIME,
                 START_NONCE,
-                &random(),
+                &Counted::from(1 << 40),
             )
             .unwrap()
             .unwrap()
@@ -843,6 +839,30 @@ mod tests {
     const LIFETIME_MS: u64 = 0x0102_0304_0506;
     /// A lifetime of [`LIFETIME_MS`] and a fraction of a millisecond.
     const LIFETIME: u64 = LIFETIME_MS * 1_000_000 + 999_999;
+
+    /// When the hellos of the deterministic handshakes are sent.
+    const SENT: jiff::Timestamp = jiff::Timestamp::constant(1_800_000_000, 0);
+
+    /// Draws the same bytes in every run: BLAKE3's output over the number of
+    /// draws so far, counted from its start.
+    struct Counted(std::sync::atomic::AtomicU64);
+
+    impl Counted {
+        fn from(start: u64) -> Arc<dyn Random + Send + Sync> {
+            Arc::new(Self(std::sync::atomic::AtomicU64::new(start)))
+        }
+    }
+
+    impl Random for Counted {
+        fn fill(&self, bytes: &mut [u8]) -> Result<(), RandomError> {
+            let draw = self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Hasher::new()
+                .update(&draw.to_le_bytes())
+                .finalize_xof()
+                .fill(bytes);
+            Ok(())
+        }
+    }
 
     const START_NONCE: StartNonce = StartNonce([0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28]);
 
@@ -998,8 +1018,8 @@ mod tests {
         let (mut client, hello) = ClientHandshake::<ingest::Limits>::start(
             &[7; KEY_LEN],
             server.public(),
-            jiff::Timestamp::now(),
-            Arc::new(OsRandom),
+            SENT,
+            Counted::from(0),
         )
         .unwrap();
         let reached = HelloReader::new(&[*server.public()]).push(&hello).unwrap();
@@ -1015,7 +1035,7 @@ mod tests {
                 &connection_keys(),
                 LIFETIME,
                 START_NONCE,
-                &random(),
+                &Counted::from(1 << 40),
             )
             .unwrap()
             .unwrap()
@@ -1047,6 +1067,23 @@ mod tests {
         );
         assert_eq!(
             StartNonce::draw(Listener::Query, &Repeating(9)).unwrap(),
+            StartNonce([0; StartNonce::LEN])
+        );
+    }
+
+    struct Failing;
+
+    impl Random for Failing {
+        fn fill(&self, _: &mut [u8]) -> Result<(), RandomError> {
+            Err(RandomError("no randomness".into()))
+        }
+    }
+
+    #[test]
+    fn an_ingest_start_nonce_fails_with_its_source_and_a_query_one_needs_none() {
+        assert!(StartNonce::draw(Listener::Ingest, &Failing).is_err());
+        assert_eq!(
+            StartNonce::draw(Listener::Query, &Failing).unwrap(),
             StartNonce([0; StartNonce::LEN])
         );
     }
