@@ -342,8 +342,8 @@ beyond that:
   request as `admin.proto` states.
 - No command gives `list` unless it is told to.
 - A command that succeeds prints its outcome as one line of JSON on
-  standard output: the topic or identity it changed or, for a replace,
-  added, or an array for a list. Ids and keys are in hex.
+  standard output: the topic or identity it changed or, with
+  `--replace`, added, or an array for a list. Ids and keys are in hex.
 - A command that fails prints a line of text on standard error, nothing
   on standard output, and exits with status 1.
 - Once the answer is printed the command succeeds. A connection that then
