@@ -212,18 +212,26 @@ struct Written {
     held: Vec<Vec<u8>>,
     /// Truncations and rewrites: each may start one generation.
     rewrites: u32,
-    /// How many looks were taken when the file was last truncated, until it
-    /// is offered from a later look; until then it does not grow. The case
-    /// left out is the one the spec states as a limit: a transcript cut
-    /// below what the collector read and grown back past it before the
-    /// collector sees it shrink is one rewritten in place to a longer
-    /// content, which the collector takes for one that grew
-    /// (`docs/spec/collector.md`, Resuming). Rewrites go through another
-    /// inode for the same reason.
-    frozen: Option<u64>,
+    /// How many looks were taken when the file was last truncated, until
+    /// the collector is offered it from a later look.
+    truncated: Option<u64>,
 }
 
 impl Written {
+    /// Whether an append waits for the collector to be offered the file:
+    /// the one case the oracle leaves out is the limit
+    /// `docs/spec/collector.md` states in Resuming, a transcript rewritten
+    /// in place to a longer content, which the collector reads on from
+    /// where it was. A truncated file grown back past where the collector
+    /// had read, before it is offered the file truncated, is that case.
+    /// Where it had read is hidden from the oracle and may lie below the
+    /// size last offered, so once the file is truncated every append to it
+    /// waits until the collector is offered it from a later look. Rewrites
+    /// go through another inode for the same reason.
+    fn held_back(&self) -> bool {
+        self.truncated.is_some()
+    }
+
     fn stream(&self) -> String {
         format!("claude/{}", self.name)
     }
@@ -354,6 +362,9 @@ impl World {
         self.offers = offers;
         self.gate = Gate::default();
         self.killed = false;
+        for written in &mut self.files {
+            written.truncated = None;
+        }
     }
 
     fn drive(&mut self, cx: &Context<'_>) -> Poll<()> {
@@ -400,8 +411,8 @@ impl World {
                     }
                     return Poll::Ready(());
                 }
-                Step::Append { file, .. } if self.files[file].frozen.is_some() => {
-                    self.look_at(file, true);
+                Step::Append { file, .. } if self.files[file].held_back() => {
+                    self.look_alone(file);
                 }
                 step => {
                     self.next += 1;
@@ -414,7 +425,7 @@ impl World {
     fn may_take_in_flight(&self, step: &Step) -> bool {
         match step {
             Step::Restart { kill } => *kill,
-            Step::Append { file, .. } => self.files[*file].frozen.is_none(),
+            Step::Append { file, .. } => !self.files[*file].held_back(),
             _ => true,
         }
     }
@@ -474,7 +485,7 @@ impl World {
                     content: text.clone().into_bytes(),
                     held: vec![text.clone().into_bytes()],
                     rewrites: 0,
-                    frozen: None,
+                    truncated: None,
                 });
             }
             Step::Rewrite { file, text } => {
@@ -495,7 +506,7 @@ impl World {
                 written.content = text.clone().into_bytes();
                 written.held.push(written.content.clone());
                 written.rewrites += 1;
-                written.frozen = None;
+                written.truncated = None;
             }
             Step::Truncate { file, len } => {
                 let written = &mut self.files[*file];
@@ -508,7 +519,7 @@ impl World {
                 written.content.truncate(usize::try_from(*len).unwrap());
                 written.held.push(written.content.clone());
                 written.rewrites += 1;
-                written.frozen = Some(self.looks);
+                written.truncated = Some(self.looks);
             }
             Step::Lose { after, carried_out } => {
                 let mut upload = self.upload.borrow_mut();
@@ -532,20 +543,25 @@ impl World {
     fn look(&mut self) {
         self.looks += 1;
         for file in 0..self.files.len() {
-            self.look_at(file, false);
+            self.look_at(file);
         }
     }
 
-    /// Looks at `file`, and queues it to offer if it changed since it was
-    /// last offered, or `anyway`.
-    fn look_at(&mut self, file: usize, anyway: bool) {
-        if anyway {
-            self.looks += 1;
-        }
+    /// Looks at `file` alone, as discovery does at a change it is told of.
+    fn look_alone(&mut self, file: usize) {
+        self.looks += 1;
+        self.look_at(file);
+    }
+
+    /// Queues `file` to offer if it changed since it was last offered, or
+    /// was truncated since: truncated back to the size it was offered at
+    /// within one tick of the clock, it has the identity it was offered
+    /// with.
+    fn look_at(&mut self, file: usize) {
         let written = &self.files[file];
         let opened = File::open(self.dir.join(&written.name)).unwrap();
         let id = FileId::of(&opened).unwrap();
-        if !anyway {
+        if written.truncated.is_none() {
             if self.offered.get(&file) == Some(&id) {
                 self.settling.remove(&file);
                 return;
@@ -601,8 +617,8 @@ impl World {
             Some(Permit::Offer) => {
                 let (file, look, changed) = self.queued.pop_front().expect("a file to offer");
                 let written = &mut self.files[file];
-                if written.frozen.is_some_and(|before| before < look) {
-                    written.frozen = None;
+                if written.truncated.is_some_and(|truncated| truncated < look) {
+                    written.truncated = None;
                 }
                 Poll::Ready(Ok(vec![changed]))
             }
