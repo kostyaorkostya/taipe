@@ -670,12 +670,11 @@ What it promises beyond the help text:
   credential, resolve the server's name, narrow itself or write the
   answer, are reported on standard error under `--json` too.
 - Its configuration is `--config`, or `$XDG_CONFIG_HOME/taipe/query.toml`
-  (`~/.config` when that is unset): `server`, the query listener as
-  `host:port`, `credential`, the file `identity issue` printed, taken
-  from the configuration's directory when relative, and, optionally,
-  `topic`, a topic id in hex as `--topic` takes it. The agent can read the
-  key it holds; what keeps it to the topics its identity is allowed is
-  that the identity can only read and search those.
+  (`~/.config` when that is unset), with the keys
+  [operations.md](../operations.md#running-the-query-cli) lists. The
+  agent can read the key it holds; what keeps it to the topics its
+  identity is allowed is that the identity can only read and search
+  those.
 - Once it has read its configuration and credential and resolved the
   server's name, it narrows itself as the server's processes do
   ([ADR 0024](../decisions/0024-every-process-narrows-itself.md)): to no

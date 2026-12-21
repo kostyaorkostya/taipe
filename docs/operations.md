@@ -1,11 +1,12 @@
 # Operations
 
-What the operator provides and configures to run the server and the
-collector, and what they report. The configuration structs are the
-authority for keys and defaults: `ServerConfig` in
+What the operator provides and configures to run the server, the
+collector and the query CLI, and what they report. The configuration
+structs are the authority for keys and defaults: `ServerConfig` in
 `crates/taipe-server/src/config.rs` with the per-process `Config` structs
-of `crates/taipe-roles`, and `CollectorConfig` in
-`crates/taipe-collector/src/config.rs`.
+of `crates/taipe-roles`, `CollectorConfig` in
+`crates/taipe-collector/src/config.rs`, and `Config` in
+`crates/taipe/src/config.rs`.
 
 taipe provides tools of the right shape. Wiring them into hosts and
 sandboxes is the operator's job: giving the collector read access, opening
@@ -878,3 +879,18 @@ host's own, one mount for each root.
 
 What the collector reads and sends is in
 [spec/collector.md](spec/collector.md).
+
+## Running the query CLI
+
+The query CLI, `taipe`, reads `--config <file>`, or
+`$XDG_CONFIG_HOME/taipe/query.toml` (`~/.config` when that is unset).
+The file is TOML, and unknown fields are refused.
+
+| Key | Meaning | Default |
+|---|---|---|
+| `server` | The query listener as `host:port`. | required |
+| `credential` | The file `identity issue` printed: as given if absolute, else beside the configuration file. | required |
+| `topic` | The id of the topic every command but `topics` reads, in hex as `--topic` takes it; `--topic` overrides it. Without either, a command reads the identity's only allowed topic ([spec/registry.md](spec/registry.md#authorization)). | none |
+
+What the query CLI promises an agent is in
+[spec/search.md](spec/search.md#query-cli).
