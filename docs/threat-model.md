@@ -65,9 +65,8 @@ holds back every source not admitted recently. Clients that reach a
 listener through one forwarder are one source to it, and so is every
 process that can connect to the forwarder's socket
 ([operations.md](operations.md#the-servers-configuration-file)). Not
-defended: a flood
-from many prefixes can delay a hello from a source not admitted recently
-past its handshake deadline
+defended: a flood from many prefixes can delay a hello from a source not
+admitted recently past its handshake deadline
 ([ADR 0034](decisions/0034-a-key-holder-per-group.md)).
 
 ### Attacker on the path
@@ -561,12 +560,13 @@ collide with one whose streams the logs still hold
   services, a container runtime and an ssh control socket, and through
   one of them it reaches what that service reaches, such as name lookups
   past a unit's IP allowlist or a TCP connection through ssh. It still
-  makes no socket but a Unix stream socket, and says so as it narrows
+  makes no socket but a Unix stream socket, and warns as it narrows
   itself ([spec/collector.md](spec/collector.md#narrowing),
   [spec/search.md](spec/search.md#query-cli)). Whatever its server, a
-  collector that reports to the journal can likewise send datagrams to
-  any datagram socket at a path its user may write, through the socket it
-  holds for the journal.
+  collector that reports to the journal can likewise send datagrams,
+  through the socket it holds for the journal, to any datagram socket at
+  a path its user may write and, on the kernels named above for abstract
+  sockets, to any abstract one.
 
 ## Not defended
 
