@@ -188,17 +188,29 @@ archiving or an unarchiving in progress is an operation
 
 `Registry::authorize` is a pure function of a `Registry`, an identity, an
 access (`Read`, `Search` or `Write`) and, for `Read` and `Search`, the
-topic a request names. It returns, for `Read` and `Search`, the topic
-named, and for `Write`, the identity's write topic, or denies:
+topic a request names, if any. It returns, for `Read` and `Search`, the
+topic named or, for a request that names none, the identity's only
+allowed topic, and for `Write`, the identity's write topic, or denies:
 
 - an identity the registry does not hold;
 - a revoked identity;
 - for `Read` and `Search`, a topic the identity holds no allowance of with
   the capability, a topic the registry does not hold, and a request that
-  names no topic;
+  names no topic from an identity that holds an allowance of no live
+  topic or of several;
 - for `Write`, an identity without a write topic;
 - a topic that is deleted or archived, and `Write` on a topic that the
   operation in progress archives.
+
+An identity's only allowed topic is the one live topic it holds an
+allowance of, whatever the allowance's capabilities, when it holds an
+allowance of exactly one: the topic a page of Listing would hold alone.
+An allowance of an archived or deleted topic does not count, so whether
+a request that names no topic is denied, and which topic it runs on,
+depends only on the topics `authorize` authorizes the identity to read
+or search, and tells nothing of a topic it denies. The topic taken is
+then checked as a topic named is, so a request lacking the capability on
+it is denied.
 
 `authorize` takes no access for `list`: an identity holds `list` or not,
 and admission and `Registry::list` check it (below and Listing).
@@ -213,7 +225,8 @@ Rules for its use
   request authorized.
 - A client never names an identity: the identity of a request is the one
   the ACL server admitted the request's connection as. A search or a show
-  names its topic, and runs on it unless `authorize` denies it; a head or
+  names its topic, or names none for the identity's only allowed topic,
+  and runs on that topic unless `authorize` denies it; a head or
   an append names none, and runs on the identity's write topic
   ([ADR 0040](../decisions/0040-a-query-names-its-topic-by-id.md)).
 - The access is derived from the request's method: a head and an append

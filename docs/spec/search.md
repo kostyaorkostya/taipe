@@ -410,7 +410,7 @@ hits are the answer, and the calling agent does the synthesis
 ([ADR 0011](../decisions/0011-stateless-query-service-with-checked-references.md)).
 Its commands, options and defaults are its `--help`
 (`crates/taipe/src/args.rs`). All commands are read-only, each but
-`topics` within the topic it names, and built from the three requests:
+`topics` within one topic, and built from the three requests:
 
 | Command | Built from |
 |---|---|
@@ -422,13 +422,16 @@ Its commands, options and defaults are its `--help`
 
 What it promises beyond the help text:
 
-- Every command but `topics` takes the id of the topic it reads,
-  `--topic`, in hex as the admin CLI prints it
-  ([registry.md](registry.md#admin-cli)), and sends it in its request.
-  Every command it prints for the agent to run, outside its `--help`,
-  names the same topic, but for a `topics` command, which names none.
-  `topics` takes no `--topic`, and a command line that gives one with it,
-  or none with another command, is refused.
+- Every command but `topics` reads the topic whose id `--topic` gives,
+  in hex as the admin CLI prints it
+  ([registry.md](registry.md#admin-cli)), or else the configuration's
+  `topic`, and sends it in its request. With neither, its request names
+  no topic, and the server runs it on the identity's only allowed topic
+  ([wire.md](wire.md#query)). Every command it prints for the agent to
+  run, outside its `--help`, names the topic its request named, if any,
+  but for a `topics` command, which names none. `topics` takes no
+  `--topic`, and a command line that gives one with it is refused; it
+  does not read the configuration's `topic`.
 - Terms are written as for `grep`: positional arguments, `-e TERM` for one
   that starts with a dash, and everything after `--`. A term is never
   interpreted, so `error: ENOENT`, `/etc/hosts` and a lowercase `and` are
@@ -472,7 +475,8 @@ What it promises beyond the help text:
 - Every command the CLI prints is complete, and runs as printed where a
   shell finds the program by its name: the file name of the program the
   agent ran, its `--config` if given, `--topic` and the topic id in lower
-  case hex but for `topics`, then the command's words, each quoted for a
+  case hex when its request named a topic, which a `topics` command
+  never does, then the command's words, each quoted for a
   POSIX shell. A word holding a control or reordering character is
   written as `$'…'` with that character's bytes as `\xHH`
   (`crates/taipe/src/shell.rs`), so a printed command is one line.
@@ -664,8 +668,9 @@ What it promises beyond the help text:
   answer, are reported on standard error under `--json` too.
 - Its configuration is `--config`, or `$XDG_CONFIG_HOME/taipe/query.toml`
   (`~/.config` when that is unset): `server`, the query listener as
-  `host:port`, and `credential`, the file `identity issue` printed, taken
-  from the configuration's directory when relative. The agent can read the
+  `host:port`, `credential`, the file `identity issue` printed, taken
+  from the configuration's directory when relative, and, optionally,
+  `topic`, a topic id in hex as `--topic` takes it. The agent can read the
   key it holds; what keeps it to the topics its identity is allowed is
   that the identity can only read and search those.
 - Once it has read its configuration and credential and resolved the

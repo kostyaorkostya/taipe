@@ -95,7 +95,9 @@ each allowance gives, or on its write topic with `write`, and no others
 ([ADR 0001](decisions/0001-topic-is-the-isolation-unit.md),
 [ADR 0040](decisions/0040-a-query-names-its-topic-by-id.md)). A search
 or a show names its topic, and a denial of it does not tell whether that
-topic exists; a list gives only the topics the identity may use now
+topic exists; one that names none runs on the identity's only allowed
+topic, and a denial of it does not tell whether the identity is allowed
+no live topic or several; a list gives only the topics the identity may use now
 ([spec/wire.md](spec/wire.md),
 [spec/registry.md](spec/registry.md#listing),
 [ADR 0040](decisions/0040-a-query-names-its-topic-by-id.md)). It cannot
@@ -220,7 +222,9 @@ connection, and takes the identity and topic from the voucher, and a
 list's page from the list voucher
 ([ADR 0034](decisions/0034-a-key-holder-per-group.md)). It runs a search
 or a show, or answers it denied, only if the topic its client named is
-the one the voucher or denial voucher names
+the one the voucher or denial voucher names, and one whose client named
+none only under a voucher that says its front named none, or a denial
+voucher naming none
 ([ADR 0040](decisions/0040-a-query-names-its-topic-by-id.md)). The
 worker MACs under the connection's response key, which no front holds
 either, every answer a client acts on that does not leave a request's
@@ -230,8 +234,9 @@ few that leave the outcome unknown, such as busy
 have the worker run or answer a request it makes up, alter a request,
 act as an identity that has not connected, or reach a topic or
 capability the identity lacks. For a search or a show, naming its ACL
-server another topic than its client named, or none when its client
-named one, gets it no answer the worker MACs; for a head or an append,
+server another topic than its client named, none when its client named
+one, or one when its client named none, gets it no answer the worker
+MACs; for a head or an append,
 the ACL server vouches only for the identity's write topic whatever the
 front names, and the worker answers no denial that names a topic. It
 cannot forge or alter an acknowledgement, a head, `Corrupt`, a denial, a
@@ -240,7 +245,9 @@ make a collector exit or stop sending a stream. It still reads every
 connection's traffic. For any connection, it learns whether its identity
 may read or search each topic id it names in a search or a show it makes
 up, from the voucher or denial voucher its ACL server answers, each such
-request using up an id of the connection; for a connection whose
+request using up an id of the connection, and, from the voucher of one
+naming no topic, the id of the identity's only allowed topic, if it has
+one; for a connection whose
 identity holds `list`, it also learns the ids, names and capabilities of
 the topics that identity may use, from the list voucher of a list
 request it makes up and its ACL server answers. With an answer of those
@@ -349,7 +356,8 @@ It can answer its own front wrongly; it cannot issue an identity, allow
 a topic, give a capability or answer the other front. It holds its
 group's voucher key, so it can vouch for a request its client sent as
 another identity, for a search or a show on the topic its client named,
-even one the identity may not use, for a head or an append on any topic,
+or on any topic when its client named none, even one the identity may
+not use, for a head or an append on any topic,
 and for one id twice. With a list voucher it can make up the page that answers a
 list request of its front's clients: topics the identity is not allowed,
 their names and capabilities, and whether more follow.

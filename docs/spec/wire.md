@@ -238,7 +238,8 @@ Rules common to every protocol:
   server derives it from the key in the hello. An ingest request names no
   topic, and the server derives it from the identity
   ([ADR 0001](../decisions/0001-topic-is-the-isolation-unit.md)); a search
-  or a `show` names the topic it runs on by its id, and a list names none
+  or a `show` names the topic it runs on by its id, or names none and runs
+  on its identity's only allowed topic, and a list names none
   ([ADR 0040](../decisions/0040-a-query-names-its-topic-by-id.md)). The
   server authorizes every request, not only the connection
   ([ADR 0016](../decisions/0016-authorize-every-request-and-fail-closed.md)).
@@ -438,10 +439,14 @@ An `End` with `FENCED` answers no request, and its tag is over:
 - Flow control is `max_in_flight`, as for ingest. The server also stops
   reading a connection whose answers wait to be written past a message's
   worth.
-- A search or a `show` whose topic field is not 16 bytes is answered
-  `INVALID`. One on a topic its identity may not use with the request's
-  capability is answered `DENIED`, as `Failure.Reason` in the proto
-  states.
+- A search or a `show` whose topic field is empty names no topic. It runs
+  on the identity's only allowed topic
+  ([registry.md](registry.md#authorization)).
+- A search or a `show` whose topic field is neither empty nor 16 bytes is
+  answered `INVALID`. One on a topic its identity may not use with the
+  request's capability is answered `DENIED`, as `Failure.Reason` in the
+  proto states, and so is one naming no topic from an identity allowed no
+  live topic or several: the answer is the same message in each case.
 - A list whose `after` is neither empty nor 16 bytes, or whose topic field
   is not empty, is answered `INVALID`. A list from an identity that is
   revoked or does not hold `list` is answered `DENIED`.
@@ -501,7 +506,7 @@ list an item given twice is taken once.
 
 | Field | Encoding |
 |---|---|
-| topic | the topic's id, 16 bytes |
+| topic | the id of the topic the search runs on, 16 bytes |
 | terms | the count, then each term's length and UTF-8 |
 | excluded terms | the same |
 | sessions | the count, then each session handle the items resolve to, 16 bytes |

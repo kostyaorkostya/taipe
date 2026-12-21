@@ -539,9 +539,6 @@ The ACL server checks, in this order:
 - It reads the registry afresh, if the control database changed, and
   answers as unavailable if it cannot read it; the front answers
   `UNAVAILABLE` ([wire.md](wire.md)).
-- It answers an `Authorize` for a search or a show that names no topic
-  with a denial voucher naming no topic, and the front has its worker
-  answer `INVALID` (see Denials).
 - It answers a list whose `after` is neither empty nor 16 bytes, or whose
   topic field is not empty, with a denial voucher naming no topic, and
   the front has its worker answer `INVALID` (see Denials).
@@ -552,14 +549,16 @@ The ACL server checks, in this order:
   carrying the page.
 - For any other request, it derives the access from the method and asks
   the registry about the connection's identity and, for a search or a
-  show, the topic named ([registry.md](registry.md)). A registry
-  denial, whatever its cause, is answered with a denial voucher naming
-  the topic the front named, if any, and the front has its worker answer
-  `DENIED` (see Denials); a write to a topic being archived as
+  show, the topic named, if any ([registry.md](registry.md)). A
+  registry denial, whatever its cause, is answered with a denial voucher
+  naming the topic the front named, if any, and the front has its worker
+  answer it (see Denials); a write to a topic being archived as
   unavailable, and the front answers `UNAVAILABLE`.
 - Otherwise it answers with a voucher for the request, naming the
-  identity and the topic the registry authorized: the topic named for a
-  search or a show, the identity's write topic for a head or an append.
+  identity and the topic the registry authorized: for a search or a show
+  the topic named or, if the front named none, the identity's only
+  allowed topic, with whether the front named it; for a head or an
+  append the identity's write topic.
 
 ### Vouchers
 
@@ -573,6 +572,7 @@ little-endian.
 | 16 | The connection id |
 | 16 | The identity's id |
 | 16 | The topic's id |
+| 1 | 1 if the front named the topic, 0 if not |
 | 1 | The method, numbered as in a `Mac` ([wire.md](wire.md)) |
 | 8 | The request's id |
 | 32 | The request's hash |
@@ -635,7 +635,8 @@ voucher. The worker runs the request only if, checked in this order:
    `Mac` verifies under the connection's request key, over the voucher's
    method and id and that hash;
 5. the decoded request's method and id are the voucher's, and a search
-   or a show names the voucher's topic;
+   or a show names the voucher's topic if the voucher says the front
+   named it, and has a topic field that is not 16 bytes if not;
 6. the request's messages decode as its listener's request, an append's
    lines fit the line ceiling, and no stub fits whole or breaks a cut or
    size rule of [log.md](log.md#stubs).
@@ -653,8 +654,9 @@ voucher. The worker runs the request only if, checked in this order:
 - It reports at debug level an expired voucher or list voucher and a
   client's `Mac` that does not verify, which a client can cause through
   an honest front; every other failed check it reports as an error.
-- The query worker answers `INVALID` itself, and bounds a search's time
-  by its voucher ([search.md](search.md)).
+- The query worker answers `INVALID` itself, a search or a show whose
+  topic field is neither empty nor 16 bytes included, and bounds a
+  search's time by its voucher ([search.md](search.md)).
 - The ingest worker answers `DENIED` itself to a request whose topic is
   gone when it runs it.
 
@@ -671,10 +673,11 @@ that passes every check above but the expiry, check 5 comparing the
 request with the denial voucher, and answers with its `Mac`:
 
 - `DENIED` to a search or a show that names a topic, under a denial
-  voucher naming that topic, and to a head or an append under a denial
-  voucher naming no topic;
-- `INVALID` to a search or a show whose topic field is not 16 bytes,
-  under a denial voucher naming no topic;
+  voucher naming that topic, to one whose topic field is empty, under a
+  denial voucher naming no topic, and to a head or an append under a
+  denial voucher naming no topic;
+- `INVALID` to a search or a show whose topic field is neither empty nor
+  16 bytes, under a denial voucher naming no topic;
 - under a denial voucher naming no topic, `INVALID` to a list whose
   `after` is neither empty nor 16 bytes or whose topic field is not
   empty, and `DENIED` to any other list.
