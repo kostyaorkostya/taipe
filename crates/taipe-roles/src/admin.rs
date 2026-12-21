@@ -347,7 +347,9 @@ impl<'a> Admin<'a> {
 
     /// Adds an identity holding `key` under a fresh id, writing `write_topic`
     /// or allowed `allowances`, and holding `list` if `list`, its topics
-    /// named among those not deleted, and returns it as the registry holds it.
+    /// named among those not deleted, and returns it as added, without
+    /// reading the registry once the change is made: an issued private key
+    /// is answered once the identity holding it is added.
     fn add(
         &mut self,
         name: String,
@@ -362,17 +364,25 @@ impl<'a> Admin<'a> {
             .iter()
             .map(|(topic, capabilities)| Ok((self.topic(topic)?, *capabilities)))
             .collect::<Result<_, Failure>>()?;
-        let id = IdentityId(self.random()?);
-        let added = Change::AddIdentity {
-            id,
+        let identity = Identity {
+            id: IdentityId(self.random()?),
             name,
             key,
             write_topic,
             allowances,
             list,
+            revoked: false,
+        };
+        let added = Change::AddIdentity {
+            id: identity.id,
+            name: identity.name.clone(),
+            key,
+            write_topic,
+            allowances: identity.allowances.clone(),
+            list,
         };
         self.apply(added, stamp)?;
-        self.identity_now(id)
+        Ok(identity)
     }
 
     /// Answers with identity `id` as the registry holds it now.

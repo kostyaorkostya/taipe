@@ -978,6 +978,94 @@ fn a_replay_whose_end_cannot_be_recorded_is_answered_unavailable() {
     assert!(admin.holds_operation());
 }
 
+/// A registry that cannot be read once a change is applied.
+struct UnreadableOnceChanged {
+    registry: MemoryRegistry,
+    changed: bool,
+}
+
+impl RegistryWrite for UnreadableOnceChanged {
+    fn registry(&self) -> Result<Registry, StorageError> {
+        if self.changed {
+            return Err(StorageError::new("the disk is gone"));
+        }
+        self.registry.registry()
+    }
+
+    fn apply_by(
+        &mut self,
+        change: Change,
+        at: Timestamp,
+        uid: Option<u32>,
+    ) -> Result<(), ChangeError> {
+        self.registry.apply_by(change, at, uid)?;
+        self.changed = true;
+        Ok(())
+    }
+
+    fn audit(&self, after: u64, limit: usize) -> Result<Vec<Audited>, StorageError> {
+        self.registry.audit(after, limit)
+    }
+
+    fn replay(&mut self, records: &[Audited]) -> Result<u64, ChangeError> {
+        self.registry.replay(records)
+    }
+
+    fn end_replay(&mut self) -> Result<u64, StorageError> {
+        self.registry.end_replay()
+    }
+
+    fn begin(&mut self, operation: Operation) -> Result<(), BeginError> {
+        self.registry.begin(operation)
+    }
+
+    fn end_operation(&mut self) -> Result<(), StorageError> {
+        self.registry.end_operation()
+    }
+}
+
+#[test]
+fn an_identity_added_is_answered_though_the_registry_cannot_be_read_after() {
+    let mut memory = MemoryRegistry::new();
+    create(&mut memory, "work");
+    let mut registry = UnreadableOnceChanged {
+        registry: memory,
+        changed: false,
+    };
+    let issued = Admin::new(
+        &mut registry,
+        SERVER_KEY,
+        Mode::Serving,
+        &taipe_wire::OsRandom,
+    )
+    .answer(issue("laptop", Some("work"), &[], false), STAMP);
+    let Ok(AdminAnswer::Issued(issued)) = issued else {
+        panic!("{issued:?}");
+    };
+    assert_eq!(issued.identity.key, PublicKey::of(&issued.private_key));
+    registry.changed = false;
+    let key = PublicKey::of(&[7; 32]);
+    let granted = Admin::new(
+        &mut registry,
+        SERVER_KEY,
+        Mode::Serving,
+        &taipe_wire::OsRandom,
+    )
+    .answer(
+        grant("agent", key, &[("work", Capabilities::READ)], true),
+        STAMP,
+    );
+    let Ok(AdminAnswer::Identity(granted)) = granted else {
+        panic!("{granted:?}");
+    };
+    let snapshot = registry.registry.registry().unwrap();
+    assert_eq!(
+        snapshot.identity_by_key(&issued.identity.key),
+        Some(&issued.identity)
+    );
+    assert_eq!(snapshot.identity_by_key(&key), Some(&granted));
+}
+
 /// A random source that always fails.
 struct Failing;
 
