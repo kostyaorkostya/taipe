@@ -492,8 +492,8 @@ trait Ask {
     fn denied(&self) -> &'static str {
         match self.topic() {
             Some(_) => {
-                "denied: this identity is revoked, or may not do this on the topic --topic names; \
-                 check --topic, or report it to the operator"
+                "denied: this identity is revoked, or may not do this on the topic named; check \
+                 --topic or the configuration's topic, or report it to the operator"
             }
             None => {
                 "denied: this identity is revoked, is allowed no live topic or several, or may \

@@ -678,6 +678,24 @@ fn a_denial_of_a_request_naming_no_topic_says_to_name_one() {
     assert!(!ran.err.contains("check --topic"));
 }
 
+/// What a denial of a search or a show naming a topic says.
+const DENIED_NAMED: &str = "denied: this identity is revoked, or may not do this on the topic \
+                            named; check --topic or the configuration's topic, or report it to \
+                            the operator\n";
+
+#[test]
+fn a_denial_of_a_topic_the_flag_or_the_configuration_named_names_both() {
+    for (args, configured) in [
+        (&["--topic", TOPIC, "search", "refused"][..], None),
+        (&["search", "refused"][..], Some(CONFIGURED)),
+    ] {
+        let mut fake = Fake::new([Script::Search(Err(Failure::Denied))]);
+        let ran = run_configured(&mut fake, args, configured);
+        assert_eq!(ran.code, ExitCode::FAILURE, "{args:?}");
+        assert_eq!(ran.err, DENIED_NAMED, "{args:?}");
+    }
+}
+
 #[test]
 fn a_topic_that_is_no_topic_id_is_refused() {
     let mut fake = Fake::new([]);
@@ -908,11 +926,7 @@ fn each_failure_says_what_happened_and_what_to_do_next() {
             "the topic is not indexed yet: nothing was written to it, or the indexer has not \
              reached it; try again shortly\n",
         ),
-        (
-            Failure::Denied,
-            "denied: this identity is revoked, or may not do this on the topic --topic names; \
-             check --topic, or report it to the operator\n",
-        ),
+        (Failure::Denied, DENIED_NAMED),
         (
             Failure::Invalid("terms too short".to_owned()),
             "invalid: terms too short; report it to the operator\n",
