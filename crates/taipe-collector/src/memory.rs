@@ -71,9 +71,8 @@ pub enum Fault {
     Vanish,
     /// Carries the request out, and answers neither it nor any after it.
     Hang,
-    /// Restarts the destination before it carries the request out, as a
-    /// power loss does: it loses its newest commits, as many as named, and
-    /// the next connection's reply carries another start nonce.
+    /// As [`MemoryUpload::crash`], losing as many commits as named, before
+    /// the request is carried out.
     Restart(usize),
 }
 

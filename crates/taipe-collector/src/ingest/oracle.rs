@@ -28,11 +28,6 @@ use crate::memory::{Fault, MemoryUpload};
 use crate::testing::Draws;
 use crate::{Answer, Changed, Discover, FileId, FileKind, Limits, Upload, UploadError, Waiting};
 
-const SEEDS: Range<u64> = 0..128;
-
-/// Names one seed to run alone instead of [`SEEDS`].
-const SEED_VAR: &str = "TAIPE_ORACLE_SEED";
-
 #[derive(Clone, Debug)]
 enum Step {
     Append {
@@ -52,8 +47,9 @@ enum Step {
         file: usize,
         len: u64,
     },
-    /// Ends the connection at the request `after` the next ones, carrying
-    /// it out or not.
+    /// Queues, behind the faults already queued, `after` requests that pass
+    /// and then one at which the connection ends, carried out
+    /// ([`Fault::Drop`]) or not ([`Fault::Cut`]).
     Lose {
         after: usize,
         carried_out: bool,
@@ -63,24 +59,27 @@ enum Step {
         losing: usize,
     },
     /// Stops the collector, or kills it, and starts another.
-    Restart {
+    RestartCollector {
         kill: bool,
     },
     Discover,
 }
 
 struct Plan {
-    window: usize,
+    in_flight: usize,
     steps: Vec<Step>,
 }
 
 impl Plan {
+    const SEEDS: Range<u64> = 0..128;
+    /// Names one seed to run alone instead of [`Plan::SEEDS`].
+    const SEED_VAR: &str = "TAIPE_ORACLE_SEED";
     const STEPS: usize = 80;
     const FILES: usize = 6;
 
     fn new(seed: u64) -> Self {
         let mut draws = Draws::new(seed);
-        let window = draws.within(1..4);
+        let in_flight = draws.within(1..4);
         let mut files: Vec<(FileKind, Vec<u8>)> = Vec::new();
         let mut numbered = 0;
         let mut steps = Vec::with_capacity(Self::STEPS);
@@ -143,7 +142,7 @@ impl Plan {
                     losing: draws.within(1..5),
                 }
             } else if roll < 76 {
-                Step::Restart {
+                Step::RestartCollector {
                     kill: draws.one_in(2),
                 }
             } else {
@@ -158,12 +157,12 @@ impl Plan {
                 }
                 Step::Lose { .. }
                 | Step::Rollback { .. }
-                | Step::Restart { .. }
+                | Step::RestartCollector { .. }
                 | Step::Discover => {}
             }
             steps.push(step);
         }
-        Self { window, steps }
+        Self { in_flight, steps }
     }
 
     fn lines(draws: &mut Draws, numbered: &mut usize, count: usize, partial: bool) -> String {
@@ -210,8 +209,7 @@ struct Written {
     kind: FileKind,
     content: Vec<u8>,
     held: Vec<Vec<u8>>,
-    /// Truncations and rewrites: each may start one generation.
-    rewrites: u32,
+    truncations_and_rewrites: u32,
     /// How many looks were taken when the file was last truncated, until
     /// the collector is offered it from a later look.
     truncated: Option<u64>,
@@ -381,7 +379,7 @@ impl World {
                 && self.may_take_in_flight(&step)
             {
                 self.next += 1;
-                if matches!(step, Step::Restart { kill: true }) {
+                if matches!(step, Step::RestartCollector { kill: true }) {
                     self.killed = true;
                     return Poll::Pending;
                 }
@@ -400,10 +398,10 @@ impl World {
                 return Poll::Pending;
             }
             let Some(step) = self.steps.get(self.next).cloned() else {
-                return self.settle();
+                return self.conclude();
             };
             match step {
-                Step::Restart { kill } => {
+                Step::RestartCollector { kill } => {
                     self.next += 1;
                     if kill {
                         self.killed = true;
@@ -424,7 +422,7 @@ impl World {
 
     fn may_take_in_flight(&self, step: &Step) -> bool {
         match step {
-            Step::Restart { kill } => *kill,
+            Step::RestartCollector { kill } => *kill,
             Step::Append { file, .. } => !self.files[*file].held_back(),
             _ => true,
         }
@@ -433,7 +431,7 @@ impl World {
     /// Once the steps are taken: the connection reaches its last start, so
     /// that the collector learns of a restart it has not met, then
     /// discovery looks until it finds nothing to offer.
-    fn settle(&mut self) -> Poll<()> {
+    fn conclude(&mut self) -> Poll<()> {
         match self.settled {
             Settling::Expire => {
                 self.expired = true;
@@ -484,7 +482,7 @@ impl World {
                     kind: *kind,
                     content: text.clone().into_bytes(),
                     held: vec![text.clone().into_bytes()],
-                    rewrites: 0,
+                    truncations_and_rewrites: 0,
                     truncated: None,
                 });
             }
@@ -505,7 +503,7 @@ impl World {
                 self.replaced.push(replaced);
                 written.content = text.clone().into_bytes();
                 written.held.push(written.content.clone());
-                written.rewrites += 1;
+                written.truncations_and_rewrites += 1;
                 written.truncated = None;
             }
             Step::Truncate { file, len } => {
@@ -518,7 +516,7 @@ impl World {
                     .unwrap();
                 written.content.truncate(usize::try_from(*len).unwrap());
                 written.held.push(written.content.clone());
-                written.rewrites += 1;
+                written.truncations_and_rewrites += 1;
                 written.truncated = Some(self.looks);
             }
             Step::Lose { after, carried_out } => {
@@ -534,7 +532,7 @@ impl World {
             }
             Step::Rollback { losing } => self.upload.borrow_mut().crash(*losing),
             Step::Discover => self.look(),
-            Step::Restart { .. } => unreachable!("a restart ends the collector's run"),
+            Step::RestartCollector { .. } => unreachable!("a restart ends the collector's run"),
         }
     }
 
@@ -629,9 +627,11 @@ impl World {
         }
     }
 
-    /// Returns why the destination does not hold, for every file, exactly
-    /// the lines it holds as its newest generation, and every generation a
-    /// beginning of what the file once held.
+    /// Returns the first way the destination departs from the files: an
+    /// entry kept as a stub, a seq out of its order, a newest generation
+    /// other than the lines the file holds, a generation no content of the
+    /// file began with, more generations than the file's truncations and
+    /// rewrites can start, or a stream of no file.
     fn check(&self, upload: &MemoryUpload) -> Result<(), String> {
         let entries = upload.log().read(Lsn(1), ReadLimit::UNLIMITED).unwrap();
         let mut by_stream: BTreeMap<Vec<u8>, Generations> = BTreeMap::new();
@@ -681,11 +681,11 @@ impl World {
                 }
             }
             if let Some((&newest, _)) = generations.last_key_value()
-                && newest > written.rewrites
+                && newest > written.truncations_and_rewrites
             {
                 return Err(format!(
                     "{} reached generation {newest} after {} truncations and rewrites",
-                    written.name, written.rewrites,
+                    written.name, written.truncations_and_rewrites,
                 ));
             }
         }
@@ -796,72 +796,75 @@ impl Upload for Destination {
     }
 }
 
-/// Takes the steps of `plan` through as many collectors as it restarts,
-/// and checks what the destination holds.
-async fn ingest(plan: &Plan) -> Result<(), String> {
-    let dir = tempfile::TempDir::new().unwrap();
-    let limits = Limits::new(MIN_LINE_CEILING, plan.window).unwrap();
-    let upload = Rc::new(RefCell::new(MemoryUpload::new(limits)));
-    let world = Rc::new(RefCell::new(World::new(
-        dir.path(),
-        plan.steps.clone(),
-        Rc::clone(&upload),
-    )));
-    let mut destination = Destination {
-        upload: Rc::clone(&upload),
-        world: Rc::clone(&world),
-    };
-    loop {
-        destination.reconnect().await;
-        let mut ingestion = Ingestion::new(&mut destination, &Fixed);
-        world.borrow_mut().start(Rc::clone(&ingestion.offers));
-        let driver = Rc::clone(&world);
-        let stop: Waiting<'static, ()> = Box::pin(poll_fn(move |cx| driver.borrow_mut().drive(cx)));
-        let killing = Rc::clone(&world);
-        let killed = poll_fn(move |_| {
-            if killing.borrow().killed {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
+impl Plan {
+    fn seeds() -> Range<u64> {
+        match std::env::var(Self::SEED_VAR) {
+            Ok(seed) => {
+                let seed: u64 = seed.parse().expect("a seed is a number");
+                seed..seed + 1
             }
-        });
-        let discovery = Box::new(Discovery(Rc::clone(&world)));
-        let running = pin!(ingestion.run(discovery, stop));
-        if let Either::Left((ran, _)) = select(running, pin!(killed)).await {
-            ran.map_err(|error| format!("ingestion ended: {error}"))?;
-        }
-        let world = world.borrow();
-        if world.answers > World::MOST_ANSWERS {
-            return Err(format!(
-                "ingestion took {} answers without settling",
-                World::MOST_ANSWERS
-            ));
-        }
-        match world.settled {
-            Settling::Settled => break,
-            Settling::Look(_) => return Err("discovery kept finding changes".into()),
-            Settling::Expire => {}
+            Err(_) => Self::SEEDS,
         }
     }
-    world.borrow().check(&upload.borrow())
-}
 
-fn seeds() -> Range<u64> {
-    match std::env::var(SEED_VAR) {
-        Ok(seed) => {
-            let seed: u64 = seed.parse().expect("a seed is a number");
-            seed..seed + 1
+    /// Takes the plan's steps through as many collectors as it restarts,
+    /// and checks what the destination holds.
+    async fn ingest(&self) -> Result<(), String> {
+        let dir = tempfile::TempDir::new().unwrap();
+        let limits = Limits::new(MIN_LINE_CEILING, self.in_flight).unwrap();
+        let upload = Rc::new(RefCell::new(MemoryUpload::new(limits)));
+        let world = Rc::new(RefCell::new(World::new(
+            dir.path(),
+            self.steps.clone(),
+            Rc::clone(&upload),
+        )));
+        let mut destination = Destination {
+            upload: Rc::clone(&upload),
+            world: Rc::clone(&world),
+        };
+        loop {
+            destination.reconnect().await;
+            let mut ingestion = Ingestion::new(&mut destination, &Fixed);
+            world.borrow_mut().start(Rc::clone(&ingestion.offers));
+            let driver = Rc::clone(&world);
+            let stop: Waiting<'static, ()> =
+                Box::pin(poll_fn(move |cx| driver.borrow_mut().drive(cx)));
+            let killing = Rc::clone(&world);
+            let killed = poll_fn(move |_| {
+                if killing.borrow().killed {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            });
+            let discovery = Box::new(Discovery(Rc::clone(&world)));
+            let running = pin!(ingestion.run(discovery, stop));
+            if let Either::Left((ran, _)) = select(running, pin!(killed)).await {
+                ran.map_err(|error| format!("ingestion ended: {error}"))?;
+            }
+            let world = world.borrow();
+            if world.answers > World::MOST_ANSWERS {
+                return Err(format!(
+                    "ingestion took {} answers without settling",
+                    World::MOST_ANSWERS
+                ));
+            }
+            match world.settled {
+                Settling::Settled => break,
+                Settling::Look(_) => return Err("discovery kept finding changes".into()),
+                Settling::Expire => {}
+            }
         }
-        Err(_) => SEEDS,
+        world.borrow().check(&upload.borrow())
     }
 }
 
 #[compio::test]
 async fn the_destination_holds_exactly_the_lines_each_file_holds_whatever_the_steps() {
     let mut failed = Vec::new();
-    for seed in seeds() {
+    for seed in Plan::seeds() {
         let plan = Plan::new(seed);
-        let ingesting = AssertUnwindSafe(ingest(&plan)).catch_unwind();
+        let ingesting = AssertUnwindSafe(plan.ingest()).catch_unwind();
         let ingested = compio::time::timeout(Duration::from_secs(60), ingesting).await;
         let hung = ingested.is_err();
         let failure = match ingested {
@@ -883,8 +886,9 @@ async fn the_destination_holds_exactly_the_lines_each_file_holds_whatever_the_st
             .map(|(at, step)| format!("  {at}: {step:?}"))
             .collect();
         failed.push(format!(
-            "seed {seed} ({SEED_VAR}={seed} runs it alone), window {}: {failure}\n{}",
-            plan.window,
+            "seed {seed} ({}={seed} runs it alone), in flight {}: {failure}\n{}",
+            Plan::SEED_VAR,
+            plan.in_flight,
             steps.join("\n"),
         ));
         if hung {
@@ -896,7 +900,7 @@ async fn the_destination_holds_exactly_the_lines_each_file_holds_whatever_the_st
 
 #[test]
 fn a_seed_draws_the_same_steps_every_time() {
-    for seed in SEEDS {
+    for seed in Plan::SEEDS {
         let steps = |seed| format!("{:?}", Plan::new(seed).steps);
         assert_eq!(steps(seed), steps(seed));
     }
@@ -905,7 +909,7 @@ fn a_seed_draws_the_same_steps_every_time() {
 #[test]
 fn the_seeds_take_every_kind_of_step() {
     let mut taken = BTreeMap::new();
-    for seed in SEEDS {
+    for seed in Plan::SEEDS {
         for step in Plan::new(seed).steps {
             let kind = match step {
                 Step::Append { .. } => "append",
@@ -926,8 +930,8 @@ fn the_seeds_take_every_kind_of_step() {
                     carried_out: false, ..
                 } => "lose a request",
                 Step::Rollback { .. } => "roll back",
-                Step::Restart { kill: false } => "stop",
-                Step::Restart { kill: true } => "kill",
+                Step::RestartCollector { kill: false } => "stop",
+                Step::RestartCollector { kill: true } => "kill",
                 Step::Discover => "discover",
             };
             *taken.entry(kind).or_insert(0) += 1;
