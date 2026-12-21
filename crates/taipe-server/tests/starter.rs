@@ -968,6 +968,7 @@ fn the_admin_socket_changes_the_registry_as_its_user() {
             write_topic: Some("work".into()),
             allowances: std::collections::BTreeMap::new(),
             list: false,
+            replace: false,
         },
     );
     let Ok(AdminAnswer::Issued(issued)) = issued else {
@@ -1131,7 +1132,8 @@ async fn a_credential_keygen_made_and_the_admin_cli_granted_completes_a_handshak
         ],
     ))
     .unwrap();
-    assert_eq!(granted["name"], "laptop");
+    assert_eq!(granted["identity"]["name"], "laptop");
+    assert_eq!(granted["server_key"], hex::encode(server.public()));
     let mut collector = Collector::connect_as(&server, &credential.private_key).await;
     collector
         .append(log::Head::empty(0), "{\"granted\":1}\n")

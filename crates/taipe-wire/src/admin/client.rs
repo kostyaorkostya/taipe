@@ -24,6 +24,7 @@ enum Expected {
     Topic,
     Topics,
     Issued,
+    Granted,
     Identity,
     Identities,
     Allowances,
@@ -109,8 +110,8 @@ impl AdminClient {
             | AdminRequest::DeleteTopic { .. } => Expected::Topic,
             AdminRequest::ListTopics { .. } => Expected::Topics,
             AdminRequest::IssueIdentity { .. } => Expected::Issued,
-            AdminRequest::GrantIdentity { .. }
-            | AdminRequest::Allow { .. }
+            AdminRequest::GrantIdentity { .. } => Expected::Granted,
+            AdminRequest::Allow { .. }
             | AdminRequest::Disallow { .. }
             | AdminRequest::RevokeIdentity { .. } => Expected::Identity,
             AdminRequest::ListIdentities { .. } => Expected::Identities,
@@ -218,6 +219,7 @@ impl AdminClient {
                 | (Expected::Topic, admin_response::Body::Topic(_))
                 | (Expected::Topics, admin_response::Body::Topics(_))
                 | (Expected::Issued, admin_response::Body::Issued(_))
+                | (Expected::Granted, admin_response::Body::Granted(_))
                 | (Expected::Identity, admin_response::Body::Identity(_))
                 | (Expected::Identities, admin_response::Body::Identities(_))
                 | (Expected::Allowances, admin_response::Body::Allowances(_))

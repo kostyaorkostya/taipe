@@ -57,8 +57,8 @@ message AdminResponse {
     Topic topic = 2;
     TopicPage topics = 3;
     IssuedIdentity issued = 4;
-    // Answers `grant_identity`, `allow`, `disallow` and `revoke_identity`
-    // with the identity as it is now.
+    // Answers `allow`, `disallow` and `revoke_identity` with the identity as
+    // it is now.
     Identity identity = 5;
     IdentityPage identities = 6;
     AuditPage audit = 7;
@@ -67,6 +67,7 @@ message AdminResponse {
     Begun begun = 9;
     Replayed replayed = 10;
     AllowancePage allowances = 11;
+    GrantedIdentity granted = 12;
   }
 }
 
@@ -217,6 +218,10 @@ message IssueIdentity {
   // twice is answered `INVALID`.
   repeated FirstAllowance allowances = 3;
   bool list = 4;
+  // Revokes the live identity of the name, if there is one, in the
+  // transaction that adds the new one; the request is refused whole if the
+  // add is. Unset, a name a live identity has is refused.
+  bool replace = 5;
 }
 
 // Makes an identity holding a public key made on the client host. Its
@@ -228,6 +233,7 @@ message GrantIdentity {
   string write_topic = 3;
   repeated FirstAllowance allowances = 4;
   bool list = 5;
+  bool replace = 6;
 }
 
 // Sets a live identity's capabilities on a topic, not deleted, in place of
@@ -307,6 +313,12 @@ message IdentityPage {
   repeated Identity identities = 1;
   // More identities follow the last one.
   bool more = 2;
+}
+
+message GrantedIdentity {
+  Identity identity = 1;
+  // The server's static public key, 32 bytes, which the client pins.
+  bytes server_key = 2;
 }
 
 message IssuedIdentity {

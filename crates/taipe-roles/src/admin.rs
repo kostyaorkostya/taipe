@@ -11,7 +11,7 @@ use taipe_core::registry::{
 };
 use taipe_wire::Random;
 use taipe_wire::admin::{
-    AdminAnswer, AdminRequest, Begun, Failure, Issued, Listed, OperationRefusal, PAGE,
+    AdminAnswer, AdminRequest, Begun, Failure, Granted, Issued, Listed, OperationRefusal, PAGE,
 };
 use tracing::{error, info};
 use zeroize::Zeroizing;
@@ -28,6 +28,16 @@ pub struct Admin<'a> {
     mode: Mode,
     random: &'a dyn Random,
     operation: Option<Operation>,
+}
+
+/// An identity an issue or a grant asks to add, its topics by name.
+struct Adding {
+    name: String,
+    write_topic: Option<String>,
+    allowances: BTreeMap<String, Capabilities>,
+    list: bool,
+    /// Revoke the live identity of the name, if there is one.
+    replace: bool,
 }
 
 /// Who made a request and when, as the audit log records each change.
@@ -103,26 +113,9 @@ impl<'a> Admin<'a> {
                     .filter(|topic| after.is_none_or(|after| topic.id > after))
                     .cloned(),
             ))),
-            AdminRequest::IssueIdentity {
-                name,
-                write_topic,
-                allowances,
-                list,
-            } => self.issue(name, write_topic.as_deref(), &allowances, list, stamp),
-            AdminRequest::GrantIdentity {
-                name,
-                key,
-                write_topic,
-                allowances,
-                list,
-            } => Ok(AdminAnswer::Identity(self.add(
-                name,
-                key,
-                write_topic.as_deref(),
-                &allowances,
-                list,
-                stamp,
-            )?)),
+            AdminRequest::IssueIdentity { .. } | AdminRequest::GrantIdentity { .. } => {
+                self.issue_or_grant(request, stamp)
+            }
             AdminRequest::Allow { name, allowance } => {
                 let id = self.identity(&name)?.id;
                 let allowance = match allowance {
@@ -324,19 +317,59 @@ impl<'a> Admin<'a> {
         self.answer_topic(id)
     }
 
-    /// Adds an identity under a fresh key pair, as [`Self::add`] does, whose
-    /// private key goes back in the answer and is kept nowhere.
-    fn issue(
+    /// Carries out `request`, an issue or a grant.
+    fn issue_or_grant(
         &mut self,
-        name: String,
-        write_topic: Option<&str>,
-        allowances: &BTreeMap<String, Capabilities>,
-        list: bool,
+        request: AdminRequest,
         stamp: Stamp,
     ) -> Result<AdminAnswer, Failure> {
+        match request {
+            AdminRequest::IssueIdentity {
+                name,
+                write_topic,
+                allowances,
+                list,
+                replace,
+            } => {
+                let adding = Adding {
+                    name,
+                    write_topic,
+                    allowances,
+                    list,
+                    replace,
+                };
+                self.issue(adding, stamp)
+            }
+            AdminRequest::GrantIdentity {
+                name,
+                key,
+                write_topic,
+                allowances,
+                list,
+                replace,
+            } => {
+                let adding = Adding {
+                    name,
+                    write_topic,
+                    allowances,
+                    list,
+                    replace,
+                };
+                Ok(AdminAnswer::Granted(Granted {
+                    identity: self.add(adding, key, stamp)?,
+                    server_key: self.server_key,
+                }))
+            }
+            other => unreachable!("{other:?} is neither an issue nor a grant"),
+        }
+    }
+
+    /// Adds an identity under a fresh key pair, as [`Self::add`] does, whose
+    /// private key goes back in the answer and is kept nowhere.
+    fn issue(&mut self, adding: Adding, stamp: Stamp) -> Result<AdminAnswer, Failure> {
         let private_key = Zeroizing::new(self.random()?);
         let key = PublicKey::of(&private_key);
-        let identity = self.add(name, key, write_topic, allowances, list, stamp)?;
+        let identity = self.add(adding, key, stamp)?;
         info!(name = identity.name, "issued an identity");
         Ok(AdminAnswer::Issued(Issued {
             identity,
@@ -345,32 +378,35 @@ impl<'a> Admin<'a> {
         }))
     }
 
-    /// Adds an identity holding `key` under a fresh id, writing `write_topic`
-    /// or allowed `allowances`, and holding `list` if `list`, its topics
-    /// named among those not deleted, and returns it as added, without
-    /// reading the registry once the change is made: an issued private key
-    /// is answered once the identity holding it is added.
-    fn add(
-        &mut self,
-        name: String,
-        key: PublicKey,
-        write_topic: Option<&str>,
-        allowances: &BTreeMap<String, Capabilities>,
-        list: bool,
-        stamp: Stamp,
-    ) -> Result<Identity, Failure> {
-        let write_topic = write_topic.map(|topic| self.topic(topic)).transpose()?;
-        let allowances = allowances
+    /// Adds the identity `adding` asks for, holding `key`, under a fresh id,
+    /// in the transaction that revokes the live identity of its name if it
+    /// asks to replace one, and returns it as added, without reading the registry
+    /// once the change is made: an issued private key is answered once the
+    /// identity holding it is added.
+    fn add(&mut self, adding: Adding, key: PublicKey, stamp: Stamp) -> Result<Identity, Failure> {
+        let write_topic = adding
+            .write_topic
+            .map(|topic| self.topic(&topic))
+            .transpose()?;
+        let allowances = adding
+            .allowances
             .iter()
             .map(|(topic, capabilities)| Ok((self.topic(topic)?, *capabilities)))
             .collect::<Result<_, Failure>>()?;
+        let replaced = if adding.replace {
+            self.registry()?
+                .live_identity(&adding.name)
+                .map(|identity| identity.id)
+        } else {
+            None
+        };
         let identity = Identity {
             id: IdentityId(self.random()?),
-            name,
+            name: adding.name,
             key,
             write_topic,
             allowances,
-            list,
+            list: adding.list,
             revoked: false,
         };
         let added = Change::AddIdentity {
@@ -379,9 +415,13 @@ impl<'a> Admin<'a> {
             key,
             write_topic,
             allowances: identity.allowances.clone(),
-            list,
+            list: identity.list,
         };
-        self.apply(added, stamp)?;
+        let changes = match replaced {
+            Some(id) => vec![Change::RevokeIdentity { id }, added],
+            None => vec![added],
+        };
+        self.apply_all(&changes, stamp)?;
         Ok(identity)
     }
 
@@ -398,8 +438,12 @@ impl<'a> Admin<'a> {
     }
 
     fn apply(&mut self, change: Change, stamp: Stamp) -> Result<(), Failure> {
+        self.apply_all(&[change], stamp)
+    }
+
+    fn apply_all(&mut self, changes: &[Change], stamp: Stamp) -> Result<(), Failure> {
         self.registry
-            .apply_by(change, stamp.at, stamp.uid)
+            .apply_all_by(changes, stamp.at, stamp.uid)
             .map_err(|error| match error {
                 ChangeError::Refused(refusal) => Failure::Refused(Some(refusal)),
                 ChangeError::Storage(error) => {

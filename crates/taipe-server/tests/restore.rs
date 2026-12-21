@@ -24,6 +24,10 @@ mod support;
 /// audit records take more than one replay.
 const IDENTITIES: u16 = 300;
 
+/// The name each backup's server grants twice, the second time replacing
+/// the first identity.
+const REPLACED: &str = "replaced";
+
 use support::{
     Collector, Server, admin, noise, ran, records, register, rewritten, succeeded, wait_for,
 };
@@ -128,6 +132,33 @@ async fn backed_up(file: &Path, large: bool) -> (log::Head, (Vec<Topic>, Vec<Ide
     let server = Server::start_with_backup(dir.path(), "");
     ready(&server);
     succeeded(&ran(admin(dir.path()).args(["topic", "create", "other"])));
+    for (key, replace) in [(1, &[][..]), (2, &["--replace"][..])] {
+        let key = hex::encode(PublicKey::of(&[key; 32]).0);
+        let grant = ["identity", "grant", REPLACED, "--key", &key];
+        succeeded(&ran(admin(dir.path())
+            .args(grant)
+            .args(["--allow", "other=read"])
+            .args(replace)));
+    }
+    let audit = SqliteRegistry::open(dir.path().join("data"))
+        .unwrap()
+        .audit(0, usize::MAX)
+        .unwrap();
+    let [.., granted, revoked, added] = &audit[..] else {
+        panic!("{audit:?}");
+    };
+    let Change::AddIdentity { id: first, key, .. } = &granted.change else {
+        panic!("{granted:?}");
+    };
+    assert_eq!(*key, PublicKey::of(&[1; 32]));
+    assert_eq!(revoked.change, Change::RevokeIdentity { id: *first });
+    assert!(
+        matches!(added.change, Change::AddIdentity { key, .. } if key == PublicKey::of(&[2; 32]))
+    );
+    assert_eq!(
+        (revoked.seq + 1, revoked.at, revoked.uid),
+        (added.seq, added.at, added.uid)
+    );
     let mut collector = Collector::connect(&server).await;
     let mut head = log::Head::empty(0);
     for n in 0..if large { 30 } else { 10 } {
@@ -223,6 +254,19 @@ async fn a_backup_restored_and_backed_up_again_is_the_same_bytes() {
     drop(again);
 
     assert_eq!(held(dir.path()), registry);
+    let replaced: Vec<_> = registry
+        .1
+        .iter()
+        .filter(|identity| identity.name == REPLACED)
+        .map(|identity| (identity.key, identity.revoked))
+        .collect();
+    assert_eq!(replaced.len(), 2, "{replaced:?}");
+    for (key, revoked) in [(1, true), (2, false)] {
+        assert!(
+            replaced.contains(&(PublicKey::of(&[key; 32]), revoked)),
+            "{replaced:?}"
+        );
+    }
     let server = Server::start_with_backup(dir.path(), "");
     ready(&server);
     let second = source.path().join("second.backup");

@@ -12,7 +12,7 @@ use taipe_core::registry::{
 use taipe_proto::admin::v1::{self, admin_request, admin_response, change};
 use zeroize::Zeroizing;
 
-use super::{AdminAnswer, AdminRequest, Begun, Failure, Issued, Listed, Violation};
+use super::{AdminAnswer, AdminRequest, Begun, Failure, Granted, Issued, Listed, Violation};
 
 /// Converts a core type to the message the admin protocol carries it in,
 /// and back. A trait, as `From` cannot join two types foreign to this crate.
@@ -569,11 +569,13 @@ impl AdminRequest {
                 write_topic,
                 allowances,
                 list,
+                replace,
             } => admin_request::Body::IssueIdentity(v1::IssueIdentity {
                 name,
                 write_topic: write_topic.unwrap_or_default(),
                 allowances: allowances.into_wire(),
                 list,
+                replace,
             }),
             Self::GrantIdentity {
                 name,
@@ -581,12 +583,14 @@ impl AdminRequest {
                 write_topic,
                 allowances,
                 list,
+                replace,
             } => admin_request::Body::GrantIdentity(v1::GrantIdentity {
                 name,
                 public_key: key.into_wire(),
                 write_topic: write_topic.unwrap_or_default(),
                 allowances: allowances.into_wire(),
                 list,
+                replace,
             }),
             Self::Allow { name, allowance } => {
                 let fields = AllowFields::of(allowance);
@@ -654,6 +658,7 @@ impl AdminRequest {
                 write_topic: Self::topic(issue.write_topic),
                 allowances: Wire::from_wire(issue.allowances)?,
                 list: issue.list,
+                replace: issue.replace,
             },
             admin_request::Body::GrantIdentity(grant) => Self::GrantIdentity {
                 name: grant.name,
@@ -661,6 +666,7 @@ impl AdminRequest {
                 write_topic: Self::topic(grant.write_topic),
                 allowances: Wire::from_wire(grant.allowances)?,
                 list: grant.list,
+                replace: grant.replace,
             },
             admin_request::Body::Allow(allow) => Self::Allow {
                 name: allow.name,
@@ -719,6 +725,10 @@ impl AdminAnswer {
                 private_key: Bytes::copy_from_slice(issued.private_key.as_slice()),
                 server_key: issued.server_key.into_wire(),
             }),
+            Self::Granted(granted) => admin_response::Body::Granted(v1::GrantedIdentity {
+                identity: Some(granted.identity.into_wire()),
+                server_key: granted.server_key.into_wire(),
+            }),
             Self::Identity(identity) => admin_response::Body::Identity(identity.into_wire()),
             Self::Identities(listed) => admin_response::Body::Identities(listed.into_wire()),
             Self::Allowances(listed) => admin_response::Body::Allowances(listed.into_wire()),
@@ -743,6 +753,10 @@ impl AdminAnswer {
                 identity: Wire::from_required(issued.identity, "identity")?,
                 private_key: Zeroizing::new(Wire::from_wire(issued.private_key)?),
                 server_key: Wire::from_wire(issued.server_key)?,
+            }),
+            admin_response::Body::Granted(granted) => Self::Granted(Granted {
+                identity: Wire::from_required(granted.identity, "identity")?,
+                server_key: Wire::from_wire(granted.server_key)?,
             }),
             admin_response::Body::Identity(identity) => Self::Identity(Wire::from_wire(identity)?),
             admin_response::Body::Identities(page) => Self::Identities(Wire::from_wire(page)?),

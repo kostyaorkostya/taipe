@@ -10,7 +10,7 @@ use taipe_core::registry::{
 use taipe_roles::Mode;
 use taipe_roles::admin::{Admin, Stamp};
 use taipe_wire::admin::{
-    AdminAnswer, AdminRequest, Begun, Failure, Listed, OperationRefusal, PAGE,
+    AdminAnswer, AdminRequest, Begun, Failure, Granted, Listed, OperationRefusal, PAGE,
 };
 
 const SERVER_KEY: [u8; 32] = [42; 32];
@@ -96,6 +96,7 @@ fn issue(
             .map(|(topic, capabilities)| ((*topic).into(), *capabilities))
             .collect(),
         list,
+        replace: false,
     }
 }
 
@@ -112,6 +113,7 @@ fn grant(
         write_topic,
         allowances,
         list,
+        replace,
     } = issue(name, None, allowances, list)
     else {
         unreachable!("issue makes an IssueIdentity");
@@ -122,6 +124,42 @@ fn grant(
         write_topic,
         allowances,
         list,
+        replace,
+    }
+}
+
+/// Returns `request`, an issue or a grant, asking to replace.
+fn replacing(request: AdminRequest) -> AdminRequest {
+    match request {
+        AdminRequest::IssueIdentity {
+            name,
+            write_topic,
+            allowances,
+            list,
+            ..
+        } => AdminRequest::IssueIdentity {
+            name,
+            write_topic,
+            allowances,
+            list,
+            replace: true,
+        },
+        AdminRequest::GrantIdentity {
+            name,
+            key,
+            write_topic,
+            allowances,
+            list,
+            ..
+        } => AdminRequest::GrantIdentity {
+            name,
+            key,
+            write_topic,
+            allowances,
+            list,
+            replace: true,
+        },
+        other => panic!("{other:?}"),
     }
 }
 
@@ -210,7 +248,7 @@ fn an_identity_is_added_with_its_first_allowances_and_list_in_one_change() {
         &mut registry,
         grant("lister", PublicKey::of(&[9; 32]), &[], true),
     );
-    assert!(matches!(lister, Ok(AdminAnswer::Identity(identity)) if identity.list));
+    assert!(matches!(lister, Ok(AdminAnswer::Granted(granted)) if granted.identity.list));
     for (request, refusal) in [
         (issue("refused", None, &[], false), Refusal::NoCapabilities),
         (
@@ -242,7 +280,15 @@ fn a_grant_takes_the_clients_key_and_refuses_weak_or_reused_ones() {
     let grant = |name: &str, key| grant(name, key, &[("work", Capabilities::ALL)], false);
     let key = PublicKey::of(&[7; 32]);
     let granted = answer(&mut registry, grant("agent", key));
-    assert!(matches!(granted, Ok(AdminAnswer::Identity(identity)) if identity.key == key));
+    let Ok(AdminAnswer::Granted(granted)) = granted else {
+        panic!("{granted:?}");
+    };
+    assert_eq!(granted.identity.key, key);
+    assert_eq!(granted.server_key, SERVER_KEY);
+    assert_eq!(
+        registry.registry().unwrap().identity_by_key(&key),
+        Some(&granted.identity)
+    );
     assert_eq!(
         answer(&mut registry, grant("again", key)),
         refused(Refusal::KeyTaken)
@@ -267,7 +313,7 @@ fn allowances_change_by_name_and_a_revoked_identity_is_gone_by_name() {
         &mut registry,
         grant("agent", key, &[("work", Capabilities::READ)], false),
     );
-    let Ok(AdminAnswer::Identity(identity)) = granted else {
+    let Ok(AdminAnswer::Granted(Granted { identity, .. })) = granted else {
         panic!("{granted:?}");
     };
     let allow = |topic: Option<&str>, capabilities| AdminRequest::Allow {
@@ -363,7 +409,7 @@ fn an_identitys_allowances_come_a_page_at_a_time_in_topic_id_order() {
         &mut registry,
         grant("agent", PublicKey::of(&[7; 32]), &[], true),
     );
-    let Ok(AdminAnswer::Identity(identity)) = granted else {
+    let Ok(AdminAnswer::Granted(Granted { identity, .. })) = granted else {
         panic!("{granted:?}");
     };
     for n in 0..=PAGE {
@@ -931,13 +977,13 @@ impl RegistryWrite for Unendable {
         self.0.registry()
     }
 
-    fn apply_by(
+    fn apply_all_by(
         &mut self,
-        change: Change,
+        changes: &[Change],
         at: Timestamp,
         uid: Option<u32>,
     ) -> Result<(), ChangeError> {
-        self.0.apply_by(change, at, uid)
+        self.0.apply_all_by(changes, at, uid)
     }
 
     fn audit(&self, after: u64, limit: usize) -> Result<Vec<Audited>, StorageError> {
@@ -992,13 +1038,13 @@ impl RegistryWrite for UnreadableOnceChanged {
         self.registry.registry()
     }
 
-    fn apply_by(
+    fn apply_all_by(
         &mut self,
-        change: Change,
+        changes: &[Change],
         at: Timestamp,
         uid: Option<u32>,
     ) -> Result<(), ChangeError> {
-        self.registry.apply_by(change, at, uid)?;
+        self.registry.apply_all_by(changes, at, uid)?;
         self.changed = true;
         Ok(())
     }
@@ -1055,7 +1101,7 @@ fn an_identity_added_is_answered_though_the_registry_cannot_be_read_after() {
         grant("agent", key, &[("work", Capabilities::READ)], true),
         STAMP,
     );
-    let Ok(AdminAnswer::Identity(granted)) = granted else {
+    let Ok(AdminAnswer::Granted(granted)) = granted else {
         panic!("{granted:?}");
     };
     let snapshot = registry.registry.registry().unwrap();
@@ -1063,7 +1109,7 @@ fn an_identity_added_is_answered_though_the_registry_cannot_be_read_after() {
         snapshot.identity_by_key(&issued.identity.key),
         Some(&issued.identity)
     );
-    assert_eq!(snapshot.identity_by_key(&key), Some(&granted));
+    assert_eq!(snapshot.identity_by_key(&key), Some(&granted.identity));
 }
 
 /// A random source that always fails.
@@ -1201,4 +1247,189 @@ fn an_allow_the_registry_refuses_is_answered_with_its_refusal() {
     ] {
         assert_eq!(answer(&mut registry, request), refused(refusal));
     }
+}
+
+/// Returns the identity an issue or a grant answered with.
+fn added(answer: Result<AdminAnswer, Failure>) -> taipe_core::registry::Identity {
+    match answer {
+        Ok(AdminAnswer::Issued(issued)) => issued.identity,
+        Ok(AdminAnswer::Granted(granted)) => granted.identity,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_replace_revokes_the_live_identity_of_the_name_and_adds_the_new_one_in_one_request() {
+    let stamp = Stamp {
+        uid: Some(7),
+        at: Timestamp(9),
+    };
+    for kind in ["issue", "grant"] {
+        let mut registry = MemoryRegistry::new();
+        create(&mut registry, "work");
+        let old = added(answer(
+            &mut registry,
+            issue("laptop", Some("work"), &[], false),
+        ));
+        answer(&mut registry, issue("other", Some("work"), &[], false)).unwrap();
+        let before = registry.audit(0, 100).unwrap();
+        let request = match kind {
+            "issue" => issue("laptop", None, &[("work", Capabilities::READ)], false),
+            _ => grant(
+                "laptop",
+                PublicKey::of(&[7; 32]),
+                &[("work", Capabilities::READ)],
+                false,
+            ),
+        };
+        let new = added(
+            Admin::new(
+                &mut registry,
+                SERVER_KEY,
+                Mode::Serving,
+                &taipe_wire::OsRandom,
+            )
+            .answer(replacing(request), stamp),
+        );
+        assert_ne!(new.id, old.id, "{kind}");
+        let snapshot = registry.registry().unwrap();
+        assert!(snapshot.identity(old.id).unwrap().revoked, "{kind}");
+        assert_eq!(snapshot.live_identity("laptop"), Some(&new), "{kind}");
+        let audit = registry.audit(0, 100).unwrap();
+        assert_eq!(audit[..before.len()], before[..], "{kind}");
+        let next = before.last().unwrap().seq + 1;
+        let records: Vec<_> = audit[before.len()..]
+            .iter()
+            .map(|record| (record.seq, record.at, record.uid))
+            .collect();
+        assert_eq!(
+            records,
+            [(next, stamp.at, stamp.uid), (next + 1, stamp.at, stamp.uid)],
+            "{kind}"
+        );
+        assert_eq!(
+            audit[before.len()].change,
+            Change::RevokeIdentity { id: old.id },
+            "{kind}"
+        );
+        let Change::AddIdentity { id, name, .. } = &audit[before.len() + 1].change else {
+            panic!("{audit:?}");
+        };
+        assert_eq!((*id, name.as_str()), (new.id, "laptop"), "{kind}");
+    }
+}
+
+#[test]
+fn a_replace_with_no_live_identity_of_the_name_is_a_plain_add() {
+    let mut registry = MemoryRegistry::new();
+    create(&mut registry, "work");
+    let revoked = added(answer(
+        &mut registry,
+        issue("laptop", Some("work"), &[], false),
+    ));
+    answer(
+        &mut registry,
+        AdminRequest::RevokeIdentity {
+            name: "laptop".into(),
+        },
+    )
+    .unwrap();
+    for (name, request) in [
+        ("laptop", issue("laptop", Some("work"), &[], false)),
+        ("agent", grant("agent", PublicKey::of(&[7; 32]), &[], true)),
+    ] {
+        let before = registry.audit(0, 100).unwrap();
+        let new = added(answer(&mut registry, replacing(request)));
+        let audit = registry.audit(0, 100).unwrap();
+        assert_eq!(audit.len(), before.len() + 1, "{name}");
+        assert!(
+            matches!(&audit[before.len()].change, Change::AddIdentity { id, .. } if *id == new.id),
+            "{audit:?}"
+        );
+        assert_eq!(registry.registry().unwrap().live_identity(name), Some(&new));
+    }
+    assert!(
+        registry
+            .registry()
+            .unwrap()
+            .identity(revoked.id)
+            .unwrap()
+            .revoked
+    );
+}
+
+#[test]
+fn a_replace_whose_add_is_refused_leaves_the_live_identity_and_the_audit_log() {
+    let mut registry = MemoryRegistry::new();
+    create(&mut registry, "work");
+    let key = PublicKey::of(&[7; 32]);
+    let old = added(answer(
+        &mut registry,
+        grant("agent", key, &[("work", Capabilities::READ)], false),
+    ));
+    let before = (
+        registry.registry().unwrap(),
+        registry.audit(0, 100).unwrap(),
+    );
+    for (request, refusal) in [
+        (
+            grant("agent", key, &[("work", Capabilities::READ)], false),
+            Refusal::KeyTaken,
+        ),
+        (
+            grant(
+                "agent",
+                PublicKey([0; 32]),
+                &[("work", Capabilities::READ)],
+                false,
+            ),
+            Refusal::SmallOrderKey,
+        ),
+        (issue("agent", None, &[], false), Refusal::NoCapabilities),
+        (
+            issue("agent", Some("work"), &[], true),
+            Refusal::WriteIdentity,
+        ),
+        (
+            issue("agent", Some("nowhere"), &[], false),
+            Refusal::UnknownTopic,
+        ),
+    ] {
+        assert_eq!(answer(&mut registry, replacing(request)), refused(refusal));
+        assert_eq!(
+            (
+                registry.registry().unwrap(),
+                registry.audit(0, 100).unwrap()
+            ),
+            before,
+            "{refusal:?}"
+        );
+    }
+    assert_eq!(
+        registry.registry().unwrap().live_identity("agent"),
+        Some(&old)
+    );
+}
+
+#[test]
+fn without_replace_a_name_a_live_identity_has_is_refused() {
+    let mut registry = MemoryRegistry::new();
+    create(&mut registry, "work");
+    answer(&mut registry, issue("laptop", Some("work"), &[], false)).unwrap();
+    let before = registry.audit(0, 100).unwrap();
+    for request in [
+        issue("laptop", Some("work"), &[], false),
+        grant(
+            "laptop",
+            PublicKey::of(&[7; 32]),
+            &[("work", Capabilities::READ)],
+            false,
+        ),
+    ] {
+        assert_eq!(
+            answer(&mut registry, request),
+            refused(Refusal::IdentityNameTaken)
+        );
+    }
+    assert_eq!(registry.audit(0, 100).unwrap(), before);
 }

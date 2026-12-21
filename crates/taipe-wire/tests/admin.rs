@@ -13,7 +13,8 @@ use taipe_proto::admin::v1::{
 };
 use taipe_wire::admin::{
     AUDIT_PAGE_BYTES, AdminAnswer, AdminClient, AdminRequest, AdminServer, Begun, Error, Event,
-    Failure, Issued, Listed, OperationRefusal, PAGE, Reason, Reply, SendError, Violation, Wire,
+    Failure, Granted, Issued, Listed, OperationRefusal, PAGE, Reason, Reply, SendError, Violation,
+    Wire,
 };
 use taipe_wire::message::MAX_MESSAGE;
 use taipe_wire::message::write_message;
@@ -187,12 +188,14 @@ fn requests() -> Vec<AdminRequest> {
             write_topic: Some("work".into()),
             allowances: BTreeMap::new(),
             list: false,
+            replace: false,
         },
         AdminRequest::IssueIdentity {
             name: "lister".into(),
             write_topic: None,
             allowances: BTreeMap::new(),
             list: true,
+            replace: true,
         },
         AdminRequest::GrantIdentity {
             name: longest(0),
@@ -202,6 +205,7 @@ fn requests() -> Vec<AdminRequest> {
                 .map(|n| (longest(n), Capabilities::ALL))
                 .collect(),
             list: true,
+            replace: true,
         },
         AdminRequest::Allow {
             name: "agent".into(),
@@ -298,8 +302,11 @@ fn answer_to(request: &AdminRequest) -> AdminAnswer {
             private_key: Zeroizing::new([5; 32]),
             server_key: [6; 32],
         }),
-        AdminRequest::GrantIdentity { .. }
-        | AdminRequest::Allow { .. }
+        AdminRequest::GrantIdentity { .. } => AdminAnswer::Granted(Granted {
+            identity: identity(3),
+            server_key: [6; 32],
+        }),
+        AdminRequest::Allow { .. }
         | AdminRequest::Disallow { .. }
         | AdminRequest::RevokeIdentity { .. } => AdminAnswer::Identity(identity(2)),
         AdminRequest::ListIdentities { .. } => AdminAnswer::Identities(Listed {

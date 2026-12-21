@@ -46,12 +46,14 @@ pub enum AdminRequest {
         after: Option<TopicId>,
     },
     /// Adds an identity under a key pair the server makes, with a write
-    /// topic, or first allowances, `list` or both, its topics by name.
+    /// topic, or first allowances, `list` or both, its topics by name; if
+    /// `replace`, revoking the live identity of its name, if there is one.
     IssueIdentity {
         name: String,
         write_topic: Option<String>,
         allowances: BTreeMap<String, Capabilities>,
         list: bool,
+        replace: bool,
     },
     /// Adds an identity holding `key`, as `IssueIdentity` does.
     GrantIdentity {
@@ -60,6 +62,7 @@ pub enum AdminRequest {
         write_topic: Option<String>,
         allowances: BTreeMap<String, Capabilities>,
         list: bool,
+        replace: bool,
     },
     /// Sets the identity's capabilities on a topic, or with `None` gives it
     /// `list`.
@@ -137,6 +140,7 @@ pub enum AdminAnswer {
     Topic(Topic),
     Topics(Listed<Topic>),
     Issued(Issued),
+    Granted(Granted),
     /// An identity, its allowances left out on the wire.
     Identity(Identity),
     /// Identities, their allowances left out on the wire.
@@ -182,6 +186,7 @@ answer_holds!(
     Topic(Topic),
     Topics(Listed<Topic>),
     Issued(Issued),
+    Granted(Granted),
     Identity(Identity),
     Identities(Listed<Identity>),
     Allowances(Listed<(TopicId, Capabilities)>),
@@ -230,6 +235,14 @@ impl Listed<Audited> {
 pub struct Issued {
     pub identity: Identity,
     pub private_key: Zeroizing<[u8; 32]>,
+    /// The server's static public key, which the client pins.
+    pub server_key: [u8; 32],
+}
+
+/// An identity added for a key pair made on the client host.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Granted {
+    pub identity: Identity,
     /// The server's static public key, which the client pins.
     pub server_key: [u8; 32],
 }

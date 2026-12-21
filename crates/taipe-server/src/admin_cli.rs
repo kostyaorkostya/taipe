@@ -18,8 +18,8 @@ use taipe_core::log::section::RestoreError;
 use taipe_core::log::{End, IdentityId, TopicId};
 use taipe_core::registry::{Audited, Capabilities, Change, Identity, PublicKey, Topic, TopicState};
 use taipe_wire::admin::{
-    AdminAnswer, AdminClient, AdminRequest, Event, Failure, Issued, Listed, Reason, SendError,
-    Violation,
+    AdminAnswer, AdminClient, AdminRequest, Event, Failure, Granted, Issued, Listed, Reason,
+    SendError, Violation,
 };
 
 use crate::backup_cli::{self, Input, Output};
@@ -188,9 +188,14 @@ struct IdentityIssue {
     /// let it list the topics it is allowed
     #[argh(switch)]
     list: bool,
+    /// revoke the live identity of the name, if there is one, as the new
+    /// one is added
+    #[argh(switch)]
+    replace: bool,
 }
 
-/// Makes an identity holding a public key made on the client host.
+/// Makes an identity holding a public key made on the client host, and
+/// prints it with the server's public key.
 #[derive(FromArgs)]
 #[argh(subcommand, name = "grant")]
 struct IdentityGrant {
@@ -209,6 +214,10 @@ struct IdentityGrant {
     /// let it list the topics it is allowed
     #[argh(switch)]
     list: bool,
+    /// revoke the live identity of the name, if there is one, as the new
+    /// one is added
+    #[argh(switch)]
+    replace: bool,
 }
 
 /// Sets an identity's capabilities on a topic, comma-separated, as in
@@ -444,18 +453,21 @@ impl IdentityCommand {
 
     /// Adds an identity with `request`, an issue or a grant, and prints it
     /// with the allowances it was `given`, each topic's id that of the topic
-    /// not deleted of its name, as the admin server resolves it, and an
-    /// issued credential.
+    /// not deleted of its name, as the admin server resolves it, and the
+    /// server's public key, with an issued identity's private key.
     fn add(
         mut admin: Connection,
         request: AdminRequest,
         given: &BTreeMap<String, Capabilities>,
     ) -> Result<(), CliError> {
-        let (identity, issued) = if matches!(request, AdminRequest::IssueIdentity { .. }) {
-            let issued: Issued = admin.ask(request)?;
-            (issued.identity.clone(), Some(issued))
+        let added = if matches!(request, AdminRequest::IssueIdentity { .. }) {
+            Added::Issued(admin.ask(request)?)
         } else {
-            (admin.ask(request)?, None)
+            Added::Granted(admin.ask(request)?)
+        };
+        let identity = match &added {
+            Added::Issued(issued) => &issued.identity,
+            Added::Granted(granted) => &granted.identity,
         };
         let topics = admin.topics(identity.write_topic.is_some() || !given.is_empty());
         let allowances = allowances_json(given.iter().map(|(name, capabilities)| {
@@ -469,10 +481,13 @@ impl IdentityCommand {
             .into_iter()
             .map(|topic| (topic.id, topic.name))
             .collect();
-        let printed = identity_json(&identity, &allowances, &names);
-        admin.print(&match issued {
-            Some(issued) => issued_json(&issued, &printed),
-            None => printed,
+        let printed = identity_json(identity, &allowances, &names);
+        admin.print(&match &added {
+            Added::Issued(issued) => issued_json(issued, &printed),
+            Added::Granted(granted) => json!({
+                "identity": printed,
+                "server_key": hex::encode(granted.server_key),
+            }),
         });
         Ok(())
     }
@@ -509,6 +524,7 @@ impl IdentityCommand {
                 write_topic: issue.write.map(Self::topic).transpose()?,
                 allowances: Self::first_allowances(issue.allow)?,
                 list: issue.list,
+                replace: issue.replace,
             },
             Self::Grant(grant) => AdminRequest::GrantIdentity {
                 name: grant.name,
@@ -516,6 +532,7 @@ impl IdentityCommand {
                 write_topic: grant.write.map(Self::topic).transpose()?,
                 allowances: Self::first_allowances(grant.allow)?,
                 list: grant.list,
+                replace: grant.replace,
             },
             Self::Allow(allow) => AdminRequest::Allow {
                 name: allow.name,
@@ -560,6 +577,12 @@ impl IdentityCommand {
         }
         Ok(allowances)
     }
+}
+
+/// The answer to an issue or a grant.
+enum Added {
+    Issued(Issued),
+    Granted(Granted),
 }
 
 /// One connection to the admin server, a request at a time.

@@ -13,7 +13,7 @@ use taipe_core::log::{Digest, End, IdentityId, Lsn, TopicId};
 use taipe_core::registry::{
     Audited, Capabilities, Change, Identity, PublicKey, Refusal, Topic, TopicState,
 };
-use taipe_wire::admin::{AdminAnswer, AdminRequest, AdminServer, Failure, Issued, Listed};
+use taipe_wire::admin::{AdminAnswer, AdminRequest, AdminServer, Failure, Granted, Issued, Listed};
 use tempfile::TempDir;
 use zeroize::Zeroizing;
 
@@ -116,15 +116,24 @@ fn identity_commands_send_what_they_are_given_and_give_list_only_when_told() {
     let grant = |args: &[&str]| -> Added {
         let mut all = vec!["identity", "grant", "agent", "--key", &key];
         all.extend(args);
-        match sent(&all) {
+        let granted = AdminAnswer::Granted(Granted {
+            identity: agent(),
+            server_key: [7; 32],
+        });
+        let ran = ran_against(granted, &all);
+        assert_eq!(ran.printed["identity"]["name"], "agent");
+        assert_eq!(ran.printed["server_key"], "07".repeat(32));
+        match ran.request {
             AdminRequest::GrantIdentity {
                 name,
                 key,
                 write_topic,
                 allowances,
                 list,
+                replace,
             } => {
                 assert_eq!((name.as_str(), key), ("agent", PublicKey([9; 32])));
+                assert_eq!(replace, args.contains(&"--replace"), "{args:?}");
                 (write_topic, allowances, list)
             }
             other => panic!("{other:?}"),
@@ -148,7 +157,8 @@ fn identity_commands_send_what_they_are_given_and_give_list_only_when_told() {
         )
     );
     assert_eq!(grant(&["--list"]), (None, none.clone(), true));
-    assert_eq!(grant(&[]), (None, none, false));
+    assert_eq!(grant(&[]), (None, none.clone(), false));
+    assert_eq!(grant(&["--list", "--replace"]), (None, none, true));
     assert_eq!(
         grant(&["--allow", "a=", "--write", "b", "--list"]),
         (
@@ -219,7 +229,12 @@ fn an_issue_gives_list_only_when_told_and_prints_its_credential_however_naming_e
         issued(false),
         &["identity", "issue", "agent", "--allow", "work=read"],
     );
-    let AdminRequest::IssueIdentity { list: false, .. } = &ran.request else {
+    let AdminRequest::IssueIdentity {
+        list: false,
+        replace: false,
+        ..
+    } = &ran.request
+    else {
         panic!("{:?}", ran.request);
     };
     assert_eq!(ran.printed["private_key"], "06".repeat(32));
@@ -233,6 +248,15 @@ fn an_issue_gives_list_only_when_told_and_prints_its_credential_however_naming_e
         }])
     );
     assert!(ran.said.contains("cannot name the topics"), "{}", ran.said);
+
+    let ran = ran_against(
+        issued(false),
+        &["identity", "issue", "agent", "--write", "work", "--replace"],
+    );
+    let AdminRequest::IssueIdentity { replace: true, .. } = &ran.request else {
+        panic!("{:?}", ran.request);
+    };
+    assert_eq!(ran.printed["private_key"], "06".repeat(32));
 }
 
 #[test]
