@@ -1910,35 +1910,47 @@ mod tests {
         let backoff = Duration::from_millis(10);
         dialer.handshake_wait = first;
         draw_each(&mut dialer, backoff);
-        let accepted = RefCell::new(Vec::new());
         let started = SystemClock.now();
+        let handshakes = Rc::new(RefCell::new(Vec::new()));
+        dialer.clock = Box::new(Stamping(Rc::clone(&handshakes)));
+        let held = RefCell::new(Vec::new());
         let silent = async {
             loop {
                 let (stream, _) = listener.accept().await.unwrap();
-                accepted
-                    .borrow_mut()
-                    .push((SystemClock.now() - started, stream));
+                held.borrow_mut().push(stream);
             }
         };
         let both = futures_util::future::join(dialer.dial(), silent);
         assert!(timeout(Duration::from_secs(1), both).await.is_err());
-        let accepted: Vec<_> = accepted
-            .into_inner()
-            .into_iter()
-            .map(|(at, _)| at)
-            .collect();
-        assert!(accepted.len() >= 3, "{accepted:?}");
-        for (doublings, pair) in (0..).zip(accepted.windows(2)) {
+        let handshakes: Vec<Duration> =
+            handshakes.borrow().iter().map(|&at| at - started).collect();
+        assert!(handshakes.len() >= 3, "{handshakes:?}");
+        for (doublings, pair) in (0..).zip(handshakes.windows(2)) {
             assert!(
                 pair[0] + first * 2u32.pow(doublings) + backoff <= pair[1],
-                "{accepted:?}"
+                "{handshakes:?}"
             );
         }
-        let timeouts = u32::try_from(accepted.len()).unwrap() - 1;
+        let timeouts = u32::try_from(handshakes.len()).unwrap() - 1;
         assert!(
             dialer.handshake_wait >= first * 2u32.pow(timeouts),
-            "{accepted:?}"
+            "{handshakes:?}"
         );
+    }
+
+    /// The system's clock, noting the instant of each reading of the time
+    /// of day, which a dial makes as it starts its handshake.
+    struct Stamping(Rc<RefCell<Vec<Instant>>>);
+
+    impl Clock for Stamping {
+        fn now(&self) -> Instant {
+            SystemClock.now()
+        }
+
+        fn wall(&self) -> jiff::Timestamp {
+            self.0.borrow_mut().push(SystemClock.now());
+            SystemClock.wall()
+        }
     }
 
     #[test]
