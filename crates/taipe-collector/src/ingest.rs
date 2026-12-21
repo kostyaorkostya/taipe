@@ -478,7 +478,7 @@ impl<'a> Ingestion<'a> {
         self.adopt(self.upload.limits());
         let start_nonce = self.upload.start_nonce();
         if start_nonce != self.start_nonce {
-            info!("the server restarted; verifying every stream again");
+            info!("the ingest service restarted; starting over");
             self.start_nonce = start_nonce;
             self.start_over();
         }
@@ -487,7 +487,6 @@ impl<'a> Ingestion<'a> {
     /// Forgets every stream, and has discovery offer every file again.
     fn start_over(&mut self) {
         self.streams.clear();
-        self.turns.clear();
         self.busy_until = None;
         self.offers.forget();
     }
@@ -593,7 +592,7 @@ struct Offers {
     ready: Event,
     /// Whether discovery is to forget what it offered.
     forgetting: Cell<bool>,
-    forget: Event,
+    asked_to_forget: Event,
 }
 
 impl Offers {
@@ -603,16 +602,16 @@ impl Offers {
     /// again.
     fn forget(&self) {
         self.forgetting.set(true);
-        self.forget.notify(1);
+        self.asked_to_forget.notify(1);
     }
 
     async fn discover(self: Rc<Self>, mut discover: Box<dyn Discover>) {
         loop {
-            let forget = self.forget.listen();
+            let asked = self.asked_to_forget.listen();
             if self.forgetting.take() {
                 discover.forget();
             }
-            let changed = match select(discover.changed(), forget).await {
+            let changed = match select(discover.changed(), asked).await {
                 Either::Left((changed, _)) => changed,
                 Either::Right(((), _)) => continue,
             };
