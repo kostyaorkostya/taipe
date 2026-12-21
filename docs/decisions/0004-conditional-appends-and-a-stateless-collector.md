@@ -66,8 +66,8 @@ acknowledged needs a power loss or kernel crash, or a restore, each of
 which ends with every server process started anew, so the reply after one
 carries another nonce. A revert of the host's memory and disk together,
 such as a virtual machine's snapshot taken while it ran, also leaves such
-a log, with no process restarted, and the start nonce does not cover it
-([spec/storage.md](../spec/storage.md#durability)). A collector that
+a log, with no process restarted, and the start nonce need not change
+after it ([spec/storage.md](../spec/storage.md#durability)). A collector that
 reads another nonce than in its last reply starts over as at its own
 start; the first reply after its start only records the nonce
 ([spec/collector.md](../spec/collector.md#the-start-nonce)). The

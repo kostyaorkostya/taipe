@@ -116,8 +116,9 @@ exactly one writing process
   ([ADR 0003](../decisions/0003-rolled-back-commits-and-the-topic-chain.md),
   [log.md](log.md)).
 - A revert of the host's memory and disk together rolls a log back with
-  no server process started anew, so the start nonce does not change and
-  the collector does not send the lost commits again.
+  no server process started anew, so the start nonce need not change,
+  and then the collector does not send again the lost commits of a
+  stream at rest until its file changes or the collector restarts.
 - The control database alone uses `synchronous=FULL`: an issued
   credential must not outlive the identity it was printed for.
 - Steady readers can keep a WAL from being checkpointed, so the server
