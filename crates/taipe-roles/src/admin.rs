@@ -36,7 +36,7 @@ struct Adding {
     write_topic: Option<String>,
     allowances: BTreeMap<String, Capabilities>,
     list: bool,
-    /// Revoke the live identity of the name, if there is one.
+    /// Revokes the live identity of the name, if there is one.
     replace: bool,
 }
 
@@ -380,9 +380,9 @@ impl<'a> Admin<'a> {
 
     /// Adds the identity `adding` asks for, holding `key`, under a fresh id,
     /// in the transaction that revokes the live identity of its name if it
-    /// asks to replace one, and returns it as added, without reading the registry
-    /// once the change is made: an issued private key is answered once the
-    /// identity holding it is added.
+    /// asks to replace one, and returns it as added. It reads nothing once
+    /// the store reports the change made: a read that failed then would
+    /// lose an issued private key.
     fn add(&mut self, adding: Adding, key: PublicKey, stamp: Stamp) -> Result<Identity, Failure> {
         let write_topic = adding
             .write_topic

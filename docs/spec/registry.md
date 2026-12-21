@@ -122,8 +122,10 @@ refuse alike, and a refused change stores nothing. The changes and what
   live. `check` decides each against the registry as the change before
   it leaves it.
 - A request's changes and their audit records commit in one
-  transaction. If one is refused, or the store fails to apply one, the
-  request changes and records nothing. Its records take consecutive
+  transaction. If one is refused, or the store fails to apply one before
+  the commit, the request changes and records nothing. If the commit
+  itself fails, the request may have taken effect, all of it or none.
+  Its records take consecutive
   `seq`s and, outside a replay, each has the request's time and user.
 - A restore replays a backup's audit records: each is applied with its
   own `seq`, time and user, if its `seq` is one past the last applied and
