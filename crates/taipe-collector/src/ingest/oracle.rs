@@ -91,7 +91,7 @@ impl Plan {
             let truncatable: Vec<usize> = transcripts
                 .iter()
                 .copied()
-                .filter(|&file| Self::first_line_end(&files[file].1) < files[file].1.len())
+                .filter(|&file| !files[file].1.is_empty())
                 .collect();
             let roll = draws.within(0..100);
             let step = if files.is_empty() || (roll < 6 && files.len() < Self::FILES) {
@@ -119,7 +119,7 @@ impl Plan {
                 let file = draws.within(0..files.len());
                 let text = match files[file].0 {
                     FileKind::Lines => {
-                        let count = draws.within(1..9);
+                        let count = draws.within(0..9);
                         let partial = draws.one_in(4);
                         Self::lines(&mut draws, &mut numbered, count, partial)
                     }
@@ -128,8 +128,7 @@ impl Plan {
                 Step::Rewrite { file, text }
             } else if roll < 52 && !truncatable.is_empty() {
                 let file = truncatable[draws.within(0..truncatable.len())];
-                let content = &files[file].1;
-                let len = draws.within(Self::first_line_end(content)..content.len());
+                let len = draws.within(0..files[file].1.len());
                 Step::Truncate {
                     file,
                     len: len as u64,
@@ -165,17 +164,6 @@ impl Plan {
             steps.push(step);
         }
         Self { window, steps }
-    }
-
-    /// Returns where the first complete line of `content` ends, or its
-    /// length if none does. A truncation keeps that line, and a rewrite
-    /// holds one, because no generation can be empty: a file emptied of
-    /// lines leaves its last generation in the log.
-    fn first_line_end(content: &[u8]) -> usize {
-        content
-            .iter()
-            .position(|&byte| byte == b'\n')
-            .map_or(content.len(), |at| at + 1)
     }
 
     fn lines(draws: &mut Draws, numbered: &mut usize, count: usize, partial: bool) -> String {
@@ -651,7 +639,11 @@ impl World {
                 .unwrap_or_default();
             let holds = written.lines(&written.content);
             let newest = generations.last_key_value().map(|(_, lines)| lines);
-            if newest.map_or(!holds.is_empty(), |newest| *newest != holds) {
+            // A file that holds no complete line leaves the newest generation
+            // stored where it was: the log holds no empty generation, so the
+            // collector has nothing newer to store. That generation is only
+            // checked, below, to be a beginning of what the file once held.
+            if !holds.is_empty() && newest != Some(&holds) {
                 return Err(format!(
                     "{} holds {:?}, and its newest generation {:?}",
                     written.name,
