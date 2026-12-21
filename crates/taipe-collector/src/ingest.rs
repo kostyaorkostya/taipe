@@ -540,7 +540,11 @@ impl Stream {
                     .ok_or_else(|| io::Error::other("the stream's file is closed"))?;
                 State::lines(file, limit, head)?
             }
-            FileKind::WriteOnce => State::Written { head },
+            // A `Conflict` on a stream that does not exist reports an empty
+            // generation 0 (docs/spec/log.md, Appends), the head of no stream.
+            FileKind::WriteOnce => State::Written {
+                head: head.filter(|&head| head != Head::empty(0)),
+            },
         };
         Ok(())
     }
@@ -952,6 +956,71 @@ mod tests {
         fs::write(dir.path().join(relative), "more").unwrap();
         ingest(&mut upload, once(dir.path())).await;
         assert_eq!(stored(&upload), [line(0, 0, "out"), line(1, 0, "more")]);
+    }
+
+    /// Pumps and takes an answer until nothing is in flight, at most
+    /// `answers` times. Bounded by a count because the in-memory upload
+    /// answers at once: an exchange that never ends never yields to a timer.
+    async fn answer_at_most(ingestion: &mut Ingestion<'_>, answers: usize) {
+        for _ in 0..answers {
+            ingestion.pump().unwrap();
+            if ingestion.in_flight.is_empty() {
+                return;
+            }
+            answer_next(ingestion).await;
+        }
+        ingestion.pump().unwrap();
+    }
+
+    #[compio::test]
+    async fn a_write_once_stream_a_reverted_server_lost_is_its_generation_0_once_its_file_changes()
+    {
+        let dir = tempfile::TempDir::new().unwrap();
+        let relative = "s/tool-results/t.txt";
+        fs::create_dir_all(dir.path().join("s/tool-results")).unwrap();
+        fs::write(dir.path().join(relative), "out").unwrap();
+        let mut upload = MemoryUpload::new(limits());
+        for fault in [Fault::Pass, Fault::Pass, Fault::Revert(1)] {
+            upload.fault(fault);
+        }
+        let clock = Stepped::new();
+        let mut ingestion = Ingestion::new(&mut upload, &clock);
+        let once = |dir: &Path| vec![changed(dir, relative, FileKind::WriteOnce)];
+        ingestion.offer(once(dir.path()));
+        ingestion.settle().await.unwrap();
+        fs::write(dir.path().join(relative), "more").unwrap();
+        ingestion.offer(once(dir.path()));
+        answer_at_most(&mut ingestion, 3).await;
+        assert!(ingestion.in_flight.is_empty(), "the stream came to rest");
+        drop(ingestion);
+        assert_eq!(stored(&upload), [line(0, 0, "more")]);
+    }
+
+    #[compio::test]
+    async fn a_write_once_stream_whose_newest_generation_a_reverted_server_lost_goes_on_from_the_one_it_holds()
+     {
+        let dir = tempfile::TempDir::new().unwrap();
+        let relative = "s/tool-results/t.txt";
+        fs::create_dir_all(dir.path().join("s/tool-results")).unwrap();
+        fs::write(dir.path().join(relative), "out").unwrap();
+        let mut upload = MemoryUpload::new(limits());
+        for fault in [Fault::Pass, Fault::Pass, Fault::Pass, Fault::Revert(1)] {
+            upload.fault(fault);
+        }
+        let clock = Stepped::new();
+        let mut ingestion = Ingestion::new(&mut upload, &clock);
+        let once = |dir: &Path| vec![changed(dir, relative, FileKind::WriteOnce)];
+        ingestion.offer(once(dir.path()));
+        ingestion.settle().await.unwrap();
+        fs::write(dir.path().join(relative), "more").unwrap();
+        ingestion.offer(once(dir.path()));
+        ingestion.settle().await.unwrap();
+        fs::write(dir.path().join(relative), "third").unwrap();
+        ingestion.offer(once(dir.path()));
+        answer_at_most(&mut ingestion, 3).await;
+        assert!(ingestion.in_flight.is_empty(), "the stream came to rest");
+        drop(ingestion);
+        assert_eq!(stored(&upload), [line(0, 0, "out"), line(1, 0, "third")]);
     }
 
     #[compio::test]

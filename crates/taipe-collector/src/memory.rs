@@ -17,7 +17,7 @@ use crate::{Answer, Limits, Upload, UploadError, Waiting};
 pub struct MemoryUpload {
     log: MemoryLog,
     /// Every append committed, in order, with the time it was stored at, so
-    /// that a restart can lose the newest of them.
+    /// that a rollback can lose the newest of them.
     committed: Vec<(StreamId, Append, Timestamp)>,
     limits: Limits,
     /// How many times the destination restarted, which its start nonce
@@ -74,6 +74,10 @@ pub enum Fault {
     /// As [`MemoryUpload::crash`], losing as many commits as named, before
     /// the request is carried out.
     Restart(usize),
+    /// Loses the newest commits, as many as named, before the request is
+    /// carried out, as a revert of the host's memory and disk together
+    /// does: the connection and the start nonce stay.
+    Revert(usize),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -155,8 +159,8 @@ impl MemoryUpload {
     }
 
     /// Loses the newest `losing` commits, as a log rolled back to an earlier
-    /// commit holds the ones before it, and counts a restart.
-    fn restart(&mut self, losing: usize) {
+    /// commit holds the ones before it.
+    fn roll_back(&mut self, losing: usize) {
         self.committed
             .truncate(self.committed.len().saturating_sub(losing));
         self.log = MemoryLog::new(Self::TOPIC);
@@ -165,6 +169,11 @@ impl MemoryUpload {
                 .append(stream, append.clone(), &Unredacted, *at)
                 .expect("a commit is committed again in its order");
         }
+    }
+
+    /// Rolls back the newest `losing` commits and counts a restart.
+    fn restart(&mut self, losing: usize) {
+        self.roll_back(losing);
         self.restarts += 1;
     }
 
@@ -204,6 +213,7 @@ impl MemoryUpload {
                 self.connection = Connection::Ended;
                 return Ok(());
             }
+            Fault::Revert(losing) => self.roll_back(losing),
             _ => {}
         }
         let answer = match fault {
@@ -214,7 +224,7 @@ impl MemoryUpload {
             self.duplicates += 1;
         }
         match fault {
-            Fault::Pass | Fault::Busy(_) => self.answers.push_back(answer),
+            Fault::Pass | Fault::Busy(_) | Fault::Revert(_) => self.answers.push_back(answer),
             Fault::Drop => self.connection = Connection::Ended,
             Fault::Vanish => self.connection = Connection::Vanished,
             Fault::Hang => self.connection = Connection::Hung,
@@ -418,6 +428,29 @@ mod tests {
         assert!(upload.head(stream).is_err(), "the connection ended");
         upload.reconnect().await;
         assert_ne!(upload.start_nonce(), before);
+    }
+
+    #[compio::test]
+    async fn a_memory_upload_reverted_loses_its_newest_commits_and_keeps_its_connection_and_nonce()
+    {
+        let mut upload = MemoryUpload::new(limits());
+        let stream = b"claude/p/s.jsonl";
+        upload
+            .append(stream, &append(Head::empty(0), "a\n"))
+            .unwrap();
+        let Answer::Appended(Appended::Committed(kept)) = upload.answer().await.unwrap() else {
+            panic!("not committed");
+        };
+        upload.append(stream, &append(kept, "b\n")).unwrap();
+        upload.answer().await.unwrap();
+        let before = upload.start_nonce();
+        upload.fault(Fault::Revert(1));
+        upload.head(stream).unwrap();
+        assert!(
+            matches!(upload.answer().await.unwrap(), Answer::Head(Some(head)) if head == kept),
+            "the revert came before the request was carried out, and the request was answered"
+        );
+        assert_eq!(upload.start_nonce(), before);
     }
 
     #[compio::test]
