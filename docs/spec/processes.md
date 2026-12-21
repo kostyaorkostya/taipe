@@ -1062,12 +1062,15 @@ reading them and writing nothing
   the pass of the verifier before it, from that topic: it begins that
   topic again, unless two verifiers began it already, in which case it
   passes over that topic for that pass, reports it, and goes on with the
-  next. A pass that ends
-  clears both slots. So a topic is passed over once two verifiers in a row
-  began it and neither finished it, whatever ended them: a parser's
-  failure, a kill of any cause, or an exit. A server that stops ends its
-  incarnation, and the next incarnation's verifier starts with a fresh
-  page and a full pass.
+  next. When the topic named is no longer among the topics, deleted or
+  archived meanwhile, the verifier goes on with the first topic after it
+  in that order, which it begins as any other. Beginning any other topic
+  names it there, begun by one verifier, and a pass that ends clears both
+  slots. So a topic is passed over once two verifiers in a row began it
+  and neither finished it, whatever ended them: a parser's failure, a kill
+  of any cause, or an exit. A server that stops ends its incarnation, and
+  the next incarnation's verifier starts with a fresh page and a full
+  pass.
 
 ## Metrics pages
 
