@@ -208,9 +208,11 @@ Each process narrows itself with Landlock and seccomp
 - A filter cannot see the operations an io_uring ring carries, so
   `io_uring_setup` fails with `ENOSYS` in the fronts, which run compio's
   poll driver.
-- The collector and the query CLI narrow themselves the same way.
-  [collector.md](collector.md) and [search.md](search.md) state what each
-  keeps.
+- The collector and the query CLI narrow themselves the same way when
+  they run. [collector.md](collector.md) and [search.md](search.md) state
+  what each keeps. Their `keygen` commands do not narrow themselves: they
+  make no connection and read nothing from a peer
+  ([operations.md](../operations.md#a-clients-credential)).
 
 ## Channels
 

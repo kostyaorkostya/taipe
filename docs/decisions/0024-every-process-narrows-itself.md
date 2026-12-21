@@ -51,3 +51,13 @@ leaves unenforced.
 - io_uring restrictions and BPF filters (Linux 7.0):
   io_uring_register_restrictions(3) and io_uring_register_bpf_filter(3)
   in liburing
+
+## Update, 2026-12-21
+
+`taipe keygen` and `taipe-collector keygen` make a client's credential on
+its host and do not narrow themselves: they make no connection, read
+nothing from a peer, and write only the file they are given or their
+standard output and error. Narrowing guards a process against what a peer
+sends it, and keygen has no peer. The collector and the query CLI narrow
+themselves as above when they run
+([operations.md](../operations.md#a-clients-credential)).
