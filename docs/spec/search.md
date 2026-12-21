@@ -409,10 +409,10 @@ query; the server never parses query syntax, and no LLM runs on it. The
 hits are the answer, and the calling agent does the synthesis
 ([ADR 0011](../decisions/0011-stateless-query-service-with-checked-references.md)).
 Its commands, options and defaults are its `--help`
-(`crates/taipe/src/args.rs`). Its `keygen` makes a credential on the
-client host ([registry.md](registry.md#issuing-and-granting)), reads no
-configuration and sends no request; the rest of this section leaves it
-out. All its other commands are read-only, each but `topics` within one
+(`crates/taipe/src/args.rs`). The rest of this section leaves out its
+`keygen`, which makes a credential on the client host
+([operations.md](../operations.md#a-clients-credential)). All its other
+commands are read-only, each but `topics` within one
 topic, and built from the three requests:
 
 | Command | Built from |
