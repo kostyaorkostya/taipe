@@ -85,6 +85,7 @@ fn run_child_with_page(
             OwnedFd::from(std::fs::File::open(&config).unwrap()),
         ),
         ("metrics", page),
+        ("heartbeat", taipe_server::HeartbeatPage::create().unwrap()),
     ];
     handed.extend(named);
     let mut command = Command::new(BIN);

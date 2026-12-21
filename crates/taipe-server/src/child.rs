@@ -152,6 +152,7 @@ struct Child {
     process: Process,
     fds: Inherited,
     metrics: MetricsPage,
+    heartbeat: Page,
     /// The metrics server's other pages, each with the process it was made
     /// for.
     pages: Vec<(String, ReadOnlyPage)>,
@@ -163,8 +164,8 @@ struct Child {
 
 impl Child {
     /// Ties this process to the starter, reads the configuration from
-    /// `fds`, what it handed over, starts reporting and takes its metrics
-    /// page, zeroing its gauges.
+    /// `fds`, what it handed over, starts reporting, takes its metrics page,
+    /// zeroing its gauges, and maps its heartbeat page.
     fn start(process: Process, mut fds: Inherited) -> Result<Self, ChildError> {
         set_parent_process_death_signal(Some(Signal::KILL)).map_err(io::Error::from)?;
         let starter = env::var(STARTER_VAR)
@@ -190,6 +191,7 @@ impl Child {
                 .map_err(ChildError::Sqlite)?;
         }
         let metrics = MetricsPage::start(fds.take_file(fds::METRICS)?, &TABLE)?;
+        let heartbeat = Page::map(fds.take_file(fds::HEARTBEAT)?)?;
         let pages = Self::map_pages(&mut fds)?;
         let temp = TempDirs::of(config.temp(), incarnation).of_process(process);
         let landlock = process.sandbox(&config.data, &temp, sink).apply()?;
@@ -199,6 +201,7 @@ impl Child {
             process,
             fds,
             metrics,
+            heartbeat,
             pages,
             config,
             incarnation,
@@ -264,8 +267,8 @@ impl Child {
                 Ok(())
             }
             Process::Indexer => {
-                let page = Page::map(self.fds.take_file(fds::HEARTBEAT)?)?;
                 let stopped = self.watch_stop(|| {})?;
+                let page = self.heartbeat;
                 let metrics: Arc<dyn MetricsWrite + Send + Sync> = Arc::new(self.metrics);
                 crate::indexer(
                     &self.config.into_indexer(),
@@ -277,13 +280,13 @@ impl Child {
                 Ok(())
             }
             Process::Verifier => {
-                let page = Page::map(self.fds.take_file(fds::HEARTBEAT)?)?;
+                let stopped = self.watch_stop(|| {})?;
+                let page = self.heartbeat;
                 let crashed = page.suspect().and_then(|(topic, suspect)| match suspect {
                     Suspect::Entry(lsn) => Some((topic, lsn)),
                     Suspect::Training { .. } => None,
                 });
                 page.clear();
-                let stopped = self.watch_stop(|| {})?;
                 crate::verifier(
                     &self.config.into_verifier(),
                     &Watched::new(page),

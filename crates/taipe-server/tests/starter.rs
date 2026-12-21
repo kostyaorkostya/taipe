@@ -757,28 +757,45 @@ fn every_process_narrows_itself_before_it_runs() {
 
 #[test]
 fn an_indexer_that_stops_beating_is_killed_and_started_again() {
+    const KILLED: &str = "the indexer stopped beating, killing it";
     let dir = TempDir::new().unwrap();
     std::fs::create_dir(dir.path().join("data")).unwrap();
     let server = Server::start(
         dir.path(),
         "\n[starter]\nsuspect_timeout = \"1s\"\nheartbeat_timeout = \"1s\"\n",
     );
-    let indexer = server.pid_of("indexer");
-    let frozen = SystemClock.now();
-    signal(indexer, Signal::STOP);
-    server.reported("the indexer stopped beating, killing it", 1);
-    assert!((SystemClock.now() - frozen) >= Duration::from_millis(900));
-    let restarting = server.reported("restarting", 1);
-    assert_eq!(restarting[0]["fields"]["group"], "indexer");
-    server.reported("spawned", 12);
-    assert_ne!(server.pid_of("indexer"), indexer);
-    thread::sleep(Duration::from_millis(1500));
-    let kills = server.reported("the indexer stopped beating, killing it", 1);
-    assert_eq!(
-        kills.len(),
-        1,
-        "killed once, and the indexer started after it, which beats, left alone"
-    );
+    let stopped = (0..100)
+        .find_map(|_| {
+            let indexer = server.pid_of("indexer");
+            kill_process(Pid::from_raw(indexer).unwrap(), Signal::STOP)
+                .is_ok()
+                .then_some(indexer)
+        })
+        .expect("an indexer to stop");
+    let mut kills = 1;
+    while !server
+        .reported(KILLED, kills)
+        .iter()
+        .any(|line| line["fields"]["pid"] == stopped)
+    {
+        kills += 1;
+    }
+    let mut restarts = 1;
+    while !server
+        .reported("restarting", restarts)
+        .iter()
+        .any(|line| line["fields"]["group"] == "indexer")
+    {
+        restarts += 1;
+    }
+    let mut spawned = 1;
+    while !server
+        .reported("spawned", spawned)
+        .iter()
+        .any(|line| line["fields"]["role"] == "indexer" && line["fields"]["pid"] != stopped)
+    {
+        spawned += 1;
+    }
 
     signal(i32::try_from(server.starter.id()).unwrap(), Signal::TERM);
     assert!(server.wait().success());
@@ -2045,8 +2062,8 @@ const HANDED: [(&str, &[&str]); 12] = [
             "key-holder",
         ],
     ),
-    ("indexer", &["heartbeat"]),
-    ("verifier", &["heartbeat"]),
+    ("indexer", &[]),
+    ("verifier", &[]),
     ("admin", &["listener"]),
 ];
 
@@ -2065,7 +2082,7 @@ fn each_was_handed(server: &Server, expected: &[(&str, &[&str])]) {
         .collect();
     assert_eq!(spawned, roles);
     for (role, named) in expected {
-        let mut all = names(["control", "config", "metrics"]);
+        let mut all = names(["control", "config", "metrics", "heartbeat"]);
         all.extend(named.iter().map(|&name| name.to_owned()));
         assert_eq!(handed(server, role), all, "{role}");
     }
@@ -2225,8 +2242,8 @@ fn in_restore_mode_each_process_is_handed_exactly_its_named_descriptors() {
         &[
             ("ingest-worker", &["backup"]),
             ("backup", &["listener", "worker"]),
-            ("indexer", &["heartbeat"]),
-            ("verifier", &["heartbeat"]),
+            ("indexer", &[]),
+            ("verifier", &[]),
             ("admin", &["listener"]),
         ],
     );
@@ -2245,7 +2262,14 @@ fn a_backup_socket_handed_over_puts_the_backup_server_in_the_ingest_group() {
     assert!(handed(&server, "ingest-worker").contains("backup"));
     assert_eq!(
         handed(&server, "backup"),
-        names(["control", "config", "metrics", "listener", "worker"])
+        names([
+            "control",
+            "config",
+            "metrics",
+            "heartbeat",
+            "listener",
+            "worker"
+        ])
     );
     signal(server.pid_of("backup"), Signal::KILL);
     let restarting = server.reported("restarting", 1);

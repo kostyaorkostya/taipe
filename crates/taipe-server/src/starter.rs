@@ -50,7 +50,7 @@ use crate::metrics::Pages;
 use crate::pressure::Pressure;
 use crate::resources::{Limits, ResourcesError};
 use crate::temp::TempDirs;
-use crate::watchdog::{Page, Supervisor};
+use crate::watchdog::Watch;
 use crate::{ConfigError, Process, Role, ServerConfig};
 
 const INGEST: &str = "ingest";
@@ -314,11 +314,8 @@ struct Starter {
     /// While stopping, the time past which the processes left are killed,
     /// until they are.
     stop_deadline: Option<Instant>,
-    /// The indexer's watchdog, which outlives each indexer.
-    watchdog: Supervisor,
-    /// Outlives each verifier, so that the next passes over the entry one
-    /// failed on.
-    progress: (OwnedFd, Page),
+    /// Every process's heartbeat page, which outlives each start of it.
+    watch: Watch,
     pages: Pages,
     cgroups: Option<Cgroups>,
     pressure: Option<Pressure>,
@@ -424,6 +421,7 @@ impl Starter {
             mode,
         };
         let pages = Pages::create(shared.processes())?;
+        let watch = Watch::new(shared.processes(), clock.now())?;
         let groups = std::array::from_fn(|at| {
             let kind = Kind::VARIANTS[at];
             let runs = shared.processes().any(|process| Kind::of(process) == kind);
@@ -435,12 +433,7 @@ impl Starter {
             groups,
             stopping: false,
             stop_deadline: None,
-            watchdog: Supervisor::new(clock.now())?,
-            progress: {
-                let fd = Page::create()?;
-                let page = Page::map(&fd)?;
-                (fd, page)
-            },
+            watch,
             pages,
             cgroups,
             pressure,
@@ -646,7 +639,7 @@ impl Starter {
             .iter()
             .any(|lasting| lasting.fault == Fault::Squeeze);
         if squeezing && process == Process::Indexer {
-            self.watchdog.injected();
+            self.watch.indexer().injected();
         }
         let group = self.group_of(process);
         group.injected |= squeezing;
@@ -774,24 +767,7 @@ impl Starter {
             warn!("killing the processes still running past the stop timeout");
             self.kill_all();
         }
-        if self
-            .heartbeat_deadline(self.clock.now())
-            .is_some_and(|deadline| self.clock.now() >= deadline)
-        {
-            let suspect = self.watchdog.suspect();
-            let (lsn, trained) = match suspect {
-                Some((_, Suspect::Entry(lsn))) => (Some(lsn.0), None),
-                Some((_, Suspect::Training { trained })) => (None, Some(trained)),
-                None => (None, None),
-            };
-            warn!(
-                topic = ?suspect.map(|(topic, _)| topic),
-                lsn,
-                trained,
-                "the indexer stopped beating, killing it"
-            );
-            self.group_of(Process::Indexer).kill_rest();
-        }
+        self.kill_stalled(self.clock.now());
         let now = self.clock.now();
         self.end_faults(|lasting| lasting.until <= now);
         self.inject_due(self.clock.now());
@@ -868,7 +844,7 @@ impl Starter {
         }
         self.pages.injected(process, fault);
         if process == Process::Indexer {
-            self.watchdog.injected();
+            self.watch.indexer().injected();
         }
         let group = self.group_of(process);
         group.injected = true;
@@ -945,19 +921,65 @@ impl Starter {
         }
     }
 
-    /// Returns when the indexer counts as hung unless it beats again, while
-    /// one runs and is not being killed, noting the beats it made since the
-    /// last look.
-    fn heartbeat_deadline(&mut self, now: Instant) -> Option<Instant> {
-        let watched = self
-            .group_of(Process::Indexer)
-            .members
+    /// Returns the member of `groups` that runs `process` and that the
+    /// starter is not killing, if any.
+    fn watched(groups: &[Group], process: Process) -> Option<&Member> {
+        groups
             .iter()
-            .any(|member| member.status.is_none() && !member.killed);
-        if !watched {
-            return None;
+            .flat_map(|group| &group.members)
+            .find(|member| member.role == process && member.status.is_none() && !member.killed)
+    }
+
+    /// Returns when the first process that runs and is not being killed
+    /// counts as hung unless it beats again, noting the beats each made
+    /// since the last look.
+    fn heartbeat_deadline(&mut self, now: Instant) -> Option<Instant> {
+        let groups = &self.groups;
+        self.watch.deadline(
+            now,
+            &|process| Self::watched(groups, process).is_some(),
+            &self.shared.config.starter,
+        )
+    }
+
+    /// Kills each process that runs, is not being killed and counts as hung
+    /// at `now`. Its exit is then reaped as any exit.
+    fn kill_stalled(&mut self, now: Instant) {
+        let groups = &self.groups;
+        let stalled = self.watch.stalled(
+            now,
+            &|process| Self::watched(groups, process).is_some(),
+            &self.shared.config.starter,
+        );
+        for process in stalled {
+            let Some(member) = self
+                .groups
+                .iter_mut()
+                .flat_map(|group| &mut group.members)
+                .find(|member| member.role == process && member.status.is_none() && !member.killed)
+            else {
+                continue;
+            };
+            let (role, pid) = (process.name(), member.child.id());
+            if process == Process::Indexer {
+                let suspect = self.watch.indexer().suspect();
+                let (lsn, trained) = match suspect {
+                    Some((_, Suspect::Entry(lsn))) => (Some(lsn.0), None),
+                    Some((_, Suspect::Training { trained })) => (None, Some(trained)),
+                    None => (None, None),
+                };
+                warn!(
+                    pid,
+                    topic = ?suspect.map(|(topic, _)| topic),
+                    lsn,
+                    trained,
+                    "the indexer stopped beating, killing it"
+                );
+            } else {
+                warn!(role, pid, "the process stopped beating, killing it");
+            }
+            member.kill();
         }
-        Some(self.watchdog.deadline(now, &self.shared.config.starter))
     }
 
     /// Records the exit of member `m` of group `g`, if it exited, and when
@@ -969,8 +991,11 @@ impl Starter {
             return Ok(());
         };
         member.status = Some(status);
-        if member.role == Process::Verifier && status.signal() == Some(Signal::KILL.as_raw()) {
-            self.progress.1.clear();
+        if member.role == Process::Verifier
+            && status.signal() == Some(Signal::KILL.as_raw())
+            && let Some(page) = self.watch.page(Process::Verifier)
+        {
+            page.clear();
         }
         let role = member.role.name();
         let pid = member.child.id();
@@ -1005,9 +1030,9 @@ impl Starter {
         }
         if self.groups[g].kind == Kind::Indexer {
             if status.success() {
-                self.watchdog.exited();
+                self.watch.indexer().exited();
             } else {
-                let failed = self.watchdog.failed();
+                let failed = self.watch.indexer().failed();
                 match failed.suspect {
                     _ if injected => {}
                     Some((topic, Suspect::Entry(lsn))) => {
@@ -1061,11 +1086,11 @@ impl Starter {
             self.end_faults(|lasting| Kind::of(lasting.process) == kind);
             match self.start(kind) {
                 Ok(members) => {
+                    for member in &members {
+                        self.watch.started(member.role, now);
+                    }
                     self.groups[g].members = members;
                     self.groups[g].injected = false;
-                    if self.groups[g].kind == Kind::Indexer {
-                        self.watchdog.started(now);
-                    }
                 }
                 Err(error) => {
                     let group = &mut self.groups[g];
@@ -1084,16 +1109,8 @@ impl Starter {
             match kind {
                 Kind::Ingest => self.start_ingest(&mut members)?,
                 Kind::Query => self.start_query(&mut members)?,
-                Kind::Indexer => {
-                    let page = self.watchdog.hand_over();
-                    members.push(self.spawn(Process::Indexer, &[(fds::HEARTBEAT, page)])?);
-                }
-                Kind::Verifier => {
-                    members.push(self.spawn(
-                        Process::Verifier,
-                        &[(fds::HEARTBEAT, self.progress.0.as_fd())],
-                    )?);
-                }
+                Kind::Indexer => members.push(self.spawn(Process::Indexer, &[])?),
+                Kind::Verifier => members.push(self.spawn(Process::Verifier, &[])?),
                 Kind::Admin => {
                     if let Some((admin, _)) = &shared.admin {
                         members
@@ -1272,6 +1289,11 @@ impl Starter {
             (fds::CONFIG, self.shared.config_fd.as_fd()),
             (fds::METRICS, self.pages.of(role)),
         ];
+        all.extend(
+            self.watch
+                .hand_over(role)
+                .map(|page| (fds::HEARTBEAT, page)),
+        );
         all.extend_from_slice(named);
         let listed = all
             .iter()

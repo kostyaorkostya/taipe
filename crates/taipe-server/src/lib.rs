@@ -65,6 +65,7 @@ pub use role::{Process, Role};
 pub use scrapes::{Served, serve_metrics};
 pub use status::StatusArgs;
 pub use taipe_log::{LogConfig, LogError, LogFormat, LogLevel};
+pub use watchdog::Page as HeartbeatPage;
 
 /// How a process that writes databases checkpoints them.
 #[derive(Debug, Deserialize)]

@@ -296,7 +296,7 @@ fn the_metrics_server_is_handed_the_socket_and_every_other_page_read_only() {
         .split(',')
         .map(|named| named.split_once(':').unwrap().0)
         .collect();
-    let mut expected: BTreeSet<String> = ["control", "config", "metrics", "listener"]
+    let mut expected: BTreeSet<String> = ["control", "config", "metrics", "heartbeat", "listener"]
         .into_iter()
         .map(str::to_owned)
         .collect();

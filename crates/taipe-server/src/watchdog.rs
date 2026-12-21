@@ -1,11 +1,12 @@
-//! The indexer's watchdog: a page of memory the starter keeps and the indexer
-//! beats, and the starter's account of the entries and trainings that crashed
-//! it.
+//! The watchdog: a heartbeat page per process, which the starter keeps and
+//! times and the process beats, and the starter's account of the entries
+//! and trainings that crashed the indexer.
 
 use std::collections::HashMap;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 use taipe_core::clock::Instant;
 
 use taipe_core::index::Skips;
@@ -14,13 +15,16 @@ use taipe_roles::indexer::{Suspect, Watchdog};
 use taipe_sys::SharedTable;
 
 use crate::config::StarterSection;
+use crate::role::Process;
 
 /// Slots of the page, each an `AtomicU64`: a count of beats shifted left by
-/// one, its low bit set while the last beat named a suspect, which suspect,
-/// then the skips. The starter reads the count and the bit in one load, so
-/// that it times the beat it counted.
+/// one, its low bit set while the last beat named a suspect, whether the
+/// process serves, which suspect, the skips, then the topic the verifier's
+/// pass is in and how many verifiers began it. The starter reads the count
+/// and the bit in one load, so that it times the beat it counted.
 const BEATS: usize = 0;
-const NAMED: usize = 1;
+const SERVING: usize = 1;
+const NAMED: usize = 2;
 const SKIP_COUNT: usize = NAMED + SLOT;
 const SKIPS: usize = SKIP_COUNT + 1;
 /// Slots of one suspect: its topic, its kind, then its LSN or trainable
@@ -33,7 +37,9 @@ const TRAINING: u64 = 1;
 const CLEARED: u64 = 2;
 /// Skips the page holds; past them the oldest is left out.
 pub const MAX_SKIPS: usize = 64;
-const LEN: usize = SKIPS + MAX_SKIPS * SLOT;
+const PLACE: usize = SKIPS + MAX_SKIPS * SLOT;
+const TRIES: usize = PLACE + KIND;
+const LEN: usize = TRIES + 1;
 
 /// One skip slot of the page.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -44,11 +50,11 @@ enum Held {
     Cleared(TopicId, u64),
 }
 
-/// The heartbeat page, as the starter or the indexer maps it.
+/// A process's heartbeat page, as the starter or the process maps it.
 pub struct Page(SharedTable);
 
 impl Page {
-    /// Returns a new page, as a memfd to hand to the indexer and map.
+    /// Returns a new page, as a memfd to hand to a process and map.
     ///
     /// # Errors
     ///
@@ -78,11 +84,18 @@ impl Page {
         });
     }
 
-    /// Returns how many beats the indexer counted, and whether the last of
+    /// Returns how many beats the process counted, and whether the last of
     /// them named a suspect.
     pub fn beats(&self) -> (u64, bool) {
         let word = self.0[BEATS].load(Ordering::Acquire);
         (word >> 1, word & 1 == 1)
+    }
+
+    /// Readies the page for the next start of its process: no beats and
+    /// not serving, keeping what the last beat named and every other slot.
+    fn reset(&self) {
+        self.0[BEATS].fetch_and(1, Ordering::Relaxed);
+        self.0[SERVING].store(0, Ordering::Relaxed);
     }
 
     /// Returns what the indexer last said it was about to do, if its last
@@ -269,13 +282,67 @@ impl Failures {
     }
 }
 
-/// The starter's side: the page every indexer it starts beats, when it
-/// last saw the beats move, and what crashed the indexer.
-pub struct Supervisor {
+/// The starter's side of one process's page: the memfd it hands to every
+/// start of the process, and when it last saw the beats move.
+pub struct Timed {
     fd: OwnedFd,
     page: Page,
     /// The beats when the starter last saw them change, and when.
     seen: (u64, Instant),
+}
+
+impl Timed {
+    /// # Errors
+    ///
+    /// Returns the error of creating or mapping the page.
+    pub fn new(now: Instant) -> io::Result<Self> {
+        let fd = Page::create()?;
+        let page = Page::map(&fd)?;
+        Ok(Self {
+            fd,
+            page,
+            seen: (0, now),
+        })
+    }
+
+    pub fn page(&self) -> &Page {
+        &self.page
+    }
+
+    /// Readies the page for the next start of the process, with no beats
+    /// and not serving, and returns it to hand over.
+    pub fn hand_over(&self) -> BorrowedFd<'_> {
+        self.page.reset();
+        self.fd.as_fd()
+    }
+
+    /// Counts the process started at `now` silent from then.
+    pub fn started(&mut self, now: Instant) {
+        self.seen = (self.page.beats().0, now);
+    }
+
+    /// Notes the beats made by `now`, and returns whether the last of them
+    /// named a suspect.
+    fn look(&mut self, now: Instant) -> bool {
+        let (beats, named) = self.page.beats();
+        if beats != self.seen.0 {
+            self.seen = (beats, now);
+        }
+        named
+    }
+
+    /// Returns when the process counts as hung unless it beats again,
+    /// `timeout` after the starter last saw its beats move, noting the beats
+    /// it made by `now`. `None` past the last time there is.
+    pub fn deadline(&mut self, now: Instant, timeout: Duration) -> Option<Instant> {
+        self.look(now);
+        self.seen.1.checked_add(timeout)
+    }
+}
+
+/// The starter's side of the indexer: its page, and what crashed it.
+pub struct Supervisor {
+    timed: Timed,
     failures: Failures,
     injected: bool,
 }
@@ -294,12 +361,8 @@ impl Supervisor {
     ///
     /// Returns the error of creating or mapping the page.
     pub fn new(now: Instant) -> io::Result<Self> {
-        let fd = Page::create()?;
-        let page = Page::map(&fd)?;
         Ok(Self {
-            fd,
-            page,
-            seen: (0, now),
+            timed: Timed::new(now)?,
             failures: Failures::default(),
             injected: false,
         })
@@ -308,14 +371,14 @@ impl Supervisor {
     /// Readies the page for the next indexer, naming nothing and the skips
     /// so far, and returns it to hand over.
     pub fn hand_over(&self) -> BorrowedFd<'_> {
-        self.page.clear();
-        self.page.set_skips(self.failures.skips());
-        self.fd.as_fd()
+        self.timed.page.clear();
+        self.timed.page.set_skips(self.failures.skips());
+        self.timed.hand_over()
     }
 
     /// Counts the indexer started at `now` silent from then.
     pub fn started(&mut self, now: Instant) {
-        self.seen = (self.page.beats().0, now);
+        self.timed.started(now);
         self.injected = false;
     }
 
@@ -330,30 +393,26 @@ impl Supervisor {
     /// the beats it made by `now`: `starter.suspect_timeout` after its last
     /// beat if that named a suspect, else `starter.heartbeat_timeout`, as
     /// recovering an index or applying a batch can take far longer than any
-    /// one entry or training.
-    pub fn deadline(&mut self, now: Instant, starter: &StarterSection) -> Instant {
-        let (beats, named) = self.page.beats();
-        if beats != self.seen.0 {
-            self.seen = (beats, now);
-        }
-        let timeout = if named {
+    /// one entry or training. `None` past the last time there is.
+    pub fn deadline(&mut self, now: Instant, starter: &StarterSection) -> Option<Instant> {
+        let timeout = if self.timed.look(now) {
             starter.suspect_timeout
         } else {
             starter.heartbeat_timeout
         };
-        self.seen.1 + timeout
+        self.timed.seen.1.checked_add(timeout)
     }
 
     /// Returns what the indexer's last beat named, if anything.
     pub fn suspect(&self) -> Option<(TopicId, Suspect)> {
-        self.page.suspect()
+        self.timed.page.suspect()
     }
 
     /// Records that the indexer failed, then that it exited. A skip made at
     /// this failure that the indexer had cleared is dropped with the cleared
     /// one, and is not returned as made.
     pub fn failed(&mut self) -> Failed {
-        let suspect = self.page.suspect();
+        let suspect = self.timed.page.suspect();
         let made = if self.injected {
             None
         } else {
@@ -368,6 +427,7 @@ impl Supervisor {
     /// having recorded them in their topics' indexes.
     pub fn exited(&mut self) {
         let cleared: Vec<(TopicId, u64)> = self
+            .timed
             .page
             .held()
             .into_iter()
@@ -377,6 +437,122 @@ impl Supervisor {
             })
             .collect();
         self.failures.drop_cleared(&cleared);
+    }
+}
+
+/// The starter's watch over every process's page: the indexer's
+/// [`Supervisor`], and a [`Timed`] for each other process the incarnation
+/// runs.
+pub struct Watch {
+    indexer: Supervisor,
+    timed: Vec<(Process, Timed)>,
+}
+
+impl Watch {
+    /// Makes a page for the indexer and for each of `processes` but it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of creating or mapping a page.
+    pub fn new(processes: impl Iterator<Item = Process>, now: Instant) -> io::Result<Self> {
+        Ok(Self {
+            indexer: Supervisor::new(now)?,
+            timed: processes
+                .filter(|&process| process != Process::Indexer)
+                .map(|process| Ok((process, Timed::new(now)?)))
+                .collect::<io::Result<_>>()?,
+        })
+    }
+
+    pub fn indexer(&mut self) -> &mut Supervisor {
+        &mut self.indexer
+    }
+
+    fn timed(&self, process: Process) -> Option<&Timed> {
+        self.timed
+            .iter()
+            .find_map(|(of, timed)| (*of == process).then_some(timed))
+    }
+
+    /// Returns the page of `process`, unless the incarnation does not run
+    /// it.
+    pub fn page(&self, process: Process) -> Option<&Page> {
+        match process {
+            Process::Indexer => Some(&self.indexer.timed.page),
+            _ => self.timed(process).map(Timed::page),
+        }
+    }
+
+    /// Readies the page of `process` for its next start and returns it to
+    /// hand over, unless the incarnation does not run it.
+    pub fn hand_over(&self, process: Process) -> Option<BorrowedFd<'_>> {
+        match process {
+            Process::Indexer => Some(self.indexer.hand_over()),
+            _ => self.timed(process).map(Timed::hand_over),
+        }
+    }
+
+    /// Counts `process`, started at `now`, silent from then.
+    pub fn started(&mut self, process: Process, now: Instant) {
+        if process == Process::Indexer {
+            self.indexer.started(now);
+        } else if let Some((_, timed)) = self.timed.iter_mut().find(|(of, _)| *of == process) {
+            timed.started(now);
+        }
+    }
+
+    /// Returns each process `watched` holds, with when it counts as hung
+    /// unless it beats again, noting the beats each made by `now`.
+    fn deadlines(
+        &mut self,
+        now: Instant,
+        watched: &dyn Fn(Process) -> bool,
+        starter: &StarterSection,
+    ) -> Vec<(Process, Option<Instant>)> {
+        let mut deadlines = Vec::new();
+        if watched(Process::Indexer) {
+            deadlines.push((Process::Indexer, self.indexer.deadline(now, starter)));
+        }
+        for (process, timed) in &mut self.timed {
+            if Self::beats(*process) && watched(*process) {
+                deadlines.push((*process, timed.deadline(now, starter.heartbeat_timeout)));
+            }
+        }
+        deadlines
+    }
+
+    /// Returns the earliest time a process `watched` holds counts as hung
+    /// unless it beats again, noting the beats each made by `now`. `watched`
+    /// holds the processes that run and that the starter is not killing.
+    pub fn deadline(
+        &mut self,
+        now: Instant,
+        watched: &dyn Fn(Process) -> bool,
+        starter: &StarterSection,
+    ) -> Option<Instant> {
+        self.deadlines(now, watched, starter)
+            .into_iter()
+            .filter_map(|(_, deadline)| deadline)
+            .min()
+    }
+
+    /// Returns the processes `watched` holds that count as hung at `now`.
+    pub fn stalled(
+        &mut self,
+        now: Instant,
+        watched: &dyn Fn(Process) -> bool,
+        starter: &StarterSection,
+    ) -> Vec<Process> {
+        self.deadlines(now, watched, starter)
+            .into_iter()
+            .filter(|(_, deadline)| deadline.is_some_and(|deadline| deadline <= now))
+            .map(|(process, _)| process)
+            .collect()
+    }
+
+    /// Returns whether `process` beats its page, and so is timed.
+    fn beats(process: Process) -> bool {
+        matches!(process, Process::Indexer)
     }
 }
 
@@ -514,23 +690,23 @@ mod tests {
         supervisor.started(start);
         assert_eq!(
             supervisor.deadline(start + parsing, &timeouts(parsing, otherwise)),
-            start + otherwise
+            Some(start + otherwise)
         );
         indexer.beat(Some((A, Suspect::Entry(Lsn(1)))));
         let later = start + parsing;
         assert_eq!(
             supervisor.deadline(later, &timeouts(parsing, otherwise)),
-            later + parsing
+            Some(later + parsing)
         );
         assert_eq!(
             supervisor.deadline(later + parsing, &timeouts(parsing, otherwise)),
-            later + parsing
+            Some(later + parsing)
         );
         indexer.beat(None);
         let applying = later + parsing / 2;
         assert_eq!(
             supervisor.deadline(applying, &timeouts(parsing, otherwise)),
-            applying + otherwise
+            Some(applying + otherwise)
         );
     }
 
@@ -551,11 +727,11 @@ mod tests {
             for n in 0..2_000_000 {
                 let now = start + Duration::from_nanos(n);
                 let deadline = supervisor.deadline(now, &timeouts(parsing, otherwise));
-                let named = supervisor.seen.0 % 2 == 1;
+                let named = supervisor.timed.seen.0 % 2 == 1;
                 let timeout = if named { parsing } else { otherwise };
-                if deadline != supervisor.seen.1 + timeout {
+                if deadline != Some(supervisor.timed.seen.1 + timeout) {
                     stop.store(true, Ordering::Relaxed);
-                    panic!("beat {} given the other timeout", supervisor.seen.0);
+                    panic!("beat {} given the other timeout", supervisor.timed.seen.0);
                 }
             }
             stop.store(true, Ordering::Relaxed);
@@ -683,7 +859,7 @@ mod tests {
         indexer.beat(Some(training(A, 9)));
         assert_eq!(
             supervisor.deadline(start, &timeouts(suspect, otherwise)),
-            start + suspect
+            Some(start + suspect)
         );
         assert_eq!(supervisor.failed().suspect, Some(training(A, 9)));
     }
@@ -869,5 +1045,88 @@ mod tests {
             life(&mut supervisor, &mut topics),
             "with no skip on the page"
         );
+    }
+
+    const AT: Instant = Instant::from_nanos(1_000_000_000_000);
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn a_process_is_hung_its_timeout_after_its_start_or_its_last_beat_seen() {
+        let mut timed = Timed::new(AT).unwrap();
+        let process = Page::map(timed.hand_over()).unwrap();
+        timed.started(AT);
+        assert_eq!(timed.deadline(AT + MINUTE / 2, MINUTE), Some(AT + MINUTE));
+        process.beat(None);
+        let seen = AT + MINUTE / 2;
+        assert_eq!(timed.deadline(seen, MINUTE), Some(seen + MINUTE));
+        assert_eq!(timed.deadline(seen + MINUTE, MINUTE), Some(seen + MINUTE));
+    }
+
+    #[test]
+    fn a_deadline_past_the_last_time_there_is_is_none() {
+        let end = Instant::from_nanos(u64::MAX - 1);
+        let mut timed = Timed::new(end).unwrap();
+        timed.started(end);
+        assert_eq!(timed.deadline(end, MINUTE), None);
+        let mut supervisor = Supervisor::new(end).unwrap();
+        supervisor.started(end);
+        assert_eq!(supervisor.deadline(end, &timeouts(MINUTE, MINUTE)), None);
+    }
+
+    #[test]
+    fn a_hand_over_zeroes_the_beats_and_keeps_what_the_last_beat_named() {
+        let timed = Timed::new(AT).unwrap();
+        let process = Page::map(timed.hand_over()).unwrap();
+        process.beat(None);
+        process.beat(Some((A, Suspect::Entry(Lsn(7)))));
+        let _ = timed.hand_over();
+        assert_eq!(process.beats(), (0, true));
+        assert_eq!(process.suspect(), Some((A, Suspect::Entry(Lsn(7)))));
+    }
+
+    #[test]
+    fn a_hand_over_of_the_indexers_page_also_forgets_what_its_last_beat_named() {
+        let supervisor = Supervisor::new(AT).unwrap();
+        let indexer = Page::map(supervisor.hand_over()).unwrap();
+        indexer.beat(Some((A, Suspect::Entry(Lsn(7)))));
+        let _ = supervisor.hand_over();
+        assert_eq!(indexer.beats(), (0, false));
+    }
+
+    fn watch() -> Watch {
+        Watch::new(
+            <Process as strum::VariantArray>::VARIANTS.iter().copied(),
+            AT,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn the_watch_finds_the_indexer_hung_at_its_timeout_and_not_before() {
+        let mut watch = watch();
+        let indexer = Page::map(watch.hand_over(Process::Indexer).unwrap()).unwrap();
+        watch.started(Process::Indexer, AT);
+        let starter = timeouts(MINUTE / 2, MINUTE);
+        let all = |_: Process| true;
+        assert_eq!(watch.deadline(AT, &all, &starter), Some(AT + MINUTE));
+        assert_eq!(watch.stalled(AT + MINUTE / 2, &all, &starter), []);
+        indexer.beat(Some((A, Suspect::Entry(Lsn(1)))));
+        let seen = AT + MINUTE / 2;
+        assert_eq!(watch.stalled(seen, &all, &starter), []);
+        assert_eq!(
+            watch.deadline(seen, &all, &starter),
+            Some(seen + MINUTE / 2)
+        );
+        assert_eq!(
+            watch.stalled(seen + MINUTE / 2 - Duration::from_nanos(1), &all, &starter),
+            []
+        );
+        assert_eq!(
+            watch.stalled(seen + MINUTE / 2, &all, &starter),
+            [Process::Indexer]
+        );
+        let killing = |process: Process| process != Process::Indexer;
+        assert_eq!(watch.stalled(seen + MINUTE, &killing, &starter), []);
+        assert_eq!(watch.deadline(seen + MINUTE, &killing, &starter), None);
     }
 }
