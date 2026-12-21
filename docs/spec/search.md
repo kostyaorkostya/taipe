@@ -428,10 +428,14 @@ What it promises beyond the help text:
   `topic`, and sends it in its request. With neither, its request names
   no topic, and the server runs it on the identity's only allowed topic
   ([wire.md](wire.md#query)). Every command it prints for the agent to
-  run, outside its `--help`, names the topic its request named, if any,
-  but for a `topics` command, which names none. `topics` takes no
-  `--topic`, and a command line that gives one with it is refused; it
-  does not read the configuration's `topic`.
+  run, outside its `--help`, names the topic its request named, or, in
+  the refusal of a command line, which it prints before reading any
+  file, the topic `--topic` gave; a `topics` command names none. A
+  printed command that names no topic runs, when the agent runs it, on
+  the identity's only allowed topic at that time, which need not be the
+  one the command that printed it ran on. `topics` takes no `--topic`,
+  and a command line that gives one with it is refused; it does not read
+  the configuration's `topic`.
 - Terms are written as for `grep`: positional arguments, `-e TERM` for one
   that starts with a dash, and everything after `--`. A term is never
   interpreted, so `error: ENOENT`, `/etc/hosts` and a lowercase `and` are
@@ -475,9 +479,8 @@ What it promises beyond the help text:
 - Every command the CLI prints is complete, and runs as printed where a
   shell finds the program by its name: the file name of the program the
   agent ran, its `--config` if given, `--topic` and the topic id in lower
-  case hex when its request named a topic, which a `topics` command
-  never does, then the command's words, each quoted for a
-  POSIX shell. A word holding a control or reordering character is
+  case hex when it names a topic (above), then the command's words, each
+  quoted for a POSIX shell. A word holding a control or reordering character is
   written as `$'…'` with that character's bytes as `\xHH`
   (`crates/taipe/src/shell.rs`), so a printed command is one line.
 - Output is human-readable or JSON. Human-readable output escapes control
