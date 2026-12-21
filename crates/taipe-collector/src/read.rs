@@ -85,6 +85,13 @@ impl LineReader {
         self.offset
     }
 
+    /// The offset past every line read from the file, the one carried for
+    /// the next batch included.
+    #[must_use]
+    pub fn read_to(&self) -> u64 {
+        self.offset + self.carried.as_ref().map_or(0, |(_, len)| *len)
+    }
+
     /// Reads the complete lines after the offset, as many as one append
     /// carries, and moves past them. A line with a NUL byte stops the read
     /// before it unless `nul` admits it.

@@ -118,7 +118,8 @@ impl<'a> Ingestion<'a> {
                     );
                 }
                 Some(stream) => {
-                    let rewritten = !changed.id.grew_from(&stream.id);
+                    let rewritten = !changed.id.grew_from(&stream.id)
+                        || stream.state.read_past(changed.id.size);
                     if rewritten
                         && stream.kind == FileKind::Lines
                         && !matches!(stream.state, State::Corrupt)
@@ -571,6 +572,10 @@ impl State {
         })
     }
 
+    fn read_past(&self, size: u64) -> bool {
+        matches!(self, Self::Lines { reader, .. } if reader.read_to() > size)
+    }
+
     fn holds(file: &File, limit: LineLimit, head: Head) -> io::Result<bool> {
         if file.metadata()?.len() < head.end {
             return Ok(false);
@@ -804,6 +809,97 @@ mod tests {
                 line(1, 0, "x\n"),
                 line(1, 1, "b\n"),
             ]
+        );
+    }
+
+    #[compio::test]
+    async fn a_transcript_cut_below_what_was_read_then_grown_past_it_is_the_next_generation() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("s.jsonl");
+        fs::write(&path, "a\n").unwrap();
+        let offered = lines(dir.path(), "s.jsonl");
+        append(&path, "b\n");
+        let mut upload = MemoryUpload::new(limits());
+        let clock = Stepped::new();
+        let mut ingestion = Ingestion::new(&mut upload, &clock);
+        ingestion.offer(offered);
+        ingestion.settle().await.unwrap();
+        fs::write(&path, "xy\n").unwrap();
+        ingestion.offer(lines(dir.path(), "s.jsonl"));
+        ingestion.settle().await.unwrap();
+        append(&path, "zz\n");
+        ingestion.offer(lines(dir.path(), "s.jsonl"));
+        ingestion.settle().await.unwrap();
+        drop(ingestion);
+        assert_eq!(
+            stored(&upload),
+            [
+                line(0, 0, "a\n"),
+                line(0, 1, "b\n"),
+                line(1, 0, "xy\n"),
+                line(1, 1, "zz\n"),
+            ]
+        );
+    }
+
+    #[compio::test]
+    async fn a_transcript_cut_inside_the_line_carried_past_a_full_batch_is_the_next_generation() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let [a, b, c, d] =
+            ['a', 'b', 'c', 'd'].map(|byte| format!("{}\n", byte.to_string().repeat(1799)));
+        fs::write(&path, format!("{a}{b}")).unwrap();
+        let offered = lines(dir.path(), "s.jsonl");
+        append(&path, &c);
+        let mut upload = MemoryUpload::new(Limits::new(MIN_LINE_CEILING, 4).unwrap());
+        let clock = Stepped::new();
+        let mut ingestion = Ingestion::new(&mut upload, &clock);
+        ingestion.offer(offered);
+        ingestion.pump().unwrap();
+        answer_next(&mut ingestion).await;
+        ingestion.pump().unwrap();
+        fs::write(&path, format!("{d}{b}zz\n")).unwrap();
+        ingestion.offer(lines(dir.path(), "s.jsonl"));
+        ingestion.settle().await.unwrap();
+        append(&path, &c);
+        ingestion.offer(lines(dir.path(), "s.jsonl"));
+        ingestion.settle().await.unwrap();
+        drop(ingestion);
+        assert_eq!(
+            stored(&upload),
+            [
+                line(0, 0, &a),
+                line(0, 1, &b),
+                line(1, 0, &d),
+                line(1, 1, &b),
+                line(1, 2, "zz\n"),
+                line(1, 3, &c),
+            ]
+        );
+    }
+
+    #[compio::test]
+    async fn a_transcript_offered_as_long_as_what_was_read_is_not_verified_again() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("s.jsonl");
+        fs::write(&path, "a\n").unwrap();
+        let offered = lines(dir.path(), "s.jsonl");
+        append(&path, "b\n");
+        let mut upload = MemoryUpload::new(limits());
+        let clock = Stepped::new();
+        let mut ingestion = Ingestion::new(&mut upload, &clock);
+        ingestion.offer(offered);
+        ingestion.settle().await.unwrap();
+        ingestion.offer(lines(dir.path(), "s.jsonl"));
+        ingestion.settle().await.unwrap();
+        append(&path, "c\n");
+        ingestion.offer(lines(dir.path(), "s.jsonl"));
+        ingestion.settle().await.unwrap();
+        drop(ingestion);
+        assert_eq!(upload.heads, 1);
+        assert_eq!(
+            stored(&upload),
+            [line(0, 0, "a\n"), line(0, 1, "b\n"), line(0, 2, "c\n")]
         );
     }
 
