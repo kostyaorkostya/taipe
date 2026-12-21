@@ -484,8 +484,24 @@ trait Ask {
     /// list.
     fn listing(&self) -> Option<&Listing>;
 
+    /// Returns the topic the request names: `None` for a search or a show of
+    /// the identity's only allowed topic, and for a list.
+    fn topic(&self) -> Option<TopicId>;
+
     /// Says what to do once the request is denied.
-    fn denied(&self) -> &'static str;
+    fn denied(&self) -> &'static str {
+        match self.topic() {
+            Some(_) => {
+                "denied: this identity is revoked, or may not do this on the topic --topic names; \
+                 check --topic, or report it to the operator"
+            }
+            None => {
+                "denied: this identity is revoked, is allowed no live topic or several, or may \
+                 not do this on its only one; pass --topic, or set topic in the configuration, \
+                 or report it to the operator"
+            }
+        }
+    }
 
     /// Says what to do once the request stayed unavailable.
     fn unavailable(&self) -> &'static str {
@@ -496,22 +512,6 @@ trait Ask {
     /// Says what to do once the request ran past its budget: not for a page
     /// past the first, which its listing says.
     fn late(&self) -> String;
-}
-
-/// Says what to do once a search or a show of `topic`, or of the
-/// identity's only allowed topic if `None`, is denied.
-fn denied_on(topic: Option<TopicId>) -> &'static str {
-    match topic {
-        Some(_) => {
-            "denied: this identity is revoked, or may not do this on the topic --topic names; \
-             check --topic, or report it to the operator"
-        }
-        None => {
-            "denied: this identity is revoked, is allowed no live topic or several, or may not do \
-             this on its only one; pass --topic, or set topic in the configuration, or report \
-             it to the operator"
-        }
-    }
 }
 
 /// A search of `topic`, or of the identity's only allowed topic if `None`,
@@ -573,8 +573,8 @@ impl Ask for Searching<'_> {
         self.listing.first_page_past_budget()
     }
 
-    fn denied(&self) -> &'static str {
-        denied_on(self.topic)
+    fn topic(&self) -> Option<TopicId> {
+        self.topic
     }
 }
 
@@ -616,8 +616,8 @@ impl Ask for Showing<'_> {
         "the server did not show the entry in time; try again".to_owned()
     }
 
-    fn denied(&self) -> &'static str {
-        denied_on(self.topic)
+    fn topic(&self) -> Option<TopicId> {
+        self.topic
     }
 }
 
@@ -651,6 +651,10 @@ impl Ask for AskingList<'_> {
     }
 
     fn listing(&self) -> Option<&Listing> {
+        None
+    }
+
+    fn topic(&self) -> Option<TopicId> {
         None
     }
 
