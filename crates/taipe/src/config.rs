@@ -5,17 +5,19 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
-use taipe_client::ServerAddress;
+use taipe_client::{Credential, CredentialError, CredentialSetting, ServerAddress};
+use zeroize::Zeroizing;
 
 use crate::token::HexTopicId;
 
-#[derive(Debug, PartialEq, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     /// The query listener, as `host:port` or a forwarder's Unix socket.
     pub server: ServerAddress,
-    /// The credential `taipe-server admin identity issue` printed.
-    pub credential: PathBuf,
+    /// The file of the credential `taipe-server admin identity issue`
+    /// printed, or the credential itself.
+    pub credential: CredentialSetting,
     /// The topic every command but `topics` reads when `--topic` names
     /// none.
     #[serde(default)]
@@ -61,25 +63,39 @@ impl Config {
             .ok_or(ConfigError::NoPath)
     }
 
-    /// Reads the configuration at `path`; a relative credential path is
-    /// taken from the file's directory.
+    /// Reads the configuration at `path`. A refusal does not quote the
+    /// file, which may hold a credential.
     ///
     /// # Errors
     ///
     /// Returns [`ConfigError`] if the file cannot be read or is not a
     /// configuration.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
-            path: path.to_owned(),
-            source,
-        })?;
-        let mut config: Self = toml::from_str(&text).map_err(|source| ConfigError::Toml {
-            path: path.to_owned(),
-            source,
-        })?;
-        let directory = path.parent().unwrap_or(Path::new(""));
-        config.credential = directory.join(&config.credential);
-        Ok(config)
+        let text =
+            Zeroizing::new(
+                std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+                    path: path.to_owned(),
+                    source,
+                })?,
+            );
+        toml::from_str(&text).map_err(|mut source| {
+            source.set_input(None);
+            ConfigError::Toml {
+                path: path.to_owned(),
+                source,
+            }
+        })
+    }
+
+    /// Returns the credential of the configuration read from `path`, whose
+    /// relative credential file is beside it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CredentialError`] if the file cannot be read or holds no
+    /// credential.
+    pub fn credential(&self, path: &Path) -> Result<Credential, CredentialError> {
+        self.credential.load(path.parent().unwrap_or(Path::new("")))
     }
 }
 
@@ -113,23 +129,62 @@ mod tests {
         ));
     }
 
+    const PRIVATE: &str = "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a";
+    const SERVER: &str = "b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0";
+
     #[test]
-    fn a_relative_credential_is_beside_the_file() {
+    fn a_relative_credential_is_beside_the_file_and_an_inline_one_is_the_same_credential() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("query.toml");
+        std::fs::write(
+            dir.path().join("cli.json"),
+            format!(r#"{{"private_key":"{PRIVATE}","server_key":"{SERVER}"}}"#),
+        )
+        .unwrap();
         std::fs::write(
             &path,
             "server = \"archive:4434\"\ncredential = \"cli.json\"\n",
         )
         .unwrap();
-        assert_eq!(
-            Config::load(&path).unwrap(),
-            Config {
-                server: ServerAddress::Tcp("archive:4434".to_owned()),
-                credential: dir.path().join("cli.json"),
-                topic: None,
-            }
-        );
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.server, ServerAddress::Tcp("archive:4434".to_owned()));
+        assert_eq!(config.topic, None);
+        let from_file = config.credential(&path).unwrap();
+        std::fs::write(
+            &path,
+            format!(
+                "server = \"archive:4434\"\n\n[credential]\nprivate_key = \"{PRIVATE}\"\n\
+                 server_key = \"{SERVER}\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::remove_file(dir.path().join("cli.json")).unwrap();
+        let inline = Config::load(&path).unwrap().credential(&path).unwrap();
+        for credential in [from_file, inline] {
+            assert_eq!(hex::encode(*credential.private_key), PRIVATE);
+            assert_eq!(hex::encode(credential.server_key), SERVER);
+        }
+    }
+
+    #[test]
+    fn a_configuration_naming_a_file_and_holding_the_credential_is_refused_without_quoting_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("query.toml");
+        for text in [
+            format!(
+                "server = \"a:1\"\ncredential = \"cli.json\"\n[credential]\n\
+                 private_key = \"{PRIVATE}\"\nserver_key = \"{SERVER}\"\n"
+            ),
+            format!("credential = {{ private_key = \"{PRIVATE}\" }}\nserver = \"a:1\"\n"),
+            format!("credential = {{ private_key = \"{PRIVATE}\", server_key = 5 }}\n"),
+        ] {
+            std::fs::write(&path, &text).unwrap();
+            let Err(refused @ ConfigError::Toml { .. }) = Config::load(&path) else {
+                panic!("refused: {text}");
+            };
+            let said = refused.to_string();
+            assert!(!said.contains(&PRIVATE[..16]), "{said}");
+        }
     }
 
     #[test]

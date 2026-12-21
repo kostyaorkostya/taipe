@@ -25,6 +25,7 @@ taipe-wire.workspace = true
 thiserror.workspace = true
 toml.workspace = true
 tracing.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 taipe-client = { workspace = true, features = ["testing"] }

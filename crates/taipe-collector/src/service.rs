@@ -15,6 +15,7 @@ use taipe_log::{LogError, Sink, report_failure};
 use taipe_sys::{Sandbox, SandboxError, SignalFd, Syscalls, Tree};
 use taipe_wire::OsRandom;
 use tracing::{info, warn};
+use zeroize::Zeroizing;
 
 use crate::{CollectorConfig, ConfigError, Ingestion, Roots, Server, UploadError, Waiting};
 
@@ -115,15 +116,26 @@ impl Service {
     const ROLE: &str = "collector";
 
     fn start(path: &Path) -> Result<Self, RunError> {
-        let text = fs::read_to_string(path).map_err(|source| RunError::ReadConfig {
-            path: path.to_owned(),
-            source,
+        let text =
+            Zeroizing::new(
+                fs::read_to_string(path).map_err(|source| RunError::ReadConfig {
+                    path: path.to_owned(),
+                    source,
+                })?,
+            );
+        let config: CollectorConfig = toml::from_str(&text).map_err(|mut error| {
+            error.set_input(None);
+            error
         })?;
-        let config: CollectorConfig = toml::from_str(&text)?;
         config.validate()?;
         let sink = config.log.init(Self::ROLE)?;
         let credentials = env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
-        let credential = Credential::load(&config.credential_path(path, credentials.as_deref()))?;
+        let credential = config
+            .credential
+            .load(CollectorConfig::credential_directory(
+                path,
+                credentials.as_deref(),
+            ))?;
         let reach = Reach::resolve(&config.server)
             .map_err(|error| RunError::Resolve(config.server.to_string(), error))?;
         if let Reach::Tcp(addresses) = &reach {

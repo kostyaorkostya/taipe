@@ -101,6 +101,71 @@ fn a_command_line_refused_exits_as_a_configuration_refused() {
 }
 
 #[test]
+fn a_collector_holding_its_credential_inline_sends_its_hello() {
+    let dir = TempDir::new().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = configure(dir.path(), &listener.local_addr().unwrap().to_string());
+    fs::remove_file(dir.path().join("collector.json")).unwrap();
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        text.replace(
+            "credential = \"collector.json\"",
+            &format!("credential = {{ private_key = \"{KEY}\", server_key = \"{KEY}\" }}"),
+        ),
+    )
+    .unwrap();
+    let mut running = Running(Some(start(&config)));
+    let (taken, hello) = mpsc::channel();
+    thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut byte = [0];
+        let read = stream.read(&mut byte).unwrap();
+        let _ = taken.send(read);
+    });
+    let read = hello
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the collector connected and sent its hello");
+    assert_eq!(read, 1);
+    kill_process(running.pid(), Signal::TERM).unwrap();
+    assert_exit(
+        exited(running.take(), Duration::from_secs(5)),
+        Exit::Stopped,
+    );
+}
+
+#[test]
+fn a_configuration_naming_a_file_and_holding_the_credential_is_refused_without_quoting_it() {
+    let dir = TempDir::new().unwrap();
+    let config = configure(dir.path(), "127.0.0.1:1");
+    let text = fs::read_to_string(&config).unwrap();
+    for (changed, says) in [
+        (
+            text.replace(
+                "[log]",
+                &format!("[credential]\nprivate_key = \"{KEY}\"\nserver_key = \"{KEY}\"\n\n[log]"),
+            ),
+            "duplicate key",
+        ),
+        (
+            text.replace(
+                "credential = \"collector.json\"",
+                &format!("credential = {{ private_key = \"{KEY}\", server_key = 5 }}"),
+            ),
+            "invalid type: integer `5`",
+        ),
+    ] {
+        fs::write(&config, changed).unwrap();
+        let (child, mut reports) = start_reporting(&config);
+        assert_exit(exited(child, Duration::from_secs(10)), Exit::Refused);
+        let mut reported = String::new();
+        reports.read_to_string(&mut reported).unwrap();
+        assert!(reported.contains(says), "{reported}");
+        assert!(!reported.contains(&KEY[..16]), "{reported}");
+    }
+}
+
+#[test]
 fn a_credential_missing_exits_as_a_configuration_refused() {
     let dir = TempDir::new().unwrap();
     let config = configure(dir.path(), "127.0.0.1:1");

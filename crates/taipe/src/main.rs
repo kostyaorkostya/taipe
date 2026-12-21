@@ -108,7 +108,9 @@ fn prepare(config: Option<PathBuf>) -> Result<Prepared, String> {
             .map_err(|error| error.to_string())?,
     };
     let config = Config::load(&path).map_err(|error| error.to_string())?;
-    let credential = Credential::load(&config.credential).map_err(|error| error.to_string())?;
+    let credential = config
+        .credential(&path)
+        .map_err(|error| error.to_string())?;
     let reach = Reach::resolve(&config.server)
         .map_err(|error| format!("cannot resolve {}: {error}", config.server))?;
     if matches!(&reach, Reach::Tcp(addresses) if addresses.is_empty()) {

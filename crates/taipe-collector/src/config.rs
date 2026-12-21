@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
-use taipe_client::ServerAddress;
+use taipe_client::{CredentialSetting, ServerAddress};
 use taipe_core::log;
 use taipe_log::LogConfig;
 use taipe_wire::ingest::MAX_HARNESS;
@@ -19,8 +19,9 @@ pub struct CollectorConfig {
     /// starts, or a forwarder's Unix socket.
     pub server: ServerAddress,
     /// The file of the collector's credential: as given if absolute, else in
-    /// `$CREDENTIALS_DIRECTORY` when systemd sets it, else beside this file.
-    pub credential: PathBuf,
+    /// `$CREDENTIALS_DIRECTORY` when systemd sets it, else beside this file;
+    /// or the credential itself.
+    pub credential: CredentialSetting,
     /// How often every root is scanned whole, however quiet its watches,
     /// such as `5m`.
     #[serde(
@@ -152,15 +153,12 @@ impl CollectorConfig {
         Duration::from_mins(5)
     }
 
+    /// Returns the directory of a relative credential file for the
+    /// configuration read from `path`: `credentials`, systemd's credentials
+    /// directory, if given, else the configuration's own.
     #[must_use]
-    pub fn credential_path(&self, path: &Path, credentials: Option<&Path>) -> PathBuf {
-        if self.credential.is_absolute() {
-            return self.credential.clone();
-        }
-        credentials
-            .or(path.parent())
-            .unwrap_or(Path::new("."))
-            .join(&self.credential)
+    pub fn credential_directory<'a>(path: &'a Path, credentials: Option<&'a Path>) -> &'a Path {
+        credentials.or(path.parent()).unwrap_or(Path::new("."))
     }
 
     /// Checks what the collector would refuse once running.
@@ -190,6 +188,8 @@ impl CollectorConfig {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
     use crate::FileKind;
 
@@ -279,22 +279,45 @@ write_once = ["**/subagents/*.meta.json", "**/tool-results/*.txt"]
 
     #[test]
     fn a_relative_credential_is_among_the_credentials_or_else_beside_the_configuration() {
-        let mut config = config(ONE_ROOT).unwrap();
         let path = Path::new("/etc/taipe/collector.toml");
         let credentials = Some(Path::new("/run/credentials/taipe-collector.service"));
         assert_eq!(
-            config.credential_path(path, None),
-            Path::new("/etc/taipe/collector.json")
+            CollectorConfig::credential_directory(path, None),
+            Path::new("/etc/taipe")
         );
         assert_eq!(
-            config.credential_path(path, credentials),
-            Path::new("/run/credentials/taipe-collector.service/collector.json")
+            CollectorConfig::credential_directory(path, credentials),
+            Path::new("/run/credentials/taipe-collector.service")
         );
-        config.credential = "/c.json".into();
         assert_eq!(
-            config.credential_path(path, credentials),
-            Path::new("/c.json")
+            CollectorConfig::credential_directory(Path::new("/"), None),
+            Path::new(".")
         );
+    }
+
+    #[test]
+    fn a_credential_file_and_an_inline_credential_load_the_same_and_both_are_refused() {
+        let key = "0a".repeat(32);
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("collector.json"),
+            format!(r#"{{"private_key":"{key}","server_key":"{key}"}}"#),
+        )
+        .unwrap();
+        let inline = ONE_ROOT.replace(
+            "credential = \"collector.json\"\n",
+            &format!("credential = {{ private_key = \"{key}\", server_key = \"{key}\" }}\n"),
+        );
+        for text in [ONE_ROOT, &inline] {
+            let credential = config(text).unwrap().credential.load(dir.path()).unwrap();
+            assert_eq!(*credential.private_key, [0x0a; 32]);
+            assert_eq!(credential.server_key, [0x0a; 32]);
+        }
+        let both = ONE_ROOT.replace(
+            "[[root]]",
+            &format!("[credential]\nprivate_key = \"{key}\"\nserver_key = \"{key}\"\n\n[[root]]"),
+        );
+        assert_eq!(config(&both).unwrap_err().message(), "duplicate key");
     }
 
     #[test]
