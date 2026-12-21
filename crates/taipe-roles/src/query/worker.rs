@@ -203,7 +203,9 @@ impl Service for Serving<'_, '_> {
             .map_err(|error| Unchecked::of(&error, Method::Show))?;
             let authorized = forwarded.voucher.authorized;
             let topic = authorized.topic;
-            let shown = serving.worker.show_entry(topic, &show);
+            let shown = show
+                .map_err(ShowError::Invalid)
+                .and_then(|show| serving.worker.show_entry(topic, &show));
             match &shown {
                 Err(error @ ShowError::Read(ReadError::Storage(_))) => {
                     error!(?topic, %error, "show failed");

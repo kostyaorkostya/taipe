@@ -176,6 +176,7 @@ fn vouched(sent: &Sent, identity: IdentityId, topic: TopicId) -> Forwarded {
         connection: CONNECTION,
         identity,
         topic,
+        named: matches!(sent.method, Method::Search | Method::Show),
         method: sent.method,
         id: sent.id,
         hash: sent.hash,
@@ -871,7 +872,7 @@ async fn query_searches_and_shows_from_sqlite() {
                     ..Query::default()
                 },
             };
-            client.search(topic, &search).unwrap();
+            client.search(Some(topic), &search).unwrap();
         });
         (Search { forwarded }, asked)
     };
@@ -890,7 +891,7 @@ async fn query_searches_and_shows_from_sqlite() {
             after: 1,
             from: None,
         };
-        client.show(TOPIC, &show).unwrap();
+        client.show(Some(TOPIC), &show).unwrap();
     });
     let answered = client.call(Show { forwarded }).await.unwrap().unwrap();
     let QueryEvent::Show {
@@ -2160,7 +2161,7 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
         terms: vec!["alpha7".to_owned()],
         ..Query::default()
     };
-    client.search(TOPIC, &SearchArgs { query }).unwrap();
+    client.search(Some(TOPIC), &SearchArgs { query }).unwrap();
     let Some(QueryEvent::Search {
         answer: Ok(page), ..
     }) = query_event(&mut client, &mut transport, &mut stream).await
@@ -2170,7 +2171,7 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
     assert_eq!(page.hits.len(), 1);
     client
         .show(
-            TOPIC,
+            Some(TOPIC),
             &ShowArgs {
                 entry: page.hits[0].reference.0.clone(),
                 before: 1,

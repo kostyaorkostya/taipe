@@ -6,7 +6,7 @@ use taipe_core::clock::{Clock, Instant};
 
 use serde::Deserialize;
 use taipe_core::log::IdentityId;
-use taipe_core::registry::{Capability, Denied, Registry, RegistryRead};
+use taipe_core::registry::{Access, Capability, Denied, Registry, RegistryRead};
 use taipe_ipc::{IncarnationId, serve};
 use taipe_wire::auth::{
     Authorized, ConnectionId, DenialVoucher, ListVoucher, Listener, Method, Ticket, TicketKey,
@@ -549,6 +549,7 @@ impl<'a> Server<'a> {
             connection,
             identity,
             topic,
+            named: access != Access::Write && named.is_some(),
             method,
             id,
             hash,

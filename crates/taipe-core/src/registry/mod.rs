@@ -635,15 +635,18 @@ impl Registry {
     }
 
     /// Returns the topic that `identity` may `access`: for `Read` and
-    /// `Search`, `named`, the topic a request names; for `Write`, the
-    /// identity's write topic, whatever `named` is.
+    /// `Search`, `named`, the topic a request names, or the identity's only
+    /// allowed topic if it names none; for `Write`, the identity's write
+    /// topic, whatever `named` is.
     ///
     /// # Errors
     ///
     /// Returns [`Denied`] if the identity is unknown or revoked; for `Read`
-    /// and `Search`, if it holds no allowance of `named` with the
-    /// capability; for `Write`, if it has no write topic; and if the topic is
-    /// deleted or archived, or is being archived and `access` writes.
+    /// and `Search`, if it holds no allowance of the topic with the
+    /// capability, or `named` is `None` and it holds an allowance of no live
+    /// topic or of several; for `Write`, if it has no write topic; and if the
+    /// topic is deleted or archived, or is being archived and `access`
+    /// writes.
     pub fn authorize(
         &self,
         identity: IdentityId,
@@ -657,7 +660,9 @@ impl Registry {
         let topic = match Capabilities::holding(access) {
             None => identity.write_topic.ok_or(Denied::Lacks(access))?,
             Some(holds) => {
-                let topic = named.ok_or(Denied::NoUsableTopic)?;
+                let topic = named
+                    .or_else(|| self.only_allowed(identity))
+                    .ok_or(Denied::NoUsableTopic)?;
                 let allowance = identity
                     .allowances
                     .get(&topic)
@@ -681,6 +686,17 @@ impl Registry {
             return Err(Denied::BeingArchived);
         }
         Ok(topic)
+    }
+
+    /// Returns the one live topic `identity` holds an allowance of, if
+    /// exactly one of the topics it holds an allowance of is live.
+    fn only_allowed(&self, identity: &Identity) -> Option<TopicId> {
+        let mut live = identity
+            .allowances
+            .keys()
+            .filter(|&&id| self.topic(id).is_some_and(Topic::is_live));
+        let only = *live.next()?;
+        live.next().is_none().then_some(only)
     }
 
     /// Returns the page of the live topics `identity` holds an allowance of

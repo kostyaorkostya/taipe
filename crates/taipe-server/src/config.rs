@@ -642,6 +642,7 @@ mod tests {
             connection,
             identity: IdentityId([4; 16]),
             topic: TopicId([5; 16]),
+            named: false,
             method: sent.method,
             id: u64::MAX,
             hash: sent.hash,

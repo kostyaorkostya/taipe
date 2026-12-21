@@ -282,6 +282,7 @@ fn forwarded(sent: Sent, topic: TopicId, stream: &StreamId) -> Forwarded {
         connection: CONNECTION,
         identity: stream.identity,
         topic,
+        named: false,
         method: sent.method,
         id: sent.id,
         hash: sent.hash,

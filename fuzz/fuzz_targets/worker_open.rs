@@ -155,7 +155,7 @@ fn sent(method: Method, input: &[u8]) -> Sent {
                             ..Query::default()
                         },
                     };
-                    client.search(TOPIC, &search).unwrap();
+                    client.search(Some(TOPIC), &search).unwrap();
                 }
                 Method::Show => {
                     let show = ShowArgs {
@@ -164,7 +164,7 @@ fn sent(method: Method, input: &[u8]) -> Sent {
                         after: 1,
                         from: None,
                     };
-                    client.show(TOPIC, &show).unwrap();
+                    client.show(Some(TOPIC), &show).unwrap();
                 }
                 _ => {
                     let after = input.first_chunk().map(|id| TopicId(*id));
@@ -186,6 +186,7 @@ fn genuine(sent: Sent) -> Forwarded {
         connection: CONNECTION,
         identity: IdentityId([4; 16]),
         topic: TOPIC,
+        named: matches!(sent.method, Method::Search | Method::Show),
         method: sent.method,
         id: sent.id,
         hash: sent.hash,
@@ -233,6 +234,7 @@ fn flat(forwarded: &Forwarded) -> Vec<u8> {
     flat.extend_from_slice(&authorized.connection.0);
     flat.extend_from_slice(&authorized.identity.0);
     flat.extend_from_slice(&authorized.topic.0);
+    flat.push(u8::from(authorized.named));
     flat.push(authorized.method as u8);
     flat.extend_from_slice(&authorized.id.to_le_bytes());
     flat.extend_from_slice(&authorized.hash);
@@ -250,7 +252,7 @@ fn forwarded_of(flat: &[u8], method: Method) -> Forwarded {
     flat.resize(flat.len().max(VOUCHER_LEN + MAC_LEN), 0);
     let take = |at: usize, len: usize| &flat[at..at + len];
     let array = |at: usize| -> [u8; 16] { take(at, 16).try_into().unwrap() };
-    let method = match flat[48] {
+    let method = match flat[49] {
         1 => Method::Head,
         2 => Method::Append,
         3 => Method::Search,
@@ -264,12 +266,13 @@ fn forwarded_of(flat: &[u8], method: Method) -> Forwarded {
                 connection: ConnectionId(array(0)),
                 identity: IdentityId(array(16)),
                 topic: TopicId(array(32)),
+                named: flat[48] != 0,
                 method,
-                id: u64::from_le_bytes(take(49, 8).try_into().unwrap()),
-                hash: take(57, 32).try_into().unwrap(),
-                expiry: u64::from_le_bytes(take(89, 8).try_into().unwrap()),
+                id: u64::from_le_bytes(take(50, 8).try_into().unwrap()),
+                hash: take(58, 32).try_into().unwrap(),
+                expiry: u64::from_le_bytes(take(90, 8).try_into().unwrap()),
             },
-            tag: take(97, MAC_LEN).try_into().unwrap(),
+            tag: take(98, MAC_LEN).try_into().unwrap(),
         },
         mac: take(VOUCHER_LEN, MAC_LEN).try_into().unwrap(),
         bytes: Bytes::copy_from_slice(&flat[VOUCHER_LEN + MAC_LEN..]),
@@ -277,7 +280,7 @@ fn forwarded_of(flat: &[u8], method: Method) -> Forwarded {
 }
 
 /// Bytes of a voucher as [`flat`] lays it out.
-const VOUCHER_LEN: usize = 16 * 3 + 1 + 8 + 32 + 8 + MAC_LEN;
+const VOUCHER_LEN: usize = 16 * 3 + 1 + 1 + 8 + 32 + 8 + MAC_LEN;
 
 /// Returns `listed` with the byte at `at`, counted across its layout as
 /// [`flat_list`] lays it out, xored with `flip`.

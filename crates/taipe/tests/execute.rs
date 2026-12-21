@@ -63,8 +63,8 @@ enum Script {
 /// What the server read, each request with the topic it names.
 #[derive(Debug)]
 enum Seen {
-    Search(TopicId, Box<SearchArgs>),
-    Show(TopicId, ShowArgs),
+    Search(Option<TopicId>, Box<SearchArgs>),
+    Show(Option<TopicId>, ShowArgs),
     List(ListArgs),
     /// Whether the CLI still waited for the server's `End` after its own.
     Waited(bool),
@@ -511,7 +511,7 @@ fn each_request_names_the_topic_given_and_each_command_printed_names_it_too() {
     let [Seen::Search(searched, _), Seen::Show(shown, _)] = &read[..] else {
         panic!("{read:?}");
     };
-    assert_eq!((*searched, *shown), (topic, topic));
+    assert_eq!((*searched, *shown), (Some(topic), Some(topic)));
 }
 
 #[test]

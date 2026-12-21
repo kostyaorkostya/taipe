@@ -123,28 +123,38 @@ impl QueryClient {
         self.ended
     }
 
-    /// Asks for a page of what `search` names in `topic`, and returns the
-    /// request's id.
+    /// Asks for a page of what `search` names in `topic`, or in the
+    /// identity's only allowed topic if `None`, and returns the request's
+    /// id.
     ///
     /// # Errors
     ///
     /// Returns [`SendError::NotReady`] unless [`Self::can_send`], and
     /// [`SendError::TooLarge`] for a query past the core's caps that does not
     /// fit one message. Nothing is sent then.
-    pub fn search(&mut self, topic: TopicId, search: &SearchArgs) -> Result<u64, SendError> {
+    pub fn search(
+        &mut self,
+        topic: Option<TopicId>,
+        search: &SearchArgs,
+    ) -> Result<u64, SendError> {
         let body = query_request::Body::Search(search.to_wire());
-        self.request(Bytes::copy_from_slice(&topic.0), body, Kind::Search)
+        self.request(Self::topic_field(topic), body, Kind::Search)
     }
 
-    /// Asks to be shown what `show` names in `topic`, and returns the
-    /// request's id.
+    /// Asks to be shown what `show` names in `topic`, or in the identity's
+    /// only allowed topic if `None`, and returns the request's id.
     ///
     /// # Errors
     ///
     /// Returns [`SendError::NotReady`] unless [`Self::can_send`].
-    pub fn show(&mut self, topic: TopicId, show: &ShowArgs) -> Result<u64, SendError> {
+    pub fn show(&mut self, topic: Option<TopicId>, show: &ShowArgs) -> Result<u64, SendError> {
         let body = query_request::Body::Show(show.to_wire());
-        self.request(Bytes::copy_from_slice(&topic.0), body, Kind::Show)
+        self.request(Self::topic_field(topic), body, Kind::Show)
+    }
+
+    /// Returns the topic field naming `topic`, empty for none.
+    fn topic_field(topic: Option<TopicId>) -> Bytes {
+        topic.map_or_else(Bytes::new, |topic| Bytes::copy_from_slice(&topic.0))
     }
 
     /// Asks for the page of the topics the identity may use that `list`

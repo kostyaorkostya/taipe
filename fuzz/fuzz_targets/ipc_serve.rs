@@ -196,6 +196,7 @@ impl acl::Service for Refuse {
                 connection: authorize.connection,
                 identity: IdentityId([1; 16]),
                 topic: TopicId([2; 16]),
+                named: authorize.topic.is_some(),
                 method: authorize.method,
                 id: authorize.id,
                 hash: authorize.hash,

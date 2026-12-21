@@ -142,6 +142,7 @@ fn check(request: &Request) {
         connection: CONNECTION,
         identity: IdentityId([4; 16]),
         topic: TopicId([5; 16]),
+        named: false,
         method: sent.method,
         id: sent.id,
         hash: sent.hash,

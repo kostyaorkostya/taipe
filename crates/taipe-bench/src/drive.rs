@@ -409,7 +409,7 @@ impl Driver {
         };
         connection
             .client()
-            .search(self.topic, &search)
+            .search(Some(self.topic), &search)
             .expect("a connection with nothing in flight has room for a query of the set");
         let event = match connection.next_event(self.clock.now() + Self::ANSWER_WAIT) {
             Ok(event) => event.expect("a connection's stream ends only after the server's `End`"),

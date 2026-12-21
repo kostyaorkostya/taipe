@@ -490,7 +490,10 @@ impl Serving {
             },
         };
         loop {
-            connection.client().search(self.topic, &search).unwrap();
+            connection
+                .client()
+                .search(Some(self.topic), &search)
+                .unwrap();
             let event = connection.next_event(SystemClock.now() + WITHIN).unwrap();
             if let Some(Event::Search {
                 answer: Ok(page), ..

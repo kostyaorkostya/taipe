@@ -214,7 +214,7 @@ fn query(requests: u8, lists: u8, steps: &[Step<'_>]) {
     };
     for request in 0..requests {
         if lists >> request & 1 == 0 {
-            client.search(TOPIC, &search).unwrap();
+            client.search(Some(TOPIC), &search).unwrap();
         } else {
             client.list(ListArgs { after: None }).unwrap();
         }

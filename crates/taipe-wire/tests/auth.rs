@@ -244,6 +244,7 @@ fn authorized() -> Authorized {
         connection: CONNECTION,
         identity: IdentityId([5; 16]),
         topic: TOPIC,
+        named: true,
         method: Method::Search,
         id: 0x1112_1314_1516_1718,
         hash: [7; 32],
@@ -257,6 +258,7 @@ fn a_voucher_is_keyed_blake3_over_its_fields_at_fixed_widths() {
     input.extend_from_slice(&[1; 16]);
     input.extend_from_slice(&[5; 16]);
     input.extend_from_slice(&[6; 16]);
+    input.push(1);
     input.push(3);
     input.extend_from_slice(&0x1112_1314_1516_1718_u64.to_le_bytes());
     input.extend_from_slice(&[7; 32]);
@@ -265,6 +267,15 @@ fn a_voucher_is_keyed_blake3_over_its_fields_at_fixed_widths() {
     assert_eq!(voucher.authorized, authorized());
     assert_eq!(
         voucher.tag,
+        *blake3::keyed_hash(&[8; 32], &input).as_bytes()
+    );
+    input[16 * 4] = 0;
+    let unnamed = Authorized {
+        named: false,
+        ..authorized()
+    };
+    assert_eq!(
+        voucher_key(8).issue(unnamed).tag,
         *blake3::keyed_hash(&[8; 32], &input).as_bytes()
     );
 }
@@ -325,7 +336,7 @@ fn read(bytes: &[u8]) -> Request {
 /// Returns the search a client on `CONNECTION` sends, as its front reads it.
 fn sent_search() -> Sent {
     let mut client = QueryClient::new(Limits { max_in_flight: 1 }, root().keys(CONNECTION));
-    client.search(TOPIC, &search_args()).unwrap();
+    client.search(Some(TOPIC), &search_args()).unwrap();
     let mut bytes = Vec::new();
     client.drain_output(&mut bytes);
     read(&bytes).sent().clone()
@@ -337,6 +348,7 @@ fn voucher_for(sent: &Sent) -> Voucher {
         connection: CONNECTION,
         identity: IdentityId([5; 16]),
         topic: TOPIC,
+        named: true,
         method: sent.method,
         id: sent.id,
         hash: sent.hash,
@@ -380,6 +392,7 @@ fn a_voucher_with_any_field_altered_or_issued_under_another_key_is_rejected() {
         |authorized| authorized.connection = OTHER_CONNECTION,
         |authorized| authorized.identity = IdentityId([0; 16]),
         |authorized| authorized.topic = TopicId([0; 16]),
+        |authorized| authorized.named = false,
         |authorized| authorized.method = Method::Show,
         |authorized| authorized.id += 1,
         |authorized| authorized.hash[31] ^= 1,
@@ -442,7 +455,7 @@ fn altered_bytes_vouched_for_by_the_acl_server_fail_the_clients_mac() {
             response: root().response_key(CONNECTION),
         },
     );
-    client.search(TOPIC, &altered).unwrap();
+    client.search(Some(TOPIC), &altered).unwrap();
     let mut bytes = Vec::new();
     client.drain_output(&mut bytes);
     let forged = Sent {
@@ -557,7 +570,7 @@ fn a_request_runs_only_under_a_voucher_for_the_topic_it_names() {
     ));
 
     let mut client = QueryClient::new(Limits { max_in_flight: 1 }, root().keys(CONNECTION));
-    client.show(other, &show_args()).unwrap();
+    client.show(Some(other), &show_args()).unwrap();
     let mut bytes = Vec::new();
     client.drain_output(&mut bytes);
     let sent = read(&bytes).sent().clone();
@@ -581,6 +594,103 @@ fn a_request_runs_only_under_a_voucher_for_the_topic_it_names() {
         assert_eq!(read.topic(), None, "{len}");
         let forwarded = Forwarded::new(voucher_for(read.sent()), read.sent().clone());
         assert!(matches!(rejected(&forwarded), Rejection::Request), "{len}");
+    }
+}
+
+/// Returns `sent` with the voucher the ACL server issues for a request
+/// whose front named no topic, on [`TOPIC`], the identity's only one.
+fn unnamed_voucher(sent: &Sent) -> Voucher {
+    voucher_key(8).issue(Authorized {
+        named: false,
+        ..voucher_for(sent).authorized
+    })
+}
+
+/// Returns a search with the topic field `topic`, as its client sent it.
+fn search_naming(topic: &[u8]) -> Sent {
+    read(&claimed(
+        &naming(search_message(0), topic),
+        Method::Search,
+        0,
+    ))
+    .sent()
+    .clone()
+}
+
+#[test]
+fn a_request_naming_no_topic_runs_on_the_voucher_s_topic_only_under_a_voucher_saying_so() {
+    let mut client = QueryClient::new(Limits { max_in_flight: 2 }, root().keys(CONNECTION));
+    client.search(None, &search_args()).unwrap();
+    client.show(None, &show_args()).unwrap();
+    let mut bytes = Vec::new();
+    client.drain_output(&mut bytes);
+    let mut server = QueryServer::new(Limits { max_in_flight: 2 });
+    server.push(&bytes);
+    let search = server.next_request().unwrap().unwrap();
+    let show = server.next_request().unwrap().unwrap();
+    assert_eq!((search.topic(), show.topic()), (None, None));
+    let (search, show) = (search.sent().clone(), show.sent().clone());
+    assert_eq!(
+        opened(&Forwarded::new(unnamed_voucher(&search), search.clone()), 0).unwrap(),
+        search_args()
+    );
+    assert_eq!(
+        query::open_show(
+            &worker_keys(),
+            &Forwarded::new(unnamed_voucher(&show), show.clone()),
+            0
+        )
+        .unwrap(),
+        Ok(show_args())
+    );
+    assert!(matches!(
+        rejected(&Forwarded::new(voucher_for(&search), search)),
+        Rejection::Request
+    ));
+    assert!(matches!(
+        query::open_show(&worker_keys(), &Forwarded::new(voucher_for(&show), show), 0),
+        Err(CheckError::Rejected(Rejection::Request))
+    ));
+}
+
+#[test]
+fn a_request_naming_a_topic_is_rejected_under_a_voucher_saying_the_front_named_none() {
+    let sent = sent_search();
+    assert!(matches!(
+        rejected(&Forwarded::new(unnamed_voucher(&sent), sent)),
+        Rejection::Request
+    ));
+    let mut client = QueryClient::new(Limits { max_in_flight: 1 }, root().keys(CONNECTION));
+    client.show(Some(TOPIC), &show_args()).unwrap();
+    let mut bytes = Vec::new();
+    client.drain_output(&mut bytes);
+    let sent = read(&bytes).sent().clone();
+    assert!(matches!(
+        query::open_show(
+            &worker_keys(),
+            &Forwarded::new(unnamed_voucher(&sent), sent),
+            0
+        ),
+        Err(CheckError::Rejected(Rejection::Request))
+    ));
+}
+
+#[test]
+fn a_topic_field_neither_empty_nor_16_bytes_is_invalid_under_a_voucher_naming_none() {
+    for len in [1, 15, 17] {
+        let sent = search_naming(&vec![6; len]);
+        let forwarded = Forwarded::new(unnamed_voucher(&sent), sent);
+        assert_eq!(
+            query::open_search(&worker_keys(), &forwarded, 0).unwrap(),
+            Err(format!("the topic id is {len} bytes, not 16 or none")),
+        );
+        assert!(
+            matches!(
+                query::open_search(&worker_keys(), &forwarded, EXPIRY),
+                Err(CheckError::Expired)
+            ),
+            "{len}"
+        );
     }
 }
 
@@ -616,14 +726,14 @@ fn the_hash_covers_a_longer_prefix_than_needed_as_sent() {
 #[test]
 fn a_show_opens_to_what_its_client_asked() {
     let mut client = QueryClient::new(Limits { max_in_flight: 1 }, root().keys(CONNECTION));
-    client.show(TOPIC, &show_args()).unwrap();
+    client.show(Some(TOPIC), &show_args()).unwrap();
     let mut bytes = Vec::new();
     client.drain_output(&mut bytes);
     let sent = read(&bytes).sent().clone();
     let forwarded = Forwarded::new(voucher_for(&sent), sent);
     assert_eq!(
         query::open_show(&worker_keys(), &forwarded, 0).unwrap(),
-        show_args()
+        Ok(show_args())
     );
 }
 
@@ -852,7 +962,7 @@ fn a_genuine_denied_request_opens_to_a_denial() {
 }
 
 #[test]
-fn a_denied_request_is_answered_only_under_a_denial_voucher_for_the_topic_it_names() {
+fn a_denied_request_is_answered_only_under_a_denial_voucher_for_the_topic_it_names_or_none() {
     let sent = sent_search();
     for topic in [Some(TopicId([9; 16])), None] {
         let denied = Forwarded::new(denial_naming(&sent, topic), sent.clone());
@@ -875,9 +985,15 @@ fn a_denied_request_is_answered_only_under_a_denial_voucher_for_the_topic_it_nam
             "{len}"
         );
         let denied = Forwarded::new(denial_naming(&malformed, None), malformed);
+        let expected = if len == 0 {
+            query::Answer::Denied
+        } else {
+            query::Answer::Invalid(format!("the topic id is {len} bytes, not 16 or none"))
+        };
         assert_eq!(
             query::open_denied(&worker_keys(), &denied).unwrap(),
-            query::Answer::Invalid(format!("the topic id is {len} bytes, not 16")),
+            expected,
+            "{len}"
         );
     }
 }
@@ -974,7 +1090,7 @@ fn a_denied_request_other_than_the_one_its_denial_voucher_names_is_rejected() {
 #[test]
 fn a_denied_show_and_a_denied_search_its_worker_would_refuse_as_invalid_open() {
     let mut client = QueryClient::new(Limits { max_in_flight: 1 }, root().keys(CONNECTION));
-    client.show(TOPIC, &show_args()).unwrap();
+    client.show(Some(TOPIC), &show_args()).unwrap();
     let mut bytes = Vec::new();
     client.drain_output(&mut bytes);
     let sent = read(&bytes).sent().clone();

@@ -26,6 +26,9 @@ pub const LIMITS: query::Limits = query::Limits { max_in_flight: 4 };
 /// The lifetime each reply announces, in nanoseconds: half an hour.
 pub const LIFETIME: u64 = 30 * 60 * 1_000_000_000;
 
+/// The topic a search or a show naming none runs on.
+pub const ONLY_ALLOWED: TopicId = TopicId([0xa1; 16]);
+
 /// The id every connection gets.
 const CONNECTION: ConnectionId = ConnectionId([1; ConnectionId::LEN]);
 
@@ -38,7 +41,7 @@ fn voucher_key() -> VoucherKey {
 }
 
 /// A request a client sent, as the query worker reads it, with the topic a
-/// search or a show names.
+/// search or a show names, `None` if it names none.
 #[derive(Debug)]
 pub enum Request {
     List {
@@ -46,12 +49,12 @@ pub enum Request {
         reply: Reply,
     },
     Search {
-        topic: TopicId,
+        topic: Option<TopicId>,
         search: Box<SearchArgs>,
         reply: Reply,
     },
     Show {
-        topic: TopicId,
+        topic: Option<TopicId>,
         show: ShowArgs,
         reply: Reply,
     },
@@ -129,22 +132,23 @@ impl Reply {
 }
 
 /// Reads `request`, as a query front hands it out, as the query worker
-/// does, with a voucher it issues itself.
+/// does, with a voucher it issues itself: on the topic it names, or on
+/// [`ONLY_ALLOWED`] if it names none.
 ///
 /// # Panics
 ///
-/// Panics if a search or a show names no topic, if the request fails the
-/// worker's checks, or if it is not one it can answer as asked.
+/// Panics if the request fails the worker's checks, or if it is not one it
+/// can answer as asked.
 #[must_use]
 pub fn open(request: query::Request) -> Request {
     let keys = WorkerKeys::new(voucher_key(), root());
     let (id, hash) = (request.sent().id, request.sent().hash);
     let issue = |topic: Option<TopicId>, method| {
-        let topic = topic.expect("a request naming a topic");
         let voucher = voucher_key().issue(Authorized {
             connection: CONNECTION,
             identity: IdentityId([0; 16]),
-            topic,
+            topic: topic.unwrap_or(ONLY_ALLOWED),
+            named: topic.is_some(),
             method,
             id,
             hash,
@@ -171,7 +175,8 @@ pub fn open(request: query::Request) -> Request {
         query::Request::Show { sent, topic, reply } => {
             let (topic, voucher) = issue(topic, sent.method);
             let show = query::open_show(&keys, &Forwarded::new(voucher, sent), 0)
-                .expect("a request its client sent");
+                .expect("a request its client sent")
+                .expect("a show the worker can run");
             Request::Show {
                 topic,
                 show,

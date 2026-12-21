@@ -220,6 +220,7 @@ fn forwarded(sent: Sent, topic: TopicId, expiry: u64) -> Forwarded {
         connection: CONNECTION,
         identity: IdentityId([1; 16]),
         topic,
+        named: true,
         method: sent.method,
         id: sent.id,
         hash: sent.hash,
@@ -238,7 +239,7 @@ impl From<Searching> for Search {
     fn from(Searching { topic, query }: Searching) -> Self {
         let args = SearchArgs { query };
         let sent = sent(|client| {
-            client.search(topic, &args).unwrap();
+            client.search(Some(topic), &args).unwrap();
         });
         Search {
             forwarded: forwarded(sent, topic, u64::MAX),
@@ -264,7 +265,7 @@ impl From<Showing> for Show {
             from: showing.from,
         };
         let sent = sent(|client| {
-            client.show(showing.topic, &args).unwrap();
+            client.show(Some(showing.topic), &args).unwrap();
         });
         Show {
             forwarded: forwarded(sent, showing.topic, u64::MAX),
@@ -822,7 +823,7 @@ fn a_request_vouched_for_on_another_topic_than_it_names_is_rejected_and_reported
         query: search(&["alpha5"]).query,
     };
     let searched = sent(|client| {
-        client.search(TOPIC, &args).unwrap();
+        client.search(Some(TOPIC), &args).unwrap();
     });
     let log = Log::start();
     let answered = worker.serving(&KEYS).search(
@@ -842,7 +843,7 @@ fn a_request_vouched_for_on_another_topic_than_it_names_is_rejected_and_reported
         from: None,
     };
     let shown = sent(|client| {
-        client.show(OTHER, &args).unwrap();
+        client.show(Some(OTHER), &args).unwrap();
     });
     let log = Log::start();
     let answered = worker.serving(&KEYS).show(Show {
@@ -2300,7 +2301,7 @@ fn a_denial_for_another_topic_than_its_request_names_gets_no_answer_and_is_repor
 }
 
 #[test]
-fn a_request_whose_topic_field_is_not_16_bytes_is_answered_invalid_under_a_denial_naming_none() {
+fn a_request_whose_topic_field_is_not_16_bytes_is_answered_under_a_denial_naming_none() {
     let mut readers = readers(STREAMS, true);
     let mut worker = Worker::new(
         &mut readers,
@@ -2332,12 +2333,17 @@ fn a_request_whose_topic_field_is_not_16_bytes_is_answered_invalid_under_a_denia
         let answer = worker
             .serving(&KEYS)
             .deny(unnamed)
-            .expect("an invalid request is answered");
-        let invalid = wire::Answer::Invalid(format!("the topic id is {len} bytes, not 16"))
+            .expect("a request naming no topic is answered");
+        let expected = if len == 0 {
+            wire::Answer::Denied
+        } else {
+            wire::Answer::Invalid(format!("the topic id is {len} bytes, not 16 or none"))
+        };
+        let expected = expected
             .authenticate(&connection_key_root().response_key(CONNECTION), 0, &hash)
             .unwrap();
-        assert_eq!(answer.message(), invalid.message(), "{len}");
-        assert_eq!(answer.tag(), invalid.tag(), "{len}");
+        assert_eq!(answer.message(), expected.message(), "{len}");
+        assert_eq!(answer.tag(), expected.tag(), "{len}");
     }
 }
 

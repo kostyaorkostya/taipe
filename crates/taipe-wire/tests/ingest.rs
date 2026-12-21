@@ -64,6 +64,7 @@ fn forwarded(sent: &Sent) -> Forwarded {
         connection: CONNECTION,
         identity: IdentityId([5; 16]),
         topic: TopicId([6; 16]),
+        named: false,
         method: sent.method,
         id: sent.id,
         hash: sent.hash,

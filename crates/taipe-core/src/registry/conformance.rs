@@ -54,6 +54,8 @@ macro_rules! registry_conformance {
             authorize_returns_the_identitys_topic,
             authorize_denies_a_topic_named_other_than_the_identitys,
             authorize_per_topic_allows_only_an_allowed_live_topic,
+            authorize_naming_no_topic_takes_the_only_live_allowed_topic,
+            authorize_naming_no_topic_denies_none_or_several_live_allowed_topics,
             authorize_denies_missing_capability,
             holds_counts_topics_not_deleted_and_list,
             authorize_denies_revoked_and_unknown_identities,
@@ -1041,12 +1043,7 @@ pub fn authorize_denies_a_topic_named_other_than_the_identitys(registries: &mut 
             registry.authorize(identity_id(2), access, Some(topic_id(1))),
             Ok(topic_id(1))
         );
-        for named in [
-            Some(topic_id(2)),
-            Some(topic_id(3)),
-            Some(topic_id(9)),
-            None,
-        ] {
+        for named in [Some(topic_id(2)), Some(topic_id(3)), Some(topic_id(9))] {
             assert_eq!(
                 registry.authorize(identity_id(2), access, named),
                 Err(Denied::NoUsableTopic),
@@ -1099,6 +1096,80 @@ pub fn authorize_per_topic_allows_only_an_allowed_live_topic(registries: &mut dy
         registry.authorize(identity_id(1), Access::Write, Some(topic_id(1))),
         Err(Denied::Lacks(Access::Write))
     );
+}
+
+pub fn authorize_naming_no_topic_takes_the_only_live_allowed_topic(
+    registries: &mut dyn Registries,
+) {
+    for n in 1..=3 {
+        apply(registries, create_topic(n, &n.to_string()));
+    }
+    apply(
+        registries,
+        add_reader(
+            1,
+            "r",
+            &[
+                (topic_id(1), Capabilities::READ),
+                (topic_id(2), Capabilities::ALL),
+                (topic_id(3), Capabilities::ALL),
+            ],
+            false,
+        ),
+    );
+    apply(registries, archive_topic(2));
+    apply(registries, Change::DeleteTopic { id: topic_id(3) });
+    let registry = registry(registries);
+    assert_eq!(
+        registry.authorize(identity_id(1), Access::Read, None),
+        Ok(topic_id(1))
+    );
+    assert_eq!(
+        registry.authorize(identity_id(1), Access::Search, None),
+        Err(Denied::Lacks(Access::Search))
+    );
+}
+
+pub fn authorize_naming_no_topic_denies_none_or_several_live_allowed_topics(
+    registries: &mut dyn Registries,
+) {
+    for n in 1..=3 {
+        apply(registries, create_topic(n, &n.to_string()));
+    }
+    apply(
+        registries,
+        add_reader(
+            1,
+            "several",
+            &[
+                (topic_id(1), Capabilities::ALL),
+                (topic_id(2), Capabilities::ALL),
+            ],
+            false,
+        ),
+    );
+    apply(
+        registries,
+        add_reader(2, "archived", &[(topic_id(3), Capabilities::ALL)], false),
+    );
+    apply(registries, add_reader(3, "listing", &[], true));
+    apply(registries, archive_topic(3));
+    let authorize = |registries: &mut dyn Registries, identity, access| {
+        registry(registries).authorize(identity_id(identity), access, None)
+    };
+    for access in [Access::Read, Access::Search] {
+        for identity in [1, 2, 3] {
+            assert_eq!(
+                authorize(registries, identity, access),
+                Err(Denied::NoUsableTopic),
+                "{access:?} {identity}"
+            );
+        }
+    }
+    apply(registries, archive_topic(2));
+    for access in [Access::Read, Access::Search] {
+        assert_eq!(authorize(registries, 1, access), Ok(topic_id(1)));
+    }
 }
 
 pub fn authorize_denies_missing_capability(registries: &mut dyn Registries) {

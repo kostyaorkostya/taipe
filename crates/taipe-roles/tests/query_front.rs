@@ -655,7 +655,10 @@ impl<S: AsyncRead + AsyncWrite> Cli<S> {
             terms: vec![term.to_owned()],
             ..Query::default()
         };
-        let id = self.client.search(TOPIC, &SearchArgs { query }).unwrap();
+        let id = self
+            .client
+            .search(Some(TOPIC), &SearchArgs { query })
+            .unwrap();
         self.flush().await;
         id
     }
@@ -678,7 +681,7 @@ async fn a_cli_searches_and_shows_through_the_front() {
 
     cli.client
         .show(
-            TOPIC,
+            Some(TOPIC),
             &ShowArgs {
                 entry: page.hits[0].reference.0.clone(),
                 before: 1,
@@ -707,13 +710,89 @@ async fn a_cli_searches_and_shows_through_the_front() {
 }
 
 #[compio::test]
+async fn a_cli_naming_no_topic_searches_and_shows_its_identitys_only_topic() {
+    let front = front_with(config(), 2).await;
+    let mut cli = connect(&front, READER).await;
+    let query = Query {
+        terms: vec!["beta".to_owned()],
+        ..Query::default()
+    };
+    cli.client.search(None, &SearchArgs { query }).unwrap();
+    cli.flush().await;
+    let Some(Event::Search {
+        answer: Ok(page), ..
+    }) = cli.event().await
+    else {
+        panic!("not searched");
+    };
+    assert_eq!(page.hits.len(), 1);
+    assert_eq!(page.hits[0].snippet.text, "beta");
+    cli.client
+        .show(
+            None,
+            &ShowArgs {
+                entry: page.hits[0].reference.0.clone(),
+                before: 0,
+                after: 0,
+                from: None,
+            },
+        )
+        .unwrap();
+    cli.flush().await;
+    let Some(Event::Show {
+        answer: Ok(shown), ..
+    }) = cli.event().await
+    else {
+        panic!("not shown");
+    };
+    assert_eq!(shown.entries[0].docs[0].text, "beta");
+}
+
+#[compio::test]
+async fn a_cli_naming_no_topic_whose_identity_is_allowed_several_is_denied() {
+    let second = TopicId([2; 16]);
+    let mut registry = registry();
+    apply(
+        &mut registry,
+        Change::CreateTopic {
+            id: second,
+            name: "second".into(),
+        },
+    );
+    apply(
+        &mut registry,
+        Change::Allow {
+            id: READER,
+            allowance: Some((second, Capabilities::ALL)),
+        },
+    );
+    let acl = acl_server(&registry, &config()).await;
+    let front = front_on(config(), 1, acl).await;
+    let mut cli = connect(&front, READER).await;
+    let query = Query {
+        terms: vec!["beta".to_owned()],
+        ..Query::default()
+    };
+    cli.client.search(None, &SearchArgs { query }).unwrap();
+    cli.flush().await;
+    assert!(matches!(
+        cli.event().await,
+        Some(Event::Search {
+            answer: Err(Failure::Denied),
+            ..
+        })
+    ));
+    assert!(cli.page("beta").await.is_ok());
+}
+
+#[compio::test]
 async fn a_request_without_its_capability_is_denied_and_the_next_answered() {
     let front = front_with(config(), 1).await;
     let mut cli = connect(&front, SEARCHER).await;
     let page = cli.page("beta").await.unwrap();
     cli.client
         .show(
-            TOPIC,
+            Some(TOPIC),
             &ShowArgs {
                 entry: page.hits[0].reference.0.clone(),
                 before: 0,
@@ -761,13 +840,13 @@ async fn a_request_on_a_topic_not_its_identitys_is_denied_alike_and_the_next_ans
     for topic in [elsewhere, TopicId([3; 16])] {
         cli.client
             .search(
-                topic,
+                Some(topic),
                 &SearchArgs {
                     query: query.clone(),
                 },
             )
             .unwrap();
-        cli.client.show(topic, &show).unwrap();
+        cli.client.show(Some(topic), &show).unwrap();
         cli.flush().await;
         assert!(
             matches!(
@@ -790,7 +869,7 @@ async fn a_request_on_a_topic_not_its_identitys_is_denied_alike_and_the_next_ans
             "{topic:?}"
         );
     }
-    cli.client.show(TOPIC, &show).unwrap();
+    cli.client.show(Some(TOPIC), &show).unwrap();
     cli.flush().await;
     assert!(matches!(
         cli.event().await,
@@ -880,7 +959,7 @@ async fn a_request_past_its_identitys_queue_is_busy_and_a_later_one_on_its_conne
     front.settle().await;
     cli.client
         .show(
-            TOPIC,
+            Some(TOPIC),
             &ShowArgs {
                 entry: page.hits[0].reference.0.clone(),
                 before: 0,
@@ -1076,11 +1155,11 @@ async fn requests_are_authorized_in_the_order_read_while_every_lane_is_busy() {
             ..Query::default()
         },
     };
-    cli.client.show(TOPIC, &show).unwrap();
-    cli.client.search(TOPIC, &search).unwrap();
-    cli.client.show(TOPIC, &show).unwrap();
-    cli.client.show(TOPIC, &show).unwrap();
-    cli.client.search(TOPIC, &search).unwrap();
+    cli.client.show(Some(TOPIC), &show).unwrap();
+    cli.client.search(Some(TOPIC), &search).unwrap();
+    cli.client.show(Some(TOPIC), &show).unwrap();
+    cli.client.show(Some(TOPIC), &show).unwrap();
+    cli.client.search(Some(TOPIC), &search).unwrap();
     cli.flush().await;
     let mut methods = Vec::new();
     for _ in 0..5 {
@@ -1169,7 +1248,7 @@ async fn a_search_the_worker_cannot_run_as_asked_is_invalid_and_the_connection_s
         ..Query::default()
     };
     cli.client
-        .search(TOPIC, &SearchArgs { query: backwards })
+        .search(Some(TOPIC), &SearchArgs { query: backwards })
         .unwrap();
     cli.flush().await;
     let Some(Event::Search { answer, .. }) = cli.event().await else {
@@ -1233,7 +1312,7 @@ async fn a_show_whose_mac_fails_goes_unanswered_and_ends_the_connection_as_broke
     );
     cli.client
         .show(
-            TOPIC,
+            Some(TOPIC),
             &ShowArgs {
                 entry: "zyxwvuts".to_owned(),
                 before: 0,
@@ -1476,7 +1555,7 @@ async fn a_cli_that_stops_reading_is_paused_and_then_gets_every_answer() {
     };
     let mut cli = connect_past_the_cap(&front, OTHER).await;
     for _ in 0..20 {
-        cli.client.show(TOPIC, &show).unwrap();
+        cli.client.show(Some(TOPIC), &show).unwrap();
     }
     cli.flush().await;
     compio::time::sleep(Duration::from_millis(100)).await;
@@ -1504,7 +1583,7 @@ async fn a_cli_that_never_reads_is_dropped_and_frees_its_slot() {
     };
     let mut cli = connect_past_the_cap(&front, READER).await;
     for _ in 0..60 {
-        cli.client.show(TOPIC, &show).unwrap();
+        cli.client.show(Some(TOPIC), &show).unwrap();
     }
     cli.flush().await;
     compio::time::sleep(Duration::from_secs(1)).await;
@@ -1677,7 +1756,7 @@ async fn one_identitys_denials_wait_their_turn_and_do_not_hold_back_anothers_sea
     let mut denied = connect(&front, SEARCHER).await;
     let show = beta(&mut denied).await;
     for _ in 0..8 {
-        denied.client.show(TOPIC, &show).unwrap();
+        denied.client.show(Some(TOPIC), &show).unwrap();
     }
     denied.flush().await;
     front.settle().await;
@@ -1712,7 +1791,7 @@ async fn a_denial_waits_for_a_lane_like_a_search_and_is_busy_once_its_turn_comes
     let mut slow = connect(&front, READER).await;
     slow.search("slow").await;
     front.started("slow").await;
-    denied.client.show(TOPIC, &show).unwrap();
+    denied.client.show(Some(TOPIC), &show).unwrap();
     denied.flush().await;
     front.settle().await;
     compio::time::sleep(config().show_budget + Duration::from_millis(200)).await;
@@ -1724,7 +1803,7 @@ async fn a_denial_waits_for_a_lane_like_a_search_and_is_busy_once_its_turn_comes
             ..
         })
     ));
-    denied.client.show(TOPIC, &show).unwrap();
+    denied.client.show(Some(TOPIC), &show).unwrap();
     denied.flush().await;
     assert!(matches!(
         denied.event().await,
@@ -1748,10 +1827,10 @@ async fn a_denial_queued_counts_against_its_identitys_queue() {
     let mut slow = connect(&front, READER).await;
     slow.search("slow").await;
     front.started("slow").await;
-    denied.client.show(TOPIC, &show).unwrap();
+    denied.client.show(Some(TOPIC), &show).unwrap();
     denied.flush().await;
     front.settle().await;
-    denied.client.show(TOPIC, &show).unwrap();
+    denied.client.show(Some(TOPIC), &show).unwrap();
     denied.flush().await;
     front.settle().await;
     front.searched.lock().unwrap().stopped = true;

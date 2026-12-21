@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroUsize;
 use std::time::Duration;
 use taipe_core::clock::Instant;
@@ -741,6 +741,7 @@ fn voucher(request: &Authorize, identity: IdentityId, expiry: u64) -> Vouched {
         connection: request.connection,
         identity,
         topic: TOPIC,
+        named: request.topic.is_some() && matches!(request.method, Method::Search | Method::Show),
         method: request.method,
         id: request.id,
         hash: request.hash,
@@ -1096,7 +1097,7 @@ fn vouched_until(method: Method) -> u64 {
 }
 
 #[test]
-fn a_query_naming_no_topic_gets_a_denial_voucher_naming_none_once_the_registry_is_read() {
+fn a_query_naming_no_topic_runs_on_the_only_allowed_topic_once_the_registry_is_read() {
     let registry = registry();
     let mut reader = registry.reader();
     let failing = Cell::new(false);
@@ -1110,24 +1111,75 @@ fn a_query_naming_no_topic_gets_a_denial_voucher_naming_none_once_the_registry_i
         topic: None,
         ..request(connection, method, id)
     };
-    let log = Log::start();
     for (method, id) in [(Method::Search, 1), (Method::Show, 2)] {
+        let request = unnamed(method, id);
+        let vouched = authorize(&mut server, &request);
         assert_eq!(
-            authorize(&mut server, &unnamed(method, id)),
-            Err(Unvouched::Denied)
+            vouched,
+            Ok(voucher(&request, READER, vouched_until(method)))
         );
+        assert!(vouched.is_ok_and(|(authorized, _)| !authorized.named));
     }
-    let logged = log.take();
-    assert!(
-        logged.contains("names no topic the identity may use"),
-        "{logged}"
-    );
-    assert!(!logged.contains("ERROR"), "{logged}");
     failing.set(true);
     assert_eq!(
         authorize(&mut server, &unnamed(Method::Search, 3)),
         Err(Unvouched::Unavailable)
     );
+}
+
+/// Adds `topic`, live, and gives `READER` an allowance of it.
+fn allow_reader(registry: &mut MemoryRegistry, topic: TopicId) {
+    apply(
+        registry,
+        Change::CreateTopic {
+            id: topic,
+            name: format!("topic {}", topic.0[0]),
+        },
+    );
+    apply(
+        registry,
+        Change::Allow {
+            id: READER,
+            allowance: Some((topic, Capabilities::ALL)),
+        },
+    );
+}
+
+#[test]
+fn a_query_naming_no_topic_of_an_identity_allowed_none_or_several_gets_a_denial_naming_none() {
+    let mut registry = registry();
+    let lister = PublicKey([21; 32]);
+    apply(
+        &mut registry,
+        Change::AddIdentity {
+            id: IdentityId([21; 16]),
+            name: "lister".into(),
+            key: lister,
+            write_topic: None,
+            allowances: BTreeMap::new(),
+            list: true,
+        },
+    );
+    allow_reader(&mut registry, TopicId([2; 16]));
+    let mut reader = registry.reader();
+    let mut server = query_server(&mut reader);
+    for key in [lister, READER_KEY] {
+        let connection = connected(&mut server, key, Listener::Query);
+        for (method, id) in [(Method::Search, 1), (Method::Show, 2)] {
+            let request = Authorize {
+                topic: None,
+                ..request(connection, method, id)
+            };
+            let log = Log::start();
+            let denied = authorize(&mut server, &request);
+            let logged = log.take();
+            assert_eq!(denied, Err(Unvouched::Denied), "{key:?} {method:?}");
+            assert!(
+                logged.contains("names no topic the identity may use"),
+                "{logged}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1796,74 +1848,212 @@ fn a_denied_request_gets_a_denial_voucher_its_worker_opens_with_the_request_its_
     assert!(wire::open_denied(&keys, &denied, limits.line_ceiling).is_ok());
 }
 
+/// Returns the search or show of `method` and `id` with the topic field
+/// `topic` as its client on `connection` sends it, with its genuine `Mac`,
+/// and the `Authorize` its front asks with.
+fn client_query(
+    connection: ConnectionId,
+    method: Method,
+    id: u64,
+    topic: &[u8],
+) -> (taipe_wire::auth::Sent, Authorize) {
+    let body = match method {
+        Method::Search => query_request::Body::Search(v1::SearchRequest::default()),
+        Method::Show => query_request::Body::Show(v1::ShowRequest {
+            entry: "zyx".to_owned(),
+            ..v1::ShowRequest::default()
+        }),
+        Method::Head | Method::Append | Method::List => unreachable!("not a search or a show"),
+    };
+    let message = QueryClientMessage {
+        body: Some(query_client_message::Body::Request(v1::QueryRequest {
+            id,
+            topic: Bytes::copy_from_slice(topic),
+            body: Some(body),
+        })),
+    };
+    let mut bytes = Vec::new();
+    write_message(&mut bytes, &message).unwrap();
+    write_message(
+        &mut bytes,
+        &QueryClientMessage {
+            body: Some(query_client_message::Body::Mac(v1::Mac {
+                tag: Bytes::from_static(&[0; 32]),
+            })),
+        },
+    )
+    .unwrap();
+    let mut front = QueryServer::new(wire::Limits { max_in_flight: 1 });
+    front.push(&bytes);
+    let request = front.next_request().unwrap().unwrap();
+    let sent = request.sent().clone();
+    let sent = taipe_wire::auth::Sent {
+        mac: connection_key_root()
+            .request_key(connection)
+            .mac(method, id, &sent.hash),
+        ..sent
+    };
+    let authorize = Authorize {
+        connection,
+        method: sent.method,
+        id: sent.id,
+        hash: sent.hash,
+        topic: request.topic(),
+    };
+    (sent, authorize)
+}
+
+/// What the query worker answers the search or show of `method` and `id`
+/// with the topic field `topic` that a client on `connection` sent, once
+/// `server` authorized it: the answer and the message it is sent as, or
+/// `None` if the worker runs it.
+fn worker_answer(
+    server: &mut Server<'_>,
+    connection: ConnectionId,
+    method: Method,
+    id: u64,
+    topic: &[u8],
+) -> Option<(wire::Answer, Vec<u8>)> {
+    use taipe_wire::auth::Forwarded;
+
+    let keys = WorkerKeys::new(voucher_key(), connection_key_root());
+    let (sent, authorize) = client_query(connection, method, id, topic);
+    let hash = sent.hash;
+    let answer = match server.authorize_at(&authorize, Instant::from_nanos(AUTHORIZED)) {
+        Ok(voucher) => {
+            let forwarded = Forwarded::new(voucher, sent);
+            let opened = match method {
+                Method::Search => {
+                    wire::open_search(&keys, &forwarded, AUTHORIZED).map(|args| args.map(drop))
+                }
+                _ => wire::open_show(&keys, &forwarded, AUTHORIZED).map(|args| args.map(drop)),
+            };
+            wire::Answer::Invalid(opened.unwrap().err()?)
+        }
+        Err(Unauthorized::Denied(denial)) => {
+            wire::open_denied(&keys, &Forwarded::new(denial, sent)).unwrap()
+        }
+        Err(other) => panic!("neither vouched nor denied: {other:?}"),
+    };
+    let message = answer
+        .clone()
+        .authenticate(&connection_key_root().response_key(connection), id, &hash)
+        .unwrap()
+        .message()
+        .to_vec();
+    Some((answer, message))
+}
+
 #[test]
 fn a_query_its_client_sent_is_answered_denied_or_invalid_by_its_worker_by_the_topic_it_names() {
-    use bytes::Bytes;
-    use taipe_proto::query::v1::{self, QueryClientMessage, query_client_message, query_request};
-    use taipe_wire::auth::Forwarded;
-    use taipe_wire::message::write_message;
-    use taipe_wire::query::{self as wire, Answer, QueryServer};
+    let mut registry = registry();
+    allow_reader(&mut registry, TopicId([2; 16]));
+    let mut reader = registry.reader();
+    let mut server = query_server(&mut reader);
+    let connection = connected(&mut server, READER_KEY, Listener::Query);
+    let answers: Vec<_> = [(1, &[4; 16][..]), (2, &[]), (3, &[4; 3])]
+        .into_iter()
+        .map(|(id, topic)| {
+            worker_answer(&mut server, connection, Method::Show, id, topic)
+                .map(|(answer, _)| answer)
+        })
+        .collect();
+    assert_eq!(
+        answers,
+        [
+            Some(wire::Answer::Denied),
+            Some(wire::Answer::Denied),
+            Some(wire::Answer::Invalid(
+                "the topic id is 3 bytes, not 16 or none".to_owned()
+            )),
+        ]
+    );
+}
 
+#[test]
+fn a_topic_field_neither_empty_nor_16_bytes_is_invalid_also_from_an_identity_with_one_topic() {
     let registry = registry();
     let mut reader = registry.reader();
     let mut server = query_server(&mut reader);
     let connection = connected(&mut server, READER_KEY, Listener::Query);
-    let root = connection_key_root();
-    let keys = WorkerKeys::new(voucher_key(), connection_key_root());
-    for (id, topic, answered) in [
-        (1, vec![4; 16], Answer::Denied),
-        (
-            2,
-            vec![4; 3],
-            Answer::Invalid("the topic id is 3 bytes, not 16".to_owned()),
-        ),
-    ] {
-        let message = QueryClientMessage {
-            body: Some(query_client_message::Body::Request(v1::QueryRequest {
-                id,
-                topic: Bytes::from(topic),
-                body: Some(query_request::Body::Show(v1::ShowRequest {
-                    entry: "zyx".to_owned(),
-                    ..v1::ShowRequest::default()
-                })),
-            })),
-        };
-        let mut bytes = Vec::new();
-        write_message(&mut bytes, &message).unwrap();
-        write_message(
-            &mut bytes,
-            &QueryClientMessage {
-                body: Some(query_client_message::Body::Mac(v1::Mac {
-                    tag: Bytes::from_static(&[0; 32]),
-                })),
-            },
-        )
-        .unwrap();
-        let mut front = QueryServer::new(wire::Limits { max_in_flight: 1 });
-        front.push(&bytes);
-        let request = front.next_request().unwrap().unwrap();
-        let sent = request.sent().clone();
-        let sent = taipe_wire::auth::Sent {
-            mac: root
-                .request_key(connection)
-                .mac(Method::Show, id, &sent.hash),
-            ..sent
-        };
-        let authorize = Authorize {
-            connection,
-            method: sent.method,
-            id: sent.id,
-            hash: sent.hash,
-            topic: request.topic(),
-        };
-        let Err(Unauthorized::Denied(denial)) =
-            server.authorize_at(&authorize, Instant::from_nanos(AUTHORIZED))
-        else {
-            panic!("the request is not denied");
-        };
-        let denied = Forwarded::new(denial, sent);
-        assert_eq!(wire::open_denied(&keys, &denied).unwrap(), answered);
+    for (method, id) in [(Method::Search, 1), (Method::Show, 2)] {
+        assert_eq!(
+            worker_answer(&mut server, connection, method, id, &[4; 17]).map(|(answer, _)| answer),
+            Some(wire::Answer::Invalid(
+                "the topic id is 17 bytes, not 16 or none".to_owned()
+            )),
+            "{method:?}"
+        );
     }
+    assert_eq!(
+        worker_answer(&mut server, connection, Method::Show, 3, &[]),
+        None
+    );
+}
+
+#[test]
+fn every_refusal_of_a_query_naming_no_topic_is_the_message_a_disallowed_topic_gets() {
+    let second = TopicId([2; 16]);
+    let disallowed = TopicId([3; 16]);
+    let mut registry = registry();
+    for (id, name) in [(second, "second"), (disallowed, "disallowed")] {
+        apply(
+            &mut registry,
+            Change::CreateTopic {
+                id,
+                name: name.into(),
+            },
+        );
+    }
+    let identities = [
+        ("none", PublicKey([21; 32]), Vec::new()),
+        (
+            "several",
+            PublicKey([22; 32]),
+            vec![(TOPIC, Capabilities::ALL), (second, Capabilities::ALL)],
+        ),
+        (
+            "lacking",
+            PublicKey([23; 32]),
+            vec![(TOPIC, Capabilities::READ)],
+        ),
+        (
+            "named",
+            PublicKey([24; 32]),
+            vec![(TOPIC, Capabilities::ALL)],
+        ),
+    ];
+    for (name, key, allowances) in &identities {
+        apply(
+            &mut registry,
+            Change::AddIdentity {
+                id: IdentityId([key.0[0]; 16]),
+                name: (*name).into(),
+                key: *key,
+                write_topic: None,
+                allowances: allowances.iter().copied().collect(),
+                list: true,
+            },
+        );
+    }
+    let mut reader = registry.reader();
+    let mut server = query_server(&mut reader);
+    let mut messages = Vec::new();
+    for (name, key, _) in identities {
+        let connection = connected(&mut server, key, Listener::Query);
+        let topic: &[u8] = if name == "named" { &disallowed.0 } else { &[] };
+        let Some((answer, message)) =
+            worker_answer(&mut server, connection, Method::Search, 1, topic)
+        else {
+            panic!("{name}: runs");
+        };
+        assert_eq!(answer, wire::Answer::Denied, "{name}");
+        messages.push(message);
+    }
+    assert!(
+        messages.windows(2).all(|pair| pair[0] == pair[1]),
+        "{messages:?}"
+    );
 }
 
 #[test]

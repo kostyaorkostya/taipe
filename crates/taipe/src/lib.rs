@@ -496,7 +496,7 @@ impl Ask for Searching<'_> {
     type Answer = Page;
 
     fn send(&self, client: &mut QueryClient) -> Result<u64, SendError> {
-        client.search(self.topic, self.args)
+        client.search(Some(self.topic), self.args)
     }
 
     fn take(event: Event) -> Result<Result<Self::Answer, Failure>, Event> {
@@ -555,7 +555,7 @@ impl Ask for Showing<'_> {
     type Answer = Shown;
 
     fn send(&self, client: &mut QueryClient) -> Result<u64, SendError> {
-        client.show(self.topic, self.args)
+        client.show(Some(self.topic), self.args)
     }
 
     fn take(event: Event) -> Result<Result<Self::Answer, Failure>, Event> {

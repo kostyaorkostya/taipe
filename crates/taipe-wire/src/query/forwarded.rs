@@ -16,8 +16,8 @@ use taipe_proto::query::v1::{
 use super::convert::Wire;
 use super::{Failure, ListArgs, SearchArgs, ShowArgs};
 use crate::auth::{
-    Authenticated, CheckError, DenialVoucher, Forwarded, ListVoucher, Method, Rejection,
-    ResponseKey, WorkerKeys,
+    Authenticated, Authorized, CheckError, DenialVoucher, Forwarded, ListVoucher, Method,
+    Rejection, ResponseKey, WorkerKeys,
 };
 use crate::message::{self, MAX_MESSAGE};
 use crate::noise::HASH_LEN;
@@ -77,8 +77,9 @@ impl Answer {
 }
 
 /// Checks `forwarded` at `now` as [`WorkerKeys::open`] does, and that it is
-/// the search its voucher names, on the voucher's topic, and returns what
-/// it asks, or why it cannot run as asked, for the client to read.
+/// the search its voucher names, on the voucher's topic as [`vouched`]
+/// checks it, and returns what it asks, or why it cannot run as asked, for
+/// the client to read.
 ///
 /// # Errors
 ///
@@ -92,13 +93,13 @@ pub fn open_search(
     let authorized = &forwarded.voucher.authorized;
     let messages = keys.open(forwarded, now, &|_| 1)?;
     let (search, topic) = search(messages, authorized.method, authorized.id)?;
-    vouched(&topic, authorized.topic)?;
-    Ok(search)
+    Ok(vouched(&topic, authorized)?.and(search))
 }
 
 /// Checks `forwarded` at `now` as [`WorkerKeys::open`] does, and that it is
-/// the show its voucher names, on the voucher's topic, and returns what it
-/// asks.
+/// the show its voucher names, on the voucher's topic as [`vouched`] checks
+/// it, and returns what it asks, or why it cannot run as asked, for the
+/// client to read.
 ///
 /// # Errors
 ///
@@ -108,12 +109,11 @@ pub fn open_show(
     keys: &WorkerKeys,
     forwarded: &Forwarded,
     now: u64,
-) -> Result<ShowArgs, CheckError> {
+) -> Result<Result<ShowArgs, String>, CheckError> {
     let authorized = &forwarded.voucher.authorized;
     let messages = keys.open(forwarded, now, &|_| 1)?;
     let (show, topic) = show(messages, authorized.method, authorized.id)?;
-    vouched(&topic, authorized.topic)?;
-    Ok(show)
+    Ok(vouched(&topic, authorized)?.map(|()| show))
 }
 
 /// Checks `listed` at `now` as [`WorkerKeys::open_list`] does, and that it
@@ -137,12 +137,13 @@ pub fn open_list(
 /// Checks `denied` as [`WorkerKeys::open_denied`] does, and that it is the
 /// request its denial voucher names, and returns what the worker answers
 /// it. A search or a show gets [`Answer::Denied`] if it names the topic the
-/// denial voucher names, and [`Answer::Invalid`] if its topic field is not
-/// 16 bytes and the denial voucher names no topic. A list gets
-/// [`Answer::Invalid`] if its `after` or its topic field breaks a rule, and
-/// [`Answer::Denied`] otherwise, under a denial voucher naming no topic. A
-/// search that breaks another rule its client is told about as invalid is
-/// answered as denied.
+/// denial voucher names, or if its topic field is empty and the denial
+/// voucher names no topic, and [`Answer::Invalid`] if its topic field is
+/// neither empty nor 16 bytes and the denial voucher names no topic. A list
+/// gets [`Answer::Invalid`] if its `after` or its topic field breaks a
+/// rule, and [`Answer::Denied`] otherwise, under a denial voucher naming no
+/// topic. A search that breaks another rule its client is told about as
+/// invalid is answered as denied.
 ///
 /// # Errors
 ///
@@ -170,21 +171,34 @@ pub fn open_denied(
     };
     match (TopicId::try_from(&field[..]).ok(), topic) {
         (Some(named), Some(topic)) if named == topic => Ok(Answer::Denied),
-        (None, None) => Ok(Answer::Invalid(format!(
-            "the topic id is {} bytes, not 16",
-            field.len()
-        ))),
+        (None, None) => Ok(unnamed(&field).map_or_else(Answer::Invalid, |()| Answer::Denied)),
         _ => Err(Rejection::Request),
     }
 }
 
-/// Checks that the request, whose topic field is `field`, names `topic`,
-/// the one its voucher names.
-fn vouched(field: &[u8], topic: TopicId) -> Result<(), Rejection> {
-    if TopicId::try_from(field).ok() == Some(topic) {
+/// Checks that the request, whose topic field is `field`, names the topic
+/// `authorized` names if its front named it, and otherwise names none:
+/// [`unnamed`] says whether it runs or is invalid.
+fn vouched(field: &[u8], authorized: &Authorized) -> Result<Result<(), String>, Rejection> {
+    let named = TopicId::try_from(field).ok();
+    match (authorized.named, named) {
+        (true, Some(named)) if named == authorized.topic => Ok(Ok(())),
+        (false, None) => Ok(unnamed(field)),
+        _ => Err(Rejection::Request),
+    }
+}
+
+/// Returns, for a search or a show whose topic field `field` is not 16
+/// bytes, nothing if it is empty, which names no topic, and otherwise why
+/// it is invalid.
+fn unnamed(field: &[u8]) -> Result<(), String> {
+    if field.is_empty() {
         Ok(())
     } else {
-        Err(Rejection::Request)
+        Err(format!(
+            "the topic id is {} bytes, not 16 or none",
+            field.len()
+        ))
     }
 }
 

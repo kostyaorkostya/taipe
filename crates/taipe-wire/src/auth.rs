@@ -455,6 +455,10 @@ pub struct Authorized {
     pub connection: ConnectionId,
     pub identity: IdentityId,
     pub topic: TopicId,
+    /// The front named `topic`; `false` for a search or a show naming no
+    /// topic, which runs on the identity's only allowed topic, and for a
+    /// head or an append.
+    pub named: bool,
     pub method: Method,
     pub id: u64,
     pub hash: [u8; HASH_LEN],
@@ -606,6 +610,7 @@ impl VoucherKey {
             .update(&authorized.connection.0)
             .update(&authorized.identity.0)
             .update(&authorized.topic.0)
+            .update(&[u8::from(authorized.named)])
             .update(&[authorized.method as u8])
             .update(&authorized.id.to_le_bytes())
             .update(&authorized.hash)

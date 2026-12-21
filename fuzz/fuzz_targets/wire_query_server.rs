@@ -48,6 +48,7 @@ fn check(request: &Request) {
             connection: CONNECTION,
             identity: IdentityId([4; 16]),
             topic,
+            named: true,
             method: sent.method,
             id: sent.id,
             hash: sent.hash,
