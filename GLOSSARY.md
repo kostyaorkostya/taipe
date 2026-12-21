@@ -559,9 +559,16 @@ trainings to skip. Not a process of its own.
 _Avoid_: watchdog for the starter as a whole
 
 **Heartbeat**:
-A process's signal to the starter that it has not hung. The indexer's and
-the verifier's also name the entry each is about to parse, the indexer's
-the training it is about to run, or nothing.
+The count a process moves on its heartbeat page, which the starter keeps
+and times: a process whose count stops moving for its timeout is killed
+and its group restarted. The indexer's and the verifier's beats also name
+the entry each is about to parse, the indexer's the training it is about
+to run, or nothing.
+
+**Serving**:
+A process serves once it has opened what it needs, has narrowed itself
+and is in its loop. It says so once in the serving slot of its heartbeat
+page, which the starter clears before each start of the process.
 
 **Metrics page**:
 Memory in which a process records its metrics, as numbers alone. Which
