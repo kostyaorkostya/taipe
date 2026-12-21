@@ -62,8 +62,9 @@ it had a hello admitted recently, within the past hour or the connection
 TTL if that is longer. A prober that shares an IPv4 address or an IPv6
 /64 with a client admitted recently goes first with it, and its flood
 holds back every source not admitted recently. Clients that reach a
-listener through one forwarder are one source to it, and so is every
-process that can connect to the forwarder's socket
+listener through one forwarder
+([spec/wire.md](spec/wire.md#handshake)) are one source to it, and so is
+every process that can connect to the forwarder's socket
 ([operations.md](operations.md#the-servers-configuration-file)). Not
 defended: a flood from many prefixes can delay a hello from a source not
 admitted recently past its handshake deadline

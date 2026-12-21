@@ -764,7 +764,7 @@ fields are refused.
 
 | Key | Meaning | Default |
 |---|---|---|
-| `server` | The ingest listener as `host:port`, resolved once as the collector starts, or as `unix:` and the absolute path of a Unix socket a forwarder relays to it ([spec/wire.md](spec/wire.md#handshake)). Only a value that begins with `unix:/` names a Unix socket. | required |
+| `server` | The ingest listener as `host:port`, resolved once as the collector starts, or as `unix:` and the absolute path of a forwarder's Unix socket ([spec/wire.md](spec/wire.md#handshake)). Only a value that begins with `unix:/` names a Unix socket. | required |
 | `credential` | The file `identity issue` printed: as given if absolute, else in `$CREDENTIALS_DIRECTORY` when it is set, else beside the configuration file. | required |
 | `rescan` | How often every root is walked whole, however quiet its watches. | `5m` |
 | `log` | As the server's. | |
@@ -921,7 +921,7 @@ The file is TOML, and unknown fields are refused.
 
 | Key | Meaning | Default |
 |---|---|---|
-| `server` | The query listener as `host:port`, or as `unix:` and the absolute path of a Unix socket a forwarder relays to it ([spec/wire.md](spec/wire.md#handshake)). Only a value that begins with `unix:/` names a Unix socket. | required |
+| `server` | The query listener as `host:port`, or as `unix:` and the absolute path of a forwarder's Unix socket ([spec/wire.md](spec/wire.md#handshake)). Only a value that begins with `unix:/` names a Unix socket. | required |
 | `credential` | The file `identity issue` printed: as given if absolute, else beside the configuration file. | required |
 | `topic` | The id of the topic every command but `topics` reads, in hex as `--topic` takes it; `--topic` overrides it. Without either, a command reads the identity's only allowed topic ([spec/registry.md](spec/registry.md#authorization)). | none |
 
