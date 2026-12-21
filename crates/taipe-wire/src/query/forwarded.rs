@@ -77,9 +77,10 @@ impl Answer {
 }
 
 /// Checks `forwarded` at `now` as [`WorkerKeys::open`] does, and that it is
-/// the search its voucher names, on the voucher's topic as [`vouched`]
-/// checks it, and returns what it asks, or why it cannot run as asked, for
-/// the client to read.
+/// the search its voucher names: naming the voucher's topic if the voucher
+/// says its front named it, and otherwise with a topic field that is not 16
+/// bytes. Returns what it asks, or why it cannot run as asked, for the
+/// client to read: a topic field neither empty nor 16 bytes among others.
 ///
 /// # Errors
 ///
@@ -97,9 +98,9 @@ pub fn open_search(
 }
 
 /// Checks `forwarded` at `now` as [`WorkerKeys::open`] does, and that it is
-/// the show its voucher names, on the voucher's topic as [`vouched`] checks
-/// it, and returns what it asks, or why it cannot run as asked, for the
-/// client to read.
+/// the show its voucher names, on its topic as [`open_search`] checks a
+/// search's. Returns what it asks, or, if its topic field is neither empty
+/// nor 16 bytes, why it cannot run as asked, for the client to read.
 ///
 /// # Errors
 ///
@@ -171,27 +172,29 @@ pub fn open_denied(
     };
     match (TopicId::try_from(&field[..]).ok(), topic) {
         (Some(named), Some(topic)) if named == topic => Ok(Answer::Denied),
-        (None, None) => Ok(unnamed(&field).map_or_else(Answer::Invalid, |()| Answer::Denied)),
+        (None, None) => {
+            Ok(invalid_unless_empty(&field).map_or_else(Answer::Invalid, |()| Answer::Denied))
+        }
         _ => Err(Rejection::Request),
     }
 }
 
 /// Checks that the request, whose topic field is `field`, names the topic
-/// `authorized` names if its front named it, and otherwise names none:
-/// [`unnamed`] says whether it runs or is invalid.
+/// `authorized` names if its front named it, and otherwise names none, in
+/// which case [`invalid_unless_empty`] says whether it runs or is invalid.
 fn vouched(field: &[u8], authorized: &Authorized) -> Result<Result<(), String>, Rejection> {
     let named = TopicId::try_from(field).ok();
     match (authorized.named, named) {
         (true, Some(named)) if named == authorized.topic => Ok(Ok(())),
-        (false, None) => Ok(unnamed(field)),
+        (false, None) => Ok(invalid_unless_empty(field)),
         _ => Err(Rejection::Request),
     }
 }
 
 /// Returns, for a search or a show whose topic field `field` is not 16
-/// bytes, nothing if it is empty, which names no topic, and otherwise why
-/// it is invalid.
-fn unnamed(field: &[u8]) -> Result<(), String> {
+/// bytes, `Ok` if it is empty, which names no topic, and otherwise why it
+/// is invalid.
+fn invalid_unless_empty(field: &[u8]) -> Result<(), String> {
     if field.is_empty() {
         Ok(())
     } else {
