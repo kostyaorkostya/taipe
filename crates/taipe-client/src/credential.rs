@@ -100,24 +100,23 @@ impl Credential {
     /// The JSON is written once in place, so that wiping it wipes every copy
     /// of the private key's digits.
     #[must_use]
+    #[allow(
+        clippy::missing_panics_doc,
+        reason = "each key's digits get a slice of twice its length"
+    )]
     pub fn to_json(&self) -> Zeroizing<Vec<u8>> {
         const PRIVATE: &[u8] = br#"{"private_key":""#;
         const SERVER: &[u8] = br#"","server_key":""#;
         const END: &[u8] = b"\"}\n";
-        const DIGITS: &[u8; 16] = b"0123456789abcdef";
         let mut json = Zeroizing::new(Vec::with_capacity(
             PRIVATE.len() + SERVER.len() + END.len() + 4 * KEY_LEN,
         ));
-        let hex = |json: &mut Vec<u8>, key: &[u8; KEY_LEN]| {
-            for byte in key {
-                json.push(DIGITS[usize::from(byte >> 4)]);
-                json.push(DIGITS[usize::from(byte & 0xf)]);
-            }
-        };
-        json.extend_from_slice(PRIVATE);
-        hex(&mut json, &self.private_key);
-        json.extend_from_slice(SERVER);
-        hex(&mut json, &self.server_key);
+        for (before, key) in [(PRIVATE, &*self.private_key), (SERVER, &self.server_key)] {
+            json.extend_from_slice(before);
+            let at = json.len();
+            json.resize(at + 2 * KEY_LEN, 0);
+            hex::encode_to_slice(key, &mut json[at..]).expect("two digits a byte");
+        }
         json.extend_from_slice(END);
         json
     }
