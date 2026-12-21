@@ -757,6 +757,49 @@ This term holds only within the output of `status`:
   often under load; a search fails as unavailable for it. SQLite 3.55.0
   fixes it, and taipe takes the fix when rusqlite bundles it.
 
+## A client's credential
+
+The admin server's `identity issue` makes a credential and prints it.
+Instead, `taipe keygen` and `taipe-collector keygen` make the key pair on
+the client host, and the operator grants its public key with `identity
+grant --key`, so the private key never leaves that host. Both commands
+are the same:
+
+- `keygen --server-key <hex>` takes the server's public key, as each front
+  reports it and `taipe-server public-key` prints it. It reads no
+  configuration, connects to nothing and does not narrow itself; the
+  client narrows itself as before when it runs.
+- With `-o <file>` (`--output`) it writes the credential to a new file of
+  mode 0600, less the umask, and syncs it and its directory. It refuses a
+  file that exists, leaving it as it is. It then prints the public key on
+  standard output. Without `-o` it prints the credential on standard
+  output and the public key on standard error.
+- The credential is one line of JSON holding the `private_key` and
+  `server_key` that `identity issue` prints, without the `identity`. The
+  public key is 64 hex digits, as `identity grant --key` takes it.
+- It exits 0 once both are written, 1 when it cannot draw random bytes,
+  write the file or print, and 2 for a command line it refuses.
+
+A configuration's `credential` names a credential file, or holds the
+credential inline as a table of the same two keys:
+
+```toml
+[credential]
+private_key = "…"
+server_key = "…"
+```
+
+A configuration that does both gives `credential` twice and is refused.
+Inline, whoever can read the configuration file can act as the identity,
+so the file needs the protection a credential file has: readable by the
+client's user alone. Under the shipped collector unit the credential file
+comes through `LoadCredential=`, which systemd makes readable by the
+service alone, while `/etc/taipe/collector.toml` is read by the
+collector's user itself, so an inline credential there has only that
+file's own owner and mode to protect it. A query CLI's agent can read its
+key either way ([spec/search.md](spec/search.md#query-cli)). A
+configuration refused is reported without quoting its lines.
+
 ## Running the collector
 
 `taipe-collector --config <file>` runs it. The file is TOML, and unknown
@@ -765,7 +808,7 @@ fields are refused.
 | Key | Meaning | Default |
 |---|---|---|
 | `server` | The ingest listener as `host:port`, resolved once as the collector starts, or as `unix:` and the absolute path of a forwarder's Unix socket ([spec/wire.md](spec/wire.md#handshake)). Only a value that begins with `unix:/` names a Unix socket. | required |
-| `credential` | The file `identity issue` printed: as given if absolute, else in `$CREDENTIALS_DIRECTORY` when it is set, else beside the configuration file. | required |
+| `credential` | The file `identity issue` printed or `taipe-collector keygen` wrote: as given if absolute, else in `$CREDENTIALS_DIRECTORY` when it is set, else beside the configuration file. Or the credential itself, inline ([A client's credential](#a-clients-credential)). | required |
 | `rescan` | How often every root is walked whole, however quiet its watches. | `5m` |
 | `log` | As the server's. | |
 | `[[root]]` | One table per root: `name`, `path`, `harness`, `transcripts` and `write_once`. | |
@@ -928,7 +971,7 @@ The file is TOML, and unknown fields are refused.
 | Key | Meaning | Default |
 |---|---|---|
 | `server` | The query listener as `host:port`, or as `unix:` and the absolute path of a forwarder's Unix socket ([spec/wire.md](spec/wire.md#handshake)). Only a value that begins with `unix:/` names a Unix socket. | required |
-| `credential` | The file `identity issue` printed: as given if absolute, else beside the configuration file. | required |
+| `credential` | The file `identity issue` printed or `taipe keygen` wrote: as given if absolute, else beside the configuration file. Or the credential itself, inline ([A client's credential](#a-clients-credential)). | required |
 | `topic` | The id of the topic every command but `topics` reads, in hex as `--topic` takes it; `--topic` overrides it. Without either, a command reads the identity's only allowed topic ([spec/registry.md](spec/registry.md#authorization)). | none |
 
 What the query CLI promises an agent is in
