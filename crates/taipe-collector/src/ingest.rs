@@ -680,7 +680,7 @@ mod tests {
     use std::path::Path;
 
     use taipe_core::log::{Kept, LogRead, Lsn, ReadLimit};
-    use taipe_wire::ingest::MIN_LINE_CEILING;
+    use taipe_wire::ingest::{LINE_COST, MIN_LINE_CEILING};
 
     use super::*;
 
@@ -813,7 +813,8 @@ mod tests {
     }
 
     #[compio::test]
-    async fn a_transcript_cut_below_what_was_read_then_grown_past_it_is_the_next_generation() {
+    async fn a_transcript_truncated_below_what_was_read_then_grown_past_it_is_the_next_generation()
+    {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("s.jsonl");
         fs::write(&path, "a\n").unwrap();
@@ -843,11 +844,13 @@ mod tests {
     }
 
     #[compio::test]
-    async fn a_transcript_cut_inside_the_line_carried_past_a_full_batch_is_the_next_generation() {
+    async fn a_transcript_truncated_inside_the_line_carried_past_a_full_batch_is_the_next_generation()
+     {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("s.jsonl");
-        let [a, b, c, d] =
-            ['a', 'b', 'c', 'd'].map(|byte| format!("{}\n", byte.to_string().repeat(1799)));
+        let two_fill_a_batch = usize::try_from(MIN_LINE_CEILING / 2 - LINE_COST).unwrap();
+        let [a, b, c, d] = ['a', 'b', 'c', 'd']
+            .map(|byte| format!("{}\n", byte.to_string().repeat(two_fill_a_batch - 1)));
         fs::write(&path, format!("{a}{b}")).unwrap();
         let offered = lines(dir.path(), "s.jsonl");
         append(&path, &c);
