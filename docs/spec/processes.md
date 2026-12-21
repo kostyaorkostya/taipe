@@ -931,7 +931,8 @@ The starter watches every process it runs through a heartbeat page
   ptrace access to that process, which Landlock refuses unless that
   process is in the opener's Landlock domain or one nested in it, and each
   process narrows itself in a domain of its own. Where the kernel lacks
-  Landlock, see [threat-model.md](../threat-model.md#accepted-costs).
+  Landlock, a process allowed to open files can write every heartbeat
+  page ([threat-model.md](../threat-model.md#accepted-costs)).
 
 ## The watchdog
 

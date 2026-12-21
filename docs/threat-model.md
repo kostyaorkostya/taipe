@@ -579,12 +579,26 @@ collide with one whose streams the logs still hold
   files can then reopen another's memfd through `/proc/<pid>/fd`, which
   exposes the group keys and lets it write any metrics page, the starter's
   included, so that the metrics socket serves whatever it chooses as any
-  process's metrics and state, and any heartbeat page, so that the starter
-  kills that page's process, as a signal it can send anyway does, and,
-  unless Yama's `ptrace_scope` is 1 or more, read and write another's memory through `/proc/<pid>/mem`, which
+  process's metrics and state, and, unless Yama's `ptrace_scope` is 1 or
+  more, read and write another's memory through `/proc/<pid>/mem`, which
   gives it whatever that process holds, the backup server's channel to the
   ingest worker included
   ([ADR 0035](decisions/0035-the-backup-servers-channel-carries-no-key.md)).
+  It can also write any process's heartbeat page
+  ([spec/processes.md](spec/processes.md#heartbeat-pages)). Its filter
+  lets it signal no process but itself, so the pages give it what it had
+  no other way to do where `ptrace_scope` is 1 or more: stop any process's
+  count, so that the starter kills that process and restarts its group,
+  again after every restart; move the topic the verifier's pass resumes
+  in and the count of verifiers that began it, so that topics are passed
+  over; and set or clear any process's serving slot. It could already
+  reach the indexer's and the verifier's pages, which existed before
+  every process had one, and so stop the indexer's count, name an entry
+  or a training the starter blames and skips, and name an entry the next
+  verifier passes over. Nothing else bounds this on such a kernel:
+  following `/proc/<pid>/fd` takes the ptrace read access Yama does not
+  restrict, and the server's processes run as one user and stay dumpable,
+  so `ProtectProc=invisible` hides none of them from another.
 - Where the kernel's Landlock is older than ABI 9 (Linux 7.1), or where
   the kernel has no Landlock, a collector or a query CLI configured with a
   Unix socket can connect to any pathname Unix stream socket its user may
