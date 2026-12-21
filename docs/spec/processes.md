@@ -654,9 +654,11 @@ voucher. The worker runs the request only if, checked in this order:
 - It reports at debug level an expired voucher or list voucher and a
   client's `Mac` that does not verify, which a client can cause through
   an honest front; every other failed check it reports as an error.
-- The query worker answers `INVALID` itself, a search or a show whose
-  topic field is neither empty nor 16 bytes included, and bounds a
-  search's time by its voucher ([search.md](search.md)).
+- The query worker answers `INVALID` itself, and bounds a search's time
+  by its voucher ([search.md](search.md)). Under a voucher saying the
+  front named no topic, it answers `INVALID` a search or a show whose
+  topic field is neither empty nor 16 bytes, which passed checks 1 to 6,
+  so one whose voucher expired is answered `UNAVAILABLE` instead.
 - The ingest worker answers `DENIED` itself to a request whose topic is
   gone when it runs it.
 

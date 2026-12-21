@@ -157,7 +157,10 @@ list, an allowance of an archived or deleted topic counts for nothing.
 A client still learns what the threat model's "Holder of a credential"
 states: whether its identity is allowed exactly one live topic and, if
 it can name one, whether it is allowed another. A field neither empty nor
-16 bytes is still refused as invalid. The query CLI takes the topic from
+16 bytes is authorized as naming no topic, and refused as invalid in
+place of running or being denied; vouched for to run, it can expire
+first and be answered unavailable, as any vouched request can. The
+query CLI takes the topic from
 `--topic`, else from its configuration's `topic`, and else names none.
 Names still never go on the wire.
 

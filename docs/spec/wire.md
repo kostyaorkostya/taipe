@@ -443,7 +443,11 @@ An `End` with `FENCED` answers no request, and its tag is over:
   on the identity's only allowed topic
   ([registry.md](registry.md#authorization)).
 - A search or a `show` whose topic field is neither empty nor 16 bytes is
-  answered `INVALID`. One on a topic its identity may not use with the
+  authorized as one naming no topic, and answered `INVALID` instead of
+  running or being denied. Authorized to run, it can still be answered
+  `UNAVAILABLE` first, as any request whose voucher expires before it
+  runs ([processes.md](processes.md#what-a-worker-runs)).
+- A search or a `show` on a topic its identity may not use with the
   request's capability is answered `DENIED`, as `Failure.Reason` in the
   proto states, and so is one naming no topic from an identity allowed no
   live topic or several: the answer is the same message in each case.
