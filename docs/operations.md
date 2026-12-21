@@ -764,7 +764,7 @@ fields are refused.
 
 | Key | Meaning | Default |
 |---|---|---|
-| `server` | The ingest listener as `host:port`, resolved once as the collector starts. | required |
+| `server` | The ingest listener as `host:port`, resolved once as the collector starts, or as `unix:` and the absolute path of a Unix socket a forwarder relays to it ([spec/wire.md](spec/wire.md#handshake)). Only a value that begins with `unix:/` names a Unix socket. | required |
 | `credential` | The file `identity issue` printed: as given if absolute, else in `$CREDENTIALS_DIRECTORY` when it is set, else beside the configuration file. | required |
 | `rescan` | How often every root is walked whole, however quiet its watches. | `5m` |
 | `log` | As the server's. | |
@@ -821,6 +821,23 @@ fields are refused.
   deletion: the server keeps what it was sent.
 - It narrows itself as the server's processes do and reports `sandboxed`
   with how fully the kernel enforces Landlock.
+- With a Unix socket, it narrows itself to what is at the path as it
+  starts, and exits with status 1 when nothing is there. Ordering its
+  unit after the forwarder's (`After=` with `Requires=` or `Wants=`) is
+  enough only for a forwarder that systemd counts as started once its
+  socket exists: one whose socket a socket unit holds, or a service of
+  `Type=notify` that reports ready once it has bound the socket. For any
+  other forwarder, make the socket exist before the collector starts, or
+  give its unit a longer `RestartSec=`: under the defaults it is started
+  again 100 ms after it exits, and left failed after 5 starts within
+  10 s (systemd.service(5), systemd-system.conf(5)).
+- With a Unix socket, on a kernel whose Landlock is older than ABI 9, it
+  also warns `cannot narrow to the server's socket`, with the path: it
+  can connect to any Unix stream socket its user may reach
+  ([threat-model.md](threat-model.md#accepted-costs)). Without Landlock
+  it reports `sandboxed` as not enforced and gives no such warning. A
+  forwarder listening on a TCP port the collector reaches instead keeps
+  it to that port from Landlock ABI 4 (Linux 6.7).
 - It gives the server 2 s to answer its hello, twice as long after each
   hello left unanswered in time, up to 16 s, and 2 s again once a
   handshake succeeds.
@@ -837,7 +854,15 @@ fields are refused.
   on it fails
   ([spec/collector.md](spec/collector.md#reconnecting-before-the-lifetime-ends)).
   It gives up only when the server's worker, in an answer MAC'd under the
-  connection's response key, says its identity is denied or fenced.
+  connection's response key, says its identity is denied or fenced, or
+  when a connect to its Unix socket is refused with `EACCES`
+  ([spec/collector.md](spec/collector.md#giving-up)). From Landlock ABI 9
+  (Linux 7.1) a socket the forwarder makes anew at the path is refused
+  so, and file permissions or another security module can refuse one
+  too. It then exits with status 1 for its unit to start it again; where
+  nothing starts it again on that status, it stays down. A forwarder
+  whose socket a socket unit holds keeps the socket across the
+  forwarder's restarts (systemd.socket(5)).
 - SIGTERM or SIGINT stops it: it waits up to 10 s for the answer it is
   awaiting, says it is done, waits up to 10 s more for the server to end
   the connection, and exits. Past either wait it drops the connection,
@@ -893,7 +918,7 @@ The file is TOML, and unknown fields are refused.
 
 | Key | Meaning | Default |
 |---|---|---|
-| `server` | The query listener as `host:port`. | required |
+| `server` | The query listener as `host:port`, or as `unix:` and the absolute path of a Unix socket a forwarder relays to it ([spec/wire.md](spec/wire.md#handshake)). Only a value that begins with `unix:/` names a Unix socket. | required |
 | `credential` | The file `identity issue` printed: as given if absolute, else beside the configuration file. | required |
 | `topic` | The id of the topic every command but `topics` reads, in hex as `--topic` takes it; `--topic` overrides it. Without either, a command reads the identity's only allowed topic ([spec/registry.md](spec/registry.md#authorization)). | none |
 
