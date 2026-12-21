@@ -287,9 +287,9 @@ message Failure {
     // The identity may not make the request: it is revoked, may not use
     // the topic the request runs on with the request's capability, is
     // allowed no live topic or several when the request names none, or,
-    // for a list, does not hold `list`. A topic the server does not hold, and a deleted or
-    // archived one, are denied alike, so the failure does not tell whether
-    // the topic exists.
+    // for a list, does not hold `list`. A topic the server does not hold,
+    // and a deleted or archived one, are denied alike, so the failure does
+    // not tell whether the topic exists.
     REASON_DENIED = 1;
     // Storage failed, the server is restarting, the topic has no log yet,
     // the request's voucher or list voucher expired before it ran, the

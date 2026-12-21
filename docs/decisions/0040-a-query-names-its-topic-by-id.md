@@ -150,19 +150,19 @@ client what a denial does not.
 A search or a show may name no topic, leaving the topic field empty as a
 list does, so that a query CLI whose identity is allowed one topic runs
 without `--topic`. The ACL server then takes the identity's only allowed
-topic: the one live topic it holds an allowance of, the topic its list
-would give alone. An identity allowed no live topic or several is denied
-as for a topic it may not use, with the same message, and, as for a
-list, an allowance of an archived or deleted topic counts for nothing.
-A client still learns what the threat model's "Holder of a credential"
-states: whether its identity is allowed exactly one live topic and, if
-it can name one, whether it is allowed another. A field neither empty nor
-16 bytes is authorized as naming no topic, and refused as invalid in
-place of running or being denied; vouched for to run, it can expire
-first and be answered unavailable, as any vouched request can. The
-query CLI takes the topic from
-`--topic`, else from its configuration's `topic`, and else names none.
-Names still never go on the wire.
+topic: the one live topic it holds an allowance of, when exactly one of
+the topics it holds an allowance of is live. An identity allowed no live
+topic or several is denied as for a topic it may not use, with the same
+message, and, as for a list, an allowance of an archived or deleted
+topic counts for nothing. A client still learns what the threat model's
+"Holder of a credential" states: whether its identity is allowed exactly
+one live topic and, if it can name one, whether it is allowed another.
+A field neither empty nor 16 bytes is authorized as naming no topic, and
+refused as invalid in place of running or being denied; vouched for to
+run, it can expire first and be answered unavailable, as any vouched
+request can. The query CLI takes the topic from `--topic`, else from its
+configuration's `topic`, and else names none. Names still never go on
+the wire.
 
 The ACL server, not the CLI, picks the topic: the CLI could find it only
 by a list, which needs `list`, and only the operator gives that.
