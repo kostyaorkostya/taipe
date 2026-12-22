@@ -524,4 +524,34 @@ mod tests {
         roots.forget_file(b"claude/p/s.jsonl");
         assert_eq!(next(&mut roots, WITHIN).await, offered);
     }
+
+    #[compio::test]
+    async fn a_file_forgotten_under_the_second_root_is_offered_again_alone() {
+        let first = tempfile::TempDir::new().unwrap();
+        let second = tempfile::TempDir::new().unwrap();
+        write(first.path(), "p/s.jsonl", "a\n");
+        write(second.path(), "p/s.jsonl", "a\n");
+        let other = RootConfig {
+            name: RootName::try_from("other".to_owned()).unwrap(),
+            ..claude_root(second.path())
+        };
+        let mut roots = Roots::open(
+            &[claude_root(first.path()), other],
+            HOUR,
+            Box::new(taipe_core::clock::SystemClock),
+        )
+        .unwrap();
+        assert_eq!(
+            next(&mut roots, WITHIN).await,
+            [
+                ("claude/p/s.jsonl".to_owned(), FileKind::Lines),
+                ("other/p/s.jsonl".to_owned(), FileKind::Lines),
+            ]
+        );
+        roots.forget_file(b"other/p/s.jsonl");
+        assert_eq!(
+            next(&mut roots, WITHIN).await,
+            [("other/p/s.jsonl".to_owned(), FileKind::Lines)]
+        );
+    }
 }
