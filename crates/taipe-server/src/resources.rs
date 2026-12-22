@@ -498,7 +498,7 @@ mod tests {
     }
 
     #[test]
-    fn the_units_tasks_max_is_above_the_processes_limits_and_the_starter() {
+    fn the_units_tasks_max_is_above_the_processes_limits_and_the_starter_by_default() {
         let config = config("");
         let starter = 1;
         let needed = Process::VARIANTS

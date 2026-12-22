@@ -2725,12 +2725,17 @@ fn each_process_runs_no_more_threads_than_its_limit() {
     assert_eq!(threads.len(), Process::VARIANTS.len(), "{threads:?}");
     let own = std::fs::read_dir(format!("/proc/{starter}/task")).unwrap();
     assert_eq!(own.count(), 1, "the starter runs one thread");
+    let headroom = 4;
     for (process, count) in threads {
-        assert!(
-            count <= process.max_threads(&config),
-            "{process:?} runs {count} threads, past its limit of {}",
-            process.max_threads(&config)
-        );
+        let limit = process.max_threads(&config);
+        if matches!(process, Process::IngestFront | Process::QueryFront) {
+            assert!(
+                count <= limit,
+                "{process:?} runs {count} threads, past {limit}"
+            );
+        } else {
+            assert_eq!(count, limit - headroom, "{process:?}");
+        }
     }
 }
 
