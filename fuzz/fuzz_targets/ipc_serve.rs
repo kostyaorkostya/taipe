@@ -470,11 +470,13 @@ fuzz_target!(|data: &[u8]| {
             &*clock,
             |request, reply| acl::dispatch(&mut Refuse, request, reply),
         ),
-        3 => KEY_HOLDER.serve(
+        3 => serve::<KeyHolder>(
             &mut stream::<KeyHolder>(control, rest),
+            None,
             INCARNATION,
             MAX,
             &*clock,
+            |request, reply| KEY_HOLDER.dispatch(request, reply, &*clock),
         ),
         4 => serve::<Backup>(
             &mut stream::<Backup>(control, rest),

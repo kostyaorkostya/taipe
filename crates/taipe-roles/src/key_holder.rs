@@ -9,7 +9,7 @@ use std::time::Duration;
 use taipe_core::clock::{Clock, Instant};
 
 use serde::{Deserialize, Serialize};
-use taipe_ipc::{IncarnationId, Method, Protocol, Stream, serve_ticking};
+use taipe_ipc::{IncarnationId, Method, Protocol, Reply, Sent, Stream, serve_ticking};
 use taipe_wire::auth::{ConnectionId, ConnectionKeyRoot, Ticket, TicketKey};
 use taipe_wire::noise::{Answer, Limits, ServerKeys, StartNonce};
 use taipe_wire::{Random, RandomError};
@@ -123,12 +123,26 @@ impl<L: Limits> Server<L> {
             max_frame,
             clock,
             &mut Beating::serving(heartbeat, every),
-            |request, reply| match request {
-                Request::Handshake(handshake) => reply.answer(handshake, |handshake| {
-                    self.handshake(&handshake, clock.now())
-                }),
-            },
+            |request, reply| self.dispatch(request, reply, clock),
         )
+    }
+
+    /// Answers `request` through `reply`, minting tickets at `clock`'s time.
+    ///
+    /// # Errors
+    ///
+    /// Returns what [`Reply::answer`] returns.
+    pub fn dispatch<'a>(
+        &self,
+        request: Request,
+        reply: Reply<'a, KeyHolder>,
+        clock: &dyn Clock,
+    ) -> Result<Sent<'a>, taipe_ipc::Error> {
+        match request {
+            Request::Handshake(handshake) => reply.answer(handshake, |handshake| {
+                self.handshake(&handshake, clock.now())
+            }),
+        }
     }
 
     /// Answers `request` as [`Handshake`] asks, minting its ticket at `now`.
