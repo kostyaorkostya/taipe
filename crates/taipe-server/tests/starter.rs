@@ -755,45 +755,87 @@ fn every_process_narrows_itself_before_it_runs() {
     }
 }
 
+/// Stops the newest process of `role` that `server` spawned, reading the
+/// newest again if the one read has already gone, and returns its pid.
+fn stop_one(server: &Server, role: &str) -> i32 {
+    (0..100)
+        .find_map(|_| {
+            let pid = server.pid_of(role);
+            kill_process(Pid::from_raw(pid).unwrap(), Signal::STOP)
+                .is_ok()
+                .then_some(pid)
+        })
+        .unwrap_or_else(|| panic!("a {role} to stop"))
+}
+
+/// Waits until `server` reported `message` with `field` equal to `value`,
+/// and returns every report of `message` so far.
+fn reported_with(
+    server: &Server,
+    message: &str,
+    field: &str,
+    value: &serde_json::Value,
+) -> Vec<serde_json::Value> {
+    let mut count = 1;
+    loop {
+        let reports = server.reported(message, count);
+        if reports.iter().any(|line| &line["fields"][field] == value) {
+            return reports;
+        }
+        count += 1;
+    }
+}
+
+/// The timeouts of the tests that stop a process: long enough that a healthy
+/// process, beating every quarter of the heartbeat timeout, is killed only
+/// past a stall of the whole machine of more than three quarters of it.
+const STALLING: &str = "\n[starter]\nsuspect_timeout = \"1s\"\nheartbeat_timeout = \"5s\"\n";
+
 #[test]
 fn an_indexer_that_stops_beating_is_killed_and_started_again() {
     const KILLED: &str = "the indexer stopped beating, killing it";
     let dir = TempDir::new().unwrap();
     std::fs::create_dir(dir.path().join("data")).unwrap();
-    let server = Server::start(
-        dir.path(),
-        "\n[starter]\nsuspect_timeout = \"1s\"\nheartbeat_timeout = \"1s\"\n",
-    );
-    let stopped = (0..100)
-        .find_map(|_| {
-            let indexer = server.pid_of("indexer");
-            kill_process(Pid::from_raw(indexer).unwrap(), Signal::STOP)
-                .is_ok()
-                .then_some(indexer)
-        })
-        .expect("an indexer to stop");
-    let mut kills = 1;
-    while !server
-        .reported(KILLED, kills)
-        .iter()
-        .any(|line| line["fields"]["pid"] == stopped)
-    {
-        kills += 1;
-    }
-    let mut restarts = 1;
-    while !server
-        .reported("restarting", restarts)
-        .iter()
-        .any(|line| line["fields"]["group"] == "indexer")
-    {
-        restarts += 1;
-    }
+    let server = Server::start(dir.path(), STALLING);
+    let stopped = stop_one(&server, "indexer");
+    reported_with(&server, KILLED, "pid", &stopped.into());
+    reported_with(&server, "restarting", "group", &"indexer".into());
     let mut spawned = 1;
     while !server
         .reported("spawned", spawned)
         .iter()
         .any(|line| line["fields"]["role"] == "indexer" && line["fields"]["pid"] != stopped)
     {
+        spawned += 1;
+    }
+    let kills = server.reported(KILLED, 1);
+    assert!(
+        kills.iter().all(|line| line["fields"]["pid"] == stopped),
+        "only the stopped indexer is killed: {kills:?}"
+    );
+
+    signal(i32::try_from(server.starter.id()).unwrap(), Signal::TERM);
+    assert!(server.wait().success());
+}
+
+#[test]
+fn a_process_that_stops_beating_is_killed_and_its_group_started_again() {
+    const KILLED: &str = "the process stopped beating, killing it";
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    let server = Server::start(dir.path(), STALLING);
+    let stopped = stop_one(&server, "ingest-key-holder");
+    let kills = reported_with(&server, KILLED, "pid", &stopped.into());
+    let kill = kills
+        .iter()
+        .find(|line| line["fields"]["pid"] == stopped)
+        .unwrap();
+    assert_eq!(kill["fields"]["role"], "ingest-key-holder");
+    reported_with(&server, "restarting", "group", &"ingest".into());
+    let mut spawned = 1;
+    while !server.reported("spawned", spawned).iter().any(|line| {
+        line["fields"]["role"] == "ingest-key-holder" && line["fields"]["pid"] != stopped
+    }) {
         spawned += 1;
     }
 

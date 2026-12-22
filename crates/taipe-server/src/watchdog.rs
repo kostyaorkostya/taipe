@@ -1309,4 +1309,22 @@ mod tests {
         page.set_place(None);
         assert_eq!(page.place(), None);
     }
+
+    #[test]
+    fn the_watch_never_finds_hung_a_process_that_keeps_beating_across_timeouts() {
+        let mut watch = watch();
+        let process = Process::QueryKeyHolder;
+        let beats = Beats(Page::map(watch.hand_over(process).unwrap()).unwrap());
+        watch.started(process, AT);
+        let starter = timeouts(MINUTE / 2, MINUTE);
+        let only = |other: Process| other == process;
+        let mut now = AT;
+        for _ in 0..10 {
+            now += MINUTE / 2;
+            beats.beat();
+            assert_eq!(watch.stalled(now, &only, &starter), [], "at {now:?}");
+            assert_eq!(watch.deadline(now, &only, &starter), Some(now + MINUTE));
+        }
+        assert_eq!(watch.stalled(now + MINUTE, &only, &starter), [process]);
+    }
 }
