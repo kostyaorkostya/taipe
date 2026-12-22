@@ -427,4 +427,39 @@ mod tests {
             drop(beat);
         });
     }
+
+    /// A clock that stands still and counts how often it is read.
+    struct Counted(std::cell::Cell<u32>);
+
+    impl Clock for Counted {
+        fn now(&self) -> Instant {
+            self.0.set(self.0.get() + 1);
+            Still.now()
+        }
+
+        fn wall(&self) -> jiff::Timestamp {
+            Still.wall()
+        }
+    }
+
+    #[test]
+    fn a_beat_task_whose_next_beat_is_not_due_waits_instead_of_turning() {
+        let clock = Rc::new(Counted(std::cell::Cell::new(0)));
+        compio::runtime::Runtime::new().unwrap().block_on(async {
+            let beat = compio::runtime::spawn(beat_on(
+                Rc::new(()),
+                Duration::from_secs(3600),
+                Rc::clone(&clock) as Rc<dyn Clock>,
+            ));
+            for _ in 0..100 {
+                Yielded(false).await;
+            }
+            assert_eq!(
+                clock.0.get(),
+                1,
+                "the beat task turned while no beat was due"
+            );
+            drop(beat);
+        });
+    }
 }
