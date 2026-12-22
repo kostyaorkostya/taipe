@@ -14,8 +14,8 @@ or other) with a reference to the entry of the log it came from.
 ## Topics
 
 Commands need no topic when you may use one topic alone, or when the
-configuration names one. Otherwise give `--topic` and the id the operator
-gave you before the command:
+configuration names one. Otherwise, before the command, give `--topic` and
+the id the operator gave you:
 
 ```sh
 taipe --topic 00112233445566778899aabbccddeeff search 'connection refused'
