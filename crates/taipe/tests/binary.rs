@@ -484,7 +484,7 @@ fn skill_given_a_configuration_or_a_topic_is_a_usage_error() {
         assert_eq!(String::from_utf8_lossy(&output.stdout), "");
         assert_eq!(
             String::from_utf8_lossy(&output.stderr),
-            format!("{}\n", taipe::args::Command::SKILL_TAKES_NEITHER)
+            format!("{}\n", taipe::skill::Skill::TAKES_NEITHER)
         );
         assert!(!dir.path().join("SKILL.md").exists(), "{before:?}");
     }

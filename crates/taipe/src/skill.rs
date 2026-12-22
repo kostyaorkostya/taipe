@@ -29,6 +29,11 @@ pub enum SkillError {
 }
 
 impl Skill {
+    /// What a command line that gives `skill` a `--config` or a `--topic` is
+    /// told.
+    pub const TAKES_NEITHER: &str =
+        "skill reads no configuration, and takes neither --config nor --topic";
+
     /// The SKILL.md.
     pub const TEXT: &str = include_str!("../SKILL.md");
 

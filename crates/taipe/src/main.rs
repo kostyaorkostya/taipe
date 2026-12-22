@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use taipe::args::{self, Command};
 use taipe::config::Config;
+use taipe::skill::Skill;
 use taipe::token::HexTopicId;
 use taipe::{Invocation, TcpDial, UnixDial, execute, narrowing, narrowing_warning};
 use taipe_client::{Credential, Reach, ServerAddress};
@@ -56,7 +57,7 @@ fn main() -> ExitCode {
     }
     if let Command::Skill(skill) = &parsed.command {
         if parsed.config.is_some() || parsed.topic.is_some() {
-            eprintln!("{}", Command::SKILL_TAKES_NEITHER);
+            eprintln!("{}", Skill::TAKES_NEITHER);
             return ExitCode::from(2);
         }
         return match skill.run(&mut io::stdout().lock()) {

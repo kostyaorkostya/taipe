@@ -29,7 +29,7 @@ pub const DEFAULT_CONTEXT: u32 = 3;
 
 /// Searches and reads the session logs kept in a topic, lists the topics
 /// this identity may use, makes a credential for this host, and prints a
-/// skill that tells an agent how to search with it.
+/// skill that tells an agent how to search with this CLI.
 #[derive(FromArgs, Debug)]
 pub struct Args {
     /// the configuration file; $XDG_CONFIG_HOME/taipe/query.toml unless
@@ -379,10 +379,6 @@ impl Command {
     /// is told.
     pub const KEYGEN_TAKES_NEITHER: &str =
         "keygen reads no configuration, and takes neither --config nor --topic";
-    /// What a command line that gives `skill` a `--config` or a `--topic` is
-    /// told.
-    pub const SKILL_TAKES_NEITHER: &str =
-        "skill reads no configuration, and takes neither --config nor --topic";
 
     /// Returns the request the command makes, its times resolved against
     /// `now`. The commands a refusal names run the CLI as `invocation` says.
