@@ -300,9 +300,11 @@ stale: a denial of service, as cutting connections is. An ingest front
 that exits, as any process of the ingest group can, restarts the ingest
 key holder, which draws another start nonce: every collector then
 starts over as at its own start, once per restart of the group
-([spec/collector.md](spec/collector.md#the-start-nonce)). Before the
-server first reports ready, a front that exits at each start of its
-group holds back every group (see Accepted costs).
+([spec/collector.md](spec/collector.md#the-start-nonce)). Like every
+process, before the server first reports ready it can hold that back
+through its serving slot or its exit, as a connection already in its
+listener's backlog can make it do, and systemd then stops every group
+(see Accepted costs).
 
 A front asks for trainings, and the ingest worker refuses one the topic
 is not due for, by the log's numbers and the worker's own record of the
@@ -441,16 +443,15 @@ already make and no cursor it does not already seal.
 
 Like every process, each holds its own heartbeat page, and where Landlock
 holds it no other. What it writes there can get it killed and its group
-restarted, as its own exit can, and say whether it serves, which before
-the server first reports ready can hold that back for every process
-(see Accepted costs). The verifier's
+restarted, as its own exit can, and say whether it serves. The verifier's
 can make the next verifier pass over an entry or topics it could leave
 unchecked itself, and the indexer's names what the starter blames
 ([ADR 0025](decisions/0025-parser-crashes-are-handled-by-the-watchdog.md)).
 It reaches no other process through its page but through its own exit,
 and, for the indexer, a skip, which also stops chaos
 ([spec/processes.md](spec/processes.md#heartbeat-pages)), and, before
-the server first reports ready, through systemd's start timeout.
+the server first reports ready, through systemd's start timeout (see
+Accepted costs).
 
 ### Compromised metrics server
 
@@ -473,8 +474,9 @@ cannot reopen a page for writing, hand a page, its listener or any other
 descriptor to a peer of the metrics socket, nor reach a database, a log
 or a key, and it writes no page but its own; Landlock grants it no path
 but the journal's socket when it reports there, and it has no channel
-but its control channel, so it reaches no other process, but as every
-process can before the server first reports ready (see Accepted costs). What it serves
+but its control channel, so it reaches no other process, except, before
+the server first reports ready, as every process can (see Accepted
+costs). What it serves
 ends with its restart, but for the counters of its own page and its
 exits, as for every process. The starter acts on nothing a metrics page
 holds ([spec/processes.md](spec/processes.md#metrics-pages)).
@@ -506,7 +508,8 @@ cannot hide their content. Short of compromising a parser, a record
 cannot hold back the server's first report of ready: the indexer and the
 verifier set their serving slots before they read an entry, and a crash
 or a stall leaves the slot set
-([spec/processes.md](spec/processes.md#readiness)); a parser it
+([spec/processes.md](spec/processes.md#heartbeat-pages),
+[Readiness](spec/processes.md#readiness)); a parser it
 compromises can (see Accepted costs). An entry appended under a higher line
 ceiling, here or on a server a restore or an unarchive brought it from,
 whose kept bytes do not fit the current one is searchable by its two
