@@ -361,31 +361,31 @@ impl<'a> Ingestion<'a> {
                     stream.id = opened;
                     stream.nul = Nul::default();
                     self.upload.head(path)?;
-                    stream.sent = Some(Sent::Head);
-                    return Ok(true);
-                }
-                let admit = stream.nul.tries >= Nul::TRIES;
-                let offset = reader.offset();
-                let batch = reader.next_batch(&file, admit)?;
-                if batch.end > offset {
-                    stream.nul = Nul::default();
-                }
-                match batch.stop {
-                    Stop::End => stream.stale = false,
-                    Stop::Nul if batch.lines.is_empty() => {
-                        stream.nul.tries += 1;
-                        stream.nul.until = Some(self.clock.now() + self.nul_wait);
+                    Sent::Head
+                } else {
+                    let admit = stream.nul.tries >= Nul::TRIES;
+                    let offset = reader.offset();
+                    let batch = reader.next_batch(&file, admit)?;
+                    if batch.end > offset {
+                        stream.nul = Nul::default();
+                    }
+                    match batch.stop {
+                        Stop::End => stream.stale = false,
+                        Stop::Nul if batch.lines.is_empty() => {
+                            stream.nul.tries += 1;
+                            stream.nul.until = Some(self.clock.now() + self.nul_wait);
+                            return Ok(false);
+                        }
+                        Stop::Full | Stop::Nul => {}
+                    }
+                    if batch.lines.is_empty() {
                         return Ok(false);
                     }
-                    Stop::Full | Stop::Nul => {}
+                    let after = head.extended(&batch.lines);
+                    let append = Append::continuing(*head, stream.harness.clone(), batch.lines);
+                    self.upload.append(path, &append)?;
+                    Sent::Append(after)
                 }
-                if batch.lines.is_empty() {
-                    return Ok(false);
-                }
-                let after = head.extended(&batch.lines);
-                let append = Append::continuing(*head, stream.harness.clone(), batch.lines);
-                self.upload.append(path, &append)?;
-                Sent::Append(after)
             }
             State::Written { head } => {
                 let (file, _) = stream.at.open().map_err(Unread::opening)?;
