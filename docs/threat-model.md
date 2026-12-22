@@ -626,12 +626,12 @@ collide with one whose streams the logs still hold
   `memory.high`, `cpu.max`, `cpu.weight` and `pids.max`: the starter
   makes each process's cgroup, and so its files, as the one user every
   process runs as, and the kernel checks nothing of a writer of those
-  files but their mode ([Delegation](operations.md#delegation)). The
-  unit's own cgroup's limits are not among them: systemd hands the unit's
-  user only that cgroup's `cgroup.procs`, `cgroup.subtree_control`,
-  `cgroup.threads`, `memory.oom.group` and `memory.reclaim`
-  (`cg_set_access` in systemd's `src/shared/cgroup-setup.c`), so the
-  unit's `TasksMax=` still bounds the server's threads. It
+  files but their mode ([Delegation](operations.md#delegation)). None
+  of the unit's own cgroup's limit files, such as `pids.max` and
+  `memory.max`, is among what it can write: systemd hands the unit's user
+  none of them (`cg_set_access` in systemd's
+  `src/shared/cgroup-setup.c`), so the unit's `TasksMax=` still bounds the
+  server's threads. It
   can also write any process's heartbeat page
   ([spec/processes.md](spec/processes.md#heartbeat-pages)): stop that
   process's count, so that the starter kills it and restarts its group,
