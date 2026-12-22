@@ -118,7 +118,8 @@ that runs a collector are in [operations.md](../operations.md).
 - A write-once file is a stream with one entry per generation: the whole
   content of the file.
 - It is sent once its size, inode and change time stay the same across
-  two scans. The collector stats it again after reading it.
+  two scans. The collector stats it again after reading it, and sends
+  nothing if the file changed since discovery offered it.
 - A later change arrives as the next generation.
 
 ## Resuming
