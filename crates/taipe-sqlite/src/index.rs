@@ -12,6 +12,7 @@ use rusqlite::types::{Assign, FromSql, FromSqlError, FromSqlResult, ToSql, Type,
 use rusqlite::{
     Connection, OptionalExtension, Row, Transaction, TransactionBehavior, named_params,
 };
+use taipe_core::Beat;
 use taipe_core::index::{
     self, Batch, Checkpoint, Doc, DocId, DocKey, DocMeta, DocRef, EntryDocs, EntryResolution,
     HandlePrefix, Header, IndexRead, IndexWrite, KeyRef, Kind, Link, Printed, RefPrefix,
@@ -314,6 +315,11 @@ impl SqliteIndexReader {
             })
         })
     }
+
+    /// Has the index's statements beat `beat`.
+    pub(crate) fn beat_with(&self, beat: Arc<dyn Beat + Send + Sync>) {
+        self.db.beat_with(beat);
+    }
 }
 
 impl IndexRead for SqliteIndexReader {
@@ -424,6 +430,8 @@ impl Search for SqliteIndexReader {
 pub(crate) struct IndexDb {
     pub(crate) conn: Connection,
     pub(crate) interrupt: Arc<Mutex<Interrupt>>,
+    /// What the index's statements beat.
+    pub(crate) beat: Arc<Mutex<Arc<dyn Beat + Send + Sync>>>,
     pub(crate) line_ceiling: u64,
     pub(crate) decoders: RefCell<Decoders>,
 }

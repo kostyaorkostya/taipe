@@ -4,6 +4,9 @@ use std::path::Path;
 
 use std::collections::HashMap;
 use std::io;
+use std::sync::Arc;
+
+use taipe_core::Beat;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, named_params};
 use taipe_core::index::Timestamp;
@@ -95,6 +98,15 @@ impl SqliteLog {
             log.report_failed_load(&error);
         }
         Ok(log)
+    }
+
+    /// Has the log's statements, and its scrubs and samples at each row,
+    /// beat `beat`.
+    pub(crate) fn beat_with(
+        &mut self,
+        beat: Arc<dyn Beat + Send + Sync>,
+    ) -> Result<(), StorageError> {
+        Ok(self.db.beat_with(beat)?)
     }
 
     fn report_failed_load(&self, error: &io::Error) {

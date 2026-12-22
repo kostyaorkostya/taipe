@@ -4,11 +4,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use taipe_core::Beat;
 use taipe_core::clock::Clock;
 use taipe_core::log::{LogWrite, Logs, StorageError, TopicId};
 
 use crate::checkpoint::CheckpointMode;
 use crate::layout::{self, LOG_FILE, create_in_place, staged_log_path};
+use crate::progress;
 use crate::{Checkpointer, SqliteLog, log_path};
 
 /// Every topic's log under a data directory, at
@@ -20,6 +22,8 @@ pub struct SqliteLogs {
     data: PathBuf,
     logs: HashMap<TopicId, SqliteLog>,
     staged: HashMap<TopicId, SqliteLog>,
+    /// What every log they open beats.
+    beat: Arc<dyn Beat + Send + Sync>,
 }
 
 impl SqliteLogs {
@@ -28,7 +32,15 @@ impl SqliteLogs {
             data: data.into(),
             logs: HashMap::new(),
             staged: HashMap::new(),
+            beat: progress::unheard(),
         }
+    }
+
+    /// Has every log they open beat `beat` from within its statements, at
+    /// each row a training's sample reads.
+    #[must_use]
+    pub fn beating(self, beat: Arc<dyn Beat + Send + Sync>) -> Self {
+        Self { beat, ..self }
     }
 
     /// Creates the log of `topic`, with its directory.
@@ -40,7 +52,8 @@ impl SqliteLogs {
     pub fn create(&mut self, topic: TopicId) -> Result<&mut SqliteLog, StorageError> {
         let path = log_path(&self.data, topic);
         create_in_place(&path, |staging| SqliteLog::create(staging, topic).map(drop))?;
-        let log = SqliteLog::open(&path)?;
+        let mut log = SqliteLog::open(&path)?;
+        log.beat_with(Arc::clone(&self.beat))?;
         Ok(self.logs.entry(topic).insert_entry(log).into_mut())
     }
 
@@ -95,7 +108,8 @@ impl Logs for SqliteLogs {
                 if !layout::is_file(&path)? {
                     create_in_place(&path, |staging| SqliteLog::create(staging, topic).map(drop))?;
                 }
-                let log = SqliteLog::open_for(&path, topic)?;
+                let mut log = SqliteLog::open_for(&path, topic)?;
+                log.beat_with(Arc::clone(&self.beat))?;
                 entry.insert(log)
             }
         };
@@ -133,7 +147,8 @@ impl Logs for SqliteLogs {
                 if !layout::is_file(&path)? {
                     return Ok(None);
                 }
-                let log = SqliteLog::open_for(&path, topic)?;
+                let mut log = SqliteLog::open_for(&path, topic)?;
+                log.beat_with(Arc::clone(&self.beat))?;
                 entry.insert(log)
             }
         };

@@ -1,12 +1,15 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::path::PathBuf;
+use std::sync::Arc;
 
+use taipe_core::Beat;
 use taipe_core::index::{IndexRead, Opened, ScrubbedLog, Verifiable};
 use taipe_core::log::{LogRead, StorageError, TopicId};
 use taipe_core::search::{Readers, SearchIndex, started};
 
 use crate::layout::{file_id, is_file, log_topics};
+use crate::progress;
 use crate::{SqliteIndexReader, SqliteReader, index_path, log_path};
 
 /// Every topic's log and index under a data directory, opened read-only and
@@ -24,6 +27,8 @@ pub struct SqliteReaders {
     logs: HashMap<TopicId, Held<SqliteReader>>,
     indexes: HashMap<TopicId, Held<SqliteIndexReader>>,
     one_log: bool,
+    /// What every log and index they open beats.
+    beat: Arc<dyn Beat + Send + Sync>,
 }
 
 /// A database held open, with the file it was opened on.
@@ -42,7 +47,15 @@ impl SqliteReaders {
             logs: HashMap::new(),
             indexes: HashMap::new(),
             one_log: false,
+            beat: progress::unheard(),
         }
+    }
+
+    /// Has every log and index they open beat `beat` from within its
+    /// statements, and every log at each row it scrubs.
+    #[must_use]
+    pub fn beating(self, beat: Arc<dyn Beat + Send + Sync>) -> Self {
+        Self { beat, ..self }
     }
 
     /// Returns readers that hold one log open at a time, the one last asked
@@ -88,7 +101,8 @@ impl Readers for SqliteReaders {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 let file = Self::file_at(&path)?;
-                let log = SqliteReader::open_for(&path, topic)?;
+                let mut log = SqliteReader::open_for(&path, topic)?;
+                log.beat_with(Arc::clone(&self.beat))?;
                 entry.insert(Held {
                     database: log,
                     file,
@@ -108,10 +122,9 @@ impl Readers for SqliteReaders {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 let file = Self::file_at(&path)?;
-                entry.insert(Held {
-                    database: SqliteIndexReader::open(&path, self.line_ceiling)?,
-                    file,
-                })
+                let database = SqliteIndexReader::open(&path, self.line_ceiling)?;
+                database.beat_with(Arc::clone(&self.beat));
+                entry.insert(Held { database, file })
             }
         };
         Ok(started(&index.database, topic)?.map(|index| index as &dyn SearchIndex))
@@ -496,5 +509,48 @@ mod tests {
         assert_eq!(reads(&mut readers), 1);
         assert!(readers.log(OTHER).unwrap().is_some());
         assert_eq!(readers.logs.keys().copied().collect::<Vec<_>>(), [OTHER]);
+    }
+
+    /// Counts its beats.
+    #[derive(Default)]
+    struct Counting(std::sync::atomic::AtomicU64);
+
+    impl taipe_core::Beat for Counting {
+        fn beat(&self) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    impl Counting {
+        fn beats(&self) -> u64 {
+            self.0.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    #[test]
+    fn a_scrub_through_the_readers_beats_at_each_entry_of_a_generation_and_of_the_chain() {
+        let data = TempDir::new().unwrap();
+        let lines: Vec<String> = (0..50).map(|n| format!("line {n}")).collect();
+        log_with(&data, &lines.iter().map(String::as_str).collect::<Vec<_>>());
+        let counting = std::sync::Arc::new(Counting::default());
+        let mut readers = SqliteReaders::new(data.path(), 1 << 20).beating(counting.clone());
+        let (log, _) = readers.open(TOPIC).unwrap().unwrap();
+        let before = counting.beats();
+        assert_eq!(log.scrub().unwrap().entries, 50);
+        assert!(counting.beats() - before >= 2 * 50);
+    }
+
+    #[test]
+    fn a_log_opened_through_the_logs_beats_at_each_entry_a_training_samples() {
+        use taipe_core::log::LogWrite as _;
+        let data = TempDir::new().unwrap();
+        let counting = std::sync::Arc::new(Counting::default());
+        let mut logs = SqliteLogs::new(data.path()).beating(counting.clone());
+        let log = logs.create(TOPIC).unwrap();
+        let lines: Vec<String> = (0..50).map(|n| format!("line {n}\n")).collect();
+        push(log, &stream(1, "a"), "lines", &lines);
+        let before = counting.beats();
+        let _ = log.train(0, 1 << 20);
+        assert!(counting.beats() - before >= 50);
     }
 }

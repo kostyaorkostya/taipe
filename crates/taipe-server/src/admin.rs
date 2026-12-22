@@ -5,6 +5,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 use taipe_core::clock::Instant;
 
@@ -52,13 +53,15 @@ pub fn admin(
     mode: Mode,
     random: &dyn Random,
     clock: &dyn Clock,
-    heartbeat: &dyn Heartbeat,
+    heartbeat: &Arc<dyn Heartbeat + Send + Sync>,
     every: Duration,
 ) -> io::Result<()> {
     let _span = info_span!("admin").entered();
-    let mut registry = SqliteRegistry::open(data).map_err(io::Error::other)?;
+    let mut registry = SqliteRegistry::open(data)
+        .and_then(|registry| registry.beating(heartbeat.clone()))
+        .map_err(io::Error::other)?;
     registry.end_operation().map_err(io::Error::other)?;
-    let mut beating = Beating::serving(heartbeat, every);
+    let mut beating = Beating::serving(&**heartbeat, every);
     accept_each(listener, &stop, &mut beating, clock, |stream, beating| {
         let serving = Serving {
             server_key,
@@ -330,6 +333,11 @@ mod tests {
 
     use super::*;
 
+    /// A heartbeat no one times.
+    fn unbeaten() -> Arc<dyn Heartbeat + Send + Sync> {
+        Arc::new(())
+    }
+
     use taipe_core::clock::SystemClock;
 
     const SHORT: Duration = Duration::from_millis(300);
@@ -502,7 +510,7 @@ mod tests {
                 Mode::Serving,
                 &taipe_wire::OsRandom,
                 &taipe_core::clock::SystemClock,
-                &(),
+                &unbeaten(),
                 Duration::MAX,
             ));
         });
@@ -608,7 +616,7 @@ mod tests {
             Mode::Serving,
             &taipe_wire::OsRandom,
             &taipe_core::clock::SystemClock,
-            &(),
+            &unbeaten(),
             Duration::MAX,
         )
         .unwrap();
@@ -631,7 +639,7 @@ mod tests {
                 Mode::Serving,
                 &taipe_wire::OsRandom,
                 &taipe_core::clock::SystemClock,
-                &heartbeat,
+                &(Arc::new(heartbeat) as Arc<dyn Heartbeat + Send + Sync>),
                 Duration::ZERO,
             )
         });

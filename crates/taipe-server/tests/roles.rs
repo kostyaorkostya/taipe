@@ -387,7 +387,7 @@ fn the_backup_server_greets_the_ingest_worker_and_holds_its_end_until_it_stops()
             Batching::default(),
             stop,
             &SystemClock,
-            &(),
+            &unbeaten(),
             Duration::MAX,
         )
     });
@@ -1637,7 +1637,7 @@ async fn an_acl_server_answers_from_the_control_database_as_it_changes() {
             INCARNATION,
             MAX_FRAME,
             &taipe_core::clock::SystemClock,
-            &(),
+            &unbeaten(),
             std::time::Duration::MAX,
         )
     });
@@ -1740,7 +1740,7 @@ fn acl_on(config: AclConfig, stream: &mut net::UnixStream) -> Result<(), taipe_i
         INCARNATION,
         MAX_FRAME,
         &taipe_core::clock::SystemClock,
-        &(),
+        &unbeaten(),
         Duration::MAX,
     )
 }
@@ -1963,7 +1963,7 @@ async fn a_collector_appends_through_the_assembled_ingest_server() {
             INCARNATION,
             MAX_FRAME,
             &taipe_core::clock::SystemClock,
-            &(),
+            &unbeaten(),
             std::time::Duration::MAX,
         )
     });
@@ -2167,7 +2167,7 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
             INCARNATION,
             MAX_FRAME,
             &taipe_core::clock::SystemClock,
-            &(),
+            &unbeaten(),
             std::time::Duration::MAX,
         )
     });

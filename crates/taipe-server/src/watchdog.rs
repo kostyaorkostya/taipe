@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use taipe_core::clock::Instant;
@@ -216,7 +217,7 @@ impl Heartbeat for Beats {
 /// skip when the indexer started, and clears a training skip on it once the
 /// topic's index records it.
 pub struct Watched {
-    page: Page,
+    page: Arc<Page>,
     entries: HashMap<TopicId, Skips>,
     /// Each topic's training skip: its slot, and the trainable bytes.
     trainings: HashMap<TopicId, (usize, u64)>,
@@ -238,10 +239,26 @@ impl Watched {
             }
         }
         Self {
-            page,
+            page: Arc::new(page),
             entries,
             trainings,
         }
+    }
+
+    /// Returns beats from within the process's work, which keep what its last
+    /// beat named.
+    pub fn unnamed(&self) -> Unnamed {
+        Unnamed(Arc::clone(&self.page))
+    }
+}
+
+/// A beat from within the work of the indexer or the verifier, which keeps
+/// what its last beat named.
+pub struct Unnamed(Arc<Page>);
+
+impl Beat for Unnamed {
+    fn beat(&self) {
+        self.0.beat_count();
     }
 }
 

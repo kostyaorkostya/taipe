@@ -1,12 +1,13 @@
 use std::cell::{OnceCell, RefCell};
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashSet};
-use std::ffi::c_int;
+
 use std::mem::DropGuard;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rusqlite::fallible_streaming_iterator::FallibleStreamingIterator;
 use rusqlite::{OptionalExtension, Row, named_params};
+use taipe_core::Beat;
 use taipe_core::index::{
     Bump, Checkpoint, Doc, DocId, Printed, SessionHandle, SessionTree, Timestamp, match_expression,
 };
@@ -19,6 +20,7 @@ use taipe_core::search::{
 use crate::codec::Decoders;
 use crate::error::Error;
 use crate::index::{IndexDb, KindCode, chain_key, doc_columns, handles, text_columns, time_key};
+use crate::progress::{self, PROGRESS_OPS};
 use crate::sql::{RowExt, bound};
 use crate::wal::StorageFailure;
 
@@ -76,10 +78,6 @@ const SESSION_DOC_IDS: &str = "SELECT id FROM docs
 
 const CANDIDATES: &str = "SELECT rowid FROM docs_fts WHERE docs_fts MATCH :terms";
 
-/// How many SQLite VM instructions run between asking a search's
-/// [`Interrupt`] from within a statement.
-const PROGRESS_OPS: c_int = 1000;
-
 impl Search for IndexDb {
     fn search(
         &self,
@@ -112,20 +110,36 @@ impl Search for IndexDb {
 
 impl IndexDb {
     /// Reads the index over `conn`, whose statements ask the [`Interrupt`] of
-    /// the search running them, if any.
+    /// the search running them, if any, and beat what
+    /// [`beat_with`](Self::beat_with) names, every
+    /// [`PROGRESS_OPS`] instructions.
     pub(crate) fn new(
         mut conn: rusqlite::Connection,
         line_ceiling: u64,
     ) -> crate::error::Result<Self> {
         let interrupt = Arc::new(Mutex::new(Interrupt::NEVER));
         let watched = Arc::clone(&interrupt);
-        conn.progress_handler(PROGRESS_OPS, Some(move || lock(&watched).interrupted()))?;
+        let beat = Arc::new(Mutex::new(progress::unheard()));
+        let beating = Arc::clone(&beat);
+        conn.progress_handler(
+            PROGRESS_OPS,
+            Some(move || {
+                lock(&beating).beat();
+                lock(&watched).interrupted()
+            }),
+        )?;
         Ok(Self {
             conn,
             interrupt,
+            beat,
             line_ceiling,
             decoders: RefCell::new(Decoders::new()?),
         })
+    }
+
+    /// Has the index's statements beat `beat`.
+    pub(crate) fn beat_with(&self, beat: Arc<dyn Beat + Send + Sync>) {
+        *lock(&self.beat) = beat;
     }
 
     /// Runs `search` with SQLite's statements stopping too once `interrupt`
@@ -632,7 +646,7 @@ fn storage(error: impl Into<Error>) -> SearchError {
     SearchError::Storage(StorageError::from(error.into()))
 }
 
-fn lock(slot: &Mutex<Interrupt>) -> MutexGuard<'_, Interrupt> {
+fn lock<T: ?Sized>(slot: &Mutex<T>) -> MutexGuard<'_, T> {
     slot.lock().unwrap_or_else(PoisonError::into_inner)
 }
 

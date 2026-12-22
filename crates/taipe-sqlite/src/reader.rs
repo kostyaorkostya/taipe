@@ -1,5 +1,8 @@
 use std::ops::Range;
+use std::sync::Arc;
+
 use std::path::Path;
+use taipe_core::Beat;
 
 use taipe_core::index::Timestamp;
 use taipe_core::log::{
@@ -55,6 +58,15 @@ impl SqliteReader {
     /// the log.
     ///
     /// # Errors
+    /// Has the log's statements, and its scrubs and samples at each row,
+    /// beat `beat`.
+    pub(crate) fn beat_with(
+        &mut self,
+        beat: Arc<dyn Beat + Send + Sync>,
+    ) -> Result<(), StorageError> {
+        Ok(self.db.beat_with(beat)?)
+    }
+
     ///
     /// Returns [`StorageError`] if the database cannot be read.
     pub fn data_version(&self) -> Result<u64, StorageError> {

@@ -6,6 +6,7 @@ mod indexes;
 mod layout;
 mod log;
 mod logs;
+mod progress;
 mod read;
 mod reader;
 mod readers;

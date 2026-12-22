@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use rusqlite::types::FromSqlError;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, named_params};
+use taipe_core::Beat;
 use taipe_core::clock::Clock;
 use taipe_core::index::Timestamp;
 use taipe_core::log::{Digest, End, IdentityId, Lsn, StorageError, TopicId};
@@ -17,6 +18,7 @@ use taipe_core::registry::{
 use crate::Checkpointer;
 use crate::error::{Error, Result};
 use crate::layout::{self, CONTROL_FILE, create_in_place};
+use crate::progress;
 use crate::schema::Schema;
 use crate::sql::bound;
 use crate::wal::retry_recovery;
@@ -109,6 +111,8 @@ CREATE TABLE audit_allowances (
 pub struct SqliteRegistry {
     data: PathBuf,
     opened: RefCell<Opened>,
+    /// What every statement on the control database beats.
+    beat: Arc<dyn Beat + Send + Sync>,
 }
 
 /// A connection to the control database, with the file it was opened on.
@@ -129,22 +133,37 @@ impl SqliteRegistry {
     /// opened, or has a schema other than the current one.
     pub fn open(data: impl Into<PathBuf>) -> Result<Self, StorageError> {
         let data = data.into();
-        let opened = Self::open_at(&layout::control_path(&data))?;
+        let beat = progress::unheard();
+        let opened = Self::open_at(&layout::control_path(&data), &beat)?;
         Ok(Self {
             data,
             opened: RefCell::new(opened),
+            beat,
         })
     }
 
-    fn open_at(path: &Path) -> Result<Opened, StorageError> {
+    /// Has every statement on the control database beat `beat`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if the connection refuses it.
+    pub fn beating(mut self, beat: Arc<dyn Beat + Send + Sync>) -> Result<Self, StorageError> {
+        progress::beat_with(&mut self.opened.get_mut().conn, Arc::clone(&beat))
+            .map_err(Error::from)?;
+        self.beat = beat;
+        Ok(self)
+    }
+
+    fn open_at(path: &Path, beat: &Arc<dyn Beat + Send + Sync>) -> Result<Opened, StorageError> {
         if !layout::is_file(path)? {
             create_in_place(path, |staging| Ok(SCHEMA.open(staging).map(drop)?))?;
         }
         let file = layout::file_id(path)?
             .ok_or_else(|| StorageError::new(format!("{} vanished", path.display())))?;
-        let conn = SCHEMA.open_existing(path)?;
+        let mut conn = SCHEMA.open_existing(path)?;
         conn.pragma_update(None, "synchronous", "FULL")
             .map_err(Error::from)?;
+        progress::beat_with(&mut conn, Arc::clone(beat)).map_err(Error::from)?;
         Ok(Opened { conn, file })
     }
 
@@ -153,7 +172,7 @@ impl SqliteRegistry {
         let path = layout::control_path(&self.data);
         let mut opened = self.opened.borrow_mut();
         if layout::file_id(&path)? != Some(opened.file) {
-            *opened = Self::open_at(&path)?;
+            *opened = Self::open_at(&path, &self.beat)?;
         }
         Ok(opened)
     }
@@ -295,6 +314,8 @@ pub struct SqliteRegistryReader {
     path: PathBuf,
     opened: Option<ReadOpened>,
     seen_missing: bool,
+    /// What every statement on the control database beats.
+    beat: Arc<dyn Beat + Send + Sync>,
 }
 
 /// A read-only connection, the file it was opened on, and the
@@ -311,7 +332,14 @@ impl SqliteRegistryReader {
             path: layout::control_path(data.as_ref()),
             opened: None,
             seen_missing: false,
+            beat: progress::unheard(),
         }
+    }
+
+    /// Has every statement on the control database beat `beat`.
+    #[must_use]
+    pub fn beating(self, beat: Arc<dyn Beat + Send + Sync>) -> Self {
+        Self { beat, ..self }
     }
 }
 
@@ -329,9 +357,10 @@ impl RegistryRead for SqliteRegistryReader {
             .as_ref()
             .is_none_or(|opened| opened.file != file)
         {
-            let conn = retry_recovery(|| -> Result<_, StorageError> {
+            let mut conn = retry_recovery(|| -> Result<_, StorageError> {
                 Ok(SCHEMA.open_read_only(&self.path)?)
             })?;
+            progress::beat_with(&mut conn, Arc::clone(&self.beat)).map_err(Error::from)?;
             self.opened = Some(ReadOpened {
                 conn,
                 file,

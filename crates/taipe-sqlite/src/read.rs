@@ -1,10 +1,12 @@
 use std::cell::RefCell;
 use std::io;
 use std::ops::Range;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, named_params};
+use taipe_core::Beat;
 use taipe_core::index::Timestamp;
 use taipe_core::log::backend::{GenerationCheck, TopicCheck, missing_generations};
 use taipe_core::log::{
@@ -15,6 +17,7 @@ use taipe_core::registry::OperationId;
 
 use crate::codec::{Decoder, DictionaryId};
 use crate::error::Result;
+use crate::progress;
 use crate::sample::Sample;
 use crate::schema;
 use crate::sql::{RowExt, bound};
@@ -53,6 +56,9 @@ pub struct LogDb {
     topic: TopicId,
     seed: Digest,
     decoder: RefCell<Decoder>,
+    /// What a scrub and a training's sample beat at each row, as its
+    /// statements do through the progress handler.
+    beat: Arc<dyn Beat + Send + Sync>,
 }
 
 impl LogDb {
@@ -63,7 +69,16 @@ impl LogDb {
             seed: topic.seed(),
             decoder: RefCell::new(Decoder::new()?),
             conn,
+            beat: progress::unheard(),
         })
+    }
+
+    /// Has the log's statements, and its scrubs and samples at each row,
+    /// beat `beat`.
+    pub fn beat_with(&mut self, beat: Arc<dyn Beat + Send + Sync>) -> Result<()> {
+        progress::beat_with(&mut self.conn, Arc::clone(&beat))?;
+        self.beat = beat;
+        Ok(())
     }
 
     pub fn conn(&self) -> &Connection {
@@ -139,6 +154,7 @@ impl LogDb {
         while !sample.is_full()
             && let Some(row) = rows.next()?
         {
+            self.beat.beat();
             if let Ok(entry) = self.entry(row, &mut decoder)
                 && let Kept::Whole(bytes) = &entry.kept
             {
@@ -184,6 +200,7 @@ impl LogDb {
             .collect::<rusqlite::Result<_>>()?;
         let mut damaged = Vec::new();
         for id in ids {
+            self.beat.beat();
             match self.dictionary(id) {
                 Ok(_) => {}
                 Err(error) if error.kind() == io::ErrorKind::InvalidData => damaged.push(id),
@@ -384,8 +401,7 @@ impl LogDb {
     }
 
     /// Checks one generation in its own read transaction, so its head and
-    /// entries come from one snapshot and no snapshot is held long enough to
-    /// stall checkpoints.
+    /// entries come from one snapshot.
     fn check_generation(
         &self,
         stream_row: i64,
@@ -419,6 +435,7 @@ impl LogDb {
         let mut rows =
             statement.query(named_params! { ":stream": stream_row, ":generation": generation })?;
         while let Some(row) = rows.next()? {
+            self.beat.beat();
             let (seq, offset, len, digest) = (
                 row.get("seq")?,
                 row.get("offset")?,
@@ -461,6 +478,7 @@ impl LogDb {
                 statement.query(named_params! { ":after": after, ":limit": TOPIC_BATCH })?;
             let mut rows_in_batch = 0;
             while let Some(row) = rows.next()? {
+                self.beat.beat();
                 let lsn: u64 = row.get("lsn")?;
                 let stream = row.stream()?;
                 let harness = Harness(row.get::<_, Option<String>>("name")?.unwrap_or_default());

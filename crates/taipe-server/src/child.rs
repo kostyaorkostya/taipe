@@ -291,12 +291,15 @@ impl Child {
                     Suspect::Training { .. } => None,
                 });
                 page.clear();
+                let watched = Watched::new(page);
+                let unnamed = Arc::new(watched.unnamed());
                 crate::verifier(
                     &self.config.into_verifier(),
-                    &Watched::new(page),
+                    &watched,
                     crashed,
                     &|| stopped.load(Ordering::Relaxed),
                     &SystemClock,
+                    unnamed,
                 );
                 Ok(())
             }
@@ -315,7 +318,7 @@ impl Child {
                     self.mode,
                     &OsRandom,
                     &SystemClock,
-                    &Beats(self.heartbeat),
+                    &(Arc::new(Beats(self.heartbeat)) as Arc<dyn Heartbeat + Send + Sync>),
                     self.config.starter.beat_every(),
                 )?;
                 Ok(())
@@ -421,7 +424,7 @@ impl Child {
             self.config.backup,
             &self.control,
             &SystemClock,
-            &Beats(self.heartbeat),
+            &(Arc::new(Beats(self.heartbeat)) as Arc<dyn Heartbeat + Send + Sync>),
             self.config.starter.beat_every(),
         )?;
         Ok(())
@@ -450,7 +453,7 @@ impl Child {
             self.incarnation,
             ServerConfig::CHANNEL_FRAME,
             &SystemClock,
-            &Beats(self.heartbeat),
+            &(Arc::new(Beats(self.heartbeat)) as Arc<dyn Heartbeat + Send + Sync>),
             every,
         )?;
         Ok(())

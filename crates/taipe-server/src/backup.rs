@@ -7,6 +7,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 use taipe_core::clock::Instant;
 
@@ -50,12 +51,13 @@ pub fn backup(
     batching: Batching,
     stop: impl AsFd,
     clock: &dyn Clock,
-    heartbeat: &dyn Heartbeat,
+    heartbeat: &Arc<dyn Heartbeat + Send + Sync>,
     every: Duration,
 ) -> io::Result<()> {
     let _span = info_span!("backup").entered();
-    let mut readers = SqliteReaders::one_log_at_a_time(data, line_ceiling);
-    let mut registry = SqliteRegistryReader::new(data);
+    let mut readers =
+        SqliteReaders::one_log_at_a_time(data, line_ceiling).beating(heartbeat.clone());
+    let mut registry = SqliteRegistryReader::new(data).beating(heartbeat.clone());
     let limits = Limits {
         max_record: max_record(line_ceiling),
         batching,
@@ -67,7 +69,7 @@ pub fn backup(
         worker,
         limits,
         clock,
-        Beating::new(heartbeat, every),
+        Beating::new(&**heartbeat, every),
     )
     .run(listener, stop.as_fd())
 }
@@ -1052,7 +1054,7 @@ mod tests {
                 batching,
                 stop,
                 &*serving,
-                &(),
+                &(Arc::new(()) as Arc<dyn Heartbeat + Send + Sync>),
                 Duration::MAX,
             )
         });

@@ -34,6 +34,7 @@ use std::thread;
 use std::time::Duration;
 
 use serde::Deserialize;
+use taipe_core::Beat;
 use taipe_core::clock::Clock;
 use taipe_core::log::{Lsn, ReadLimit, StorageError, TopicId};
 use taipe_core::search::CursorSeal;
@@ -227,8 +228,8 @@ pub fn ingest(
     every: Duration,
 ) -> Result<(), RunError> {
     let _span = info_span!("ingest").entered();
-    let mut registry = SqliteRegistryReader::new(&config.data);
-    let mut logs = SqliteLogs::new(config.data);
+    let mut registry = SqliteRegistryReader::new(&config.data).beating(heartbeat.clone());
+    let mut logs = SqliteLogs::new(config.data).beating(heartbeat.clone());
     let _checkpointer = logs
         .checkpointer(
             config.checkpoints.every,
@@ -280,11 +281,11 @@ pub fn ingest_restoring(
     every: Duration,
 ) -> Result<(), RunError> {
     let _span = info_span!("ingest").entered();
-    let mut registry = SqliteRegistryReader::new(&config.data);
+    let mut registry = SqliteRegistryReader::new(&config.data).beating(heartbeat.clone());
     let mut marker = RestoringMarker {
         data: config.data.clone(),
     };
-    let mut logs = SqliteLogs::new(config.data);
+    let mut logs = SqliteLogs::new(config.data).beating(heartbeat.clone());
     let _checkpointer = logs
         .checkpointer(
             config.checkpoints.every,
@@ -366,7 +367,8 @@ pub fn query(
                 let clock = Arc::clone(clock);
                 scope.spawn(move || {
                     let _span = info_span!("query", lane = at).entered();
-                    let mut readers = SqliteReaders::new(&config.data, config.line_ceiling);
+                    let mut readers = SqliteReaders::new(&config.data, config.line_ceiling)
+                        .beating(Arc::new(lane.clone()));
                     query::Worker::new(&mut readers, seal, clock, Arc::clone(metrics)).serve(
                         &mut stream,
                         Some(&cancels),
@@ -413,11 +415,11 @@ pub fn acl(
     incarnation: IncarnationId,
     max_frame: usize,
     clock: &dyn Clock,
-    heartbeat: &dyn Heartbeat,
+    heartbeat: &Arc<dyn Heartbeat + Send + Sync>,
     every: Duration,
 ) -> Result<(), taipe_ipc::Error> {
     let _span = info_span!("acl").entered();
-    let mut registry = SqliteRegistryReader::new(&config.data);
+    let mut registry = SqliteRegistryReader::new(&config.data).beating(heartbeat.clone());
     let tickets = acl::Tickets {
         key: ticket_key,
         listener: config.listener,
@@ -439,7 +441,7 @@ pub fn acl(
         clock.wall(),
         clock,
     )
-    .serve(stream, incarnation, max_frame, heartbeat, every)
+    .serve(stream, incarnation, max_frame, &**heartbeat, every)
 }
 
 /// The ingest front's channels to its worker, its ACL server and its key
@@ -634,9 +636,10 @@ pub fn verifier(
     crashed: Option<(TopicId, Lsn)>,
     stop: &dyn Fn() -> bool,
     clock: &dyn Clock,
+    beat: Arc<dyn Beat + Send + Sync>,
 ) {
     let _span = info_span!("verifier").entered();
-    let mut topics = SqliteReaders::new(&config.data, config.line_ceiling);
+    let mut topics = SqliteReaders::new(&config.data, config.line_ceiling).beating(beat);
     verifier::run(
         &config.verifier,
         config.batch,
