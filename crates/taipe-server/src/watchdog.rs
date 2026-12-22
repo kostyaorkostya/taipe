@@ -1312,6 +1312,25 @@ mod tests {
     }
 
     #[test]
+    fn a_new_place_is_written_beside_the_current_one_which_it_then_replaces() {
+        let fd = Page::create().unwrap();
+        let page = Page::map(&fd).unwrap();
+        page.set_place(Some((A, 1)));
+        let first = page.current();
+        page.set_place(Some((B, 2)));
+        assert_eq!(page.current(), 1 - first);
+        assert_eq!(page.place(), Some((B, 2)));
+        let left = Page::place_at(first);
+        assert_eq!(
+            (
+                page.load_topic(left),
+                page.0[left + KIND].load(Ordering::Relaxed)
+            ),
+            (A, 1)
+        );
+    }
+
+    #[test]
     fn the_watch_never_finds_hung_a_process_that_keeps_beating_across_timeouts() {
         let mut watch = watch();
         let process = Process::QueryKeyHolder;
