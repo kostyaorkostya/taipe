@@ -448,6 +448,7 @@ impl<'r, 'c> Serving<'r, 'c> {
                 .due(self.clock.now())
                 .map(timespec)
                 .transpose()?;
+            self.beating.beat();
             let mut polled = [PollFd::new(&stop, PollFlags::IN)];
             match poll(&mut polled, wait.as_ref()) {
                 Ok(_) if !polled[0].revents().is_empty() => return Ok(()),
@@ -1737,6 +1738,65 @@ mod tests {
             .filter(|&told| told == Told::Beat)
             .count();
         assert!(beats >= 2, "{beats} beats");
+    }
+
+    #[test]
+    fn the_backup_server_beats_at_every_turn_of_its_wait_for_the_stop_once_the_worker_went() {
+        use crate::testing::{Relay, Still, Told, take};
+        let dir = TempDir::new().unwrap();
+        let listener = UnixListener::bind(dir.path().join("backup.sock")).unwrap();
+        let registry = MemoryRegistry::new();
+        let mut reader = registry.reader();
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        theirs.write_all(&hello()).unwrap();
+        theirs.shutdown(std::net::Shutdown::Write).unwrap();
+        let (mut stopper, stop) = UnixStream::pair().unwrap();
+        let (heartbeat, telling) = Relay::new();
+        let mut readers = MemoryReaders::default();
+        let worker = PollClient::<Protocol>::new(ours, None, INCARNATION, FRAME).unwrap();
+        let limits = Limits {
+            max_record: 1 << 20,
+            batching: Batching::default(),
+            timeout: LONG,
+            turn_bytes: Serving::TURN_BYTES,
+        };
+        let told = thread::scope(|scope| {
+            let watching = scope.spawn(move || {
+                let mut told = Vec::new();
+                while told.iter().filter(|&&told| told == Told::Beat).count() < 5 {
+                    told.extend(take(&telling, 1));
+                }
+                stopper.write_all(&[0]).unwrap();
+                (told, telling)
+            });
+            let role = Backup::new(&mut readers, &mut reader);
+            Serving::new(
+                role,
+                worker,
+                limits,
+                &Still,
+                Beating::new(&heartbeat, Duration::MAX),
+            )
+            .run(&listener, stop.as_fd())
+            .unwrap();
+            let (mut told, telling) = watching.join().unwrap();
+            told.extend(telling.try_iter());
+            told
+        });
+        drop(theirs);
+        assert_eq!(
+            told,
+            [
+                Told::Beat,
+                Told::Beat,
+                Told::Serving,
+                Told::Beat,
+                Told::Beat,
+                Told::Beat
+            ],
+            "the first tick's beat, one at each of three turns with serving after the first, \
+             and one at the turn of the wait for the stop"
+        );
     }
 
     /// What [`Looks`] saw, in order.
