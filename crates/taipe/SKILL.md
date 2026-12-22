@@ -13,18 +13,15 @@ or other) with a reference to the entry of the log it came from.
 
 ## Topics
 
-`taipe topics` lists the topics you may use, one per line: its id, its
-capabilities and its name. When you may use one topic alone, commands need
-no topic. Otherwise give `--topic` and an id before the command, unless the
-configuration names a topic:
+Commands need no topic when you may use one topic alone, or when the
+configuration names one. Otherwise give `--topic` and the id the operator
+gave you before the command:
 
 ```sh
-taipe topics
 taipe --topic 00112233445566778899aabbccddeeff search 'connection refused'
 ```
 
-Here `00112233445566778899aabbccddeeff` stands for an id that `taipe topics`
-printed.
+Here `00112233445566778899aabbccddeeff` stands for that id.
 
 ## Searching
 
