@@ -78,10 +78,11 @@ mod tests {
     use std::fs;
 
     use argh::EarlyExit;
+    use taipe_core::search::{MAX_CONTEXT, MAX_LIMIT};
 
     use super::*;
     use crate::Invocation;
-    use crate::args::{self, Command};
+    use crate::args::{self, Command, DEFAULT_CONTEXT, DEFAULT_LIMIT};
 
     /// Returns the front matter's fields, in order, and the body after it.
     fn front_matter() -> (Vec<(&'static str, &'static str)>, &'static str) {
@@ -192,6 +193,17 @@ mod tests {
         }
         assert!(!fenced, "every block is closed");
         lines
+    }
+
+    #[test]
+    fn the_figures_the_text_states_are_the_clis() {
+        let text = Skill::TEXT.split_whitespace().collect::<Vec<_>>().join(" ");
+        for said in [
+            format!("{DEFAULT_LIMIT} unless given, at most {MAX_LIMIT}"),
+            format!("{DEFAULT_CONTEXT} on each side unless given, at most {MAX_CONTEXT}"),
+        ] {
+            assert!(text.contains(&said), "{said}");
+        }
     }
 
     #[test]
