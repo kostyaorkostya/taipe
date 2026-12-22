@@ -11,6 +11,7 @@ use taipe_core::clock::Instant;
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::net::sockopt::socket_peercred;
+use taipe_core::Beat as _;
 use taipe_core::index::Timestamp;
 use taipe_core::registry::RegistryWrite;
 use taipe_roles::Mode;
@@ -98,6 +99,7 @@ pub(crate) fn accept_each<'b>(
     listener.set_nonblocking(true)?;
     loop {
         let wait = beating.due(clock.now()).map(timespec).transpose()?;
+        beating.beat();
         let mut polled = [
             PollFd::new(listener, PollFlags::IN),
             PollFd::new(&stop, PollFlags::IN),
@@ -176,6 +178,7 @@ impl Serving<'_> {
                     connection.server.answer(reply, answer);
                     connection.send()?;
                     answered = self.clock.now();
+                    beating.beat();
                     continue;
                 }
                 Ok(None) => connection.send()?,
@@ -295,6 +298,7 @@ impl Wait {
                 .min()
                 .map(timespec)
                 .transpose()?;
+            beating.beat();
             let arrivals = listener.map_or(stop, AsFd::as_fd);
             let mut all = [
                 PollFd::new(stream, PollFlags::IN),
@@ -647,5 +651,40 @@ mod tests {
         stopper.write_all(&[0]).unwrap();
         served.join().unwrap().unwrap();
         assert!(!telling.try_iter().any(|told| told == Told::Serving));
+    }
+
+    #[test]
+    fn the_admin_server_beats_at_every_turn_of_its_loops() {
+        use crate::testing::{Counted, Told};
+        let data = tempfile::TempDir::new().unwrap();
+        let socket = data.path().join("admin.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let (mut stopper, stop) = UnixStream::pair().unwrap();
+        let (heartbeat, telling) = Counted::new();
+        let path = data.path().to_owned();
+        let served = thread::spawn(move || {
+            admin(
+                &path,
+                &listener,
+                [9; 32],
+                &stop,
+                Mode::Serving,
+                &taipe_wire::OsRandom,
+                &taipe_core::clock::SystemClock,
+                &(Arc::new(heartbeat) as Arc<dyn Heartbeat + Send + Sync>),
+                Duration::MAX,
+            )
+        });
+        let client = UnixStream::connect(&socket).unwrap();
+        drop(client);
+        let again = UnixStream::connect(&socket).unwrap();
+        drop(again);
+        stopper.write_all(&[0]).unwrap();
+        served.join().unwrap().unwrap();
+        let beats = telling
+            .try_iter()
+            .filter(|&told| told == Told::Beat)
+            .count();
+        assert!(beats >= 2, "{beats} beats");
     }
 }

@@ -12,6 +12,7 @@ use std::time::Duration;
 use taipe_core::clock::Instant;
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use taipe_core::Beat as _;
 use taipe_core::clock::Clock;
 use taipe_core::log::Trained;
 use taipe_ipc::{Pending, PollClient};
@@ -262,6 +263,7 @@ impl<'r, 'c> Serving<'r, 'c> {
     /// may wait before the next tick.
     fn beat(&mut self, now: Instant) -> Option<Duration> {
         let beat = self.beating.due(now);
+        self.beating.beat();
         if !self.read && self.role.read_registry() {
             self.read = true;
             self.beating.serve();

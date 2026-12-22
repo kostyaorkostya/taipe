@@ -7,6 +7,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::time::Duration;
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use taipe_core::Beat as _;
 use taipe_core::clock::{Clock, Instant};
 use taipe_metrics::table::TABLE;
 use taipe_metrics::{BuildInfo, MetricsRead, Scrape};
@@ -94,6 +95,7 @@ fn serve(
             .chain(beating.due(now))
             .min()
             .and_then(|wait| Timespec::try_from(wait).ok());
+        beating.beat();
         let accepting = limits.accepts(connections.len());
         let (stopped, accepted, ready) = {
             let mut polled = vec![PollFd::new(&stop, PollFlags::IN)];
@@ -593,5 +595,45 @@ mod tests {
         stop.write_all(b"s").unwrap();
         served.join().unwrap().unwrap();
         assert!(!telling.try_iter().any(|told| told == Told::Serving));
+    }
+
+    #[test]
+    fn the_metrics_server_beats_at_every_turn_of_its_loop() {
+        use crate::testing::{Counted, Told};
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("metrics.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let (mut stop, stopped) = UnixStream::pair().unwrap();
+        let (heartbeat, telling) = Counted::new();
+        let served = thread::spawn(move || {
+            let starter = MemoryMetrics::new();
+            let served = Served {
+                pages: vec![("starter", &starter as &dyn MetricsRead)],
+                build: BuildInfo {
+                    sha256: [0xab; 32],
+                    label: "r1",
+                },
+            };
+            serve_metrics(
+                &listener,
+                &served,
+                stopped,
+                &SystemClock,
+                &heartbeat,
+                Duration::MAX,
+            )
+        });
+        let mut scrape = UnixStream::connect(&path).unwrap();
+        scrape.set_read_timeout(Some(WITHIN)).unwrap();
+        scrape.write_all(b"GET /metrics HTTP/1.0\r\n\r\n").unwrap();
+        let mut answer = Vec::new();
+        scrape.read_to_end(&mut answer).unwrap();
+        stop.write_all(b"s").unwrap();
+        served.join().unwrap().unwrap();
+        let beats = telling
+            .try_iter()
+            .filter(|&told| told == Told::Beat)
+            .count();
+        assert!(beats >= 2, "{beats} beats");
     }
 }
