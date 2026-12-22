@@ -447,10 +447,13 @@ impl<'a> Ingestion<'a> {
                 stream.resolve(Some(head), self.limits.line)
             }
         };
-        if let Err(error) = resolved {
-            warn!(stream = %String::from_utf8_lossy(&path), %error, "cannot read");
+        match resolved {
+            Ok(()) => self.enqueue(path),
+            Err(error) => {
+                stream.nul.until = None;
+                warn!(stream = %String::from_utf8_lossy(&path), %error, "cannot read");
+            }
         }
-        self.enqueue(path);
     }
 
     async fn lost(&mut self, error: UploadError) -> Result<(), UploadError> {
@@ -1997,5 +2000,42 @@ mod tests {
         ingestion.settle().await.unwrap();
         drop(ingestion);
         assert_eq!(stored(&upload), [line(0, 0, "out")]);
+    }
+
+    #[compio::test]
+    async fn a_transcript_whose_head_cannot_be_verified_is_asked_for_again_only_at_a_wake() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("s.jsonl");
+        fs::write(&file, "a\n").unwrap();
+        let mut upload = MemoryUpload::new(limits());
+        ingest(&mut upload, lines(dir.path(), "s.jsonl")).await;
+        append(&file, "b\0\n");
+        let clock = Stepped::new();
+        let mut ingestion = Ingestion::new(&mut upload, &clock);
+        ingestion.nul_wait = Duration::from_millis(10);
+        ingestion.offer(lines(dir.path(), "s.jsonl"));
+        ingestion.pump().unwrap();
+        answer_next(&mut ingestion).await;
+        ingestion.pump().unwrap();
+        let path = Bytes::from("claude/s.jsonl");
+        assert_eq!(ingestion.streams[&path].nul.tries, 1);
+        fs::write(&file, "a\nc\n").unwrap();
+        let mut rewritten = lines(dir.path(), "s.jsonl");
+        let readable = std::mem::replace(
+            &mut rewritten[0].file,
+            File::options().write(true).open(&file).unwrap(),
+        );
+        ingestion.offer(rewritten);
+        ingestion.pump().unwrap();
+        answer_next(&mut ingestion).await;
+        ingestion.pump().unwrap();
+        assert!(ingestion.in_flight.is_empty(), "no head is asked for again");
+        assert_eq!(ingestion.next_wake(), None);
+        ingestion.streams.get_mut(&path).unwrap().file = Some(readable);
+        ingestion.wake();
+        ingestion.settle().await.unwrap();
+        drop(ingestion);
+        assert_eq!(upload.heads, 4, "one for each verification, and the retry");
+        assert_eq!(stored(&upload), [line(0, 0, "a\n"), line(0, 1, "c\n")]);
     }
 }
