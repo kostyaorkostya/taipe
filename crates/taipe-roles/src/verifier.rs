@@ -467,12 +467,12 @@ mod tests {
         String::from_utf8(reports.0.lock().unwrap().clone()).unwrap()
     }
 
-    /// Records each beat, and counts each time it is told the verifier
-    /// serves.
+    /// Records each beat, and how many it had recorded when it was told the
+    /// verifier serves.
     #[derive(Default)]
     struct Progress(
         RefCell<Vec<Option<(TopicId, Suspect)>>>,
-        std::cell::Cell<u32>,
+        std::cell::Cell<Option<usize>>,
     );
 
     impl Watchdog for Progress {
@@ -493,7 +493,7 @@ mod tests {
         }
 
         fn serving(&self) {
-            self.1.set(self.1.get() + 1);
+            self.1.set(Some(self.0.borrow().len()));
         }
     }
 
@@ -1198,7 +1198,8 @@ mod tests {
             &beat,
             Duration::ZERO,
         );
-        assert_eq!(progress.1.get(), 1);
+        assert_eq!(progress.1.get(), Some(0));
+        assert!(!progress.0.borrow().is_empty());
         assert!(beat.0.get() >= 2);
     }
 
