@@ -4,7 +4,8 @@ Requires=taipe-ingest.socket taipe-query.socket taipe-admin.socket taipe-metrics
 After=taipe-ingest.socket taipe-query.socket taipe-admin.socket taipe-metrics.socket
 
 [Service]
-Type=exec
+Type=notify
+NotifyAccess=main
 ExecStart=/usr/local/bin/taipe-server run --config /etc/taipe/server.toml
 Sockets=taipe-ingest.socket taipe-query.socket taipe-admin.socket taipe-metrics.socket
 DynamicUser=yes

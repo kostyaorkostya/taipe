@@ -52,6 +52,8 @@ in
       wantedBy = [ "multi-user.target" ];
       restartTriggers = [ configFile ];
       serviceConfig = {
+        Type = "notify";
+        NotifyAccess = "main";
         ExecStart = "${lib.getExe' cfg.package "taipe-server"} run --config ${configFile}";
         DynamicUser = true;
         StateDirectory = "taipe";
