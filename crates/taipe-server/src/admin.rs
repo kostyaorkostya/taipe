@@ -686,4 +686,68 @@ mod tests {
             .count();
         assert!(beats >= 2, "{beats} beats");
     }
+
+    /// Serves a connection whose client sent `requests` and its end, on a
+    /// still clock with no idle tick, and returns how many beats it made.
+    fn beats_serving(requests: &[AdminRequest]) -> usize {
+        use crate::testing::{Relay, Sevens, Still, Told};
+        let data = tempfile::TempDir::new().unwrap();
+        let listener = UnixListener::bind(data.path().join("admin.sock")).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let mut admin = AdminClient::new();
+        for request in requests {
+            admin.send(request.clone()).unwrap();
+        }
+        admin.finish();
+        let mut sent = Vec::new();
+        admin.drain_output(&mut sent);
+        client.write_all(&sent).unwrap();
+        let (_stopper, stop) = UnixStream::pair().unwrap();
+        let mut registry = SqliteRegistry::open(data.path()).unwrap();
+        let (heartbeat, telling) = Relay::new();
+        let serving = Serving {
+            server_key: [9; 32],
+            mode: Mode::Serving,
+            listener: &listener,
+            stop: stop.as_fd(),
+            timeout: LONG,
+            random: &Sevens,
+            clock: &Still,
+        };
+        serving
+            .serve(
+                server,
+                &mut registry,
+                &mut Beating::new(&heartbeat, Duration::MAX),
+            )
+            .unwrap();
+        telling
+            .try_iter()
+            .filter(|&told| told == Told::Beat)
+            .count()
+    }
+
+    #[test]
+    fn the_admin_server_beats_at_each_turn_of_its_wait_on_a_connection() {
+        assert_eq!(
+            beats_serving(&[]),
+            2,
+            "the first tick's beat and the turn's, before the client's end is read"
+        );
+    }
+
+    #[test]
+    fn the_admin_server_beats_after_each_request_it_answers() {
+        let requests: Vec<AdminRequest> = (0..10)
+            .map(|n| AdminRequest::CreateTopic {
+                name: format!("topic-{n}"),
+            })
+            .collect();
+        assert_eq!(
+            beats_serving(&requests),
+            10 + 2,
+            "a beat for each request, and the first tick's and the turn's"
+        );
+    }
 }
