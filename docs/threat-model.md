@@ -300,7 +300,9 @@ stale: a denial of service, as cutting connections is. An ingest front
 that exits, as any process of the ingest group can, restarts the ingest
 key holder, which draws another start nonce: every collector then
 starts over as at its own start, once per restart of the group
-([spec/collector.md](spec/collector.md#the-start-nonce)).
+([spec/collector.md](spec/collector.md#the-start-nonce)). Before the
+server first reports ready, a front that exits at each start of its
+group holds back every group (see Accepted costs).
 
 A front asks for trainings, and the ingest worker refuses one the topic
 is not due for, by the log's numbers and the worker's own record of the
@@ -372,6 +374,8 @@ admin CLI then completes the unarchiving: the topic is live with no log,
 and stays unavailable until the operator restores an earlier backup or
 deletes it
 ([ADR 0032](decisions/0032-archived-topics-keep-their-end-in-the-registry.md)).
+Like every process, before the server first reports ready it can hold
+that back through its serving slot or its exit (see Accepted costs).
 
 ### Compromised ACL server
 
@@ -395,7 +399,9 @@ well-formed request of its front's clients and, on the ingest listener,
 end any collector connection of its front with `FENCED`, either of which
 makes the collector exit. It holds no request or response key, so it
 cannot make up a request or forge any other answer. Only the admin
-server, behind the admin socket, changes the registry.
+server, behind the admin socket, changes the registry. Like every
+process, before the server first reports ready it can hold that back
+through its serving slot or its exit (see Accepted costs).
 
 ### Compromised key holder
 
@@ -412,7 +418,9 @@ the path forge any answer on any connection, a denial or a fencing that
 makes a collector exit included. It opens no file and no database, has
 no network, and the only process it serves is its front. Besides what
 the starter hands it, it decodes only what its front sends
-([ADR 0034](decisions/0034-a-key-holder-per-group.md)).
+([ADR 0034](decisions/0034-a-key-holder-per-group.md)). Like every
+process, before the server first reports ready it can hold that back
+through its serving slot or its exit (see Accepted costs).
 
 ### Compromised worker, indexer or verifier
 
@@ -433,13 +441,16 @@ already make and no cursor it does not already seal.
 
 Like every process, each holds its own heartbeat page, and where Landlock
 holds it no other. What it writes there can get it killed and its group
-restarted, as its own exit can, and say whether it serves. The verifier's
+restarted, as its own exit can, and say whether it serves, which before
+the server first reports ready can hold that back for every process
+(see Accepted costs). The verifier's
 can make the next verifier pass over an entry or topics it could leave
 unchecked itself, and the indexer's names what the starter blames
 ([ADR 0025](decisions/0025-parser-crashes-are-handled-by-the-watchdog.md)).
 It reaches no other process through its page but through its own exit,
 and, for the indexer, a skip, which also stops chaos
-([spec/processes.md](spec/processes.md#heartbeat-pages)).
+([spec/processes.md](spec/processes.md#heartbeat-pages)), and, before
+the server first reports ready, through systemd's start timeout.
 
 ### Compromised metrics server
 
@@ -462,7 +473,8 @@ cannot reopen a page for writing, hand a page, its listener or any other
 descriptor to a peer of the metrics socket, nor reach a database, a log
 or a key, and it writes no page but its own; Landlock grants it no path
 but the journal's socket when it reports there, and it has no channel
-but its control channel, so it reaches no other process. What it serves
+but its control channel, so it reaches no other process, but as every
+process can before the server first reports ready (see Accepted costs). What it serves
 ends with its restart, but for the counters of its own page and its
 exits, as for every process. The starter acts on nothing a metrics page
 holds ([spec/processes.md](spec/processes.md#metrics-pages)).
@@ -490,7 +502,12 @@ for that pass a topic in which two verifiers in a row ended
 [spec/index.md](spec/index.md),
 [ADR 0025](decisions/0025-parser-crashes-are-handled-by-the-watchdog.md)).
 A line that does not parse is still searchable, so malformed records
-cannot hide their content. An entry appended under a higher line
+cannot hide their content. Short of compromising a parser, a record
+cannot hold back the server's first report of ready: the indexer and the
+verifier set their serving slots before they read an entry, and a crash
+or a stall leaves the slot set
+([spec/processes.md](spec/processes.md#readiness)); a parser it
+compromises can (see Accepted costs). An entry appended under a higher line
 ceiling, here or on a server a restore or an unarchive brought it from,
 whose kept bytes do not fit the current one is searchable by its two
 ends at most, as a stub of the same entry is. Search carries this text
@@ -575,6 +592,20 @@ collide with one whose streams the logs still hold
   leaving its answers unread, until the ingest worker is killed for not
   beating and the ingest group restarts
   ([spec/processes.md](spec/processes.md#serving-several-channels)).
+- Before the server first reports ready, one process can keep it from
+  doing so ([spec/processes.md](spec/processes.md#readiness)), in two
+  ways that need no write to another process's page: it clears its own
+  serving slot after setting it, before the starter's next reading of it;
+  or it exits at each start of its group, before the group's other
+  processes have first served, so that the starter kills and restarts the
+  group each time. A front compromised, or crashed by a bug, through a
+  connection already waiting in its listener's backlog can do the latter,
+  as it accepts before its worker and its ACL server serve. Either way
+  systemd stops the whole server at its start timeout and
+  `Restart=on-failure` starts it again, for as long as the cause lasts:
+  one process reaches every group through systemd. Once the server has
+  reported ready, a process's slot reaches only `status` and systemd's
+  `Status:` line, and its exit only its own group.
 - Where the kernel lacks Landlock, as the Raspberry Pi kernels do, a
   process is held by seccomp and the unit's sandbox alone, and reports so
   ([raspberry-pi.md](raspberry-pi.md)). A server process allowed to open
@@ -600,7 +631,10 @@ collide with one whose streams the logs still hold
   training that the starter blames and skips; on the verifier's, name an
   entry the next verifier passes over, and move the topic its pass
   resumes in and the count of verifiers that began it, so that topics are
-  passed over; and set or clear any process's serving slot. Nothing else
+  passed over; and set or clear any process's serving slot, so that the
+  server reports ready before every process has served, or never does
+  and is stopped and started again at systemd's start timeout, and so
+  that `status` and systemd's `Status:` line show what it chooses. Nothing else
   bounds the pages on such a kernel: following `/proc/<pid>/fd` takes the
   ptrace read access Yama does not restrict, and the server's processes
   run as one user and stay dumpable, so `ProtectProc=invisible` hides
