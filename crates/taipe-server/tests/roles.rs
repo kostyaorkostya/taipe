@@ -2510,13 +2510,34 @@ async fn a_front_whose_worker_has_not_said_hello_neither_beats_nor_serves() {
     drop(front);
 }
 
+/// A heartbeat that sends what it is told on a channel.
+struct Relay(Mutex<std::sync::mpsc::Sender<&'static str>>);
+
+impl Relay {
+    fn tell(&self, told: &'static str) {
+        let _ = self.0.lock().unwrap().send(told);
+    }
+}
+
+impl taipe_core::Beat for Relay {
+    fn beat(&self) {
+        self.tell("beat");
+    }
+}
+
+impl taipe_roles::heartbeat::ProcessHeartbeat for Relay {
+    fn serving(&self) {
+        self.tell("serving");
+    }
+}
+
 #[compio::test]
 async fn the_query_worker_serves_once_every_lane_is_in_its_loop_and_beats_while_idle() {
     let data = TempDir::new().unwrap();
     let config = query_config(data.path());
     let (clients, worker_ends) = query_channels(2);
-    let heartbeat = Arc::new(Recorded::default());
-    let told = Arc::clone(&heartbeat);
+    let (sent, telling) = std::sync::mpsc::channel();
+    let told = Arc::new(Relay(Mutex::new(sent)));
     let worker = thread::spawn(move || {
         taipe_server::query(
             &config,
@@ -2531,23 +2552,21 @@ async fn the_query_worker_serves_once_every_lane_is_in_its_loop_and_beats_while_
             Duration::ZERO,
         )
     });
-    let mut turns = 0;
-    while !heartbeat
-        .told()
+    let mut told = Vec::new();
+    while !told
         .iter()
         .skip_while(|&&told| told != "serving")
         .any(|&told| told == "beat")
     {
-        turns += 1;
-        assert!(
-            turns < 10_000_000,
-            "no beat after serving: {:?}",
-            heartbeat.told()
+        assert!(told.len() < 1000, "no beat after serving: {told:?}");
+        told.push(
+            telling
+                .recv_timeout(Duration::from_secs(30))
+                .expect("the heartbeat was told nothing more"),
         );
-        thread::yield_now();
     }
     drop(clients);
     let _ = worker.join().unwrap();
-    let told = heartbeat.told();
+    told.extend(telling.try_iter());
     assert_eq!(told.iter().filter(|&&told| told == "serving").count(), 1);
 }
