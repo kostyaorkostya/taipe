@@ -37,6 +37,9 @@ that runs a collector are in [operations.md](../operations.md).
 - Either list may be left out, and is then empty. A root with no
   pattern, or with a pattern that does not parse, is a configuration the
   collector refuses at start.
+- A collector whose root does not exist, or does not open as a directory
+  it can read, does not start, and its report names the root and its
+  path.
 - A stream's path is its root's name followed by the file's path under the
   root, such as `claude/<project>/<session>.jsonl`, so a root that moves on
   disk keeps its streams.

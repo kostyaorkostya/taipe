@@ -17,7 +17,10 @@ use taipe_wire::OsRandom;
 use tracing::{info, warn};
 use zeroize::Zeroizing;
 
-use crate::{CollectorConfig, ConfigError, Ingestion, Roots, Server, UploadError, Waiting};
+use crate::{
+    CollectorConfig, ConfigError, Ingestion, RootName, Roots, RootsError, Server, UploadError,
+    Waiting,
+};
 
 /// How the collector ended, as its exit status. Those that starting it
 /// again would only repeat have statuses of their own, for systemd's
@@ -61,8 +64,13 @@ pub enum RunError {
     Resolve(String, io::Error),
     #[error("cannot sandbox the collector: {0}")]
     Sandbox(#[from] SandboxError),
-    #[error("cannot open the roots: {0}")]
-    Roots(io::Error),
+    #[error("cannot narrow to root {name}'s path: {source}")]
+    NarrowRoot {
+        name: RootName,
+        source: SandboxError,
+    },
+    #[error(transparent)]
+    Roots(#[from] RootsError),
     #[error(transparent)]
     Upload(#[from] UploadError),
     #[error(transparent)]
@@ -81,6 +89,7 @@ impl RunError {
             Self::Log(_)
             | Self::Resolve(..)
             | Self::Sandbox(_)
+            | Self::NarrowRoot { .. }
             | Self::Roots(_)
             | Self::Upload(_)
             | Self::Io(_) => Exit::Failed,
@@ -168,8 +177,25 @@ impl Service {
         }
     }
 
+    fn narrowing_failed(&self, error: SandboxError) -> RunError {
+        let root = match &error {
+            SandboxError::Path(path, _) => self.config.roots.iter().find(|root| &root.path == path),
+            _ => None,
+        };
+        match root {
+            Some(root) => RunError::NarrowRoot {
+                name: root.name.clone(),
+                source: error,
+            },
+            None => RunError::Sandbox(error),
+        }
+    }
+
     fn run(self, signals: SignalFd) -> Result<(), RunError> {
-        let landlock = self.sandbox().apply()?;
+        let landlock = self
+            .sandbox()
+            .apply()
+            .map_err(|error| self.narrowing_failed(error))?;
         info!(landlock = landlock.name(), "sandboxed");
         if let Some(path) = self.reach.unheld(landlock) {
             warn!(path = %path.display(), "cannot narrow to the server's socket");
@@ -180,8 +206,7 @@ impl Service {
                 &self.config.roots,
                 self.config.rescan,
                 Box::new(SystemClock),
-            )
-            .map_err(RunError::Roots)?;
+            )?;
             let connecting = pin!(Server::connect(
                 self.reach,
                 self.credential,

@@ -15,7 +15,7 @@ use tracing::warn;
 
 use taipe_core::clock::Clock;
 
-use crate::{Changed, Discover, FileId, FileKind, Root, RootConfig, Waiting};
+use crate::{Changed, Discover, FileId, FileKind, Root, RootConfig, RootName, Waiting};
 
 pub struct Roots {
     opened: Vec<Root>,
@@ -31,6 +31,18 @@ pub struct Roots {
     touched: HashSet<(usize, PathBuf)>,
     to_walk: Vec<(usize, PathBuf)>,
     clock: Box<dyn Clock>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RootsError {
+    #[error("cannot open root {name}'s path {}: {source}", path.display())]
+    Root {
+        name: RootName,
+        path: PathBuf,
+        source: io::Error,
+    },
+    #[error("cannot open the roots: {0}")]
+    Io(#[from] io::Error),
 }
 
 impl Roots {
@@ -53,12 +65,19 @@ impl Roots {
         configs: &[RootConfig],
         rescan: Duration,
         clock: Box<dyn Clock>,
-    ) -> io::Result<Self> {
+    ) -> Result<Self, RootsError> {
         let roots = configs
             .iter()
-            .map(Root::open)
-            .collect::<io::Result<Vec<_>>>()?;
-        let inotify = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC)?;
+            .map(|config| {
+                Root::open(config).map_err(|source| RootsError::Root {
+                    name: config.name.clone(),
+                    path: config.path.clone(),
+                    source,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let inotify =
+            inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).map_err(io::Error::from)?;
         Ok(Self {
             to_walk: Self::every_root(roots.len()),
             polling: vec![false; roots.len()],

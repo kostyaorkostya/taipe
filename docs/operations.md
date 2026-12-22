@@ -904,6 +904,13 @@ fields are refused.
   Code creates its files 0600, so group permissions and ACLs cannot grant
   it; a read-only idmapped bind mount (`X-mount.idmap=` in mount(8)) that
   shows the files as owned by the collector's user is the clean option.
+- A root whose path does not resolve, as when nothing is there or a
+  directory on the way is not searchable, fails the start as the
+  collector narrows itself, with status 1 and the report `cannot narrow
+  to root <name>'s path: Landlock cannot open <path>: ...`. A root that
+  is not a directory, or that the collector's user cannot read, fails it
+  just after, with status 1 and the report `cannot open root <name>'s
+  path <path>: ...`.
 - The collector follows no symlinks and opens regular files only, so the
   roots' symlinks need not be hidden from it. It never propagates a
   deletion: the server keeps what it was sent.

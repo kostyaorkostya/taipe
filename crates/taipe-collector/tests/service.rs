@@ -451,6 +451,53 @@ fn a_connect_to_the_unix_socket_refused_with_eacces_fails_the_collector() {
 }
 
 #[test]
+fn a_root_that_does_not_exist_fails_the_start_naming_it() {
+    let dir = TempDir::new().unwrap();
+    let config = configure(dir.path(), "127.0.0.1:1");
+    let root = dir.path().join("projects");
+    fs::remove_dir(&root).unwrap();
+    let (child, mut reports) = start_reporting(&config);
+    assert_exit(exited(child, Duration::from_secs(10)), Exit::Failed);
+    let mut text = String::new();
+    reports.read_to_string(&mut text).unwrap();
+    assert!(
+        text.contains(&format!(
+            "cannot narrow to root claude's path: Landlock cannot open {}: ",
+            root.display()
+        )),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_root_that_opens_as_no_readable_directory_fails_the_start_naming_it() {
+    let dir = TempDir::new().unwrap();
+    let config = configure(dir.path(), "127.0.0.1:1");
+    let root = dir.path().join("projects");
+    let fails_naming_it = || {
+        let error = fs::read_dir(&root).unwrap_err();
+        let (child, mut reports) = start_reporting(&config);
+        assert_exit(exited(child, Duration::from_secs(10)), Exit::Failed);
+        let mut text = String::new();
+        reports.read_to_string(&mut text).unwrap();
+        assert!(
+            text.contains(&format!(
+                "cannot open root claude's path {}: {error}",
+                root.display()
+            )),
+            "{text}"
+        );
+    };
+    if !rustix::process::geteuid().is_root() {
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o000)).unwrap();
+        fails_naming_it();
+    }
+    fs::remove_dir(&root).unwrap();
+    fs::write(&root, "").unwrap();
+    fails_naming_it();
+}
+
+#[test]
 fn a_server_of_neither_form_is_refused_as_a_configuration() {
     let dir = TempDir::new().unwrap();
     let config = configure(dir.path(), "taipe.example.net");
