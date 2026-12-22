@@ -32,7 +32,8 @@ pub struct Ingestion<'a> {
     streams: HashMap<Bytes, Stream>,
     turns: VecDeque<Bytes>,
     in_flight: VecDeque<Bytes>,
-    busy_until: Option<Instant>,
+    /// No request is started before it: a busy server's wait.
+    paused_until: Option<Instant>,
     nul_wait: Duration,
     stop_wait: Duration,
     clock: &'a dyn Clock,
@@ -90,7 +91,7 @@ impl<'a> Ingestion<'a> {
             streams: HashMap::new(),
             turns: VecDeque::new(),
             in_flight: VecDeque::new(),
-            busy_until: None,
+            paused_until: None,
             nul_wait: Nul::WAIT,
             stop_wait: Self::STOP_WAIT,
             clock,
@@ -290,12 +291,12 @@ impl<'a> Ingestion<'a> {
 
     fn pump(&mut self) -> Result<(), UploadError> {
         if self
-            .busy_until
+            .paused_until
             .is_some_and(|until| self.clock.now() < until)
         {
             return Ok(());
         }
-        self.busy_until = None;
+        self.paused_until = None;
         while self.in_flight.len() < self.limits.in_flight.get()
             && self.clock.now() < self.upload.last_start()
         {
@@ -416,7 +417,7 @@ impl<'a> Ingestion<'a> {
         let resolved = match (answer, &mut stream.state) {
             (Answer::Busy { retry_after }, _) => {
                 let until = self.clock.now() + retry_after;
-                self.busy_until = Some(self.busy_until.map_or(until, |busy| busy.max(until)));
+                Self::pause(&mut self.paused_until, until);
                 stream.read_again(self.limits.line);
                 Ok(())
             }
@@ -494,7 +495,7 @@ impl<'a> Ingestion<'a> {
     /// Forgets every stream, and has discovery offer every file again.
     fn start_over(&mut self) {
         self.streams.clear();
-        self.busy_until = None;
+        self.paused_until = None;
         self.offers.forget();
     }
 
@@ -520,18 +521,24 @@ impl<'a> Ingestion<'a> {
         }
     }
 
-    /// Returns the end of a busy wait while one applies, or else the earliest
-    /// NUL wait of a stale stream. The time must never be one that has passed
+    /// Has `paused_until` start no request before `until`, or before the end
+    /// of a pause already in force if that is later.
+    fn pause(paused_until: &mut Option<Instant>, until: Instant) {
+        *paused_until = Some(paused_until.map_or(until, |paused| paused.max(until)));
+    }
+
+    /// Returns the end of a pause while one applies, or else the earliest NUL
+    /// wait of a stale stream. The time must never be one that has passed
     /// while [`Self::pump`] still can do nothing, or running waits zero for it
-    /// without yielding: so a busy wait hides every earlier time, and a NUL
-    /// wait is cleared once the read it holds back is made or abandoned.
+    /// without yielding: so a pause hides every earlier time, and a NUL wait
+    /// is cleared once the read it holds back is made or abandoned.
     fn next_wake(&self) -> Option<Instant> {
-        let busy = self.busy_until.filter(|_| {
+        let paused = self.paused_until.filter(|_| {
             self.streams
                 .values()
                 .any(|stream| stream.stale || matches!(stream.state, State::Unknown))
         });
-        busy.or_else(|| {
+        paused.or_else(|| {
             self.streams
                 .values()
                 .filter_map(|stream| stream.nul.until.filter(|_| stream.stale))
