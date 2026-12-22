@@ -23,12 +23,16 @@ taipe topics
 taipe --topic 00112233445566778899aabbccddeeff search 'connection refused'
 ```
 
+Here `00112233445566778899aabbccddeeff` stands for an id that `taipe topics`
+printed.
+
 ## Searching
 
 A doc is a hit when it holds every term, ignoring case, as `grep -F -i`
 would find it. A term is searched as written, with no syntax: quote one
 that holds spaces. A term under three characters only narrows what longer
-terms found. A term that starts with a dash goes after `-e`.
+terms found, and a search whose terms are all that short is refused. A term
+that starts with a dash goes after `-e`.
 
 ```sh
 taipe search 'connection refused' zigbuild
@@ -45,7 +49,8 @@ taipe search migration --order newest --collapse --limit 10
 - `--kind` takes `prompt`, `response`, `tool_call`, `tool_output`,
   `thinking` or `other`; `--tool` a tool's name, such as `Bash`.
 - `--order` takes `relevance`, the default, `newest` or `oldest`.
-- `--collapse` gives one hit per main session.
+- `--collapse` gives one hit per main session, and keeps each doc that has
+  no session as a hit of its own.
 - `--limit` gives the hits per page: 20 unless given, at most 40.
 
 Each command takes `--help`, which lists all its flags:
@@ -74,12 +79,14 @@ taipe search deploy --session 0d54d8fc
 Here `zyxwvuts` stands for a reference and `0d54d8fc` for a handle that a
 hit printed.
 
-- `show` prints the entry with the entries around it in its file: 3 on
-  each side unless given, at most 10. `-B` gives those before, `-A` those
-  after, `-C` both.
+- `show` prints the entry with the entries around it in its file. It asks
+  for 3 on each side unless given, at most 10, and may print fewer. `-B`
+  gives those before, `-A` those after, `-C` both.
 - `session` lists the docs of a session and of the sessions started within
   it, oldest first.
-- `sessions` lists main sessions, newest first, each with its newest doc.
+- `sessions` lists main sessions, newest first, each by its handle with
+  its newest doc. It lists each doc that has no session on its own, by its
+  entry reference in place of a handle: pass that to `show`.
 - `--session` keeps a search to a session and the sessions started within
   it.
 
@@ -90,8 +97,11 @@ give a longer start.
 ## Pages
 
 A page that has a next one ends with `-- next: ` and the command that gives
-it. Run it as printed. Every command taipe prints runs as printed. `--json`
-prints JSON Lines, one JSON object on each line:
+it. Every command taipe prints, outside `--help`, starts with the name you
+ran taipe by, without its directory, and runs as printed where the shell
+finds taipe by that name. If you ran it by a path, such as `./taipe`, put
+that path in place of the first word. `--json` prints JSON Lines, one JSON
+object on each line:
 
 ```sh
 taipe search 'connection refused' --json
@@ -99,8 +109,8 @@ taipe search 'connection refused' --json
 
 ## Your own session
 
-taipe may keep the log of this very session, so its docs can show among
-your hits. To leave a session out, pass the handle one of its hits printed
+taipe may keep the session logs of this very session, so its docs can show
+among your hits. To leave a session out, pass the handle one of its hits printed
 to `--not-session`:
 
 ```sh
@@ -110,9 +120,12 @@ taipe search 'connection refused' --not-session 0d54d8fc
 ## When a command fails
 
 taipe exits 0 with an answer, even one without hits, 1 when it got none,
-and 2 for a command line it refuses. The message on standard error says
-what happened and what to do next, and ends with the command to run when
-there is one. Under `--json` a refused request prints instead a JSON
+and 2 for a command line it refuses. A command line it refuses gets a
+message on standard error saying what is wrong with it. A request that
+gets no answer gets a message on standard error saying what happened and
+what to do next. It ends with the command to run when there is one, or,
+for a start that more than one reference or handle begins with, with the
+commands it offers. Under `--json` such a request prints instead a JSON
 object on standard output, with the reason in `refused` and the message in
 `message`. When taipe cannot read its configuration or its credential, or
 says to report it, tell the operator.
