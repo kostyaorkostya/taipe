@@ -425,6 +425,7 @@ impl Starter {
         let pages = Pages::create(shared.processes())?;
         let watch = HeartbeatPages::new(shared.processes(), clock.now())?;
         let readiness = Readiness::of_environment(
+            env::var_os(SdNotify::SOCKET_VAR).as_deref(),
             shared.processes(),
             shared.config.starter.heartbeat_timeout,
             clock.now(),

@@ -2,6 +2,7 @@
 //! every process has been seen serving, and `STATUS=` naming the processes
 //! that do not serve.
 
+use std::ffi::OsStr;
 use std::io;
 use std::time::Duration;
 
@@ -120,15 +121,15 @@ impl Readiness {
     }
 
     /// Returns the readiness of `processes` as [`Self::new`] does, sending
-    /// through [`SdNotify`] if the starter's environment names a notify
-    /// socket.
+    /// through [`SdNotify`] if `socket`, the value of
+    /// [`SdNotify::SOCKET_VAR`] in the starter's environment, is there.
     pub fn of_environment(
+        socket: Option<&OsStr>,
         processes: impl Iterator<Item = Process>,
         heartbeat_timeout: Duration,
         now: Instant,
     ) -> Self {
-        let notify =
-            std::env::var_os(SdNotify::SOCKET_VAR).map(|_| Box::new(SdNotify) as Box<dyn Notify>);
+        let notify = socket.map(|_| Box::new(SdNotify) as Box<dyn Notify>);
         Self::new(processes, notify, heartbeat_timeout, now)
     }
 
@@ -491,13 +492,23 @@ mod tests {
     }
 
     #[test]
-    fn without_a_notify_socket_nothing_is_sent_and_looks_double_to_a_quarter_of_the_timeout() {
-        let mut readiness = Readiness::new([A].into_iter(), None, TIMEOUT, AT);
+    fn without_a_notify_socket_there_is_no_notifier_and_looks_double_to_a_quarter_of_the_timeout() {
+        let mut readiness = Readiness::of_environment(None, [A].into_iter(), TIMEOUT, AT);
+        assert!(readiness.notify.is_none());
         let looks = looks(&mut readiness, AT + Duration::from_secs(1_000));
         assert_eq!(looks[..4], millis(&[100, 300, 700, 1_500]));
         let gaps = gaps(&looks);
         assert_eq!(gaps.iter().max(), Some(&(TIMEOUT / 4)));
         assert_eq!(gaps[gaps.len() - 2..], [TIMEOUT / 4, TIMEOUT / 4]);
+    }
+
+    #[test]
+    fn with_a_notify_socket_looks_double_to_a_second_until_ready() {
+        let socket = OsStr::new("/run/systemd/notify");
+        let mut readiness = Readiness::of_environment(Some(socket), [A].into_iter(), TIMEOUT, AT);
+        assert!(readiness.notify.is_some());
+        let gaps = gaps(&looks(&mut readiness, AT + Duration::from_secs(10)));
+        assert_eq!(gaps.iter().max(), Some(&Readiness::READY_CEILING));
     }
 
     #[test]
