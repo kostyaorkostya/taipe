@@ -702,6 +702,7 @@ impl Starter {
     }
 
     fn supervise(&mut self) -> ExitCode {
+        self.record_serving();
         loop {
             self.restart_due();
             if self.stopping && self.groups.iter().all(Group::is_down) {
@@ -797,6 +798,14 @@ impl Starter {
             })
             .collect();
         self.readiness.look(now, &readings, self.stopping);
+        self.record_serving();
+    }
+
+    /// Records on the starter's metrics page which processes do not serve.
+    fn record_serving(&self) {
+        for (process, not_serving) in self.readiness.not_serving() {
+            self.pages.not_serving(process, not_serving);
+        }
     }
 
     /// Reports an injection and makes it. The indexer's watchdog mark comes

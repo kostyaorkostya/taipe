@@ -629,6 +629,7 @@ Byte counts say which bytes they count:
 | `taipe_starter_process_starts_total` | counter | starter | `process` | Times the starter spawned the process. |
 | `taipe_starter_process_start_timestamp_seconds` | gauge | starter | `process` | Wall-clock time of the process's last spawn, in whole seconds since the Unix epoch. |
 | `taipe_starter_process_running` | gauge | starter | `process` | 1 from the process's spawn until the starter reaps it, else 0. |
+| `taipe_starter_process_not_serving` | gauge | starter | `process` | 1 while the process is one of the incarnation's and the starter does not take it to serve, as of the starter's last reading of the serving slots, else 0. |
 | `taipe_starter_process_exits_total` | counter | starter | `process` | Exits of the process the starter reaped. |
 | `taipe_starter_process_exits_failed_total` | counter | starter | `process`; `reason`: `code`, `sandbox`, `oom`, `signal` | Exits of the process the starter reaped that failed, by reason. |
 | `taipe_starter_process_last_exit_failed` | gauge | starter | `process`; `reason`: `code`, `sandbox`, `oom`, `signal` | 1 for the reason the process's last reaped exit failed with; 0 for every reason if it succeeded or none was reaped. |

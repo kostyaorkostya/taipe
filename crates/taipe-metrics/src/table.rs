@@ -62,6 +62,8 @@ table! {
         "Wall-clock time of the process's last spawn, in whole seconds since the Unix epoch.";
     pub RUNNING: gauge<Process> "taipe_starter_process_running" ["starter"]
         "1 from the process's spawn until the starter reaps it, else 0.";
+    pub NOT_SERVING: gauge<Process> "taipe_starter_process_not_serving" ["starter"]
+        "1 while the process is one of the incarnation's and the starter does not take it to serve, as of the starter's last reading of the serving slots, else 0.";
     pub EXITS: counter<Process> "taipe_starter_process_exits_total" ["starter"]
         "Exits of the process the starter reaped.";
     pub EXITS_FAILED: counter<(Process, ExitReason)>
@@ -792,7 +794,7 @@ mod tests {
             .lines()
             .filter(|line| line.starts_with("taipe_starter_"))
             .collect();
-        assert_eq!(samples.len(), 13 * (5 + 4 + 4 + 4));
+        assert_eq!(samples.len(), 13 * (6 + 4 + 4 + 4));
         assert!(
             out.lines()
                 .filter(|line| !line.starts_with('#') && !line.starts_with("taipe_starter_"))
@@ -803,6 +805,7 @@ mod tests {
             "taipe_starter_process_starts_total{process=\"ingest-front\"} 0",
             "taipe_starter_process_start_timestamp_seconds{process=\"backup\"} 0",
             "taipe_starter_process_running{process=\"indexer\"} 0",
+            "taipe_starter_process_not_serving{process=\"admin\"} 0",
             "taipe_starter_process_exits_total{process=\"verifier\"} 0",
             "taipe_starter_process_exits_failed_total{process=\"query-worker\",reason=\"oom\"} 0",
             "taipe_starter_process_last_exit_failed{process=\"admin\",reason=\"signal\"} 0",

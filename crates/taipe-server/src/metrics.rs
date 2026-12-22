@@ -7,7 +7,7 @@ use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 
 use taipe_metrics::table::{
-    self, EXITS, EXITS_FAILED, INJECTIONS, LAST_EXIT_FAILED, PRESSURE_KILLS, RUNNING,
+    self, EXITS, EXITS_FAILED, INJECTIONS, LAST_EXIT_FAILED, NOT_SERVING, PRESSURE_KILLS, RUNNING,
     START_TIMESTAMP, STARTS, TABLE,
 };
 use taipe_metrics::{MetricsPage, MetricsWrite};
@@ -96,6 +96,12 @@ impl Pages {
         self.starter.set(RUNNING.at(process), 0);
     }
 
+    /// Records whether `process`, one of the incarnation's, does not serve.
+    pub fn not_serving(&self, process: Process, not_serving: bool) {
+        self.starter
+            .set(NOT_SERVING.at(process.into()), u64::from(not_serving));
+    }
+
     /// Records that the starter killed `process` to relieve memory pressure.
     pub fn pressed(&self, process: Process) {
         self.starter.add(PRESSURE_KILLS.at(process.into()), 1);
@@ -159,6 +165,16 @@ mod tests {
             Exit::REASONS.map(|reason| page.gauge(LAST_EXIT_FAILED.at((process, reason)))),
             page.gauge(RUNNING.at(process)),
         )
+    }
+
+    #[test]
+    fn the_starter_records_whether_a_process_does_not_serve() {
+        let pages = Pages::create([Process::Indexer]).unwrap();
+        let gauge = NOT_SERVING.at(table::Process::Indexer);
+        pages.not_serving(Process::Indexer, true);
+        assert_eq!(pages.starter.gauge(gauge), 1);
+        pages.not_serving(Process::Indexer, false);
+        assert_eq!(pages.starter.gauge(gauge), 0);
     }
 
     #[test]

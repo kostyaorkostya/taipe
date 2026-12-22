@@ -794,6 +794,17 @@ fn a_server_is_read_with_its_processes_and_once_stopped_without() {
         assert!(process["starts"].as_u64().unwrap() >= 1, "{process}");
         assert!(process["last_start"].is_string(), "{process}");
     }
+    wait_for(
+        || {
+            let (_, records) = status(dir.path());
+            let processes = of(&records, "process");
+            processes.len() == 13
+                && processes
+                    .iter()
+                    .all(|process| process["not_serving"] == false)
+        },
+        "status of every process serving",
+    );
 
     kill_process(
         Pid::from_raw(i32::try_from(server.starter.id()).unwrap()).unwrap(),

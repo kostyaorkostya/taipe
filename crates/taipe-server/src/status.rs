@@ -19,7 +19,9 @@ use taipe_core::log::{IdentityStreams, LogRead, Lsn, StorageError, StreamId, Top
 use taipe_core::registry::{RegistryRead, Topic};
 use taipe_core::search::started;
 use taipe_metrics::Label;
-use taipe_metrics::table::{EXITS, ExitReason, LAST_EXIT_FAILED, RUNNING, START_TIMESTAMP, STARTS};
+use taipe_metrics::table::{
+    EXITS, ExitReason, LAST_EXIT_FAILED, NOT_SERVING, RUNNING, START_TIMESTAMP, STARTS,
+};
 use taipe_sqlite::{SqliteIndexReader, SqliteReader, SqliteRegistryReader, index_path, log_path};
 
 use crate::ServerConfig;
@@ -457,6 +459,7 @@ struct ProcessState {
     /// `None` if no exit was reaped, else the reason the last one failed,
     /// or `success`.
     last_exit: Option<&'static str>,
+    not_serving: bool,
 }
 
 /// The starter's metrics of one process, as far as a scrape gave them.
@@ -467,6 +470,7 @@ struct StarterSamples {
     last_start: Option<u64>,
     exits: Option<u64>,
     last_exit_failed: [Option<u64>; ExitReason::VALUES.len()],
+    not_serving: Option<u64>,
 }
 
 impl ProcessState {
@@ -509,6 +513,7 @@ impl ProcessState {
                 START_TIMESTAMP.name(),
                 EXITS.name(),
                 LAST_EXIT_FAILED.name(),
+                NOT_SERVING.name(),
             ]
             .contains(&name)
             {
@@ -533,6 +538,8 @@ impl ProcessState {
                 samples.last_start = Some(value);
             } else if name == EXITS.name() {
                 samples.exits = Some(value);
+            } else if name == NOT_SERVING.name() {
+                samples.not_serving = Some(value);
             } else {
                 let reason = reason
                     .ok_or_else(|| format!("a sample of {name} without its reason: {sample}"))?;
@@ -590,11 +597,12 @@ impl ProcessState {
 
     fn of(name: &'static str, samples: &StarterSamples) -> Result<Self, String> {
         let missing = || format!("the starter's metrics of {name} are not all there");
-        let (Some(starts), Some(running), Some(last_start), Some(exits)) = (
+        let (Some(starts), Some(running), Some(last_start), Some(exits), Some(not_serving)) = (
             samples.starts,
             samples.running,
             samples.last_start,
             samples.exits,
+            samples.not_serving,
         ) else {
             return Err(missing());
         };
@@ -613,6 +621,7 @@ impl ProcessState {
             starts,
             last_start,
             last_exit,
+            not_serving: not_serving != 0,
         })
     }
 
@@ -629,6 +638,7 @@ impl ProcessState {
             "starts": self.starts,
             "last_start": last_start,
             "last_exit": self.last_exit,
+            "not_serving": self.not_serving,
         })
     }
 }
@@ -650,7 +660,8 @@ mod tests {
     use serde_json::json;
     use taipe_core::clock::{Clock, Instant, SystemClock};
     use taipe_metrics::table::{
-        EXITS, ExitReason, LAST_EXIT_FAILED, Process, RUNNING, START_TIMESTAMP, STARTS, TABLE,
+        EXITS, ExitReason, LAST_EXIT_FAILED, NOT_SERVING, Process, RUNNING, START_TIMESTAMP,
+        STARTS, TABLE,
     };
     use taipe_metrics::{
         Asked, BuildInfo, Counter, Gauge, Histogram, Label, MemoryMetrics, MetricsRead,
@@ -695,8 +706,8 @@ mod tests {
     }
 
     /// The starter's page after the indexer started twice, last at
-    /// 1,700,000,000 s, and was killed by the out-of-memory killer, and the
-    /// admin server started once and exited with success.
+    /// 1,700,000,000 s, and was killed by the out-of-memory killer, and does
+    /// not serve, and the admin server started once and exited with success.
     fn recorded() -> MemoryMetrics {
         let page = MemoryMetrics::new();
         page.add(STARTS.at(Process::Indexer), 2);
@@ -704,6 +715,7 @@ mod tests {
         page.set(RUNNING.at(Process::Indexer), 1);
         page.add(EXITS.at(Process::Indexer), 1);
         page.set(LAST_EXIT_FAILED.at((Process::Indexer, ExitReason::Oom)), 1);
+        page.set(NOT_SERVING.at(Process::Indexer), 1);
         page.add(STARTS.at(Process::Admin), 1);
         page.set(START_TIMESTAMP.at(Process::Admin), 1);
         page.add(EXITS.at(Process::Admin), 1);
@@ -760,6 +772,7 @@ mod tests {
                 starts: 2,
                 last_start: 1_700_000_000,
                 last_exit: Some("oom"),
+                not_serving: true,
             }
         );
         assert_eq!(
@@ -771,6 +784,7 @@ mod tests {
                 "starts": 2,
                 "last_start": "2023-11-14T22:13:20.000Z",
                 "last_exit": "oom",
+                "not_serving": true,
             })
         );
     }
@@ -794,6 +808,7 @@ mod tests {
                 "starts": 0,
                 "last_start": null,
                 "last_exit": null,
+                "not_serving": false,
             })
         );
     }

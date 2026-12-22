@@ -221,6 +221,14 @@ impl Readiness {
         }
     }
 
+    /// Returns each process of the incarnation with whether it did not
+    /// serve at the last reading.
+    pub fn not_serving(&self) -> impl Iterator<Item = (Process, bool)> + '_ {
+        self.tracked
+            .iter()
+            .map(|tracked| (tracked.process, !tracked.serving))
+    }
+
     /// Returns when the starter next looks at a process on its own
     /// schedule, if it does.
     pub fn deadline(&self) -> Option<Instant> {
@@ -344,6 +352,10 @@ mod tests {
             false,
         );
         assert_eq!(recorder.taken(), [notice(false, "not serving: admin")]);
+        assert_eq!(
+            readiness.not_serving().collect::<Vec<_>>(),
+            [(A, false), (B, true)]
+        );
         readiness.saw(B, true);
         readiness.started(B, AT);
         readiness.look(
