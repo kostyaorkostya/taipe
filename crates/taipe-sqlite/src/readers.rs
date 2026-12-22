@@ -576,7 +576,7 @@ mod tests {
                 &Counts::default(),
             )
             .unwrap();
-        assert!(!page.hits.is_empty());
+        assert_ne!(page.hits.len(), 0);
         assert!(counting.beats() > 0);
     }
 }
