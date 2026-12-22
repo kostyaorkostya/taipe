@@ -334,7 +334,11 @@ fn an_entry_of_a_harness_with_no_parser_counts_once_each_time_an_index_folds_it(
     *topics.log_mut(A).unwrap() = harnessed(A, &["lines", "other", "other"]);
     let mut rewinding = polling(16, &Clock::new(), Duration::ZERO, &metrics);
     assert!(settle(&mut rewinding, &mut topics, &Unwatched).is_empty());
-    assert_eq!(unrecognised(), 4, "rewound to LSN 2, the new third entry folded");
+    assert_eq!(
+        unrecognised(),
+        4,
+        "rewound to LSN 2, the new third entry folded"
+    );
 
     let rebuilding = Indexer::new(
         Parsers::new(2, 1 << 20).with(Harness::from("lines"), Box::new(Lines)),
