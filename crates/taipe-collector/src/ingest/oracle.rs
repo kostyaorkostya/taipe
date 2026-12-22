@@ -68,6 +68,11 @@ enum Step {
     RestartCollector {
         kill: bool,
     },
+    /// Moves the file aside, and back as the next step is taken or the
+    /// steps conclude, so that ingestion may find it gone in between.
+    Away {
+        file: usize,
+    },
     Discover,
 }
 
@@ -151,6 +156,10 @@ impl Plan {
                 Step::RestartCollector {
                     kill: draws.one_in(2),
                 }
+            } else if roll < 82 {
+                Step::Away {
+                    file: draws.within(0..files.len()),
+                }
             } else {
                 Step::Discover
             };
@@ -164,6 +173,7 @@ impl Plan {
                 Step::Lose { .. }
                 | Step::Rollback { .. }
                 | Step::RestartCollector { .. }
+                | Step::Away { .. }
                 | Step::Discover => {}
             }
             steps.push(step);
@@ -379,6 +389,8 @@ struct World {
     /// The root ingestion opens the files through, which asserts that it
     /// holds one open at a time.
     root: Rc<OneAtATime>,
+    /// The file moved aside, if any.
+    away: Option<usize>,
     upload: Rc<RefCell<MemoryUpload>>,
     looks: u64,
     offered: BTreeMap<usize, FileId>,
@@ -412,6 +424,7 @@ impl World {
             files: Vec::new(),
             replaced: Vec::new(),
             root: OneAtATime::new(dir),
+            away: None,
             upload,
             looks: 0,
             offered: BTreeMap::new(),
@@ -492,6 +505,7 @@ impl World {
                     return Poll::Ready(());
                 }
                 Step::Append { file, .. } if self.files[file].held_back() => {
+                    self.come_back();
                     self.look_alone(file);
                 }
                 step => {
@@ -514,6 +528,7 @@ impl World {
     /// that the collector learns of a restart it has not met, then
     /// discovery looks until it finds nothing to offer.
     fn conclude(&mut self) -> Poll<()> {
+        self.come_back();
         match self.concluded {
             Conclusion::Expire => {
                 self.expired = true;
@@ -540,7 +555,16 @@ impl World {
         }
     }
 
+    /// Moves the file moved aside back where it was.
+    fn come_back(&mut self) {
+        if let Some(file) = self.away.take() {
+            let name = &self.files[file].name;
+            fs::rename(self.dir.join("away"), self.dir.join(name)).unwrap();
+        }
+    }
+
     fn take(&mut self, step: &Step) {
+        self.come_back();
         match step {
             Step::Append { file, text } => {
                 let written = &mut self.files[*file];
@@ -614,6 +638,11 @@ impl World {
                 });
             }
             Step::Rollback { losing } => self.upload.borrow_mut().crash(*losing),
+            Step::Away { file } => {
+                let name = &self.files[*file].name;
+                fs::rename(self.dir.join(name), self.dir.join("away")).unwrap();
+                self.away = Some(*file);
+            }
             Step::Discover => self.look(),
             Step::RestartCollector { .. } => unreachable!("a restart ends the collector's run"),
         }
@@ -639,6 +668,11 @@ impl World {
     /// within one tick of the clock, it has the identity it was offered
     /// with.
     fn look_at(&mut self, file: usize) {
+        if self.away == Some(file) {
+            self.offered.remove(&file);
+            self.settling.remove(&file);
+            return;
+        }
         let written = &self.files[file];
         let id = self.root.stat(&written.name);
         if written.truncated.is_none() {
@@ -974,10 +1008,11 @@ fn the_seeds_take_every_kind_of_step() {
                 Step::Rollback { .. } => "roll back",
                 Step::RestartCollector { kill: false } => "stop",
                 Step::RestartCollector { kill: true } => "kill",
+                Step::Away { .. } => "move away and back",
                 Step::Discover => "discover",
             };
             *taken.entry(kind).or_insert(0) += 1;
         }
     }
-    assert_eq!(taken.len(), 11, "{taken:?}");
+    assert_eq!(taken.len(), 12, "{taken:?}");
 }
