@@ -419,19 +419,21 @@ per process, named as the process is: `ingest-front`, `ingest-worker`,
 ### Threads
 
 - Each process's cgroup has a `pids.max`, which bounds its threads: the
-  threads the process runs, plus a headroom of 4. That is 262 for each front, whose
-  runtime keeps up to 256 threads in its pool besides its two own; 7 for
-  the indexer; 6 for the ingest worker and the verifier; 5 plus
+  threads the process runs, plus a headroom of 4. That is 518 for each
+  front: its two own threads, the up to 256 its runtime keeps in its pool,
+  and 256 more, as the pool's limit is not exact (compio counts a pool
+  thread only once it runs, and stops counting it before it exits); 7
+  for the indexer; 6 for the ingest worker and the verifier; 5 plus
   `query.worker.lanes` for the query worker; and 5 for every other
-  process. With the default lanes they total 585.
+  process. With the default lanes they total 1097.
 - A process at its limit cannot start a thread, and fails: it reports
   `the process failed`, or it aborts and the starter reports it `killed by
   a signal`. The starter restarts its group, and the kernel logs `fork
   rejected by pids controller` the first time for that cgroup.
-- The unit's `TasksMax=1024` bounds the whole server, the starter
+- The unit's `TasksMax=2048` bounds the whole server, the starter
   included: the starter's own cgroup, `supervisor`, has no limit of its
   own, and no server process can change the unit's. A `query.worker.lanes`
-  above 440 needs a higher `TasksMax=`.
+  above 952 needs a higher `TasksMax=`.
 
 ### Descriptors
 

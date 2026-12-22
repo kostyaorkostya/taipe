@@ -20,7 +20,7 @@ Delegate=cpu memory pids
 # namespace at the subgroup, where the starter cannot make the processes'
 # cgroups.
 ProtectControlGroups=private
-TasksMax=1024
+TasksMax=2048
 LimitNOFILE=65536
 #MemoryMax=2G
 #MemoryLow=64M

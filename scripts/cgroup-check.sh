@@ -115,7 +115,7 @@ if ((systemd)); then
 		--property=LoadCredential="server.key:$dir/server.key" \
 		--property="Delegate=cpu memory pids" \
 		--property=ProtectControlGroupsEx=private \
-		--property=TasksMax=1024 \
+		--property=TasksMax=2048 \
 		--property=LimitNOFILE=65536 \
 		--property=KillMode=mixed \
 		--property=OOMScoreAdjust="$starter_adj" \
@@ -219,13 +219,13 @@ if grep -qw pids <<<"$controllers"; then
 	check "pids is enabled for the processes" grep -qw pids "$root/server/cgroup.subtree_control"
 	check "the indexer's pids.max is 7" grep -qx 7 "$root/server/indexer/pids.max"
 	check "the query worker's pids.max is 7" grep -qx 7 "$root/server/query-worker/pids.max"
-	check "the ingest front's pids.max is 262" grep -qx 262 "$root/server/ingest-front/pids.max"
+	check "the ingest front's pids.max is 518" grep -qx 518 "$root/server/ingest-front/pids.max"
 	check "the admin server's pids.max is 5" grep -qx 5 "$root/server/admin/pids.max"
 else
 	echo "skip  pids: the unit's cgroup has no pids controller"
 fi
 if ((systemd)); then
-	check "the unit's pids.max is its TasksMax=" grep -qx 1024 "$root/pids.max"
+	check "the unit's pids.max is its TasksMax=" grep -qx 2048 "$root/pids.max"
 	check "the starter's descriptor limit is the unit's LimitNOFILE=" \
 		grep -q '^Max open files  *65536  *65536 ' "/proc/$main/limits"
 fi

@@ -62,7 +62,7 @@ in
         KillMode = "mixed";
         Restart = "on-failure";
         Delegate = "cpu memory pids";
-        TasksMax = 1024;
+        TasksMax = 2048;
         LimitNOFILE = 65536;
         ProtectControlGroups = "private";
         OOMScoreAdjust = -500;

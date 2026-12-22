@@ -187,6 +187,10 @@ impl Process {
     /// demand: compio runs there what its poll driver cannot wait on, such as
     /// closing a socket.
     pub(crate) const RUNTIME_POOL: usize = 256;
+    /// Threads a front's pool can hold past its limit for a while: compio
+    /// counts a pool thread only once it runs, and stops counting it before
+    /// it exits.
+    const POOL_OVERSHOOT: u64 = Self::RUNTIME_POOL as u64;
     /// Threads a process's limit allows past those it runs.
     const THREAD_HEADROOM: u64 = 4;
     const DEFAULT_CPU_WEIGHT: NonZeroU16 = NonZeroU16::new(100).unwrap();
@@ -251,11 +255,14 @@ impl Process {
     }
 
     /// Returns the most threads the process may run under `config`, its
-    /// `pids.max`: the threads it runs, and a headroom.
+    /// `pids.max`: the threads it runs, and a headroom; for a front, also its
+    /// pool's overshoot.
     #[must_use]
     pub fn max_threads(self, config: &ServerConfig) -> u64 {
         let threads = match self {
-            Self::IngestFront | Self::QueryFront => 2 + Self::RUNTIME_POOL as u64,
+            Self::IngestFront | Self::QueryFront => {
+                2 + Self::RUNTIME_POOL as u64 + Self::POOL_OVERSHOOT
+            }
             Self::Indexer => 3,
             Self::IngestWorker | Self::Verifier => 2,
             Self::QueryWorker => 1 + config.query.worker.lanes.get() as u64,
@@ -477,7 +484,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let threads = |process| match process {
-            Process::IngestFront | Process::QueryFront => 258,
+            Process::IngestFront | Process::QueryFront => 2 + 256 + 256,
             Process::Indexer | Process::QueryWorker => 3,
             Process::IngestWorker | Process::Verifier => 2,
             _ => 1,
@@ -487,7 +494,7 @@ mod tests {
         }
         let lanes = pids_max("[query.worker]\nlanes = 7\n");
         assert!(lanes.contains(&(Process::QueryWorker, 12)), "{lanes:?}");
-        assert_eq!(pids_max("").iter().map(|(_, max)| max).sum::<u64>(), 585);
+        assert_eq!(pids_max("").iter().map(|(_, max)| max).sum::<u64>(), 1097);
     }
 
     #[test]
