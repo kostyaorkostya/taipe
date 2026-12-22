@@ -102,6 +102,10 @@ check "taipe-server.service exposure at most 0.4" exposed_at_most taipe-server.s
 check "taipe-collector.service exposure at most 1.0" exposed_at_most taipe-collector.service 10
 
 systemctl start "${server_units[@]}"
+check "systemd counts the server started once every process served" \
+	test "$(systemctl show --property=ActiveState --value taipe-server.service)" = active
+check "the server's status says every process serves" \
+	test "$(systemctl show --property=StatusText --value taipe-server.service)" = "every process serves"
 admin=(taipe-server admin --socket /run/taipe/admin.sock)
 topic_created() {
 	topic=$("${admin[@]}" topic create agents 2>/dev/null | jq -r .id)

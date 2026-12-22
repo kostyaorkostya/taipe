@@ -56,6 +56,10 @@
     start_all()
 
     server.wait_for_unit("taipe-server.service")
+    server.succeed(
+        "test \"$(systemctl show --property=StatusText --value taipe-server.service)\""
+        " = 'every process serves'"
+    )
     server.wait_for_open_port(7000)
     server.wait_for_file("/run/taipe/admin.sock")
     server.succeed(f"{admin} topic create agents")
