@@ -595,6 +595,9 @@ impl Watch {
             process,
             Process::IngestWorker
                 | Process::QueryWorker
+                | Process::Admin
+                | Process::Backup
+                | Process::Metrics
                 | Process::IngestAcl
                 | Process::QueryAcl
                 | Process::IngestKeyHolder

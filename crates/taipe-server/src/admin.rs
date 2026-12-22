@@ -14,6 +14,7 @@ use taipe_core::index::Timestamp;
 use taipe_core::registry::RegistryWrite;
 use taipe_roles::Mode;
 use taipe_roles::admin::{Admin, Stamp};
+use taipe_roles::heartbeat::{Beating, Heartbeat};
 
 use taipe_core::clock::Clock;
 use taipe_sqlite::SqliteRegistry;
@@ -39,6 +40,10 @@ const READ_CHUNK: usize = 16 << 10;
 /// `listener` or `stop`, or of accepting a connection other than one that
 /// passes, such as a client that gave up: running out of descriptors would
 /// fail every accept at once, so the starter restarts the process instead.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each is a part its process hands the admin server"
+)]
 pub fn admin(
     data: &Path,
     listener: &UnixListener,
@@ -47,11 +52,14 @@ pub fn admin(
     mode: Mode,
     random: &dyn Random,
     clock: &dyn Clock,
+    heartbeat: &dyn Heartbeat,
+    every: Duration,
 ) -> io::Result<()> {
     let _span = info_span!("admin").entered();
     let mut registry = SqliteRegistry::open(data).map_err(io::Error::other)?;
     registry.end_operation().map_err(io::Error::other)?;
-    accept_each(listener, &stop, |stream| {
+    let mut beating = Beating::serving(heartbeat, every);
+    accept_each(listener, &stop, &mut beating, clock, |stream, beating| {
         let serving = Serving {
             server_key,
             mode,
@@ -61,14 +69,15 @@ pub fn admin(
             random,
             clock,
         };
-        if let Err(error) = serving.serve(stream, &mut registry) {
+        if let Err(error) = serving.serve(stream, &mut registry, beating) {
             debug!(%error, "admin connection failed");
         }
     })
 }
 
 /// Accepts each connection on `listener` and hands it to `serve`, until
-/// `stop` turns readable.
+/// `stop` turns readable, ticking `beating` while it waits and handing it
+/// to `serve` too.
 ///
 /// # Errors
 ///
@@ -76,18 +85,21 @@ pub fn admin(
 /// connection other than one that passes, such as a client that gave up:
 /// running out of descriptors would fail every accept at once, so the
 /// starter restarts the process instead.
-pub(crate) fn accept_each(
+pub(crate) fn accept_each<'b>(
     listener: &UnixListener,
     stop: &impl AsFd,
-    mut serve: impl FnMut(UnixStream),
+    beating: &mut Beating<'b>,
+    clock: &dyn Clock,
+    mut serve: impl FnMut(UnixStream, &mut Beating<'b>),
 ) -> io::Result<()> {
     listener.set_nonblocking(true)?;
     loop {
+        let wait = beating.due(clock.now()).map(timespec).transpose()?;
         let mut polled = [
             PollFd::new(listener, PollFlags::IN),
             PollFd::new(&stop, PollFlags::IN),
         ];
-        match poll(&mut polled, None) {
+        match poll(&mut polled, wait.as_ref()) {
             Ok(_) => {}
             Err(rustix::io::Errno::INTR) => continue,
             Err(error) => return Err(error.into()),
@@ -109,8 +121,13 @@ pub(crate) fn accept_each(
             }
             Err(error) => return Err(error),
         };
-        serve(stream);
+        serve(stream, beating);
     }
+}
+
+/// Returns `wait` as `ppoll` takes it.
+fn timespec(wait: Duration) -> io::Result<Timespec> {
+    Timespec::try_from(wait).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
 }
 
 /// What serving one connection takes besides it and the control database.
@@ -131,7 +148,12 @@ impl Serving<'_> {
     /// its next request, however it trickles the bytes in, unless it holds
     /// an operation. Every other connection that arrives meanwhile is ended
     /// as busy. The operation the connection holds ends with it.
-    fn serve(&self, stream: UnixStream, registry: &mut SqliteRegistry) -> io::Result<()> {
+    fn serve(
+        &self,
+        stream: UnixStream,
+        registry: &mut SqliteRegistry,
+        beating: &mut Beating<'_>,
+    ) -> io::Result<()> {
         stream.set_nonblocking(false)?;
         stream.set_write_timeout(Some(self.timeout))?;
         let uid = socket_peercred(&stream).ok().map(|peer| peer.uid.as_raw());
@@ -169,6 +191,7 @@ impl Serving<'_> {
                 Some(self.listener),
                 deadline,
                 self.clock,
+                beating,
             )? {
                 Wait::Readable => {}
                 Wait::Arrived => {
@@ -242,25 +265,33 @@ impl Connection {
 impl Wait {
     /// Waits until `stream` has something to read, `stop` turns readable,
     /// another connection arrives on `listener` if one is given, or
-    /// `deadline` passes, if there is one.
+    /// `deadline` passes, if there is one, ticking `beating` meanwhile.
     pub(crate) fn on(
         stream: &UnixStream,
         stop: BorrowedFd<'_>,
         listener: Option<&UnixListener>,
         deadline: Option<Instant>,
         clock: &dyn Clock,
+        beating: &mut Beating<'_>,
     ) -> io::Result<Self> {
         loop {
-            let left = match deadline {
+            let now = clock.now();
+            let late = match deadline {
                 Some(deadline) => {
-                    let left = deadline.saturating_duration_since(clock.now());
+                    let left = deadline.saturating_duration_since(now);
                     if left.is_zero() {
                         return Ok(Self::Late);
                     }
-                    Some(Timespec::try_from(left).map_err(|_| io::ErrorKind::InvalidInput)?)
+                    Some(left)
                 }
                 None => None,
             };
+            let left = [late, beating.due(now)]
+                .into_iter()
+                .flatten()
+                .min()
+                .map(timespec)
+                .transpose()?;
             let arrivals = listener.map_or(stop, AsFd::as_fd);
             let mut all = [
                 PollFd::new(stream, PollFlags::IN),
@@ -341,7 +372,11 @@ mod tests {
                 random: &OsRandom,
                 clock: &taipe_core::clock::SystemClock,
             };
-            let _ = done.send(serving.serve(server, &mut registry));
+            let _ = done.send(serving.serve(
+                server,
+                &mut registry,
+                &mut Beating::new(&(), Duration::MAX),
+            ));
         });
         beginning.recv().unwrap();
         Served {
@@ -467,6 +502,8 @@ mod tests {
                 Mode::Serving,
                 &taipe_wire::OsRandom,
                 &taipe_core::clock::SystemClock,
+                &(),
+                Duration::MAX,
             ));
         });
         assert!(ended.recv_timeout(WITHIN).unwrap().is_err());
@@ -571,8 +608,36 @@ mod tests {
             Mode::Serving,
             &taipe_wire::OsRandom,
             &taipe_core::clock::SystemClock,
+            &(),
+            Duration::MAX,
         )
         .unwrap();
         assert_eq!(operation(data.path()), None);
+    }
+
+    #[test]
+    fn the_admin_server_serves_from_its_first_turn_and_beats_while_it_waits() {
+        use crate::testing::{Counted, Told, take};
+        let data = tempfile::TempDir::new().unwrap();
+        let listener = UnixListener::bind(data.path().join("admin.sock")).unwrap();
+        let (mut stopper, stop) = UnixStream::pair().unwrap();
+        let (heartbeat, telling) = Counted::new();
+        let served = thread::spawn(move || {
+            admin(
+                data.path(),
+                &listener,
+                [9; 32],
+                &stop,
+                Mode::Serving,
+                &taipe_wire::OsRandom,
+                &taipe_core::clock::SystemClock,
+                &heartbeat,
+                Duration::ZERO,
+            )
+        });
+        assert_eq!(take(&telling, 3), [Told::Beat, Told::Serving, Told::Beat]);
+        stopper.write_all(&[0]).unwrap();
+        served.join().unwrap().unwrap();
+        assert!(!telling.try_iter().any(|told| told == Told::Serving));
     }
 }

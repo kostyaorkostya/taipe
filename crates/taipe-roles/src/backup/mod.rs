@@ -197,6 +197,19 @@ impl<'a> Backup<'a> {
         }
     }
 
+    /// Reads the registry again if it changed, and returns whether it could.
+    pub fn read_registry(&mut self) -> bool {
+        match self.registry.refresh() {
+            Ok(refreshed) => {
+                if let Some(seen) = refreshed {
+                    self.seen = seen;
+                }
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
     /// Returns the operation in progress if it has the id `operation`.
     fn operation(&mut self, operation: OperationId) -> Result<Operation, Failure> {
         let refreshed = self.registry.refresh().map_err(|error| {

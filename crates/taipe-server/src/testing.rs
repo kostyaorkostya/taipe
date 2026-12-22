@@ -1,0 +1,56 @@
+//! What the tests of several modules share.
+
+use std::sync::Mutex;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::time::Duration;
+
+use taipe_core::Beat;
+use taipe_roles::heartbeat::Heartbeat;
+
+/// What a [`Counted`] heartbeat was told.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Told {
+    Beat,
+    Serving,
+}
+
+/// A heartbeat that sends what it is told to the receiver it was made with.
+pub(crate) struct Counted(Mutex<Sender<Told>>);
+
+/// How long a test waits for what a heartbeat is told before it fails: a
+/// bound on a wait for broken code, never a measure of working code.
+const BOUND: Duration = Duration::from_secs(30);
+
+impl Counted {
+    pub(crate) fn new() -> (Self, Receiver<Told>) {
+        let (told, telling) = channel();
+        (Self(Mutex::new(told)), telling)
+    }
+
+    fn tell(&self, told: Told) {
+        let _ = self.0.lock().unwrap().send(told);
+    }
+}
+
+impl Beat for Counted {
+    fn beat(&self) {
+        self.tell(Told::Beat);
+    }
+}
+
+impl Heartbeat for Counted {
+    fn serving(&self) {
+        self.tell(Told::Serving);
+    }
+}
+
+/// Returns the next `count` things told through `telling`.
+pub(crate) fn take(telling: &Receiver<Told>, count: usize) -> Vec<Told> {
+    (0..count)
+        .map(|_| match telling.recv_timeout(BOUND) {
+            Ok(told) => told,
+            Err(RecvTimeoutError::Timeout) => panic!("the heartbeat was told nothing more"),
+            Err(RecvTimeoutError::Disconnected) => panic!("the heartbeat is gone"),
+        })
+        .collect()
+}

@@ -15,6 +15,7 @@ use taipe_core::clock::Clock;
 use taipe_core::log::Trained;
 use taipe_ipc::{Pending, PollClient};
 use taipe_roles::backup::{Answer, Backup, Batching, Channel, Connection, InFlight, Next};
+use taipe_roles::heartbeat::{Beating, Heartbeat};
 use taipe_roles::ingest::TrainError;
 use taipe_roles::ingest::backup::{Backup as Protocol, BackupError, Request, Stored};
 use taipe_sqlite::{SqliteReaders, SqliteRegistryReader};
@@ -37,6 +38,10 @@ const RECORD_OVERHEAD: u64 = 8 << 10;
 ///
 /// Returns the error of the channel, of waiting on `listener` or `stop`, or
 /// of accepting a connection other than one that passes.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each is a part its process hands the backup server"
+)]
 pub fn backup(
     data: &Path,
     listener: &UnixListener,
@@ -45,6 +50,8 @@ pub fn backup(
     batching: Batching,
     stop: impl AsFd,
     clock: &dyn Clock,
+    heartbeat: &dyn Heartbeat,
+    every: Duration,
 ) -> io::Result<()> {
     let _span = info_span!("backup").entered();
     let mut readers = SqliteReaders::one_log_at_a_time(data, line_ceiling);
@@ -60,6 +67,7 @@ pub fn backup(
         worker,
         limits,
         clock,
+        Beating::new(heartbeat, every),
     )
     .run(listener, stop.as_fd())
 }
@@ -145,6 +153,9 @@ struct Serving<'r, 'c> {
     /// worker has gone.
     until: Option<Instant>,
     clock: &'c dyn Clock,
+    beating: Beating<'c>,
+    /// Whether the registry has been read, after which the server serves.
+    read: bool,
 }
 
 /// The connection served, with what it waits for.
@@ -184,6 +195,7 @@ impl<'r, 'c> Serving<'r, 'c> {
         worker: PollClient<Protocol>,
         limits: Limits,
         clock: &'c dyn Clock,
+        beating: Beating<'c>,
     ) -> Self {
         Self {
             channel: PollChannel {
@@ -199,6 +211,8 @@ impl<'r, 'c> Serving<'r, 'c> {
             gone: None,
             until: None,
             clock,
+            beating,
+            read: false,
         }
     }
 
@@ -241,10 +255,51 @@ impl<'r, 'c> Serving<'r, 'c> {
         Ok(())
     }
 
+    /// Ticks the heartbeat if a tick is due at `now` and, until it could,
+    /// reads the registry, serving once it has. Returns how long the server
+    /// may wait before the next tick.
+    fn beat(&mut self, now: Instant) -> Option<Duration> {
+        let beat = self.beating.due(now);
+        if !self.read && self.role.read_registry() {
+            self.read = true;
+            self.beating.serve();
+        }
+        beat
+    }
+
+    /// Returns how long the server may wait at `now`: not at all if
+    /// `capped`, else until the connection's deadline, the hang-up's or the
+    /// next tick, `beat` from now, whichever comes first, if any.
+    fn wait(
+        &self,
+        capped: bool,
+        now: Instant,
+        beat: Option<Duration>,
+    ) -> io::Result<Option<Timespec>> {
+        if capped {
+            return Ok(Some(Timespec::default()));
+        }
+        [
+            self.connection.as_ref().and_then(|held| held.deadline),
+            self.until,
+        ]
+        .into_iter()
+        .flatten()
+        .map(|deadline| deadline.saturating_duration_since(now))
+        .chain(beat)
+        .min()
+        .map(|left| {
+            Timespec::try_from(left).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
+        })
+        .transpose()
+    }
+
     fn serve(&mut self, listener: &UnixListener, stop: BorrowedFd<'_>) -> io::Result<()> {
         listener.set_nonblocking(true)?;
         let mut capped = false;
         loop {
+            let looked = self.clock.now();
+            let beat = self.beat(looked);
             let interest = self.flush();
             if self.connection.is_none() && (self.stopped || self.gone.is_some()) {
                 return self.end(stop);
@@ -264,24 +319,7 @@ impl<'r, 'c> Serving<'r, 'c> {
                     cli_at = Some(Self::poll_for(&mut fds, &held.stream, PollFlags::IN));
                 }
             }
-            let deadline = [
-                self.connection.as_ref().and_then(|held| held.deadline),
-                self.until,
-            ]
-            .into_iter()
-            .flatten()
-            .min();
-            let timeout = if capped {
-                Some(Duration::ZERO)
-            } else {
-                deadline.map(|deadline| deadline.saturating_duration_since(self.clock.now()))
-            };
-            let timeout = timeout
-                .map(|left| {
-                    Timespec::try_from(left)
-                        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
-                })
-                .transpose()?;
+            let timeout = self.wait(capped, looked, beat)?;
             let polled = match poll(&mut fds, timeout.as_ref()) {
                 Ok(_) => true,
                 Err(rustix::io::Errno::INTR) => false,
@@ -404,9 +442,18 @@ impl<'r, 'c> Serving<'r, 'c> {
         }
         info!(peer = "ingest worker", "the peer closed its channel");
         loop {
-            match poll(&mut [PollFd::new(&stop, PollFlags::IN)], None) {
-                Ok(_) => return Ok(()),
-                Err(rustix::io::Errno::INTR) => {}
+            let wait = self
+                .beating
+                .due(self.clock.now())
+                .map(|wait| {
+                    Timespec::try_from(wait)
+                        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
+                })
+                .transpose()?;
+            let mut polled = [PollFd::new(&stop, PollFlags::IN)];
+            match poll(&mut polled, wait.as_ref()) {
+                Ok(_) if !polled[0].revents().is_empty() => return Ok(()),
+                Ok(_) | Err(rustix::io::Errno::INTR) => {}
                 Err(error) => return Err(error.into()),
             }
         }
@@ -566,6 +613,11 @@ impl<'r, 'c> Serving<'r, 'c> {
 mod tests {
     use std::sync::mpsc;
     use std::thread;
+
+    /// Ticks no one times.
+    fn unbeaten() -> Beating<'static> {
+        Beating::new(&(), Duration::MAX)
+    }
 
     use taipe_backup::Convert;
     use taipe_core::clock::SystemClock;
@@ -851,8 +903,8 @@ mod tests {
                 turn_bytes: Serving::TURN_BYTES,
             };
             let role = Backup::new(&mut readers, &mut reader);
-            let served =
-                Serving::new(role, client, limits, &SystemClock).run(&listener, stop.as_fd());
+            let served = Serving::new(role, client, limits, &SystemClock, unbeaten())
+                .run(&listener, stop.as_fd());
             let _ = done.send(served);
         });
         Served {
@@ -992,7 +1044,17 @@ mod tests {
         thread::spawn(move || {
             let worker = PollClient::<Protocol>::new(ours, None, INCARNATION, FRAME).unwrap();
             let batching = Batching::default();
-            backup(&at, &listener, worker, 1 << 20, batching, stop, &*serving)
+            backup(
+                &at,
+                &listener,
+                worker,
+                1 << 20,
+                batching,
+                stop,
+                &*serving,
+                &(),
+                Duration::MAX,
+            )
         });
         let mut client = UnixStream::connect(&path).unwrap();
         let mut sent = BackupClient::new(1 << 20);
@@ -1095,7 +1157,8 @@ mod tests {
         };
         let role = Backup::new(&mut readers, &mut reader);
         let began = SystemClock.now();
-        let served = Serving::new(role, worker, limits, &SystemClock).run(&listener, stop.as_fd());
+        let served = Serving::new(role, worker, limits, &SystemClock, unbeaten())
+            .run(&listener, stop.as_fd());
         assert!(served.is_ok());
         assert!(
             (SystemClock.now() - began) < WITHIN,
@@ -1287,7 +1350,8 @@ mod tests {
                 turn_bytes: Serving::TURN_BYTES,
             };
             let role = Backup::new(&mut readers, &mut reader);
-            let served = Serving::new(role, worker, limits, &*counted).run(&listener, stop.as_fd());
+            let served = Serving::new(role, worker, limits, &*counted, unbeaten())
+                .run(&listener, stop.as_fd());
             let _ = done.send(served);
         });
         let mut client = UnixStream::connect(&path).unwrap();
@@ -1325,7 +1389,7 @@ mod tests {
                 turn_bytes: Serving::TURN_BYTES,
             };
             let role = Backup::new(&mut readers, &mut reader);
-            let mut serving = Serving::new(role, worker, limits, &SystemClock);
+            let mut serving = Serving::new(role, worker, limits, &SystemClock, unbeaten());
             serving.lose_channel(gone, SystemClock.now());
             serving.stopped = true;
             assert_eq!(serving.end(stop.as_fd()).is_err(), failed);
@@ -1443,7 +1507,7 @@ mod tests {
             turn_bytes: Serving::WRITE_MAX,
         };
         let role = Backup::new(&mut readers, &mut reader);
-        let mut serving = Serving::new(role, worker, limits, &clock);
+        let mut serving = Serving::new(role, worker, limits, &clock, unbeaten());
         let now = clock.now();
         let (mut client, mut sent) = connected(&mut serving, &listener, &path, read(200), now);
         assert!(serving.step(now).unwrap(), "the turn's bytes are spent");
@@ -1503,7 +1567,7 @@ mod tests {
             turn_bytes: Serving::WRITE_MAX,
         };
         let role = Backup::new(&mut readers, &mut reader);
-        let mut serving = Serving::new(role, worker, limits, &clock);
+        let mut serving = Serving::new(role, worker, limits, &clock, unbeaten());
         let now = clock.now();
         let (mut client, mut sent) = connected(&mut serving, &listener, &path, read(200), now);
         assert!(serving.step(now).unwrap(), "the turn's bytes are spent");
@@ -1561,7 +1625,7 @@ mod tests {
             turn_bytes,
         };
         let role = Backup::new(&mut readers, &mut reader);
-        let mut serving = Serving::new(role, worker, limits, &SystemClock);
+        let mut serving = Serving::new(role, worker, limits, &SystemClock, unbeaten());
         let now = SystemClock.now();
         let (mut client, mut sent) = connected(&mut serving, &listener, &path, read(200), now);
         assert!(
@@ -1582,5 +1646,72 @@ mod tests {
             (50_000..=50_000 + Serving::WRITE_MAX).contains(&taken),
             "{taken} bytes for 50000"
         );
+    }
+
+    /// A registry that fails to be read while `failing` holds.
+    struct Unready<'a> {
+        registry: &'a mut dyn taipe_core::registry::RegistryRead,
+        failing: &'a std::sync::atomic::AtomicBool,
+    }
+
+    impl taipe_core::registry::RegistryRead for Unready<'_> {
+        fn refresh(
+            &mut self,
+        ) -> Result<Option<taipe_core::registry::Registry>, taipe_core::log::StorageError> {
+            if self.failing.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(taipe_core::log::StorageError::new("unreadable"));
+            }
+            self.registry.refresh()
+        }
+    }
+
+    #[test]
+    fn the_backup_server_beats_while_it_waits_and_serves_once_it_read_the_registry() {
+        use crate::testing::{Counted, Told, take};
+        let dir = TempDir::new().unwrap();
+        let listener = UnixListener::bind(dir.path().join("backup.sock")).unwrap();
+        let registry = MemoryRegistry::new();
+        let mut reader = registry.reader();
+        let failing = std::sync::atomic::AtomicBool::new(true);
+        let mut unready = Unready {
+            registry: &mut reader,
+            failing: &failing,
+        };
+        let (ours, _theirs) = UnixStream::pair().unwrap();
+        let (mut stopper, stop) = UnixStream::pair().unwrap();
+        let (heartbeat, telling) = Counted::new();
+        let mut readers = MemoryReaders::default();
+        let worker = PollClient::<Protocol>::new(ours, None, INCARNATION, FRAME).unwrap();
+        let limits = Limits {
+            max_record: 1 << 20,
+            batching: Batching::default(),
+            timeout: LONG,
+            turn_bytes: Serving::TURN_BYTES,
+        };
+        let unfail = &failing;
+        let telling = thread::scope(|scope| {
+            let watching = scope.spawn(move || {
+                assert_eq!(take(&telling, 3), [Told::Beat; 3]);
+                unfail.store(false, std::sync::atomic::Ordering::Relaxed);
+                let mut beats = 0;
+                while take(&telling, 1) == [Told::Beat] {
+                    beats += 1;
+                    assert!(beats < 1_000_000, "no serving once the registry reads");
+                }
+                stopper.write_all(&[0]).unwrap();
+                telling
+            });
+            let role = Backup::new(&mut readers, &mut unready);
+            let _ = Serving::new(
+                role,
+                worker,
+                limits,
+                &SystemClock,
+                Beating::new(&heartbeat, Duration::ZERO),
+            )
+            .run(&listener, stop.as_fd());
+            watching.join().unwrap()
+        });
+        assert!(!telling.try_iter().any(|told| told == Told::Serving));
     }
 }

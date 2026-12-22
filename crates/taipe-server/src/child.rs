@@ -315,6 +315,8 @@ impl Child {
                     self.mode,
                     &OsRandom,
                     &SystemClock,
+                    &Beats(self.heartbeat),
+                    self.config.starter.beat_every(),
                 )?;
                 Ok(())
             }
@@ -343,7 +345,14 @@ impl Child {
                 label: &self.config.starter.build_label,
             },
         };
-        crate::serve_metrics(&listener, &served, &self.control, &SystemClock)?;
+        crate::serve_metrics(
+            &listener,
+            &served,
+            &self.control,
+            &SystemClock,
+            &Beats(self.heartbeat),
+            self.config.starter.beat_every(),
+        )?;
         Ok(())
     }
 
@@ -412,6 +421,8 @@ impl Child {
             self.config.backup,
             &self.control,
             &SystemClock,
+            &Beats(self.heartbeat),
+            self.config.starter.beat_every(),
         )?;
         Ok(())
     }

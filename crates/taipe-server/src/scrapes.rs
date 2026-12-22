@@ -10,6 +10,7 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use taipe_core::clock::{Clock, Instant};
 use taipe_metrics::table::TABLE;
 use taipe_metrics::{BuildInfo, MetricsRead, Scrape};
+use taipe_roles::heartbeat::{Beating, Heartbeat};
 use tracing::info_span;
 
 /// What a scrape is answered with: every page the metrics server maps, each
@@ -60,9 +61,18 @@ pub fn serve_metrics(
     served: &Served<'_>,
     stop: impl AsFd,
     clock: &dyn Clock,
+    heartbeat: &dyn Heartbeat,
+    every: Duration,
 ) -> io::Result<()> {
     let _span = info_span!("metrics").entered();
-    serve(listener, served, stop.as_fd(), clock, Limits::SERVED)
+    serve(
+        listener,
+        served,
+        stop.as_fd(),
+        clock,
+        Limits::SERVED,
+        &mut Beating::serving(heartbeat, every),
+    )
 }
 
 fn serve(
@@ -71,6 +81,7 @@ fn serve(
     stop: BorrowedFd<'_>,
     clock: &dyn Clock,
     limits: Limits,
+    beating: &mut Beating<'_>,
 ) -> io::Result<()> {
     listener.set_nonblocking(true)?;
     let mut connections: Vec<Connection> = Vec::with_capacity(limits.connections);
@@ -79,9 +90,10 @@ fn serve(
         connections.retain(|connection| connection.closes_at > now);
         let timeout = connections
             .iter()
-            .map(|connection| connection.closes_at)
+            .map(|connection| connection.closes_at.saturating_duration_since(now))
+            .chain(beating.due(now))
             .min()
-            .and_then(|at| Timespec::try_from(at.saturating_duration_since(now)).ok());
+            .and_then(|wait| Timespec::try_from(wait).ok());
         let accepting = limits.accepts(connections.len());
         let (stopped, accepted, ready) = {
             let mut polled = vec![PollFd::new(&stop, PollFlags::IN)];
@@ -253,7 +265,14 @@ mod tests {
                         label: "r1",
                     },
                 };
-                let _ = ended.send(serve(&listener, &served, stopped.as_fd(), &*clock, limits));
+                let _ = ended.send(serve(
+                    &listener,
+                    &served,
+                    stopped.as_fd(),
+                    &*clock,
+                    limits,
+                    &mut Beating::new(&(), Duration::MAX),
+                ));
             });
             Self { dir, stop, served }
         }
@@ -543,5 +562,36 @@ mod tests {
             &answer[..64]
         );
         running.stop();
+    }
+
+    #[test]
+    fn the_metrics_server_serves_from_its_first_turn_and_beats_while_it_waits() {
+        use crate::testing::{Counted, Told, take};
+        let dir = TempDir::new().unwrap();
+        let listener = UnixListener::bind(dir.path().join("metrics.sock")).unwrap();
+        let (mut stop, stopped) = UnixStream::pair().unwrap();
+        let (heartbeat, telling) = Counted::new();
+        let served = thread::spawn(move || {
+            let starter = MemoryMetrics::new();
+            let served = Served {
+                pages: vec![("starter", &starter as &dyn MetricsRead)],
+                build: BuildInfo {
+                    sha256: [0xab; 32],
+                    label: "r1",
+                },
+            };
+            serve_metrics(
+                &listener,
+                &served,
+                stopped,
+                &SystemClock,
+                &heartbeat,
+                Duration::ZERO,
+            )
+        });
+        assert_eq!(take(&telling, 3), [Told::Beat, Told::Serving, Told::Beat]);
+        stop.write_all(b"s").unwrap();
+        served.join().unwrap().unwrap();
+        assert!(!telling.try_iter().any(|told| told == Told::Serving));
     }
 }

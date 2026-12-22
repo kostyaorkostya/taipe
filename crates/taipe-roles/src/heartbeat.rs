@@ -51,6 +51,23 @@ impl<'a> Beating<'a> {
     pub fn serve(&self) {
         self.heartbeat.serving();
     }
+
+    /// Ticks if a tick is due at `now`, and returns how long the loop may
+    /// wait before the next is due, as [`Tick::next_tick`] does.
+    pub fn due(&mut self, now: Instant) -> Option<Duration> {
+        if self.next_tick(now) == Some(Duration::ZERO) {
+            self.ticked(now);
+        }
+        self.next_tick(now)
+    }
+
+    fn ticked(&mut self, now: Instant) {
+        self.heartbeat.beat();
+        if self.last.is_none() && self.serves {
+            self.heartbeat.serving();
+        }
+        self.last = Some(now);
+    }
 }
 
 /// A beat from within the loop's work, which puts off no tick.
@@ -62,11 +79,7 @@ impl Beat for Beating<'_> {
 
 impl Tick for Beating<'_> {
     fn tick(&mut self, now: Instant) -> Result<(), Error> {
-        self.heartbeat.beat();
-        if self.last.is_none() && self.serves {
-            self.heartbeat.serving();
-        }
-        self.last = Some(now);
+        self.ticked(now);
         Ok(())
     }
 
@@ -287,5 +300,18 @@ mod tests {
         lanes[1].serving();
         lanes[1].serving();
         assert_eq!(told.try_iter().collect::<Vec<_>>(), [Told::Serving]);
+    }
+
+    #[test]
+    fn a_loop_that_asks_what_is_due_ticks_only_once_a_tick_is_due() {
+        let (heartbeat, told) = Counted::new();
+        let mut beating = Beating::serving(&heartbeat, EVERY);
+        assert_eq!(beating.due(AT), Some(EVERY));
+        assert_eq!(beating.due(AT + EVERY / 2), Some(EVERY / 2));
+        assert_eq!(beating.due(AT + EVERY), Some(EVERY));
+        assert_eq!(
+            told.try_iter().collect::<Vec<_>>(),
+            [Told::Beat, Told::Serving, Told::Beat]
+        );
     }
 }

@@ -387,6 +387,8 @@ fn the_backup_server_greets_the_ingest_worker_and_holds_its_end_until_it_stops()
             Batching::default(),
             stop,
             &SystemClock,
+            &(),
+            Duration::MAX,
         )
     });
 

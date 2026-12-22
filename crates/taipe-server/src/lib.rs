@@ -20,6 +20,8 @@ mod scrapes;
 pub mod starter;
 mod status;
 mod temp;
+#[cfg(test)]
+mod testing;
 mod watchdog;
 
 use std::future::Future;
