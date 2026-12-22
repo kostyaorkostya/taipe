@@ -630,7 +630,7 @@ collide with one whose streams the logs still hold
   starter makes its own cgroup, `supervisor`, as that user too, so the
   process can write its `cgroup.kill`, which kills the starter and with it
   the whole server, its `cgroup.freeze`, which freezes the starter, or its
-  `pids.max`, under which the starter starts no process again. None
+  `pids.max`, set so low that the starter starts no process again. None
   of the unit's own cgroup's limit files, such as `pids.max` and
   `memory.max`, is among what it can write: systemd hands the unit's user
   none of them (`cg_set_access` in systemd's
