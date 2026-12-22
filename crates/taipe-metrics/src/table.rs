@@ -105,7 +105,7 @@ table! {
     pub INDEX_DOC_TEXT_BYTES: counter "taipe_index_doc_text_bytes_total" ["indexer"]
         "Doc text bytes of the docs the indexer wrote.";
     pub INDEX_UNRECOGNISED_ENTRIES: counter "taipe_index_unrecognised_entries_total" ["indexer"]
-        "Entries the indexer indexed whose harness has no parser, which yield no docs; not a skipped or a lost entry. An entry counts each time an index folds it: again once its index is rebuilt or rewound past it.";
+        "Entries whose harness has no parser that the indexer folded into an index since the server started, not a skipped or a lost entry; a server restart starts it from zero though the indexes keep such entries. An index rebuilt or rewound counts the entries it folds again, and a batch folded just before the indexer is killed goes uncounted.";
     pub INDEX_BATCH_DURATION: histogram(Buckets::micros(6, 26)) "taipe_index_batch_duration_seconds"
         ["indexer"]
         "From the indexer reading a batch of a topic's entries from its log to the index holding them, for each batch that indexed an entry.";
