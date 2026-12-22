@@ -332,6 +332,7 @@ mod tests {
     use tracing_subscriber::fmt::MakeWriter;
 
     use super::*;
+    use crate::heartbeat::testing::Still;
     use crate::indexer::Suspect;
 
     enum Opens {
@@ -1144,19 +1145,6 @@ mod tests {
         let off: Config = toml::from_str("enabled = false\nevery = \"5m\"").unwrap();
         assert!(!off.enabled);
         assert_eq!(off.every, Duration::from_mins(5));
-    }
-
-    /// A clock that stands still.
-    struct Still;
-
-    impl Clock for Still {
-        fn now(&self) -> taipe_core::clock::Instant {
-            taipe_core::clock::Instant::from_nanos(1)
-        }
-
-        fn wall(&self) -> jiff::Timestamp {
-            jiff::Timestamp::UNIX_EPOCH
-        }
     }
 
     /// Counts its beats.

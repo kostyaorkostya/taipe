@@ -254,9 +254,10 @@ impl ProcessHeartbeat for Beats {
     }
 }
 
-/// The indexer's side: beats into the page, skips what the page said to
-/// skip when the indexer started, and clears a training skip on it once the
-/// topic's index records it.
+/// The indexer's or the verifier's side: beats into the page and says there
+/// that it serves; for the indexer, skips what the page said to skip when
+/// it started and clears a training skip on it once the topic's index
+/// records it; for the verifier, keeps the place of its pass.
 pub struct Watched {
     page: Arc<Page>,
     entries: HashMap<TopicId, Skips>,
@@ -293,8 +294,8 @@ impl Watched {
     }
 }
 
-/// A beat from within the work of the indexer or the verifier, which keeps
-/// what its last beat named.
+/// A beat from within the verifier's work, which keeps what its last beat
+/// named.
 pub struct Unnamed(Arc<Page>);
 
 impl Beat for Unnamed {

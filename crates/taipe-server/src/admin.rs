@@ -131,7 +131,7 @@ pub(crate) fn accept_each<'b>(
 }
 
 /// Returns `wait` as `ppoll` takes it.
-fn timespec(wait: Duration) -> io::Result<Timespec> {
+pub(crate) fn timespec(wait: Duration) -> io::Result<Timespec> {
     Timespec::try_from(wait).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
 }
 
@@ -332,6 +332,7 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
 
+    use taipe_core::clock::SystemClock;
     use taipe_wire::OsRandom;
     use taipe_wire::admin::{AdminClient, AdminRequest, Event};
 
@@ -341,8 +342,6 @@ mod tests {
     fn unbeaten() -> Arc<dyn ProcessHeartbeat + Send + Sync> {
         Arc::new(())
     }
-
-    use taipe_core::clock::SystemClock;
 
     const SHORT: Duration = Duration::from_millis(300);
     /// Longer than any test waits, so that only what the test does ends it.
@@ -629,11 +628,11 @@ mod tests {
 
     #[test]
     fn the_admin_server_serves_from_its_first_turn_and_beats_while_it_waits() {
-        use crate::testing::{Counted, Told, take};
+        use crate::testing::{Relay, Sevens, Still, Told, take};
         let data = tempfile::TempDir::new().unwrap();
         let listener = UnixListener::bind(data.path().join("admin.sock")).unwrap();
         let (mut stopper, stop) = UnixStream::pair().unwrap();
-        let (heartbeat, telling) = Counted::new();
+        let (heartbeat, telling) = Relay::new();
         let served = thread::spawn(move || {
             admin(
                 data.path(),
@@ -641,8 +640,8 @@ mod tests {
                 [9; 32],
                 &stop,
                 Mode::Serving,
-                &taipe_wire::OsRandom,
-                &taipe_core::clock::SystemClock,
+                &Sevens,
+                &Still,
                 &(Arc::new(heartbeat) as Arc<dyn ProcessHeartbeat + Send + Sync>),
                 Duration::ZERO,
             )
@@ -655,12 +654,12 @@ mod tests {
 
     #[test]
     fn the_admin_server_beats_at_every_turn_of_its_loops() {
-        use crate::testing::{Counted, Told};
+        use crate::testing::{Relay, Sevens, Still, Told};
         let data = tempfile::TempDir::new().unwrap();
         let socket = data.path().join("admin.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let (mut stopper, stop) = UnixStream::pair().unwrap();
-        let (heartbeat, telling) = Counted::new();
+        let (heartbeat, telling) = Relay::new();
         let path = data.path().to_owned();
         let served = thread::spawn(move || {
             admin(
@@ -669,8 +668,8 @@ mod tests {
                 [9; 32],
                 &stop,
                 Mode::Serving,
-                &taipe_wire::OsRandom,
-                &taipe_core::clock::SystemClock,
+                &Sevens,
+                &Still,
                 &(Arc::new(heartbeat) as Arc<dyn ProcessHeartbeat + Send + Sync>),
                 Duration::MAX,
             )

@@ -34,9 +34,10 @@ use taipe_wire::ingest::{
     Request,
 };
 
-mod counted;
 pub mod keys;
+mod relay;
 mod reported;
+mod still;
 pub mod wall;
 
 use keys::{connection_key_root, voucher_key};
@@ -2348,7 +2349,7 @@ fn a_sync_beats_at_each_topic_of_the_registry() {
     let writer = registry(&TOPICS);
     let mut registry = writer.reader();
     let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
-    let (heartbeat, telling) = counted::Counted::new();
+    let (heartbeat, telling) = relay::Relay::new();
     let synced = worker.sync(&heartbeat);
     assert!(synced.read);
     assert_eq!(
@@ -2361,7 +2362,7 @@ fn a_sync_beats_at_each_topic_of_the_registry() {
 #[test]
 fn an_ingest_worker_serves_once_a_sync_read_the_registry_and_beats_while_it_waits() {
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
-    let (heartbeat, telling) = counted::Counted::new();
+    let (heartbeat, telling) = relay::Relay::new();
     let server = thread::spawn(move || {
         let mut logs = memory(&[]);
         let mut registry = MemoryRegistry::new().reader();
@@ -2376,7 +2377,7 @@ fn an_ingest_worker_serves_once_a_sync_read_the_registry_and_beats_while_it_wait
                 CEILING,
                 INCARNATION,
                 MAX_FRAME,
-                &SystemClock,
+                &still::Still,
                 &*METRICS,
                 &heartbeat,
                 Duration::ZERO,
@@ -2384,15 +2385,11 @@ fn an_ingest_worker_serves_once_a_sync_read_the_registry_and_beats_while_it_wait
     });
     assert_eq!(
         telling.take(3),
-        [
-            counted::Told::Serving,
-            counted::Told::Beat,
-            counted::Told::Beat
-        ]
+        [relay::Told::Serving, relay::Told::Beat, relay::Told::Beat]
     );
     drop(ours);
     server.join().unwrap();
-    assert!(!telling.rest().contains(&counted::Told::Serving));
+    assert!(!telling.rest().contains(&relay::Told::Serving));
 }
 
 /// A clock a second later at each look, so that every tick is due to sync.
@@ -2413,7 +2410,7 @@ impl taipe_core::clock::Clock for Stepping {
 #[test]
 fn an_ingest_worker_serves_only_once_a_sync_has_read_the_registry() {
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
-    let (heartbeat, telling) = counted::Counted::new();
+    let (heartbeat, telling) = relay::Relay::new();
     let server = thread::spawn(move || {
         let mut logs = memory(&[]);
         let mut reader = MemoryRegistry::new().reader();
@@ -2441,10 +2438,10 @@ fn an_ingest_worker_serves_only_once_a_sync_has_read_the_registry() {
     assert_eq!(
         telling.take(4),
         [
-            counted::Told::Beat,
-            counted::Told::Beat,
-            counted::Told::Serving,
-            counted::Told::Beat
+            relay::Told::Beat,
+            relay::Told::Beat,
+            relay::Told::Serving,
+            relay::Told::Beat
         ]
     );
     drop(ours);

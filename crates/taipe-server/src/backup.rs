@@ -23,7 +23,7 @@ use taipe_roles::ingest::backup::{Backup as Protocol, BackupError, Request, Stor
 use taipe_sqlite::{SqliteReaders, SqliteRegistryReader};
 use tracing::{debug, info, info_span};
 
-use crate::admin::TIMEOUT;
+use crate::admin::{TIMEOUT, timespec};
 
 /// Bytes read from a connection at once.
 const READ_CHUNK: usize = 64 << 10;
@@ -247,8 +247,7 @@ impl<'r, 'c> Serving<'r, 'c> {
             if left.is_zero() {
                 break;
             }
-            let wait = Timespec::try_from(left)
-                .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+            let wait = timespec(left)?;
             match poll(&mut [PollFd::new(worker, interest)], Some(&wait)) {
                 Ok(_) | Err(rustix::io::Errno::INTR) => {}
                 Err(error) => return Err(io::Error::from(error).into()),
@@ -292,9 +291,7 @@ impl<'r, 'c> Serving<'r, 'c> {
         .map(|deadline| deadline.saturating_duration_since(now))
         .chain(beat)
         .min()
-        .map(|left| {
-            Timespec::try_from(left).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
-        })
+        .map(timespec)
         .transpose()
     }
 
@@ -449,10 +446,7 @@ impl<'r, 'c> Serving<'r, 'c> {
             let wait = self
                 .beating
                 .due(self.clock.now())
-                .map(|wait| {
-                    Timespec::try_from(wait)
-                        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
-                })
+                .map(timespec)
                 .transpose()?;
             let mut polled = [PollFd::new(&stop, PollFlags::IN)];
             match poll(&mut polled, wait.as_ref()) {
@@ -618,11 +612,6 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
 
-    /// Ticks no one times.
-    fn unbeaten() -> Beating<'static> {
-        Beating::new(&(), Duration::MAX)
-    }
-
     use taipe_backup::Convert;
     use taipe_core::clock::SystemClock;
     use taipe_core::index::Timestamp;
@@ -639,6 +628,11 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    /// Ticks no one times.
+    fn unbeaten() -> Beating<'static> {
+        Beating::new(&(), Duration::MAX)
+    }
 
     const SHORT: Duration = Duration::from_millis(300);
     const LONG: Duration = Duration::from_secs(60);
@@ -1652,39 +1646,21 @@ mod tests {
         );
     }
 
-    /// A registry that fails its first `failing` reads.
-    struct Unready<'a> {
-        registry: &'a mut dyn taipe_core::registry::RegistryRead,
-        failing: u32,
-    }
-
-    impl taipe_core::registry::RegistryRead for Unready<'_> {
-        fn refresh(
-            &mut self,
-        ) -> Result<Option<taipe_core::registry::Registry>, taipe_core::log::StorageError> {
-            if self.failing > 0 {
-                self.failing -= 1;
-                return Err(taipe_core::log::StorageError::new("unreadable"));
-            }
-            self.registry.refresh()
-        }
-    }
-
     #[test]
     fn the_backup_server_beats_while_it_waits_and_serves_once_it_read_the_registry() {
-        use crate::testing::{Counted, Still, Told, take};
+        use crate::testing::{Relay, Still, Told, take};
         let dir = TempDir::new().unwrap();
         let listener = UnixListener::bind(dir.path().join("backup.sock")).unwrap();
         let registry = MemoryRegistry::new();
         let mut reader = registry.reader();
-        let mut unready = Unready {
+        let mut unready = taipe_core::registry::conformance::Unready {
             registry: &mut reader,
             failing: 2,
         };
         let (ours, theirs) = UnixStream::pair().unwrap();
         silent_worker(theirs);
         let (mut stopper, stop) = UnixStream::pair().unwrap();
-        let (heartbeat, telling) = Counted::new();
+        let (heartbeat, telling) = Relay::new();
         let mut readers = MemoryReaders::default();
         let worker = PollClient::<Protocol>::new(ours, None, INCARNATION, FRAME).unwrap();
         let limits = Limits {
@@ -1728,7 +1704,7 @@ mod tests {
 
     #[test]
     fn the_backup_server_beats_at_every_turn_of_its_loop() {
-        use crate::testing::{Counted, Still, Told};
+        use crate::testing::{Relay, Still, Told};
         let dir = TempDir::new().unwrap();
         let listener = UnixListener::bind(dir.path().join("backup.sock")).unwrap();
         let registry = MemoryRegistry::new();
@@ -1736,7 +1712,7 @@ mod tests {
         let (ours, theirs) = UnixStream::pair().unwrap();
         silent_worker(theirs);
         let (mut stopper, stop) = UnixStream::pair().unwrap();
-        let (heartbeat, telling) = Counted::new();
+        let (heartbeat, telling) = Relay::new();
         let mut readers = MemoryReaders::default();
         let worker = PollClient::<Protocol>::new(ours, None, INCARNATION, FRAME).unwrap();
         let limits = Limits {

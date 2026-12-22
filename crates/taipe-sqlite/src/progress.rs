@@ -32,18 +32,8 @@ pub(crate) fn beat_with(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicU64, Ordering};
-
     use super::*;
-
-    #[derive(Default)]
-    struct Counting(AtomicU64);
-
-    impl Beat for Counting {
-        fn beat(&self) {
-            self.0.fetch_add(1, Ordering::Relaxed);
-        }
-    }
+    use crate::testing::Counting;
 
     #[test]
     fn a_statement_beats_every_progress_ops_instructions_it_runs() {
@@ -63,6 +53,6 @@ mod tests {
             )
             .unwrap();
         assert_eq!(rows, 100_000);
-        assert!(counting.0.load(Ordering::Relaxed) >= 100);
+        assert!(counting.beats() >= 100);
     }
 }

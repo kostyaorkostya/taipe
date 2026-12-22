@@ -48,9 +48,10 @@ use taipe_wire::query::{
 use taipe_wire::{Random, RandomError};
 use zeroize::Zeroizing;
 
-mod counted;
 pub mod keys;
+mod relay;
 mod reported;
+mod still;
 
 use keys::{connection_key_root, voucher_key};
 use reported::Log;
@@ -3158,13 +3159,13 @@ fn each_search_moves_the_counters_by_what_it_took_checked_and_returned_and_each_
 #[test]
 fn a_query_worker_lane_serves_from_its_first_tick_and_beats_while_it_waits() {
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
-    let (heartbeat, telling) = counted::Counted::new();
+    let (heartbeat, telling) = relay::Relay::new();
     let server = thread::spawn(move || {
         let mut readers = readers(STREAMS, true);
         Worker::new(
             &mut readers,
             &PlainSeal,
-            Arc::new(taipe_core::clock::SystemClock),
+            Arc::new(still::Still),
             Arc::new(taipe_metrics::MemoryMetrics::new()),
         )
         .serve(
@@ -3179,13 +3180,9 @@ fn a_query_worker_lane_serves_from_its_first_tick_and_beats_while_it_waits() {
     });
     assert_eq!(
         telling.take(3),
-        [
-            counted::Told::Beat,
-            counted::Told::Serving,
-            counted::Told::Beat
-        ]
+        [relay::Told::Beat, relay::Told::Serving, relay::Told::Beat]
     );
     drop(ours);
     let _ = server.join().unwrap();
-    assert!(!telling.rest().contains(&counted::Told::Serving));
+    assert!(!telling.rest().contains(&relay::Told::Serving));
 }

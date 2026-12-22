@@ -205,10 +205,24 @@ pub(crate) mod testing {
     use std::sync::mpsc::{Receiver, Sender, channel};
 
     use taipe_core::Beat;
+    use taipe_core::clock::{Clock, Instant};
 
     use super::ProcessHeartbeat;
 
-    /// What a [`Counted`] heartbeat was told.
+    /// A clock that stands still.
+    pub(crate) struct Still;
+
+    impl Clock for Still {
+        fn now(&self) -> Instant {
+            Instant::from_nanos(1_000_000_000)
+        }
+
+        fn wall(&self) -> jiff::Timestamp {
+            jiff::Timestamp::UNIX_EPOCH
+        }
+    }
+
+    /// What a [`Relay`] heartbeat was told.
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     pub(crate) enum Told {
         Beat,
@@ -216,9 +230,9 @@ pub(crate) mod testing {
     }
 
     /// A heartbeat that sends what it is told to its receiver.
-    pub(crate) struct Counted(Mutex<Sender<Told>>);
+    pub(crate) struct Relay(Mutex<Sender<Told>>);
 
-    impl Counted {
+    impl Relay {
         pub(crate) fn new() -> (Self, Receiver<Told>) {
             let (told, receiver) = channel();
             (Self(Mutex::new(told)), receiver)
@@ -229,13 +243,13 @@ pub(crate) mod testing {
         }
     }
 
-    impl Beat for Counted {
+    impl Beat for Relay {
         fn beat(&self) {
             self.tell(Told::Beat);
         }
     }
 
-    impl ProcessHeartbeat for Counted {
+    impl ProcessHeartbeat for Relay {
         fn serving(&self) {
             self.tell(Told::Serving);
         }
@@ -244,7 +258,7 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::testing::{Counted, Told};
+    use super::testing::{Relay, Still, Told};
     use super::*;
 
     const AT: Instant = Instant::from_nanos(1_000_000_000);
@@ -252,7 +266,7 @@ mod tests {
 
     #[test]
     fn a_loop_ticks_at_once_then_every_period_after_its_last_tick() {
-        let (heartbeat, told) = Counted::new();
+        let (heartbeat, told) = Relay::new();
         let mut beating = Beating::new(&heartbeat, EVERY);
         assert_eq!(beating.next_tick(AT), Some(Duration::ZERO));
         beating.tick(AT).unwrap();
@@ -269,7 +283,7 @@ mod tests {
 
     #[test]
     fn a_beat_between_ticks_puts_off_no_tick() {
-        let (heartbeat, told) = Counted::new();
+        let (heartbeat, told) = Relay::new();
         let mut beating = Beating::new(&heartbeat, EVERY);
         beating.tick(AT).unwrap();
         beating.beat();
@@ -282,7 +296,7 @@ mod tests {
 
     #[test]
     fn a_tick_due_past_the_last_time_there_is_never_comes() {
-        let (heartbeat, _told) = Counted::new();
+        let (heartbeat, _told) = Relay::new();
         let mut beating = Beating::new(&heartbeat, Duration::MAX);
         beating.tick(AT).unwrap();
         assert_eq!(beating.next_tick(AT), None);
@@ -290,7 +304,7 @@ mod tests {
 
     #[test]
     fn a_loop_that_serves_once_it_ticks_says_so_at_its_first_tick_alone() {
-        let (heartbeat, told) = Counted::new();
+        let (heartbeat, told) = Relay::new();
         let mut beating = Beating::serving(&heartbeat, EVERY);
         assert_eq!(told.try_iter().count(), 0);
         beating.tick(AT).unwrap();
@@ -303,7 +317,7 @@ mod tests {
 
     #[test]
     fn a_loop_that_says_itself_when_it_serves_does_not_at_a_tick() {
-        let (heartbeat, told) = Counted::new();
+        let (heartbeat, told) = Relay::new();
         let mut beating = Beating::new(&heartbeat, EVERY);
         beating.tick(AT).unwrap();
         beating.serve();
@@ -315,7 +329,7 @@ mod tests {
 
     #[test]
     fn lanes_count_a_beat_once_every_lane_beat_since_the_last() {
-        let (heartbeat, told) = Counted::new();
+        let (heartbeat, told) = Relay::new();
         let lanes = Lanes::of(Arc::new(heartbeat), 2);
         lanes[0].beat();
         lanes[0].beat();
@@ -330,7 +344,7 @@ mod tests {
 
     #[test]
     fn lanes_serve_once_every_lane_serves() {
-        let (heartbeat, told) = Counted::new();
+        let (heartbeat, told) = Relay::new();
         let lanes = Lanes::of(Arc::new(heartbeat), 2);
         lanes[0].serving();
         lanes[0].serving();
@@ -342,7 +356,7 @@ mod tests {
 
     #[test]
     fn a_loop_that_asks_what_is_due_ticks_only_once_a_tick_is_due() {
-        let (heartbeat, told) = Counted::new();
+        let (heartbeat, told) = Relay::new();
         let mut beating = Beating::serving(&heartbeat, EVERY);
         assert_eq!(beating.due(AT), Some(EVERY));
         assert_eq!(beating.due(AT + EVERY / 2), Some(EVERY / 2));
@@ -351,19 +365,6 @@ mod tests {
             told.try_iter().collect::<Vec<_>>(),
             [Told::Beat, Told::Serving, Told::Beat]
         );
-    }
-
-    /// A clock that stands still at [`AT`].
-    struct Still;
-
-    impl Clock for Still {
-        fn now(&self) -> Instant {
-            AT
-        }
-
-        fn wall(&self) -> jiff::Timestamp {
-            jiff::Timestamp::UNIX_EPOCH
-        }
     }
 
     /// Lets every other task ready to run go first, until `heartbeat` has
@@ -383,7 +384,7 @@ mod tests {
     /// A heartbeat that fails the task that beats it past a number of beats,
     /// so that a task that never lets the others run ends.
     struct Bounded {
-        heartbeat: Counted,
+        heartbeat: Relay,
         left: std::sync::atomic::AtomicU32,
     }
 
@@ -403,7 +404,7 @@ mod tests {
 
     #[test]
     fn a_beat_task_beats_while_its_thread_turns_and_not_while_a_task_holds_it() {
-        let (heartbeat, telling) = Counted::new();
+        let (heartbeat, telling) = Relay::new();
         let bounded = Bounded {
             heartbeat,
             left: std::sync::atomic::AtomicU32::new(10_000),

@@ -7,7 +7,7 @@ use std::time::Duration;
 use taipe_core::Beat;
 use taipe_roles::heartbeat::ProcessHeartbeat;
 
-/// What a [`Counted`] heartbeat was told.
+/// What a [`Relay`] heartbeat was told.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Told {
     Beat,
@@ -16,16 +16,16 @@ pub enum Told {
 
 /// A heartbeat that sends what it is told to the [`Telling`] it was made
 /// with.
-pub struct Counted(Mutex<Sender<Told>>);
+pub struct Relay(Mutex<Sender<Told>>);
 
-/// What a [`Counted`] heartbeat was told, as it is told.
+/// What a [`Relay`] heartbeat was told, as it is told.
 pub struct Telling(Receiver<Told>);
 
 /// How long a test waits for what it waits for before it fails: a bound on a
 /// wait for broken code, never a measure of working code.
 const BOUND: Duration = Duration::from_secs(30);
 
-impl Counted {
+impl Relay {
     pub fn new() -> (Self, Telling) {
         let (told, telling) = channel();
         (Self(Mutex::new(told)), Telling(telling))
@@ -36,13 +36,13 @@ impl Counted {
     }
 }
 
-impl Beat for Counted {
+impl Beat for Relay {
     fn beat(&self) {
         self.tell(Told::Beat);
     }
 }
 
-impl ProcessHeartbeat for Counted {
+impl ProcessHeartbeat for Relay {
     fn serving(&self) {
         self.tell(Told::Serving);
     }

@@ -568,11 +568,11 @@ mod tests {
 
     #[test]
     fn the_metrics_server_serves_from_its_first_turn_and_beats_while_it_waits() {
-        use crate::testing::{Counted, Told, take};
+        use crate::testing::{Relay, Still, Told, take};
         let dir = TempDir::new().unwrap();
         let listener = UnixListener::bind(dir.path().join("metrics.sock")).unwrap();
         let (mut stop, stopped) = UnixStream::pair().unwrap();
-        let (heartbeat, telling) = Counted::new();
+        let (heartbeat, telling) = Relay::new();
         let served = thread::spawn(move || {
             let starter = MemoryMetrics::new();
             let served = Served {
@@ -586,7 +586,7 @@ mod tests {
                 &listener,
                 &served,
                 stopped,
-                &SystemClock,
+                &Still,
                 &heartbeat,
                 Duration::ZERO,
             )
@@ -599,12 +599,12 @@ mod tests {
 
     #[test]
     fn the_metrics_server_beats_at_every_turn_of_its_loop() {
-        use crate::testing::{Counted, Told};
+        use crate::testing::{Relay, Still, Told};
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("metrics.sock");
         let listener = UnixListener::bind(&path).unwrap();
         let (mut stop, stopped) = UnixStream::pair().unwrap();
-        let (heartbeat, telling) = Counted::new();
+        let (heartbeat, telling) = Relay::new();
         let served = thread::spawn(move || {
             let starter = MemoryMetrics::new();
             let served = Served {
@@ -618,7 +618,7 @@ mod tests {
                 &listener,
                 &served,
                 stopped,
-                &SystemClock,
+                &Still,
                 &heartbeat,
                 Duration::MAX,
             )

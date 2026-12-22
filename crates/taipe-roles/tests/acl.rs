@@ -29,9 +29,10 @@ use taipe_wire::noise::Hello;
 use taipe_wire::query::{self as wire, QueryServer};
 use zeroize::Zeroizing;
 
-mod counted;
 pub mod keys;
+mod relay;
 mod reported;
+mod still;
 
 use keys::{connection_key_root, ticket_key, voucher_key};
 use reported::Log;
@@ -2516,7 +2517,7 @@ fn an_acl_server_beats_while_it_waits_and_serves_once_it_read_the_registry() {
         registry: &mut reader,
         failing: 2,
     };
-    let (heartbeat, telling) = counted::Counted::new();
+    let (heartbeat, telling) = relay::Relay::new();
     let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
     let (told, telling) = std::thread::scope(|scope| {
         let watching = scope.spawn(move || {
@@ -2524,7 +2525,16 @@ fn an_acl_server_beats_while_it_waits_and_serves_once_it_read_the_registry() {
             drop(ours);
             (told, telling)
         });
-        let _ = server(&mut unready, ingest()).serve(
+        let _ = Server::new(
+            &mut unready,
+            ingest(),
+            tickets(),
+            vouchers(),
+            roomy(),
+            started(),
+            &still::Still,
+        )
+        .serve(
             &mut theirs,
             INCARNATION,
             1 << 16,
@@ -2536,12 +2546,12 @@ fn an_acl_server_beats_while_it_waits_and_serves_once_it_read_the_registry() {
     assert_eq!(
         told,
         [
-            counted::Told::Beat,
-            counted::Told::Beat,
-            counted::Told::Beat,
-            counted::Told::Serving
+            relay::Told::Beat,
+            relay::Told::Beat,
+            relay::Told::Beat,
+            relay::Told::Serving
         ],
         "a beat at each tick, and serving once the third read succeeded"
     );
-    assert!(!telling.rest().contains(&counted::Told::Serving));
+    assert!(!telling.rest().contains(&relay::Told::Serving));
 }

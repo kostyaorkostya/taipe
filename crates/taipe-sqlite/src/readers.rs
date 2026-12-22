@@ -171,6 +171,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::SqliteReaders;
+    use crate::testing::Counting;
     use crate::{
         SqliteIndex, SqliteIndexReader, SqliteLog, SqliteLogs, SqliteReader, create_index,
         index_path, log_path,
@@ -509,22 +510,6 @@ mod tests {
         assert_eq!(reads(&mut readers), 1);
         assert!(readers.log(OTHER).unwrap().is_some());
         assert_eq!(readers.logs.keys().copied().collect::<Vec<_>>(), [OTHER]);
-    }
-
-    /// Counts its beats.
-    #[derive(Default)]
-    struct Counting(std::sync::atomic::AtomicU64);
-
-    impl taipe_core::Beat for Counting {
-        fn beat(&self) {
-            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-
-    impl Counting {
-        fn beats(&self) -> u64 {
-            self.0.load(std::sync::atomic::Ordering::Relaxed)
-        }
     }
 
     #[test]

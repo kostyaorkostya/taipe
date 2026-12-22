@@ -29,13 +29,14 @@ use taipe_roles::ingest::{
 };
 use taipe_wire::auth::WorkerKeys;
 
-mod counted;
 pub mod keys;
+mod relay;
 mod reported;
+mod still;
 pub mod wall;
 
-use counted::Told;
 use keys::{connection_key_root, voucher_key};
+use relay::Told;
 use reported::Log;
 use wall::Wall;
 
@@ -807,10 +808,9 @@ fn finishing_a_restore_beats_at_each_live_topic() {
     let mut worker = Worker::new(&mut logs, &mut reader, config())
         .unwrap()
         .restoring();
-    let (heartbeat, telling) = counted::Counted::new();
-    let wall = Wall::at(APPENDED);
+    let (heartbeat, telling) = relay::Relay::new();
     let mut serving = worker
-        .serving_restore(&mut marker, &wall)
+        .serving_restore(&mut marker, &still::Still)
         .beating(&heartbeat, Duration::MAX);
     for call in [
         calls(RESTORE, whole(TOPIC), &[], 1),

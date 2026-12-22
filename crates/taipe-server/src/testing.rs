@@ -7,8 +7,9 @@ use std::time::Duration;
 use taipe_core::Beat;
 use taipe_core::clock::{Clock, Instant};
 use taipe_roles::heartbeat::ProcessHeartbeat;
+use taipe_wire::{Random, RandomError};
 
-/// What a [`Counted`] heartbeat was told.
+/// What a [`Relay`] heartbeat was told.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Told {
     Beat,
@@ -16,13 +17,13 @@ pub(crate) enum Told {
 }
 
 /// A heartbeat that sends what it is told to the receiver it was made with.
-pub(crate) struct Counted(Mutex<Sender<Told>>);
+pub(crate) struct Relay(Mutex<Sender<Told>>);
 
 /// How long a test waits for what a heartbeat is told before it fails: a
 /// bound on a wait for broken code, never a measure of working code.
 const BOUND: Duration = Duration::from_secs(30);
 
-impl Counted {
+impl Relay {
     pub(crate) fn new() -> (Self, Receiver<Told>) {
         let (told, telling) = channel();
         (Self(Mutex::new(told)), telling)
@@ -33,13 +34,13 @@ impl Counted {
     }
 }
 
-impl Beat for Counted {
+impl Beat for Relay {
     fn beat(&self) {
         self.tell(Told::Beat);
     }
 }
 
-impl ProcessHeartbeat for Counted {
+impl ProcessHeartbeat for Relay {
     fn serving(&self) {
         self.tell(Told::Serving);
     }
@@ -55,6 +56,16 @@ impl Clock for Still {
 
     fn wall(&self) -> jiff::Timestamp {
         jiff::Timestamp::UNIX_EPOCH
+    }
+}
+
+/// A source of random bytes that gives sevens.
+pub(crate) struct Sevens;
+
+impl Random for Sevens {
+    fn fill(&self, bytes: &mut [u8]) -> Result<(), RandomError> {
+        bytes.fill(7);
+        Ok(())
     }
 }
 

@@ -6,9 +6,8 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
 
-use taipe_core::Beat;
-
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, named_params};
+use taipe_core::Beat;
 use taipe_core::index::Timestamp;
 use taipe_core::log::backend::Commit;
 use taipe_core::log::{

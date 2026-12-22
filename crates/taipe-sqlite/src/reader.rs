@@ -1,9 +1,8 @@
 use std::ops::Range;
+use std::path::Path;
 use std::sync::Arc;
 
-use std::path::Path;
 use taipe_core::Beat;
-
 use taipe_core::index::Timestamp;
 use taipe_core::log::{
     Digest, End, Entry, EntryMeta, IdentityStreams, LogRead, Lsn, ReadLimit, Report, Scrub,

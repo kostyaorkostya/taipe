@@ -19,9 +19,10 @@ use taipe_wire::noise::{
 use taipe_wire::{Random, RandomError, ingest, query};
 use zeroize::Zeroizing;
 
-mod counted;
 pub mod keys;
+mod relay;
 mod seeded;
+mod still;
 
 use keys::{connection_key_root, ticket_key};
 use seeded::Seeded;
@@ -343,26 +344,22 @@ fn a_key_holder_decodes_no_request_but_a_handshake() {
 #[test]
 fn a_key_holder_serves_from_its_first_tick_and_beats_while_it_waits() {
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
-    let (heartbeat, telling) = counted::Counted::new();
+    let (heartbeat, telling) = relay::Relay::new();
     let serving = thread::spawn(move || {
         key_holder().serve(
             &mut theirs,
             INCARNATION,
             MAX_FRAME,
-            &SystemClock,
+            &still::Still,
             &heartbeat,
             Duration::ZERO,
         )
     });
     assert_eq!(
         telling.take(3),
-        [
-            counted::Told::Beat,
-            counted::Told::Serving,
-            counted::Told::Beat
-        ]
+        [relay::Told::Beat, relay::Told::Serving, relay::Told::Beat]
     );
     drop(ours);
     let _ = serving.join().unwrap();
-    assert!(!telling.rest().contains(&counted::Told::Serving));
+    assert!(!telling.rest().contains(&relay::Told::Serving));
 }
