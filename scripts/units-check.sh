@@ -101,9 +101,12 @@ exposed_at_most() {
 check "taipe-server.service exposure at most 0.4" exposed_at_most taipe-server.service 4
 check "taipe-collector.service exposure at most 1.0" exposed_at_most taipe-collector.service 10
 
-systemctl start "${server_units[@]}"
-check "systemd counts the server started once every process served" \
-	test "$(systemctl show --property=ActiveState --value taipe-server.service)" = active
+if systemctl start "${server_units[@]}"; then
+	ok "systemd counts the server started once every process served"
+else
+	fail "systemd counts the server started once every process served"
+	exit 1
+fi
 check "the server's status says every process serves" \
 	test "$(systemctl show --property=StatusText --value taipe-server.service)" = "every process serves"
 admin=(taipe-server admin --socket /run/taipe/admin.sock)

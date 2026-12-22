@@ -123,8 +123,6 @@ if ((systemd)); then
 	main=$(systemctl show --property=MainPID --value "$unit")
 	[[ -n $cgroup && $main != 0 ]] || unit_failed
 	root=/sys/fs/cgroup$cgroup
-	check "systemd counts the server started once every process served" \
-		test "$(systemctl show --property=ActiveState --value "$unit")" = active
 else
 	for controller in cpu memory; do
 		if grep -qw "$controller" "$parent/cgroup.controllers" && ! grep -qw "$controller" "$parent/cgroup.subtree_control"; then
