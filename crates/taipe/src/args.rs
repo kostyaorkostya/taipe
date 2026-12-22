@@ -726,6 +726,14 @@ pub fn parse(program: &str, args: &[&str]) -> Result<Args, EarlyExit> {
                 output: format!("{}\n", Topics::TAKES_NO_TOPIC),
                 status: Err(()),
             },
+            (Err(()), Some(&"keygen"), Some("--config" | "--topic")) => EarlyExit {
+                output: format!("{}\n", Command::KEYGEN_TAKES_NEITHER),
+                status: Err(()),
+            },
+            (Err(()), Some(&"skill"), Some("--config" | "--topic")) => EarlyExit {
+                output: format!("{}\n", Skill::TAKES_NEITHER),
+                status: Err(()),
+            },
             (Err(()), Some(_), Some("--topic")) if !topic_given => EarlyExit {
                 output: "--topic goes before the command, not after it\n".to_owned(),
                 status: Err(()),
@@ -1117,6 +1125,30 @@ mod tests {
             "\"--topic\" is not an option; to search for it, write -e --topic or put it after \
              --\n"
         );
+    }
+
+    #[test]
+    fn a_command_that_reads_no_configuration_given_one_or_a_topic_after_it_says_so() {
+        let key = "00".repeat(32);
+        for (words, says) in [
+            (
+                &["keygen", "--server-key", &key, "--topic", TOPIC][..],
+                Command::KEYGEN_TAKES_NEITHER,
+            ),
+            (
+                &["keygen", "--server-key", &key, "--config", "q.toml"],
+                Command::KEYGEN_TAKES_NEITHER,
+            ),
+            (&["skill", "--topic", TOPIC], Skill::TAKES_NEITHER),
+            (
+                &["skill", "-o", "SKILL.md", "--config", "q.toml"],
+                Skill::TAKES_NEITHER,
+            ),
+        ] {
+            let exit = parse("taipe", words).unwrap_err();
+            assert!(exit.status.is_err(), "{words:?}");
+            assert_eq!(exit.output, format!("{says}\n"), "{words:?}");
+        }
     }
 
     #[test]
