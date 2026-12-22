@@ -33,8 +33,8 @@ target/profiling/taipe-bench corpus generate perf/corpora/smoke --seed 1 --bytes
 ```
 
 Give the run a cgroup: a cgroup v2 with the `cpu`, `memory`, `io` and
-`pids` controllers, which holds no process of its own nor a child named `server`,
-`collector` or `driver`. The perf harness's user must be able to write it
+`pids` controllers, which holds no process of its own nor a child named
+`server`, `collector` or `driver`. The perf harness's user must be able to write it
 and to move its own processes into it, so it and the perf harness's own
 cgroup lie below one cgroup that user can write. Where the cgroup root is
 delegated to that user, as in the development sandbox:
