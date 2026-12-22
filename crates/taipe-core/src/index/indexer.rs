@@ -34,7 +34,7 @@ pub enum Step {
 
 /// A batch [`Indexer::step`] applied: the LSN it indexed up to, its entries
 /// and their line bytes, the docs they yielded, placeholder docs of skipped
-/// entries included, those docs' doc text bytes, and the entries it parsed
+/// entries included, those docs' doc text bytes, and the entries it indexed
 /// whose harness has no parser.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Indexed {
