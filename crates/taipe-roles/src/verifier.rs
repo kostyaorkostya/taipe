@@ -5,6 +5,7 @@ use std::thread;
 use std::time::Duration;
 
 use serde::Deserialize;
+use taipe_core::Beat;
 use taipe_core::clock::Clock;
 use taipe_core::index::{
     Finding, Heartbeat, IndexRead, Parsers, ScrubbedLog, Verifiable, Verifier,
@@ -63,6 +64,8 @@ pub fn run(
     crashed: Option<(TopicId, Lsn)>,
     stop: &dyn Fn() -> bool,
     clock: &dyn Clock,
+    beat: &dyn Beat,
+    every: Duration,
 ) {
     if let Some((topic, lsn)) = crashed {
         error!(
@@ -76,12 +79,18 @@ pub fn run(
         crashed,
         stop,
     };
+    progress.serving();
     while !stop() {
         let started = clock.now();
         pass.over(topics, progress);
         let elapsed = || clock.now().saturating_duration_since(started);
         while !stop() && elapsed() < config.every {
-            thread::sleep(STOP_POLL.min(config.every.saturating_sub(elapsed())));
+            thread::sleep(
+                STOP_POLL
+                    .min(every)
+                    .min(config.every.saturating_sub(elapsed())),
+            );
+            beat.beat();
         }
     }
 }
@@ -430,8 +439,13 @@ mod tests {
         String::from_utf8(reports.0.lock().unwrap().clone()).unwrap()
     }
 
+    /// Records each beat, and counts each time it is told the verifier
+    /// serves.
     #[derive(Default)]
-    struct Progress(RefCell<Vec<Option<(TopicId, Suspect)>>>);
+    struct Progress(
+        RefCell<Vec<Option<(TopicId, Suspect)>>>,
+        std::cell::Cell<u32>,
+    );
 
     impl Watchdog for Progress {
         fn beat(&self, suspect: Option<(TopicId, Suspect)>) {
@@ -448,6 +462,10 @@ mod tests {
 
         fn clear_training_skip(&self, _: TopicId) {
             unreachable!("the verifier trains nothing")
+        }
+
+        fn serving(&self) {
+            self.1.set(self.1.get() + 1);
         }
     }
 
@@ -812,6 +830,8 @@ mod tests {
                 Some((TOPIC, Lsn(9))),
                 &stop,
                 &taipe_core::clock::SystemClock,
+                &(),
+                Duration::MAX,
             );
         });
         assert!(progress.parsed().contains(&Lsn(5)));
@@ -1089,5 +1109,60 @@ mod tests {
         let off: Config = toml::from_str("enabled = false\nevery = \"5m\"").unwrap();
         assert!(!off.enabled);
         assert_eq!(off.every, Duration::from_mins(5));
+    }
+
+    /// A clock that stands still.
+    struct Still;
+
+    impl Clock for Still {
+        fn now(&self) -> taipe_core::clock::Instant {
+            taipe_core::clock::Instant::from_nanos(1)
+        }
+
+        fn wall(&self) -> jiff::Timestamp {
+            jiff::Timestamp::UNIX_EPOCH
+        }
+    }
+
+    /// Counts its beats.
+    #[derive(Default)]
+    struct Counting(std::cell::Cell<u32>);
+
+    impl Beat for Counting {
+        fn beat(&self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    #[test]
+    fn a_running_verifier_serves_before_its_loop_and_beats_while_it_waits_between_passes() {
+        let log = log_of(&LINES);
+        let index = built(&log, &Skips::NONE);
+        let mut topics = Fake::holding(&log, &index);
+        let progress = Progress::default();
+        let beat = Counting::default();
+        let asked = RefCell::new(0);
+        let stop = || {
+            *asked.borrow_mut() += 1;
+            *asked.borrow() > 100
+        };
+        let config = Config {
+            enabled: true,
+            every: Duration::from_hours(1),
+        };
+        run(
+            &config,
+            ReadLimit::entries(2),
+            &mut topics,
+            parsers(),
+            &progress,
+            None,
+            &stop,
+            &Still,
+            &beat,
+            Duration::ZERO,
+        );
+        assert_eq!(progress.1.get(), 1);
+        assert!(beat.0.get() >= 2);
     }
 }

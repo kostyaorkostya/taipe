@@ -636,10 +636,12 @@ pub fn verifier(
     crashed: Option<(TopicId, Lsn)>,
     stop: &dyn Fn() -> bool,
     clock: &dyn Clock,
-    beat: Arc<dyn Beat + Send + Sync>,
+    beat: &Arc<dyn Beat + Send + Sync>,
+    every: Duration,
 ) {
     let _span = info_span!("verifier").entered();
-    let mut topics = SqliteReaders::new(&config.data, config.line_ceiling).beating(beat);
+    let mut topics =
+        SqliteReaders::new(&config.data, config.line_ceiling).beating(Arc::clone(beat));
     verifier::run(
         &config.verifier,
         config.batch,
@@ -649,5 +651,7 @@ pub fn verifier(
         crashed,
         stop,
         clock,
+        &**beat,
+        every,
     );
 }

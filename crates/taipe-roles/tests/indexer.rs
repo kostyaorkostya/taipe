@@ -90,6 +90,8 @@ struct Recorder {
     skips: BTreeMap<TopicId, Skips>,
     trainings: RefCell<BTreeMap<TopicId, u64>>,
     clock: Option<(Clock, BTreeMap<TopicId, Duration>)>,
+    /// How many times it was told the indexer serves.
+    served: std::cell::Cell<u32>,
 }
 
 impl Recorder {
@@ -121,6 +123,10 @@ impl Watchdog for Recorder {
 
     fn training_skip(&self, topic: TopicId) -> Option<u64> {
         self.trainings.borrow().get(&topic).copied()
+    }
+
+    fn serving(&self) {
+        self.served.set(self.served.get() + 1);
     }
 
     fn clear_training_skip(&self, topic: TopicId) {
@@ -437,6 +443,8 @@ impl Watchdog for Lagging<'_> {
     }
 
     fn clear_training_skip(&self, _: TopicId) {}
+
+    fn serving(&self) {}
 }
 
 #[test]
@@ -970,6 +978,8 @@ impl Watchdog for LastBeat {
     }
 
     fn clear_training_skip(&self, _: TopicId) {}
+
+    fn serving(&self) {}
 }
 
 const KIB: u64 = 1 << 10;
@@ -1622,4 +1632,21 @@ fn the_indexer_reads_the_log_ends_again_once_its_poll_has_passed() {
         &MemoryMetrics::new(),
     );
     assert!(ends.get() >= 3, "{} readings", ends.get());
+}
+
+#[test]
+fn a_running_indexer_serves_before_its_loop() {
+    let mut topics = MemoryIndexes::default();
+    let recorder = Recorder::default();
+    taipe_roles::indexer::run(
+        &taipe_roles::indexer::Config::default(),
+        &mut topics,
+        Parsers::new(1, 1 << 20),
+        &recorder,
+        &|| true,
+        Box::new(taipe_core::clock::SystemClock),
+        &*METRICS,
+    );
+    assert_eq!(recorder.served.get(), 1);
+    assert_eq!(*recorder.beats.borrow(), []);
 }

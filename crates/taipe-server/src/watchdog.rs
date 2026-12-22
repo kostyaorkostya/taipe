@@ -282,6 +282,10 @@ impl Watchdog for Watched {
             self.page.clear_training_skip(n);
         }
     }
+
+    fn serving(&self) {
+        self.page.set_serving();
+    }
 }
 
 /// The starter's account of the indexer's failures: what fails it twice in
@@ -570,7 +574,7 @@ impl Watch {
             deadlines.push((Process::Indexer, self.indexer.deadline(now, starter)));
         }
         for (process, timed) in &mut self.timed {
-            if Self::beats(*process) && watched(*process) {
+            if watched(*process) {
                 deadlines.push((*process, timed.deadline(now, starter.heartbeat_timeout)));
             }
         }
@@ -604,24 +608,6 @@ impl Watch {
             .filter(|(_, deadline)| deadline.is_some_and(|deadline| deadline <= now))
             .map(|(process, _)| process)
             .collect()
-    }
-
-    /// Returns whether `process` beats its page, and so is timed.
-    fn beats(process: Process) -> bool {
-        matches!(
-            process,
-            Process::IngestFront
-                | Process::QueryFront
-                | Process::IngestWorker
-                | Process::QueryWorker
-                | Process::Admin
-                | Process::Backup
-                | Process::Metrics
-                | Process::IngestAcl
-                | Process::QueryAcl
-                | Process::IngestKeyHolder
-                | Process::QueryKeyHolder
-        )
     }
 }
 
@@ -1059,6 +1045,10 @@ mod tests {
 
         fn clear_training_skip(&self, topic: TopicId) {
             self.0.clear_training_skip(topic);
+        }
+
+        fn serving(&self) {
+            self.0.serving();
         }
     }
 

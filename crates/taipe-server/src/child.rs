@@ -18,6 +18,7 @@ use futures_channel::oneshot;
 use hex::FromHex;
 use rustix::fs::{SealFlags, fcntl_get_seals};
 use rustix::process::{Signal, getppid, set_parent_process_death_signal};
+use taipe_core::Beat;
 use taipe_core::clock::SystemClock;
 use taipe_core::log::StorageError;
 use taipe_ipc::{CANCEL_SLOTS, Cancels, IncarnationId, PollClient, Stream};
@@ -292,14 +293,16 @@ impl Child {
                 });
                 page.clear();
                 let watched = Watched::new(page);
-                let unnamed = Arc::new(watched.unnamed());
+                let unnamed: Arc<dyn Beat + Send + Sync> = Arc::new(watched.unnamed());
+                let every = self.config.starter.beat_every();
                 crate::verifier(
                     &self.config.into_verifier(),
                     &watched,
                     crashed,
                     &|| stopped.load(Ordering::Relaxed),
                     &SystemClock,
-                    unnamed,
+                    &unnamed,
+                    every,
                 );
                 Ok(())
             }

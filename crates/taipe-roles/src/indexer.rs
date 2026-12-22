@@ -79,6 +79,8 @@ pub trait Watchdog {
     fn training_skip(&self, topic: TopicId) -> Option<u64>;
     /// Clears the training skip of `topic`, once its index records it.
     fn clear_training_skip(&self, topic: TopicId);
+    /// Records that the process serves.
+    fn serving(&self);
 }
 
 /// A watchdog that listens to nothing and skips nothing.
@@ -97,6 +99,8 @@ impl Watchdog for Unwatched {
     }
 
     fn clear_training_skip(&self, _: TopicId) {}
+
+    fn serving(&self) {}
 }
 
 pub(crate) struct TopicBeat<'a> {
@@ -133,6 +137,7 @@ pub fn run(
         },
     );
     let mut scheduler = Scheduler::new(indexer, clock, config.poll, metrics);
+    watchdog.serving();
     while !stop() {
         scheduler.discover(topics).report();
         let round = scheduler.round(topics, watchdog);
