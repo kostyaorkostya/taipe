@@ -1726,6 +1726,43 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_backup_server_beats_at_every_turn_of_its_loop() {
+        use crate::testing::{Counted, Still, Told};
+        let dir = TempDir::new().unwrap();
+        let listener = UnixListener::bind(dir.path().join("backup.sock")).unwrap();
+        let registry = MemoryRegistry::new();
+        let mut reader = registry.reader();
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        silent_worker(theirs);
+        let (mut stopper, stop) = UnixStream::pair().unwrap();
+        let (heartbeat, telling) = Counted::new();
+        let mut readers = MemoryReaders::default();
+        let worker = PollClient::<Protocol>::new(ours, None, INCARNATION, FRAME).unwrap();
+        let limits = Limits {
+            max_record: 1 << 20,
+            batching: Batching::default(),
+            timeout: LONG,
+            turn_bytes: Serving::TURN_BYTES,
+        };
+        stopper.write_all(&[0]).unwrap();
+        let role = Backup::new(&mut readers, &mut reader);
+        Serving::new(
+            role,
+            worker,
+            limits,
+            &Still,
+            Beating::new(&heartbeat, Duration::MAX),
+        )
+        .run(&listener, stop.as_fd())
+        .unwrap();
+        let beats = telling
+            .try_iter()
+            .filter(|&told| told == Told::Beat)
+            .count();
+        assert!(beats >= 2, "{beats} beats");
+    }
+
     /// What [`Looks`] saw, in order.
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     enum Seen {
