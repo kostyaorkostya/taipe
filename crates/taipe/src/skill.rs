@@ -147,27 +147,68 @@ mod tests {
     }
 
     /// Returns each line of a fenced block, which must be marked `sh`, and
-    /// each code span that starts with `taipe `.
+    /// each code span that starts with `taipe `. Panics on a form of code it
+    /// does not read: a `~~~` or indented fence, an indented code block, or a
+    /// code span that does not end on its line.
     fn command_lines(body: &str) -> Vec<&str> {
         let mut lines = Vec::new();
         let mut fenced = false;
         for line in body.lines() {
-            if line.starts_with("```") {
-                assert!(fenced || line == "```sh", "a block is marked sh: {line}");
+            let unindented = line.trim_start();
+            assert!(
+                !unindented.starts_with("~~~"),
+                "fences are of backticks: {line}"
+            );
+            if unindented.starts_with("```") {
+                assert!(
+                    line == "```sh" || (fenced && line == "```"),
+                    "a block opens with ```sh and closes with ```, unindented: {line}"
+                );
                 fenced = !fenced;
             } else if fenced {
                 lines.push(line);
             } else {
+                assert!(
+                    !line.starts_with("    ") && !line.starts_with('\t'),
+                    "no indented code block: {line}"
+                );
+                assert!(
+                    line.matches('`').count().is_multiple_of(2),
+                    "a code span ends on its line: {line}"
+                );
                 lines.extend(
                     line.split('`')
                         .skip(1)
                         .step_by(2)
+                        .map(str::trim)
                         .filter(|span| span.starts_with("taipe ")),
                 );
             }
         }
         assert!(!fenced, "every block is closed");
         lines
+    }
+
+    #[test]
+    fn a_form_of_code_the_test_does_not_read_is_refused() {
+        for body in [
+            "~~~sh\ntaipe show\n~~~\n",
+            "  ```sh\ntaipe show\n  ```\n",
+            "Run:\n\n    taipe search x --bogus\n",
+            "\ttaipe search x --bogus\n",
+            "Run `taipe\nsessions --bogus` now.\n",
+            "```sh\ntaipe show\n",
+            "```\ntaipe show\n```\n",
+        ] {
+            assert!(
+                std::panic::catch_unwind(|| command_lines(body)).is_err(),
+                "{body:?}"
+            );
+        }
+        assert_eq!(
+            command_lines("- a list item\n  that wraps, with ` taipe topics ` in it.\n"),
+            ["taipe topics"]
+        );
     }
 
     /// Returns the flags the text's prose names in code spans.
