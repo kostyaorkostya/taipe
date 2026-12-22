@@ -353,6 +353,7 @@ impl<'a> Ingestion<'a> {
                 {
                     return Ok(false);
                 }
+                stream.nul.until = None;
                 let admit = stream.nul.tries >= Nul::TRIES;
                 let offset = reader.offset();
                 let batch = reader.next_batch(file, admit)?;
@@ -1885,5 +1886,80 @@ mod tests {
         ingestion.wake();
         ingestion.pump().unwrap();
         assert_eq!(tries(&ingestion), 2);
+    }
+
+    /// A [`Stepped`] clock that panics past `reads` reads, so that a loop
+    /// that never yields to the runtime fails instead of spinning.
+    struct ReadAtMost {
+        clock: Stepped,
+        reads: Cell<usize>,
+    }
+
+    impl Clock for ReadAtMost {
+        fn now(&self) -> Instant {
+            let reads = self.reads.get();
+            assert!(reads > 0, "read the clock without yielding to the runtime");
+            self.reads.set(reads - 1);
+            self.clock.now()
+        }
+
+        fn wall(&self) -> jiff::Timestamp {
+            self.clock.wall()
+        }
+    }
+
+    /// Discovers nothing, and records that it was asked.
+    struct Asked(Rc<Cell<bool>>);
+
+    impl Discover for Asked {
+        fn changed(&mut self) -> Waiting<'_, io::Result<Vec<Changed>>> {
+            self.0.set(true);
+            Box::pin(std::future::pending())
+        }
+
+        fn forget(&mut self) {}
+    }
+
+    #[compio::test]
+    async fn a_transcript_that_fails_its_read_after_a_nul_hold_leaves_discovery_and_a_stop_to_run()
+    {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("s.jsonl");
+        fs::write(&file, "b\0\n").unwrap();
+        let mut upload = MemoryUpload::new(limits());
+        let clock = ReadAtMost {
+            clock: Stepped::new(),
+            reads: Cell::new(1000),
+        };
+        let mut ingestion = Ingestion::new(&mut upload, &clock);
+        ingestion.nul_wait = Duration::from_millis(10);
+        ingestion.offer(lines(dir.path(), "s.jsonl"));
+        ingestion.pump().unwrap();
+        answer_next(&mut ingestion).await;
+        ingestion.pump().unwrap();
+        let path = Bytes::from("claude/s.jsonl");
+        assert_eq!(ingestion.streams[&path].nul.tries, 1);
+        ingestion.streams.get_mut(&path).unwrap().file =
+            Some(File::options().write(true).open(&file).unwrap());
+        clock.clock.advance(Duration::from_millis(10));
+        let asked = Rc::new(Cell::new(false));
+        let discovered = Rc::clone(&asked);
+        let stop: Waiting<'static, ()> = Box::pin(std::future::poll_fn(move |cx| {
+            if discovered.get() {
+                std::task::Poll::Ready(())
+            } else {
+                cx.waker().wake_by_ref();
+                std::task::Poll::Pending
+            }
+        }));
+        ingestion
+            .run(Box::new(Asked(Rc::clone(&asked))), stop)
+            .await
+            .unwrap();
+        assert!(asked.get());
+        let stream = &ingestion.streams[&path];
+        assert_eq!(stream.nul.until, None, "the stream was read past its hold");
+        assert_eq!(stream.nul.tries, 1, "the read after the hold failed");
+        assert!(stream.stale);
     }
 }
