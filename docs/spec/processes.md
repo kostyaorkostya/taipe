@@ -957,10 +957,10 @@ reached. Without `NOTIFY_SOCKET` it sends nothing.
   runs.
 - The starter reads every page's serving slot at the end of every wake,
   after it has reaped the exits of that wake, and reads a group's slots
-  again just before it clears the group's pages for a start. A slot stays
-  set from its process's setting it until that clear, so a process that
-  set its slot is read with it set though it then exits, stalls or is
-  killed.
+  again just before it clears the group's pages for a start. The starter
+  clears a slot only there, and an exit, a stall or a kill leaves it set,
+  so a process that set its slot is read with it set though it then
+  exits, stalls or is killed, unless it cleared the slot itself.
 - A process has been seen serving once a reading since the incarnation
   began found its slot set. The starter sends `READY=1` once in an
   incarnation, at the end of the first wake by which every process of the
@@ -975,14 +975,14 @@ reached. Without `NOTIFY_SOCKET` it sends nothing.
   its `STATUS=` go in one datagram. Once it has begun to stop, it sends
   `STATUS=stopping` once and nothing after it.
 - Besides its other wakes, the starter wakes to read the slots on a
-  schedule of its own, which nothing a page holds changes: after each
-  start of a process, while the process runs and has not been seen
-  serving since that start, at intervals growing from the start. While
-  `READY=1` may still go out, as `NOTIFY_SOCKET` is set, `READY=1` has not
-  been sent and the starter has not begun to stop, they grow to a ceiling
-  the build fixes, far below systemd's default start timeout, so
-  `READY=1` goes out within that ceiling of the last process first
-  serving. Otherwise they grow to a quarter of
+  schedule of its own: after each start of a process, while the process
+  runs and has not been seen serving since that start, at intervals
+  growing from the start. No value on a page adds such a wake or brings
+  one sooner; a slot seen set ends the wakes for its process. While the
+  starter may still send `READY=1` (`NOTIFY_SOCKET` was set at its start,
+  `READY=1` has not gone out and it has not begun to stop), the intervals
+  grow to a ceiling the build fixes, so `READY=1` goes out at most that
+  ceiling after the last process first sets its slot. Otherwise they grow to a quarter of
   `starter.heartbeat_timeout`, and once the starter has begun to stop
   there are none. So a server in which every process has served since its
   last start gains no wake. A slot that a running process clears is read at
@@ -992,9 +992,9 @@ reached. Without `NOTIFY_SOCKET` it sends nothing.
 - taipe sets no deadline for readiness: a process that never serves keeps
   the starter from sending `READY=1`, and what follows is systemd's start
   timeout ([operations.md](../operations.md#running-the-server)). Before
-  `READY=1`, one process can also hold it back by clearing its slot or by
-  exiting at each start of its group
-  ([threat-model.md](../threat-model.md#accepted-costs)).
+  `READY=1`, one process can also hold it back by clearing its slot, or by
+  exiting at each start of its group before its group's other processes
+  have first served ([threat-model.md](../threat-model.md#accepted-costs)).
 
 ## The watchdog
 
