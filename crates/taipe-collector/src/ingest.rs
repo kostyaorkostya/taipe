@@ -460,7 +460,7 @@ impl<'a> Ingestion<'a> {
             Ok(()) => self.enqueue(path),
             Err(unread) => {
                 stream.nul.until = None;
-                if matches!(unread, Unread::OutOfDescriptors(_)) {
+                if matches!(unread, Unread::OutOfDescriptors(_) | Unread::Open(_)) {
                     stream.state = State::Unknown;
                 }
                 self.unread(path, unread);
@@ -482,6 +482,9 @@ impl<'a> Ingestion<'a> {
                 warn!(stream = %String::from_utf8_lossy(&path), %error, "cannot open");
                 Self::pause(&mut self.paused_until, self.clock.now() + Self::OPEN_RETRY);
                 self.enqueue(path);
+            }
+            Unread::Open(error) => {
+                warn!(stream = %String::from_utf8_lossy(&path), %error, "cannot open");
             }
             Unread::Read(error) => {
                 warn!(stream = %String::from_utf8_lossy(&path), %error, "cannot read");
@@ -734,6 +737,7 @@ enum Unread {
     /// The process or the system has no descriptor left for it
     /// (`EMFILE`, `ENFILE`).
     OutOfDescriptors(io::Error),
+    Open(io::Error),
     Read(io::Error),
 }
 
@@ -742,7 +746,7 @@ impl Unread {
         match Errno::from_io_error(&error) {
             Some(Errno::MFILE | Errno::NFILE) => Self::OutOfDescriptors(error),
             _ if error.kind() == io::ErrorKind::NotFound => Self::Gone,
-            _ => Self::Read(error),
+            _ => Self::Open(error),
         }
     }
 }
@@ -2593,5 +2597,72 @@ mod tests {
             2,
             "both heads are asked for again"
         );
+    }
+
+    #[compio::test]
+    async fn a_file_that_cannot_be_opened_is_warned_at_each_try_and_tried_again_at_a_reconnect_or_offer()
+     {
+        let warnings = Warnings::default();
+        let _reporting = reporting_to(&warnings);
+        let dir = tempfile::TempDir::new().unwrap();
+        let outside = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("s.jsonl");
+        fs::write(&path, "a\n").unwrap();
+        let root = OneAtATime::new(dir.path());
+        let mut upload = MemoryUpload::new(limits());
+        let clock = Stepped::new();
+        let mut ingestion = Ingestion::new(&mut upload, &clock);
+        ingestion.offer(vec![changed_at(&root, "s.jsonl", FileKind::Lines)]);
+        ingestion.settle().await.unwrap();
+        append(&path, "b\n");
+        ingestion.offer(vec![changed_at(&root, "s.jsonl", FileKind::Lines)]);
+        fs::rename(&path, outside.path().join("s.jsonl")).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("s.jsonl"), &path).unwrap();
+        ingestion.pump().unwrap();
+        assert_eq!(warnings.said("cannot open"), 1);
+        let opens = root.opens();
+        ingestion.pump().unwrap();
+        assert_eq!(root.opens(), opens, "not queued again");
+        assert_eq!(ingestion.paused_until, None);
+        assert_eq!(ingestion.next_wake(), None);
+        ingestion.upload.reconnect().await.unwrap();
+        ingestion.reconnected();
+        ingestion.pump().unwrap();
+        assert_eq!(root.opens(), opens + 1, "tried again at the reconnect");
+        assert_eq!(warnings.said("cannot open"), 2);
+        fs::remove_file(&path).unwrap();
+        fs::rename(outside.path().join("s.jsonl"), &path).unwrap();
+        ingestion.offer(vec![changed_at(&root, "s.jsonl", FileKind::Lines)]);
+        ingestion.settle().await.unwrap();
+        drop(ingestion);
+        assert_eq!(warnings.said("cannot open"), 2);
+        assert_eq!(stored(&upload), [line(0, 0, "a\n"), line(0, 1, "b\n")]);
+    }
+
+    #[compio::test]
+    async fn a_head_whose_file_cannot_be_opened_is_unknown_and_asked_for_again_only_at_a_wake() {
+        let warnings = Warnings::default();
+        let _reporting = reporting_to(&warnings);
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(dir.path().join("s.jsonl"), "a\n").unwrap();
+        let root = OneAtATime::new(dir.path());
+        let mut upload = MemoryUpload::new(limits());
+        let clock = Stepped::new();
+        let mut ingestion = Ingestion::new(&mut upload, &clock);
+        ingestion.offer(vec![changed_at(&root, "s.jsonl", FileKind::Lines)]);
+        root.then(Opening::Fails(io::ErrorKind::PermissionDenied.into()));
+        ingestion.pump().unwrap();
+        answer_next(&mut ingestion).await;
+        assert_eq!(warnings.said("cannot open"), 1);
+        let path = Bytes::from("claude/s.jsonl");
+        assert!(matches!(ingestion.streams[&path].state, State::Unknown));
+        ingestion.pump().unwrap();
+        assert!(ingestion.in_flight.is_empty(), "no head is asked for again");
+        assert_eq!(ingestion.next_wake(), None);
+        ingestion.wake();
+        ingestion.settle().await.unwrap();
+        drop(ingestion);
+        assert_eq!(upload.heads, 2);
+        assert_eq!(stored(&upload), [line(0, 0, "a\n")]);
     }
 }
