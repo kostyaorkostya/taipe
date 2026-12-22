@@ -8,6 +8,8 @@ seed=1
 fuzz=$(cd "$(dirname "${BASH_SOURCE[0]}")/../fuzz" && pwd)
 cd "$fuzz"
 
+host=$(rustc --print host-tuple)
+
 corpus=$(mktemp -d)
 trap 'rm -rf "$corpus"' EXIT
 
@@ -18,5 +20,5 @@ for source in fuzz_targets/*.rs; do
 		seeds=("seeds/$target")
 	fi
 	mkdir "$corpus/$target"
-	cargo fuzz run "$target" "$corpus/$target" "${seeds[@]}" -- -runs="$runs" -seed="$seed"
+	cargo fuzz run --target "$host" "$target" "$corpus/$target" "${seeds[@]}" -- -runs="$runs" -seed="$seed"
 done
