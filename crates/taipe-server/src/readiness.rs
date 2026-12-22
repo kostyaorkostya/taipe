@@ -68,7 +68,8 @@ struct Tracked {
     /// until a reading finds its slot set, or finds that it does not run or
     /// that the starter kills it.
     waiting: bool,
-    next: Instant,
+    /// When the next look is due; none past the last instant.
+    next: Option<Instant>,
     interval: Duration,
 }
 
@@ -99,7 +100,6 @@ impl Readiness {
         processes: impl Iterator<Item = Process>,
         notify: Option<Box<dyn Notify>>,
         heartbeat_timeout: Duration,
-        now: Instant,
     ) -> Self {
         Self {
             tracked: processes
@@ -108,7 +108,7 @@ impl Readiness {
                     served: false,
                     serving: false,
                     waiting: false,
-                    next: now,
+                    next: None,
                     interval: Self::FIRST_LOOK,
                 })
                 .collect(),
@@ -127,10 +127,9 @@ impl Readiness {
         socket: Option<&OsStr>,
         processes: impl Iterator<Item = Process>,
         heartbeat_timeout: Duration,
-        now: Instant,
     ) -> Self {
         let notify = socket.map(|_| Box::new(SdNotify) as Box<dyn Notify>);
-        Self::new(processes, notify, heartbeat_timeout, now)
+        Self::new(processes, notify, heartbeat_timeout)
     }
 
     fn tracked(&mut self, process: Process) -> Option<&mut Tracked> {
@@ -144,7 +143,7 @@ impl Readiness {
         if let Some(tracked) = self.tracked(process) {
             tracked.waiting = true;
             tracked.interval = Self::FIRST_LOOK;
-            tracked.next = now + Self::FIRST_LOOK;
+            tracked.next = now.checked_add(Self::FIRST_LOOK);
         }
     }
 
@@ -179,9 +178,9 @@ impl Readiness {
             self.ceiling
         };
         for tracked in &mut self.tracked {
-            if tracked.waiting && now >= tracked.next {
+            if tracked.waiting && tracked.next.is_some_and(|next| now >= next) {
                 tracked.interval = (tracked.interval * 2).min(ceiling);
-                tracked.next = now + tracked.interval;
+                tracked.next = now.checked_add(tracked.interval);
             }
         }
         if stopping {
@@ -240,7 +239,7 @@ impl Readiness {
         self.tracked
             .iter()
             .filter(|tracked| tracked.waiting)
-            .map(|tracked| tracked.next)
+            .filter_map(|tracked| tracked.next)
             .min()
     }
 }
@@ -293,7 +292,6 @@ mod tests {
             [A, B].into_iter(),
             Some(Box::new(recorder.clone())),
             TIMEOUT,
-            AT,
         );
         (readiness, recorder)
     }
@@ -493,7 +491,7 @@ mod tests {
 
     #[test]
     fn without_a_notify_socket_there_is_no_notifier_and_looks_double_to_a_quarter_of_the_timeout() {
-        let mut readiness = Readiness::of_environment(None, [A].into_iter(), TIMEOUT, AT);
+        let mut readiness = Readiness::of_environment(None, [A].into_iter(), TIMEOUT);
         assert!(readiness.notify.is_none());
         let looks = looks(&mut readiness, AT + Duration::from_secs(1_000));
         assert_eq!(looks[..4], millis(&[100, 300, 700, 1_500]));
@@ -505,10 +503,25 @@ mod tests {
     #[test]
     fn with_a_notify_socket_looks_double_to_a_second_until_ready() {
         let socket = OsStr::new("/run/systemd/notify");
-        let mut readiness = Readiness::of_environment(Some(socket), [A].into_iter(), TIMEOUT, AT);
+        let mut readiness = Readiness::of_environment(Some(socket), [A].into_iter(), TIMEOUT);
         assert!(readiness.notify.is_some());
         let gaps = gaps(&looks(&mut readiness, AT + Duration::from_secs(10)));
         assert_eq!(gaps.iter().max(), Some(&Readiness::READY_CEILING));
+    }
+
+    #[test]
+    fn a_look_due_past_the_last_instant_is_no_look() {
+        let last = Instant::from_nanos(u64::MAX);
+        let (mut readiness, _recorder) = readiness();
+        readiness.started(A, last);
+        assert_eq!(readiness.deadline(), None);
+        readiness.started(B, AT);
+        readiness.look(
+            last,
+            &[reading(A, true, false), reading(B, true, false)],
+            false,
+        );
+        assert_eq!(readiness.deadline(), None);
     }
 
     #[test]

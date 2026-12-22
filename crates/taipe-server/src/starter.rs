@@ -428,7 +428,6 @@ impl Starter {
             env::var_os(SdNotify::SOCKET_VAR).as_deref(),
             shared.processes(),
             shared.config.starter.heartbeat_timeout,
-            clock.now(),
         );
         let groups = std::array::from_fn(|at| {
             let kind = Kind::VARIANTS[at];
