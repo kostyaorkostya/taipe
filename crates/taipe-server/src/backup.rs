@@ -1799,6 +1799,56 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_backup_server_beats_after_each_wake_of_its_wait_for_the_stop() {
+        use crate::testing::{Relay, Still, Told, take};
+        const BEATS: usize = 20;
+        let dir = TempDir::new().unwrap();
+        let listener = UnixListener::bind(dir.path().join("backup.sock")).unwrap();
+        let registry = MemoryRegistry::new();
+        let mut reader = registry.reader();
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        theirs.write_all(&hello()).unwrap();
+        theirs.shutdown(std::net::Shutdown::Write).unwrap();
+        let (mut stopper, stop) = UnixStream::pair().unwrap();
+        let (heartbeat, telling) = Relay::new();
+        let mut readers = MemoryReaders::default();
+        let worker = PollClient::<Protocol>::new(ours, None, INCARNATION, FRAME).unwrap();
+        let limits = Limits {
+            max_record: 1 << 20,
+            batching: Batching::default(),
+            timeout: LONG,
+            turn_bytes: Serving::TURN_BYTES,
+        };
+        let told = thread::scope(|scope| {
+            let watching = scope.spawn(move || {
+                let mut told = Vec::new();
+                while told.iter().filter(|&&told| told == Told::Beat).count() < BEATS {
+                    told.extend(take(&telling, 1));
+                }
+                stopper.write_all(&[0]).unwrap();
+                told
+            });
+            let role = Backup::new(&mut readers, &mut reader);
+            Serving::new(
+                role,
+                worker,
+                limits,
+                &Still,
+                Beating::new(&heartbeat, Duration::from_nanos(1)),
+            )
+            .run(&listener, stop.as_fd())
+            .unwrap();
+            watching.join().unwrap()
+        });
+        drop(theirs);
+        assert_eq!(
+            told.iter().filter(|&&told| told == Told::Serving).count(),
+            1,
+            "{told:?}"
+        );
+    }
+
     /// What [`Looks`] saw, in order.
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     enum Seen {
