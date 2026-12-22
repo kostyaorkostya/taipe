@@ -65,8 +65,7 @@ that runs a collector are in [operations.md](../operations.md).
   gives the number). It opens a stream's file each time it reads the
   stream, and closes it once the stream comes to rest or a read of it
   fails; a stream due to be read while that many are open waits until
-  one is closed. Discovery offers a file by its path and its device,
-  inode, size and change time, and keeps none open.
+  one is closed.
 - The collector sends bytes as read and does not parse them.
 
 ## Discovery
@@ -76,6 +75,9 @@ that runs a collector are in [operations.md](../operations.md).
   would miss changes: the notification queue can overflow, a new directory
   is watched before it is scanned, and watches can run out, at which point
   the collector polls.
+- Discovery offers a file by its path and its device, inode, size and
+  change time, and keeps none open. It skips what is not a regular file,
+  whether a walk finds it or a notification names it.
 - Deletions are never propagated. A file that disappears leaves its
   stream in the log as it was.
 
