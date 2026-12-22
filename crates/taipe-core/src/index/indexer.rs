@@ -34,7 +34,8 @@ pub enum Step {
 
 /// A batch [`Indexer::step`] applied: the LSN it indexed up to, its entries
 /// and their line bytes, the docs they yielded, placeholder docs of skipped
-/// entries included, and those docs' doc text bytes.
+/// entries included, those docs' doc text bytes, and the entries it parsed
+/// whose harness has no parser.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Indexed {
     pub lsn: Lsn,
@@ -42,6 +43,7 @@ pub struct Indexed {
     pub line_bytes: u64,
     pub docs: u64,
     pub doc_text_bytes: u64,
+    pub unrecognised: u64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -153,6 +155,7 @@ impl Indexer {
         let mut upto = position;
         let mut out = Yielded::default();
         let mut chains = Vec::with_capacity(entries.len());
+        let mut unrecognised = 0;
         for entry in &entries {
             let topic_chain = upto.topic_chain.link_leaf(entry.leaf().digest());
             if entry.lsn.0 != upto.lsn.0 + 1 || entry.topic_chain != topic_chain {
@@ -167,7 +170,9 @@ impl Indexer {
                 out.docs.push(skipped(entry));
             } else {
                 watch.heartbeat.beat(Some(entry.lsn));
-                self.parsers.parse(entry, &arena, &mut out);
+                if !self.parsers.parse(entry, &arena, &mut out) {
+                    unrecognised += 1;
+                }
             }
         }
         watch.heartbeat.beat(None);
@@ -180,6 +185,7 @@ impl Indexer {
             line_bytes: entries.iter().map(|entry| entry.len).sum(),
             docs: out.docs.len() as u64,
             doc_text_bytes: out.docs.iter().map(|doc| doc.text.len() as u64).sum(),
+            unrecognised,
         };
         index.apply(Batch {
             docs: out.docs,
@@ -248,6 +254,7 @@ mod tests {
             line_bytes: lines.iter().map(|line| line.len() as u64 + 1).sum(),
             docs: texts.len() as u64,
             doc_text_bytes: texts.iter().map(|text| text.len() as u64).sum(),
+            unrecognised: 0,
         })
     }
 
@@ -357,6 +364,43 @@ mod tests {
 
         assert_eq!(index.position().unwrap().lsn, Lsn(2));
         assert_eq!(texts(&index), ["one"]);
+    }
+
+    #[test]
+    fn a_batch_counts_the_entries_parsed_whose_harness_has_no_parser() {
+        let mut log = log_of(&LINES[..1]);
+        append(&mut log, "unknown", "b", &["not words", "nor these"]);
+        append(&mut log, "words", "a", &[LINES[1]]);
+        let indexer = indexer(1, 10);
+        let mut index = MemoryIndex::new();
+        indexer.recover(&log, &mut index).unwrap();
+
+        let Step::Indexed(batch) = indexer.step(&log, &mut index, Watch::NONE).unwrap() else {
+            panic!("a batch");
+        };
+        assert_eq!(batch.entries, 4);
+        assert_eq!(batch.unrecognised, 2);
+    }
+
+    #[test]
+    fn a_skipped_or_lost_entry_of_a_harness_with_no_parser_is_not_counted() {
+        let mut log = log_of(&LINES[..1]);
+        append(&mut log, "unknown", "b", &["skipped", "lost", "parsed"]);
+        let log = losing(&log, &[Lsn(3)]);
+        let indexer = indexer(1, 10);
+        let mut index = MemoryIndex::new();
+        indexer.recover(&log, &mut index).unwrap();
+        let mut skips = Skips::default();
+        skips.insert(Lsn(2));
+        let watch = Watch {
+            heartbeat: &(),
+            skips: &skips,
+        };
+
+        let Step::Indexed(batch) = indexer.step(&log, &mut index, watch).unwrap() else {
+            panic!("a batch");
+        };
+        assert_eq!(batch.unrecognised, 1);
     }
 
     #[test]

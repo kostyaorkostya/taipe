@@ -536,6 +536,7 @@ fn turn(
             metrics.add(table::INDEX_LINE_BYTES, batch.line_bytes);
             metrics.add(table::INDEX_DOCS, batch.docs);
             metrics.add(table::INDEX_DOC_TEXT_BYTES, batch.doc_text_bytes);
+            metrics.add(table::INDEX_UNRECOGNISED_ENTRIES, batch.unrecognised);
             debug!(?topic, lsn = ?batch.lsn, "indexed");
             state.indexed_to(batch.lsn);
             state.caught_up = false;

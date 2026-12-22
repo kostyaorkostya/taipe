@@ -104,6 +104,8 @@ table! {
         "Docs the indexer wrote for the entries it indexed, placeholder docs of skipped entries included.";
     pub INDEX_DOC_TEXT_BYTES: counter "taipe_index_doc_text_bytes_total" ["indexer"]
         "Doc text bytes of the docs the indexer wrote.";
+    pub INDEX_UNRECOGNISED_ENTRIES: counter "taipe_index_unrecognised_entries_total" ["indexer"]
+        "Entries the indexer indexed whose harness has no parser, which yield no docs; not a skipped or a lost entry. An entry counts each time an index folds it: again once its index is rebuilt or rewound past it.";
     pub INDEX_BATCH_DURATION: histogram(Buckets::micros(6, 26)) "taipe_index_batch_duration_seconds"
         ["indexer"]
         "From the indexer reading a batch of a topic's entries from its log to the index holding them, for each batch that indexed an entry.";

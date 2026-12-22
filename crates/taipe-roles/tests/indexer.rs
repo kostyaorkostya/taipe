@@ -295,6 +295,72 @@ fn indexing_counts_entries_and_docs_and_the_lag_reads_zero_once_caught_up() {
     assert!(behind > 0 && behind == largest, "{behind} {largest}");
 }
 
+/// Returns a log of `topic` holding one entry of each of `harnesses`, in
+/// order, on one stream.
+fn harnessed(topic: TopicId, harnesses: &[&str]) -> MemoryLog {
+    let mut log = MemoryLog::new(topic);
+    for (n, harness) in harnesses.iter().enumerate() {
+        push(&mut log, &stream(1, "a"), harness, &[format!("e{n}\n")]);
+    }
+    log
+}
+
+#[test]
+fn an_entry_of_a_harness_with_no_parser_counts_once_each_time_an_index_folds_it() {
+    let mut topics = MemoryIndexes::default();
+    topics.insert(A, harnessed(A, &["lines", "other", "lines", "other"]));
+    let metrics = MemoryMetrics::new();
+    let unrecognised = || metrics.counter(table::INDEX_UNRECOGNISED_ENTRIES);
+
+    let mut scheduler = polling(16, &Clock::new(), Duration::ZERO, &metrics);
+    assert!(settle(&mut scheduler, &mut topics, &Unwatched).is_empty());
+    assert_eq!(texts(&topics, A), ["e0", "e2"]);
+    assert_eq!(metrics.counter(table::INDEX_ENTRIES), 4);
+    assert_eq!(unrecognised(), 2);
+
+    let mut restarted = polling(16, &Clock::new(), Duration::ZERO, &metrics);
+    assert!(settle(&mut restarted, &mut topics, &Unwatched).is_empty());
+    assert_eq!(unrecognised(), 2, "a resumed index folds nothing again");
+
+    push(
+        topics.log_mut(A).unwrap(),
+        &stream(1, "a"),
+        "other",
+        &["e4\n"],
+    );
+    assert!(settle(&mut restarted, &mut topics, &Unwatched).is_empty());
+    assert_eq!(unrecognised(), 3);
+
+    *topics.log_mut(A).unwrap() = harnessed(A, &["lines", "other", "other"]);
+    let mut rewinding = polling(16, &Clock::new(), Duration::ZERO, &metrics);
+    assert!(settle(&mut rewinding, &mut topics, &Unwatched).is_empty());
+    assert_eq!(unrecognised(), 4, "rewound to LSN 2, the third entry again");
+
+    let rebuilding = Indexer::new(
+        Parsers::new(2, 1 << 20).with(Harness::from("lines"), Box::new(Lines)),
+        ReadLimit::entries(16),
+    );
+    let mut rebuilt = Scheduler::new(rebuilding, Box::new(Clock::new()), Duration::ZERO, &metrics);
+    assert!(settle(&mut rebuilt, &mut topics, &Unwatched).is_empty());
+    assert_eq!(unrecognised(), 6, "other parsers rebuild the index");
+}
+
+#[test]
+fn a_skipped_entry_of_a_harness_with_no_parser_is_not_counted() {
+    let mut topics = MemoryIndexes::default();
+    topics.insert(A, harnessed(A, &["other", "other"]));
+    let mut watchdog = Recorder::default();
+    let mut skips = Skips::default();
+    skips.insert(Lsn(1));
+    watchdog.skips.insert(A, skips);
+    let metrics = MemoryMetrics::new();
+
+    let mut scheduler = polling(16, &Clock::new(), Duration::ZERO, &metrics);
+    assert!(settle(&mut scheduler, &mut topics, &watchdog).is_empty());
+    assert_eq!(texts(&topics, A), ["[SKPPD]"]);
+    assert_eq!(metrics.counter(table::INDEX_UNRECOGNISED_ENTRIES), 1);
+}
+
 /// Returns a scheduler on the manual clock `clock` that reads the log ends
 /// at most once a `poll` and records into `metrics`.
 fn polling<'m>(

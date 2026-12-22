@@ -694,6 +694,7 @@ Byte counts say which bytes they count:
 | `taipe_index_line_bytes_total` | counter | indexer |  | Line bytes of the entries the indexer indexed. |
 | `taipe_index_docs_total` | counter | indexer |  | Docs the indexer wrote for the entries it indexed, placeholder docs of skipped entries included. |
 | `taipe_index_doc_text_bytes_total` | counter | indexer |  | Doc text bytes of the docs the indexer wrote. |
+| `taipe_index_unrecognised_entries_total` | counter | indexer |  | Entries the indexer indexed whose harness has no parser, which yield no docs; not a skipped or a lost entry. An entry counts each time an index folds it: again once its index is rebuilt or rewound past it. |
 | `taipe_index_batch_duration_seconds` | histogram, `le` 0.000064 to 67.108864 | indexer |  | From the indexer reading a batch of a topic's entries from its log to the index holding them, for each batch that indexed an entry. |
 | `taipe_index_trainings_total` | counter | indexer |  | Dictionaries the indexer trained for an index. |
 | `taipe_index_training_duration_seconds` | histogram, `le` 0.001024 to 268.435456 | indexer |  | From the indexer starting the training of an index's dictionary to its end, whether or not it trained one. |

@@ -1008,8 +1008,9 @@ impl Parsers {
     /// [`Self::MAX_TOOL_AND_CALL_BYTES`]; none for a harness without one. An
     /// entry whose doc could be longer than the line ceiling is not parsed:
     /// its parser is given only its stream path, its doc is of its two ends,
-    /// within the ceiling, and it states no link.
-    pub fn parse<'b>(&self, entry: &'b Entry, arena: &'b Bump, out: &mut Yielded<'b>) {
+    /// within the ceiling, and it states no link. Returns whether `entry`'s
+    /// harness has a parser.
+    pub fn parse<'b>(&self, entry: &'b Entry, arena: &'b Bump, out: &mut Yielded<'b>) -> bool {
         if let Some(parser) = self.harnesses.get(&entry.harness) {
             let (docs, links) = (out.docs.len(), out.links.len());
             if let Some((first, last)) = self.two_ends(&entry.kept) {
@@ -1038,6 +1039,9 @@ impl Parsers {
                 cut_session_id(&mut link.child);
                 cut_session_id(&mut link.parent);
             }
+            true
+        } else {
+            false
         }
     }
 }
