@@ -95,7 +95,7 @@ impl ProcessResources {
         Ok(())
     }
 
-    fn limits(self, process: Process, floor: u64, total: u64, tasks: u64) -> ProcessLimits {
+    fn limits(self, process: Process, floor: u64, total: u64, pids_max: u64) -> ProcessLimits {
         let shared = self
             .memory_share
             .or_else(|| process.memory_share())
@@ -118,7 +118,7 @@ impl ProcessResources {
             memory,
             memory_low: process.protects_floor().then_some(floor),
             cpu_weight: self.cpu_weight.unwrap_or(process.cpu_weight()),
-            tasks,
+            pids_max,
         }
     }
 }
@@ -187,8 +187,8 @@ impl Process {
     /// demand: compio runs there what its poll driver cannot wait on, such as
     /// closing a socket.
     pub(crate) const RUNTIME_POOL: usize = 256;
-    /// Tasks a process's limit allows past the threads it runs.
-    const TASK_HEADROOM: u64 = 4;
+    /// Threads a process's limit allows past those it runs.
+    const THREAD_HEADROOM: u64 = 4;
     const DEFAULT_CPU_WEIGHT: NonZeroU16 = NonZeroU16::new(100).unwrap();
     const INDEXER_CPU_WEIGHT: NonZeroU16 = NonZeroU16::new(50).unwrap();
 
@@ -250,10 +250,10 @@ impl Process {
             .saturating_add(margin)
     }
 
-    /// Returns the most tasks the process may run under `config`, its
-    /// `pids.max`: the threads it runs, and a margin.
+    /// Returns the most threads the process may run under `config`, its
+    /// `pids.max`: the threads it runs, and a headroom.
     #[must_use]
-    pub fn tasks(self, config: &ServerConfig) -> u64 {
+    pub fn max_threads(self, config: &ServerConfig) -> u64 {
         let threads = match self {
             Self::IngestFront | Self::QueryFront => 2 + Self::RUNTIME_POOL as u64,
             Self::Indexer => 3,
@@ -267,7 +267,7 @@ impl Process {
             | Self::Backup
             | Self::Metrics => 1,
         };
-        threads.saturating_add(Self::TASK_HEADROOM)
+        threads.saturating_add(Self::THREAD_HEADROOM)
     }
 
     fn memory_share(self) -> Option<f64> {
@@ -301,7 +301,7 @@ pub struct ProcessLimits {
     pub memory: u64,
     pub memory_low: Option<u64>,
     pub cpu_weight: NonZeroU16,
-    pub tasks: u64,
+    pub pids_max: u64,
 }
 
 impl Limits {
@@ -334,7 +334,7 @@ impl Limits {
                 process,
                 process.memory_floor(config),
                 total,
-                process.tasks(config),
+                process.max_threads(config),
             )
         });
         Ok(Self { processes })
@@ -467,13 +467,13 @@ mod tests {
     }
 
     #[test]
-    fn a_process_may_run_its_threads_and_four_tasks_more() {
-        let tasks = |extra: &str| {
+    fn a_process_may_run_its_threads_and_four_more() {
+        let pids_max = |extra: &str| {
             let config = config(extra);
             let limits = Limits::new(&config, None, 16 * GIB).unwrap();
             Process::VARIANTS
                 .iter()
-                .map(|&process| (process, limits.of(process).tasks))
+                .map(|&process| (process, limits.of(process).pids_max))
                 .collect::<Vec<_>>()
         };
         let threads = |process| match process {
@@ -482,21 +482,21 @@ mod tests {
             Process::IngestWorker | Process::Verifier => 2,
             _ => 1,
         };
-        for (process, tasks) in tasks("") {
-            assert_eq!(tasks, threads(process) + 4, "{process:?}");
+        for (process, pids_max) in pids_max("") {
+            assert_eq!(pids_max, threads(process) + 4, "{process:?}");
         }
-        let lanes = tasks("[query.worker]\nlanes = 7\n");
+        let lanes = pids_max("[query.worker]\nlanes = 7\n");
         assert!(lanes.contains(&(Process::QueryWorker, 12)), "{lanes:?}");
-        assert_eq!(tasks("").iter().map(|(_, tasks)| tasks).sum::<u64>(), 585);
+        assert_eq!(pids_max("").iter().map(|(_, max)| max).sum::<u64>(), 585);
     }
 
     #[test]
-    fn the_units_bound_the_servers_tasks_above_its_processes_limits_and_the_starter() {
+    fn the_units_tasks_max_is_above_the_processes_limits_and_the_starter() {
         let config = config("");
         let starter = 1;
         let needed = Process::VARIANTS
             .iter()
-            .map(|&process| process.tasks(&config))
+            .map(|&process| process.max_threads(&config))
             .sum::<u64>()
             + starter;
         for (unit, key) in [

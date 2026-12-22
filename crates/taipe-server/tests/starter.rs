@@ -2698,7 +2698,7 @@ fn notified_until(socket: &UnixDatagram, last: impl Fn(&str) -> bool) -> Vec<Str
 }
 
 #[test]
-fn each_process_runs_no_more_threads_than_its_task_limit() {
+fn each_process_runs_no_more_threads_than_its_limit() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("notify.sock");
     let socket = UnixDatagram::bind(&path).unwrap();
@@ -2727,9 +2727,9 @@ fn each_process_runs_no_more_threads_than_its_task_limit() {
     assert_eq!(own.count(), 1, "the starter runs one thread");
     for (process, count) in threads {
         assert!(
-            count <= process.tasks(&config),
+            count <= process.max_threads(&config),
             "{process:?} runs {count} threads, past its limit of {}",
-            process.tasks(&config)
+            process.max_threads(&config)
         );
     }
 }

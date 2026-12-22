@@ -238,7 +238,7 @@ impl Cgroups {
                 }
             }
             if pids {
-                self.set(&leaf.join(Self::PIDS_MAX), set.tasks)?;
+                self.set(&leaf.join(Self::PIDS_MAX), set.pids_max)?;
             }
         }
         Ok(())
@@ -507,7 +507,7 @@ mod tests {
         for &process in Process::VARIANTS {
             assert_eq!(
                 read(&server.join(process.name()).join("pids.max")),
-                process.tasks(&config).to_string(),
+                process.max_threads(&config).to_string(),
                 "{process:?}"
             );
         }

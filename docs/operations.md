@@ -313,9 +313,9 @@ it reads.
 
 ## Resource limits
 
-The starter caps each process's memory, so that a runaway parse kills the
-indexer alone, and each process's tasks, caps the server's memory and CPU
-as a whole, and ranks the processes for the out-of-memory killer. It runs
+The starter caps each process's memory and threads, so that a runaway
+parse kills the indexer alone, caps the server's memory and CPU as a
+whole, and ranks the processes for the out-of-memory killer. It runs
 on what the kernel and its supervisor give it and reports what they do
 not.
 
@@ -416,10 +416,10 @@ per process, named as the process is: `ingest-front`, `ingest-worker`,
   lasts, that can repeat in every pass, and the topic is then not
   verified.
 
-### Tasks
+### Threads
 
 - Each process's cgroup has a `pids.max`, which bounds its threads: the
-  threads the process runs, plus 4. That is 262 for each front, whose
+  threads the process runs, plus a headroom of 4. That is 262 for each front, whose
   runtime keeps up to 256 threads in its pool besides its two own; 7 for
   the indexer; 6 for the ingest worker and the verifier; 5 plus
   `query.worker.lanes` for the query worker; and 5 for every other

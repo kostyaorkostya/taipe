@@ -114,7 +114,7 @@ to retry.
 ## Update, 2026-12-21
 
 The starter also uses the pids controller: each process's cgroup gets a
-`pids.max` of the threads it runs and a margin, and the unit bounds the
+`pids.max` of the threads it runs and a headroom, and the unit bounds the
 whole server with `TasksMax=` (`Delegate=cpu memory pids`). `require`
 requires pids as it does cpu and memory. `RLIMIT_NPROC` was not used: it
 counts every process of the real user ID, so the whole server would
