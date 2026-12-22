@@ -62,9 +62,9 @@ that runs a collector are in [operations.md](../operations.md).
   closes it again before it waits for anything, a server's answer
   included, so the files it holds open do not grow with the number under
   its roots.
-- It reads the file that is at a stream's path when it opens it: what
-  the file discovery offered held is read only as far as that file still
-  holds it.
+- It reads the file at a stream's path as it opens it: of what the file
+  held when discovery offered it, only what that file still holds is
+  read.
 - The collector forgets a stream whose file is gone when it opens it, and
   discovery looks at the path again: it offers the file, as a first
   offer, once it finds it there.
@@ -73,7 +73,8 @@ that runs a collector are in [operations.md](../operations.md).
   ([operations.md](../operations.md#running-the-collector) gives it), and
   then tries that stream again. When it fails for any other reason but
   the file being gone, the collector warns, naming the stream, and tries
-  again when discovery offers the file again and when it next connects.
+  again at the latest when discovery offers the file again or when it
+  next connects.
 - The collector sends bytes as read and does not parse them.
 
 ## Discovery
@@ -86,6 +87,8 @@ that runs a collector are in [operations.md](../operations.md).
 - Discovery offers a file by its path and its device, inode, size and
   change time, and keeps none open. It offers nothing but regular files,
   whether a walk finds them or a notification names them.
+- When discovery cannot look at a file, for any reason but its being
+  gone, it looks at it again at the next rescan or change to it.
 - Deletions are never propagated. A file that disappears leaves its
   stream in the log as it was.
 
@@ -145,10 +148,10 @@ its head, which the server commits in the same transaction as the entries
   append carries `before` and `after` without re-reading old bytes.
 - A file rewritten in place behind the read position is caught at the
   next full verification. An inode change, a shrink, or a change time
-  that moves without growth triggers one. Discovery finds one when it
-  offers the file; the collector finds one when it opens a transcript's
-  file to read it. Each compares with the file as last offered, or as
-  last found rewritten.
+  that moves without growth triggers one. The collector finds one when
+  discovery offers the file and when it opens a transcript's file to read
+  it, each time against the file as last offered, or as last found
+  rewritten.
 - A transcript rewritten in place to a longer content, on the same device
   and inode, is taken for one that grew: the collector reads on from
   where it was, and the rewrite is caught only at the stream's next full

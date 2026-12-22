@@ -926,8 +926,7 @@ fields are refused.
   starts no request for at least 1 s. When it cannot open a stream's file
   for any other reason but its being gone, it warns `cannot open`, naming
   the stream. When discovery cannot look at a file, for any reason but its
-  being gone, it warns `cannot open`, naming the root and the path, and
-  looks at it again at the next rescan or change to it.
+  being gone, it warns `cannot open`, naming the root and the path.
 - It narrows itself as the server's processes do and reports `sandboxed`
   with how fully the kernel enforces Landlock.
 - With a Unix socket, it narrows itself to what is at the path as it
