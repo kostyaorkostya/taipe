@@ -457,14 +457,27 @@ mod tests {
         assert_eq!(recorder.taken(), []);
     }
 
+    /// The most looks a test's schedule takes, far above any test's count.
+    const LOOKS_AT_MOST: usize = 100;
+
     /// Returns how long after `AT` the schedule looks at `A`, started at
     /// `AT` and never read serving, up to `until`.
+    ///
+    /// # Panics
+    ///
+    /// Panics past [`LOOKS_AT_MOST`] looks, as a look that does not move the
+    /// next one would never reach `until`.
     fn looks(readiness: &mut Readiness, until: Instant) -> Vec<Duration> {
         readiness.started(A, AT);
         let mut looks = Vec::new();
         while let Some(next) = readiness.deadline()
             && next <= until
         {
+            assert!(
+                looks.len() < LOOKS_AT_MOST,
+                "more than {LOOKS_AT_MOST} looks before {until:?}: {:?}",
+                &looks[..10]
+            );
             looks.push(next.saturating_duration_since(AT));
             readiness.look(next, &[reading(A, true, false)], false);
         }
