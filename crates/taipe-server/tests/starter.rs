@@ -855,8 +855,12 @@ fn a_process_that_stops_beating_is_killed_and_its_group_started_again() {
 
     let kills = stall_kills(server);
     assert!(
-        kills.iter().all(|line| line["fields"]["pid"] == stopped),
-        "only the stopped key holder is killed: {kills:?}"
+        kills.iter().all(|line| line["fields"]["pid"] == stopped
+            || line["fields"]["role"]
+                .as_str()
+                .is_some_and(|role| role.starts_with("ingest-"))),
+        "no process outside the ingest group, whose front may wait on the stopped key \
+         holder's hello, is killed: {kills:?}"
     );
 }
 
