@@ -34,3 +34,16 @@ the readers.
   a compromised metrics server serves
   ([threat-model.md](../threat-model.md#compromised-metrics-server)),
   which also states what bounds such a server's hold on `status`.
+
+## Update, 2026-12-21
+
+What `status` prints of the processes is the starter's metrics and one
+metric of the indexer's own page: the indexer's record carries
+`taipe_index_unrecognised_entries_total`, so that entries of a harness
+with no parser no longer go unseen
+([operations.md](../operations.md#status)). The indexer writes that
+counter itself, so a compromised indexer can make that field read any
+value, as it can make any metric it owns say anything
+([ADR 0041](0041-metrics-are-pages-the-starter-keeps.md),
+[threat-model.md](../threat-model.md#reader-of-the-metrics-socket)).
+Every other field of a `process` record is still the starter's account.
