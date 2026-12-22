@@ -176,8 +176,7 @@ pub async fn beat_on(heartbeat: Rc<dyn ProcessHeartbeat>, every: Duration, clock
         Yielded(false).await;
         match wait {
             None => pending::<()>().await,
-            Some(wait) if !wait.is_zero() => compio::time::sleep(wait).await,
-            Some(_) => {}
+            Some(wait) => compio::time::sleep(wait).await,
         }
     }
 }
