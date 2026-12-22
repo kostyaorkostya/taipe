@@ -61,3 +61,12 @@ standard output and error. Narrowing guards a process against what a peer
 sends it, and keygen has no peer. The collector and the query CLI narrow
 themselves as above when they run
 ([operations.md](../operations.md#a-clients-credential)).
+
+## Update, 2026-12-22
+
+`taipe skill` prints the query CLI's skill for an agent and does not narrow
+itself either: it reads no configuration, makes no connection, reads
+nothing from a peer, and writes only its standard output and error or the
+new file it is given. The query CLI narrows itself as above when it runs a
+command that connects
+([operations.md](../operations.md#running-the-query-cli)).

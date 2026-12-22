@@ -213,9 +213,10 @@ Each process narrows itself with Landlock and seccomp
   poll driver.
 - The collector and the query CLI narrow themselves the same way when
   they run. [collector.md](collector.md) and [search.md](search.md) state
-  what each keeps. Their `keygen` commands do not narrow themselves: they
-  make no connection and read nothing from a peer
-  ([operations.md](../operations.md#a-clients-credential)).
+  what each keeps. Their `keygen` commands and the query CLI's `skill` do
+  not narrow themselves: they make no connection and read nothing from a
+  peer ([operations.md](../operations.md#a-clients-credential),
+  [Running the query CLI](../operations.md#running-the-query-cli)).
 
 ## Channels
 

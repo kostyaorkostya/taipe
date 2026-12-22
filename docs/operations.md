@@ -1026,8 +1026,8 @@ What the query CLI promises an agent is in
 agent how to search with the CLI, in the
 [Agent Skills](https://agentskills.io/specification) format. Its `name` is
 `taipe`, and the format wants it in a directory of that name. It reads no
-configuration and connects to nothing; a command line that gives it a
-`--config` or a `--topic` is refused. With `-o <file>` (`--output`) it
+configuration, connects to nothing and does not narrow itself; a command
+line that gives it a `--config` or a `--topic` is refused. With `-o <file>` (`--output`) it
 writes the text to a new file of mode 0666, less the umask, and refuses a
 file that exists, leaving it as it is. It exits 0 once the text is
 written, or when the reader of its standard output closed it early, 1 when
