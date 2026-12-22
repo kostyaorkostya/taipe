@@ -433,7 +433,12 @@ per process, named as the process is: `ingest-front`, `ingest-worker`,
 - The unit's `TasksMax=2048` bounds the whole server, the starter
   included: the starter's own cgroup, `supervisor`, has no limit of its
   own, and no server process can change the unit's. A `query.worker.lanes`
-  above 952 needs a higher `TasksMax=`.
+  above 952 needs a higher `TasksMax=`. When the unit's limit is met
+  rather than a process's own, the process that cannot start a thread
+  fails as above, and the kernel's line names that process's cgroup; the
+  `max` count of the unit's `pids.events` rises, and that of the
+  process's cgroup does not, unless cgroup2 is mounted with
+  `pids_localevents`.
 
 ### Descriptors
 
