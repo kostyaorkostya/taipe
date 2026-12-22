@@ -1725,9 +1725,6 @@ async fn an_acl_server_answers_from_the_control_database_as_it_changes() {
     server.join().unwrap().unwrap();
 }
 
-/// Returns how the tests' ACL servers on the control database under `data`
-/// serve `listener`, admitting a hello of an identity that holds one of
-/// `capabilities`.
 /// Runs an ACL server under `config` on `stream`, with the test keys and
 /// no heartbeat.
 fn acl_on(config: AclConfig, stream: &mut net::UnixStream) -> Result<(), taipe_ipc::Error> {
@@ -1745,6 +1742,9 @@ fn acl_on(config: AclConfig, stream: &mut net::UnixStream) -> Result<(), taipe_i
     )
 }
 
+/// Returns how the tests' ACL servers on the control database under `data`
+/// serve `listener`, admitting a hello of an identity that holds one of
+/// `capabilities`.
 fn acl_config(data: &Path, listener: auth::Listener, capabilities: Vec<Capability>) -> AclConfig {
     AclConfig {
         data: data.to_owned(),

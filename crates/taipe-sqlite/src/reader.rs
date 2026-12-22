@@ -54,12 +54,7 @@ impl SqliteReader {
         })
     }
 
-    /// Returns a number that changes whenever another connection commits to
-    /// the log.
-    ///
-    /// # Errors
-    /// Has the log's statements, and its scrubs and samples at each row,
-    /// beat `beat`.
+    /// Has the log's statements, and its scrubs at each row, beat `beat`.
     pub(crate) fn beat_with(
         &mut self,
         beat: Arc<dyn Beat + Send + Sync>,
@@ -67,6 +62,10 @@ impl SqliteReader {
         Ok(self.db.beat_with(beat)?)
     }
 
+    /// Returns a number that changes whenever another connection commits to
+    /// the log.
+    ///
+    /// # Errors
     ///
     /// Returns [`StorageError`] if the database cannot be read.
     pub fn data_version(&self) -> Result<u64, StorageError> {
