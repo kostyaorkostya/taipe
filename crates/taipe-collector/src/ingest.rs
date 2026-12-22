@@ -477,6 +477,8 @@ impl<'a> Ingestion<'a> {
     /// Takes the new connection's limits, and starts over as at the
     /// collector's start if its reply carries another start nonce than the
     /// last one: the server may then have lost commits it acknowledged.
+    /// Then queues every stale stream, so that one a failed read left is
+    /// read again on the new connection.
     fn reconnected(&mut self) {
         self.adopt(self.upload.limits());
         let start_nonce = self.upload.start_nonce();
@@ -485,6 +487,7 @@ impl<'a> Ingestion<'a> {
             self.start_nonce = start_nonce;
             self.start_over();
         }
+        self.wake();
     }
 
     /// Forgets every stream, and has discovery offer every file again.
@@ -1961,5 +1964,38 @@ mod tests {
         assert_eq!(stream.nul.until, None, "the stream was read past its hold");
         assert_eq!(stream.nul.tries, 1, "the read after the hold failed");
         assert!(stream.stale);
+    }
+
+    #[compio::test]
+    async fn a_stream_whose_read_failed_is_read_again_once_its_connection_is_replaced() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let relative = "s/tool-results/t.txt";
+        fs::create_dir_all(dir.path().join("s/tool-results")).unwrap();
+        let file = dir.path().join(relative);
+        fs::write(&file, "out").unwrap();
+        let mut upload = MemoryUpload::new(limits());
+        let clock = Stepped::new();
+        upload.last_start_at(clock.now() + Duration::from_millis(10));
+        let mut ingestion = Ingestion::new(&mut upload, &clock);
+        ingestion.offer(vec![changed(dir.path(), relative, FileKind::WriteOnce)]);
+        ingestion.pump().unwrap();
+        answer_next(&mut ingestion).await;
+        let path = Bytes::from(format!("claude/{relative}"));
+        let readable = ingestion
+            .streams
+            .get_mut(&path)
+            .unwrap()
+            .file
+            .replace(File::options().write(true).open(&file).unwrap());
+        ingestion.pump().unwrap();
+        assert!(ingestion.in_flight.is_empty());
+        assert!(ingestion.streams[&path].stale, "the read failed");
+        clock.advance(Duration::from_millis(10));
+        assert!(ingestion.is_due_for_replacement());
+        ingestion.replace_connection().await.unwrap();
+        ingestion.streams.get_mut(&path).unwrap().file = readable;
+        ingestion.settle().await.unwrap();
+        drop(ingestion);
+        assert_eq!(stored(&upload), [line(0, 0, "out")]);
     }
 }
