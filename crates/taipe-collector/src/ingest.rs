@@ -13,6 +13,7 @@ use bytes::Bytes;
 use compio::time::timeout;
 use futures_util::future::{Either, Fuse, FusedFuture, FutureExt, select};
 use local_event::Event;
+use rustix::io::Errno;
 use taipe_core::clock::Clock;
 use taipe_core::log::{self, Append, Appended, Head};
 use taipe_wire::noise::StartNonce;
@@ -32,7 +33,8 @@ pub struct Ingestion<'a> {
     streams: HashMap<Bytes, Stream>,
     turns: VecDeque<Bytes>,
     in_flight: VecDeque<Bytes>,
-    /// No request is started before it: a busy server's wait.
+    /// No request is started before it: a busy server's wait, or
+    /// [`Ingestion::OPEN_RETRY`] after an open ran out of descriptors.
     paused_until: Option<Instant>,
     nul_wait: Duration,
     stop_wait: Duration,
@@ -79,6 +81,7 @@ impl Nul {
 
 impl<'a> Ingestion<'a> {
     const STOP_WAIT: Duration = Duration::from_secs(10);
+    const OPEN_RETRY: Duration = Duration::from_secs(1);
 
     /// Ingests through `upload`, telling the time by `clock`.
     #[must_use]
@@ -308,7 +311,13 @@ impl<'a> Ingestion<'a> {
             match self.turn(&path) {
                 Ok(true) => self.in_flight.push_back(path),
                 Ok(false) => {}
-                Err(Failed::Unread(unread)) => self.unread(path, unread),
+                Err(Failed::Unread(unread)) => {
+                    let out_of_descriptors = matches!(unread, Unread::OutOfDescriptors(_));
+                    self.unread(path, unread);
+                    if out_of_descriptors {
+                        return Ok(());
+                    }
+                }
                 Err(Failed::Upload(error)) => {
                     if let Some(stream) = self.streams.get_mut(&path) {
                         stream.read_again(self.limits.line);
@@ -451,6 +460,9 @@ impl<'a> Ingestion<'a> {
             Ok(()) => self.enqueue(path),
             Err(unread) => {
                 stream.nul.until = None;
+                if matches!(unread, Unread::OutOfDescriptors(_)) {
+                    stream.state = State::Unknown;
+                }
                 self.unread(path, unread);
             }
         }
@@ -458,12 +470,18 @@ impl<'a> Ingestion<'a> {
 
     /// Acts on a stream's file not read: a stream whose file is gone is
     /// forgotten, so that discovery offers the file again as a first offer
-    /// once it is back; any other stream stays as it is, and is warned of.
+    /// once it is back; one out of descriptors pauses requests and is tried
+    /// again after the pause; any other stays as it is, and is warned of.
     fn unread(&mut self, path: Bytes, unread: Unread) {
         match unread {
             Unread::Gone => {
                 self.streams.remove(&path);
                 self.offers.forget_file(path);
+            }
+            Unread::OutOfDescriptors(error) => {
+                warn!(stream = %String::from_utf8_lossy(&path), %error, "cannot open");
+                Self::pause(&mut self.paused_until, self.clock.now() + Self::OPEN_RETRY);
+                self.enqueue(path);
             }
             Unread::Read(error) => {
                 warn!(stream = %String::from_utf8_lossy(&path), %error, "cannot read");
@@ -713,15 +731,18 @@ enum Failed {
 enum Unread {
     /// Nothing is at the path any more.
     Gone,
+    /// The process or the system has no descriptor left for it
+    /// (`EMFILE`, `ENFILE`).
+    OutOfDescriptors(io::Error),
     Read(io::Error),
 }
 
 impl Unread {
     fn opening(error: io::Error) -> Self {
-        if error.kind() == io::ErrorKind::NotFound {
-            Self::Gone
-        } else {
-            Self::Read(error)
+        match Errno::from_io_error(&error) {
+            Some(Errno::MFILE | Errno::NFILE) => Self::OutOfDescriptors(error),
+            _ if error.kind() == io::ErrorKind::NotFound => Self::Gone,
+            _ => Self::Read(error),
         }
     }
 }
@@ -764,7 +785,7 @@ mod tests {
     use super::*;
 
     use crate::memory::{Fault, MemoryUpload};
-    use crate::testing::{OneAtATime, Opening, append, claude_root};
+    use crate::testing::{OneAtATime, Opening, Warnings, append, claude_root};
     use taipe_core::clock::SystemClock;
 
     fn limits() -> Limits {
@@ -2438,5 +2459,139 @@ mod tests {
         assert!(ingestion.streams.is_empty());
         assert_eq!(*ingestion.offers.forgotten.borrow(), [stream]);
         assert_eq!(ingestion.next_wake(), None);
+    }
+
+    fn out_of_descriptors() -> Opening {
+        Opening::Fails(io::Error::from_raw_os_error(Errno::MFILE.raw_os_error()))
+    }
+
+    /// Makes `warnings` the default for this thread while the guard lives.
+    fn reporting_to(warnings: &Warnings) -> tracing::dispatcher::DefaultGuard {
+        tracing::dispatcher::set_default(&tracing::Dispatch::new(warnings.clone()))
+    }
+
+    #[compio::test]
+    async fn a_read_out_of_descriptors_is_warned_and_tried_again_once_its_pause_has_passed() {
+        let warnings = Warnings::default();
+        let _reporting = reporting_to(&warnings);
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(dir.path().join("s.jsonl"), "a\n").unwrap();
+        let root = OneAtATime::new(dir.path());
+        let mut upload = MemoryUpload::new(limits());
+        let clock = Stepped::new();
+        let mut ingestion = Ingestion::new(&mut upload, &clock);
+        ingestion.offer(vec![changed_at(&root, "s.jsonl", FileKind::Lines)]);
+        ingestion.pump().unwrap();
+        answer_next(&mut ingestion).await;
+        root.then(out_of_descriptors());
+        ingestion.pump().unwrap();
+        assert_eq!(warnings.said("cannot open"), 1);
+        assert!(ingestion.in_flight.is_empty());
+        let opens = root.opens();
+        clock.advance(Duration::from_millis(999));
+        ingestion.wake();
+        ingestion.pump().unwrap();
+        assert_eq!(root.opens(), opens, "nothing is opened inside the pause");
+        assert!(
+            ingestion.in_flight.is_empty(),
+            "nothing is sent inside the pause"
+        );
+        assert_eq!(
+            ingestion.next_wake(),
+            Some(clock.now() + Duration::from_millis(1))
+        );
+        clock.advance(Duration::from_millis(1));
+        ingestion.pump().unwrap();
+        assert_eq!(ingestion.in_flight.len(), 1, "the stream was queued again");
+        ingestion.settle().await.unwrap();
+        drop(ingestion);
+        assert_eq!(warnings.said("cannot open"), 1);
+        assert_eq!(stored(&upload), [line(0, 0, "a\n")]);
+    }
+
+    #[compio::test]
+    async fn a_head_checked_out_of_descriptors_is_asked_for_again_once_its_pause_has_passed() {
+        let warnings = Warnings::default();
+        let _reporting = reporting_to(&warnings);
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(dir.path().join("s.jsonl"), "a\n").unwrap();
+        let root = OneAtATime::new(dir.path());
+        let mut upload = MemoryUpload::new(limits());
+        let clock = Stepped::new();
+        let mut ingestion = Ingestion::new(&mut upload, &clock);
+        ingestion.offer(vec![changed_at(&root, "s.jsonl", FileKind::Lines)]);
+        root.then(out_of_descriptors());
+        ingestion.pump().unwrap();
+        answer_next(&mut ingestion).await;
+        assert_eq!(warnings.said("cannot open"), 1);
+        let path = Bytes::from("claude/s.jsonl");
+        assert!(matches!(ingestion.streams[&path].state, State::Unknown));
+        ingestion.pump().unwrap();
+        assert!(
+            ingestion.in_flight.is_empty(),
+            "nothing is sent inside the pause"
+        );
+        clock.advance(Ingestion::OPEN_RETRY);
+        ingestion.settle().await.unwrap();
+        drop(ingestion);
+        assert_eq!(upload.heads, 2);
+        assert_eq!(stored(&upload), [line(0, 0, "a\n")]);
+    }
+
+    #[compio::test]
+    async fn a_read_out_of_descriptors_again_leaves_discovery_and_a_stop_to_run() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(dir.path().join("s.jsonl"), "a\n").unwrap();
+        let root = OneAtATime::new(dir.path());
+        let mut upload = MemoryUpload::new(limits());
+        let clock = ClockReadsAtMost::new(1000);
+        let mut ingestion = Ingestion::new(&mut upload, &clock);
+        ingestion.offer(vec![changed_at(&root, "s.jsonl", FileKind::Lines)]);
+        ingestion.pump().unwrap();
+        answer_next(&mut ingestion).await;
+        for _ in 0..2000 {
+            root.then(out_of_descriptors());
+        }
+        ingestion.pump().unwrap();
+        let opens = root.opens();
+        clock.clock.advance(Ingestion::OPEN_RETRY);
+        run_until_discovery_is_asked(&mut ingestion).await;
+        assert_eq!(root.opens(), opens + 1, "tried once again, after the pause");
+        assert!(ingestion.next_wake() > Some(clock.clock.now()));
+    }
+
+    #[compio::test]
+    async fn a_pause_out_of_descriptors_that_ends_inside_a_busy_wait_leaves_a_stop_to_run() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(dir.path().join("r.jsonl"), "a\n").unwrap();
+        fs::write(dir.path().join("s.jsonl"), "b\n").unwrap();
+        let root = OneAtATime::new(dir.path());
+        let mut upload = MemoryUpload::new(limits());
+        for fault in [Fault::Busy(Duration::from_secs(5)), Fault::Pass] {
+            upload.fault(fault);
+        }
+        let clock = ClockReadsAtMost::new(1000);
+        let mut ingestion = Ingestion::new(&mut upload, &clock);
+        ingestion.offer(vec![changed_at(&root, "r.jsonl", FileKind::Lines)]);
+        ingestion.offer(vec![changed_at(&root, "s.jsonl", FileKind::Lines)]);
+        root.then(out_of_descriptors());
+        ingestion.pump().unwrap();
+        answer_next(&mut ingestion).await;
+        answer_next(&mut ingestion).await;
+        clock.clock.advance(Ingestion::OPEN_RETRY);
+        run_until_discovery_is_asked(&mut ingestion).await;
+        assert!(
+            ingestion.in_flight.is_empty(),
+            "nothing is sent inside the busy wait"
+        );
+        ingestion.upload.reconnect().await.unwrap();
+        clock.clock.advance(Duration::from_secs(4));
+        ingestion.wake();
+        ingestion.pump().unwrap();
+        assert_eq!(
+            ingestion.in_flight.len(),
+            2,
+            "both heads are asked for again"
+        );
     }
 }

@@ -57,6 +57,7 @@ pub struct OneAtATime {
 /// What an open of [`OneAtATime`] does instead of opening the file.
 #[derive(Debug)]
 pub enum Opening {
+    Fails(io::Error),
     /// Opens the file for writing only, so that reading it fails.
     WriteOnly,
 }
@@ -126,6 +127,7 @@ impl Open for OneAtATime {
         );
         self.opens.set(self.opens.get() + 1);
         match self.next.borrow_mut().pop_front() {
+            Some(Opening::Fails(error)) => Err(error),
             Some(Opening::WriteOnly) => {
                 let file = File::options().write(true).open(self.dir.join(relative))?;
                 let id = FileId::of(&file)?;
