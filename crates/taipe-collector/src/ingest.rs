@@ -520,11 +520,11 @@ impl<'a> Ingestion<'a> {
         }
     }
 
-    /// Returns when there is next something to send with nothing in flight.
-    /// It is never a time before which [`Self::pump`] can do nothing, since
-    /// running would wait zero for it without yielding: a busy wait hides
-    /// every earlier time, and a stream's NUL wait is cleared once the read
-    /// it holds back is made or abandoned.
+    /// Returns the end of a busy wait while one applies, or else the earliest
+    /// NUL wait of a stale stream. The time must never be one that has passed
+    /// while [`Self::pump`] still can do nothing, or running waits zero for it
+    /// without yielding: so a busy wait hides every earlier time, and a NUL
+    /// wait is cleared once the read it holds back is made or abandoned.
     fn next_wake(&self) -> Option<Instant> {
         let busy = self.busy_until.filter(|_| {
             self.streams
