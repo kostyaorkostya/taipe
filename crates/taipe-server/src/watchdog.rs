@@ -591,7 +591,15 @@ impl Watch {
 
     /// Returns whether `process` beats its page, and so is timed.
     fn beats(process: Process) -> bool {
-        matches!(process, Process::IngestKeyHolder | Process::QueryKeyHolder)
+        matches!(
+            process,
+            Process::IngestWorker
+                | Process::QueryWorker
+                | Process::IngestAcl
+                | Process::QueryAcl
+                | Process::IngestKeyHolder
+                | Process::QueryKeyHolder
+        )
     }
 }
 
@@ -1177,15 +1185,14 @@ mod tests {
         watch.started(silent, AT);
         watch.started(beating, AT);
         let starter = timeouts(MINUTE / 2, MINUTE);
-        let all = |_: Process| true;
+        let all = |process: Process| process == silent || process == beating;
         assert_eq!(watch.stalled(AT + MINUTE / 2, &all, &starter), []);
         beats.beat();
         let mut stalled = watch.stalled(AT + MINUTE / 2, &all, &starter);
         assert_eq!(stalled, []);
         stalled = watch.stalled(AT + MINUTE, &all, &starter);
-        stalled.retain(|&process| process != Process::Indexer);
         assert_eq!(stalled, [silent]);
-        let killing = |process: Process| process != silent && process != Process::Indexer;
+        let killing = |process: Process| process == beating;
         assert_eq!(watch.stalled(AT + MINUTE, &killing, &starter), []);
         assert_eq!(
             watch.deadline(AT + MINUTE, &killing, &starter),

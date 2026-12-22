@@ -25,6 +25,7 @@ use taipe_log::report_failure;
 use taipe_metrics::table::TABLE;
 use taipe_metrics::{BuildInfo, MetricsPage, MetricsRead, MetricsWrite, ReadOnlyPage};
 use taipe_roles::Mode;
+use taipe_roles::heartbeat::Heartbeat;
 use taipe_roles::indexer::Suspect;
 use taipe_roles::ingest::{self, backup::Backup};
 use taipe_roles::key_holder;
@@ -348,10 +349,12 @@ impl Child {
 
     fn run_ingest_worker(mut self) -> Result<(), ChildError> {
         let frame = self.config.ingest_frame();
+        let every = self.config.starter.beat_every();
         if self.mode == Mode::Restore {
             let mut backup = self.fds.take_stream(fds::BACKUP)?;
             let backup_frame = self.config.backup_frame();
             let metrics: Arc<dyn MetricsWrite + Send + Sync> = Arc::new(self.metrics);
+            let heartbeat: Arc<dyn Heartbeat + Send + Sync> = Arc::new(Beats(self.heartbeat));
             crate::ingest_restoring(
                 self.config.into_ingest_worker(),
                 &mut backup,
@@ -360,6 +363,8 @@ impl Child {
                 &SystemClock,
                 Arc::new(SystemClock),
                 &metrics,
+                &heartbeat,
+                every,
             )?;
             return Ok(());
         }
@@ -377,6 +382,7 @@ impl Child {
                 .map(|backup| (backup as &mut dyn Stream, self.config.backup_frame())),
         };
         let metrics: Arc<dyn MetricsWrite + Send + Sync> = Arc::new(self.metrics);
+        let heartbeat: Arc<dyn Heartbeat + Send + Sync> = Arc::new(Beats(self.heartbeat));
         crate::ingest(
             self.config.into_ingest_worker(),
             channels,
@@ -386,6 +392,8 @@ impl Child {
             &SystemClock,
             Arc::new(SystemClock),
             &metrics,
+            &heartbeat,
+            every,
         )?;
         Ok(())
     }

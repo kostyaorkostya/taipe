@@ -34,6 +34,7 @@ use taipe_wire::ingest::{
     Request,
 };
 
+mod counted;
 pub mod keys;
 mod reported;
 pub mod wall;
@@ -1003,6 +1004,8 @@ fn start(topics: &'static [TopicId]) -> (UnixStream, Served) {
                 MAX_FRAME,
                 &SystemClock,
                 &*METRICS,
+                &(),
+                Duration::MAX,
             )
             .map(drop)
             .map_err(|failed| failed.error);
@@ -1183,7 +1186,7 @@ fn a_deleted_topic_is_refused_while_its_log_remains() {
     writer
         .apply(Change::DeleteTopic { id: TOPIC }, Timestamp(1))
         .unwrap();
-    let synced = worker.sync();
+    let synced = worker.sync(&());
     assert_eq!(synced.removed, []);
     assert_eq!(synced.failed.len(), 1);
     assert_eq!(worker.checked().head(head(TOPIC, &stream)), Said::Denied);
@@ -1249,7 +1252,7 @@ fn a_deleted_or_archived_topic_without_a_log_is_still_asked_to_be_removed() {
         .unwrap();
     let mut registry = writer.reader();
     let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
-    let synced = worker.sync();
+    let synced = worker.sync(&());
     assert_eq!(synced.removed, []);
     assert_eq!(synced.removed_archived, []);
     drop(worker);
@@ -1269,16 +1272,16 @@ fn sync_creates_new_topics_logs_and_removes_deleted_ones_only() {
     let mut registry = writer.reader();
     let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
 
-    let synced = worker.sync();
+    let synced = worker.sync(&());
     assert_eq!(synced.created, [TOPIC]);
     assert_eq!(synced.removed, [DELETED]);
     assert_eq!(synced.orphans, [ORPHAN]);
     assert!(synced.failed.is_empty());
 
-    let again = worker.sync();
+    let again = worker.sync(&());
     assert!(again.created.is_empty() && again.removed.is_empty() && again.orphans.is_empty());
     writer.apply(create_topic(OTHER), Timestamp(2)).unwrap();
-    assert_eq!(worker.sync().created, [OTHER]);
+    assert_eq!(worker.sync(&()).created, [OTHER]);
     drop(worker);
     assert_eq!(logs.topics().unwrap(), [TOPIC, OTHER, ORPHAN]);
 }
@@ -1288,8 +1291,8 @@ fn a_failed_sync_is_tried_again_without_a_change() {
     let mut broken = Broken;
     let mut registry = registry(&[TOPIC]).reader();
     let mut worker = Worker::new(&mut broken, &mut registry, config()).unwrap();
-    assert_eq!(worker.sync().failed.len(), 1);
-    assert_eq!(worker.sync().failed.len(), 1);
+    assert_eq!(worker.sync(&()).failed.len(), 1);
+    assert_eq!(worker.sync(&()).failed.len(), 1);
 }
 
 #[test]
@@ -1300,14 +1303,18 @@ fn sync_at_waits_out_the_interval_from_the_last_sync() {
     let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
     let start = SystemClock.now();
 
-    assert!(worker.sync_at(start).is_some());
+    assert!(worker.sync_at(start, &()).is_some());
     writer.apply(create_topic(TOPIC), Timestamp(1)).unwrap();
-    assert!(worker.sync_at(start + Duration::from_millis(999)).is_none());
-    let synced = worker.sync_at(start + Duration::from_secs(1)).unwrap();
+    assert!(
+        worker
+            .sync_at(start + Duration::from_millis(999), &())
+            .is_none()
+    );
+    let synced = worker.sync_at(start + Duration::from_secs(1), &()).unwrap();
     assert_eq!(synced.created, [TOPIC]);
     assert!(
         worker
-            .sync_at(start + Duration::from_millis(1500))
+            .sync_at(start + Duration::from_millis(1500), &())
             .is_none()
     );
 }
@@ -1338,7 +1345,7 @@ fn a_worker_ticks_only_when_its_sync_is_due_while_an_unarchiving_is_in_progress(
     let later = |millis| now + Duration::from_millis(millis);
 
     assert_eq!(worker.next_tick(now), Duration::ZERO);
-    worker.tick(now);
+    worker.tick(now, &());
     assert_eq!(worker.next_tick(now), config().sync);
     assert_eq!(worker.next_tick(later(400)), Duration::from_millis(600));
     assert_eq!(worker.next_tick(later(1400)), Duration::ZERO);
@@ -1373,6 +1380,8 @@ fn a_served_worker_fails_with_its_channel() {
                 max_frame,
                 &SystemClock,
                 &*METRICS,
+                &(),
+                Duration::MAX,
             )
     };
     let hello = hello(b"backup");
@@ -1433,6 +1442,8 @@ fn a_worker_serving_the_backup_server_names_its_channel_when_it_ends_or_fails() 
                     MAX_FRAME,
                     &SystemClock,
                     &*METRICS,
+                    &(),
+                    Duration::MAX,
                 );
             done.send(ended).unwrap();
             drop(front);
@@ -1479,6 +1490,8 @@ async fn a_served_worker_syncs_while_no_request_arrives() {
                 MAX_FRAME,
                 &SystemClock,
                 &*METRICS,
+                &(),
+                Duration::MAX,
             )
             .map(drop)
             .map_err(|failed| failed.error);
@@ -1525,8 +1538,8 @@ fn a_log_stopped_for_an_archiving_that_ends_stores_again_from_its_heads() {
     )));
 
     writer.begin(archiving(TOPIC)).unwrap();
-    assert_eq!(worker.sync().stopped, [TOPIC]);
-    assert_eq!(worker.sync().stopped, []);
+    assert_eq!(worker.sync(&()).stopped, [TOPIC]);
+    assert_eq!(worker.sync(&()).stopped, []);
     let authorized_before = append(TOPIC, &s, &after(first, &["two\n"]));
     assert_eq!(
         appended(worker.checked().append(authorized_before)),
@@ -1538,7 +1551,7 @@ fn a_log_stopped_for_an_archiving_that_ends_stores_again_from_its_heads() {
     );
 
     writer.end_operation().unwrap();
-    assert_eq!(worker.sync().resumed, [TOPIC]);
+    assert_eq!(worker.sync(&()).resumed, [TOPIC]);
     committed(
         worker
             .checked()
@@ -1561,7 +1574,7 @@ fn stopped_with_an_entry(logs: &mut MemoryLogs, writer: &mut MemoryRegistry) -> 
             .append(append(TOPIC, &s, &after(log::Head::empty(0), &["one\n"]))),
     );
     writer.begin(archiving(TOPIC)).unwrap();
-    assert_eq!(worker.sync().stopped, [TOPIC]);
+    assert_eq!(worker.sync(&()).stopped, [TOPIC]);
     drop(worker);
     stopped(logs, TOPIC).unwrap().end
 }
@@ -1577,7 +1590,7 @@ fn a_stopped_log_is_removed_once_its_topic_is_archived_at_its_end() {
 
     let mut reader = writer.reader();
     let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
-    assert_eq!(worker.sync().removed_archived, [TOPIC]);
+    assert_eq!(worker.sync(&()).removed_archived, [TOPIC]);
     assert_eq!(
         worker.checked().head(head(TOPIC, &stream("a.jsonl"))),
         Said::Denied
@@ -1605,7 +1618,7 @@ fn a_topic_unarchived_since_the_worker_last_read_the_registry_is_written() {
     writer
         .apply(Change::ArchiveTopic { id: TOPIC, end }, Timestamp(1))
         .unwrap();
-    assert_eq!(worker.sync().ended_elsewhere.len(), 1);
+    assert_eq!(worker.sync(&()).ended_elsewhere.len(), 1);
     writer
         .begin(Operation::Unarchiving {
             id: OperationId([9; 16]),
@@ -1655,7 +1668,7 @@ fn an_unarchived_topic_without_a_log_is_unavailable_reported_and_given_none() {
     let writer = stranded(TOPIC);
     let mut registry = writer.reader();
     let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
-    let synced = worker.sync();
+    let synced = worker.sync(&());
     assert_eq!(synced.stranded, [TOPIC]);
     assert_eq!(synced.created, []);
     drop(worker);
@@ -1664,7 +1677,7 @@ fn an_unarchived_topic_without_a_log_is_unavailable_reported_and_given_none() {
     let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
     let s = stream("a.jsonl");
     let log = Log::start();
-    worker.tick(SystemClock.now());
+    worker.tick(SystemClock.now(), &());
     let logged = log.take();
     assert!(
         logged.contains("the unarchived topic has no log"),
@@ -1706,7 +1719,7 @@ fn a_restoring_worker_reports_no_unarchived_topic_without_a_log() {
         .unwrap()
         .restoring();
 
-    let synced = worker.sync();
+    let synced = worker.sync(&());
     assert_eq!(synced.stranded, []);
     assert_eq!(synced.created, []);
     drop(worker);
@@ -1734,7 +1747,7 @@ fn an_archived_topics_log_that_ends_elsewhere_is_kept_and_reported() {
 
     let mut reader = writer.reader();
     let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
-    let synced = worker.sync();
+    let synced = worker.sync(&());
     assert_eq!(synced.ended_elsewhere, [(TOPIC, end)]);
     assert_eq!(synced.removed_archived, []);
     drop(worker);
@@ -1748,7 +1761,7 @@ fn a_live_topic_being_archived_without_a_log_gets_one_stopped_at_its_start() {
     writer.begin(archiving(TOPIC)).unwrap();
     let mut reader = writer.reader();
     let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
-    let synced = worker.sync();
+    let synced = worker.sync(&());
     assert_eq!((synced.created, synced.stopped), (vec![TOPIC], vec![TOPIC]));
     drop(worker);
     assert_eq!(
@@ -1787,7 +1800,7 @@ fn only_the_logs_an_unarchiving_names_are_kept_staged_or_archived() {
 
     let mut reader = writer.reader();
     let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
-    let synced = worker.sync();
+    let synced = worker.sync(&());
     assert_eq!(synced.removed_staged, [OTHER]);
     assert_eq!(synced.removed_archived, []);
     assert_eq!(synced.ended_elsewhere, []);
@@ -1797,7 +1810,7 @@ fn only_the_logs_an_unarchiving_names_are_kept_staged_or_archived() {
 
     writer.end_operation().unwrap();
     let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
-    let synced = worker.sync();
+    let synced = worker.sync(&());
     assert_eq!(synced.removed_staged, [TOPIC]);
     assert_eq!(synced.ended_elsewhere.len(), 1);
 }
@@ -1861,13 +1874,13 @@ fn staged_logs_that_cannot_be_listed_or_removed_fail_the_sync_and_are_tried_agai
         let mut reader = registry(&[TOPIC]).reader();
         let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
         let failed: Vec<Option<TopicId>> = worker
-            .sync()
+            .sync(&())
             .failed
             .into_iter()
             .map(|(topic, _)| topic)
             .collect();
         assert_eq!(failed, [listable.then_some(OTHER)]);
-        assert_eq!(worker.sync().failed.len(), 1);
+        assert_eq!(worker.sync(&()).failed.len(), 1);
     }
 }
 
@@ -1942,7 +1955,7 @@ fn only_the_first_sync_opens_every_live_log_and_it_closes_each() {
     let mut reader = writer.reader();
     let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
     let sync = |worker: &mut Worker<'_>| {
-        let synced = worker.sync();
+        let synced = worker.sync(&());
         assert!(synced.failed.is_empty(), "{synced:?}");
         (synced, std::mem::take(&mut *seen.borrow_mut()))
     };
@@ -1992,7 +2005,7 @@ fn a_sync_that_fails_to_stop_or_resume_a_log_tries_again() {
     let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
     let sync = |worker: &mut Worker<'_>, failing: bool| {
         fails.set(failing);
-        let synced = worker.sync();
+        let synced = worker.sync(&());
         let failed: Vec<_> = synced.failed.iter().map(|(topic, _)| *topic).collect();
         seen.borrow_mut().0.clear();
         (synced, failed)
@@ -2321,4 +2334,59 @@ fn an_append_the_log_cannot_store_is_unavailable_and_reported_as_an_error() {
     assert_eq!(told.said, Said::Unavailable);
     assert!(logged.contains("the disk is full"), "{logged}");
     assert!(logged.contains("ERROR"), "{logged}");
+}
+
+#[test]
+fn a_sync_beats_at_each_topic_of_the_registry() {
+    const TOPICS: [TopicId; 4] = [
+        TopicId([1; 16]),
+        TopicId([2; 16]),
+        TopicId([3; 16]),
+        TopicId([4; 16]),
+    ];
+    let mut logs = MemoryLogs::default();
+    let writer = registry(&TOPICS);
+    let mut registry = writer.reader();
+    let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
+    let (heartbeat, telling) = counted::Counted::new();
+    let synced = worker.sync(&heartbeat);
+    assert!(synced.read);
+    assert!(telling.rest().len() >= TOPICS.len());
+}
+
+#[test]
+fn an_ingest_worker_serves_once_a_sync_read_the_registry_and_beats_while_it_waits() {
+    let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+    let (heartbeat, telling) = counted::Counted::new();
+    let server = thread::spawn(move || {
+        let mut logs = memory(&[]);
+        let mut registry = MemoryRegistry::new().reader();
+        let _ = Worker::new(&mut logs, &mut registry, config())
+            .unwrap()
+            .serve(
+                Channels {
+                    front: &mut theirs,
+                    backup: None,
+                },
+                &KEYS,
+                CEILING,
+                INCARNATION,
+                MAX_FRAME,
+                &SystemClock,
+                &*METRICS,
+                &heartbeat,
+                Duration::ZERO,
+            );
+    });
+    assert_eq!(
+        telling.take(3),
+        [
+            counted::Told::Serving,
+            counted::Told::Beat,
+            counted::Told::Beat
+        ]
+    );
+    drop(ours);
+    server.join().unwrap();
+    assert!(!telling.rest().contains(&counted::Told::Serving));
 }

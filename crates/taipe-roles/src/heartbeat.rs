@@ -51,9 +51,11 @@ impl<'a> Beating<'a> {
     pub fn serve(&self) {
         self.heartbeat.serving();
     }
+}
 
-    /// Beats without putting off the next tick.
-    pub fn beat(&self) {
+/// A beat from within the loop's work, which puts off no tick.
+impl Beat for Beating<'_> {
+    fn beat(&self) {
         self.heartbeat.beat();
     }
 }

@@ -258,6 +258,8 @@ fn worker_with<L: log::Logs + Send + 'static>(mut logs: L) -> (UnixStream, Serve
                 MAX_FRAME,
                 &SystemClock,
                 &MemoryMetrics::new(),
+                &(),
+                Duration::MAX,
             )
             .unwrap();
         logs

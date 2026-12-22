@@ -1701,7 +1701,7 @@ fn a_call_continuing_a_restore_section_whose_log_is_gone_is_refused() {
     registry
         .apply(Change::DeleteTopic { id: TOPIC }, Timestamp(1))
         .unwrap();
-    assert_eq!(worker.sync().removed, [TOPIC]);
+    assert_eq!(worker.sync(&()).removed, [TOPIC]);
 
     let stored = worker
         .serving_restore(&mut marker, &taipe_core::clock::SystemClock)

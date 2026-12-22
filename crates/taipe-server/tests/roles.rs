@@ -84,6 +84,11 @@ fn unread_metrics() -> Arc<dyn taipe_metrics::MetricsWrite + Send + Sync> {
     Arc::new(taipe_metrics::MemoryMetrics::new())
 }
 
+/// A heartbeat no one times.
+fn unbeaten() -> Arc<dyn taipe_roles::heartbeat::Heartbeat + Send + Sync> {
+    Arc::new(())
+}
+
 fn lines_indexer() -> Indexer {
     Indexer::new(
         Parsers::new(1, 1 << 20).with(Harness::from("lines"), Box::new(Lines)),
@@ -127,6 +132,8 @@ fn ingest_on(
         &SystemClock,
         Arc::new(SystemClock),
         &unread_metrics(),
+        &unbeaten(),
+        Duration::MAX,
     )
 }
 
@@ -540,6 +547,8 @@ fn ingest_gives_the_backup_server_its_share_of_the_worker_while_both_wait() {
             &clock,
             Arc::new(SystemClock),
             &unread_metrics(),
+            &unbeaten(),
+            Duration::MAX,
         )
     });
 
@@ -684,6 +693,8 @@ fn the_restoring_ingest_worker_waits_for_its_next_tick() {
             &clock,
             Arc::new(SystemClock),
             &unread_metrics(),
+            &unbeaten(),
+            Duration::MAX,
         )
     });
     thread::sleep(Duration::from_millis(300));
@@ -732,6 +743,8 @@ async fn the_restoring_ingest_worker_answers_the_backup_server_by_the_registry_a
                 &SystemClock,
                 Arc::new(SystemClock),
                 &unread_metrics(),
+                &unbeaten(),
+                Duration::MAX,
             )
         });
         let (backup, driver) =
@@ -848,7 +861,7 @@ async fn query_searches_and_shows_from_sqlite() {
             MAX_FRAME,
             &shared_clock(),
             &unread_metrics(),
-            std::sync::Arc::new(()),
+            unbeaten(),
             std::time::Duration::MAX,
         )
     });
@@ -1026,7 +1039,7 @@ fn a_log_removal_cut_short_is_finished_by_the_next_sync() {
     let mut reader = SqliteRegistryReader::new(data.path());
     let mut worker =
         taipe_roles::ingest::Worker::new(&mut logs, &mut reader, ingest_config()).unwrap();
-    let synced = worker.sync();
+    let synced = worker.sync(&());
     assert!(synced.failed.is_empty(), "{:?}", synced.failed);
     assert!(!staged.exists());
 }
@@ -2106,7 +2119,7 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
             MAX_FRAME,
             &shared_clock(),
             &unread_metrics(),
-            std::sync::Arc::new(()),
+            unbeaten(),
             std::time::Duration::MAX,
         )
     });
@@ -2310,7 +2323,7 @@ async fn front_beside(
                 MAX_FRAME,
                 &shared_clock(),
                 &unread_metrics(),
-                std::sync::Arc::new(()),
+                unbeaten(),
                 std::time::Duration::MAX,
             )
         });

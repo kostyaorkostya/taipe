@@ -3,6 +3,7 @@ use std::time::Duration;
 use taipe_core::clock::Instant;
 
 use serde::Deserialize;
+use taipe_core::Beat;
 use taipe_core::clock::Clock;
 use taipe_core::index::Timestamp;
 use taipe_core::log::{
@@ -25,6 +26,7 @@ use super::{
     TrainError, dispatch,
 };
 use crate::Unchecked;
+use crate::heartbeat::{Beating, Heartbeat};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -174,6 +176,8 @@ enum Stops {
 /// What a [`Worker::sync`] did to the logs.
 #[derive(Debug, Default)]
 pub struct Synced {
+    /// Whether the sync read the registry.
+    pub read: bool,
     pub created: Vec<TopicId>,
     /// Topics whose writer stopped for an archiving.
     pub stopped: Vec<TopicId>,
@@ -230,11 +234,13 @@ impl<'a> Worker<'a> {
     }
 
     /// Does what the worker does between requests, at `now`: syncs if due,
-    /// reporting what the sync did.
-    pub fn tick(&mut self, now: Instant) {
-        if let Some(synced) = self.sync_at(now) {
+    /// beating `beat` at each topic and reporting what the sync did. Returns
+    /// whether a sync read the registry.
+    pub fn tick(&mut self, now: Instant, beat: &dyn Beat) -> bool {
+        self.sync_at(now, beat).is_some_and(|synced| {
             synced.report();
-        }
+            synced.read
+        })
     }
 
     /// Returns how soon after `now` the worker's next sync is due.
@@ -278,6 +284,8 @@ impl<'a> Worker<'a> {
         max_frame: usize,
         clock: &dyn Clock,
         metrics: &dyn MetricsWrite,
+        heartbeat: &dyn Heartbeat,
+        every: Duration,
     ) -> Result<Peer, ServeError> {
         let mut server = Server::new(clock);
         let on = |peer| move |error| ServeError::new(Some(peer), error);
@@ -305,7 +313,11 @@ impl<'a> Worker<'a> {
             }
         };
         server
-            .serve(&mut self.serving(keys, line_ceiling, clock, metrics))
+            .serve(
+                &mut self
+                    .serving(keys, line_ceiling, clock, metrics)
+                    .beating(heartbeat, every),
+            )
             .map(|ended| peer(ended.channel))
             .map_err(|failed| ServeError::new(failed.channel.map(peer), *failed.error))
     }
@@ -329,6 +341,7 @@ impl<'a> Worker<'a> {
             line_ceiling,
             clock,
             metrics,
+            beating: WorkerBeat::default(),
         }
     }
 
@@ -346,6 +359,7 @@ impl<'a> Worker<'a> {
             worker: self,
             marker,
             clock,
+            beating: WorkerBeat::default(),
         }
     }
 
@@ -355,13 +369,14 @@ impl<'a> Worker<'a> {
     /// listed or not, so that a removal cut short is finished. A log is never
     /// removed for a topic the registry lacks: a missing or rolled-back
     /// registry would otherwise remove every log.
-    pub fn sync(&mut self) -> Synced {
-        self.topics.sync()
+    /// Beats `beat` at each topic.
+    pub fn sync(&mut self, beat: &dyn Beat) -> Synced {
+        self.topics.sync(beat)
     }
 
     /// Syncs as [`sync`](Self::sync) does if `config.sync` has passed since
     /// the last sync it ran, or it has run none, taking `now` as the time.
-    pub fn sync_at(&mut self, now: Instant) -> Option<Synced> {
+    pub fn sync_at(&mut self, now: Instant, beat: &dyn Beat) -> Option<Synced> {
         if self
             .synced
             .is_some_and(|synced| now.saturating_duration_since(synced) < self.every)
@@ -369,15 +384,16 @@ impl<'a> Worker<'a> {
             return None;
         }
         self.synced = Some(now);
-        Some(self.sync())
+        Some(self.sync(beat))
     }
 }
 
 impl Topics<'_> {
-    fn sync(&mut self) -> Synced {
+    fn sync(&mut self, beat: &dyn Beat) -> Synced {
         let mut synced = Synced::default();
-        if let Err(error) = self.refresh() {
-            synced.failed.push((None, error));
+        match self.refresh() {
+            Ok(()) => synced.read = true,
+            Err(error) => synced.failed.push((None, error)),
         }
         if !self.unsynced {
             return synced;
@@ -391,6 +407,7 @@ impl Topics<'_> {
         };
         let operation = self.seen.operation();
         for topic in self.seen.topics() {
+            beat.beat();
             let present = existing.binary_search(&topic.id).is_ok();
             if let Err(error) = Self::sync_topic(
                 self.logs,
@@ -403,10 +420,11 @@ impl Topics<'_> {
                 synced.failed.push((Some(topic.id), error));
             }
         }
-        self.sync_stops(&mut synced);
+        self.sync_stops(&mut synced, beat);
         match self.logs.staged_topics() {
             Ok(staged) => {
                 for topic in staged {
+                    beat.beat();
                     if Self::unarchiving(operation) == Some(topic) {
                         continue;
                     }
@@ -478,7 +496,7 @@ impl Topics<'_> {
     /// Stops the log of the topic that the operation in progress archives,
     /// and resumes the one stopped before. Until a sync has done so, it
     /// looks at every live log, closing each after.
-    fn sync_stops(&mut self, synced: &mut Synced) {
+    fn sync_stops(&mut self, synced: &mut Synced, beat: &dyn Beat) {
         let archiving = match self.seen.operation() {
             Some(Operation::Archiving { id, topic }) => Some((id, topic)),
             _ => None,
@@ -500,6 +518,7 @@ impl Topics<'_> {
             }
             Stops::Unchecked => {
                 for topic in self.seen.topics() {
+                    beat.beat();
                     if !topic.is_live() {
                         continue;
                     }
@@ -651,6 +670,22 @@ pub struct Serving<'w, 'a> {
     line_ceiling: u64,
     clock: &'w dyn Clock,
     metrics: &'w dyn MetricsWrite,
+    beating: WorkerBeat<'w>,
+}
+
+impl<'w> Serving<'w, '_> {
+    /// Beats `heartbeat` at least `every` while the worker waits, and at
+    /// each topic of a sync; it serves once a sync read the registry.
+    #[must_use]
+    pub fn beating(self, heartbeat: &'w dyn Heartbeat, every: Duration) -> Self {
+        Self {
+            beating: WorkerBeat {
+                beating: Some(Beating::new(heartbeat, every)),
+                served: false,
+            },
+            ..self
+        }
+    }
 }
 
 impl Handler<Ingest> for Serving<'_, '_> {
@@ -692,12 +727,48 @@ impl backup::Service for Serving<'_, '_> {
 
 impl Tick for Serving<'_, '_> {
     fn tick(&mut self, now: Instant) -> Result<(), taipe_ipc::Error> {
-        self.worker.tick(now);
-        Ok(())
+        self.beating.tick(self.worker, now)
     }
 
     fn next_tick(&self, now: Instant) -> Option<Duration> {
-        Some(self.worker.next_tick(now))
+        Some(self.beating.next_tick(self.worker, now))
+    }
+}
+
+/// How a serving worker beats its heartbeat, if it has one: at each tick,
+/// within a sync and while it waits, serving once a sync read the registry.
+#[derive(Default)]
+struct WorkerBeat<'w> {
+    beating: Option<Beating<'w>>,
+    served: bool,
+}
+
+impl WorkerBeat<'_> {
+    fn beat(&self) -> &dyn Beat {
+        match &self.beating {
+            Some(beating) => beating,
+            None => &(),
+        }
+    }
+
+    fn tick(&mut self, worker: &mut Worker<'_>, now: Instant) -> Result<(), taipe_ipc::Error> {
+        let read = worker.tick(now, self.beat());
+        let Some(beating) = &mut self.beating else {
+            return Ok(());
+        };
+        if read && !self.served {
+            self.served = true;
+            beating.serve();
+        }
+        beating.tick(now)
+    }
+
+    fn next_tick(&self, worker: &Worker<'_>, now: Instant) -> Duration {
+        let synced = worker.next_tick(now);
+        self.beating
+            .as_ref()
+            .and_then(|beating| beating.next_tick(now))
+            .map_or(synced, |beat| beat.min(synced))
     }
 }
 
@@ -707,6 +778,22 @@ pub struct Restoring<'w, 'a> {
     worker: &'w mut Worker<'a>,
     marker: &'w mut dyn RestoreMarker,
     clock: &'w dyn Clock,
+    beating: WorkerBeat<'w>,
+}
+
+impl<'w> Restoring<'w, '_> {
+    /// Beats `heartbeat` as [`Serving::beating`] does, and at each topic a
+    /// restore's end checkpoints.
+    #[must_use]
+    pub fn beating(self, heartbeat: &'w dyn Heartbeat, every: Duration) -> Self {
+        Self {
+            beating: WorkerBeat {
+                beating: Some(Beating::new(heartbeat, every)),
+                served: false,
+            },
+            ..self
+        }
+    }
 }
 
 impl Handler<Backup> for Restoring<'_, '_> {
@@ -726,7 +813,8 @@ impl backup::Service for Restoring<'_, '_> {
     }
 
     fn finish(&mut self, request: Finish) -> Result<(), BackupError> {
-        self.worker.finish_restore(request, self.marker)
+        self.worker
+            .finish_restore(request, self.marker, self.beating.beat())
     }
 
     fn train(&mut self, request: Train) -> Result<Option<Trained>, TrainError> {
@@ -736,12 +824,11 @@ impl backup::Service for Restoring<'_, '_> {
 
 impl Tick for Restoring<'_, '_> {
     fn tick(&mut self, now: Instant) -> Result<(), taipe_ipc::Error> {
-        self.worker.tick(now);
-        Ok(())
+        self.beating.tick(self.worker, now)
     }
 
     fn next_tick(&self, now: Instant) -> Option<Duration> {
-        Some(self.worker.next_tick(now))
+        Some(self.beating.next_tick(self.worker, now))
     }
 }
 
@@ -1135,6 +1222,7 @@ impl Worker<'_> {
         &mut self,
         Finish { operation }: Finish,
         marker: &mut dyn RestoreMarker,
+        beat: &dyn Beat,
     ) -> Result<(), BackupError> {
         self.topics.refresh()?;
         if self.topics.seen.operation() != Some(Operation::Restore { id: operation }) {
@@ -1159,6 +1247,7 @@ impl Worker<'_> {
             .map(|topic| topic.id)
             .collect();
         for topic in live {
+            beat.beat();
             let Some(&end) = self.restored.get(&(operation, topic)) else {
                 return Err(BackupError::Refused(format!(
                     "topic {} has no section stored to its end",

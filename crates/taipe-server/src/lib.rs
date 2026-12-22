@@ -221,6 +221,8 @@ pub fn ingest(
     clock: &dyn Clock,
     checkpoints_clock: Arc<dyn Clock + Send + Sync>,
     metrics: &Arc<dyn MetricsWrite + Send + Sync>,
+    heartbeat: &Arc<dyn Heartbeat + Send + Sync>,
+    every: Duration,
 ) -> Result<(), RunError> {
     let _span = info_span!("ingest").entered();
     let mut registry = SqliteRegistryReader::new(&config.data);
@@ -242,6 +244,8 @@ pub fn ingest(
         max_frame,
         clock,
         &**metrics,
+        &**heartbeat,
+        every,
     )?;
     info!(peer = closed.name(), "the peer closed its channel");
     Ok(())
@@ -258,6 +262,10 @@ pub fn ingest(
 ///
 /// Returns [`RunError`] if a redaction rule is refused, the checkpointer
 /// does not start, or the channel fails.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each is a part its process hands the worker"
+)]
 pub fn ingest_restoring(
     config: IngestConfig,
     backup: &mut UnixStream,
@@ -266,6 +274,8 @@ pub fn ingest_restoring(
     clock: &dyn Clock,
     checkpoints_clock: Arc<dyn Clock + Send + Sync>,
     metrics: &Arc<dyn MetricsWrite + Send + Sync>,
+    heartbeat: &Arc<dyn Heartbeat + Send + Sync>,
+    every: Duration,
 ) -> Result<(), RunError> {
     let _span = info_span!("ingest").entered();
     let mut registry = SqliteRegistryReader::new(&config.data);
@@ -289,7 +299,11 @@ pub fn ingest_restoring(
         .channel::<Backup>(backup, incarnation, Share::WHOLE, None, max_frame)
         .map_err(on_backup)?;
     server
-        .serve(&mut worker.serving_restore(&mut marker, clock))
+        .serve(
+            &mut worker
+                .serving_restore(&mut marker, clock)
+                .beating(&**heartbeat, every),
+        )
         .map_err(|failed| {
             ingest::ServeError::new(failed.channel.map(|_| ingest::Peer::Backup), *failed.error)
         })?;

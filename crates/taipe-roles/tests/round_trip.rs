@@ -411,7 +411,7 @@ fn written_after(
         backup_share: BackupShare::default(),
     };
     let mut worker = Worker::new(restored_logs, &mut reader, config).unwrap();
-    let synced = worker.sync();
+    let synced = worker.sync(&());
     assert_eq!((synced.created, synced.stranded), (vec![], vec![]));
     drop(worker);
     let log = Logs::log(restored_logs, topic).unwrap().unwrap();
