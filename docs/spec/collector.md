@@ -59,6 +59,14 @@ that runs a collector are in [operations.md](../operations.md).
   beneath its roots. A walk skips what is neither a directory nor a
   regular file. [threat-model.md](../threat-model.md) says what this
   defends.
+- However many files its roots hold, the collector holds at most a fixed
+  number of them open at once, below the default soft limit on
+  descriptors ([operations.md](../operations.md#running-the-collector)
+  gives the number). It opens a stream's file each time it reads the
+  stream, and closes it once the stream comes to rest or a read of it
+  fails; a stream due to be read while that many are open waits until
+  one is closed. Discovery offers a file by its path and its device,
+  inode, size and change time, and keeps none open.
 - The collector sends bytes as read and does not parse them.
 
 ## Discovery
@@ -126,7 +134,8 @@ its head, which the server commits in the same transaction as the entries
   append carries `before` and `after` without re-reading old bytes.
 - A file rewritten in place behind the read position is caught at the
   next full verification. An inode change, a shrink, or a change time
-  that moves without growth triggers one.
+  that moves without growth triggers one, whether discovery offers it or
+  the collector finds it as it opens the file.
 - A transcript rewritten in place to a longer content, on the same device
   and inode, is taken for one that grew: the collector reads on from
   where it was, and the rewrite is caught only at the stream's next full

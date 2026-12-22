@@ -915,6 +915,19 @@ fields are refused.
 - The collector follows no symlinks and opens regular files only, so the
   roots' symlinks need not be hidden from it. It never propagates a
   deletion: the server keeps what it was sent.
+- It holds at most 512 of its roots' files open at once; the others wait
+  their turn. Beside them it holds one descriptor for each root, its
+  inotify instance, its signals, its connection, the journal's socket
+  when it reports there and its runtime's, and while it walks a root, two
+  for each directory on the way down, at most 66. With fewer than 400
+  roots it so stays within the default soft limit of 1024 descriptors
+  (`DefaultLimitNOFILE=` in systemd-system.conf(5)), however many files
+  its roots hold.
+- When opening a file fails for want of descriptors (`EMFILE` or
+  `ENFILE`, open(2)), it warns `cannot open`, naming the stream, and
+  tries that file again 1 s later. A file that discovery cannot open, for
+  any reason but its being gone, it warns `cannot open`, naming the root
+  and the path, and looks at it again at the next rescan or change to it.
 - It narrows itself as the server's processes do and reports `sandboxed`
   with how fully the kernel enforces Landlock.
 - With a Unix socket, it narrows itself to what is at the path as it
