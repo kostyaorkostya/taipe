@@ -733,8 +733,8 @@ enum Unread {
     /// The process or the system has no descriptor left for it
     /// (`EMFILE`, `ENFILE`).
     OutOfDescriptors(io::Error),
-    /// The path holds what cannot be opened for reading: a symlink, what is
-    /// not a regular file, or a file it may not read.
+    /// Any other error of opening, such as a symlink at the path or on the
+    /// way to it, what is not a regular file, or a file it may not read.
     Open(io::Error),
     Read(io::Error),
 }
