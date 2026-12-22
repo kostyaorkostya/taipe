@@ -491,3 +491,24 @@ fn in_restore_mode_the_metrics_server_runs_with_its_socket() {
         assert!(has(&body, line), "{line} in {body}");
     }
 }
+
+#[test]
+fn a_process_that_cannot_serve_reads_as_not_serving_beside_those_that_serve() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir_all(dir.path().join("data/control/registry/control.db")).unwrap();
+    let _server = started(dir.path(), "[starter]\ncgroups = \"off\"\n");
+    support::wait_for(
+        || {
+            tried_scrape(dir.path()).is_some_and(|body| {
+                has(
+                    &body,
+                    "taipe_starter_process_not_serving{process=\"ingest-acl\"} 1",
+                ) && has(
+                    &body,
+                    "taipe_starter_process_not_serving{process=\"indexer\"} 0",
+                )
+            })
+        },
+        "the ingest ACL server read as not serving and the indexer as serving",
+    );
+}
