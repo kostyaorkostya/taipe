@@ -62,7 +62,7 @@ sends it, and keygen has no peer. The collector and the query CLI narrow
 themselves as above when they run
 ([operations.md](../operations.md#a-clients-credential)).
 
-## Update, 2026-12-22
+## Update, 2026-12-21
 
 `taipe skill` prints the query CLI's skill for an agent and does not narrow
 itself either: it reads no configuration, makes no connection, reads
