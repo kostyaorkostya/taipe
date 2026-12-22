@@ -48,9 +48,10 @@ use crate::child::{BUILD_VAR, INCARNATION_VAR, RESTORE_VAR, SERVER_KEY_VAR, STAR
 use crate::control::Control;
 use crate::metrics::Pages;
 use crate::pressure::Pressure;
+use crate::readiness::{Readiness, Reading, SdNotify};
 use crate::resources::{Limits, ResourcesError};
 use crate::temp::TempDirs;
-use crate::watchdog::HeartbeatPages;
+use crate::watchdog::{HeartbeatPages, Page};
 use crate::{ConfigError, Process, Role, ServerConfig};
 
 const INGEST: &str = "ingest";
@@ -73,7 +74,7 @@ const STARTER_ONLY_VARS: [&str; 5] = [
     "LISTEN_FDS",
     "LISTEN_FDNAMES",
     "LISTEN_FDS_FIRST_FD",
-    "NOTIFY_SOCKET",
+    SdNotify::SOCKET_VAR,
 ];
 
 /// Where SQLite makes its temporary files, ahead of `TMPDIR`.
@@ -316,6 +317,7 @@ struct Starter {
     stop_deadline: Option<Instant>,
     /// Every process's heartbeat page, which outlives each start of it.
     watch: HeartbeatPages,
+    readiness: Readiness,
     pages: Pages,
     cgroups: Option<Cgroups>,
     pressure: Option<Pressure>,
@@ -422,6 +424,11 @@ impl Starter {
         };
         let pages = Pages::create(shared.processes())?;
         let watch = HeartbeatPages::new(shared.processes(), clock.now())?;
+        let readiness = Readiness::of_environment(
+            shared.processes(),
+            shared.config.starter.heartbeat_timeout,
+            clock.now(),
+        );
         let groups = std::array::from_fn(|at| {
             let kind = Kind::VARIANTS[at];
             let runs = shared.processes().any(|process| Kind::of(process) == kind);
@@ -434,6 +441,7 @@ impl Starter {
             stopping: false,
             stop_deadline: None,
             watch,
+            readiness,
             pages,
             cgroups,
             pressure,
@@ -721,6 +729,7 @@ impl Starter {
             .chain(heartbeat)
             .chain(self.chaos.as_ref().and_then(Chaos::deadline))
             .chain(self.lasting.iter().map(|lasting| lasting.until))
+            .chain(self.readiness.deadline())
             .min();
         let timeout = deadline
             .and_then(|deadline| Timespec::try_from(deadline.saturating_duration_since(now)).ok());
@@ -771,7 +780,23 @@ impl Starter {
         let now = self.clock.now();
         self.end_faults(|lasting| lasting.until <= now);
         self.inject_due(self.clock.now());
+        self.look(self.clock.now());
         Ok(())
+    }
+
+    /// Reads every page's serving slot for readiness.
+    fn look(&mut self, now: Instant) {
+        let groups = &self.groups;
+        let readings: Vec<Reading> = self
+            .shared
+            .processes()
+            .map(|process| Reading {
+                process,
+                running: Self::watched(groups, process).is_some(),
+                slot: self.watch.page(process).is_some_and(Page::is_serving),
+            })
+            .collect();
+        self.readiness.look(now, &readings, self.stopping);
     }
 
     /// Reports an injection and makes it. The indexer's watchdog mark comes
@@ -942,15 +967,6 @@ impl Starter {
         )
     }
 
-    /// Returns whether `process` serves: whether it runs, the starter is not
-    /// killing it, and its page says it serves.
-    #[expect(dead_code, reason = "nothing reports whether a process serves")]
-    fn serving(&self, process: Process) -> bool {
-        let groups = &self.groups;
-        self.watch
-            .serving(process, &|process| Self::watched(groups, process).is_some())
-    }
-
     /// Kills each process that runs, is not being killed and counts as hung
     /// at `now`. Its exit is then reaped as any exit.
     fn kill_stalled(&mut self, now: Instant) {
@@ -1093,10 +1109,17 @@ impl Starter {
             self.groups[g].started = now;
             let kind = self.groups[g].kind;
             self.end_faults(|lasting| Kind::of(lasting.process) == kind);
+            for process in self.shared.processes() {
+                if Kind::of(process) == kind {
+                    let slot = self.watch.page(process).is_some_and(Page::is_serving);
+                    self.readiness.saw(process, slot);
+                }
+            }
             match self.start(kind) {
                 Ok(members) => {
                     for member in &members {
                         self.watch.started(member.role, now);
+                        self.readiness.started(member.role, now);
                     }
                     self.groups[g].members = members;
                     self.groups[g].injected = false;

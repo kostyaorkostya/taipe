@@ -14,6 +14,7 @@ mod json;
 mod metrics;
 mod pressure;
 mod print;
+mod readiness;
 mod resources;
 mod role;
 mod scrapes;

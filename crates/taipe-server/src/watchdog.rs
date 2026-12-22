@@ -573,13 +573,6 @@ impl HeartbeatPages {
         })
     }
 
-    /// Returns whether `process` serves: whether `watched` holds it, as a
-    /// process that runs and that the starter is not killing, and its page
-    /// says it serves.
-    pub fn serving(&self, process: Process, watched: &dyn Fn(Process) -> bool) -> bool {
-        watched(process) && self.page(process).is_some_and(Page::is_serving)
-    }
-
     pub fn indexer(&mut self) -> &mut Supervisor {
         &mut self.indexer
     }
@@ -1273,13 +1266,12 @@ mod tests {
         let watch = watch();
         let process = Process::QueryKeyHolder;
         let beats = Beats(Page::map(watch.hand_over(process).unwrap()).unwrap());
-        let all = |_: Process| true;
-        assert!(!watch.serving(process, &all));
+        let serving = |watch: &HeartbeatPages| watch.page(process).unwrap().is_serving();
+        assert!(!serving(&watch));
         beats.serving();
-        assert!(watch.serving(process, &all));
-        assert!(!watch.serving(process, &|other| other != process));
+        assert!(serving(&watch));
         let _ = watch.hand_over(process);
-        assert!(!watch.serving(process, &all));
+        assert!(!serving(&watch));
     }
 
     #[test]

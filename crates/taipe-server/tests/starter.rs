@@ -6,7 +6,7 @@ use std::io::Write;
 use std::net::{SocketAddr, TcpListener};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixDatagram, UnixListener};
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
@@ -2678,4 +2678,75 @@ async fn a_cursor_pages_its_own_search_alone_and_not_past_a_restart() {
         assert!(SystemClock.now() < deadline, "{ok} {err}");
         thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// Returns the datagrams `socket` receives, up to and with the first that
+/// `last` holds, each within [`WITHIN`] and at most 100.
+fn notified_until(socket: &UnixDatagram, last: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut notified = Vec::new();
+    let mut buffer = [0; 4096];
+    for _ in 0..100 {
+        let read = socket.recv(&mut buffer).expect("a notice within the wait");
+        let notice = String::from_utf8(buffer[..read].to_vec()).unwrap();
+        let done = last(&notice);
+        notified.push(notice);
+        if done {
+            return notified;
+        }
+    }
+    panic!("no such notice in {notified:?}");
+}
+
+#[test]
+fn the_starter_tells_systemd_once_every_process_served_and_which_serve_after() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("notify.sock");
+    let socket = UnixDatagram::bind(&path).unwrap();
+    socket.set_read_timeout(Some(WITHIN)).unwrap();
+    let server = Server::start_notifying(dir.path(), "[starter]\ncgroups = \"off\"\n", &path);
+
+    let before = notified_until(&socket, |notice| notice.contains("READY=1"));
+    assert!(
+        before[..before.len() - 1]
+            .iter()
+            .all(|notice| notice.starts_with("STATUS=not serving: "))
+    );
+    assert_eq!(
+        before.last().unwrap(),
+        "READY=1\nSTATUS=every process serves\n"
+    );
+    let spawned: BTreeSet<String> = server
+        .reported("spawned", 1)
+        .iter()
+        .map(|line| line["fields"]["role"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(spawned.len(), 12, "{spawned:?}");
+    for role in &spawned {
+        let environment = server.environment(role);
+        assert!(
+            !environment
+                .iter()
+                .any(|var| var.starts_with("NOTIFY_SOCKET=")),
+            "{role}: {environment:?}"
+        );
+    }
+
+    signal(server.pid_of("indexer"), Signal::KILL);
+    let after = notified_until(&socket, |notice| notice == "STATUS=every process serves\n");
+    assert_eq!(after[0], "STATUS=not serving: indexer\n");
+
+    signal(server.starter.id().cast_signed(), Signal::TERM);
+    let stopping = notified_until(&socket, |notice| notice.contains("stopping"));
+    assert!(server.wait().success());
+    socket.set_nonblocking(true).unwrap();
+    let mut buffer = [0; 4096];
+    assert!(socket.recv(&mut buffer).is_err(), "a notice after stopping");
+    assert_eq!(stopping.last().unwrap(), "STATUS=stopping\n");
+    assert!(
+        after
+            .iter()
+            .chain(&stopping)
+            .all(|notice| !notice.contains("READY=1")),
+        "{after:?} {stopping:?}"
+    );
 }

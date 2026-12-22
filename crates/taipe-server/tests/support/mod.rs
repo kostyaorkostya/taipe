@@ -82,14 +82,21 @@ impl Server {
     /// `backup.sock` beside the admin socket.
     pub fn start_with_backup(data: &Path, extra: &str) -> Self {
         let listen = format!("backup = \"{}\"\n", data.join("backup.sock").display());
-        Self::launch_listening(data, "", &listen, extra, None, false)
+        Self::launch_listening(data, "", &listen, extra, None, false, None)
     }
 
     /// Starts the server as [`Self::start`] does, with a metrics server on
     /// `metrics.sock` beside the admin socket.
     pub fn start_with_metrics(data: &Path, extra: &str) -> Self {
         let listen = format!("metrics = \"{}\"\n", data.join("metrics.sock").display());
-        Self::launch_listening(data, "", &listen, extra, None, false)
+        Self::launch_listening(data, "", &listen, extra, None, false, None)
+    }
+
+    /// Starts the server as [`Self::start_with_metrics`] does, telling
+    /// systemd's notify `socket` of its readiness.
+    pub fn start_notifying(data: &Path, extra: &str, socket: &Path) -> Self {
+        let listen = format!("metrics = \"{}\"\n", data.join("metrics.sock").display());
+        Self::launch_listening(data, "", &listen, extra, None, false, Some(socket))
     }
 
     /// Starts the server as [`Self::start_with_backup`] does, in restore
@@ -102,7 +109,7 @@ impl Server {
     /// Starts the server in restore mode, listening besides the admin
     /// socket as `listening` says, in the `listen` section.
     pub fn start_restoring_listening(data: &Path, listening: &str, extra: &str) -> Self {
-        Self::launch_listening(data, "", listening, extra, None, true)
+        Self::launch_listening(data, "", listening, extra, None, true, None)
     }
 
     /// Starts the server as [`Self::start`] does, holding besides its fresh
@@ -118,7 +125,7 @@ impl Server {
     }
 
     fn launch(data: &Path, top: &str, extra: &str, activated: Option<Vec<OwnedFd>>) -> Self {
-        Self::launch_listening(data, top, "", extra, activated, false)
+        Self::launch_listening(data, top, "", extra, activated, false, None)
     }
 
     fn launch_listening(
@@ -128,6 +135,7 @@ impl Server {
         extra: &str,
         activated: Option<Vec<OwnedFd>>,
         restore: bool,
+        notify: Option<&Path>,
     ) -> Self {
         let key = data.join("server.key");
         if !key.exists() {
@@ -165,6 +173,9 @@ impl Server {
         // As on a host of two NUMA nodes, where mimalloc asks the kernel
         // which CPU each new thread runs on, sandboxed or not.
         command.env("MIMALLOC_USE_NUMA_NODES", "2");
+        if let Some(socket) = notify {
+            command.env("NOTIFY_SOCKET", socket);
+        }
         let mut starter = command
             .args(["run", "--config"])
             .arg(&config)

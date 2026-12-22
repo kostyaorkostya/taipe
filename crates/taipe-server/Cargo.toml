@@ -18,6 +18,7 @@ jiff = { workspace = true, features = ["serde"] }
 mimalloc.workspace = true
 prost.workspace = true
 rustix = { workspace = true, features = ["event", "fs", "net", "param", "process", "system", "termios", "thread", "time"] }
+sd-notify.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
