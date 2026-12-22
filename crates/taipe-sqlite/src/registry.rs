@@ -1150,4 +1150,38 @@ mod tests {
             assert!(std::path::Path::new(&file).is_file(), "{suffix} is missing");
         }
     }
+
+    /// Counts its beats.
+    #[derive(Default)]
+    struct Counting(std::sync::atomic::AtomicU64);
+
+    impl taipe_core::Beat for Counting {
+        fn beat(&self) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    impl Counting {
+        fn beats(&self) -> u64 {
+            self.0.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    #[test]
+    fn the_registry_and_its_reader_beat_from_within_their_statements() {
+        let dir = tempfile::tempdir().unwrap();
+        let writing = Arc::new(Counting::default());
+        let mut writer = SqliteRegistry::open(dir.path())
+            .unwrap()
+            .beating(writing.clone())
+            .unwrap();
+        for n in 1..=250 {
+            writer.apply(create_topic(n, &n.to_string()), AT).unwrap();
+        }
+        assert!(writing.beats() > 0);
+        let reading = Arc::new(Counting::default());
+        let mut reader = SqliteRegistryReader::new(dir.path()).beating(reading.clone());
+        assert_eq!(reader.refresh().unwrap().unwrap().topics().count(), 250);
+        assert!(reading.beats() > 0);
+    }
 }

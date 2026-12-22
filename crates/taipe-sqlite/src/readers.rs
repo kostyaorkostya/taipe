@@ -553,4 +553,30 @@ mod tests {
         let _ = log.train(0, 1 << 20);
         assert!(counting.beats() - before >= 50);
     }
+
+    #[test]
+    fn a_search_through_the_readers_beats_from_within_its_statements() {
+        let data = TempDir::new().unwrap();
+        let lines: Vec<String> = (0..300).map(|n| format!("needle {n}")).collect();
+        log_with(&data, &lines.iter().map(String::as_str).collect::<Vec<_>>());
+        index(&data);
+        let counting = std::sync::Arc::new(Counting::default());
+        let mut readers = SqliteReaders::new(data.path(), 1 << 20).beating(counting.clone());
+        let page = readers
+            .index(TOPIC)
+            .unwrap()
+            .unwrap()
+            .search(
+                &Query {
+                    terms: vec!["needle".to_owned()],
+                    ..Query::default()
+                },
+                &PlainSeal,
+                &Interrupt::NEVER,
+                &Counts::default(),
+            )
+            .unwrap();
+        assert!(!page.hits.is_empty());
+        assert!(counting.beats() > 0);
+    }
 }
