@@ -480,8 +480,6 @@ impl<'a> Ingestion<'a> {
     /// Takes the new connection's limits, and starts over as at the
     /// collector's start if its reply carries another start nonce than the
     /// last one: the server may then have lost commits it acknowledged.
-    /// Then queues every stale stream, so that one a failed read left is
-    /// read again on the new connection.
     fn reconnected(&mut self) {
         self.adopt(self.upload.limits());
         let start_nonce = self.upload.start_nonce();
@@ -1894,17 +1892,27 @@ mod tests {
         assert_eq!(tries(&ingestion), 2);
     }
 
-    /// A [`Stepped`] clock that panics past `reads` reads, so that a loop
-    /// that never yields to the runtime fails instead of spinning.
-    struct ReadAtMost {
+    /// A [`Stepped`] clock that panics once read more than `reads` times, so
+    /// that a loop that never yields to the runtime fails instead of
+    /// spinning.
+    struct ClockReadsAtMost {
         clock: Stepped,
         reads: Cell<usize>,
     }
 
-    impl Clock for ReadAtMost {
+    impl ClockReadsAtMost {
+        fn new(reads: usize) -> Self {
+            Self {
+                clock: Stepped::new(),
+                reads: Cell::new(reads),
+            }
+        }
+    }
+
+    impl Clock for ClockReadsAtMost {
         fn now(&self) -> Instant {
             let reads = self.reads.get();
-            assert!(reads > 0, "read the clock without yielding to the runtime");
+            assert!(reads > 0, "read the clock more times than the test allows");
             self.reads.set(reads - 1);
             self.clock.now()
         }
@@ -1926,28 +1934,9 @@ mod tests {
         fn forget(&mut self) {}
     }
 
-    #[compio::test]
-    async fn a_transcript_that_fails_its_read_after_a_nul_hold_leaves_discovery_and_a_stop_to_run()
-    {
-        let dir = tempfile::TempDir::new().unwrap();
-        let file = dir.path().join("s.jsonl");
-        fs::write(&file, "b\0\n").unwrap();
-        let mut upload = MemoryUpload::new(limits());
-        let clock = ReadAtMost {
-            clock: Stepped::new(),
-            reads: Cell::new(1000),
-        };
-        let mut ingestion = Ingestion::new(&mut upload, &clock);
-        ingestion.nul_wait = Duration::from_millis(10);
-        ingestion.offer(lines(dir.path(), "s.jsonl"));
-        ingestion.pump().unwrap();
-        answer_next(&mut ingestion).await;
-        ingestion.pump().unwrap();
-        let path = Bytes::from("claude/s.jsonl");
-        assert_eq!(ingestion.streams[&path].nul.tries, 1);
-        ingestion.streams.get_mut(&path).unwrap().file =
-            Some(File::options().write(true).open(&file).unwrap());
-        clock.clock.advance(Duration::from_millis(10));
+    /// Runs `ingestion` until discovery is asked for changes, which happens
+    /// only once running yields to the runtime, and then stops it.
+    async fn run_until_discovery_is_asked(ingestion: &mut Ingestion<'_>) {
         let asked = Rc::new(Cell::new(false));
         let discovered = Rc::clone(&asked);
         let stop: Waiting<'static, ()> = Box::pin(std::future::poll_fn(move |cx| {
@@ -1963,6 +1952,27 @@ mod tests {
             .await
             .unwrap();
         assert!(asked.get());
+    }
+
+    #[compio::test]
+    async fn a_line_with_a_nul_that_cannot_be_read_again_leaves_discovery_and_a_stop_to_run() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("s.jsonl");
+        fs::write(&file, "b\0\n").unwrap();
+        let mut upload = MemoryUpload::new(limits());
+        let clock = ClockReadsAtMost::new(1000);
+        let mut ingestion = Ingestion::new(&mut upload, &clock);
+        ingestion.nul_wait = Duration::from_millis(10);
+        ingestion.offer(lines(dir.path(), "s.jsonl"));
+        ingestion.pump().unwrap();
+        answer_next(&mut ingestion).await;
+        ingestion.pump().unwrap();
+        let path = Bytes::from("claude/s.jsonl");
+        assert_eq!(ingestion.streams[&path].nul.tries, 1);
+        ingestion.streams.get_mut(&path).unwrap().file =
+            Some(File::options().write(true).open(&file).unwrap());
+        clock.clock.advance(Duration::from_millis(10));
+        run_until_discovery_is_asked(&mut ingestion).await;
         let stream = &ingestion.streams[&path];
         assert_eq!(stream.nul.until, None, "the stream was read past its hold");
         assert_eq!(stream.nul.tries, 1, "the read after the hold failed");
