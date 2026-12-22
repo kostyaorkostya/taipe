@@ -23,8 +23,8 @@ use crate::role::Process;
 
 /// Slots of the page, each an `AtomicU64`: a count of beats shifted left by
 /// one, its low bit set while the last beat named a suspect, whether the
-/// process serves, which suspect, the skips, then the topic the verifier's
-/// pass is in and how many verifiers began it. The starter reads the count
+/// process serves, which suspect, the skips, then two places of the
+/// verifier's pass and which of them is current. The starter reads the count
 /// and the bit in one load, so that it times the beat it counted.
 const BEATS: usize = 0;
 const SERVING: usize = 1;
@@ -41,9 +41,15 @@ const TRAINING: u64 = 1;
 const CLEARED: u64 = 2;
 /// Skips the page holds; past them the oldest is left out.
 pub const MAX_SKIPS: usize = 64;
-const PLACE: usize = SKIPS + MAX_SKIPS * SLOT;
-const TRIES: usize = PLACE + KIND;
-const LEN: usize = TRIES + 1;
+/// Slots of one place of the verifier's pass: its topic, then how many
+/// verifiers began it, 0 when no pass is under way.
+const PLACE: usize = KIND + 1;
+const PLACES: usize = SKIPS + MAX_SKIPS * SLOT;
+/// Which of the two places is current. A place is written into the other
+/// one, then made current by this one store, so that a verifier killed while
+/// it writes leaves the current place whole.
+const CURRENT: usize = PLACES + 2 * PLACE;
+const LEN: usize = CURRENT + 1;
 
 /// One skip slot of the page.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -112,17 +118,34 @@ impl Page {
     /// Returns the topic the verifier's pass is in, and how many verifiers
     /// began it, if a pass is under way.
     fn place(&self) -> Option<(TopicId, u64)> {
-        let tries = self.0[TRIES].load(Ordering::Relaxed);
-        (tries != 0).then(|| (self.load_topic(PLACE), tries))
+        let at = Self::place_at(self.current());
+        let tries = self.0[at + KIND].load(Ordering::Relaxed);
+        (tries != 0).then(|| (self.load_topic(at), tries))
     }
 
     fn set_place(&self, place: Option<(TopicId, u64)>) {
         let (topic, tries) = place.unwrap_or((TopicId([0; 16]), 0));
+        let next = 1 - self.current();
+        let at = Self::place_at(next);
+        self.store_topic(at, topic);
+        self.0[at + KIND].store(tries, Ordering::Relaxed);
+        self.0[CURRENT].store(next as u64, Ordering::Release);
+    }
+
+    /// Returns which place is current, 0 or 1, whatever the slot holds.
+    fn current(&self) -> usize {
+        usize::from(self.0[CURRENT].load(Ordering::Acquire) & 1 == 1)
+    }
+
+    fn place_at(which: usize) -> usize {
+        PLACES + which * PLACE
+    }
+
+    fn store_topic(&self, at: usize, topic: TopicId) {
         let (halves, _) = topic.0.as_chunks::<8>();
-        for (slot, half) in self.0[PLACE..TRIES].iter().zip(halves) {
+        for (slot, half) in self.0[at..at + KIND].iter().zip(halves) {
             slot.store(u64::from_le_bytes(*half), Ordering::Relaxed);
         }
-        self.0[TRIES].store(tries, Ordering::Relaxed);
     }
 
     fn load_topic(&self, at: usize) -> TopicId {
@@ -196,10 +219,7 @@ impl Page {
     }
 
     fn store(&self, at: usize, (topic, suspect): (TopicId, Suspect)) {
-        let (halves, _) = topic.0.as_chunks::<8>();
-        for (slot, half) in self.0[at..at + KIND].iter().zip(halves) {
-            slot.store(u64::from_le_bytes(*half), Ordering::Relaxed);
-        }
+        self.store_topic(at, topic);
         let (kind, value) = match suspect {
             Suspect::Entry(lsn) => (ENTRY, lsn.0),
             Suspect::Training { trained } => (TRAINING, trained),
@@ -210,13 +230,8 @@ impl Page {
 
     /// Returns the topic, kind and value of the slot at `at`.
     fn load(&self, at: usize) -> (TopicId, u64, u64) {
-        let mut topic = TopicId([0; 16]);
-        let (halves, _) = topic.0.as_chunks_mut::<8>();
-        for (half, slot) in halves.iter_mut().zip(&self.0[at..at + KIND]) {
-            *half = slot.load(Ordering::Relaxed).to_le_bytes();
-        }
         (
-            topic,
+            self.load_topic(at),
             self.0[at + KIND].load(Ordering::Relaxed),
             self.0[at + VALUE].load(Ordering::Relaxed),
         )
@@ -1278,5 +1293,20 @@ mod tests {
         assert_eq!(Place::place(&next), Some((B, 2)));
         next.end();
         assert_eq!(Place::place(&verifier), None);
+    }
+
+    #[test]
+    fn a_place_half_written_leaves_the_current_one_whole_until_it_is_committed() {
+        let fd = Page::create().unwrap();
+        let page = Page::map(&fd).unwrap();
+        page.set_place(Some((A, 1)));
+        let next = Page::place_at(1 - page.current());
+        page.store_topic(next, B);
+        page.0[next + KIND].store(2, Ordering::Relaxed);
+        assert_eq!(page.place(), Some((A, 1)));
+        page.0[CURRENT].store((1 - page.current()) as u64, Ordering::Release);
+        assert_eq!(page.place(), Some((B, 2)));
+        page.set_place(None);
+        assert_eq!(page.place(), None);
     }
 }
