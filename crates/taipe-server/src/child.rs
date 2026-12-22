@@ -298,6 +298,7 @@ impl Child {
                 crate::verifier(
                     &self.config.into_verifier(),
                     &watched,
+                    &watched,
                     crashed,
                     &|| stopped.load(Ordering::Relaxed),
                     &SystemClock,

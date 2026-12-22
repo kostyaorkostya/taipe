@@ -15,6 +15,7 @@ use taipe_core::index::Skips;
 use taipe_core::log::{Lsn, TopicId};
 use taipe_roles::heartbeat::Heartbeat;
 use taipe_roles::indexer::{Suspect, Watchdog};
+use taipe_roles::verifier::Place;
 use taipe_sys::SharedTable;
 
 use crate::config::StarterSection;
@@ -106,6 +107,31 @@ impl Page {
 
     pub fn is_serving(&self) -> bool {
         self.0[SERVING].load(Ordering::Acquire) != 0
+    }
+
+    /// Returns the topic the verifier's pass is in, and how many verifiers
+    /// began it, if a pass is under way.
+    fn place(&self) -> Option<(TopicId, u64)> {
+        let tries = self.0[TRIES].load(Ordering::Relaxed);
+        (tries != 0).then(|| (self.load_topic(PLACE), tries))
+    }
+
+    fn set_place(&self, place: Option<(TopicId, u64)>) {
+        let (topic, tries) = place.unwrap_or((TopicId([0; 16]), 0));
+        let (halves, _) = topic.0.as_chunks::<8>();
+        for (slot, half) in self.0[PLACE..TRIES].iter().zip(halves) {
+            slot.store(u64::from_le_bytes(*half), Ordering::Relaxed);
+        }
+        self.0[TRIES].store(tries, Ordering::Relaxed);
+    }
+
+    fn load_topic(&self, at: usize) -> TopicId {
+        let mut topic = TopicId([0; 16]);
+        let (halves, _) = topic.0.as_chunks_mut::<8>();
+        for (half, slot) in halves.iter_mut().zip(&self.0[at..at + KIND]) {
+            *half = slot.load(Ordering::Relaxed).to_le_bytes();
+        }
+        topic
     }
 
     /// Readies the page for the next start of its process: no beats and
@@ -259,6 +285,20 @@ pub struct Unnamed(Arc<Page>);
 impl Beat for Unnamed {
     fn beat(&self) {
         self.0.beat_count();
+    }
+}
+
+impl Place for Watched {
+    fn place(&self) -> Option<(TopicId, u64)> {
+        self.page.place()
+    }
+
+    fn begin(&self, topic: TopicId, tries: u64) {
+        self.page.set_place(Some((topic, tries)));
+    }
+
+    fn end(&self) {
+        self.page.set_place(None);
     }
 }
 
@@ -1224,5 +1264,19 @@ mod tests {
         assert!(!watch.serving(process, &|other| other != process));
         let _ = watch.hand_over(process);
         assert!(!watch.serving(process, &all));
+    }
+
+    #[test]
+    fn the_verifiers_place_outlives_a_hand_over_and_a_cleared_suspect() {
+        let timed = Timed::new(AT).unwrap();
+        let verifier = Watched::new(Page::map(timed.hand_over()).unwrap());
+        assert_eq!(Place::place(&verifier), None);
+        verifier.begin(B, 2);
+        let _ = timed.hand_over();
+        timed.page().clear();
+        let next = Watched::new(Page::map(timed.hand_over()).unwrap());
+        assert_eq!(Place::place(&next), Some((B, 2)));
+        next.end();
+        assert_eq!(Place::place(&verifier), None);
     }
 }

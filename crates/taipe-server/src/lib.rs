@@ -630,9 +630,14 @@ pub fn indexer(
     Ok(())
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each is a part its process hands the verifier"
+)]
 pub fn verifier(
     config: &VerifierConfig,
     progress: &dyn Watchdog,
+    place: &dyn verifier::Place,
     crashed: Option<(TopicId, Lsn)>,
     stop: &dyn Fn() -> bool,
     clock: &dyn Clock,
@@ -648,6 +653,7 @@ pub fn verifier(
         &mut topics,
         taipe_parsers::parsers(config.line_ceiling),
         progress,
+        place,
         crashed,
         stop,
         clock,

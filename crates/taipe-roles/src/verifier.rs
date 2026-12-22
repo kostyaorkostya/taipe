@@ -49,6 +49,16 @@ impl Config {
 
 const STOP_POLL: Duration = Duration::from_millis(250);
 
+/// Where the verifier's pass is, kept across the verifier's restarts: the
+/// topic it is in, and how many verifiers began that topic.
+pub trait Place {
+    fn place(&self) -> Option<(TopicId, u64)>;
+    /// Records that a verifier begins `topic`, the `tries`-th to.
+    fn begin(&self, topic: TopicId, tries: u64);
+    /// Records that a pass ended.
+    fn end(&self);
+}
+
 /// `crashed` names the entry a verifier before this one was parsing when it
 /// failed, which this one reports and passes over once.
 #[allow(
@@ -61,6 +71,7 @@ pub fn run(
     topics: &mut dyn Verifiable,
     parsers: Parsers,
     progress: &dyn Watchdog,
+    place: &dyn Place,
     crashed: Option<(TopicId, Lsn)>,
     stop: &dyn Fn() -> bool,
     clock: &dyn Clock,
@@ -82,7 +93,7 @@ pub fn run(
     progress.serving();
     while !stop() {
         let started = clock.now();
-        pass.over(topics, progress);
+        pass.over(topics, progress, place);
         let elapsed = || clock.now().saturating_duration_since(started);
         while !stop() && elapsed() < config.every {
             thread::sleep(
@@ -102,7 +113,10 @@ struct Pass<'a> {
 }
 
 impl Pass<'_> {
-    fn over(&mut self, topics: &mut dyn Verifiable, progress: &dyn Watchdog) {
+    /// Verifies every topic `topics` lists, in the order of their ids,
+    /// going on from the topic `place` names: a topic two verifiers began
+    /// already is passed over and reported.
+    fn over(&mut self, topics: &mut dyn Verifiable, progress: &dyn Watchdog, place: &dyn Place) {
         let listed = match topics.topics() {
             Ok(listed) => listed,
             Err(error) => {
@@ -110,9 +124,22 @@ impl Pass<'_> {
                 return;
             }
         };
+        let resumed = place.place();
         for topic in listed {
             if (self.stop)() {
                 return;
+            }
+            match resumed {
+                Some((at, _)) if topic < at => continue,
+                Some((at, tries)) if topic == at && tries >= 2 => {
+                    warn!(
+                        ?topic,
+                        "the verifier passed over a topic two verifiers began and did not finish"
+                    );
+                    continue;
+                }
+                Some((at, tries)) if topic == at => place.begin(topic, tries + 1),
+                _ => place.begin(topic, 1),
             }
             let (log, index) = match topics.open(topic) {
                 Ok(Some(opened)) => opened,
@@ -141,6 +168,7 @@ impl Pass<'_> {
             }
             Self::scrub(topic, log);
         }
+        place.end();
     }
 
     fn scrub(topic: TopicId, log: &dyn ScrubbedLog) {
@@ -827,6 +855,7 @@ mod tests {
                 &mut topics,
                 parsers(),
                 &progress,
+                &Placed::default(),
                 Some((TOPIC, Lsn(9))),
                 &stop,
                 &taipe_core::clock::SystemClock,
@@ -850,7 +879,11 @@ mod tests {
             crashed: None,
             stop: &|| true,
         };
-        stopped.over(&mut Fake::holding(&log, &index), &progress);
+        stopped.over(
+            &mut Fake::holding(&log, &index),
+            &progress,
+            &Placed::default(),
+        );
         assert_eq!(progress.parsed(), Vec::<Lsn>::new());
     }
 
@@ -859,7 +892,9 @@ mod tests {
         let log = log_of(&LINES);
         let index = built(&log, &Skips::NONE);
         let progress = Progress::default();
-        let over = |mut topics: Fake<'_>| reported(|| pass(None).over(&mut topics, &progress));
+        let over = |mut topics: Fake<'_>| {
+            reported(|| pass(None).over(&mut topics, &progress, &Placed::default()))
+        };
 
         let unlisted = Fake {
             listed: false,
@@ -1156,6 +1191,7 @@ mod tests {
             &mut topics,
             parsers(),
             &progress,
+            &Placed::default(),
             None,
             &stop,
             &Still,
@@ -1164,5 +1200,93 @@ mod tests {
         );
         assert_eq!(progress.1.get(), 1);
         assert!(beat.0.get() >= 2);
+    }
+
+    /// Where a pass is, as a page holds it, with each topic begun.
+    #[derive(Default)]
+    struct Placed {
+        place: std::cell::Cell<Option<(TopicId, u64)>>,
+        begun: RefCell<Vec<(TopicId, u64)>>,
+    }
+
+    impl Place for Placed {
+        fn place(&self) -> Option<(TopicId, u64)> {
+            self.place.get()
+        }
+
+        fn begin(&self, topic: TopicId, tries: u64) {
+            self.place.set(Some((topic, tries)));
+            self.begun.borrow_mut().push((topic, tries));
+        }
+
+        fn end(&self) {
+            self.place.set(None);
+        }
+    }
+
+    /// Topics of which none has a log.
+    struct Listed(Vec<TopicId>);
+
+    impl Verifiable for Listed {
+        fn topics(&mut self) -> Result<Vec<TopicId>, StorageError> {
+            Ok(self.0.clone())
+        }
+
+        fn open(&mut self, _: TopicId) -> Result<Option<Opened<'_>>, StorageError> {
+            Ok(None)
+        }
+    }
+
+    /// A topic, and how many verifiers began it.
+    type Begun = (TopicId, u64);
+
+    const TOPICS: [TopicId; 3] = [TopicId([1; 16]), TopicId([2; 16]), TopicId([3; 16])];
+
+    /// Runs one pass over [`TOPICS`] with its place at `place`, and returns
+    /// what it begun, where it ends, and what it reported.
+    fn resumed(
+        place: Option<(TopicId, u64)>,
+        listed: &[TopicId],
+    ) -> (Vec<Begun>, Option<Begun>, String) {
+        let placed = Placed::default();
+        placed.place.set(place);
+        let progress = Progress::default();
+        let reports = reported(|| {
+            pass(None).over(&mut Listed(listed.to_vec()), &progress, &placed);
+        });
+        let begun = placed.begun.borrow().clone();
+        (begun, placed.place.get(), reports)
+    }
+
+    #[test]
+    fn a_pass_goes_on_from_the_topic_its_place_names_and_ends_clearing_it() {
+        let [a, b, c] = TOPICS;
+        let (begun, place, reports) = resumed(Some((b, 1)), &TOPICS);
+        assert_eq!(begun, [(b, 2), (c, 1)]);
+        assert_eq!(place, None);
+        assert!(!reports.contains("passed over a topic"), "{reports}");
+        let (begun, _, _) = resumed(None, &TOPICS);
+        assert_eq!(begun, [(a, 1), (b, 1), (c, 1)]);
+    }
+
+    #[test]
+    fn a_topic_two_verifiers_began_is_passed_over_for_that_pass_and_reported() {
+        let [_, b, c] = TOPICS;
+        let (begun, place, reports) = resumed(Some((b, 2)), &TOPICS);
+        assert_eq!(begun, [(c, 1)]);
+        assert_eq!(place, None);
+        assert!(
+            reports.contains(
+                "the verifier passed over a topic two verifiers began and did not finish"
+            ),
+            "{reports}"
+        );
+    }
+
+    #[test]
+    fn a_pass_whose_topic_is_gone_goes_on_from_the_next_topic_as_any_other() {
+        let [a, b, c] = TOPICS;
+        let (begun, _, _) = resumed(Some((b, 1)), &[a, c]);
+        assert_eq!(begun, [(c, 1)]);
     }
 }
