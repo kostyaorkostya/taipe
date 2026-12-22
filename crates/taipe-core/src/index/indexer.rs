@@ -367,10 +367,9 @@ mod tests {
     }
 
     #[test]
-    fn a_batch_counts_the_entries_parsed_whose_harness_has_no_parser() {
+    fn a_batch_counts_the_entries_indexed_whose_harness_has_no_parser() {
         let mut log = log_of(&LINES[..1]);
         append(&mut log, "unknown", "b", &["not words", "nor these"]);
-        append(&mut log, "words", "a", &[LINES[1]]);
         let indexer = indexer(1, 10);
         let mut index = MemoryIndex::new();
         indexer.recover(&log, &mut index).unwrap();
@@ -378,20 +377,20 @@ mod tests {
         let Step::Indexed(batch) = indexer.step(&log, &mut index, Watch::NONE).unwrap() else {
             panic!("a batch");
         };
-        assert_eq!(batch.entries, 4);
+        assert_eq!(batch.entries, 3);
         assert_eq!(batch.unrecognised, 2);
     }
 
     #[test]
     fn a_skipped_or_lost_entry_of_a_harness_with_no_parser_is_not_counted() {
-        let mut log = log_of(&LINES[..1]);
+        let mut log = log_of(&LINES[..2]);
         append(&mut log, "unknown", "b", &["skipped", "lost", "parsed"]);
-        let log = losing(&log, &[Lsn(3)]);
+        let log = losing(&log, &[Lsn(4)]);
         let indexer = indexer(1, 10);
         let mut index = MemoryIndex::new();
         indexer.recover(&log, &mut index).unwrap();
         let mut skips = Skips::default();
-        skips.insert(Lsn(2));
+        skips.insert(Lsn(3));
         let watch = Watch {
             heartbeat: &(),
             skips: &skips,
