@@ -876,8 +876,11 @@ The starter watches every process it runs through a heartbeat page
   scrubs and each dictionary it checks, the ingest worker at each entry it
   reads for a training's sample and at each topic it syncs with the
   registry or finishes restoring. Each SQLite statement it runs on its
-  work's thread also beats at intervals within the statement, through
-  SQLite's progress callback. Between two of its beats there is then one
+  work's thread, on a connection already open, also beats at intervals
+  within the statement, through SQLite's progress callback; a statement
+  shorter than one interval may not beat, and what a connection runs as it
+  opens, a recovery of its WAL included, does not. Between two of its
+  beats there is then one
   step no beat divides, such as one entry's decoding, hashing and parsing,
   one training of a dictionary, or one operation of SQLite's program that
   runs long in itself, such as a sort, a checkpoint or a full-text match.
@@ -900,13 +903,14 @@ The starter watches every process it runs through a heartbeat page
   the failure of the request that opens it, or, for a log the ingest
   worker opens as it syncs with the registry, that topic's.
 - The starter takes a process to serve while it runs, the starter is not
-  killing it, and its serving slot is set. It reports nothing from it.
+  killing it, and its serving slot is set. It reports nothing from it, and
+  reads no serving slot for anything else.
 - The starter reads each page's count when it wakes, for any reason, and
   kills with `SIGKILL` a process whose count has not moved for longer than
   its timeout: `starter.heartbeat_timeout`, and for the indexer the
   timeout its last beat chooses ([The watchdog](#the-watchdog)). It times
-  from the start of the process and from each wake at which it saw the
-  count move, by `CLOCK_MONOTONIC`, so a suspend of the system does not
+  from an instant it takes just before it starts the process's group, and
+  from each wake at which it saw the count move, by `CLOCK_MONOTONIC`, so a suspend of the system does not
   count. It wakes at the earliest deadline among the processes it runs,
   so at most `starter.heartbeat_timeout` after its last wake, and so
   kills a process between its timeout and its timeout plus
@@ -914,8 +918,8 @@ The starter watches every process it runs through a heartbeat page
   the indexer, between one and two `starter.heartbeat_timeout`. It times
   the pages while the server stops too. It reports each such kill, and
   the process's exit is then handled as any exit ([Restarts](#restarts)).
-- The starter reads the count and the serving slot of every page, and the
-  rest only of the indexer's page; on the verifier's it only clears the
+- The starter reads the count of every page, its serving slot only as
+  above, and the rest only of the indexer's page; on the verifier's it only clears the
   entry named. Each read of a slot is one atomic load. The one value it
   takes as a length, the indexer's count of skips, it takes as at most
   64, and it takes no value as an index or a time. A page's deadline
