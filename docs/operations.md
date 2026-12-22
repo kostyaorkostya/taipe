@@ -436,10 +436,10 @@ per process, named as the process is: `ingest-front`, `ingest-worker`,
   [threat-model.md](threat-model.md#accepted-costs). A `query.worker.lanes`
   above 952 needs a higher `TasksMax=`. When the unit's limit is met
   rather than a process's own, the process that cannot start a thread
-  fails as above, and the kernel's line names that process's cgroup; the
-  `max` count of the unit's `pids.events` rises, and that of the
-  process's cgroup does not, unless cgroup2 is mounted with
-  `pids_localevents`.
+  fails as above, and the kernel's line names that process's cgroup,
+  whichever limit was met. To tell which, compare the unit's
+  `pids.current` with its `pids.max`; from Linux 6.1, the unit's
+  `pids.peak` equals its `pids.max` once the unit's limit was met.
 
 ### Descriptors
 
