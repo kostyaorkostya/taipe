@@ -11,7 +11,7 @@ use taipe_core::Beat as _;
 use taipe_core::clock::{Clock, Instant};
 use taipe_metrics::table::TABLE;
 use taipe_metrics::{BuildInfo, MetricsRead, Scrape};
-use taipe_roles::heartbeat::{Beating, Heartbeat};
+use taipe_roles::heartbeat::{Beating, ProcessHeartbeat};
 use tracing::info_span;
 
 /// What a scrape is answered with: every page the metrics server maps, each
@@ -62,7 +62,7 @@ pub fn serve_metrics(
     served: &Served<'_>,
     stop: impl AsFd,
     clock: &dyn Clock,
-    heartbeat: &dyn Heartbeat,
+    heartbeat: &dyn ProcessHeartbeat,
     every: Duration,
 ) -> io::Result<()> {
     let _span = info_span!("metrics").entered();

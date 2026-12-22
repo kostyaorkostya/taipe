@@ -26,7 +26,7 @@ use super::{
     TrainError, dispatch,
 };
 use crate::Unchecked;
-use crate::heartbeat::{Beating, Heartbeat};
+use crate::heartbeat::{Beating, ProcessHeartbeat};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -284,7 +284,7 @@ impl<'a> Worker<'a> {
         max_frame: usize,
         clock: &dyn Clock,
         metrics: &dyn MetricsWrite,
-        heartbeat: &dyn Heartbeat,
+        heartbeat: &dyn ProcessHeartbeat,
         every: Duration,
     ) -> Result<Peer, ServeError> {
         let mut server = Server::new(clock);
@@ -677,7 +677,7 @@ impl<'w> Serving<'w, '_> {
     /// Beats `heartbeat` at least `every` while the worker waits, and at
     /// each topic of a sync; it serves once a sync read the registry.
     #[must_use]
-    pub fn beating(self, heartbeat: &'w dyn Heartbeat, every: Duration) -> Self {
+    pub fn beating(self, heartbeat: &'w dyn ProcessHeartbeat, every: Duration) -> Self {
         Self {
             beating: WorkerBeat {
                 beating: Some(Beating::new(heartbeat, every)),
@@ -785,7 +785,7 @@ impl<'w> Restoring<'w, '_> {
     /// Beats `heartbeat` as [`Serving::beating`] does, and at each topic a
     /// restore's end checkpoints.
     #[must_use]
-    pub fn beating(self, heartbeat: &'w dyn Heartbeat, every: Duration) -> Self {
+    pub fn beating(self, heartbeat: &'w dyn ProcessHeartbeat, every: Duration) -> Self {
         Self {
             beating: WorkerBeat {
                 beating: Some(Beating::new(heartbeat, every)),

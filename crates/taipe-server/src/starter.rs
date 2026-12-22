@@ -50,7 +50,7 @@ use crate::metrics::Pages;
 use crate::pressure::Pressure;
 use crate::resources::{Limits, ResourcesError};
 use crate::temp::TempDirs;
-use crate::watchdog::Watch;
+use crate::watchdog::HeartbeatPages;
 use crate::{ConfigError, Process, Role, ServerConfig};
 
 const INGEST: &str = "ingest";
@@ -315,7 +315,7 @@ struct Starter {
     /// until they are.
     stop_deadline: Option<Instant>,
     /// Every process's heartbeat page, which outlives each start of it.
-    watch: Watch,
+    watch: HeartbeatPages,
     pages: Pages,
     cgroups: Option<Cgroups>,
     pressure: Option<Pressure>,
@@ -421,7 +421,7 @@ impl Starter {
             mode,
         };
         let pages = Pages::create(shared.processes())?;
-        let watch = Watch::new(shared.processes(), clock.now())?;
+        let watch = HeartbeatPages::new(shared.processes(), clock.now())?;
         let groups = std::array::from_fn(|at| {
             let kind = Kind::VARIANTS[at];
             let runs = shared.processes().any(|process| Kind::of(process) == kind);

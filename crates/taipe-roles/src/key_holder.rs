@@ -15,7 +15,7 @@ use taipe_wire::noise::{Answer, Limits, ServerKeys, StartNonce};
 use taipe_wire::{Random, RandomError};
 use tracing::error;
 
-use crate::heartbeat::{Beating, Heartbeat};
+use crate::heartbeat::{Beating, ProcessHeartbeat};
 
 /// The channel between a front and its key holder.
 pub struct KeyHolder;
@@ -113,7 +113,7 @@ impl<L: Limits> Server<L> {
         incarnation: IncarnationId,
         max_frame: usize,
         clock: &dyn Clock,
-        heartbeat: &dyn Heartbeat,
+        heartbeat: &dyn ProcessHeartbeat,
         every: Duration,
     ) -> Result<(), taipe_ipc::Error> {
         serve_ticking::<KeyHolder>(

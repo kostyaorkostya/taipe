@@ -17,7 +17,7 @@ use taipe_core::clock::Clock;
 use taipe_core::log::Trained;
 use taipe_ipc::{Pending, PollClient};
 use taipe_roles::backup::{Answer, Backup, Batching, Channel, Connection, InFlight, Next};
-use taipe_roles::heartbeat::{Beating, Heartbeat};
+use taipe_roles::heartbeat::{Beating, ProcessHeartbeat};
 use taipe_roles::ingest::TrainError;
 use taipe_roles::ingest::backup::{Backup as Protocol, BackupError, Request, Stored};
 use taipe_sqlite::{SqliteReaders, SqliteRegistryReader};
@@ -52,7 +52,7 @@ pub fn backup(
     batching: Batching,
     stop: impl AsFd,
     clock: &dyn Clock,
-    heartbeat: &Arc<dyn Heartbeat + Send + Sync>,
+    heartbeat: &Arc<dyn ProcessHeartbeat + Send + Sync>,
     every: Duration,
 ) -> io::Result<()> {
     let _span = info_span!("backup").entered();
@@ -1056,7 +1056,7 @@ mod tests {
                 batching,
                 stop,
                 &*serving,
-                &(Arc::new(()) as Arc<dyn Heartbeat + Send + Sync>),
+                &(Arc::new(()) as Arc<dyn ProcessHeartbeat + Send + Sync>),
                 Duration::MAX,
             )
         });
@@ -1809,7 +1809,7 @@ mod tests {
         }
     }
 
-    impl Heartbeat for Looks {
+    impl ProcessHeartbeat for Looks {
         fn serving(&self) {}
     }
 
@@ -1847,7 +1847,7 @@ mod tests {
                 Batching::default(),
                 stop,
                 &*serving,
-                &(serving.clone() as Arc<dyn Heartbeat + Send + Sync>),
+                &(serving.clone() as Arc<dyn ProcessHeartbeat + Send + Sync>),
                 Duration::MAX,
             )
         });

@@ -16,7 +16,7 @@ use taipe_core::index::Timestamp;
 use taipe_core::registry::RegistryWrite;
 use taipe_roles::Mode;
 use taipe_roles::admin::{Admin, Stamp};
-use taipe_roles::heartbeat::{Beating, Heartbeat};
+use taipe_roles::heartbeat::{Beating, ProcessHeartbeat};
 
 use taipe_core::clock::Clock;
 use taipe_sqlite::SqliteRegistry;
@@ -54,7 +54,7 @@ pub fn admin(
     mode: Mode,
     random: &dyn Random,
     clock: &dyn Clock,
-    heartbeat: &Arc<dyn Heartbeat + Send + Sync>,
+    heartbeat: &Arc<dyn ProcessHeartbeat + Send + Sync>,
     every: Duration,
 ) -> io::Result<()> {
     let _span = info_span!("admin").entered();
@@ -338,7 +338,7 @@ mod tests {
     use super::*;
 
     /// A heartbeat no one times.
-    fn unbeaten() -> Arc<dyn Heartbeat + Send + Sync> {
+    fn unbeaten() -> Arc<dyn ProcessHeartbeat + Send + Sync> {
         Arc::new(())
     }
 
@@ -643,7 +643,7 @@ mod tests {
                 Mode::Serving,
                 &taipe_wire::OsRandom,
                 &taipe_core::clock::SystemClock,
-                &(Arc::new(heartbeat) as Arc<dyn Heartbeat + Send + Sync>),
+                &(Arc::new(heartbeat) as Arc<dyn ProcessHeartbeat + Send + Sync>),
                 Duration::ZERO,
             )
         });
@@ -671,7 +671,7 @@ mod tests {
                 Mode::Serving,
                 &taipe_wire::OsRandom,
                 &taipe_core::clock::SystemClock,
-                &(Arc::new(heartbeat) as Arc<dyn Heartbeat + Send + Sync>),
+                &(Arc::new(heartbeat) as Arc<dyn ProcessHeartbeat + Send + Sync>),
                 Duration::MAX,
             )
         });

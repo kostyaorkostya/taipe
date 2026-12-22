@@ -5,7 +5,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 
 use taipe_core::Beat;
-use taipe_roles::heartbeat::Heartbeat;
+use taipe_roles::heartbeat::ProcessHeartbeat;
 
 /// What a [`Counted`] heartbeat was told.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -42,7 +42,7 @@ impl Beat for Counted {
     }
 }
 
-impl Heartbeat for Counted {
+impl ProcessHeartbeat for Counted {
     fn serving(&self) {
         self.tell(Told::Serving);
     }

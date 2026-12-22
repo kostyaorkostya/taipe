@@ -22,7 +22,7 @@ use super::{
     dispatch,
 };
 use crate::Unchecked;
-use crate::heartbeat::{Beating, Heartbeat};
+use crate::heartbeat::{Beating, ProcessHeartbeat};
 
 /// Searches and reads every topic in `readers`, one request at a time,
 /// sealing and opening cursors with `seal`, telling a search's deadline
@@ -69,7 +69,7 @@ impl<'a> Worker<'a> {
         keys: &WorkerKeys,
         incarnation: IncarnationId,
         max_frame: usize,
-        heartbeat: &dyn Heartbeat,
+        heartbeat: &dyn ProcessHeartbeat,
         every: Duration,
     ) -> Result<(), taipe_ipc::Error> {
         let clock = Arc::clone(&self.clock);

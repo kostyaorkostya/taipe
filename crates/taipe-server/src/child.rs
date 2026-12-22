@@ -26,7 +26,7 @@ use taipe_log::report_failure;
 use taipe_metrics::table::TABLE;
 use taipe_metrics::{BuildInfo, MetricsPage, MetricsRead, MetricsWrite, ReadOnlyPage};
 use taipe_roles::Mode;
-use taipe_roles::heartbeat::Heartbeat;
+use taipe_roles::heartbeat::ProcessHeartbeat;
 use taipe_roles::indexer::Suspect;
 use taipe_roles::ingest::{self, backup::Backup};
 use taipe_roles::key_holder;
@@ -322,7 +322,7 @@ impl Child {
                     self.mode,
                     &OsRandom,
                     &SystemClock,
-                    &(Arc::new(Beats(self.heartbeat)) as Arc<dyn Heartbeat + Send + Sync>),
+                    &(Arc::new(Beats(self.heartbeat)) as Arc<dyn ProcessHeartbeat + Send + Sync>),
                     self.config.starter.beat_every(),
                 )?;
                 Ok(())
@@ -370,7 +370,8 @@ impl Child {
             let mut backup = self.fds.take_stream(fds::BACKUP)?;
             let backup_frame = self.config.backup_frame();
             let metrics: Arc<dyn MetricsWrite + Send + Sync> = Arc::new(self.metrics);
-            let heartbeat: Arc<dyn Heartbeat + Send + Sync> = Arc::new(Beats(self.heartbeat));
+            let heartbeat: Arc<dyn ProcessHeartbeat + Send + Sync> =
+                Arc::new(Beats(self.heartbeat));
             crate::ingest_restoring(
                 self.config.into_ingest_worker(),
                 &mut backup,
@@ -398,7 +399,7 @@ impl Child {
                 .map(|backup| (backup as &mut dyn Stream, self.config.backup_frame())),
         };
         let metrics: Arc<dyn MetricsWrite + Send + Sync> = Arc::new(self.metrics);
-        let heartbeat: Arc<dyn Heartbeat + Send + Sync> = Arc::new(Beats(self.heartbeat));
+        let heartbeat: Arc<dyn ProcessHeartbeat + Send + Sync> = Arc::new(Beats(self.heartbeat));
         crate::ingest(
             self.config.into_ingest_worker(),
             channels,
@@ -428,7 +429,7 @@ impl Child {
             self.config.backup,
             &self.control,
             &SystemClock,
-            &(Arc::new(Beats(self.heartbeat)) as Arc<dyn Heartbeat + Send + Sync>),
+            &(Arc::new(Beats(self.heartbeat)) as Arc<dyn ProcessHeartbeat + Send + Sync>),
             self.config.starter.beat_every(),
         )?;
         Ok(())
@@ -457,7 +458,7 @@ impl Child {
             self.incarnation,
             ServerConfig::CHANNEL_FRAME,
             &SystemClock,
-            &(Arc::new(Beats(self.heartbeat)) as Arc<dyn Heartbeat + Send + Sync>),
+            &(Arc::new(Beats(self.heartbeat)) as Arc<dyn ProcessHeartbeat + Send + Sync>),
             every,
         )?;
         Ok(())
@@ -538,7 +539,7 @@ impl Child {
             let worker = self.fds.take_stream(fds::WORKER)?;
             let frame = self.config.ingest_frame();
             let metrics: Rc<dyn MetricsWrite> = Rc::new(self.metrics);
-            let heartbeat: Rc<dyn Heartbeat> = Rc::new(Beats(self.heartbeat));
+            let heartbeat: Rc<dyn ProcessHeartbeat> = Rc::new(Beats(self.heartbeat));
             runtime.block_on(async {
                 let channels = IngestFrontChannels {
                     worker: compio::net::UnixStream::from_std(worker)?,
@@ -571,7 +572,7 @@ impl Child {
                 })
                 .collect::<Result<Vec<_>, ChildError>>()?;
             let metrics: Rc<dyn MetricsWrite> = Rc::new(self.metrics);
-            let heartbeat: Rc<dyn Heartbeat> = Rc::new(Beats(self.heartbeat));
+            let heartbeat: Rc<dyn ProcessHeartbeat> = Rc::new(Beats(self.heartbeat));
             runtime.block_on(async {
                 let channels = QueryFrontChannels {
                     workers: workers

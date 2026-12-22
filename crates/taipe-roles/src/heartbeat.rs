@@ -14,18 +14,18 @@ use taipe_ipc::Tick;
 
 /// A process's heartbeat: each beat says its work goes on, and
 /// [`serving`](Self::serving) that it can do its job.
-pub trait Heartbeat: Beat + Sync {
+pub trait ProcessHeartbeat: Beat + Sync {
     fn serving(&self);
 }
 
-impl Heartbeat for () {
+impl ProcessHeartbeat for () {
     fn serving(&self) {}
 }
 
 /// The ticks of a loop that waits for work: a beat at each tick, and a tick
 /// due `every` after the last, so that the loop beats while it waits.
 pub struct Beating<'a> {
-    heartbeat: &'a dyn Heartbeat,
+    heartbeat: &'a dyn ProcessHeartbeat,
     every: Duration,
     last: Option<Instant>,
     /// Whether the first tick says the process serves.
@@ -34,7 +34,7 @@ pub struct Beating<'a> {
 
 impl<'a> Beating<'a> {
     /// Returns the ticks of a loop that says itself when it serves.
-    pub fn new(heartbeat: &'a dyn Heartbeat, every: Duration) -> Self {
+    pub fn new(heartbeat: &'a dyn ProcessHeartbeat, every: Duration) -> Self {
         Self {
             heartbeat,
             every,
@@ -44,7 +44,7 @@ impl<'a> Beating<'a> {
     }
 
     /// Returns the ticks of a loop that serves once it ticks.
-    pub fn serving(heartbeat: &'a dyn Heartbeat, every: Duration) -> Self {
+    pub fn serving(heartbeat: &'a dyn ProcessHeartbeat, every: Duration) -> Self {
         Self {
             serves: true,
             ..Self::new(heartbeat, every)
@@ -101,7 +101,7 @@ impl Tick for Beating<'_> {
 /// once every loop has beaten since the last one counted, and the process
 /// serves once every loop says it serves.
 pub struct Lanes {
-    heartbeat: Arc<dyn Heartbeat + Send + Sync>,
+    heartbeat: Arc<dyn ProcessHeartbeat + Send + Sync>,
     round: Mutex<Round>,
 }
 
@@ -120,7 +120,7 @@ pub struct Lane {
 
 impl Lanes {
     /// Returns `count` loops that beat `heartbeat` together.
-    pub fn of(heartbeat: Arc<dyn Heartbeat + Send + Sync>, count: usize) -> Vec<Lane> {
+    pub fn of(heartbeat: Arc<dyn ProcessHeartbeat + Send + Sync>, count: usize) -> Vec<Lane> {
         let lanes = Arc::new(Self {
             heartbeat,
             round: Mutex::new(Round {
@@ -152,7 +152,7 @@ impl Beat for Lane {
     }
 }
 
-impl Heartbeat for Lane {
+impl ProcessHeartbeat for Lane {
     fn serving(&self) {
         let mut round = self.lanes.round();
         if round.serving[self.at] {
@@ -169,7 +169,7 @@ impl Heartbeat for Lane {
 /// on, for ever, and says the process serves at its first beat. Each turn
 /// lets every other task ready to run go first, so that a beat shows that no
 /// task holds the thread, whatever the period.
-pub async fn beat_on(heartbeat: Rc<dyn Heartbeat>, every: Duration, clock: Rc<dyn Clock>) {
+pub async fn beat_on(heartbeat: Rc<dyn ProcessHeartbeat>, every: Duration, clock: Rc<dyn Clock>) {
     let mut beating = Beating::serving(&*heartbeat, every);
     loop {
         let wait = beating.due(clock.now());
@@ -206,7 +206,7 @@ pub(crate) mod testing {
 
     use taipe_core::Beat;
 
-    use super::Heartbeat;
+    use super::ProcessHeartbeat;
 
     /// What a [`Counted`] heartbeat was told.
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -235,7 +235,7 @@ pub(crate) mod testing {
         }
     }
 
-    impl Heartbeat for Counted {
+    impl ProcessHeartbeat for Counted {
         fn serving(&self) {
             self.tell(Told::Serving);
         }
@@ -395,7 +395,7 @@ mod tests {
         }
     }
 
-    impl Heartbeat for Bounded {
+    impl ProcessHeartbeat for Bounded {
         fn serving(&self) {
             self.heartbeat.serving();
         }

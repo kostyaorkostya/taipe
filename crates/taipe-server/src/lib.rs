@@ -42,7 +42,7 @@ use taipe_ipc::{Cancels, Client, IncarnationId, Server, Share, Stream};
 use taipe_metrics::{MetricsWrite, table};
 use taipe_redact::RuleError;
 use taipe_roles::acl::Acl;
-use taipe_roles::heartbeat::{self, Heartbeat, Lanes};
+use taipe_roles::heartbeat::{self, Lanes, ProcessHeartbeat};
 use taipe_roles::indexer::Watchdog;
 use taipe_roles::ingest::Ingest;
 use taipe_roles::ingest::backup::Backup;
@@ -224,7 +224,7 @@ pub fn ingest(
     clock: &dyn Clock,
     checkpoints_clock: Arc<dyn Clock + Send + Sync>,
     metrics: &Arc<dyn MetricsWrite + Send + Sync>,
-    heartbeat: &Arc<dyn Heartbeat + Send + Sync>,
+    heartbeat: &Arc<dyn ProcessHeartbeat + Send + Sync>,
     every: Duration,
 ) -> Result<(), RunError> {
     let _span = info_span!("ingest").entered();
@@ -277,7 +277,7 @@ pub fn ingest_restoring(
     clock: &dyn Clock,
     checkpoints_clock: Arc<dyn Clock + Send + Sync>,
     metrics: &Arc<dyn MetricsWrite + Send + Sync>,
-    heartbeat: &Arc<dyn Heartbeat + Send + Sync>,
+    heartbeat: &Arc<dyn ProcessHeartbeat + Send + Sync>,
     every: Duration,
 ) -> Result<(), RunError> {
     let _span = info_span!("ingest").entered();
@@ -354,7 +354,7 @@ pub fn query(
     max_frame: usize,
     clock: &Arc<dyn Clock + Send + Sync>,
     metrics: &Arc<dyn MetricsWrite + Send + Sync>,
-    heartbeat: Arc<dyn Heartbeat + Send + Sync>,
+    heartbeat: Arc<dyn ProcessHeartbeat + Send + Sync>,
     every: Duration,
 ) -> Result<(), taipe_ipc::Error> {
     let lanes = Lanes::of(heartbeat, channels.len());
@@ -415,7 +415,7 @@ pub fn acl(
     incarnation: IncarnationId,
     max_frame: usize,
     clock: &dyn Clock,
-    heartbeat: &Arc<dyn Heartbeat + Send + Sync>,
+    heartbeat: &Arc<dyn ProcessHeartbeat + Send + Sync>,
     every: Duration,
 ) -> Result<(), taipe_ipc::Error> {
     let _span = info_span!("acl").entered();
@@ -498,7 +498,7 @@ pub async fn ingest_front(
     random: Rc<dyn Random>,
     clock: Rc<dyn Clock>,
     metrics: Rc<dyn MetricsWrite>,
-    heartbeat: Rc<dyn Heartbeat>,
+    heartbeat: Rc<dyn ProcessHeartbeat>,
     every: Duration,
 ) -> Result<(), FrontError> {
     let (worker, worker_driver) =
@@ -556,7 +556,7 @@ pub async fn query_front(
     random: Rc<dyn Random>,
     clock: Rc<dyn Clock>,
     metrics: Rc<dyn MetricsWrite>,
-    heartbeat: Rc<dyn Heartbeat>,
+    heartbeat: Rc<dyn ProcessHeartbeat>,
     every: Duration,
 ) -> Result<(), FrontError> {
     let mut workers = Vec::new();

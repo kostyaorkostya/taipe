@@ -13,7 +13,7 @@ use taipe_core::clock::Instant;
 use taipe_core::Beat;
 use taipe_core::index::Skips;
 use taipe_core::log::{Lsn, TopicId};
-use taipe_roles::heartbeat::Heartbeat;
+use taipe_roles::heartbeat::ProcessHeartbeat;
 use taipe_roles::indexer::{Suspect, Watchdog};
 use taipe_roles::verifier::Place;
 use taipe_sys::SharedTable;
@@ -248,7 +248,7 @@ impl Beat for Beats {
     }
 }
 
-impl Heartbeat for Beats {
+impl ProcessHeartbeat for Beats {
     fn serving(&self) {
         self.0.set_serving();
     }
@@ -551,12 +551,12 @@ impl Supervisor {
 /// The starter's watch over every process's page: the indexer's
 /// [`Supervisor`], and a [`Timed`] for each other process the incarnation
 /// runs.
-pub struct Watch {
+pub struct HeartbeatPages {
     indexer: Supervisor,
     timed: Vec<(Process, Timed)>,
 }
 
-impl Watch {
+impl HeartbeatPages {
     /// Makes a page for the indexer and for each of `processes` but it.
     ///
     /// # Errors
@@ -1207,8 +1207,8 @@ mod tests {
         assert_eq!(indexer.beats(), (0, false));
     }
 
-    fn watch() -> Watch {
-        Watch::new(
+    fn watch() -> HeartbeatPages {
+        HeartbeatPages::new(
             <Process as strum::VariantArray>::VARIANTS.iter().copied(),
             AT,
         )

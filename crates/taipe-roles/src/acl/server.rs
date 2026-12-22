@@ -16,7 +16,7 @@ use taipe_wire::noise::{HASH_LEN, Hello, KEY_LEN};
 use taipe_wire::query::ListArgs;
 use tracing::{debug, error, info};
 
-use crate::heartbeat::{Beating, Heartbeat};
+use crate::heartbeat::{Beating, ProcessHeartbeat};
 
 use super::{
     Acl, Admit, Admitted, Authorize, AuthorizeList, Closed, Refused, Request, Service,
@@ -380,7 +380,7 @@ impl<'a> Server<'a> {
         stream: &mut dyn Stream,
         incarnation: IncarnationId,
         max_frame: usize,
-        heartbeat: &dyn Heartbeat,
+        heartbeat: &dyn ProcessHeartbeat,
         every: Duration,
     ) -> Result<(), taipe_ipc::Error> {
         let clock = self.clock;

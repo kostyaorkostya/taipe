@@ -85,7 +85,7 @@ fn unread_metrics() -> Arc<dyn taipe_metrics::MetricsWrite + Send + Sync> {
 }
 
 /// A heartbeat no one times.
-fn unbeaten() -> Arc<dyn taipe_roles::heartbeat::Heartbeat + Send + Sync> {
+fn unbeaten() -> Arc<dyn taipe_roles::heartbeat::ProcessHeartbeat + Send + Sync> {
     Arc::new(())
 }
 
@@ -1921,7 +1921,7 @@ impl taipe_core::Beat for Recorded {
     }
 }
 
-impl taipe_roles::heartbeat::Heartbeat for Recorded {
+impl taipe_roles::heartbeat::ProcessHeartbeat for Recorded {
     fn serving(&self) {
         self.0.lock().unwrap().push("serving");
     }
