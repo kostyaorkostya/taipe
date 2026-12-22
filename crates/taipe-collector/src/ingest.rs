@@ -2475,7 +2475,6 @@ mod tests {
         assert!(ingestion.in_flight.is_empty());
         let opens = root.opens();
         clock.advance(Duration::from_millis(999));
-        ingestion.wake();
         ingestion.pump().unwrap();
         assert_eq!(root.opens(), opens, "nothing is opened inside the pause");
         assert!(
@@ -2488,7 +2487,11 @@ mod tests {
         );
         clock.advance(Duration::from_millis(1));
         ingestion.pump().unwrap();
-        assert_eq!(ingestion.in_flight.len(), 1, "the stream was queued again");
+        assert_eq!(
+            ingestion.in_flight.len(),
+            1,
+            "the stream was queued again, with no wake"
+        );
         ingestion.settle().await.unwrap();
         drop(ingestion);
         assert_eq!(warnings.said("cannot open"), 1);
@@ -2847,5 +2850,72 @@ mod tests {
         assert_eq!(texts(&memory.borrow()), written);
         assert!(memory.borrow().finished > 0, "a connection was replaced");
         assert!(root.opens() >= 5, "every file was opened through the check");
+    }
+
+    #[compio::test]
+    async fn a_transcript_whose_head_check_after_a_conflict_cannot_open_asks_for_its_head_again() {
+        let warnings = Warnings::default();
+        let _reporting = reporting_to(&warnings);
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("s.jsonl");
+        fs::write(&path, "a\n").unwrap();
+        let root = OneAtATime::new(dir.path());
+        let mut upload = MemoryUpload::new(limits());
+        for fault in [Fault::Pass, Fault::Pass, Fault::Revert(1)] {
+            upload.fault(fault);
+        }
+        let clock = Stepped::new();
+        let mut ingestion = Ingestion::new(&mut upload, &clock);
+        ingestion.offer(vec![changed_at(&root, "s.jsonl", FileKind::Lines)]);
+        ingestion.settle().await.unwrap();
+        append(&path, "b\n");
+        ingestion.offer(vec![changed_at(&root, "s.jsonl", FileKind::Lines)]);
+        ingestion.pump().unwrap();
+        let stream = Bytes::from("claude/s.jsonl");
+        assert!(matches!(
+            ingestion.streams[&stream].sent,
+            Some(Sent::Append(_))
+        ));
+        root.then(Opening::Fails(io::ErrorKind::PermissionDenied.into()));
+        answer_next(&mut ingestion).await;
+        assert_eq!(warnings.said("cannot open"), 1, "the append's conflict");
+        assert!(matches!(ingestion.streams[&stream].state, State::Unknown));
+        ingestion.pump().unwrap();
+        assert!(ingestion.in_flight.is_empty(), "not queued again");
+        ingestion.wake();
+        ingestion.pump().unwrap();
+        assert!(matches!(ingestion.streams[&stream].sent, Some(Sent::Head)));
+    }
+
+    #[compio::test]
+    async fn a_stream_answered_goes_behind_the_streams_already_queued() {
+        let dir = tempfile::TempDir::new().unwrap();
+        for name in ["a.jsonl", "b.jsonl", "c.jsonl"] {
+            fs::write(dir.path().join(name), "x\n").unwrap();
+        }
+        let root = OneAtATime::new(dir.path());
+        let mut upload = MemoryUpload::new(Limits::new(MIN_LINE_CEILING, 1).unwrap());
+        let clock = Stepped::new();
+        let mut ingestion = Ingestion::new(&mut upload, &clock);
+        ingestion.offer(
+            ["a.jsonl", "b.jsonl", "c.jsonl"]
+                .iter()
+                .map(|name| changed_at(&root, name, FileKind::Lines))
+                .collect(),
+        );
+        ingestion.pump().unwrap();
+        let sent = ingestion.in_flight.clone();
+        answer_next(&mut ingestion).await;
+        ingestion.pump().unwrap();
+        assert_eq!(ingestion.in_flight.len(), 1);
+        assert_ne!(
+            ingestion.in_flight, sent,
+            "the next stream's head, not its append"
+        );
+        assert_eq!(
+            ingestion.turns.back(),
+            sent.front(),
+            "the stream answered waits at the back"
+        );
     }
 }
