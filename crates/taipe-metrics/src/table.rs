@@ -500,6 +500,11 @@ pub trait Label: Copy + 'static {
 
     /// Returns the position of `self` in [`VALUES`](Self::VALUES).
     fn index(self) -> usize;
+
+    /// Returns the value of `self`, as a series carries it.
+    fn value(self) -> &'static str {
+        Self::VALUES[self.index()]
+    }
 }
 
 /// The labels of a metric: none, one [`Label`] or a pair of them.

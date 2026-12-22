@@ -450,7 +450,7 @@ impl Scraped {
     }
 }
 
-/// The state of a process, as the starter's metrics give it.
+/// The state of a process, as the metrics server's answer gives it.
 #[derive(Debug, PartialEq, Eq)]
 struct ProcessState {
     name: &'static str,
@@ -468,7 +468,7 @@ struct ProcessState {
 
 /// The metrics `status` reads of one process, as far as a scrape gave them.
 #[derive(Default)]
-struct StarterSamples {
+struct ProcessSamples {
     starts: Option<u64>,
     running: Option<u64>,
     last_start: Option<u64>,
@@ -479,8 +479,6 @@ struct StarterSamples {
 }
 
 impl ProcessState {
-    const INDEXER: &'static str = Process::VALUES[Process::Indexer as usize];
-
     /// Returns the state of every process the starter's metrics name in the
     /// metrics server's whole `answer`.
     ///
@@ -505,10 +503,10 @@ impl ProcessState {
         }
         let body = std::str::from_utf8(&answer[head..])
             .map_err(|error| format!("the answer is not UTF-8: {error}"))?;
-        let processes = <taipe_metrics::table::Process as Label>::VALUES;
-        let mut by_process: Vec<StarterSamples> = processes
+        let processes = Process::VALUES;
+        let mut by_process: Vec<ProcessSamples> = processes
             .iter()
-            .map(|_| StarterSamples::default())
+            .map(|_| ProcessSamples::default())
             .collect();
         for line in body.lines().filter(|line| !line.starts_with('#')) {
             let Some((series, value)) = line.rsplit_once(' ') else {
@@ -592,7 +590,7 @@ impl ProcessState {
         for label in labels.split(',') {
             let (name, value) = label.split_once('=')?;
             let value = value.strip_prefix('"')?.strip_suffix('"')?;
-            let slot = if name == <taipe_metrics::table::Process as Label>::NAME {
+            let slot = if name == Process::NAME {
                 &mut process
             } else if name == ExitReason::NAME {
                 &mut reason
@@ -606,7 +604,7 @@ impl ProcessState {
         Some((process, reason))
     }
 
-    fn of(name: &'static str, samples: &StarterSamples) -> Result<Self, String> {
+    fn of(name: &'static str, samples: &ProcessSamples) -> Result<Self, String> {
         let missing = || format!("the starter's metrics of {name} are not all there");
         let (Some(starts), Some(running), Some(last_start), Some(exits), Some(not_serving)) = (
             samples.starts,
@@ -626,7 +624,7 @@ impl ProcessState {
             }
         }
         let last_exit = (exits > 0).then_some(failed.unwrap_or("success"));
-        let unrecognised_entries = if name == Self::INDEXER {
+        let unrecognised_entries = if name == Process::Indexer.value() {
             Some(samples.unrecognised_entries.ok_or_else(|| {
                 format!(
                     "the indexer's {} is not there",
