@@ -2351,7 +2351,11 @@ fn a_sync_beats_at_each_topic_of_the_registry() {
     let (heartbeat, telling) = counted::Counted::new();
     let synced = worker.sync(&heartbeat);
     assert!(synced.read);
-    assert!(telling.rest().len() >= TOPICS.len());
+    assert_eq!(
+        telling.rest().len(),
+        2 * TOPICS.len(),
+        "a beat at each topic it syncs and at each whose stop it checks"
+    );
 }
 
 #[test]
@@ -2389,4 +2393,76 @@ fn an_ingest_worker_serves_once_a_sync_read_the_registry_and_beats_while_it_wait
     drop(ours);
     server.join().unwrap();
     assert!(!telling.rest().contains(&counted::Told::Serving));
+}
+
+/// A registry that fails its first `failing` reads.
+struct Unready<'a> {
+    registry: &'a mut dyn taipe_core::registry::RegistryRead,
+    failing: u32,
+}
+
+impl taipe_core::registry::RegistryRead for Unready<'_> {
+    fn refresh(&mut self) -> Result<Option<taipe_core::registry::Registry>, StorageError> {
+        if self.failing > 0 {
+            self.failing -= 1;
+            return Err(StorageError::new("unreadable"));
+        }
+        self.registry.refresh()
+    }
+}
+
+/// A clock a second later at each look, so that every tick is due to sync.
+#[derive(Default)]
+struct Stepping(std::sync::atomic::AtomicU64);
+
+impl taipe_core::clock::Clock for Stepping {
+    fn now(&self) -> taipe_core::clock::Instant {
+        let seconds = self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        taipe_core::clock::Instant::from_nanos((seconds + 1) * 1_000_000_000)
+    }
+
+    fn wall(&self) -> jiff::Timestamp {
+        jiff::Timestamp::UNIX_EPOCH
+    }
+}
+
+#[test]
+fn an_ingest_worker_serves_only_once_a_sync_has_read_the_registry() {
+    let (ours, mut theirs) = net::UnixStream::pair().unwrap();
+    let (heartbeat, telling) = counted::Counted::new();
+    let server = thread::spawn(move || {
+        let mut logs = memory(&[]);
+        let mut reader = MemoryRegistry::new().reader();
+        let mut registry = Unready {
+            registry: &mut reader,
+            failing: 2,
+        };
+        let _ = Worker::new(&mut logs, &mut registry, config())
+            .unwrap()
+            .serve(
+                Channels {
+                    front: &mut theirs,
+                    backup: None,
+                },
+                &KEYS,
+                CEILING,
+                INCARNATION,
+                MAX_FRAME,
+                &Stepping::default(),
+                &*METRICS,
+                &heartbeat,
+                Duration::ZERO,
+            );
+    });
+    assert_eq!(
+        telling.take(4),
+        [
+            counted::Told::Beat,
+            counted::Told::Beat,
+            counted::Told::Serving,
+            counted::Told::Beat
+        ]
+    );
+    drop(ours);
+    server.join().unwrap();
 }
