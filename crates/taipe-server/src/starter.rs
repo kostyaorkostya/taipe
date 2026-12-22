@@ -793,7 +793,7 @@ impl Starter {
             .processes()
             .map(|process| Reading {
                 process,
-                running: Self::watched(groups, process).is_some(),
+                watched: Self::watched(groups, process).is_some(),
                 slot: self.watch.page(process).is_some_and(Page::is_serving),
             })
             .collect();

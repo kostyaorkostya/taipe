@@ -15,7 +15,7 @@ use crate::Process;
 pub struct Reading {
     pub process: Process,
     /// Whether the process runs and the starter is not killing it.
-    pub running: bool,
+    pub watched: bool,
     /// Whether its page's serving slot is set.
     pub slot: bool,
 }
@@ -64,7 +64,8 @@ struct Tracked {
     /// Whether it served at the last reading.
     serving: bool,
     /// Whether the starter looks at it on its own schedule: from its start
-    /// until a reading finds its slot set or finds it not running.
+    /// until a reading finds its slot set, or finds that it does not run or
+    /// that the starter kills it.
     waiting: bool,
     next: Instant,
     interval: Duration,
@@ -165,8 +166,8 @@ impl Readiness {
         for reading in readings {
             if let Some(tracked) = self.tracked(reading.process) {
                 tracked.served |= reading.slot;
-                tracked.serving = reading.running && reading.slot;
-                if reading.slot || !reading.running {
+                tracked.serving = reading.watched && reading.slot;
+                if reading.slot || !reading.watched {
                     tracked.waiting = false;
                 }
             }
@@ -296,10 +297,10 @@ mod tests {
         (readiness, recorder)
     }
 
-    fn reading(process: Process, running: bool, slot: bool) -> Reading {
+    fn reading(process: Process, watched: bool, slot: bool) -> Reading {
         Reading {
             process,
-            running,
+            watched,
             slot,
         }
     }
