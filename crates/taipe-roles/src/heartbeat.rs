@@ -380,12 +380,37 @@ mod tests {
         told
     }
 
+    /// A heartbeat that fails the task that beats it past a number of beats,
+    /// so that a task that never lets the others run ends.
+    struct Bounded {
+        heartbeat: Counted,
+        left: std::sync::atomic::AtomicU32,
+    }
+
+    impl Beat for Bounded {
+        fn beat(&self) {
+            let left = self.left.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            assert_ne!(left, 0, "the beat task never let the others run");
+            self.heartbeat.beat();
+        }
+    }
+
+    impl Heartbeat for Bounded {
+        fn serving(&self) {
+            self.heartbeat.serving();
+        }
+    }
+
     #[test]
     fn a_beat_task_beats_while_its_thread_turns_and_not_while_a_task_holds_it() {
         let (heartbeat, telling) = Counted::new();
+        let bounded = Bounded {
+            heartbeat,
+            left: std::sync::atomic::AtomicU32::new(10_000),
+        };
         compio::runtime::Runtime::new().unwrap().block_on(async {
             let beat =
-                compio::runtime::spawn(beat_on(Rc::new(heartbeat), Duration::ZERO, Rc::new(Still)));
+                compio::runtime::spawn(beat_on(Rc::new(bounded), Duration::ZERO, Rc::new(Still)));
             let told = told_within(&telling, 3).await;
             assert_eq!(told[..3], [Told::Beat, Told::Serving, Told::Beat]);
             let _ = telling.try_iter().count();
