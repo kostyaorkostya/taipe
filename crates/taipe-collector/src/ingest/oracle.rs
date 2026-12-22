@@ -69,7 +69,10 @@ enum Step {
         kill: bool,
     },
     /// Moves the file aside, and back as the next step is taken or the
-    /// steps conclude, so that ingestion may find it gone in between.
+    /// steps conclude, so that ingestion may find it gone in between: no
+    /// line is then lost. That a gone file's stream is forgotten is for the
+    /// unit tests to show, since the connection the steps conclude with
+    /// reads every stale stream again anyway.
     Away {
         file: usize,
     },

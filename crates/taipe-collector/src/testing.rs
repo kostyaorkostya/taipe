@@ -57,6 +57,7 @@ pub struct OneAtATime {
 /// What an open of [`OneAtATime`] does instead of opening the file.
 #[derive(Debug)]
 pub enum Opening {
+    /// Fails with the error, opening nothing.
     Fails(io::Error),
     /// Opens the file for writing only, so that reading it fails.
     WriteOnly,

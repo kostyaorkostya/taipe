@@ -314,7 +314,7 @@ impl<'a> Ingestion<'a> {
                 Ok(false) => {}
                 Err(Failed::Unread(unread)) => {
                     let out_of_descriptors = matches!(unread, Unread::OutOfDescriptors(_));
-                    self.unread(path, unread);
+                    self.left_unread(path, unread);
                     if out_of_descriptors {
                         return Ok(());
                     }
@@ -462,7 +462,7 @@ impl<'a> Ingestion<'a> {
                 if matches!(unread, Unread::OutOfDescriptors(_) | Unread::Open(_)) {
                     stream.state = State::Unknown;
                 }
-                self.unread(path, unread);
+                self.left_unread(path, unread);
             }
         }
     }
@@ -471,7 +471,7 @@ impl<'a> Ingestion<'a> {
     /// forgotten, so that discovery offers the file again as a first offer
     /// once it is back; one out of descriptors pauses requests and is tried
     /// again after the pause; any other stays as it is, and is warned of.
-    fn unread(&mut self, path: Bytes, unread: Unread) {
+    fn left_unread(&mut self, path: Bytes, unread: Unread) {
         match unread {
             Unread::Gone => {
                 self.streams.remove(&path);
@@ -555,8 +555,7 @@ impl<'a> Ingestion<'a> {
         }
     }
 
-    /// Has `paused_until` start no request before `until`, or before the end
-    /// of a pause already in force if that is later.
+    /// Moves the pause's end to `until`, unless it is already later.
     fn pause(paused_until: &mut Option<Instant>, until: Instant) {
         *paused_until = Some(paused_until.map_or(until, |paused| paused.max(until)));
     }
@@ -734,6 +733,8 @@ enum Unread {
     /// The process or the system has no descriptor left for it
     /// (`EMFILE`, `ENFILE`).
     OutOfDescriptors(io::Error),
+    /// The path holds what cannot be opened for reading: a symlink, what is
+    /// not a regular file, or a file it may not read.
     Open(io::Error),
     Read(io::Error),
 }
@@ -1395,7 +1396,7 @@ mod tests {
     }
 
     #[compio::test]
-    async fn a_stream_at_rest_holds_no_descriptor() {
+    async fn streams_hold_no_descriptor_once_settled() {
         let dir = tempfile::TempDir::new().unwrap();
         fs::write(dir.path().join("s.jsonl"), "a\nb").unwrap();
         fs::create_dir_all(dir.path().join("s/tool-results")).unwrap();

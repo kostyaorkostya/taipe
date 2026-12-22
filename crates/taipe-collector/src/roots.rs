@@ -188,13 +188,10 @@ impl Roots {
         let key = (root, path);
         let id = match self.opened[root].stat_file(&key.1) {
             Ok(Some(id)) => id,
-            Ok(None) => {
-                self.offered.remove(&key);
-                self.settling.remove(&key);
-                return;
-            }
-            Err(error) => {
-                if error.kind() != io::ErrorKind::NotFound {
+            looked => {
+                if let Err(error) = looked
+                    && error.kind() != io::ErrorKind::NotFound
+                {
                     warn!(root = %self.opened[root].name(), path = %key.1.display(), %error, "cannot open");
                 }
                 self.offered.remove(&key);
@@ -517,7 +514,7 @@ mod tests {
     }
 
     #[compio::test]
-    async fn a_file_forgotten_is_offered_again_at_the_next_look_unchanged_or_not() {
+    async fn a_file_forgotten_unchanged_is_offered_again_at_the_next_look() {
         let tree = tempfile::TempDir::new().unwrap();
         let dir = tree.path();
         write(dir, "p/s.jsonl", "a\n");
