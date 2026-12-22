@@ -123,9 +123,8 @@ of a run is the starter's own build, with a fresh address space
   `listener:5,worker:6,control:7`). A process adopts each descriptor by
   name, checks its type and marks it close-on-exec, before it opens any
   descriptor of its own (`crates/taipe-sys/src/inherit.rs`).
-- It removes `NOTIFY_SOCKET` ([Readiness](#readiness)) and the variables
-  of socket activation (`LISTEN_PID`, `LISTEN_FDS`, `LISTEN_FDNAMES`,
-  `LISTEN_FDS_FIRST_FD`) from the environment of every process it runs.
+- No process it runs has `NOTIFY_SOCKET` ([Readiness](#readiness)) in its
+  environment.
 - The server's unsafe code is in `taipe-sys`, behind safe types, with two
   exceptions. Adoption is sound only before the process opens a descriptor
   of its own, which no type can show, so it is an `unsafe fn` that `main`
