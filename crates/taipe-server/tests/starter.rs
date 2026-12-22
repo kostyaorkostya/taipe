@@ -2750,3 +2750,21 @@ fn the_starter_tells_systemd_once_every_process_served_and_which_serve_after() {
         "{after:?} {stopping:?}"
     );
 }
+
+#[test]
+fn a_notify_socket_nothing_listens_on_is_reported_and_the_server_serves() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("nothing.sock");
+    let mut server = Server::start_notifying(dir.path(), "[starter]\ncgroups = \"off\"\n", &path);
+
+    let reported = server.reported("cannot notify systemd", 1);
+    assert_eq!(reported[0]["role"], "starter", "{}", reported[0]);
+    assert!(
+        reported[0]["fields"]["error"].is_string(),
+        "{}",
+        reported[0]
+    );
+    let created = ran(support::admin(dir.path()).args(["topic", "create", "agents"]));
+    succeeded(&created);
+    assert_eq!(server.starter.try_wait().unwrap(), None);
+}
