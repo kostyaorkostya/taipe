@@ -29,10 +29,12 @@ use taipe_roles::ingest::{
 };
 use taipe_wire::auth::WorkerKeys;
 
+mod counted;
 pub mod keys;
 mod reported;
 pub mod wall;
 
+use counted::Told;
 use keys::{connection_key_root, voucher_key};
 use reported::Log;
 use wall::Wall;
@@ -794,6 +796,36 @@ fn finishing_removes_the_marker_and_answers_finished_again_once_it_is_gone() {
     for topic in [TOPIC, OTHER] {
         assert_eq!(logs.get(topic).unwrap().syncs(), 1);
     }
+}
+
+#[test]
+fn finishing_a_restore_beats_at_each_live_topic() {
+    let registry = restoring();
+    let mut logs = MemoryLogs::default();
+    let mut reader = registry.reader();
+    let mut marker = marked();
+    let mut worker = Worker::new(&mut logs, &mut reader, config())
+        .unwrap()
+        .restoring();
+    let (heartbeat, telling) = counted::Counted::new();
+    let wall = Wall::at(APPENDED);
+    let mut serving = worker
+        .serving_restore(&mut marker, &wall)
+        .beating(&heartbeat, Duration::MAX);
+    for call in [
+        calls(RESTORE, whole(TOPIC), &[], 1),
+        calls(RESTORE, whole(OTHER), &[], 1),
+    ]
+    .concat()
+    {
+        serving.store(call).unwrap();
+    }
+    assert_eq!(telling.rest(), []);
+
+    assert_eq!(serving.finish(Finish { operation: RESTORE }), Ok(()));
+
+    assert_eq!(telling.take(2), [Told::Beat; 2]);
+    assert_eq!(telling.rest(), []);
 }
 
 #[test]

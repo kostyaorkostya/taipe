@@ -1,8 +1,10 @@
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rusqlite::Connection;
+use taipe_core::Beat;
 use taipe_core::log::conformance::{APPENDED, RedactSecret};
 use taipe_core::log::stub::Stub;
 use taipe_core::log::{
@@ -20,6 +22,22 @@ pub fn add_dictionary(path: &Path, trained: u64, bytes: &[u8]) {
             (trained, bytes, Digest::of(bytes).as_bytes()),
         )
         .unwrap();
+}
+
+/// A beat that counts how often it beat.
+#[derive(Default)]
+pub struct Counting(AtomicU64);
+
+impl Beat for Counting {
+    fn beat(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl Counting {
+    pub fn beats(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
 }
 
 pub fn dictionaries_used(conn: &Connection) -> Vec<Option<u64>> {

@@ -1718,4 +1718,122 @@ mod tests {
         });
         assert!(!telling.try_iter().any(|told| told == Told::Serving));
     }
+
+    /// What [`Looks`] saw, in order.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Seen {
+        Look,
+        Beat,
+    }
+
+    /// A clock that stands still and a heartbeat, which note each time they
+    /// are read or beaten, in order.
+    #[derive(Default)]
+    struct Looks(std::sync::Mutex<Vec<Seen>>);
+
+    impl Looks {
+        fn see(&self, seen: Seen) {
+            self.0.lock().unwrap().push(seen);
+        }
+
+        /// Returns the most beats it saw with no look between them.
+        fn longest_run_of_beats(&self) -> usize {
+            self.0
+                .lock()
+                .unwrap()
+                .split(|&seen| seen == Seen::Look)
+                .map(<[Seen]>::len)
+                .max()
+                .unwrap_or(0)
+        }
+    }
+
+    impl Clock for Looks {
+        fn now(&self) -> Instant {
+            self.see(Seen::Look);
+            Instant::from_nanos(1 << 40)
+        }
+
+        fn wall(&self) -> jiff::Timestamp {
+            jiff::Timestamp::UNIX_EPOCH
+        }
+    }
+
+    impl taipe_core::Beat for Looks {
+        fn beat(&self) {
+            self.see(Seen::Beat);
+        }
+    }
+
+    impl Heartbeat for Looks {
+        fn serving(&self) {}
+    }
+
+    #[test]
+    fn the_backup_servers_log_readers_beat_from_within_a_read() {
+        const ENTRIES: u64 = 2000;
+        let data = TempDir::new().unwrap();
+        let mut registry = taipe_sqlite::SqliteRegistry::open(data.path()).unwrap();
+        let created = Change::CreateTopic {
+            id: TOPIC,
+            name: "topic".into(),
+        };
+        registry.apply(created, Timestamp(0)).unwrap();
+        registry.begin(Operation::Backup { id: OPERATION }).unwrap();
+        let mut logs = taipe_sqlite::SqliteLogs::new(data.path());
+        let lines: Vec<String> = (0..ENTRIES).map(|n| format!("{n}\n")).collect();
+        push(logs.create(TOPIC).unwrap(), &stream(1, "a"), "h", &lines);
+        drop(logs);
+        drop(registry);
+        let path = data.path().join("backup.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        silent_worker(theirs);
+        let (mut stopper, stop) = UnixStream::pair().unwrap();
+        let looks = Arc::new(Looks::default());
+        let at = data.path().to_owned();
+        let serving = Arc::clone(&looks);
+        let served = thread::spawn(move || {
+            let worker = PollClient::<Protocol>::new(ours, None, INCARNATION, FRAME).unwrap();
+            backup(
+                &at,
+                &listener,
+                worker,
+                1 << 20,
+                Batching::default(),
+                stop,
+                &*serving,
+                &(serving.clone() as Arc<dyn Heartbeat + Send + Sync>),
+                Duration::MAX,
+            )
+        });
+        let mut client = UnixStream::connect(&path).unwrap();
+        client.set_read_timeout(Some(WITHIN)).unwrap();
+        let mut sent = BackupClient::new(1 << 20);
+        sent.send(OPERATION, read(ENTRIES)).unwrap();
+        let mut out = Vec::new();
+        sent.drain_output(&mut out);
+        client.write_all(&out).unwrap();
+        let mut chunk = [0; 4096];
+        let answer = loop {
+            match sent.next_event().unwrap() {
+                Some(Event::Answer { answer, .. }) => break answer,
+                Some(_) => continue,
+                None => {}
+            }
+            let read = client.read(&mut chunk).unwrap();
+            assert_ne!(read, 0);
+            sent.push(&chunk[..read]);
+        };
+        assert_eq!(
+            answer,
+            Ok(BackupAnswer::Read {
+                stopped: taipe_core::log::Lsn(ENTRIES)
+            })
+        );
+        stopper.write_all(&[0]).unwrap();
+        served.join().unwrap().unwrap();
+        let run = looks.longest_run_of_beats();
+        assert!(run >= 10, "{run} beats in a row");
+    }
 }

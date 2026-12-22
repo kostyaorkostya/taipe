@@ -642,3 +642,38 @@ fn entry_meta(row: &Row<'_>) -> rusqlite::Result<EntryMeta> {
         topic_chain: row.digest("topic_chain")?,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use taipe_core::log::conformance::{push, stream};
+
+    use super::*;
+    use crate::SqliteLog;
+    use crate::testing::{Counting, RECORD, add_dictionary};
+
+    #[test]
+    fn a_scrub_beats_at_each_row_it_checks_and_at_each_dictionary() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("topic.sqlite");
+        let mut log = SqliteLog::create(&path, TopicId([1; 16])).unwrap();
+        push(
+            &mut log,
+            &stream(1, "a"),
+            "claude-code-cli",
+            &["one\n", "two\n", "three\n"],
+        );
+        drop(log);
+        for trained in 1..=4 {
+            add_dictionary(&path, trained, &RECORD.repeat(2));
+        }
+        drop(SqliteLog::open(&path).unwrap());
+        let mut db = LogDb::new(schema::LOG.open_read_only(&path).unwrap()).unwrap();
+        let counting = Arc::new(Counting::default());
+        db.beat = counting.clone();
+
+        let report = db.scrub().unwrap();
+
+        assert_eq!((report.entries, report.topic_problems), (3, Vec::new()));
+        assert_eq!(counting.beats(), 2 * 3 + 4);
+    }
+}
