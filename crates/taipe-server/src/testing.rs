@@ -83,19 +83,29 @@ pub(crate) fn take(telling: &Receiver<Told>, count: usize) -> Vec<Told> {
         .collect()
 }
 
-/// Records every warning reported while it is the default, set with
-/// [`tracing::subscriber::with_default`], as its message followed by each
-/// other field as `name=value`.
-#[derive(Clone, Default)]
-pub(crate) struct Warnings(Arc<Mutex<Vec<String>>>);
+/// Records every event of one level reported while it is the default, set
+/// with [`tracing::subscriber::with_default`], as its message followed by
+/// each other field as `name=value`.
+#[derive(Clone)]
+pub(crate) struct Events {
+    level: Level,
+    said: Arc<Mutex<Vec<String>>>,
+}
 
-impl Warnings {
+impl Events {
+    pub(crate) fn at(level: Level) -> Self {
+        Self {
+            level,
+            said: Arc::default(),
+        }
+    }
+
     pub(crate) fn said(&self) -> Vec<String> {
-        self.0.lock().unwrap().clone()
+        self.said.lock().unwrap().clone()
     }
 }
 
-impl tracing::Subscriber for Warnings {
+impl tracing::Subscriber for Events {
     fn enabled(&self, _: &Metadata<'_>) -> bool {
         true
     }
@@ -109,10 +119,10 @@ impl tracing::Subscriber for Warnings {
     fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
 
     fn event(&self, event: &Event<'_>) {
-        if *event.metadata().level() == Level::WARN {
-            let mut warning = Warning::default();
-            event.record(&mut warning);
-            self.0.lock().unwrap().push(warning.0);
+        if *event.metadata().level() == self.level {
+            let mut said = Said::default();
+            event.record(&mut said);
+            self.said.lock().unwrap().push(said.0);
         }
     }
 
@@ -122,9 +132,9 @@ impl tracing::Subscriber for Warnings {
 }
 
 #[derive(Default)]
-struct Warning(String);
+struct Said(String);
 
-impl Visit for Warning {
+impl Visit for Said {
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
         if field.name() == "message" {
             self.0.insert_str(0, &format!("{value:?}"));

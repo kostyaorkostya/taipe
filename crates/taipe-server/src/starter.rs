@@ -581,9 +581,14 @@ impl Starter {
             .as_ref()
             .is_some_and(|cgroups| cgroups.has(Controller::Memory));
         let data_cap = private.then(|| getrlimit(Resource::Data).maximum.unwrap_or(u64::MAX));
-        let pids = cgroups
-            .as_ref()
-            .is_some_and(|cgroups| cgroups.has(Controller::Pids));
+        Self::report_limits(cgroups.as_ref(), &limits);
+        Ok((cgroups, limits, data_cap))
+    }
+
+    fn report_limits(cgroups: Option<&Cgroups>, limits: &Limits) {
+        let has = |controller| cgroups.is_some_and(|cgroups| cgroups.has(controller));
+        let private = !has(Controller::Memory);
+        let pids = has(Controller::Pids);
         for &process in Process::VARIANTS {
             let set = limits.of(process);
             info!(
@@ -596,7 +601,6 @@ impl Starter {
                 "limits"
             );
         }
-        Ok((cgroups, limits, data_cap))
     }
 
     fn host_memory() -> u64 {
@@ -1897,6 +1901,46 @@ mod tests {
     use super::*;
 
     use taipe_core::clock::SystemClock;
+
+    use crate::testing::Events;
+
+    #[test]
+    fn each_processs_thread_limit_is_reported_only_with_the_pids_controller() {
+        let config = ServerConfig::for_test("");
+        let limits = Limits::new(&config, None, 16 << 30).unwrap();
+        let reported = |cgroups: Option<&Cgroups>| {
+            let events = Events::at(tracing::Level::INFO);
+            tracing::subscriber::with_default(events.clone(), || {
+                Starter::report_limits(cgroups, &limits);
+            });
+            events.said()
+        };
+        let (_root, pids) = Cgroups::fake("cpu memory pids\n");
+        let said = reported(Some(&pids));
+        assert_eq!(said.len(), Process::VARIANTS.len(), "{said:#?}");
+        for &process in Process::VARIANTS {
+            let role = format!("role={:?}", process.name());
+            let pids_max = format!("pids_max={}", limits.of(process).pids_max);
+            assert!(
+                said.iter().any(|line| {
+                    let fields: Vec<&str> = line.split(' ').collect();
+                    fields[0] == "limits"
+                        && fields.contains(&role.as_str())
+                        && fields.contains(&pids_max.as_str())
+                }),
+                "{process:?}: {said:#?}"
+            );
+        }
+        let (_root, without) = Cgroups::fake("cpu memory\n");
+        for cgroups in [Some(&without), None] {
+            let said = reported(cgroups);
+            assert_eq!(said.len(), Process::VARIANTS.len(), "{said:#?}");
+            assert!(
+                said.iter().all(|line| !line.contains("pids_max")),
+                "{said:#?}"
+            );
+        }
+    }
 
     #[test]
     fn a_process_holds_its_resident_pages() {

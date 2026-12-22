@@ -325,7 +325,7 @@ mod tests {
 
     use super::*;
     use crate::ServerConfig;
-    use crate::testing::Warnings;
+    use crate::testing::Events;
 
     impl CgroupError {
         fn fails_at(&self, file: &str) -> bool {
@@ -347,6 +347,16 @@ mod tests {
 
     fn mark(cgroup: &Path, value: &[u8]) {
         rustix::fs::setxattr(cgroup, Cgroups::DELEGATED, value, XattrFlags::empty()).unwrap();
+    }
+
+    impl Cgroups {
+        /// Takes over a delegated cgroup with `controllers`, faked in the
+        /// temporary directory it returns.
+        pub(crate) fn fake(controllers: &str) -> (tempfile::TempDir, Self) {
+            let root = delegated(controllers);
+            let cgroups = Self::take_over(root.path()).unwrap();
+            (root, cgroups)
+        }
     }
 
     fn read(path: &Path) -> String {
@@ -676,7 +686,7 @@ mod tests {
         require: bool,
     ) -> (Result<Option<Cgroups>, CgroupError>, Vec<String>) {
         let root = delegated(controllers);
-        let warnings = Warnings::default();
+        let warnings = Events::at(tracing::Level::WARN);
         let judged = tracing::subscriber::with_default(warnings.clone(), || {
             Cgroups::judge(Cgroups::take_over(root.path()), require)
         });
