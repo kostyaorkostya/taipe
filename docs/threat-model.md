@@ -368,8 +368,8 @@ costs). The ingest worker stores its batches only within an operation the
 admin server recorded: as a restore in restore mode, when no network
 listener runs, or as an unarchive of the topic the operation names, where
 nothing but the archived entries end at the recorded topic chain, though
-under whatever stored times it sends (see Tampered archive file). It cannot change the registry, and the
-network does not reach it
+under whatever stored times it sends (see Tampered archive file). It
+cannot change the registry, and the network does not reach it
 ([ADR 0031](decisions/0031-backups-are-logical-and-restored-through-the-writers.md)).
 It can answer that an unarchived log is in place when it is not, and the
 admin CLI then completes the unarchiving: the topic is live with no log,

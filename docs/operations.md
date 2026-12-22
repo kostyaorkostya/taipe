@@ -240,12 +240,12 @@ it reads.
   `TimeoutStartSec=` at `DefaultTimeoutStartSec=` (systemd-system.conf(5),
   90 s unless changed). A server whose slowest process takes longer to
   first serve than `TimeoutStartSec=`, such as an ingest worker whose
-  first sync is slow, needs a longer one: past it, systemd stops the server and counts
-  the start failed, and `Restart=on-failure` starts it again. Before
-  `READY=1`, a stop signal sent straight to the starter (`kill`,
-  `systemctl kill`), not through `systemctl stop`, also ends in a start
-  systemd counts as failed, and `Restart=on-failure` starts the server
-  again.
+  first sync is slow, needs a longer one: past it, systemd stops the
+  server and counts the start failed, and `Restart=on-failure` starts it
+  again. Before `READY=1`, a stop signal sent straight to the starter
+  (`kill`, `systemctl kill`), not through `systemctl stop`, also ends in a
+  start systemd counts as failed, and `Restart=on-failure` starts the
+  server again.
 - Data. The starter creates `logs/`, `indexes/` and `control/` under
   `data`. The databases need one host and a local file system.
 

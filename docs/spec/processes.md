@@ -913,26 +913,27 @@ The starter watches every process it runs through a heartbeat page
   its timeout: `starter.heartbeat_timeout`, and for the indexer the
   timeout its last beat chooses ([The watchdog](#the-watchdog)). It times
   from an instant it takes just before it starts the process's group, and
-  from each wake at which it saw the count move, by `CLOCK_MONOTONIC`, so a suspend of the system does not
-  count. It wakes at the earliest deadline among the processes it runs,
-  so at most `starter.heartbeat_timeout` after its last wake, and so
+  from each wake at which it saw the count move, by `CLOCK_MONOTONIC`, so
+  a suspend of the system does not count. It wakes at the earliest
+  deadline among the processes it runs, so at most
+  `starter.heartbeat_timeout` after its last wake, and so
   kills a process between its timeout and its timeout plus
   `starter.heartbeat_timeout` after its last beat: for every process but
   the indexer, between one and two `starter.heartbeat_timeout`. It times
   the pages while the server stops too. It reports each such kill, and
   the process's exit is then handled as any exit ([Restarts](#restarts)).
 - The starter reads the count of every page, its serving slot only as
-  above, and the rest only of the indexer's page; on the verifier's it only clears the
-  entry named. Each read of a slot is one atomic load. The one value it
-  takes as a length, the indexer's count of skips, it takes as at most
-  64, and it takes no value as an index or a time. A page's deadline
-  moves at a wake that saw its count move, to that wake plus the page's
-  timeout. Between two such wakes only the indexer's page can move it, in
-  either direction: a last beat that names something brings it to
-  `starter.suspect_timeout` after the earlier wake, and one that names
-  nothing takes it back to `starter.heartbeat_timeout` after it. So no
-  value on a page makes the starter act on another process but through
-  the page's process's own exit, and, for the indexer, a skip
+  above, and the rest only of the indexer's page; on the verifier's it
+  only clears the entry named. Each read of a slot is one atomic load.
+  The one value it takes as a length, the indexer's count of skips, it
+  takes as at most 64, and it takes no value as an index or a time. A
+  page's deadline moves at a wake that saw its count move, to that wake
+  plus the page's timeout. Between two such wakes only the indexer's page
+  can move it, in either direction: a last beat that names something
+  brings it to `starter.suspect_timeout` after the earlier wake, and one
+  that names nothing takes it back to `starter.heartbeat_timeout` after
+  it. So no value on a page makes the starter act on another process but
+  through the page's process's own exit, and, for the indexer, a skip
   ([Chaos](#chaos)), nor wake for the page sooner than its shorter
   timeout after the wake at which it last saw the count move. The wakes
   of [Readiness](#readiness) follow a schedule of the starter's own.

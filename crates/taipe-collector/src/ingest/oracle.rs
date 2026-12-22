@@ -750,8 +750,9 @@ impl World {
     /// entry kept as a stub, a seq out of its order, a newest generation
     /// other than the lines the file holds, for a file that holds a
     /// complete line, a generation no content of the file began with,
-    /// which is all a file that holds none is checked for, more generations than the file's truncations and
-    /// rewrites can start, or a stream of no file.
+    /// which is all a file that holds none is checked for, more generations
+    /// than the file's truncations and rewrites can start, or a stream of no
+    /// file.
     fn check(&self, upload: &MemoryUpload) -> Result<(), String> {
         let entries = upload.log().read(Lsn(1), ReadLimit::UNLIMITED).unwrap();
         let mut by_stream: BTreeMap<Vec<u8>, Generations> = BTreeMap::new();
