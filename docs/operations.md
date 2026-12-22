@@ -1027,10 +1027,12 @@ agent how to search with the CLI, in the
 [Agent Skills](https://agentskills.io/specification) format. Its `name` is
 `taipe`, and the format wants it in a directory of that name. It reads no
 configuration, connects to nothing and does not narrow itself; a command
-line that gives it a `--config` or a `--topic` is refused. With `-o <file>` (`--output`) it
-writes the text to a new file of mode 0666, less the umask, and refuses a
-file that exists, leaving it as it is. It exits 0 once the text is
-written, or when the reader of its standard output closed it early, 1 when
-it cannot write the file or print, and 2 for a command line it refuses. A
+line that gives it a `--config` or a `--topic` is refused. With
+`-o <file>` (`--output`) it writes the text to a new file, created with
+mode 0666, which the umask or the directory's default ACL narrows, and
+refuses a file that exists, leaving it as it is. It exits 0 once the text is
+written, when the reader of its standard output closed it early, and when
+its standard output is not open; 1 when it cannot write the file or cannot
+print to an open standard output; and 2 for a command line it refuses. A
 file it made before failing to write is left, and must be removed before
 it writes there again.
