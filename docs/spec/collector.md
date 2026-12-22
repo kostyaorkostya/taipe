@@ -145,8 +145,10 @@ its head, which the server commits in the same transaction as the entries
   append carries `before` and `after` without re-reading old bytes.
 - A file rewritten in place behind the read position is caught at the
   next full verification. An inode change, a shrink, or a change time
-  that moves without growth triggers one, whether discovery offers it or
-  the collector finds it as it opens the file.
+  that moves without growth triggers one, whether discovery offers the
+  file so changed or the collector finds it so as it opens a transcript's
+  file to read it, against the file as last offered or last found
+  rewritten.
 - A transcript rewritten in place to a longer content, on the same device
   and inode, is taken for one that grew: the collector reads on from
   where it was, and the rewrite is caught only at the stream's next full
