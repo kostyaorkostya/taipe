@@ -187,9 +187,9 @@ impl Process {
     /// demand: compio runs there what its poll driver cannot wait on, such as
     /// closing a socket.
     pub(crate) const RUNTIME_POOL: usize = 256;
-    /// Threads a front's pool can hold past its limit for a while: compio
-    /// counts a pool thread only once it runs, and stops counting it before
-    /// it exits.
+    /// The margin a front's limit allows past its pool's, whose count compio
+    /// keeps inexactly: it counts a pool thread only once it runs, and stops
+    /// counting it before it exits.
     const POOL_OVERSHOOT: u64 = Self::RUNTIME_POOL as u64;
     /// Threads a process's limit allows past those it runs.
     const THREAD_HEADROOM: u64 = 4;

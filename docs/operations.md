@@ -421,8 +421,9 @@ per process, named as the process is: `ingest-front`, `ingest-worker`,
 - Each process's cgroup has a `pids.max`, which bounds its threads: the
   threads the process runs, plus a headroom of 4. That is 518 for each
   front: its two own threads, the up to 256 its runtime keeps in its pool,
-  and 256 more, as the pool's limit is not exact (compio counts a pool
-  thread only once it runs, and stops counting it before it exits); 7
+  and 256 more as a margin, not a bound: compio counts a pool thread only
+  once it runs, and stops counting it before it exits, so a front can
+  still pass its limit, and then fails as a process at its limit does; 7
   for the indexer; 6 for the ingest worker and the verifier; 5 plus
   `query.worker.lanes` for the query worker; and 5 for every other
   process. With the default lanes they total 1097.
