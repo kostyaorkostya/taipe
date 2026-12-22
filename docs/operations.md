@@ -906,11 +906,12 @@ fields are refused.
   shows the files as owned by the collector's user is the clean option.
 - A root whose path does not resolve, as when nothing is there or a
   directory on the way is not searchable, fails the start as the
-  collector narrows itself, with status 1 and the report `cannot narrow
-  to root <name>'s path: Landlock cannot open <path>: ...`. A root that
-  is not a directory, or that the collector's user cannot read, fails it
-  just after, with status 1 and the report `cannot open root <name>'s
-  path <path>: ...`.
+  collector narrows itself: it reports `the collector failed`, with the
+  error `cannot narrow to root <name>'s path: Landlock cannot open
+  <path>: ...`, and exits with status 1. A root that is not a directory,
+  or that the collector's user cannot read, fails it just after: it
+  reports `the collector failed`, with the error `cannot open root
+  <name>'s path <path>: ...`, and exits with status 1.
 - The collector follows no symlinks and opens regular files only, so the
   roots' symlinks need not be hidden from it. It never propagates a
   deletion: the server keeps what it was sent.
