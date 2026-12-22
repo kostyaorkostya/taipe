@@ -131,6 +131,22 @@ impl super::RegistryRead for Unreadable {
     }
 }
 
+/// A registry that fails its first `failing` reads.
+pub struct Unready<'a> {
+    pub registry: &'a mut dyn RegistryRead,
+    pub failing: u32,
+}
+
+impl RegistryRead for Unready<'_> {
+    fn refresh(&mut self) -> Result<Option<Registry>, crate::log::StorageError> {
+        if self.failing > 0 {
+            self.failing -= 1;
+            return Err(crate::log::StorageError::new("unreadable"));
+        }
+        self.registry.refresh()
+    }
+}
+
 #[must_use]
 pub fn topic_id(n: u8) -> TopicId {
     TopicId([n; 16])

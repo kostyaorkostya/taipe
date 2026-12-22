@@ -2395,22 +2395,6 @@ fn an_ingest_worker_serves_once_a_sync_read_the_registry_and_beats_while_it_wait
     assert!(!telling.rest().contains(&counted::Told::Serving));
 }
 
-/// A registry that fails its first `failing` reads.
-struct Unready<'a> {
-    registry: &'a mut dyn taipe_core::registry::RegistryRead,
-    failing: u32,
-}
-
-impl taipe_core::registry::RegistryRead for Unready<'_> {
-    fn refresh(&mut self) -> Result<Option<taipe_core::registry::Registry>, StorageError> {
-        if self.failing > 0 {
-            self.failing -= 1;
-            return Err(StorageError::new("unreadable"));
-        }
-        self.registry.refresh()
-    }
-}
-
 /// A clock a second later at each look, so that every tick is due to sync.
 #[derive(Default)]
 struct Stepping(std::sync::atomic::AtomicU64);
@@ -2433,7 +2417,7 @@ fn an_ingest_worker_serves_only_once_a_sync_has_read_the_registry() {
     let server = thread::spawn(move || {
         let mut logs = memory(&[]);
         let mut reader = MemoryRegistry::new().reader();
-        let mut registry = Unready {
+        let mut registry = taipe_core::registry::conformance::Unready {
             registry: &mut reader,
             failing: 2,
         };

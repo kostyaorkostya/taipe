@@ -1652,17 +1652,18 @@ mod tests {
         );
     }
 
-    /// A registry that fails to be read while `failing` holds.
+    /// A registry that fails its first `failing` reads.
     struct Unready<'a> {
         registry: &'a mut dyn taipe_core::registry::RegistryRead,
-        failing: &'a std::sync::atomic::AtomicBool,
+        failing: u32,
     }
 
     impl taipe_core::registry::RegistryRead for Unready<'_> {
         fn refresh(
             &mut self,
         ) -> Result<Option<taipe_core::registry::Registry>, taipe_core::log::StorageError> {
-            if self.failing.load(std::sync::atomic::Ordering::Relaxed) {
+            if self.failing > 0 {
+                self.failing -= 1;
                 return Err(taipe_core::log::StorageError::new("unreadable"));
             }
             self.registry.refresh()
@@ -1671,17 +1672,17 @@ mod tests {
 
     #[test]
     fn the_backup_server_beats_while_it_waits_and_serves_once_it_read_the_registry() {
-        use crate::testing::{Counted, Told, take};
+        use crate::testing::{Counted, Still, Told, take};
         let dir = TempDir::new().unwrap();
         let listener = UnixListener::bind(dir.path().join("backup.sock")).unwrap();
         let registry = MemoryRegistry::new();
         let mut reader = registry.reader();
-        let failing = std::sync::atomic::AtomicBool::new(true);
         let mut unready = Unready {
             registry: &mut reader,
-            failing: &failing,
+            failing: 2,
         };
-        let (ours, _theirs) = UnixStream::pair().unwrap();
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        silent_worker(theirs);
         let (mut stopper, stop) = UnixStream::pair().unwrap();
         let (heartbeat, telling) = Counted::new();
         let mut readers = MemoryReaders::default();
@@ -1692,31 +1693,37 @@ mod tests {
             timeout: LONG,
             turn_bytes: Serving::TURN_BYTES,
         };
-        let unfail = &failing;
-        let telling = thread::scope(|scope| {
+        let told = thread::scope(|scope| {
             let watching = scope.spawn(move || {
-                assert_eq!(take(&telling, 3), [Told::Beat; 3]);
-                unfail.store(false, std::sync::atomic::Ordering::Relaxed);
-                let mut beats = 0;
-                while take(&telling, 1) == [Told::Beat] {
-                    beats += 1;
-                    assert!(beats < 1_000_000, "no serving once the registry reads");
-                }
+                let told = take(&telling, 7);
                 stopper.write_all(&[0]).unwrap();
-                telling
+                told
             });
             let role = Backup::new(&mut readers, &mut unready);
-            let _ = Serving::new(
+            Serving::new(
                 role,
                 worker,
                 limits,
-                &SystemClock,
+                &Still,
                 Beating::new(&heartbeat, Duration::ZERO),
             )
-            .run(&listener, stop.as_fd());
+            .run(&listener, stop.as_fd())
+            .unwrap();
             watching.join().unwrap()
         });
-        assert!(!telling.try_iter().any(|told| told == Told::Serving));
+        assert_eq!(
+            told,
+            [
+                Told::Beat,
+                Told::Beat,
+                Told::Beat,
+                Told::Beat,
+                Told::Beat,
+                Told::Beat,
+                Told::Serving
+            ],
+            "a tick's beat and a turn's at each of three turns, and serving once the third read"
+        );
     }
 
     /// What [`Looks`] saw, in order.

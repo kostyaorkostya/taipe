@@ -5,6 +5,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 
 use taipe_core::Beat;
+use taipe_core::clock::{Clock, Instant};
 use taipe_roles::heartbeat::Heartbeat;
 
 /// What a [`Counted`] heartbeat was told.
@@ -41,6 +42,19 @@ impl Beat for Counted {
 impl Heartbeat for Counted {
     fn serving(&self) {
         self.tell(Told::Serving);
+    }
+}
+
+/// A clock that stands still.
+pub(crate) struct Still;
+
+impl Clock for Still {
+    fn now(&self) -> Instant {
+        Instant::from_nanos(1 << 40)
+    }
+
+    fn wall(&self) -> jiff::Timestamp {
+        jiff::Timestamp::UNIX_EPOCH
     }
 }
 
