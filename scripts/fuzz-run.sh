@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs every fuzz target for a fixed number of inputs from a fixed seed, failing on the first crash.
+# Runs every fuzz target for a fixed number of inputs, failing on the first crash.
 set -euo pipefail
 
 runs=20000
