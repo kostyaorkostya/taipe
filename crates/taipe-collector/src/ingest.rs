@@ -2701,4 +2701,171 @@ mod tests {
         assert!(matches!(ingestion.streams[&stream].state, State::Unknown));
         assert_eq!(tries(&ingestion), 0, "rewritten as opened");
     }
+
+    /// Real discovery whose root opens through a [`OneAtATime`], which it
+    /// asserts holds no file open each time it is polled: whenever ingestion
+    /// awaits and discovery runs.
+    struct WatchedRoots {
+        roots: crate::Roots,
+        root: Rc<OneAtATime>,
+    }
+
+    impl Discover for WatchedRoots {
+        fn changed(&mut self) -> Waiting<'_, io::Result<Vec<Changed>>> {
+            let root = Rc::clone(&self.root);
+            let mut changed = self.roots.changed();
+            Box::pin(std::future::poll_fn(move |cx| {
+                assert_eq!(root.open_below(), 0, "a file is open as discovery runs");
+                let std::task::Poll::Ready(found) = changed.as_mut().poll(cx) else {
+                    return std::task::Poll::Pending;
+                };
+                assert_eq!(root.open_below(), 0, "a file is open once discovery looked");
+                std::task::Poll::Ready(found.map(|found| {
+                    found
+                        .into_iter()
+                        .map(|mut changed| {
+                            changed.at.root = Rc::clone(&root) as Rc<dyn crate::Open>;
+                            changed
+                        })
+                        .collect()
+                }))
+            }))
+        }
+
+        fn forget(&mut self) {
+            self.roots.forget();
+        }
+
+        fn forget_file(&mut self, stream: &[u8]) {
+            self.roots.forget_file(stream);
+        }
+    }
+
+    /// The in-memory upload, asserting that no file below `root` is open
+    /// each time ingestion is about to await it.
+    struct WatchedUpload {
+        upload: Rc<RefCell<MemoryUpload>>,
+        root: Rc<OneAtATime>,
+    }
+
+    impl WatchedUpload {
+        fn awaited(&self) {
+            assert_eq!(
+                self.root.open_below(),
+                0,
+                "a file is open as ingestion awaits"
+            );
+        }
+    }
+
+    impl Upload for WatchedUpload {
+        fn limits(&self) -> Limits {
+            self.upload.borrow().limits()
+        }
+
+        fn start_nonce(&self) -> StartNonce {
+            self.upload.borrow().start_nonce()
+        }
+
+        fn last_start(&self) -> Instant {
+            self.upload.borrow().last_start()
+        }
+
+        fn head(&mut self, stream: &[u8]) -> Result<(), UploadError> {
+            self.upload.borrow_mut().head(stream)
+        }
+
+        fn append(&mut self, stream: &[u8], append: &Append) -> Result<(), UploadError> {
+            self.upload.borrow_mut().append(stream, append)
+        }
+
+        fn answer(&mut self) -> Waiting<'_, Result<Answer, UploadError>> {
+            self.awaited();
+            let answer = self.upload.borrow_mut().answer().now_or_never();
+            Box::pin(async { answer.expect("the in-memory upload answers at once") })
+        }
+
+        fn spoken(&mut self) -> Waiting<'_, ()> {
+            self.awaited();
+            Box::pin(std::future::pending())
+        }
+
+        fn take_end(&mut self) -> Waiting<'_, ()> {
+            self.awaited();
+            Box::pin(std::future::pending())
+        }
+
+        fn reconnect(&mut self) -> Waiting<'_, Result<(), UploadError>> {
+            self.awaited();
+            let reconnected = self.upload.borrow_mut().reconnect().now_or_never();
+            Box::pin(async { reconnected.expect("the in-memory upload reconnects at once") })
+        }
+
+        fn finish(&mut self) -> Waiting<'_, Result<(), UploadError>> {
+            self.awaited();
+            let finished = self.upload.borrow_mut().finish().now_or_never();
+            Box::pin(async { finished.expect("the in-memory upload finishes at once") })
+        }
+    }
+
+    #[compio::test]
+    async fn running_on_real_discovery_holds_no_file_open_while_it_waits() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut written = Vec::new();
+        for n in 0..4 {
+            crate::testing::write(
+                dir.path(),
+                &format!("p/s{n}.jsonl"),
+                &format!("{n}a\n{n}b\n"),
+            );
+            written.extend([format!("{n}a\n"), format!("{n}b\n")]);
+        }
+        crate::testing::write(dir.path(), "p/s/tool-results/t.txt", "out");
+        written.push("out".to_owned());
+        written.sort();
+        let roots = crate::Roots::open(
+            &[claude_root(dir.path())],
+            Duration::from_secs(3600),
+            Box::new(Settling(Cell::new(SystemClock.now()))),
+        )
+        .unwrap();
+        let root = OneAtATime::new(dir.path());
+        let mut memory = MemoryUpload::new(Limits::new(MIN_LINE_CEILING, 2).unwrap());
+        memory.last_start_after(3);
+        let memory = Rc::new(RefCell::new(memory));
+        let mut upload = WatchedUpload {
+            upload: Rc::clone(&memory),
+            root: Rc::clone(&root),
+        };
+        let clock = Stepped::new();
+        let mut ingestion = Ingestion::new(&mut upload, &clock);
+        let watching = Rc::clone(&memory);
+        let entries = written.len();
+        let mut polls = 0;
+        let stop: Waiting<'static, ()> = Box::pin(std::future::poll_fn(move |cx| {
+            polls += 1;
+            assert!(polls < 100_000, "ingestion did not store every file");
+            let stored = watching
+                .borrow()
+                .log()
+                .read(Lsn(1), ReadLimit::UNLIMITED)
+                .unwrap()
+                .len();
+            if stored == entries {
+                std::task::Poll::Ready(())
+            } else {
+                cx.waker().wake_by_ref();
+                std::task::Poll::Pending
+            }
+        }));
+        let discover = WatchedRoots {
+            roots,
+            root: Rc::clone(&root),
+        };
+        ingestion.run(Box::new(discover), stop).await.unwrap();
+        drop(ingestion);
+        assert_eq!(texts(&memory.borrow()), written);
+        assert!(memory.borrow().finished > 0, "a connection was replaced");
+        assert!(root.opens() >= 5, "every file was opened through the check");
+    }
 }
