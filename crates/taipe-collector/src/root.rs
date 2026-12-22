@@ -108,6 +108,15 @@ impl FileId {
         Ok(Self::from(&fstat(fd)?))
     }
 
+    /// Whether a transcript found in this state is not the file last
+    /// offered, or last found rewritten, as `earlier`, grown since, nor
+    /// still holds the `read_to` bytes read of it: what makes its stream
+    /// verified in full again.
+    #[must_use]
+    pub fn rewrites(&self, earlier: &Self, read_to: u64) -> bool {
+        !self.grew_from(earlier) || read_to > self.size
+    }
+
     #[must_use]
     pub fn grew_from(&self, earlier: &Self) -> bool {
         self.dev == earlier.dev

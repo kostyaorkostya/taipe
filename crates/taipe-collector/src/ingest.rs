@@ -122,7 +122,7 @@ impl<'a> Ingestion<'a> {
                     );
                 }
                 Some(stream) => {
-                    if stream.rewritten_by(&changed.id)
+                    if changed.id.rewrites(&stream.id, stream.state.read_to())
                         && stream.kind == FileKind::Lines
                         && !matches!(stream.state, State::Corrupt)
                     {
@@ -338,7 +338,12 @@ impl<'a> Ingestion<'a> {
         if stream.sent.is_some() {
             return Ok(false);
         }
-        let file = match stream.state {
+        let sent = match &mut stream.state {
+            State::Corrupt => return Ok(false),
+            State::Unknown => {
+                self.upload.head(path)?;
+                Sent::Head
+            }
             State::Lines { .. } | State::Written { .. } if !stream.stale => return Ok(false),
             State::Lines { .. }
                 if stream
@@ -348,28 +353,20 @@ impl<'a> Ingestion<'a> {
             {
                 return Ok(false);
             }
-            State::Lines { .. } => {
+            State::Lines { head, reader } => {
                 stream.nul.until = None;
                 let (file, opened) = stream.at.open().map_err(Unread::opening)?;
-                if stream.rewritten_by(&opened) {
+                if opened.rewrites(&stream.id, reader.read_to()) {
                     stream.state = State::Unknown;
                     stream.id = opened;
                     stream.nul = Nul::default();
+                    self.upload.head(path)?;
+                    stream.sent = Some(Sent::Head);
+                    return Ok(true);
                 }
-                Some(file)
-            }
-            State::Written { .. } => Some(stream.at.open().map_err(Unread::opening)?.0),
-            State::Unknown | State::Corrupt => None,
-        };
-        let sent = match (&mut stream.state, &file) {
-            (State::Unknown, _) => {
-                self.upload.head(path)?;
-                Sent::Head
-            }
-            (State::Lines { head, reader }, Some(file)) => {
                 let admit = stream.nul.tries >= Nul::TRIES;
                 let offset = reader.offset();
-                let batch = reader.next_batch(file, admit)?;
+                let batch = reader.next_batch(&file, admit)?;
                 if batch.end > offset {
                     stream.nul = Nul::default();
                 }
@@ -390,9 +387,10 @@ impl<'a> Ingestion<'a> {
                 self.upload.append(path, &append)?;
                 Sent::Append(after)
             }
-            (State::Written { head }, Some(file)) => {
-                let line = read_whole(file, self.limits.line)?;
-                let id = FileId::of(file)?;
+            State::Written { head } => {
+                let (file, _) = stream.at.open().map_err(Unread::opening)?;
+                let line = read_whole(&file, self.limits.line)?;
+                let id = FileId::of(&file)?;
                 stream.stale = false;
                 let Some(line) = line else {
                     return Ok(false);
@@ -410,7 +408,6 @@ impl<'a> Ingestion<'a> {
                 self.upload.append(path, &append)?;
                 Sent::Append(after)
             }
-            _ => return Ok(false),
         };
         stream.sent = Some(sent);
         Ok(true)
@@ -608,13 +605,6 @@ impl Stream {
         }
         self.stale = true;
     }
-
-    /// Whether the file found as `id` is not the one last offered, or last
-    /// found rewritten, grown: what makes a transcript's stream verified in
-    /// full again.
-    fn rewritten_by(&self, id: &FileId) -> bool {
-        !id.grew_from(&self.id) || self.state.read_past(id.size)
-    }
 }
 
 impl State {
@@ -630,8 +620,13 @@ impl State {
         })
     }
 
-    fn read_past(&self, size: u64) -> bool {
-        matches!(self, Self::Lines { reader, .. } if reader.read_to() > size)
+    /// Returns how far a transcript's stream has read its file, and 0 for
+    /// any other.
+    fn read_to(&self) -> u64 {
+        match self {
+            Self::Lines { reader, .. } => reader.read_to(),
+            Self::Unknown | Self::Written { .. } | Self::Corrupt => 0,
+        }
     }
 
     fn holds(file: &File, limit: LineLimit, head: Head) -> io::Result<bool> {
