@@ -21,7 +21,7 @@ mod upload;
 pub use config::{CollectorConfig, ConfigError, RootConfig, RootName};
 #[cfg(test)]
 use discover::Changes;
-pub use discover::{Changed, Discover, Waiting};
+pub use discover::{Changed, Discover, FileAt, Open, Waiting};
 pub use ingest::Ingestion;
 pub use patterns::{BadPattern, FileKind, FilePatterns};
 pub use read::LineLimit;

@@ -16,7 +16,7 @@ use tracing::warn;
 
 use taipe_core::log;
 
-use crate::{FileKind, FilePatterns, RootConfig, RootName};
+use crate::{FileKind, FilePatterns, Open, RootConfig, RootName};
 
 /// A directory the collector tails, open, so that every path under it
 /// resolves beneath it, through no symlink.
@@ -138,6 +138,11 @@ impl Root {
         .union(OFlags::NONBLOCK)
         .union(OFlags::NOCTTY)
         .union(OFlags::CLOEXEC);
+
+    /// How a file under the root is looked at: a descriptor of whatever is
+    /// at the path, a symlink at its end included, which needs no permission
+    /// on it and reads nothing.
+    const PATH: OFlags = OFlags::PATH.union(OFlags::NOFOLLOW).union(OFlags::CLOEXEC);
 
     /// Opens the root `config` names. Its own path may pass through
     /// symlinks, as the operator set it. Paths under it open with
@@ -299,6 +304,25 @@ impl Root {
         Ok((File::from(fd), FileId::from(&stat)))
     }
 
+    /// Returns the state of the file at `relative` under the root, or `None`
+    /// if what is there is not a regular file.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of reaching it, which a symlink on the way is, and
+    /// [`io::ErrorKind::InvalidInput`] for a path that is not plainly under
+    /// the root.
+    pub fn stat_file(&self, relative: &Path) -> io::Result<Option<FileId>> {
+        if relative.as_os_str().is_empty() {
+            return Err(Self::outside(relative));
+        }
+        let stat = fstat(self.open_beneath(relative, Self::PATH)?)?;
+        Ok(
+            (FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile)
+                .then(|| FileId::from(&stat)),
+        )
+    }
+
     fn open_beneath(&self, relative: &Path, flags: OFlags) -> io::Result<OwnedFd> {
         if !relative
             .components()
@@ -317,6 +341,12 @@ impl Root {
             io::ErrorKind::InvalidInput,
             format!("{} is not a path under the root", relative.display()),
         )
+    }
+}
+
+impl Open for Root {
+    fn open(&self, relative: &Path) -> io::Result<(File, FileId)> {
+        self.open_file(relative)
     }
 }
 
@@ -436,6 +466,52 @@ mod tests {
             assert!(root.open_file(Path::new("")).is_err());
             let fifo = root.open_file(Path::new("p/f.jsonl")).unwrap_err();
             assert_eq!(fifo.kind(), io::ErrorKind::InvalidInput);
+        }
+    }
+
+    #[test]
+    fn a_file_is_looked_at_beneath_the_root_without_being_read() {
+        let tree = tempfile::TempDir::new().unwrap();
+        let outside = tempfile::TempDir::new().unwrap();
+        let dir = tree.path();
+        write(dir, "p/s.jsonl", "{}\n");
+        write(dir, "p/locked.jsonl", "{}\n");
+        std::fs::set_permissions(
+            dir.join("p/locked.jsonl"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o000),
+        )
+        .unwrap();
+        write(outside.path(), "x.jsonl", "{}\n");
+        symlink(outside.path(), dir.join("out")).unwrap();
+        symlink(dir.join("p/s.jsonl"), dir.join("p/l.jsonl")).unwrap();
+        rustix::fs::mkfifoat(rustix::fs::CWD, dir.join("p/f.jsonl"), Mode::RUSR).unwrap();
+        for beneath in [root(dir).beneath, &ByComponent] {
+            let root = Root {
+                beneath,
+                ..root(dir)
+            };
+            let (_, opened) = root.open_file(Path::new("p/s.jsonl")).unwrap();
+            assert_eq!(
+                root.stat_file(Path::new("p/s.jsonl")).unwrap(),
+                Some(opened)
+            );
+            assert_eq!(
+                root.stat_file(Path::new("p/locked.jsonl"))
+                    .unwrap()
+                    .map(|id| id.size),
+                Some(3)
+            );
+            assert_eq!(root.stat_file(Path::new("p/l.jsonl")).unwrap(), None);
+            assert_eq!(root.stat_file(Path::new("p/f.jsonl")).unwrap(), None);
+            assert_eq!(root.stat_file(Path::new("p")).unwrap(), None);
+            let through = root.stat_file(Path::new("out/x.jsonl")).unwrap_err();
+            let refused = [rustix::io::Errno::LOOP, rustix::io::Errno::NOTDIR]
+                .map(|errno| Some(errno.raw_os_error()));
+            assert!(refused.contains(&through.raw_os_error()), "{through}");
+            let gone = root.stat_file(Path::new("p/gone.jsonl")).unwrap_err();
+            assert_eq!(gone.kind(), io::ErrorKind::NotFound);
+            assert!(root.stat_file(Path::new("../x.jsonl")).is_err());
+            assert!(root.stat_file(Path::new("")).is_err());
         }
     }
 

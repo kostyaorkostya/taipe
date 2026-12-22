@@ -1,9 +1,12 @@
 #[cfg(test)]
 use std::collections::VecDeque;
+use std::fmt;
 use std::fs::File;
 use std::future::Future;
 use std::io;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::rc::Rc;
 
 use bytes::Bytes;
 use taipe_core::log;
@@ -23,12 +26,44 @@ pub trait Discover {
     fn forget(&mut self);
 }
 
+/// Opens the files beneath a root.
+pub trait Open: fmt::Debug {
+    /// Opens the regular file at `relative` under the root for reading, and
+    /// returns it with its state as opened.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of opening it, which a symlink anywhere on the way
+    /// is, and [`io::ErrorKind::InvalidInput`] for a file that is not a
+    /// regular one.
+    fn open(&self, relative: &Path) -> io::Result<(File, FileId)>;
+}
+
+/// Where a file is: the root that opens it and its path under that root.
+#[derive(Clone, Debug)]
+pub struct FileAt {
+    pub root: Rc<dyn Open>,
+    pub relative: PathBuf,
+}
+
+impl FileAt {
+    /// Opens the file that is at the path now.
+    ///
+    /// # Errors
+    ///
+    /// As [`Open::open`].
+    pub fn open(&self) -> io::Result<(File, FileId)> {
+        self.root.open(&self.relative)
+    }
+}
+
+/// A file discovery found changed, by where it is and its state as found.
 #[derive(Debug)]
 pub struct Changed {
     pub stream: Bytes,
     pub harness: log::Harness,
     pub kind: FileKind,
-    pub file: File,
+    pub at: FileAt,
     pub id: FileId,
 }
 

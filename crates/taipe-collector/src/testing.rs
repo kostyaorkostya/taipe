@@ -1,10 +1,18 @@
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::Path;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::fd::RawFd;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use taipe_core::log;
+use tracing::field::{Field, Visit};
+use tracing::{Event, Level, Metadata, span};
 
-use crate::{FilePatterns, RootConfig, RootName};
+use crate::{FileAt, FileId, FilePatterns, Open, Root, RootConfig, RootName};
 
 pub fn claude_root(dir: &Path) -> RootConfig {
     RootConfig {
@@ -32,6 +40,154 @@ pub fn write(dir: &Path, relative: &str, text: &str) {
 pub fn append(path: &Path, text: &str) {
     let mut file = OpenOptions::new().append(true).open(path).unwrap();
     file.write_all(text.as_bytes()).unwrap();
+}
+
+/// Opens the files beneath a real root over a directory, as discovery's
+/// roots do, after asserting that no file below the directory is open: the
+/// collector holds at most one file of its roots open at any instant.
+#[derive(Debug)]
+pub struct OneAtATime {
+    root: Root,
+    dir: PathBuf,
+    next: RefCell<VecDeque<Opening>>,
+    kept: RefCell<Vec<RawFd>>,
+    opens: Cell<usize>,
+}
+
+/// What an open of [`OneAtATime`] does instead of opening the file.
+#[derive(Debug)]
+pub enum Opening {
+    /// Opens the file for writing only, so that reading it fails.
+    WriteOnly,
+}
+
+impl OneAtATime {
+    pub fn new(dir: &Path) -> Rc<Self> {
+        Rc::new(Self {
+            root: Root::open(&claude_root(dir)).unwrap(),
+            dir: dir.canonicalize().unwrap(),
+            next: RefCell::default(),
+            kept: RefCell::default(),
+            opens: Cell::new(0),
+        })
+    }
+
+    /// Has the next open not queued before it do `opening`.
+    pub fn then(&self, opening: Opening) {
+        self.next.borrow_mut().push_back(opening);
+    }
+
+    /// Leaves `fd`, which the test holds below the directory on purpose, out
+    /// of the count.
+    pub fn keep(&self, fd: RawFd) {
+        self.kept.borrow_mut().push(fd);
+    }
+
+    pub fn opens(&self) -> usize {
+        self.opens.get()
+    }
+
+    /// Returns how many files below the directory the process holds open,
+    /// those kept left out.
+    pub fn open_below(&self) -> usize {
+        let kept = self.kept.borrow();
+        fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|entry| {
+                let entry = entry.ok()?;
+                let fd: RawFd = entry.file_name().to_str()?.parse().ok()?;
+                let target = fs::read_link(entry.path()).ok()?;
+                (!kept.contains(&fd) && target != self.dir && target.starts_with(&self.dir))
+                    .then_some(())
+            })
+            .count()
+    }
+
+    pub fn at(self: &Rc<Self>, relative: &str) -> FileAt {
+        FileAt {
+            root: Rc::clone(self) as Rc<dyn Open>,
+            relative: relative.into(),
+        }
+    }
+
+    /// Returns the state of the file at `relative`, as discovery finds it.
+    pub fn stat(&self, relative: &str) -> FileId {
+        self.root.stat_file(Path::new(relative)).unwrap().unwrap()
+    }
+}
+
+impl Open for OneAtATime {
+    fn open(&self, relative: &Path) -> io::Result<(File, FileId)> {
+        assert_eq!(
+            self.open_below(),
+            0,
+            "a file of the root is open as {} is opened",
+            relative.display()
+        );
+        self.opens.set(self.opens.get() + 1);
+        match self.next.borrow_mut().pop_front() {
+            Some(Opening::WriteOnly) => {
+                let file = File::options().write(true).open(self.dir.join(relative))?;
+                let id = FileId::of(&file)?;
+                Ok((file, id))
+            }
+            None => self.root.open(relative),
+        }
+    }
+}
+
+/// Records the message of every warning reported while it is the default,
+/// set with [`tracing::dispatcher::set_default`].
+#[derive(Clone, Default)]
+pub struct Warnings(Arc<Mutex<Vec<String>>>);
+
+impl Warnings {
+    /// Returns how many warnings said `message`.
+    pub fn said(&self, message: &str) -> usize {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|said| *said == message)
+            .count()
+    }
+}
+
+impl tracing::Subscriber for Warnings {
+    fn enabled(&self, _: &Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+        span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+
+    fn event(&self, event: &Event<'_>) {
+        if *event.metadata().level() == Level::WARN {
+            let mut message = Message::default();
+            event.record(&mut message);
+            self.0.lock().unwrap().push(message.0);
+        }
+    }
+
+    fn enter(&self, _: &span::Id) {}
+
+    fn exit(&self, _: &span::Id) {}
+}
+
+#[derive(Default)]
+struct Message(String);
+
+impl Visit for Message {
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        if field.name() == "message" {
+            self.0 = format!("{value:?}");
+        }
+    }
 }
 
 /// Numbers drawn from a seed, the same for the same seed on every run:

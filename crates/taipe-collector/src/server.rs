@@ -638,7 +638,6 @@ impl From<ingest::Error> for UploadError {
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
-    use std::fs::File;
     use std::rc::Rc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -658,7 +657,7 @@ mod tests {
 
     use super::*;
     use crate::service::{Exit, RunError};
-    use crate::{Changed, Changes, FileId, FileKind, Ingestion};
+    use crate::{Changed, Changes, FileKind, Ingestion};
 
     const SERVER: [u8; 32] = [42; 32];
     /// The lifetime, in nanoseconds, every connection's reply announces.
@@ -1726,14 +1725,14 @@ mod tests {
         let fit = IngestClient::MAX_LINE_HEADERS / 4;
         let written: Vec<String> = (0..2 * fit + 10).map(|n| format!("{}\n", n % 10)).collect();
         std::fs::write(&path, written.concat()).unwrap();
-        let file = File::open(&path).unwrap();
+        let root = crate::testing::OneAtATime::new(dir.path());
         let mut changes = Changes::default();
         changes.push(vec![Changed {
             stream: "claude/s.jsonl".into(),
             harness: "claude-code-cli".into(),
             kind: FileKind::Lines,
-            id: FileId::of(&file).unwrap(),
-            file,
+            at: root.at("s.jsonl"),
+            id: root.stat("s.jsonl"),
         }]);
         let limits = ingest::Limits {
             line_ceiling: 16 << 20,
@@ -2323,14 +2322,14 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("s.jsonl");
         std::fs::write(&path, "a\n").unwrap();
-        let file = File::open(&path).unwrap();
+        let root = crate::testing::OneAtATime::new(dir.path());
         let mut changes = Changes::default();
         changes.push(vec![Changed {
             stream: "claude/s.jsonl".into(),
             harness: "claude-code-cli".into(),
             kind: FileKind::Lines,
-            id: FileId::of(&file).unwrap(),
-            file,
+            at: root.at("s.jsonl"),
+            id: root.stat("s.jsonl"),
         }]);
         let (listener, address) = listener().await;
         let clock = At::new(SystemClock.now());

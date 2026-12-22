@@ -12,6 +12,7 @@ use std::fs::{self, File, OpenOptions};
 use std::future::poll_fn;
 use std::io;
 use std::ops::Range;
+use std::os::fd::AsRawFd;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
@@ -28,7 +29,7 @@ use taipe_wire::noise::StartNonce;
 
 use super::{Ingestion, Offers};
 use crate::memory::{Fault, MemoryUpload};
-use crate::testing::Draws;
+use crate::testing::{Draws, OneAtATime};
 use crate::{Answer, Changed, Discover, FileId, FileKind, Limits, Upload, UploadError, Waiting};
 
 #[derive(Clone, Debug)]
@@ -375,6 +376,9 @@ struct World {
     /// Files replaced by a rewrite, held open so that no later file takes
     /// their inode.
     replaced: Vec<File>,
+    /// The root ingestion opens the files through, which asserts that it
+    /// holds one open at a time.
+    root: Rc<OneAtATime>,
     upload: Rc<RefCell<MemoryUpload>>,
     looks: u64,
     offered: BTreeMap<usize, FileId>,
@@ -407,6 +411,7 @@ impl World {
             next: 0,
             files: Vec::new(),
             replaced: Vec::new(),
+            root: OneAtATime::new(dir),
             upload,
             looks: 0,
             offered: BTreeMap::new(),
@@ -577,6 +582,7 @@ impl World {
                     // Growing it makes the stat find it changed every time.
                     io::Write::write_all(&mut replaced, b"+").unwrap();
                 }
+                self.root.keep(replaced.as_raw_fd());
                 self.replaced.push(replaced);
                 written.content = text.clone().into_bytes();
                 written.held.push(written.content.clone());
@@ -634,8 +640,7 @@ impl World {
     /// with.
     fn look_at(&mut self, file: usize) {
         let written = &self.files[file];
-        let opened = File::open(self.dir.join(&written.name)).unwrap();
-        let id = FileId::of(&opened).unwrap();
+        let id = self.root.stat(&written.name);
         if written.truncated.is_none() {
             if self.offered.get(&file) == Some(&id) {
                 self.settling.remove(&file);
@@ -655,7 +660,7 @@ impl World {
             stream: written.stream().into(),
             harness: "claude-code-cli".into(),
             kind: written.kind,
-            file: opened,
+            at: self.root.at(&written.name),
             id,
         };
         let entry = (file, self.looks, changed);

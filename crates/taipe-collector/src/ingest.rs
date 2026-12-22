@@ -19,8 +19,8 @@ use taipe_wire::noise::StartNonce;
 use tracing::{error, info, warn};
 
 use crate::{
-    Answer, Changed, Discover, FileId, FileKind, Limits, LineLimit, LineReader, Stop, Upload,
-    UploadError, Waiting, read_whole,
+    Answer, Changed, Discover, FileAt, FileId, FileKind, Limits, LineLimit, LineReader, Stop,
+    Upload, UploadError, Waiting, read_whole,
 };
 
 pub struct Ingestion<'a> {
@@ -42,9 +42,9 @@ pub struct Ingestion<'a> {
 struct Stream {
     harness: log::Harness,
     kind: FileKind,
-    /// The file as last offered, closed while the stream is at rest, so that
-    /// streams many and quiet hold no descriptors.
-    file: Option<File>,
+    /// Where the file is, opened each time the stream reads it and closed
+    /// before anything is awaited, so that streams hold no descriptors.
+    at: FileAt,
     id: FileId,
     state: State,
     sent: Option<Sent>,
@@ -108,7 +108,7 @@ impl<'a> Ingestion<'a> {
                         Stream {
                             harness: changed.harness,
                             kind: changed.kind,
-                            file: Some(changed.file),
+                            at: changed.at,
                             id: changed.id,
                             state: State::Unknown,
                             sent: None,
@@ -119,16 +119,14 @@ impl<'a> Ingestion<'a> {
                     );
                 }
                 Some(stream) => {
-                    let rewritten = !changed.id.grew_from(&stream.id)
-                        || stream.state.read_past(changed.id.size);
-                    if rewritten
+                    if stream.rewritten_by(&changed.id)
                         && stream.kind == FileKind::Lines
                         && !matches!(stream.state, State::Corrupt)
                     {
                         stream.state = State::Unknown;
                     }
                     stream.stale = true;
-                    stream.file = Some(changed.file);
+                    stream.at = changed.at;
                     stream.id = changed.id;
                 }
             }
@@ -309,11 +307,7 @@ impl<'a> Ingestion<'a> {
             stream.queued = false;
             match self.turn(&path) {
                 Ok(true) => self.in_flight.push_back(path),
-                Ok(false) => {
-                    if let Some(stream) = self.streams.get_mut(&path) {
-                        stream.rest();
-                    }
-                }
+                Ok(false) => {}
                 Err(Failed::Read(error)) => {
                     warn!(stream = %String::from_utf8_lossy(&path), %error, "cannot read");
                 }
@@ -336,25 +330,34 @@ impl<'a> Ingestion<'a> {
         if stream.sent.is_some() {
             return Ok(false);
         }
-        let Some(file) = &stream.file else {
-            return Ok(false);
+        let file = match stream.state {
+            State::Lines { .. } | State::Written { .. } if !stream.stale => return Ok(false),
+            State::Lines { .. }
+                if stream
+                    .nul
+                    .until
+                    .is_some_and(|until| self.clock.now() < until) =>
+            {
+                return Ok(false);
+            }
+            State::Lines { .. } => {
+                stream.nul.until = None;
+                let (file, opened) = stream.at.open()?;
+                if stream.rewritten_by(&opened) {
+                    stream.state = State::Unknown;
+                    stream.id = opened;
+                }
+                Some(file)
+            }
+            State::Written { .. } => Some(stream.at.open()?.0),
+            State::Unknown | State::Corrupt => None,
         };
-        let sent = match &mut stream.state {
-            State::Corrupt => return Ok(false),
-            State::Unknown => {
+        let sent = match (&mut stream.state, &file) {
+            (State::Unknown, _) => {
                 self.upload.head(path)?;
                 Sent::Head
             }
-            State::Lines { head, reader } => {
-                if !stream.stale
-                    || stream
-                        .nul
-                        .until
-                        .is_some_and(|until| self.clock.now() < until)
-                {
-                    return Ok(false);
-                }
-                stream.nul.until = None;
+            (State::Lines { head, reader }, Some(file)) => {
                 let admit = stream.nul.tries >= Nul::TRIES;
                 let offset = reader.offset();
                 let batch = reader.next_batch(file, admit)?;
@@ -378,10 +381,7 @@ impl<'a> Ingestion<'a> {
                 self.upload.append(path, &append)?;
                 Sent::Append(after)
             }
-            State::Written { head } => {
-                if !stream.stale {
-                    return Ok(false);
-                }
+            (State::Written { head }, Some(file)) => {
                 let line = read_whole(file, self.limits.line)?;
                 let id = FileId::of(file)?;
                 stream.stale = false;
@@ -401,6 +401,7 @@ impl<'a> Ingestion<'a> {
                 self.upload.append(path, &append)?;
                 Sent::Append(after)
             }
+            _ => return Ok(false),
         };
         stream.sent = Some(sent);
         Ok(true)
@@ -552,11 +553,8 @@ impl Stream {
         self.stale = true;
         self.state = match self.kind {
             FileKind::Lines => {
-                let file = self
-                    .file
-                    .as_ref()
-                    .ok_or_else(|| io::Error::other("the stream's file is closed"))?;
-                State::lines(file, limit, head)?
+                let (file, _) = self.at.open()?;
+                State::lines(&file, limit, head)?
             }
             // `docs/spec/log.md` states in Appends that a stream exists only
             // with entries, so `Head::empty(0)` is the head a `Conflict`
@@ -575,11 +573,11 @@ impl Stream {
         self.stale = true;
     }
 
-    fn rest(&mut self) {
-        let settled = !self.stale && !matches!(self.state, State::Unknown);
-        if self.sent.is_none() && (settled || matches!(self.state, State::Corrupt)) {
-            self.file = None;
-        }
+    /// Whether the file found as `id` is not the one last offered, or last
+    /// found rewritten, grown: what makes a transcript's stream verified in
+    /// full again.
+    fn rewritten_by(&self, id: &FileId) -> bool {
+        !id.grew_from(&self.id) || self.state.read_past(id.size)
     }
 }
 
@@ -712,7 +710,7 @@ mod tests {
     use super::*;
 
     use crate::memory::{Fault, MemoryUpload};
-    use crate::testing::{append, claude_root};
+    use crate::testing::{OneAtATime, Opening, append, claude_root};
     use taipe_core::clock::SystemClock;
 
     fn limits() -> Limits {
@@ -720,14 +718,16 @@ mod tests {
     }
 
     fn changed(dir: &Path, relative: &str, kind: FileKind) -> Changed {
-        let file = File::open(dir.join(relative)).unwrap();
-        let id = FileId::of(&file).unwrap();
+        changed_at(&OneAtATime::new(dir), relative, kind)
+    }
+
+    fn changed_at(root: &Rc<OneAtATime>, relative: &str, kind: FileKind) -> Changed {
         Changed {
             stream: Bytes::from(format!("claude/{relative}")),
             harness: "claude-code-cli".into(),
             kind,
-            file,
-            id,
+            at: root.at(relative),
+            id: root.stat(relative),
         }
     }
 
@@ -1326,20 +1326,17 @@ mod tests {
         fs::write(dir.path().join("s/tool-results/t.txt"), "out").unwrap();
         let mut upload = MemoryUpload::new(limits());
         let mut ingestion = Ingestion::new(&mut upload, &taipe_core::clock::SystemClock);
+        let root = OneAtATime::new(dir.path());
         ingestion.offer(vec![
-            changed(dir.path(), "s.jsonl", FileKind::Lines),
-            changed(dir.path(), "s/tool-results/t.txt", FileKind::WriteOnce),
+            changed_at(&root, "s.jsonl", FileKind::Lines),
+            changed_at(&root, "s/tool-results/t.txt", FileKind::WriteOnce),
         ]);
         ingestion.settle().await.unwrap();
-        assert!(
-            ingestion
-                .streams
-                .values()
-                .all(|stream| stream.file.is_none())
-        );
+        assert_eq!(root.open_below(), 0);
         append(&dir.path().join("s.jsonl"), "\n");
-        ingestion.offer(lines(dir.path(), "s.jsonl"));
+        ingestion.offer(vec![changed_at(&root, "s.jsonl", FileKind::Lines)]);
         ingestion.settle().await.unwrap();
+        assert_eq!(root.open_below(), 0);
         drop(ingestion);
         assert_eq!(
             stored(&upload),
@@ -1976,14 +1973,14 @@ mod tests {
         let clock = ClockReadsAtMost::new(1000);
         let mut ingestion = Ingestion::new(&mut upload, &clock);
         ingestion.nul_wait = Duration::from_millis(10);
-        ingestion.offer(lines(dir.path(), "s.jsonl"));
+        let root = OneAtATime::new(dir.path());
+        ingestion.offer(vec![changed_at(&root, "s.jsonl", FileKind::Lines)]);
         ingestion.pump().unwrap();
         answer_next(&mut ingestion).await;
         ingestion.pump().unwrap();
         let path = Bytes::from("claude/s.jsonl");
         assert_eq!(ingestion.streams[&path].nul.tries, 1);
-        ingestion.streams.get_mut(&path).unwrap().file =
-            Some(File::options().write(true).open(&file).unwrap());
+        root.then(Opening::WriteOnly);
         clock.clock.advance(Duration::from_millis(10));
         run_until_discovery_is_asked(&mut ingestion).await;
         let stream = &ingestion.streams[&path];
@@ -2067,23 +2064,18 @@ mod tests {
         let clock = Stepped::new();
         upload.last_start_at(clock.now() + Duration::from_millis(10));
         let mut ingestion = Ingestion::new(&mut upload, &clock);
-        ingestion.offer(vec![changed(dir.path(), relative, FileKind::WriteOnce)]);
+        let root = OneAtATime::new(dir.path());
+        ingestion.offer(vec![changed_at(&root, relative, FileKind::WriteOnce)]);
         ingestion.pump().unwrap();
         answer_next(&mut ingestion).await;
         let path = Bytes::from(format!("claude/{relative}"));
-        let readable = ingestion
-            .streams
-            .get_mut(&path)
-            .unwrap()
-            .file
-            .replace(File::options().write(true).open(&file).unwrap());
+        root.then(Opening::WriteOnly);
         ingestion.pump().unwrap();
         assert!(ingestion.in_flight.is_empty());
         assert!(ingestion.streams[&path].stale, "the read failed");
         clock.advance(Duration::from_millis(10));
         assert!(ingestion.is_due_for_replacement());
         ingestion.replace_connection().await.unwrap();
-        ingestion.streams.get_mut(&path).unwrap().file = readable;
         ingestion.settle().await.unwrap();
         drop(ingestion);
         assert_eq!(stored(&upload), [line(0, 0, "out")]);
@@ -2103,20 +2095,15 @@ mod tests {
         }
         let clock = Stepped::new();
         let mut ingestion = Ingestion::new(&mut upload, &clock);
-        ingestion.offer(vec![changed(dir.path(), relative, FileKind::WriteOnce)]);
+        let root = OneAtATime::new(dir.path());
+        ingestion.offer(vec![changed_at(&root, relative, FileKind::WriteOnce)]);
         ingestion.pump().unwrap();
         answer_next(&mut ingestion).await;
         let path = Bytes::from(format!("claude/{relative}"));
-        let readable = ingestion
-            .streams
-            .get_mut(&path)
-            .unwrap()
-            .file
-            .replace(File::options().write(true).open(&file).unwrap());
+        root.then(Opening::WriteOnly);
         ingestion.pump().unwrap();
         assert!(ingestion.in_flight.is_empty());
         assert!(ingestion.streams[&path].stale, "the read failed");
-        ingestion.streams.get_mut(&path).unwrap().file = readable;
         ingestion.offer(lines(dir.path(), "u.jsonl"));
         ingestion.settle().await.unwrap();
         drop(ingestion);
@@ -2137,29 +2124,171 @@ mod tests {
         let clock = Stepped::new();
         let mut ingestion = Ingestion::new(&mut upload, &clock);
         ingestion.nul_wait = Duration::from_millis(10);
-        ingestion.offer(lines(dir.path(), "s.jsonl"));
+        let root = OneAtATime::new(dir.path());
+        ingestion.offer(vec![changed_at(&root, "s.jsonl", FileKind::Lines)]);
         ingestion.pump().unwrap();
         answer_next(&mut ingestion).await;
         ingestion.pump().unwrap();
         let path = Bytes::from("claude/s.jsonl");
         assert_eq!(ingestion.streams[&path].nul.tries, 1);
         fs::write(&file, "a\nc\n").unwrap();
-        let mut rewritten = lines(dir.path(), "s.jsonl");
-        let readable = std::mem::replace(
-            &mut rewritten[0].file,
-            File::options().write(true).open(&file).unwrap(),
-        );
-        ingestion.offer(rewritten);
+        ingestion.offer(vec![changed_at(&root, "s.jsonl", FileKind::Lines)]);
+        root.then(Opening::WriteOnly);
         ingestion.pump().unwrap();
         answer_next(&mut ingestion).await;
         ingestion.pump().unwrap();
         assert!(ingestion.in_flight.is_empty(), "no head is asked for again");
         assert_eq!(ingestion.next_wake(), None);
-        ingestion.streams.get_mut(&path).unwrap().file = Some(readable);
         ingestion.wake();
         ingestion.settle().await.unwrap();
         drop(ingestion);
         assert_eq!(upload.heads, 4, "one for each verification, and the retry");
         assert_eq!(stored(&upload), [line(0, 0, "a\n"), line(0, 1, "c\n")]);
+    }
+
+    /// A clock that moves on by discovery's settling time at each read, so
+    /// that a write-once file settles between two looks.
+    struct Settling(Cell<Instant>);
+
+    impl Clock for Settling {
+        fn now(&self) -> Instant {
+            let now = self.0.get();
+            self.0.set(now + crate::Roots::SETTLE);
+            now
+        }
+
+        fn wall(&self) -> jiff::Timestamp {
+            jiff::Timestamp::UNIX_EPOCH
+        }
+    }
+
+    #[compio::test]
+    async fn more_files_than_one_from_real_discovery_are_ingested_one_open_at_a_time() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut written = Vec::new();
+        for n in 0..4 {
+            crate::testing::write(
+                dir.path(),
+                &format!("p/s{n}.jsonl"),
+                &format!("{n}a\n{n}b\n"),
+            );
+            written.extend([format!("{n}a\n"), format!("{n}b\n")]);
+        }
+        crate::testing::write(dir.path(), "p/s/tool-results/t.txt", "out");
+        written.push("out".to_owned());
+        written.sort();
+        let mut roots = crate::Roots::open(
+            &[claude_root(dir.path())],
+            Duration::from_secs(3600),
+            Box::new(Settling(Cell::new(SystemClock.now()))),
+        )
+        .unwrap();
+        let root = OneAtATime::new(dir.path());
+        let mut upload = MemoryUpload::new(Limits::new(MIN_LINE_CEILING, 4).unwrap());
+        let clock = Stepped::new();
+        let mut ingestion = Ingestion::new(&mut upload, &clock);
+        for _ in 0..2 {
+            let mut changed = roots.changed().await.unwrap();
+            for changed in &mut changed {
+                changed.at.root = Rc::clone(&root) as Rc<dyn crate::Open>;
+            }
+            ingestion.offer(changed);
+            ingestion.settle().await.unwrap();
+        }
+        drop(ingestion);
+        assert_eq!(texts(&upload), written);
+        assert!(root.opens() >= 5, "every file was opened through the check");
+        assert_eq!(root.open_below(), 0);
+    }
+
+    #[compio::test]
+    async fn transcripts_that_grow_at_every_answer_leave_another_file_its_turn() {
+        let dir = tempfile::TempDir::new().unwrap();
+        for name in ["a.jsonl", "b.jsonl", "c.jsonl"] {
+            fs::write(dir.path().join(name), "x\n").unwrap();
+        }
+        let root = OneAtATime::new(dir.path());
+        let mut upload = MemoryUpload::new(Limits::new(MIN_LINE_CEILING, 2).unwrap());
+        let clock = Stepped::new();
+        let mut ingestion = Ingestion::new(&mut upload, &clock);
+        let growing = ["a.jsonl", "b.jsonl"];
+        let offer = |ingestion: &mut Ingestion<'_>, names: &[&str]| {
+            let changed = names
+                .iter()
+                .map(|name| changed_at(&root, name, FileKind::Lines))
+                .collect();
+            ingestion.offer(changed);
+        };
+        offer(&mut ingestion, &growing);
+        offer(&mut ingestion, &["c.jsonl"]);
+        let c = Bytes::from("claude/c.jsonl");
+        let mut answers = 0;
+        while answers < 50 {
+            ingestion.pump().unwrap();
+            if matches!(
+                &ingestion.streams[&c].state,
+                State::Lines { head, .. } if head.end == 2
+            ) {
+                break;
+            }
+            for name in growing {
+                append(&dir.path().join(name), "y\n");
+            }
+            offer(&mut ingestion, &growing);
+            answer_next(&mut ingestion).await;
+            answers += 1;
+        }
+        assert!(answers < 50, "c's line was stored within 50 answers");
+    }
+
+    #[compio::test]
+    async fn a_transcript_replaced_between_its_offer_and_its_opening_is_the_next_generation() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("s.jsonl");
+        fs::write(&path, "a\n").unwrap();
+        let root = OneAtATime::new(dir.path());
+        let mut upload = MemoryUpload::new(limits());
+        let clock = Stepped::new();
+        let mut ingestion = Ingestion::new(&mut upload, &clock);
+        ingestion.offer(vec![changed_at(&root, "s.jsonl", FileKind::Lines)]);
+        ingestion.settle().await.unwrap();
+        append(&path, "b\n");
+        ingestion.offer(vec![changed_at(&root, "s.jsonl", FileKind::Lines)]);
+        fs::write(dir.path().join("new"), "x\n").unwrap();
+        fs::rename(dir.path().join("new"), &path).unwrap();
+        let replaced = root.stat("s.jsonl");
+        ingestion.settle().await.unwrap();
+        let path = Bytes::from("claude/s.jsonl");
+        assert_eq!(ingestion.streams[&path].id.ino, replaced.ino);
+        drop(ingestion);
+        assert_eq!(upload.heads, 2, "the first offer's, and the rewrite's");
+        assert_eq!(stored(&upload), [line(0, 0, "a\n"), line(1, 0, "x\n")]);
+    }
+
+    #[compio::test]
+    async fn a_write_once_file_replaced_after_its_offer_is_sent_only_once_offered_again() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let relative = "s/tool-results/t.txt";
+        crate::testing::write(dir.path(), relative, "out");
+        let root = OneAtATime::new(dir.path());
+        let mut upload = MemoryUpload::new(limits());
+        let clock = Stepped::new();
+        let mut ingestion = Ingestion::new(&mut upload, &clock);
+        ingestion.offer(vec![changed_at(&root, relative, FileKind::WriteOnce)]);
+        crate::testing::write(dir.path(), "new", "more");
+        fs::rename(dir.path().join("new"), dir.path().join(relative)).unwrap();
+        ingestion.settle().await.unwrap();
+        let path = Bytes::from(format!("claude/{relative}"));
+        assert!(
+            matches!(
+                ingestion.streams[&path].state,
+                State::Written { head: None }
+            ),
+            "nothing was sent"
+        );
+        ingestion.offer(vec![changed_at(&root, relative, FileKind::WriteOnce)]);
+        ingestion.settle().await.unwrap();
+        drop(ingestion);
+        assert_eq!(stored(&upload), [line(0, 0, "more")]);
     }
 }

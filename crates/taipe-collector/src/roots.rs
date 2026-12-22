@@ -5,6 +5,7 @@ use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Duration;
 use taipe_core::clock::Instant;
 
@@ -15,10 +16,10 @@ use tracing::warn;
 
 use taipe_core::clock::Clock;
 
-use crate::{Changed, Discover, FileId, FileKind, Root, RootConfig, RootName, Waiting};
+use crate::{Changed, Discover, FileAt, FileId, FileKind, Root, RootConfig, RootName, Waiting};
 
 pub struct Roots {
-    opened: Vec<Root>,
+    opened: Vec<Rc<Root>>,
     inotify: PollFd<OwnedFd>,
     buffer: Vec<MaybeUninit<u8>>,
     watches: HashMap<i32, (usize, PathBuf)>,
@@ -69,11 +70,13 @@ impl Roots {
         let roots = configs
             .iter()
             .map(|config| {
-                Root::open(config).map_err(|source| RootsError::Root {
-                    name: config.name.clone(),
-                    path: config.path.clone(),
-                    source,
-                })
+                Root::open(config)
+                    .map(Rc::new)
+                    .map_err(|source| RootsError::Root {
+                        name: config.name.clone(),
+                        path: config.path.clone(),
+                        source,
+                    })
             })
             .collect::<Result<Vec<_>, _>>()?;
         let inotify =
@@ -183,10 +186,21 @@ impl Roots {
         changed: &mut Vec<Changed>,
     ) {
         let key = (root, path);
-        let Ok((file, id)) = self.opened[root].open_file(&key.1) else {
-            self.offered.remove(&key);
-            self.settling.remove(&key);
-            return;
+        let id = match self.opened[root].stat_file(&key.1) {
+            Ok(Some(id)) => id,
+            Ok(None) => {
+                self.offered.remove(&key);
+                self.settling.remove(&key);
+                return;
+            }
+            Err(error) => {
+                if error.kind() != io::ErrorKind::NotFound {
+                    warn!(root = %self.opened[root].name(), path = %key.1.display(), %error, "cannot open");
+                }
+                self.offered.remove(&key);
+                self.settling.remove(&key);
+                return;
+            }
         };
         if self.offered.get(&key) == Some(&id) {
             self.settling.remove(&key);
@@ -210,12 +224,16 @@ impl Roots {
             return;
         };
         let harness = root_of.harness().clone();
+        let at = FileAt {
+            root: Rc::<Root>::clone(root_of),
+            relative: key.1.clone(),
+        };
         self.offered.insert(key, id);
         changed.push(Changed {
             stream,
             harness,
             kind,
-            file,
+            at,
             id,
         });
     }
@@ -298,7 +316,9 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     use super::*;
-    use crate::testing::{append, claude_root, write};
+    use bytes::Bytes;
+
+    use crate::testing::{Warnings, append, claude_root, write};
 
     const HOUR: Duration = Duration::from_secs(3600);
     const WITHIN: Duration = Duration::from_secs(2);
@@ -442,5 +462,45 @@ mod tests {
         let mut roots = roots(dir, Duration::from_millis(30));
         assert_eq!(next(&mut roots, WITHIN).await.len(), 1);
         assert_eq!(next(&mut roots, Duration::from_millis(300)).await, []);
+    }
+
+    #[compio::test]
+    async fn what_is_not_a_regular_file_is_skipped_silently_and_another_error_is_warned() {
+        let tree = tempfile::TempDir::new().unwrap();
+        let dir = tree.path();
+        write(dir, "p/s.jsonl", "a\n");
+        let mut roots = roots(dir, HOUR);
+        assert_eq!(next(&mut roots, WITHIN).await.len(), 1);
+        let warnings = Warnings::default();
+        let _reporting =
+            tracing::dispatcher::set_default(&tracing::Dispatch::new(warnings.clone()));
+        let now = roots.clock.now();
+        symlink(dir.join("p/s.jsonl"), dir.join("p/l.jsonl")).unwrap();
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            dir.join("p/f.jsonl"),
+            rustix::fs::Mode::RUSR,
+        )
+        .unwrap();
+        roots.read_events().unwrap();
+        assert!(roots.look(now).is_empty(), "named by an event");
+        roots.to_walk = Roots::every_root(1);
+        assert!(roots.look(now).is_empty(), "found by a walk");
+        assert_eq!(warnings.said("cannot open"), 0);
+        fs::rename(dir.join("p"), dir.join("q")).unwrap();
+        symlink(dir.join("q"), dir.join("p")).unwrap();
+        append(&dir.join("q/s.jsonl"), "b\n");
+        roots.read_events().unwrap();
+        let offered: Vec<_> = roots
+            .look(now)
+            .into_iter()
+            .map(|changed| changed.stream)
+            .collect();
+        assert_eq!(offered, [Bytes::from("claude/q/s.jsonl")]);
+        assert_eq!(
+            warnings.said("cannot open"),
+            1,
+            "the symlink on the way to p/s.jsonl"
+        );
     }
 }
