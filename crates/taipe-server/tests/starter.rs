@@ -2716,7 +2716,7 @@ fn the_starter_tells_systemd_once_every_process_served_and_which_serve_after() {
         "READY=1\nSTATUS=every process serves\n"
     );
     let spawned: BTreeSet<String> = server
-        .reported("spawned", 1)
+        .reported("spawned", 12)
         .iter()
         .map(|line| line["fields"]["role"].as_str().unwrap().to_owned())
         .collect();
