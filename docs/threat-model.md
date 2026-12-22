@@ -358,13 +358,13 @@ out-of-memory killer, and the starter never kills it to relieve memory,
 so only its own limit caps its memory: `memory.max`, which charges all
 of it, or without the memory controller `RLIMIT_DATA`, which caps its
 private writable memory but not memory it shares through a memfd
-([operations.md](operations.md)). Where the kernel lacks Landlock it can
-raise its own `memory.max` (see Accepted costs). The ingest worker stores its batches
-only within an operation the admin server recorded: as a restore in
-restore mode, when no network listener runs, or as an unarchive of the
-topic the operation names, where nothing but the archived entries end at
-the recorded topic chain, though under whatever stored times it sends
-(see Tampered archive file). It cannot change the registry, and the
+([operations.md](operations.md)). Where the kernel lacks Landlock and the
+starter makes cgroups, it can raise its own `memory.max` (see Accepted
+costs). The ingest worker stores its batches only within an operation the
+admin server recorded: as a restore in restore mode, when no network
+listener runs, or as an unarchive of the topic the operation names, where
+nothing but the archived entries end at the recorded topic chain, though
+under whatever stored times it sends (see Tampered archive file). It cannot change the registry, and the
 network does not reach it
 ([ADR 0031](decisions/0031-backups-are-logical-and-restored-through-the-writers.md)).
 It can answer that an unarchived log is in place when it is not, and the
