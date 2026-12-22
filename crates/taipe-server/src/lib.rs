@@ -41,7 +41,7 @@ use taipe_ipc::{Cancels, Client, IncarnationId, Server, Share, Stream};
 use taipe_metrics::{MetricsWrite, table};
 use taipe_redact::RuleError;
 use taipe_roles::acl::Acl;
-use taipe_roles::heartbeat::{Heartbeat, Lanes};
+use taipe_roles::heartbeat::{self, Heartbeat, Lanes};
 use taipe_roles::indexer::Watchdog;
 use taipe_roles::ingest::Ingest;
 use taipe_roles::ingest::backup::Backup;
@@ -496,6 +496,8 @@ pub async fn ingest_front(
     random: Rc<dyn Random>,
     clock: Rc<dyn Clock>,
     metrics: Rc<dyn MetricsWrite>,
+    heartbeat: Rc<dyn Heartbeat>,
+    every: Duration,
 ) -> Result<(), FrontError> {
     let (worker, worker_driver) =
         Client::<Ingest>::connect(channels.worker, incarnation, max_frame).await?;
@@ -505,6 +507,7 @@ pub async fn ingest_front(
     let (key_holder, key_holder_driver) =
         Client::<KeyHolder>::connect(channels.key_holder, incarnation, max_frame).await?;
     let key_holder_driver = compio::runtime::spawn(key_holder_driver);
+    let beat = compio::runtime::spawn(heartbeat::beat_on(heartbeat, every, Rc::clone(&clock)));
     let front = Rc::new(Front::new(
         config.front,
         config.connection_ttl,
@@ -517,6 +520,7 @@ pub async fn ingest_front(
         metrics,
     )?);
     front.run(listener, stop).await;
+    drop(beat);
     drop(front);
     worker_driver.await.map_err(|_| FrontError::Driver)??;
     acl_driver.await.map_err(|_| FrontError::Driver)??;
@@ -550,6 +554,8 @@ pub async fn query_front(
     random: Rc<dyn Random>,
     clock: Rc<dyn Clock>,
     metrics: Rc<dyn MetricsWrite>,
+    heartbeat: Rc<dyn Heartbeat>,
+    every: Duration,
 ) -> Result<(), FrontError> {
     let mut workers = Vec::new();
     let mut drivers = Vec::new();
@@ -564,6 +570,7 @@ pub async fn query_front(
     let (key_holder, key_holder_driver) =
         Client::<KeyHolder>::connect(channels.key_holder, incarnation, max_frame).await?;
     let key_holder_driver = compio::runtime::spawn(key_holder_driver);
+    let beat = compio::runtime::spawn(heartbeat::beat_on(heartbeat, every, Rc::clone(&clock)));
     let front = Rc::new(query::front::Front::new(
         config.front,
         config.connection_ttl,
@@ -576,6 +583,7 @@ pub async fn query_front(
         metrics,
     )?);
     front.run(listener, stop).await;
+    drop(beat);
     drop(front);
     for driver in drivers {
         driver.await.map_err(|_| FrontError::Driver)??;

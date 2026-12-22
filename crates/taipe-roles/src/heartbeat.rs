@@ -1,10 +1,14 @@
 //! How a process's loops beat its heartbeat and say that it serves.
 
+use std::future::{Future, pending};
+use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use taipe_core::Beat;
-use taipe_core::clock::Instant;
+use taipe_core::clock::{Clock, Instant};
 use taipe_ipc::Error;
 use taipe_ipc::Tick;
 
@@ -161,6 +165,40 @@ impl Heartbeat for Lane {
     }
 }
 
+/// Beats `heartbeat` at least `every` on the thread of the runtime it runs
+/// on, for ever, and says the process serves at its first beat. Each turn
+/// lets every other task ready to run go first, so that a beat shows that no
+/// task holds the thread, whatever the period.
+pub async fn beat_on(heartbeat: Rc<dyn Heartbeat>, every: Duration, clock: Rc<dyn Clock>) {
+    let mut beating = Beating::serving(&*heartbeat, every);
+    loop {
+        let wait = beating.due(clock.now());
+        Yielded(false).await;
+        match wait {
+            None => pending::<()>().await,
+            Some(wait) if !wait.is_zero() => compio::time::sleep(wait).await,
+            Some(_) => {}
+        }
+    }
+}
+
+/// Ready at its second poll: woken at once at its first, it goes to the back
+/// of the runtime's tasks ready to run.
+struct Yielded(bool);
+
+impl Future for Yielded {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
+        if self.0 {
+            return Poll::Ready(());
+        }
+        self.0 = true;
+        context.waker().wake_by_ref();
+        Poll::Pending
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod testing {
     use std::sync::Mutex;
@@ -313,5 +351,55 @@ mod tests {
             told.try_iter().collect::<Vec<_>>(),
             [Told::Beat, Told::Serving, Told::Beat]
         );
+    }
+
+    /// A clock that stands still at [`AT`].
+    struct Still;
+
+    impl Clock for Still {
+        fn now(&self) -> Instant {
+            AT
+        }
+
+        fn wall(&self) -> jiff::Timestamp {
+            jiff::Timestamp::UNIX_EPOCH
+        }
+    }
+
+    /// Lets every other task ready to run go first, until `heartbeat` has
+    /// been told `count` things or 1000 turns went by, and returns them.
+    async fn told_within(telling: &std::sync::mpsc::Receiver<Told>, count: usize) -> Vec<Told> {
+        let mut told = Vec::new();
+        for _ in 0..1000 {
+            told.extend(telling.try_iter());
+            if told.len() >= count {
+                break;
+            }
+            Yielded(false).await;
+        }
+        told
+    }
+
+    #[test]
+    fn a_beat_task_beats_while_its_thread_turns_and_not_while_a_task_holds_it() {
+        let (heartbeat, telling) = Counted::new();
+        compio::runtime::Runtime::new().unwrap().block_on(async {
+            let beat =
+                compio::runtime::spawn(beat_on(Rc::new(heartbeat), Duration::ZERO, Rc::new(Still)));
+            let told = told_within(&telling, 3).await;
+            assert_eq!(told[..3], [Told::Beat, Told::Serving, Told::Beat]);
+            let _ = telling.try_iter().count();
+            let mut held = 0_u64;
+            for turn in 0..100_000 {
+                held = std::hint::black_box(held + turn);
+            }
+            assert_eq!(
+                telling.try_iter().count(),
+                0,
+                "beats while a task held the thread"
+            );
+            assert_eq!(told_within(&telling, 1).await.first(), Some(&Told::Beat));
+            drop(beat);
+        });
     }
 }

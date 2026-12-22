@@ -593,7 +593,9 @@ impl Watch {
     fn beats(process: Process) -> bool {
         matches!(
             process,
-            Process::IngestWorker
+            Process::IngestFront
+                | Process::QueryFront
+                | Process::IngestWorker
                 | Process::QueryWorker
                 | Process::Admin
                 | Process::Backup

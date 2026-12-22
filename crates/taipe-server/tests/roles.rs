@@ -1905,6 +1905,28 @@ async fn event(
     }
 }
 
+/// A heartbeat that records what it is told.
+#[derive(Default)]
+struct Recorded(std::sync::Mutex<Vec<&'static str>>);
+
+impl Recorded {
+    fn told(&self) -> Vec<&'static str> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl taipe_core::Beat for Recorded {
+    fn beat(&self) {
+        self.0.lock().unwrap().push("beat");
+    }
+}
+
+impl taipe_roles::heartbeat::Heartbeat for Recorded {
+    fn serving(&self) {
+        self.0.lock().unwrap().push("serving");
+    }
+}
+
 #[compio::test]
 async fn a_collector_appends_through_the_assembled_ingest_server() {
     let data = TempDir::new().unwrap();
@@ -1948,6 +1970,7 @@ async fn a_collector_appends_through_the_assembled_ingest_server() {
     let (key_holder_ours, key_holder) = key_holder(front::Config::default().limits());
 
     let server_public = server_public();
+    let heartbeat = std::rc::Rc::new(Recorded::default());
     let arrivals = Arrivals::default();
     let (stop, stopped) = futures_channel::oneshot::channel::<()>();
     let channels = IngestFrontChannels {
@@ -1968,6 +1991,8 @@ async fn a_collector_appends_through_the_assembled_ingest_server() {
         std::rc::Rc::new(taipe_wire::OsRandom),
         std::rc::Rc::new(taipe_core::clock::SystemClock),
         std::rc::Rc::new(taipe_metrics::MemoryMetrics::new()),
+        heartbeat.clone(),
+        Duration::MAX,
     ));
 
     arrivals.listening().await;
@@ -1994,6 +2019,7 @@ async fn a_collector_appends_through_the_assembled_ingest_server() {
             break finished;
         }
     };
+    assert_eq!(heartbeat.told(), ["beat", "serving"]);
     let announced = front::Config::default();
     assert_eq!(
         limits,
@@ -2168,6 +2194,8 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
         std::rc::Rc::new(taipe_wire::OsRandom),
         std::rc::Rc::new(taipe_core::clock::SystemClock),
         std::rc::Rc::new(taipe_metrics::MemoryMetrics::new()),
+        std::rc::Rc::new(()),
+        Duration::MAX,
     ));
 
     arrivals.listening().await;
@@ -2308,6 +2336,8 @@ async fn front_beside(
             std::rc::Rc::new(taipe_wire::OsRandom),
             std::rc::Rc::new(taipe_core::clock::SystemClock),
             std::rc::Rc::new(taipe_metrics::MemoryMetrics::new()),
+            std::rc::Rc::new(()),
+            Duration::MAX,
         )
         .await;
         joined(worker).await.unwrap();
@@ -2353,6 +2383,8 @@ async fn front_beside(
             std::rc::Rc::new(taipe_wire::OsRandom),
             std::rc::Rc::new(taipe_core::clock::SystemClock),
             std::rc::Rc::new(taipe_metrics::MemoryMetrics::new()),
+            std::rc::Rc::new(()),
+            Duration::MAX,
         )
         .await;
         joined(worker).await.unwrap();

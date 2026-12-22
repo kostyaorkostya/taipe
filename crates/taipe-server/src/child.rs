@@ -526,10 +526,12 @@ impl Child {
             let _ = stopped.await;
         };
         let runtime = compio::runtime::Runtime::new()?;
+        let every = self.config.starter.beat_every();
         if self.process == Process::IngestFront {
             let worker = self.fds.take_stream(fds::WORKER)?;
             let frame = self.config.ingest_frame();
             let metrics: Rc<dyn MetricsWrite> = Rc::new(self.metrics);
+            let heartbeat: Rc<dyn Heartbeat> = Rc::new(Beats(self.heartbeat));
             runtime.block_on(async {
                 let channels = IngestFrontChannels {
                     worker: compio::net::UnixStream::from_std(worker)?,
@@ -548,6 +550,8 @@ impl Child {
                     Rc::new(OsRandom),
                     Rc::new(SystemClock),
                     metrics,
+                    heartbeat,
+                    every,
                 )
                 .await?;
                 Ok(())
@@ -560,6 +564,7 @@ impl Child {
                 })
                 .collect::<Result<Vec<_>, ChildError>>()?;
             let metrics: Rc<dyn MetricsWrite> = Rc::new(self.metrics);
+            let heartbeat: Rc<dyn Heartbeat> = Rc::new(Beats(self.heartbeat));
             runtime.block_on(async {
                 let channels = QueryFrontChannels {
                     workers: workers
@@ -583,6 +588,8 @@ impl Child {
                     Rc::new(OsRandom),
                     Rc::new(SystemClock),
                     metrics,
+                    heartbeat,
+                    every,
                 )
                 .await?;
                 Ok(())
