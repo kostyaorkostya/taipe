@@ -827,6 +827,54 @@ fn a_server_is_read_with_its_processes_and_once_stopped_without() {
 }
 
 #[test]
+fn the_indexers_record_counts_the_entries_it_indexed_whose_harness_has_no_parser() {
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    register(dir.path());
+    {
+        let mut logs = SqliteLogs::new(&data);
+        let log = logs.create(TOPIC).unwrap();
+        push_at(log, &stream(7, "a"), "lines", &["1\n", "2\n"], APPENDED);
+        let prompt = support::prompt("u-1", "2026-01-01T00:00:00Z", "needle");
+        push_at(
+            log,
+            &stream(7, "claude/p/s.jsonl"),
+            taipe_parsers::CLAUDE_CODE,
+            &[prompt.as_str()],
+            APPENDED,
+        );
+    }
+    let server = Server::start_with_metrics(dir.path(), "");
+    server.reported("starting", 1);
+    let indexer = |records: &[Value]| {
+        of(records, "process")
+            .into_iter()
+            .find(|process| process["name"] == "indexer")
+    };
+    let mut printed = Vec::new();
+    wait_for(
+        || {
+            let (code, records) = status(dir.path());
+            assert_eq!(code, 0);
+            printed = records;
+            of(&printed, "topic")[0]["index_position"] == 3
+                && indexer(&printed).is_some_and(|process| process["unrecognised_entries"] == 2)
+        },
+        "status of the topic indexed and its entries counted",
+    );
+    let processes = of(&printed, "process");
+    assert_eq!(
+        processes
+            .iter()
+            .filter(|process| process.get("unrecognised_entries").is_some())
+            .count(),
+        1,
+        "the indexer's record alone"
+    );
+}
+
+#[test]
 fn a_configuration_missing_or_not_toml_prints_nothing_and_says_why() {
     let dir = TempDir::new().unwrap();
     let missing = dir.path().join("missing.toml");
@@ -1117,8 +1165,9 @@ fn a_read_of_the_answer_interrupted_by_a_stop_goes_on_once_continued() {
     assert!(stopped.stopped());
     kill_process(pid, Signal::CONT).unwrap();
     let page = MemoryMetrics::new();
-    let _ =
-        stream.write_all(&Asked::Metrics.response(|out| TABLE.render(&[("starter", &page)], out)));
+    let pages: [(&str, &dyn taipe_metrics::MetricsRead); 2] =
+        [("starter", &page), ("indexer", &page)];
+    let _ = stream.write_all(&Asked::Metrics.response(|out| TABLE.render(&pages, out)));
     drop(stream);
 
     let (code, records) = records(&running.output());

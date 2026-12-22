@@ -20,7 +20,8 @@ use taipe_core::registry::{RegistryRead, Topic};
 use taipe_core::search::started;
 use taipe_metrics::Label;
 use taipe_metrics::table::{
-    EXITS, ExitReason, LAST_EXIT_FAILED, NOT_SERVING, RUNNING, START_TIMESTAMP, STARTS,
+    EXITS, ExitReason, INDEX_UNRECOGNISED_ENTRIES, LAST_EXIT_FAILED, NOT_SERVING, Process, RUNNING,
+    START_TIMESTAMP, STARTS,
 };
 use taipe_sqlite::{SqliteIndexReader, SqliteReader, SqliteRegistryReader, index_path, log_path};
 
@@ -460,9 +461,12 @@ struct ProcessState {
     /// or `success`.
     last_exit: Option<&'static str>,
     not_serving: bool,
+    /// The indexer's count of the entries it indexed whose harness has no
+    /// parser; `None` for every other process.
+    unrecognised_entries: Option<u64>,
 }
 
-/// The starter's metrics of one process, as far as a scrape gave them.
+/// The metrics `status` reads of one process, as far as a scrape gave them.
 #[derive(Default)]
 struct StarterSamples {
     starts: Option<u64>,
@@ -471,16 +475,20 @@ struct StarterSamples {
     exits: Option<u64>,
     last_exit_failed: [Option<u64>; ExitReason::VALUES.len()],
     not_serving: Option<u64>,
+    unrecognised_entries: Option<u64>,
 }
 
 impl ProcessState {
+    const INDEXER: &'static str = Process::VALUES[Process::Indexer as usize];
+
     /// Returns the state of every process the starter's metrics name in the
     /// metrics server's whole `answer`.
     ///
     /// # Errors
     ///
     /// Returns why the answer is not an HTTP 200 holding every metric of
-    /// the starter for every process it names.
+    /// the starter for every process it names and the indexer's count of
+    /// entries whose harness has no parser.
     fn parse(answer: &[u8]) -> Result<Vec<Self>, String> {
         let mut fields = [httparse::EMPTY_HEADER; 16];
         let mut response = httparse::Response::new(&mut fields);
@@ -514,6 +522,7 @@ impl ProcessState {
                 EXITS.name(),
                 LAST_EXIT_FAILED.name(),
                 NOT_SERVING.name(),
+                INDEX_UNRECOGNISED_ENTRIES.name(),
             ]
             .contains(&name)
             {
@@ -540,6 +549,8 @@ impl ProcessState {
                 samples.exits = Some(value);
             } else if name == NOT_SERVING.name() {
                 samples.not_serving = Some(value);
+            } else if name == INDEX_UNRECOGNISED_ENTRIES.name() {
+                samples.unrecognised_entries = Some(value);
             } else {
                 let reason = reason
                     .ok_or_else(|| format!("a sample of {name} without its reason: {sample}"))?;
@@ -615,6 +626,16 @@ impl ProcessState {
             }
         }
         let last_exit = (exits > 0).then_some(failed.unwrap_or("success"));
+        let unrecognised_entries = if name == Self::INDEXER {
+            Some(samples.unrecognised_entries.ok_or_else(|| {
+                format!(
+                    "the indexer's {} is not there",
+                    INDEX_UNRECOGNISED_ENTRIES.name()
+                )
+            })?)
+        } else {
+            None
+        };
         Ok(Self {
             name,
             running: running != 0,
@@ -622,6 +643,7 @@ impl ProcessState {
             last_start,
             last_exit,
             not_serving: not_serving != 0,
+            unrecognised_entries,
         })
     }
 
@@ -631,7 +653,7 @@ impl ProcessState {
             .flatten()
             .and_then(|seconds| jiff::Timestamp::from_second(seconds).ok())
             .map(StatusArgs::rfc3339);
-        json!({
+        let mut json = json!({
             "kind": "process",
             "name": self.name,
             "running": self.running,
@@ -639,7 +661,11 @@ impl ProcessState {
             "last_start": last_start,
             "last_exit": self.last_exit,
             "not_serving": self.not_serving,
-        })
+        });
+        if let Some(entries) = self.unrecognised_entries {
+            json["unrecognised_entries"] = json!(entries);
+        }
+        json
     }
 }
 
@@ -660,8 +686,8 @@ mod tests {
     use serde_json::json;
     use taipe_core::clock::{Clock, Instant, SystemClock};
     use taipe_metrics::table::{
-        EXITS, ExitReason, LAST_EXIT_FAILED, NOT_SERVING, Process, RUNNING, START_TIMESTAMP,
-        STARTS, TABLE,
+        EXITS, ExitReason, INDEX_UNRECOGNISED_ENTRIES, LAST_EXIT_FAILED, NOT_SERVING, Process,
+        RUNNING, START_TIMESTAMP, STARTS, TABLE,
     };
     use taipe_metrics::{
         Asked, BuildInfo, Counter, Gauge, Histogram, Label, MemoryMetrics, MetricsRead,
@@ -693,15 +719,18 @@ mod tests {
     }
 
     /// Returns the metrics server's answer, `starter` read as the starter's
-    /// page and `label` as the build label.
+    /// page, an indexer's page that counted 3 entries whose harness has no
+    /// parser, and `label` as the build label.
     fn answer(starter: &dyn MetricsRead, label: &str) -> Vec<u8> {
+        let indexer = MemoryMetrics::new();
+        indexer.add(INDEX_UNRECOGNISED_ENTRIES, 3);
         Asked::Metrics.response(|out| {
             BuildInfo {
                 sha256: [0xab; 32],
                 label,
             }
             .render(out);
-            TABLE.render(&[("starter", starter)], out);
+            TABLE.render(&[("starter", starter), ("indexer", &indexer)], out);
         })
     }
 
@@ -773,6 +802,7 @@ mod tests {
                 last_start: 1_700_000_000,
                 last_exit: Some("oom"),
                 not_serving: true,
+                unrecognised_entries: Some(3),
             }
         );
         assert_eq!(
@@ -785,6 +815,7 @@ mod tests {
                 "last_start": "2023-11-14T22:13:20.000Z",
                 "last_exit": "oom",
                 "not_serving": true,
+                "unrecognised_entries": 3,
             })
         );
     }
@@ -864,6 +895,13 @@ mod tests {
                 "{needle}"
             );
         }
+    }
+
+    #[test]
+    fn an_answer_without_the_indexers_count_of_unrecognised_entries_is_refused() {
+        let name = INDEX_UNRECOGNISED_ENTRIES.name();
+        let error = ProcessState::parse(&without(&answer(&recorded(), ""), name)).unwrap_err();
+        assert_eq!(error, format!("the indexer's {name} is not there"));
     }
 
     #[test]
