@@ -933,8 +933,8 @@ The starter watches every process it runs through a heartbeat page
   value on a page makes the starter act on another process but through
   the page's process's own exit, and, for the indexer, a skip
   ([Chaos](#chaos)), nor wake for the page sooner than its shorter
-  timeout after the wake at which it last saw the count move, but every
-  100 ms while its serving slot is clear ([Readiness](#readiness)).
+  timeout after the wake at which it last saw the count move. The wakes
+  of [Readiness](#readiness) follow a schedule of the starter's own.
 - Where Landlock holds a process, it can reach no page but its own:
   opening another process's descriptor through `/proc/<pid>/fd` takes
   ptrace access to that process, which Landlock refuses unless that
@@ -945,33 +945,56 @@ The starter watches every process it runs through a heartbeat page
 
 ## Readiness
 
-The starter tells the service manager whether every process serves, over
-the datagram socket `NOTIFY_SOCKET` names in its environment, as
-sd_notify(3) states (`Readiness` in
-`crates/taipe-server/src/readiness.rs`). Without `NOTIFY_SOCKET` it sends
-nothing. It sends to a path alone: to a `NOTIFY_SOCKET` that names an
-abstract socket (`@`) or a `vsock:` address, every send fails.
+The starter tells systemd when the server has started, and which
+processes do not serve, over the datagram socket `NOTIFY_SOCKET` names in
+the starter's environment, as sd_notify(3) states (`Readiness` in
+`crates/taipe-server/src/readiness.rs`). It takes the value as a
+filesystem path, so an abstract (`@`) or a `vsock:` address is not
+reached. Without `NOTIFY_SOCKET` it sends nothing.
 
-- A process is not serving while this incarnation runs it and the starter
-  does not take it to serve ([Heartbeat pages](#heartbeat-pages)): before
-  its first start, while its group waits to restart, while the starter
-  kills it, and from each start until it sets its serving slot.
-- The starter sends `READY=1` once in an incarnation: the first time it
-  finds no process not serving, unless it has begun to stop. A process
-  that restarts later brings no second one.
-- Each time the processes not serving differ from those it last sent,
-  from its first look on, it sends `STATUS=not serving: ` followed by
-  their names, as `Process` in `crates/taipe-server/src/role.rs` orders
-  them, separated by `, `, or `STATUS=every process serves` when there is
-  none. A `READY=1` goes in the same datagram as its `STATUS=`.
-- It looks at the serving slots each time it wakes, and wakes to look at
-  least every 100 ms while a process it runs and is not killing has not
-  set its serving slot.
+- A process of the incarnation that the starter does not take to serve
+  ([Heartbeat pages](#heartbeat-pages)) is not serving, whether or not it
+  runs.
+- The starter reads every page's serving slot at the end of every wake,
+  after it has reaped the exits of that wake, and reads a group's slots
+  again just before it clears the group's pages for a start. A slot stays
+  set from its process's setting it until that clear, so a process that
+  set its slot is read with it set though it then exits, stalls or is
+  killed.
+- A process has been seen serving once a reading since the incarnation
+  began found its slot set. The starter sends `READY=1` once in an
+  incarnation, at the end of the first wake by which every process of the
+  incarnation has been seen serving, unless it has begun to stop. So
+  `READY=1` can go out while a process that served restarts, and no
+  restart brings a second one.
+- At the end of each wake at which the processes not serving differ from
+  those its last `STATUS=` named, the first wake included, and with its
+  `READY=1`, it sends `STATUS=not serving: ` followed by their names, as
+  `Process` in `crates/taipe-server/src/role.rs` orders them, separated by
+  `, `, or `STATUS=every process serves` when there is none. `READY=1` and
+  its `STATUS=` go in one datagram. Once it has begun to stop, it sends
+  `STATUS=stopping` once and nothing after it.
+- Besides its other wakes, the starter wakes to read the slots on a
+  schedule of its own, which nothing a page holds changes: after each
+  start of a process, while the process runs and has not been seen
+  serving since that start, at intervals growing from the start. While
+  `READY=1` may still go out, as `NOTIFY_SOCKET` is set, `READY=1` has not
+  been sent and the starter has not begun to stop, they grow to a ceiling
+  the build fixes, far below systemd's default start timeout, so
+  `READY=1` goes out within that ceiling of the last process first
+  serving. Otherwise they grow to a quarter of
+  `starter.heartbeat_timeout`, and once the starter has begun to stop
+  there are none. So a server in which every process has served since its
+  last start gains no wake. A slot that a running process clears is read at
+  the starter's next wake.
 - A datagram that fails to send is reported and not sent again: it
   counts as sent, its `READY=1` included.
 - taipe sets no deadline for readiness: a process that never serves keeps
-  the starter from sending `READY=1`, and what follows is the service
-  manager's start timeout ([operations.md](../operations.md#running-the-server)).
+  the starter from sending `READY=1`, and what follows is systemd's start
+  timeout ([operations.md](../operations.md#running-the-server)). Before
+  `READY=1`, one process can also hold it back by clearing its slot or by
+  exiting at each start of its group
+  ([threat-model.md](../threat-model.md#accepted-costs)).
 
 ## The watchdog
 
@@ -1175,8 +1198,9 @@ or not this incarnation runs it:
 - how many times the starter spawned it, and the wall-clock time of the
   last spawn, in whole seconds since the Unix epoch;
 - whether it runs: from its spawn until the starter reaps it;
-- whether it is not serving ([Readiness](#readiness)), as of the
-  starter's last look;
+- whether it is a process of the incarnation that is not serving
+  ([Readiness](#readiness)), as of the starter's last reading of the
+  slots;
 - how many of its exits the starter reaped, how many of those failed
   for each reason: exited with a nonzero code, killed for a system call
   outside its filter, killed by the out-of-memory killer, or killed by
