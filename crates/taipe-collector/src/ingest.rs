@@ -2373,22 +2373,6 @@ mod tests {
         assert_eq!(stored(&upload), [line(0, 0, "more")]);
     }
 
-    /// Discovers nothing, and records the streams whose files it is told to
-    /// forget.
-    struct Forgets(Rc<RefCell<Vec<Bytes>>>);
-
-    impl Discover for Forgets {
-        fn changed(&mut self) -> Waiting<'_, io::Result<Vec<Changed>>> {
-            Box::pin(std::future::pending())
-        }
-
-        fn forget(&mut self) {}
-
-        fn forget_file(&mut self, stream: &[u8]) {
-            self.0.borrow_mut().push(Bytes::copy_from_slice(stream));
-        }
-    }
-
     /// Yields to the runtime once.
     async fn yielded() {
         let mut yielded = false;
@@ -2412,10 +2396,10 @@ mod tests {
         let mut upload = MemoryUpload::new(limits());
         let clock = Stepped::new();
         let mut ingestion = Ingestion::new(&mut upload, &clock);
-        let forgotten = Rc::new(RefCell::new(Vec::new()));
-        let _discovery = compio::runtime::spawn(
-            Rc::clone(&ingestion.offers).discover(Box::new(Forgets(Rc::clone(&forgotten)))),
-        );
+        let changes = crate::Changes::default();
+        let forgotten = changes.forgotten();
+        let _discovery =
+            compio::runtime::spawn(Rc::clone(&ingestion.offers).discover(Box::new(changes)));
         ingestion.offer(vec![changed_at(&root, "s.jsonl", FileKind::Lines)]);
         ingestion.settle().await.unwrap();
         append(&path, "b\n");

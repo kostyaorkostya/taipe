@@ -76,21 +76,32 @@ pub struct Changed {
     pub id: FileId,
 }
 
+/// Offers what is pushed, in turn, and records the streams whose files it is
+/// told to forget.
 #[cfg(test)]
 #[derive(Debug, Default)]
-pub struct Changes(VecDeque<Vec<Changed>>);
+pub struct Changes {
+    changed: VecDeque<Vec<Changed>>,
+    forgotten: Rc<std::cell::RefCell<Vec<Bytes>>>,
+}
 
 #[cfg(test)]
 impl Changes {
     pub fn push(&mut self, changed: Vec<Changed>) {
-        self.0.push_back(changed);
+        self.changed.push_back(changed);
+    }
+
+    /// Returns the streams whose files it was told to forget, as it records
+    /// them.
+    pub fn forgotten(&self) -> Rc<std::cell::RefCell<Vec<Bytes>>> {
+        Rc::clone(&self.forgotten)
     }
 }
 
 #[cfg(test)]
 impl Discover for Changes {
     fn changed(&mut self) -> Waiting<'_, io::Result<Vec<Changed>>> {
-        match self.0.pop_front() {
+        match self.changed.pop_front() {
             Some(changed) => Box::pin(async { Ok(changed) }),
             None => Box::pin(std::future::pending()),
         }
@@ -98,5 +109,9 @@ impl Discover for Changes {
 
     fn forget(&mut self) {}
 
-    fn forget_file(&mut self, _: &[u8]) {}
+    fn forget_file(&mut self, stream: &[u8]) {
+        self.forgotten
+            .borrow_mut()
+            .push(Bytes::copy_from_slice(stream));
+    }
 }
