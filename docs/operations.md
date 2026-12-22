@@ -815,7 +815,10 @@ This term holds only within the output of `status`:
 - A group restarts after a wait drawn up to 1 s, its ceiling doubled for
   each failure that follows within a minute of a start, up to 30 s.
 - Collectors and query CLIs reconnect. A collector resends what was not
-  answered, which loses and duplicates nothing.
+  answered, which loses and duplicates nothing. After a restart of the
+  ingest group, every collector starts over and verifies all its files
+  once ([spec/collector.md](spec/collector.md#the-start-nonce)), and
+  reports `the ingest service restarted; starting over`.
 - A restart of the query group, a chaos `kill` of one of its processes
   included, makes every cursor an agent holds stale: the agent searches
   again ([spec/processes.md](spec/processes.md#the-cursor-key)).
