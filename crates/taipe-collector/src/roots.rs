@@ -280,6 +280,22 @@ impl Discover for Roots {
         self.offered.clear();
         self.to_walk = Self::every_root(self.opened.len());
     }
+
+    fn forget_file(&mut self, stream: &[u8]) {
+        let slash = stream
+            .iter()
+            .position(|&byte| byte == b'/')
+            .expect("a stream's path begins with its root's name");
+        let root = self
+            .opened
+            .iter()
+            .position(|root| root.name().as_str().as_bytes() == &stream[..slash])
+            .expect("a stream's path begins with its root's name");
+        let key = (root, PathBuf::from(OsStr::from_bytes(&stream[slash + 1..])));
+        self.offered.remove(&key);
+        self.settling.remove(&key);
+        self.touched.insert(key);
+    }
 }
 
 struct Watches<'a> {
@@ -502,5 +518,17 @@ mod tests {
             1,
             "the symlink on the way to p/s.jsonl"
         );
+    }
+
+    #[compio::test]
+    async fn a_file_forgotten_is_offered_again_at_the_next_look_unchanged_or_not() {
+        let tree = tempfile::TempDir::new().unwrap();
+        let dir = tree.path();
+        write(dir, "p/s.jsonl", "a\n");
+        let mut roots = roots(dir, HOUR);
+        let offered = [("claude/p/s.jsonl".to_owned(), FileKind::Lines)];
+        assert_eq!(next(&mut roots, WITHIN).await, offered);
+        roots.forget_file(b"claude/p/s.jsonl");
+        assert_eq!(next(&mut roots, WITHIN).await, offered);
     }
 }

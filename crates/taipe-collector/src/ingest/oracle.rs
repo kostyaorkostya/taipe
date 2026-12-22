@@ -817,6 +817,16 @@ impl Discover for Discovery {
         world.offered.clear();
         world.forgotten = true;
     }
+
+    fn forget_file(&mut self, stream: &[u8]) {
+        let mut world = self.0.borrow_mut();
+        let file = world
+            .files
+            .iter()
+            .position(|written| written.stream().as_bytes() == stream)
+            .expect("ingestion forgets only streams of the files");
+        world.offered.remove(&file);
+    }
 }
 
 /// The in-memory destination, answering when the driver lets it, and past

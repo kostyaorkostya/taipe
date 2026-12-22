@@ -24,6 +24,10 @@ pub trait Discover {
     /// Forgets what it offered, so that from the next [`Discover::changed`]
     /// it offers every file again, as at its start.
     fn forget(&mut self);
+
+    /// Forgets what it offered of the file of `stream`, and looks at its
+    /// path again, so that it offers the file as soon as it finds it there.
+    fn forget_file(&mut self, stream: &[u8]);
 }
 
 /// Opens the files beneath a root.
@@ -88,4 +92,6 @@ impl Discover for Changes {
     }
 
     fn forget(&mut self) {}
+
+    fn forget_file(&mut self, _: &[u8]) {}
 }

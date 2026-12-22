@@ -308,9 +308,7 @@ impl<'a> Ingestion<'a> {
             match self.turn(&path) {
                 Ok(true) => self.in_flight.push_back(path),
                 Ok(false) => {}
-                Err(Failed::Read(error)) => {
-                    warn!(stream = %String::from_utf8_lossy(&path), %error, "cannot read");
-                }
+                Err(Failed::Unread(unread)) => self.unread(path, unread),
                 Err(Failed::Upload(error)) => {
                     if let Some(stream) = self.streams.get_mut(&path) {
                         stream.read_again(self.limits.line);
@@ -342,14 +340,14 @@ impl<'a> Ingestion<'a> {
             }
             State::Lines { .. } => {
                 stream.nul.until = None;
-                let (file, opened) = stream.at.open()?;
+                let (file, opened) = stream.at.open().map_err(Unread::opening)?;
                 if stream.rewritten_by(&opened) {
                     stream.state = State::Unknown;
                     stream.id = opened;
                 }
                 Some(file)
             }
-            State::Written { .. } => Some(stream.at.open()?.0),
+            State::Written { .. } => Some(stream.at.open().map_err(Unread::opening)?.0),
             State::Unknown | State::Corrupt => None,
         };
         let sent = match (&mut stream.state, &file) {
@@ -451,8 +449,23 @@ impl<'a> Ingestion<'a> {
         };
         match resolved {
             Ok(()) => self.enqueue(path),
-            Err(error) => {
+            Err(unread) => {
                 stream.nul.until = None;
+                self.unread(path, unread);
+            }
+        }
+    }
+
+    /// Acts on a stream's file not read: a stream whose file is gone is
+    /// forgotten, so that discovery offers the file again as a first offer
+    /// once it is back; any other stream stays as it is, and is warned of.
+    fn unread(&mut self, path: Bytes, unread: Unread) {
+        match unread {
+            Unread::Gone => {
+                self.streams.remove(&path);
+                self.offers.forget_file(path);
+            }
+            Unread::Read(error) => {
                 warn!(stream = %String::from_utf8_lossy(&path), %error, "cannot read");
             }
         }
@@ -549,11 +562,11 @@ impl<'a> Ingestion<'a> {
 }
 
 impl Stream {
-    fn resolve(&mut self, head: Option<Head>, limit: LineLimit) -> io::Result<()> {
+    fn resolve(&mut self, head: Option<Head>, limit: LineLimit) -> Result<(), Unread> {
         self.stale = true;
         self.state = match self.kind {
             FileKind::Lines => {
-                let (file, _) = self.at.open()?;
+                let (file, _) = self.at.open().map_err(Unread::opening)?;
                 State::lines(&file, limit, head)?
             }
             // `docs/spec/log.md` states in Appends that a stream exists only
@@ -626,6 +639,8 @@ struct Offers {
     ready: Event,
     /// Whether discovery is to forget what it offered.
     forgetting: Cell<bool>,
+    /// The streams whose files discovery is to forget it offered.
+    forgotten: RefCell<Vec<Bytes>>,
     asked_to_forget: Event,
 }
 
@@ -639,11 +654,21 @@ impl Offers {
         self.asked_to_forget.notify(1);
     }
 
+    /// Has discovery forget what it offered of the file of `stream`, so that
+    /// it looks at it again.
+    fn forget_file(&self, stream: Bytes) {
+        self.forgotten.borrow_mut().push(stream);
+        self.asked_to_forget.notify(1);
+    }
+
     async fn discover(self: Rc<Self>, mut discover: Box<dyn Discover>) {
         loop {
             let asked = self.asked_to_forget.listen();
             if self.forgetting.take() {
                 discover.forget();
+            }
+            for stream in self.forgotten.take() {
+                discover.forget_file(&stream);
             }
             let changed = match select(discover.changed(), asked).await {
                 Either::Left((changed, _)) => changed,
@@ -680,13 +705,42 @@ impl Offers {
 }
 
 enum Failed {
-    Read(io::Error),
+    Unread(Unread),
     Upload(UploadError),
+}
+
+/// Why a stream's file was not read.
+enum Unread {
+    /// Nothing is at the path any more.
+    Gone,
+    Read(io::Error),
+}
+
+impl Unread {
+    fn opening(error: io::Error) -> Self {
+        if error.kind() == io::ErrorKind::NotFound {
+            Self::Gone
+        } else {
+            Self::Read(error)
+        }
+    }
+}
+
+impl From<io::Error> for Unread {
+    fn from(error: io::Error) -> Self {
+        Self::Read(error)
+    }
+}
+
+impl From<Unread> for Failed {
+    fn from(unread: Unread) -> Self {
+        Self::Unread(unread)
+    }
 }
 
 impl From<io::Error> for Failed {
     fn from(error: io::Error) -> Self {
-        Self::Read(error)
+        Self::Unread(Unread::Read(error))
     }
 }
 
@@ -1675,6 +1729,8 @@ mod tests {
             self.forgotten = true;
             self.forgets.set(self.forgets.get() + 1);
         }
+
+        fn forget_file(&mut self, _: &[u8]) {}
     }
 
     /// Starts discovery over `files` under `dir` for `ingestion` as running
@@ -1942,6 +1998,8 @@ mod tests {
         }
 
         fn forget(&mut self) {}
+
+        fn forget_file(&mut self, _: &[u8]) {}
     }
 
     /// Runs `ingestion` until discovery is asked for changes, which happens
@@ -2290,5 +2348,95 @@ mod tests {
         ingestion.settle().await.unwrap();
         drop(ingestion);
         assert_eq!(stored(&upload), [line(0, 0, "more")]);
+    }
+
+    /// Discovers nothing, and records the streams whose files it is told to
+    /// forget.
+    struct Forgets(Rc<RefCell<Vec<Bytes>>>);
+
+    impl Discover for Forgets {
+        fn changed(&mut self) -> Waiting<'_, io::Result<Vec<Changed>>> {
+            Box::pin(std::future::pending())
+        }
+
+        fn forget(&mut self) {}
+
+        fn forget_file(&mut self, stream: &[u8]) {
+            self.0.borrow_mut().push(Bytes::copy_from_slice(stream));
+        }
+    }
+
+    /// Yields to the runtime once.
+    async fn yielded() {
+        let mut yielded = false;
+        std::future::poll_fn(|cx| {
+            if std::mem::replace(&mut yielded, true) {
+                std::task::Poll::Ready(())
+            } else {
+                cx.waker().wake_by_ref();
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+    }
+
+    #[compio::test]
+    async fn a_stream_whose_file_is_gone_at_its_read_is_forgotten_and_read_whole_once_back() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("s.jsonl");
+        fs::write(&path, "a\n").unwrap();
+        let root = OneAtATime::new(dir.path());
+        let mut upload = MemoryUpload::new(limits());
+        let clock = Stepped::new();
+        let mut ingestion = Ingestion::new(&mut upload, &clock);
+        let forgotten = Rc::new(RefCell::new(Vec::new()));
+        let _discovery = compio::runtime::spawn(
+            Rc::clone(&ingestion.offers).discover(Box::new(Forgets(Rc::clone(&forgotten)))),
+        );
+        ingestion.offer(vec![changed_at(&root, "s.jsonl", FileKind::Lines)]);
+        ingestion.settle().await.unwrap();
+        append(&path, "b\n");
+        ingestion.offer(vec![changed_at(&root, "s.jsonl", FileKind::Lines)]);
+        fs::rename(&path, dir.path().join("away")).unwrap();
+        ingestion.settle().await.unwrap();
+        let stream = Bytes::from("claude/s.jsonl");
+        assert!(
+            !ingestion.streams.contains_key(&stream),
+            "the stream is forgotten"
+        );
+        for _ in 0..10 {
+            if !forgotten.borrow().is_empty() {
+                break;
+            }
+            yielded().await;
+        }
+        assert_eq!(*forgotten.borrow(), [stream]);
+        fs::rename(dir.path().join("away"), &path).unwrap();
+        ingestion.offer(vec![changed_at(&root, "s.jsonl", FileKind::Lines)]);
+        ingestion.settle().await.unwrap();
+        drop(ingestion);
+        assert_eq!(
+            upload.heads, 2,
+            "the first offer's, and the one after the forget"
+        );
+        assert_eq!(stored(&upload), [line(0, 0, "a\n"), line(0, 1, "b\n")]);
+    }
+
+    #[compio::test]
+    async fn a_stream_whose_file_is_gone_when_its_head_is_checked_is_forgotten() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(dir.path().join("s.jsonl"), "a\n").unwrap();
+        let root = OneAtATime::new(dir.path());
+        let mut upload = MemoryUpload::new(limits());
+        let clock = Stepped::new();
+        let mut ingestion = Ingestion::new(&mut upload, &clock);
+        ingestion.offer(vec![changed_at(&root, "s.jsonl", FileKind::Lines)]);
+        ingestion.pump().unwrap();
+        fs::remove_file(dir.path().join("s.jsonl")).unwrap();
+        answer_next(&mut ingestion).await;
+        let stream = Bytes::from("claude/s.jsonl");
+        assert!(ingestion.streams.is_empty());
+        assert_eq!(*ingestion.offers.forgotten.borrow(), [stream]);
+        assert_eq!(ingestion.next_wake(), None);
     }
 }
