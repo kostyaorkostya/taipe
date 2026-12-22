@@ -25,8 +25,13 @@ pub trait Discover {
     /// it offers every file again, as at its start.
     fn forget(&mut self);
 
-    /// Forgets what it offered of the file of `stream`, and looks at its
-    /// path again, so that it offers the file as soon as it finds it there.
+    /// Forgets what it offered of the file of `stream`, a stream of a file it
+    /// offered, and looks at its path again, so that it offers the file as
+    /// soon as it finds it there.
+    ///
+    /// # Panics
+    ///
+    /// May panic if `stream` is not the stream of a file it offered.
     fn forget_file(&mut self, stream: &[u8]);
 }
 

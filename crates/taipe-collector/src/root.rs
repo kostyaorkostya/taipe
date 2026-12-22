@@ -222,6 +222,17 @@ impl Root {
         (bytes.len() <= MAX_PATH).then(|| Bytes::copy_from_slice(bytes))
     }
 
+    /// Returns the path under the root of the file whose stream goes by
+    /// `stream`, the inverse of [`Root::stream_path`], or `None` for the
+    /// stream of a file under another root.
+    #[must_use]
+    pub fn relative_of(&self, stream: &[u8]) -> Option<PathBuf> {
+        let relative = stream
+            .strip_prefix(self.name.as_str().as_bytes())?
+            .strip_prefix(b"/")?;
+        Some(PathBuf::from(OsStr::from_bytes(relative)))
+    }
+
     /// Finds every file the root collects under the directory at
     /// `relative`, the root itself if empty, skipping symlinks and what is
     /// neither a directory nor a regular file, and calling `visit` with each
@@ -533,5 +544,11 @@ mod tests {
             Some(Bytes::from_static(b"claude/p/s.jsonl"))
         );
         assert_eq!(root.stream_path(&PathBuf::from("x".repeat(MAX_PATH))), None);
+        assert_eq!(
+            root.relative_of(b"claude/p/s.jsonl"),
+            Some(PathBuf::from("p/s.jsonl"))
+        );
+        assert_eq!(root.relative_of(b"claudes/p/s.jsonl"), None);
+        assert_eq!(root.relative_of(b"agy/p/s.jsonl"), None);
     }
 }

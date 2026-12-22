@@ -282,16 +282,12 @@ impl Discover for Roots {
     }
 
     fn forget_file(&mut self, stream: &[u8]) {
-        let slash = stream
-            .iter()
-            .position(|&byte| byte == b'/')
-            .expect("a stream's path begins with its root's name");
-        let root = self
+        let key = self
             .opened
             .iter()
-            .position(|root| root.name().as_str().as_bytes() == &stream[..slash])
-            .expect("a stream's path begins with its root's name");
-        let key = (root, PathBuf::from(OsStr::from_bytes(&stream[slash + 1..])));
+            .enumerate()
+            .find_map(|(root, opened)| Some((root, opened.relative_of(stream)?)))
+            .expect("the stream is of a file under one of the roots");
         self.offered.remove(&key);
         self.settling.remove(&key);
         self.touched.insert(key);
