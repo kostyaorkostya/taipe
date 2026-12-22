@@ -533,7 +533,11 @@ impl Child {
         let stopped = async {
             let _ = stopped.await;
         };
-        let runtime = compio::runtime::Runtime::new()?;
+        let mut proactor = compio::driver::ProactorBuilder::new();
+        proactor.thread_pool_limit(Process::RUNTIME_POOL);
+        let runtime = compio::runtime::RuntimeBuilder::new()
+            .with_proactor(proactor)
+            .build()?;
         let every = self.config.starter.beat_every();
         if self.process == Process::IngestFront {
             let worker = self.fds.take_stream(fds::WORKER)?;

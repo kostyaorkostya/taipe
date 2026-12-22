@@ -15,7 +15,7 @@ class Cgroup:
 
     path: Path
 
-    CONTROLLERS = ("cpu", "memory", "io")
+    CONTROLLERS = ("cpu", "memory", "io", "pids")
     SERVER = "server"
     COLLECTOR = "collector"
     DRIVER = "driver"
@@ -34,7 +34,8 @@ class Cgroup:
 
     @classmethod
     def given(cls, path: Path) -> Self:
-        """Checks the cgroup at `path`: a cgroup v2 with the cpu, memory and io controllers,
+        """Checks the cgroup at `path`: a cgroup v2 with the cpu, memory, io and pids
+        controllers,
         holding no process and none of the children a run makes.
 
         Raises `Unusable` naming what it lacks.

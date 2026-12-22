@@ -117,10 +117,10 @@ jobs:
         run: |
           cg=/sys/fs/cgroup/ci
           sudo mkdir "$cg"
-          echo "+cpu +memory +io" | sudo tee /sys/fs/cgroup/cgroup.subtree_control >/dev/null
+          echo "+cpu +memory +io +pids" | sudo tee /sys/fs/cgroup/cgroup.subtree_control >/dev/null
           sudo chown -R "$(id -u)" "$cg"
           mkdir "$cg/harness" "$cg/perf"
-          echo "+cpu +memory +io" >"$cg/cgroup.subtree_control"
+          echo "+cpu +memory +io +pids" >"$cg/cgroup.subtree_control"
           echo $$ | sudo tee "$cg/harness/cgroup.procs" >/dev/null
           scripts/perf-scenario.sh "$SCENARIO" dist "$TARGET" "$cg/perf" perf/runs
       - if: always()

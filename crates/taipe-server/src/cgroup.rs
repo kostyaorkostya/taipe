@@ -29,6 +29,7 @@ pub enum CgroupError {
 pub enum Controller {
     Cpu,
     Memory,
+    Pids,
 }
 
 #[derive(Debug)]
@@ -54,6 +55,7 @@ impl Cgroups {
     const MEMORY_HIGH: &str = "memory.high";
     const CPU_MAX: &str = "cpu.max";
     const CPU_WEIGHT: &str = "cpu.weight";
+    const PIDS_MAX: &str = "pids.max";
     /// Since Linux 5.15.
     const CPU_IDLE: &str = "cpu.idle";
     const MEMORY_EVENTS: &str = "memory.events";
@@ -204,6 +206,7 @@ impl Cgroups {
     pub fn limit(&self, resources: &Resources, limits: &Limits) -> Result<(), CgroupError> {
         let memory = self.has(Controller::Memory);
         let cpu = self.has(Controller::Cpu);
+        let pids = self.has(Controller::Pids);
         if memory {
             let max = resources
                 .memory
@@ -233,6 +236,9 @@ impl Cgroups {
                 {
                     warn!(role = process.name(), %error, "cannot give the process idle CPU alone");
                 }
+            }
+            if pids {
+                self.set(&leaf.join(Self::PIDS_MAX), set.tasks)?;
             }
         }
         Ok(())
@@ -319,6 +325,7 @@ mod tests {
 
     use super::*;
     use crate::ServerConfig;
+    use crate::testing::Warnings;
 
     impl CgroupError {
         fn fails_at(&self, file: &str) -> bool {
@@ -382,11 +389,11 @@ mod tests {
         assert_eq!(read(&root.path().join("supervisor/cgroup.procs")), "0");
         assert_eq!(
             read(&root.path().join("cgroup.subtree_control")),
-            "+cpu +memory"
+            "+cpu +memory +pids"
         );
         assert_eq!(
             read(&root.path().join("server/cgroup.subtree_control")),
-            "+cpu +memory"
+            "+cpu +memory +pids"
         );
         for &process in Process::VARIANTS {
             let leaf = root.path().join("server").join(process.name());
@@ -397,7 +404,7 @@ mod tests {
 
     #[test]
     fn only_the_controllers_given_are_enabled() {
-        let root = delegated("cpuset cpu io pids\n");
+        let root = delegated("cpuset cpu io\n");
         assert!(
             !Cgroups::take_over(root.path())
                 .unwrap()
@@ -410,7 +417,14 @@ mod tests {
                 .unwrap()
                 .has(Controller::Memory)
         );
-        let root = delegated("pids\n");
+        let root = delegated("io pids\n");
+        assert!(
+            Cgroups::take_over(root.path())
+                .unwrap()
+                .has(Controller::Pids)
+        );
+        assert_eq!(read(&root.path().join("cgroup.subtree_control")), "+pids");
+        let root = delegated("cpuset io\n");
         Cgroups::take_over(root.path()).unwrap();
         assert!(!root.path().join("cgroup.subtree_control").exists());
     }
@@ -471,7 +485,7 @@ mod tests {
     #[test]
     fn limits_go_to_the_server_and_its_processes() {
         let config = config();
-        let (root, limited) = limited("cpu memory\n", &config, true, |_| {});
+        let (root, limited) = limited("cpu memory pids\n", &config, true, |_| {});
         limited.unwrap();
         let server = root.path().join("server");
         let floor = Process::IngestWorker.memory_floor(&config);
@@ -490,6 +504,14 @@ mod tests {
             floor.to_string()
         );
         assert_eq!(read(&server.join("ingest-worker/cpu.weight")), "100");
+        for &process in Process::VARIANTS {
+            assert_eq!(
+                read(&server.join(process.name()).join("pids.max")),
+                process.tasks(&config).to_string(),
+                "{process:?}"
+            );
+        }
+        assert!(!server.join("pids.max").exists());
     }
 
     #[test]
@@ -529,12 +551,17 @@ mod tests {
             (
                 "cpu\n",
                 "indexer/cpu.weight",
-                ["memory.max", "memory.low", "indexer/memory.max"],
+                ["memory.max", "indexer/memory.max", "indexer/pids.max"],
             ),
             (
                 "memory\n",
                 "indexer/memory.max",
-                ["cpu.max", "indexer/cpu.weight", "admin/cpu.weight"],
+                ["cpu.max", "indexer/cpu.weight", "admin/pids.max"],
+            ),
+            (
+                "pids\n",
+                "indexer/pids.max",
+                ["memory.max", "cpu.max", "admin/cpu.weight"],
             ),
         ] {
             let (root, limited) = limited(controllers, &config(), true, |_| {});
@@ -592,7 +619,7 @@ mod tests {
     #[test]
     fn a_limit_the_kernel_refuses_fails_only_a_server_that_requires_it() {
         type Break = fn(&Path);
-        let cases: [(Break, &str); 8] = [
+        let cases: [(Break, &str); 9] = [
             (
                 |root| fs::create_dir(root.join("server/memory.max")).unwrap(),
                 "memory.max",
@@ -625,12 +652,16 @@ mod tests {
                 |root| fs::create_dir(root.join("server/indexer/cpu.max")).unwrap(),
                 "indexer/cpu.max",
             ),
+            (
+                |root| fs::create_dir(root.join("server/indexer/pids.max")).unwrap(),
+                "indexer/pids.max",
+            ),
         ];
         for (break_it, file) in cases {
-            let (_, required) = limited("cpu memory\n", &config(), true, break_it);
+            let (_, required) = limited("cpu memory pids\n", &config(), true, break_it);
             let error = required.unwrap_err();
             assert!(error.fails_at(file), "{file}: {error}");
-            let (root, auto) = limited("cpu memory\n", &config(), false, break_it);
+            let (root, auto) = limited("cpu memory pids\n", &config(), false, break_it);
             auto.unwrap();
             assert_eq!(
                 read(&root.path().join("server/admin/cpu.weight")),
@@ -640,20 +671,65 @@ mod tests {
         }
     }
 
+    fn judged(
+        controllers: &str,
+        require: bool,
+    ) -> (Result<Option<Cgroups>, CgroupError>, Vec<String>) {
+        let root = delegated(controllers);
+        let warnings = Warnings::default();
+        let judged = tracing::subscriber::with_default(warnings.clone(), || {
+            Cgroups::judge(Cgroups::take_over(root.path()), require)
+        });
+        if let Err(CgroupError::Missing(at, _)) = &judged {
+            assert_eq!(at, root.path());
+        }
+        (judged, warnings.said())
+    }
+
     #[test]
     fn a_missing_controller_stops_only_a_starter_that_requires_it() {
-        let root = delegated("cpu pids\n");
-        let taken = Cgroups::judge(Cgroups::take_over(root.path()), false).unwrap();
-        assert_eq!(taken.unwrap().controllers, [Controller::Cpu]);
-        let root = delegated("cpu pids\n");
-        let error = Cgroups::judge(Cgroups::take_over(root.path()), true).unwrap_err();
-        assert!(
-            matches!(&error, CgroupError::Missing(at, Controller::Memory) if at == root.path()),
-            "{error}"
-        );
-        let root = delegated("cpu memory\n");
-        let taken = Cgroups::judge(Cgroups::take_over(root.path()), true).unwrap();
-        assert!(taken.is_some());
+        let unset = |controller| {
+            format!(
+                "the server's cgroup has no such controller, so its limits go unset \
+                 controller={controller}"
+            )
+        };
+        for (controllers, kept, missing) in [
+            (
+                "cpu pids\n",
+                vec![Controller::Cpu, Controller::Pids],
+                Controller::Memory,
+            ),
+            (
+                "cpu memory\n",
+                vec![Controller::Cpu, Controller::Memory],
+                Controller::Pids,
+            ),
+            (
+                "memory pids\n",
+                vec![Controller::Memory, Controller::Pids],
+                Controller::Cpu,
+            ),
+        ] {
+            let (taken, warned) = judged(controllers, false);
+            assert_eq!(taken.unwrap().unwrap().controllers, kept, "{controllers}");
+            assert_eq!(warned, [unset(missing)], "{controllers}");
+            let (error, warned) = judged(controllers, true);
+            let error = error.unwrap_err();
+            assert!(
+                matches!(&error, CgroupError::Missing(_, at) if *at == missing),
+                "{controllers}: {error}"
+            );
+            assert!(
+                error
+                    .to_string()
+                    .ends_with(&format!("has no {missing} controller"))
+            );
+            assert_eq!(warned, Vec::<String>::new());
+        }
+        let (taken, warned) = judged("cpu memory pids\n", true);
+        assert!(taken.unwrap().is_some());
+        assert_eq!(warned, Vec::<String>::new());
     }
 
     #[test]

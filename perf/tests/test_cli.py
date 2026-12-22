@@ -22,7 +22,7 @@ def given(tmp_path: Path) -> dict[str, Path]:
     return {
         "scenario": scenario,
         "run_dir": tmp_path / "run",
-        "cgroup": fake_cgroup(tmp_path / "cgroup", "cpu memory io"),
+        "cgroup": fake_cgroup(tmp_path / "cgroup", "cpu memory io pids"),
         "server": script(tmp_path / "taipe-server", "true"),
         "collector": script(tmp_path / "taipe-collector", "true"),
         "bench": script(tmp_path / "taipe-bench", "true"),
@@ -102,7 +102,7 @@ def test_a_run_directory_that_exists_is_a_usage_error(
         (lambda given: script(given["bench"], "exit 1"), "taipe-bench does not run"),
         (
             lambda given: (given["cgroup"] / "cgroup.controllers").write_text("cpu memory\n"),
-            "lacks the controllers io",
+            "lacks the controllers io, pids",
         ),
         (lambda given: (given["cgroup"] / "cgroup.procs").write_text("1\n"), "holds processes"),
         (

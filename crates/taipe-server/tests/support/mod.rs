@@ -99,6 +99,17 @@ impl Server {
         Self::launch_listening(data, "", &listen, extra, None, false, Some(socket))
     }
 
+    /// Starts the server as [`Self::start_notifying`] does, with a backup
+    /// server on `backup.sock` too.
+    pub fn start_notifying_with_backup(data: &Path, extra: &str, socket: &Path) -> Self {
+        let listen = format!(
+            "metrics = \"{}\"\nbackup = \"{}\"\n",
+            data.join("metrics.sock").display(),
+            data.join("backup.sock").display()
+        );
+        Self::launch_listening(data, "", &listen, extra, None, false, Some(socket))
+    }
+
     /// Starts the server as [`Self::start_with_backup`] does, in restore
     /// mode.
     pub fn start_restoring(data: &Path, extra: &str) -> Self {

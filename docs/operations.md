@@ -314,9 +314,10 @@ it reads.
 ## Resource limits
 
 The starter caps each process's memory, so that a runaway parse kills the
-indexer alone, caps the server's memory and CPU as a whole, and ranks the
-processes for the out-of-memory killer. It runs on what the kernel and its
-supervisor give it and reports what they do not.
+indexer alone, and each process's tasks, caps the server's memory and CPU
+as a whole, and ranks the processes for the out-of-memory killer. It runs
+on what the kernel and its supervisor give it and reports what they do
+not.
 
 ### Delegation
 
@@ -327,7 +328,7 @@ no other process.
   system manager sets it on the cgroup of a unit with `Delegate=`, from
   systemd 251. Under a user manager's unit or another supervisor, set it
   with `setfattr -n user.delegate -v 1 <cgroup>`.
-- The unit sets `Delegate=cpu memory` and
+- The unit sets `Delegate=cpu memory pids` and
   `ProtectControlGroups=private`, which gives the starter a writable
   cgroup namespace rooted at its own cgroup.
 - The unit does not set `DelegateSubgroup=`: systemd before 258 roots the
@@ -335,8 +336,8 @@ no other process.
 - `starter.cgroups = "auto"` uses the cgroup and the controllers the
   starter is given and reports the rest, such as under a login session,
   whose cgroup is not delegated. `require` refuses to start without a
-  delegated cgroup with the cpu and memory controllers. `off` leaves
-  cgroups alone.
+  delegated cgroup with the cpu, memory and pids controllers. `off`
+  leaves cgroups alone.
 
 Below its cgroup the starter makes `supervisor`, which holds the starter
 itself, and `server`, which holds the whole server's limits and a cgroup
@@ -415,6 +416,23 @@ per process, named as the process is: `ingest-front`, `ingest-worker`,
   lasts, that can repeat in every pass, and the topic is then not
   verified.
 
+### Tasks
+
+- Each process's cgroup has a `pids.max`, which bounds its threads: the
+  threads the process runs, plus 4. That is 262 for each front, whose
+  runtime keeps up to 256 threads in its pool besides its two own; 7 for
+  the indexer; 6 for the ingest worker and the verifier; 5 plus
+  `query.worker.lanes` for the query worker; and 5 for every other
+  process. With the default lanes they total 585.
+- A process at its limit cannot start a thread, and fails: it reports
+  `the process failed`, or it aborts and the starter reports it `killed by
+  a signal`. The starter restarts its group, and the kernel logs `fork
+  rejected by pids controller` the first time for that cgroup.
+- The unit's `TasksMax=1024` bounds the whole server, the starter
+  included: the starter's own cgroup, `supervisor`, has no limit of its
+  own, and no server process can change the unit's. A `query.worker.lanes`
+  above 440 needs a higher `TasksMax=`.
+
 ### Running out of memory
 
 - A process over its own limit is killed alone; its group restarts.
@@ -438,8 +456,9 @@ per process, named as the process is: `ingest-front`, `ingest-worker`,
 and out-of-memory report on the host's kernel. Run as root under systemd,
 it starts the server as the example unit does. Otherwise it needs the
 parent of its own cgroup delegated to its user: it starts the server in a
-new cgroup there, marked delegated, with the cpu and memory controllers
-the parent has, and the starter keeps the caller's `oom_score_adj`.
+new cgroup there, marked delegated, with the cpu, memory and pids
+controllers the parent has, and the starter keeps the caller's
+`oom_score_adj`.
 
 ## What the kernel provides
 
@@ -451,6 +470,7 @@ and reports what it lacks.
 | Delegated cgroup | A cgroup per process. | Under `auto`, no cgroups and a report; under `require`, no start. |
 | Memory controller | `memory.max` per process and for the server, `memory.low`, the out-of-memory report. | Each process's private writable memory is capped at the same limit with `RLIMIT_DATA`, or at the starter's own hard limit if lower. An allocation past it aborts the process or fails in SQLite, and the starter is not told why. An out-of-memory kill is reported as a kill by `SIGKILL`. |
 | CPU controller, CFS bandwidth | `cpu.weight`, `cpu.max`. | The limit goes unset and is reported under `auto`; under `require`, no start. |
+| PIDs controller | `pids.max` per process. | The limit goes unset and is reported under `auto`; under `require`, no start. |
 | Pressure stall information | Killing the most expendable process before the out-of-memory killer acts. | Reported; the kernel's killer decides. |
 | Landlock | Confining each process to the trees and ports it needs. | Unenforced and reported in `sandboxed`; seccomp and the unit's sandbox remain. |
 

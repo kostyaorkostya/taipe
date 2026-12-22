@@ -32,8 +32,8 @@ mkdir -p perf/corpora
 target/profiling/taipe-bench corpus generate perf/corpora/smoke --seed 1 --bytes 20000000
 ```
 
-Give the run a cgroup: a cgroup v2 with the `cpu`, `memory` and `io`
-controllers, which holds no process of its own nor a child named `server`,
+Give the run a cgroup: a cgroup v2 with the `cpu`, `memory`, `io` and
+`pids` controllers, which holds no process of its own nor a child named `server`,
 `collector` or `driver`. The perf harness's user must be able to write it
 and to move its own processes into it, so it and the perf harness's own
 cgroup lie below one cgroup that user can write. Where the cgroup root is
@@ -41,7 +41,7 @@ delegated to that user, as in the development sandbox:
 
 ```sh
 mkdir /sys/fs/cgroup/perf
-echo "+cpu +memory +io" > /sys/fs/cgroup/cgroup.subtree_control
+echo "+cpu +memory +io +pids" > /sys/fs/cgroup/cgroup.subtree_control
 ```
 
 Make the perf harness's environment, once and after each change to
@@ -327,7 +327,7 @@ complete, is stopped in order and ends invalid.
    It also asks `perf`, where it finds it, whether it may record and count
    CPU cycles, for the manifest.
 2. Makes the children `server`, `collector` and `driver` of the cgroup,
-   with the `cpu`, `memory` and `io` controllers, and marks `server`
+   with the `cpu`, `memory`, `io` and `pids` controllers, and marks `server`
    delegated (`user.delegate`); a cgroup it cannot write is refused here.
 3. Makes the run directory, and a data directory `taipe-perf-*` in
    `run.data`, open to its owner alone, holding the server's key, its

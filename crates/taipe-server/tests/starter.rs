@@ -23,7 +23,7 @@ use taipe_core::log::{self, Kept, LogRead, Lsn, ReadLimit};
 use taipe_core::registry::{PublicKey, RegistryWrite};
 use taipe_metrics::table::{self, TABLE};
 use taipe_metrics::{MetricsPage, MetricsRead, MetricsWrite, ReadOnlyPage};
-use taipe_server::Process;
+use taipe_server::{Process, ServerConfig};
 use taipe_sqlite::{SqliteReader, SqliteRegistry, log_path, restoring_marker};
 use taipe_wire::admin::{
     AdminAnswer, AdminClient, AdminRequest, Event as AdminEvent, Failure as AdminFailure,
@@ -2695,6 +2695,43 @@ fn notified_until(socket: &UnixDatagram, last: impl Fn(&str) -> bool) -> Vec<Str
         }
     }
     panic!("no such notice in {notified:?}");
+}
+
+#[test]
+fn each_process_runs_no_more_threads_than_its_task_limit() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("notify.sock");
+    let socket = UnixDatagram::bind(&path).unwrap();
+    socket.set_read_timeout(Some(WITHIN)).unwrap();
+    let extra = "[starter]\ncgroups = \"off\"\n[query.worker]\nlanes = 3\n";
+    let server = Server::start_notifying_with_backup(dir.path(), extra, &path);
+    notified_until(&socket, |notice| notice.contains("READY=1"));
+
+    let config: ServerConfig =
+        toml::from_str(&std::fs::read_to_string(dir.path().join("server.toml")).unwrap()).unwrap();
+    let starter = server.starter.id();
+    let children =
+        std::fs::read_to_string(format!("/proc/{starter}/task/{starter}/children")).unwrap();
+    let mut threads = HashMap::new();
+    for pid in children.split_whitespace() {
+        let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap();
+        let args: Vec<&[u8]> = cmdline.split(|&byte| byte == 0).collect();
+        let process: Process = std::str::from_utf8(args[2]).unwrap().parse().unwrap();
+        let count = std::fs::read_dir(format!("/proc/{pid}/task"))
+            .unwrap()
+            .count();
+        threads.insert(process, u64::try_from(count).unwrap());
+    }
+    assert_eq!(threads.len(), Process::VARIANTS.len(), "{threads:?}");
+    let own = std::fs::read_dir(format!("/proc/{starter}/task")).unwrap();
+    assert_eq!(own.count(), 1, "the starter runs one thread");
+    for (process, count) in threads {
+        assert!(
+            count <= process.tasks(&config),
+            "{process:?} runs {count} threads, past its limit of {}",
+            process.tasks(&config)
+        );
+    }
 }
 
 #[test]

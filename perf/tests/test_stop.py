@@ -96,7 +96,7 @@ def test_an_interrupt_while_the_binaries_are_checked_makes_nothing(
     fifos = hold("help")
     perf_harness = PerfHarness(
         scratch,
-        given(scratch, fake_cgroup(scratch / "cgroup", "cpu memory io")),
+        given(scratch, fake_cgroup(scratch / "cgroup", "cpu memory io pids")),
         env={"FAKE_FIFOS": str(fifos.directory)},
     )
     fifos.reached("help")
@@ -147,7 +147,7 @@ def test_an_interrupt_while_the_server_stops_waits_for_its_clean_stop(
 def test_a_failed_cleanup_still_removes_the_data_directory_and_reports_the_first_failure(
     scratch: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    run = given(scratch, fake_cgroup(scratch / "cgroup", "cpu memory io"))
+    run = given(scratch, fake_cgroup(scratch / "cgroup", "cpu memory io pids"))
     run["server"] = script(scratch / "exits", "true")
     assert main(argv(scratch, run)) == Exit.INVALID
     said = capsys.readouterr().err
@@ -161,7 +161,7 @@ def test_a_failed_cleanup_still_removes_the_data_directory_and_reports_the_first
 def test_a_run_whose_cleanup_fails_after_a_clean_stop_writes_that_failure(
     scratch: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    run = given(scratch, fake_cgroup(scratch / "cgroup", "cpu memory io"))
+    run = given(scratch, fake_cgroup(scratch / "cgroup", "cpu memory io pids"))
     assert main(argv(scratch, run)) == Exit.INVALID
     assert "cannot remove the cgroup's children" in capsys.readouterr().err
     state = json.loads((scratch / "run" / "state.json").read_text())

@@ -113,8 +113,9 @@ if ((systemd)); then
 		--property=DynamicUser=yes \
 		--property=StateDirectory="$unit" \
 		--property=LoadCredential="server.key:$dir/server.key" \
-		--property="Delegate=cpu memory" \
+		--property="Delegate=cpu memory pids" \
 		--property=ProtectControlGroupsEx=private \
+		--property=TasksMax=1024 \
 		--property=KillMode=mixed \
 		--property=OOMScoreAdjust="$starter_adj" \
 		"$dir/taipe-server" run --config "$dir/server.toml" || unit_failed
@@ -124,7 +125,7 @@ if ((systemd)); then
 	[[ -n $cgroup && $main != 0 ]] || unit_failed
 	root=/sys/fs/cgroup$cgroup
 else
-	for controller in cpu memory; do
+	for controller in cpu memory pids; do
 		if grep -qw "$controller" "$parent/cgroup.controllers" && ! grep -qw "$controller" "$parent/cgroup.subtree_control"; then
 			echo "+$controller" >"$parent/cgroup.subtree_control"
 			added+=("$controller")
@@ -212,6 +213,19 @@ fi
 check "chaos slows the query ACL server's CPU" \
 	eventually holds "$root/server/query-acl/cpu.max" "10000 100000"
 check "and lifts the cap after its duration" eventually holds "$root/server/query-acl/cpu.max" "max 100000"
+
+if grep -qw pids <<<"$controllers"; then
+	check "pids is enabled for the processes" grep -qw pids "$root/server/cgroup.subtree_control"
+	check "the indexer's pids.max is 7" grep -qx 7 "$root/server/indexer/pids.max"
+	check "the query worker's pids.max is 7" grep -qx 7 "$root/server/query-worker/pids.max"
+	check "the ingest front's pids.max is 262" grep -qx 262 "$root/server/ingest-front/pids.max"
+	check "the admin server's pids.max is 5" grep -qx 5 "$root/server/admin/pids.max"
+else
+	echo "skip  pids: the unit's cgroup has no pids controller"
+fi
+if ((systemd)); then
+	check "the unit's pids.max is its TasksMax=" grep -qx 1024 "$root/pids.max"
+fi
 
 rank() {
 	cat "/proc/$1/oom_score_adj" 2>/dev/null || echo 0

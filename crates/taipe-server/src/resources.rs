@@ -95,7 +95,7 @@ impl ProcessResources {
         Ok(())
     }
 
-    fn limits(self, process: Process, floor: u64, total: u64) -> ProcessLimits {
+    fn limits(self, process: Process, floor: u64, total: u64, tasks: u64) -> ProcessLimits {
         let shared = self
             .memory_share
             .or_else(|| process.memory_share())
@@ -118,6 +118,7 @@ impl ProcessResources {
             memory,
             memory_low: process.protects_floor().then_some(floor),
             cpu_weight: self.cpu_weight.unwrap_or(process.cpu_weight()),
+            tasks,
         }
     }
 }
@@ -182,6 +183,12 @@ impl Process {
     /// What a store's batch takes decoded at most, in its encoded bytes:
     /// measured at 8 for entries of one byte, an empty path and harness.
     const BACKUP_BATCH_DECODED: u64 = 8;
+    /// The most threads a front's runtime keeps in its pool, which grows on
+    /// demand: compio runs there what its poll driver cannot wait on, such as
+    /// closing a socket.
+    pub(crate) const RUNTIME_POOL: usize = 256;
+    /// Tasks a process's limit allows past the threads it runs.
+    const TASK_HEADROOM: u64 = 4;
     const DEFAULT_CPU_WEIGHT: NonZeroU16 = NonZeroU16::new(100).unwrap();
     const INDEXER_CPU_WEIGHT: NonZeroU16 = NonZeroU16::new(50).unwrap();
 
@@ -243,6 +250,26 @@ impl Process {
             .saturating_add(margin)
     }
 
+    /// Returns the most tasks the process may run under `config`, its
+    /// `pids.max`: the threads it runs, and a margin.
+    #[must_use]
+    pub fn tasks(self, config: &ServerConfig) -> u64 {
+        let threads = match self {
+            Self::IngestFront | Self::QueryFront => 2 + Self::RUNTIME_POOL as u64,
+            Self::Indexer => 3,
+            Self::IngestWorker | Self::Verifier => 2,
+            Self::QueryWorker => 1 + config.query.worker.lanes.get() as u64,
+            Self::IngestAcl
+            | Self::QueryAcl
+            | Self::IngestKeyHolder
+            | Self::QueryKeyHolder
+            | Self::Admin
+            | Self::Backup
+            | Self::Metrics => 1,
+        };
+        threads.saturating_add(Self::TASK_HEADROOM)
+    }
+
     fn memory_share(self) -> Option<f64> {
         match self {
             Self::Indexer | Self::QueryWorker => Some(0.4),
@@ -274,6 +301,7 @@ pub struct ProcessLimits {
     pub memory: u64,
     pub memory_low: Option<u64>,
     pub cpu_weight: NonZeroU16,
+    pub tasks: u64,
 }
 
 impl Limits {
@@ -302,9 +330,12 @@ impl Limits {
             .fold(host_memory, u64::min);
         let processes = std::array::from_fn(|at| {
             let process = Process::VARIANTS[at];
-            resources
-                .of(process)
-                .limits(process, process.memory_floor(config), total)
+            resources.of(process).limits(
+                process,
+                process.memory_floor(config),
+                total,
+                process.tasks(config),
+            )
         });
         Ok(Self { processes })
     }
@@ -433,6 +464,57 @@ mod tests {
         assert_eq!(front.memory_low, None);
         assert_eq!(limits.of(Process::Indexer).cpu_weight.get(), 50);
         assert_eq!(limits.of(Process::QueryWorker).cpu_weight.get(), 100);
+    }
+
+    #[test]
+    fn a_process_may_run_its_threads_and_four_tasks_more() {
+        let tasks = |extra: &str| {
+            let config = config(extra);
+            let limits = Limits::new(&config, None, 16 * GIB).unwrap();
+            Process::VARIANTS
+                .iter()
+                .map(|&process| (process, limits.of(process).tasks))
+                .collect::<Vec<_>>()
+        };
+        let threads = |process| match process {
+            Process::IngestFront | Process::QueryFront => 258,
+            Process::Indexer | Process::QueryWorker => 3,
+            Process::IngestWorker | Process::Verifier => 2,
+            _ => 1,
+        };
+        for (process, tasks) in tasks("") {
+            assert_eq!(tasks, threads(process) + 4, "{process:?}");
+        }
+        let lanes = tasks("[query.worker]\nlanes = 7\n");
+        assert!(lanes.contains(&(Process::QueryWorker, 12)), "{lanes:?}");
+        assert_eq!(tasks("").iter().map(|(_, tasks)| tasks).sum::<u64>(), 585);
+    }
+
+    #[test]
+    fn the_units_bound_the_servers_tasks_above_its_processes_limits_and_the_starter() {
+        let config = config("");
+        let starter = 1;
+        let needed = Process::VARIANTS
+            .iter()
+            .map(|&process| process.tasks(&config))
+            .sum::<u64>()
+            + starter;
+        for (unit, key) in [
+            (
+                include_str!("../../../docs/systemd/taipe-server.service"),
+                "TasksMax=",
+            ),
+            (include_str!("../../../nix/server.nix"), "TasksMax = "),
+        ] {
+            let max: u64 = unit
+                .lines()
+                .find_map(|line| line.trim().strip_prefix(key))
+                .unwrap()
+                .trim_end_matches(';')
+                .parse()
+                .unwrap();
+            assert!(max >= needed, "{key}{max} below {needed}");
+        }
     }
 
     #[test]

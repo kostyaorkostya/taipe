@@ -15,11 +15,12 @@ LoadCredential=server.key:/etc/taipe/server.key
 KillMode=mixed
 Restart=on-failure
 OOMScoreAdjust=-500
-Delegate=cpu memory
+Delegate=cpu memory pids
 # Not DelegateSubgroup=: before systemd 258 (f8f67eab70) it roots the cgroup
 # namespace at the subgroup, where the starter cannot make the processes'
 # cgroups.
 ProtectControlGroups=private
+TasksMax=1024
 #MemoryMax=2G
 #MemoryLow=64M
 #CPUQuota=200%

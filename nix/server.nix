@@ -61,7 +61,8 @@ in
         LoadCredential = "server.key:${cfg.keyFile}";
         KillMode = "mixed";
         Restart = "on-failure";
-        Delegate = "cpu memory";
+        Delegate = "cpu memory pids";
+        TasksMax = 1024;
         ProtectControlGroups = "private";
         OOMScoreAdjust = -500;
       };

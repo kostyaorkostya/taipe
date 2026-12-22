@@ -35,7 +35,7 @@ def parser() -> argparse.ArgumentParser:
         "--cgroup",
         type=Path,
         required=True,
-        help="a delegated cgroup v2 with the cpu, memory and io controllers, holding nothing",
+        help="a delegated cgroup v2 with the cpu, memory, io and pids controllers, holding nothing",
     )
     run.add_argument("--server", type=Path, required=True, help="the taipe-server binary")
     run.add_argument("--collector", type=Path, required=True, help="the taipe-collector binary")
