@@ -123,6 +123,9 @@ of a run is the starter's own build, with a fresh address space
   `listener:5,worker:6,control:7`). A process adopts each descriptor by
   name, checks its type and marks it close-on-exec, before it opens any
   descriptor of its own (`crates/taipe-sys/src/inherit.rs`).
+- It removes `NOTIFY_SOCKET` ([Readiness](#readiness)) and the variables
+  of socket activation (`LISTEN_PID`, `LISTEN_FDS`, `LISTEN_FDNAMES`,
+  `LISTEN_FDS_FIRST_FD`) from the environment of every process it runs.
 - The server's unsafe code is in `taipe-sys`, behind safe types, with two
   exceptions. Adoption is sound only before the process opens a descriptor
   of its own, which no type can show, so it is an `unsafe fn` that `main`
@@ -903,8 +906,8 @@ The starter watches every process it runs through a heartbeat page
   the failure of the request that opens it, or, for a log the ingest
   worker opens as it syncs with the registry, that topic's.
 - The starter takes a process to serve while it runs, the starter is not
-  killing it, and its serving slot is set. It reports nothing from it, and
-  reads no serving slot for anything else.
+  killing it, and its serving slot is set. It reads serving slots for
+  [Readiness](#readiness) alone.
 - The starter reads each page's count when it wakes, for any reason, and
   kills with `SIGKILL` a process whose count has not moved for longer than
   its timeout: `starter.heartbeat_timeout`, and for the indexer the
@@ -931,7 +934,8 @@ The starter watches every process it runs through a heartbeat page
   value on a page makes the starter act on another process but through
   the page's process's own exit, and, for the indexer, a skip
   ([Chaos](#chaos)), nor wake for the page sooner than its shorter
-  timeout after the wake at which it last saw the count move.
+  timeout after the wake at which it last saw the count move, but every
+  100 ms while its serving slot is clear ([Readiness](#readiness)).
 - Where Landlock holds a process, it can reach no page but its own:
   opening another process's descriptor through `/proc/<pid>/fd` takes
   ptrace access to that process, which Landlock refuses unless that
@@ -939,6 +943,36 @@ The starter watches every process it runs through a heartbeat page
   process narrows itself in a domain of its own. Where the kernel lacks
   Landlock, a process allowed to open files can write every heartbeat
   page ([threat-model.md](../threat-model.md#accepted-costs)).
+
+## Readiness
+
+The starter tells the service manager whether every process serves, over
+the datagram socket `NOTIFY_SOCKET` names in its environment, as
+sd_notify(3) states (`Readiness` in
+`crates/taipe-server/src/readiness.rs`). Without `NOTIFY_SOCKET` it sends
+nothing. It sends to a path alone: to a `NOTIFY_SOCKET` that names an
+abstract socket (`@`) or a `vsock:` address, every send fails.
+
+- A process is not serving while this incarnation runs it and the starter
+  does not take it to serve ([Heartbeat pages](#heartbeat-pages)): before
+  its first start, while its group waits to restart, while the starter
+  kills it, and from each start until it sets its serving slot.
+- The starter sends `READY=1` once in an incarnation: the first time it
+  finds no process not serving, unless it has begun to stop. A process
+  that restarts later brings no second one.
+- Each time the processes not serving differ from those it last sent,
+  from its first look on, it sends `STATUS=not serving: ` followed by
+  their names, as `Process` in `crates/taipe-server/src/role.rs` orders
+  them, separated by `, `, or `STATUS=every process serves` when there is
+  none. A `READY=1` goes in the same datagram as its `STATUS=`.
+- It looks at the serving slots each time it wakes, and wakes to look at
+  least every 100 ms while a process it runs and is not killing has not
+  set its serving slot.
+- A datagram that fails to send is reported and not sent again: it
+  counts as sent, its `READY=1` included.
+- taipe sets no deadline for readiness: a process that never serves keeps
+  the starter from sending `READY=1`, and what follows is the service
+  manager's start timeout ([operations.md](../operations.md#running-the-server)).
 
 ## The watchdog
 
@@ -1142,6 +1176,8 @@ or not this incarnation runs it:
 - how many times the starter spawned it, and the wall-clock time of the
   last spawn, in whole seconds since the Unix epoch;
 - whether it runs: from its spawn until the starter reaps it;
+- whether it is not serving ([Readiness](#readiness)), as of the
+  starter's last look;
 - how many of its exits the starter reaped, how many of those failed
   for each reason: exited with a nonzero code, killed for a system call
   outside its filter, killed by the out-of-memory killer, or killed by
