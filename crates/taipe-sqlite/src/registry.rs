@@ -1169,4 +1169,32 @@ mod tests {
         assert_eq!(reader.refresh().unwrap().unwrap().topics().count(), 250);
         assert!(reading.beats() > 0);
     }
+
+    #[test]
+    fn the_registry_beats_from_within_the_statements_of_a_database_it_reopened() {
+        use crate::testing::Counting;
+        let dir = tempfile::tempdir().unwrap();
+        let replacement = tempfile::tempdir().unwrap();
+        let writing = Arc::new(Counting::default());
+        let mut writer = SqliteRegistry::open(dir.path())
+            .unwrap()
+            .beating(writing.clone())
+            .unwrap();
+        drop(SqliteRegistry::open(replacement.path()).unwrap());
+        let registry_dir = |data: &std::path::Path| control_path(data).parent().unwrap().to_owned();
+        std::fs::rename(
+            registry_dir(dir.path()),
+            dir.path().join("control/replaced"),
+        )
+        .unwrap();
+        std::fs::rename(registry_dir(replacement.path()), registry_dir(dir.path())).unwrap();
+
+        let before = writing.beats();
+        for n in 1..=250 {
+            writer.apply(create_topic(n, &n.to_string()), AT).unwrap();
+        }
+
+        assert_eq!(writer.registry().unwrap().topics().count(), 250);
+        assert!(writing.beats() > before);
+    }
 }
