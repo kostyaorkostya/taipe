@@ -948,6 +948,63 @@ mod tests {
     }
 
     #[compio::test]
+    async fn a_transcript_offered_shorter_than_what_was_read_while_a_nul_line_waits_is_the_next_generation()
+     {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("s.jsonl");
+        fs::write(&path, "a\n").unwrap();
+        let offered = lines(dir.path(), "s.jsonl");
+        append(&path, "b\nc\0\n");
+        let mut upload = MemoryUpload::new(limits());
+        let clock = Stepped::new();
+        let mut ingestion = Ingestion::new(&mut upload, &clock);
+        ingestion.offer(offered);
+        answer_at_most(&mut ingestion, 3).await;
+        let stream = Bytes::from("claude/s.jsonl");
+        assert!(
+            ingestion.streams[&stream].nul.until.is_some(),
+            "the line with a NUL waits"
+        );
+        fs::write(&path, "xy\n").unwrap();
+        ingestion.offer(lines(dir.path(), "s.jsonl"));
+        answer_at_most(&mut ingestion, 3).await;
+        assert!(ingestion.in_flight.is_empty(), "the stream came to rest");
+        drop(ingestion);
+        assert_eq!(
+            stored(&upload),
+            [line(0, 0, "a\n"), line(0, 1, "b\n"), line(1, 0, "xy\n")]
+        );
+    }
+
+    #[compio::test]
+    async fn a_transcript_opened_shorter_than_what_was_read_after_a_nul_wait_is_the_next_generation()
+     {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("s.jsonl");
+        fs::write(&path, "a\n").unwrap();
+        let offered = lines(dir.path(), "s.jsonl");
+        append(&path, "b\nc\0\n");
+        let mut upload = MemoryUpload::new(limits());
+        let clock = Stepped::new();
+        let mut ingestion = Ingestion::new(&mut upload, &clock);
+        ingestion.nul_wait = Duration::from_millis(10);
+        ingestion.offer(offered);
+        answer_at_most(&mut ingestion, 3).await;
+        let stream = Bytes::from("claude/s.jsonl");
+        assert_eq!(ingestion.streams[&stream].nul.tries, 1);
+        fs::write(&path, "xy\n").unwrap();
+        clock.advance(Duration::from_millis(10));
+        ingestion.wake();
+        answer_at_most(&mut ingestion, 3).await;
+        assert!(ingestion.in_flight.is_empty(), "the stream came to rest");
+        drop(ingestion);
+        assert_eq!(
+            stored(&upload),
+            [line(0, 0, "a\n"), line(0, 1, "b\n"), line(1, 0, "xy\n")]
+        );
+    }
+
+    #[compio::test]
     async fn a_transcript_truncated_inside_the_line_carried_past_a_full_batch_is_the_next_generation()
      {
         let dir = tempfile::TempDir::new().unwrap();
