@@ -2174,6 +2174,7 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
     let (key_holder_ours, key_holder) = key_holder(query::front::Config::default().limits());
 
     let server_public = server_public();
+    let heartbeat = std::rc::Rc::new(Recorded::default());
     let arrivals = Arrivals::default();
     let (stop, stopped) = futures_channel::oneshot::channel::<()>();
     let channels = QueryFrontChannels {
@@ -2194,7 +2195,7 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
         std::rc::Rc::new(taipe_wire::OsRandom),
         std::rc::Rc::new(taipe_core::clock::SystemClock),
         std::rc::Rc::new(taipe_metrics::MemoryMetrics::new()),
-        std::rc::Rc::new(()),
+        heartbeat.clone(),
         Duration::MAX,
     ));
 
@@ -2228,6 +2229,7 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
             max_in_flight: query::front::Config::default().max_in_flight.get(),
         }
     );
+    assert_eq!(heartbeat.told(), ["beat", "serving"]);
     let mut client = QueryClient::new(limits, key);
     let query = Query {
         terms: vec!["alpha7".to_owned()],
@@ -2455,4 +2457,55 @@ async fn a_front_configured_as_it_refuses_does_not_run() {
         );
         joined(served).await.unwrap();
     }
+}
+
+/// Ready at its second poll, so that every other task ready to run goes first.
+struct Yielded(bool);
+
+impl std::future::Future for Yielded {
+    type Output = ();
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        if self.0 {
+            return std::task::Poll::Ready(());
+        }
+        self.0 = true;
+        context.waker().wake_by_ref();
+        std::task::Poll::Pending
+    }
+}
+
+#[compio::test]
+async fn a_front_whose_worker_has_not_said_hello_neither_beats_nor_serves() {
+    let (worker_ours, _silent) = net::UnixStream::pair().unwrap();
+    let (acl_ours, _acl) = net::UnixStream::pair().unwrap();
+    let (key_holder_ours, _key_holder) = net::UnixStream::pair().unwrap();
+    let heartbeat = std::rc::Rc::new(Recorded::default());
+    let channels = IngestFrontChannels {
+        worker: UnixStream::from_std(worker_ours).unwrap(),
+        acl: UnixStream::from_std(acl_ours).unwrap(),
+        key_holder: UnixStream::from_std(key_holder_ours).unwrap(),
+    };
+    let front = compio::runtime::spawn(ingest_front(
+        front_config(front::Config::default()),
+        vec![server_public()],
+        Arrivals::default(),
+        channels,
+        INCARNATION,
+        MAX_FRAME,
+        std::future::pending(),
+        std::rc::Rc::new(taipe_wire::OsRandom),
+        std::rc::Rc::new(taipe_core::clock::SystemClock),
+        std::rc::Rc::new(taipe_metrics::MemoryMetrics::new()),
+        heartbeat.clone(),
+        Duration::ZERO,
+    ));
+    for _ in 0..100 {
+        Yielded(false).await;
+    }
+    assert_eq!(heartbeat.told(), Vec::<&str>::new());
+    drop(front);
 }
