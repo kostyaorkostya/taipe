@@ -154,8 +154,9 @@ mod tests {
 
     /// Returns each line of a fenced block, which must be marked `sh`, and
     /// each code span that starts with `taipe `. Panics on a form of code it
-    /// does not read: a `~~~` or indented fence, an indented code block, or a
-    /// code span that does not end on its line.
+    /// does not read: a `~~~` or indented fence, an indented code block, a
+    /// code span that does not end on its line, or one opened by more than
+    /// one backtick.
     fn command_lines(body: &str) -> Vec<&str> {
         let mut lines = Vec::new();
         let mut fenced = false;
@@ -181,6 +182,10 @@ mod tests {
                 assert!(
                     line.matches('`').count().is_multiple_of(2),
                     "a code span ends on its line: {line}"
+                );
+                assert!(
+                    !line.contains("``"),
+                    "a code span opens with one backtick: {line}"
                 );
                 lines.extend(
                     line.split('`')
@@ -214,6 +219,7 @@ mod tests {
             "Run:\n\n    taipe search x --bogus\n",
             "\ttaipe search x --bogus\n",
             "Run `taipe\nsessions --bogus` now.\n",
+            "Run ``taipe sessions --bogus`` now.\n",
             "```sh\ntaipe show\n",
             "```\ntaipe show\n```\n",
         ] {
