@@ -982,8 +982,9 @@ reached. Without `NOTIFY_SOCKET` it sends nothing.
   starter may still send `READY=1` (`NOTIFY_SOCKET` was set at its start,
   `READY=1` has not gone out and it has not begun to stop), the intervals
   grow to a ceiling the build fixes, so `READY=1` goes out at most that
-  ceiling after the last process first sets its slot. Otherwise they grow to a quarter of
-  `starter.heartbeat_timeout`, and once the starter has begun to stop
+  ceiling after the last process first sets its slot. Otherwise they grow
+  to a quarter of `starter.heartbeat_timeout`, or stay at the first
+  interval where that is longer, and once the starter has begun to stop
   there are none. So a server in which every process has served since its
   last start gains no wake. A slot that a running process clears is read at
   the starter's next wake.
