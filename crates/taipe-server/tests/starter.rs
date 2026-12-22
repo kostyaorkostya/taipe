@@ -791,14 +791,31 @@ fn reported_with(
 /// past a stall of the whole machine of more than three quarters of it.
 const STALLING: &str = "\n[starter]\nsuspect_timeout = \"1s\"\nheartbeat_timeout = \"5s\"\n";
 
+/// The starter's report of killing the indexer for not beating.
+const INDEXER_KILLED: &str = "the indexer stopped beating, killing it";
+/// The starter's report of killing any other process for not beating.
+const PROCESS_KILLED: &str = "the process stopped beating, killing it";
+
+/// Stops `server` and returns every report it made, over its whole run, of
+/// a process killed for not beating.
+fn stall_kills(server: Server) -> Vec<serde_json::Value> {
+    signal(i32::try_from(server.starter.id()).unwrap(), Signal::TERM);
+    server.reported("stopped", 1);
+    let kills = [INDEXER_KILLED, PROCESS_KILLED]
+        .into_iter()
+        .flat_map(|message| server.reported(message, 0))
+        .collect();
+    assert!(server.wait().success());
+    kills
+}
+
 #[test]
 fn an_indexer_that_stops_beating_is_killed_and_started_again() {
-    const KILLED: &str = "the indexer stopped beating, killing it";
     let dir = TempDir::new().unwrap();
     std::fs::create_dir(dir.path().join("data")).unwrap();
     let server = Server::start(dir.path(), STALLING);
     let stopped = stop_one(&server, "indexer");
-    reported_with(&server, KILLED, "pid", &stopped.into());
+    reported_with(&server, INDEXER_KILLED, "pid", &stopped.into());
     reported_with(&server, "restarting", "group", &"indexer".into());
     let mut spawned = 1;
     while !server
@@ -808,24 +825,21 @@ fn an_indexer_that_stops_beating_is_killed_and_started_again() {
     {
         spawned += 1;
     }
-    let kills = server.reported(KILLED, 1);
+
+    let kills = stall_kills(server);
     assert!(
         kills.iter().all(|line| line["fields"]["pid"] == stopped),
         "only the stopped indexer is killed: {kills:?}"
     );
-
-    signal(i32::try_from(server.starter.id()).unwrap(), Signal::TERM);
-    assert!(server.wait().success());
 }
 
 #[test]
 fn a_process_that_stops_beating_is_killed_and_its_group_started_again() {
-    const KILLED: &str = "the process stopped beating, killing it";
     let dir = TempDir::new().unwrap();
     std::fs::create_dir(dir.path().join("data")).unwrap();
     let server = Server::start(dir.path(), STALLING);
     let stopped = stop_one(&server, "ingest-key-holder");
-    let kills = reported_with(&server, KILLED, "pid", &stopped.into());
+    let kills = reported_with(&server, PROCESS_KILLED, "pid", &stopped.into());
     let kill = kills
         .iter()
         .find(|line| line["fields"]["pid"] == stopped)
@@ -839,8 +853,11 @@ fn a_process_that_stops_beating_is_killed_and_its_group_started_again() {
         spawned += 1;
     }
 
-    signal(i32::try_from(server.starter.id()).unwrap(), Signal::TERM);
-    assert!(server.wait().success());
+    let kills = stall_kills(server);
+    assert!(
+        kills.iter().all(|line| line["fields"]["pid"] == stopped),
+        "only the stopped key holder is killed: {kills:?}"
+    );
 }
 
 #[test]
