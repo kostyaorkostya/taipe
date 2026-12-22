@@ -39,9 +39,9 @@ the readers.
 
 What `status` prints of the processes is the starter's metrics and one
 metric of the indexer's own page: the indexer's record carries
-`taipe_index_unrecognised_entries_total`, so that entries of a harness
-with no parser no longer go unseen
-([operations.md](../operations.md#status)). The indexer writes that
+`taipe_index_unrecognised_entries_total`, the indexer's count of the
+entries of a harness with no parser it folded since the server started
+([operations.md](../operations.md#list-of-metrics)). The indexer writes that
 counter itself, so a compromised indexer can make that field read any
 value, as it can make any metric it owns say anything
 ([ADR 0041](0041-metrics-are-pages-the-starter-keeps.md),
