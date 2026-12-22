@@ -623,10 +623,15 @@ collide with one whose streams the logs still hold
   Where the starter makes cgroups, it can kill or freeze any server
   process by writing its cgroup's `cgroup.kill` or `cgroup.freeze`, and
   set any process's limits, its own included, such as `memory.max`,
-  `memory.high`, `cpu.max` and `cpu.weight`: the starter makes each
-  process's cgroup, and so its files, as the one user every process runs
-  as, and the kernel checks nothing of a writer of those files but their
-  mode ([Delegation](operations.md#delegation)). It
+  `memory.high`, `cpu.max`, `cpu.weight` and `pids.max`: the starter
+  makes each process's cgroup, and so its files, as the one user every
+  process runs as, and the kernel checks nothing of a writer of those
+  files but their mode ([Delegation](operations.md#delegation)). The
+  unit's own cgroup's limits are not among them: systemd hands the unit's
+  user only that cgroup's `cgroup.procs`, `cgroup.subtree_control`,
+  `cgroup.threads`, `memory.oom.group` and `memory.reclaim`
+  (`cg_set_access` in systemd's `src/shared/cgroup-setup.c`), so the
+  unit's `TasksMax=` still bounds the server's threads. It
   can also write any process's heartbeat page
   ([spec/processes.md](spec/processes.md#heartbeat-pages)): stop that
   process's count, so that the starter kills it and restarts its group,
