@@ -235,12 +235,12 @@ it reads.
 - Readiness. The unit is `Type=notify` with `NotifyAccess=main`: systemd
   counts the server started when the starter sends `READY=1`, soon after
   every process has first served, and `systemctl status` shows on its
-  `Status:` line the processes not serving
-  ([spec/processes.md](spec/processes.md#readiness)). The unit leaves
+  `Status:` line the processes not serving, `every process serves` or
+  `stopping` ([spec/processes.md](spec/processes.md#readiness)). The unit leaves
   `TimeoutStartSec=` at `DefaultTimeoutStartSec=` (systemd-system.conf(5),
   90 s unless changed). A server whose slowest process takes longer to
-  first serve, such as an ingest worker whose first sync is slow, needs a
-  longer `TimeoutStartSec=`: past it, systemd stops the server and counts
+  first serve than `TimeoutStartSec=`, such as an ingest worker whose
+  first sync is slow, needs a longer one: past it, systemd stops the server and counts
   the start failed, and `Restart=on-failure` starts it again. Before
   `READY=1`, a stop signal sent straight to the starter (`kill`,
   `systemctl kill`), not through `systemctl stop`, also ends in a start
