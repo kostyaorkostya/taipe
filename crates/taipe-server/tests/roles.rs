@@ -2509,3 +2509,45 @@ async fn a_front_whose_worker_has_not_said_hello_neither_beats_nor_serves() {
     assert_eq!(heartbeat.told(), Vec::<&str>::new());
     drop(front);
 }
+
+#[compio::test]
+async fn the_query_worker_serves_once_every_lane_is_in_its_loop_and_beats_while_idle() {
+    let data = TempDir::new().unwrap();
+    let config = query_config(data.path());
+    let (clients, worker_ends) = query_channels(2);
+    let heartbeat = Arc::new(Recorded::default());
+    let told = Arc::clone(&heartbeat);
+    let worker = thread::spawn(move || {
+        taipe_server::query(
+            &config,
+            worker_ends,
+            &worker_keys(),
+            &PlainSeal,
+            INCARNATION,
+            MAX_FRAME,
+            &shared_clock(),
+            &unread_metrics(),
+            told,
+            Duration::ZERO,
+        )
+    });
+    let mut turns = 0;
+    while !heartbeat
+        .told()
+        .iter()
+        .skip_while(|&&told| told != "serving")
+        .any(|&told| told == "beat")
+    {
+        turns += 1;
+        assert!(
+            turns < 10_000_000,
+            "no beat after serving: {:?}",
+            heartbeat.told()
+        );
+        thread::yield_now();
+    }
+    drop(clients);
+    let _ = worker.join().unwrap();
+    let told = heartbeat.told();
+    assert_eq!(told.iter().filter(|&&told| told == "serving").count(), 1);
+}
