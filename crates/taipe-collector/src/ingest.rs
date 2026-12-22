@@ -2013,6 +2013,43 @@ mod tests {
     }
 
     #[compio::test]
+    async fn a_stream_whose_read_failed_is_read_again_once_a_lost_connection_is_back() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let relative = "s/tool-results/t.txt";
+        fs::create_dir_all(dir.path().join("s/tool-results")).unwrap();
+        let file = dir.path().join(relative);
+        fs::write(&file, "out").unwrap();
+        fs::write(dir.path().join("u.jsonl"), "a\n").unwrap();
+        let mut upload = MemoryUpload::new(limits());
+        for fault in [Fault::Pass, Fault::Drop] {
+            upload.fault(fault);
+        }
+        let clock = Stepped::new();
+        let mut ingestion = Ingestion::new(&mut upload, &clock);
+        ingestion.offer(vec![changed(dir.path(), relative, FileKind::WriteOnce)]);
+        ingestion.pump().unwrap();
+        answer_next(&mut ingestion).await;
+        let path = Bytes::from(format!("claude/{relative}"));
+        let readable = ingestion
+            .streams
+            .get_mut(&path)
+            .unwrap()
+            .file
+            .replace(File::options().write(true).open(&file).unwrap());
+        ingestion.pump().unwrap();
+        assert!(ingestion.in_flight.is_empty());
+        assert!(ingestion.streams[&path].stale, "the read failed");
+        ingestion.streams.get_mut(&path).unwrap().file = readable;
+        ingestion.offer(lines(dir.path(), "u.jsonl"));
+        ingestion.settle().await.unwrap();
+        drop(ingestion);
+        assert_eq!(upload.finished, 0, "the connection was lost, not replaced");
+        let mut stored = stored(&upload);
+        stored.sort();
+        assert_eq!(stored, [line(0, 0, "a\n"), line(0, 0, "out")]);
+    }
+
+    #[compio::test]
     async fn a_transcript_whose_head_cannot_be_verified_is_asked_for_again_only_at_a_wake() {
         let dir = tempfile::TempDir::new().unwrap();
         let file = dir.path().join("s.jsonl");
