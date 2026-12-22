@@ -221,8 +221,10 @@ if grep -qw pids <<<"$controllers"; then
 	check "the query worker's pids.max is 7" grep -qx 7 "$root/server/query-worker/pids.max"
 	check "the ingest front's pids.max is 518" grep -qx 518 "$root/server/ingest-front/pids.max"
 	check "the admin server's pids.max is 5" grep -qx 5 "$root/server/admin/pids.max"
+	check "the starter reports the fronts' pids.max" logged '"pids_max":518'
 else
 	echo "skip  pids: the unit's cgroup has no pids controller"
+	check "the starter reports no pids.max" not_logged '"pids_max"'
 fi
 if ((systemd)); then
 	check "the unit's pids.max is its TasksMax=" grep -qx 2048 "$root/pids.max"

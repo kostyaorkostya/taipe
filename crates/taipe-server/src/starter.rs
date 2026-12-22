@@ -581,6 +581,9 @@ impl Starter {
             .as_ref()
             .is_some_and(|cgroups| cgroups.has(Controller::Memory));
         let data_cap = private.then(|| getrlimit(Resource::Data).maximum.unwrap_or(u64::MAX));
+        let pids = cgroups
+            .as_ref()
+            .is_some_and(|cgroups| cgroups.has(Controller::Pids));
         for &process in Process::VARIANTS {
             let set = limits.of(process);
             info!(
@@ -588,6 +591,7 @@ impl Starter {
                 memory = set.memory,
                 memory_low = set.memory_low.unwrap_or(0),
                 cpu_weight = set.cpu_weight.get(),
+                pids_max = pids.then_some(set.pids_max),
                 private,
                 "limits"
             );

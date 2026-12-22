@@ -1583,6 +1583,12 @@ fn the_starter_reports_each_processs_limits() {
     assert_eq!(admin["cpu_weight"], acl["cpu_weight"]);
     assert!(of(Process::IngestWorker)["memory_low"].as_u64() > Some(0));
     assert_eq!(admin["memory_low"], 0);
+    assert!(
+        limits
+            .iter()
+            .all(|line| line["fields"].get("pids_max").is_none()),
+        "{limits:#?}"
+    );
 }
 
 #[test]

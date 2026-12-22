@@ -525,7 +525,8 @@ Events an operator acts on:
 - `sandboxed`, from each process, with how fully the kernel enforces its
   Landlock ruleset;
 - each process's limits as it starts, whether or not the starter can set
-  them, and each limit the kernel refused;
+  them, with its thread limit, `pids_max`, only where the pids controller
+  sets it, and each limit the kernel refused;
 - a process that exited with a failure, was killed by a signal, or was
   killed by the out-of-memory killer, and the restart of its group;
 - a process the starter killed because its heartbeat stopped for longer
