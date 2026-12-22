@@ -127,6 +127,7 @@ impl<'a> Ingestion<'a> {
                         && !matches!(stream.state, State::Corrupt)
                     {
                         stream.state = State::Unknown;
+                        stream.nul = Nul::default();
                     }
                     stream.stale = true;
                     stream.at = changed.at;
@@ -353,6 +354,7 @@ impl<'a> Ingestion<'a> {
                 if stream.rewritten_by(&opened) {
                     stream.state = State::Unknown;
                     stream.id = opened;
+                    stream.nul = Nul::default();
                 }
                 Some(file)
             }
@@ -2664,5 +2666,39 @@ mod tests {
         drop(ingestion);
         assert_eq!(upload.heads, 2);
         assert_eq!(stored(&upload), [line(0, 0, "a\n")]);
+    }
+
+    #[compio::test]
+    async fn a_rewrite_gives_a_transcript_s_new_content_every_nul_wait() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("s.jsonl");
+        fs::write(&path, "b\0\n").unwrap();
+        let root = OneAtATime::new(dir.path());
+        let mut upload = MemoryUpload::new(limits());
+        let clock = Stepped::new();
+        let mut ingestion = Ingestion::new(&mut upload, &clock);
+        ingestion.nul_wait = Duration::from_millis(10);
+        ingestion.offer(vec![changed_at(&root, "s.jsonl", FileKind::Lines)]);
+        ingestion.pump().unwrap();
+        answer_next(&mut ingestion).await;
+        ingestion.pump().unwrap();
+        let stream = Bytes::from("claude/s.jsonl");
+        let tries = |ingestion: &Ingestion<'_>| ingestion.streams[&stream].nul.tries;
+        assert_eq!(tries(&ingestion), 1);
+        fs::write(dir.path().join("new"), "c\0\n").unwrap();
+        fs::rename(dir.path().join("new"), &path).unwrap();
+        ingestion.offer(vec![changed_at(&root, "s.jsonl", FileKind::Lines)]);
+        assert_eq!(tries(&ingestion), 0, "rewritten as offered");
+        ingestion.pump().unwrap();
+        answer_next(&mut ingestion).await;
+        ingestion.pump().unwrap();
+        assert_eq!(tries(&ingestion), 1);
+        fs::write(dir.path().join("new"), "d\0\n").unwrap();
+        fs::rename(dir.path().join("new"), &path).unwrap();
+        clock.advance(Duration::from_millis(10));
+        ingestion.wake();
+        ingestion.pump().unwrap();
+        assert!(matches!(ingestion.streams[&stream].state, State::Unknown));
+        assert_eq!(tries(&ingestion), 0, "rewritten as opened");
     }
 }
