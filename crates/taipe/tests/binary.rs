@@ -395,6 +395,101 @@ fn keygen_given_a_configuration_or_a_topic_is_a_usage_error() {
     }
 }
 
+/// Runs `taipe` with `args` in `dir`, through a shell that sets the umask to
+/// 027, with no configuration to read.
+fn local(dir: &Path, args: &[&str]) -> Output {
+    let mut command = Command::new("/bin/sh");
+    command
+        .env_clear()
+        .env("XDG_CONFIG_HOME", dir)
+        .current_dir(dir);
+    if let Some(profile) = env::var_os(PROFILE_VAR) {
+        command.env(PROFILE_VAR, profile);
+    }
+    command
+        .args(["-c", "umask 027; exec \"$0\" \"$@\"", BIN])
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn skill_prints_its_text_with_no_configuration() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = local(dir.path(), &["skill"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, taipe::skill::Skill::TEXT.as_bytes());
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+}
+
+#[test]
+fn skill_writes_a_new_file_and_refuses_one_that_exists_or_cannot_be_made() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("SKILL.md");
+    let made = local(dir.path(), &["skill", "-o", "SKILL.md"]);
+    assert!(
+        made.status.success(),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+    assert_eq!((made.stdout.len(), made.stderr.len()), (0, 0));
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        taipe::skill::Skill::TEXT
+    );
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+
+    std::fs::write(&path, "kept").unwrap();
+    let again = local(dir.path(), &["skill", "--output", "SKILL.md"]);
+    assert_eq!(again.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&again.stdout), "");
+    assert_eq!(
+        String::from_utf8_lossy(&again.stderr),
+        format!(
+            "cannot write the skill SKILL.md: {}\n",
+            std::io::Error::from_raw_os_error(libc::EEXIST)
+        )
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "kept");
+
+    let missing = local(dir.path(), &["skill", "-o", "missing/SKILL.md"]);
+    assert_eq!(missing.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&missing.stderr),
+        format!(
+            "cannot write the skill missing/SKILL.md: {}\n",
+            std::io::Error::from_raw_os_error(libc::ENOENT)
+        )
+    );
+}
+
+#[test]
+fn skill_given_a_configuration_or_a_topic_is_a_usage_error() {
+    let dir = tempfile::tempdir().unwrap();
+    for before in [["--config", "query.toml"], ["--topic", TOPIC]] {
+        let output = local(
+            dir.path(),
+            &[&before[..], &["skill", "-o", "SKILL.md"]].concat(),
+        );
+        assert_eq!(output.status.code(), Some(2), "{before:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            format!("{}\n", taipe::args::Command::SKILL_TAKES_NEITHER)
+        );
+        assert!(!dir.path().join("SKILL.md").exists(), "{before:?}");
+    }
+}
+
 #[test]
 fn a_credential_keygen_printed_connects_when_the_configuration_holds_it() {
     let xdg = tempfile::tempdir().unwrap();

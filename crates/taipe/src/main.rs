@@ -54,6 +54,19 @@ fn main() -> ExitCode {
             }
         };
     }
+    if let Command::Skill(skill) = &parsed.command {
+        if parsed.config.is_some() || parsed.topic.is_some() {
+            eprintln!("{}", Command::SKILL_TAKES_NEITHER);
+            return ExitCode::from(2);
+        }
+        return match skill.run(&mut io::stdout().lock()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let mut invocation = Invocation {
         program: program.to_owned(),
         config: parsed

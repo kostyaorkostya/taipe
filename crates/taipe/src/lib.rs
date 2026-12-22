@@ -5,6 +5,7 @@ pub mod args;
 pub mod config;
 mod render;
 mod shell;
+pub mod skill;
 mod time;
 pub mod token;
 

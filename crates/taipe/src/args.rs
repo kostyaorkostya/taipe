@@ -18,6 +18,7 @@ use taipe_wire::query::{ListArgs, SearchArgs, ShowArgs};
 use crate::Invocation;
 use crate::render::escape;
 use crate::shell;
+use crate::skill::Skill;
 use crate::time::When;
 use crate::token::{Cursor, HexTopicId, Position, Ref};
 
@@ -27,7 +28,8 @@ pub const DEFAULT_LIMIT: u16 = 20;
 pub const DEFAULT_CONTEXT: u32 = 3;
 
 /// Searches and reads the session logs kept in a topic, lists the topics
-/// this identity may use, and makes a credential for this host.
+/// this identity may use, makes a credential for this host, and prints a
+/// skill that tells an agent how to search with it.
 #[derive(FromArgs, Debug)]
 pub struct Args {
     /// the configuration file; $XDG_CONFIG_HOME/taipe/query.toml unless
@@ -53,6 +55,7 @@ pub enum Command {
     Sessions(Sessions),
     Topics(Topics),
     Keygen(Keygen),
+    Skill(Skill),
 }
 
 /// Finds docs that hold every term, ignoring case, as `grep -F -i` would:
@@ -376,6 +379,10 @@ impl Command {
     /// is told.
     pub const KEYGEN_TAKES_NEITHER: &str =
         "keygen reads no configuration, and takes neither --config nor --topic";
+    /// What a command line that gives `skill` a `--config` or a `--topic` is
+    /// told.
+    pub const SKILL_TAKES_NEITHER: &str =
+        "skill reads no configuration, and takes neither --config nor --topic";
 
     /// Returns the request the command makes, its times resolved against
     /// `now`. The commands a refusal names run the CLI as `invocation` says.
@@ -388,7 +395,7 @@ impl Command {
     ///
     /// # Panics
     ///
-    /// Panics for `keygen`, which makes no request.
+    /// Panics for `keygen` and `skill`, which make no request.
     pub fn request(self, now: jiff::Timestamp, invocation: &Invocation) -> Result<Request, Usage> {
         let topic = invocation.topic.map(|topic| topic.0);
         match self {
@@ -433,7 +440,9 @@ impl Command {
                 }
                 .request(now, listing, topic, invocation)
             }
-            Self::Keygen(_) => unreachable!("keygen asks nothing of the server"),
+            Self::Keygen(_) | Self::Skill(_) => {
+                unreachable!("keygen and skill ask nothing of the server")
+            }
         }
     }
 }

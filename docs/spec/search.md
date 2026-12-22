@@ -411,7 +411,9 @@ hits are the answer, and the calling agent does the synthesis
 Its commands, options and defaults are its `--help`
 (`crates/taipe/src/args.rs`). The rest of this section leaves out its
 `keygen`, which makes a credential on the client host
-([operations.md](../operations.md#a-clients-credential)). All its other
+([operations.md](../operations.md#a-clients-credential)), and its
+`skill`, which prints a skill for the agent
+([operations.md](../operations.md#running-the-query-cli)). All its other
 commands are read-only, each but `topics` within one
 topic, and built from the three requests:
 
