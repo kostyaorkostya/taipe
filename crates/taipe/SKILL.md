@@ -61,9 +61,10 @@ taipe search --help
 
 ## Reading what a hit names
 
-Each hit prints its number and its entry reference, then a line with the
-doc's kind, its tool, its session handle and its time, then its text with
-each match between `[[` and `]]`. Pass the reference to `show`, and the
+Each hit of a search prints its number and its entry reference (under
+`session`, the reference alone), then a line with the doc's kind, its tool,
+its session handle and its time, then its text with each match between
+`[[` and `]]`. Pass the reference to `show`, and the
 handle to `session`, as printed or shortened to any start of it:
 
 ```sh
@@ -110,8 +111,8 @@ taipe search 'connection refused' --json
 ## Your own session
 
 taipe may keep the session logs of this very session, so its docs can show
-among your hits. To leave a session out, pass the handle one of its hits printed
-to `--not-session`:
+among your hits. To leave a session out, pass the handle one of its hits
+printed to `--not-session`:
 
 ```sh
 taipe search 'connection refused' --not-session 0d54d8fc
