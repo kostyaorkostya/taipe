@@ -59,13 +59,22 @@ that runs a collector are in [operations.md](../operations.md).
   beneath its roots. A walk skips what is neither a directory nor a
   regular file. [threat-model.md](../threat-model.md) says what this
   defends.
-- However many files its roots hold, the collector holds at most a fixed
-  number of them open at once, below the default soft limit on
-  descriptors ([operations.md](../operations.md#running-the-collector)
-  gives the number). It opens a stream's file each time it reads the
-  stream, and closes it once the stream comes to rest or a read of it
-  fails; a stream due to be read while that many are open waits until
-  one is closed.
+- The collector opens a stream's file each time it reads from it, and
+  closes it again before it waits for anything, a server's answer
+  included, so the files it holds open do not grow with the number under
+  its roots.
+- It reads the file that is at a stream's path when it opens it. What a
+  write-once file, or the unread end of a transcript, held when discovery
+  offered it is not read if the file is replaced or removed before the
+  collector reads it.
+- A stream whose file is gone when the collector opens it is forgotten,
+  and discovery looks at the path again: it offers the file, as a first
+  offer, once it finds it there.
+- When opening a file fails for want of descriptors, the collector starts
+  no request until a wait has passed
+  ([operations.md](../operations.md#running-the-collector) gives it), and
+  then tries that stream again. When opening fails for another reason, it
+  warns, naming the stream, each time it tries.
 - The collector sends bytes as read and does not parse them.
 
 ## Discovery
