@@ -433,6 +433,23 @@ per process, named as the process is: `ingest-front`, `ingest-worker`,
   own, and no server process can change the unit's. A `query.worker.lanes`
   above 440 needs a higher `TasksMax=`.
 
+### Descriptors
+
+- The unit sets `LimitNOFILE=65536`, soft and hard, which every process
+  inherits from the starter. No process raises it: raising a hard limit
+  takes `CAP_SYS_RESOURCE` (getrlimit(2)), which the unit grants none.
+  Outside systemd, raise the soft limit before starting the server, such
+  as with `ulimit -n 65536`, within the hard limit.
+- The ingest front's descriptors grow with its connections: up to twice
+  `ingest.front.max_connections` served or fenced, and
+  `ingest.front.accepting.max_handshakes` more. Those of the ingest
+  worker, the indexer, the query worker, the verifier and the backup
+  server grow with the topics, as each keeps the databases of the topics
+  it opened. 65536 holds the ingest front at its defaults several times
+  over, and some thousands of topics.
+- A front that cannot accept for want of descriptors warns `cannot accept
+  a connection` and tries again after 100 ms.
+
 ### Running out of memory
 
 - A process over its own limit is killed alone; its group restarts.

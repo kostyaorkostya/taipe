@@ -63,6 +63,7 @@ in
         Restart = "on-failure";
         Delegate = "cpu memory pids";
         TasksMax = 1024;
+        LimitNOFILE = 65536;
         ProtectControlGroups = "private";
         OOMScoreAdjust = -500;
       };

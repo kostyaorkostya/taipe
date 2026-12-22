@@ -116,6 +116,7 @@ if ((systemd)); then
 		--property="Delegate=cpu memory pids" \
 		--property=ProtectControlGroupsEx=private \
 		--property=TasksMax=1024 \
+		--property=LimitNOFILE=65536 \
 		--property=KillMode=mixed \
 		--property=OOMScoreAdjust="$starter_adj" \
 		"$dir/taipe-server" run --config "$dir/server.toml" || unit_failed
@@ -225,6 +226,8 @@ else
 fi
 if ((systemd)); then
 	check "the unit's pids.max is its TasksMax=" grep -qx 1024 "$root/pids.max"
+	check "the starter's descriptor limit is the unit's LimitNOFILE=" \
+		grep -q '^Max open files  *65536  *65536 ' "/proc/$main/limits"
 fi
 
 rank() {

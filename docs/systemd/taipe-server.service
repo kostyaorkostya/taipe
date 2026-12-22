@@ -21,6 +21,7 @@ Delegate=cpu memory pids
 # cgroups.
 ProtectControlGroups=private
 TasksMax=1024
+LimitNOFILE=65536
 #MemoryMax=2G
 #MemoryLow=64M
 #CPUQuota=200%
