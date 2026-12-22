@@ -520,17 +520,23 @@ impl<'a> Ingestion<'a> {
         }
     }
 
+    /// Returns when there is next something to send with nothing in flight.
+    /// It is never a time before which [`Self::pump`] can do nothing, since
+    /// running would wait zero for it without yielding: a busy wait hides
+    /// every earlier time, and a stream's NUL wait is cleared once the read
+    /// it holds back is made or abandoned.
     fn next_wake(&self) -> Option<Instant> {
-        let held = self
-            .streams
-            .values()
-            .filter_map(|stream| stream.nul.until.filter(|_| stream.stale));
         let busy = self.busy_until.filter(|_| {
             self.streams
                 .values()
                 .any(|stream| stream.stale || matches!(stream.state, State::Unknown))
         });
-        held.chain(busy).min()
+        busy.or_else(|| {
+            self.streams
+                .values()
+                .filter_map(|stream| stream.nul.until.filter(|_| stream.stale))
+                .min()
+        })
     }
 }
 
@@ -1977,6 +1983,70 @@ mod tests {
         assert_eq!(stream.nul.until, None, "the stream was read past its hold");
         assert_eq!(stream.nul.tries, 1, "the read after the hold failed");
         assert!(stream.stale);
+    }
+
+    #[compio::test]
+    async fn a_line_with_a_nul_due_to_be_read_again_inside_a_busy_wait_is_read_once_it_ends() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(dir.path().join("s.jsonl"), "b\0\n").unwrap();
+        fs::write(dir.path().join("r.jsonl"), "a\n").unwrap();
+        let mut upload = MemoryUpload::new(limits());
+        for fault in [Fault::Pass, Fault::Busy(Duration::from_secs(5))] {
+            upload.fault(fault);
+        }
+        let clock = ClockReadsAtMost::new(1000);
+        let mut ingestion = Ingestion::new(&mut upload, &clock);
+        ingestion.nul_wait = Duration::from_millis(10);
+        ingestion.offer(lines(dir.path(), "s.jsonl"));
+        ingestion.pump().unwrap();
+        answer_next(&mut ingestion).await;
+        ingestion.pump().unwrap();
+        let path = Bytes::from("claude/s.jsonl");
+        let tries = |ingestion: &Ingestion<'_>| ingestion.streams[&path].nul.tries;
+        assert_eq!(tries(&ingestion), 1);
+        ingestion.offer(lines(dir.path(), "r.jsonl"));
+        ingestion.pump().unwrap();
+        answer_next(&mut ingestion).await;
+        clock.clock.advance(Duration::from_millis(10));
+        run_until_discovery_is_asked(&mut ingestion).await;
+        assert_eq!(tries(&ingestion), 1, "nothing is read inside the busy wait");
+        ingestion.upload.reconnect().await.unwrap();
+        clock.clock.advance(Duration::from_secs(5));
+        ingestion.wake();
+        ingestion.pump().unwrap();
+        assert_eq!(tries(&ingestion), 2, "the line is read again");
+    }
+
+    #[compio::test]
+    async fn a_busy_head_of_a_transcript_rewritten_while_its_nul_line_waits_leaves_a_stop_to_run() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("s.jsonl");
+        fs::write(&file, "b\0\n").unwrap();
+        let mut upload = MemoryUpload::new(limits());
+        for fault in [Fault::Pass, Fault::Busy(Duration::from_secs(5))] {
+            upload.fault(fault);
+        }
+        let clock = ClockReadsAtMost::new(1000);
+        let mut ingestion = Ingestion::new(&mut upload, &clock);
+        ingestion.nul_wait = Duration::from_millis(10);
+        ingestion.offer(lines(dir.path(), "s.jsonl"));
+        ingestion.pump().unwrap();
+        answer_next(&mut ingestion).await;
+        ingestion.pump().unwrap();
+        let path = Bytes::from("claude/s.jsonl");
+        assert_eq!(ingestion.streams[&path].nul.tries, 1);
+        fs::write(&file, "\0\n").unwrap();
+        ingestion.offer(lines(dir.path(), "s.jsonl"));
+        ingestion.pump().unwrap();
+        answer_next(&mut ingestion).await;
+        assert!(matches!(ingestion.streams[&path].state, State::Unknown));
+        clock.clock.advance(Duration::from_millis(10));
+        run_until_discovery_is_asked(&mut ingestion).await;
+        ingestion.upload.reconnect().await.unwrap();
+        clock.clock.advance(Duration::from_secs(5));
+        ingestion.wake();
+        ingestion.pump().unwrap();
+        assert_eq!(ingestion.in_flight.len(), 1, "its head is asked for again");
     }
 
     #[compio::test]
