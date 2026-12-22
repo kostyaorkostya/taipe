@@ -626,7 +626,11 @@ collide with one whose streams the logs still hold
   `memory.high`, `cpu.max`, `cpu.weight` and `pids.max`: the starter
   makes each process's cgroup, and so its files, as the one user every
   process runs as, and the kernel checks nothing of a writer of those
-  files but their mode ([Delegation](operations.md#delegation)). None
+  files but their mode ([Delegation](operations.md#delegation)). The
+  starter makes its own cgroup, `supervisor`, as that user too, so the
+  process can write its `cgroup.kill`, which kills the starter and with it
+  the whole server, its `cgroup.freeze`, which freezes the starter, or its
+  `pids.max`, under which the starter starts no process again. None
   of the unit's own cgroup's limit files, such as `pids.max` and
   `memory.max`, is among what it can write: systemd hands the unit's user
   none of them (`cg_set_access` in systemd's
