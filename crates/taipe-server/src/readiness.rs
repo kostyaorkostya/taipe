@@ -38,7 +38,9 @@ pub trait Notify {
     fn notify(&self, notice: &Notice) -> io::Result<()>;
 }
 
-/// Sends to the socket `NOTIFY_SOCKET` names, as `sd_notify(3)` states.
+/// Sends to the socket at the filesystem path `NOTIFY_SOCKET` holds, as
+/// `sd_notify(3)` states for such an address; an abstract (`@`) or a
+/// `vsock:` address is taken as a relative path and not reached.
 pub struct SdNotify;
 
 impl Notify for SdNotify {
