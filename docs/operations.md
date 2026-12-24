@@ -1017,6 +1017,12 @@ fields are refused.
   for any other reason but its being gone, it warns `cannot open`, naming
   the stream. When discovery cannot look at a file, for any reason but its
   being gone, it warns `cannot open`, naming the root and the path.
+- When the server answers an append `Corrupt`, it reports `the server
+  found an append corrupt`, naming the stream, and sends nothing more of
+  that stream until a wait drawn between 5 and 15 minutes has passed; it
+  then takes the stream up again
+  ([spec/collector.md](spec/collector.md#corrupt-answers)). It reports
+  each such answer.
 - It reports `build` as it starts, with the build's version
   (`version`).
 - It narrows itself as the server's processes do and reports `sandboxed`
