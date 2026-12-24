@@ -9,7 +9,7 @@ use taipe_core::index::{
 };
 use taipe_core::log::{Entry, Harness, Kept, Lsn};
 
-use crate::json::{Elements, MAX_DOCS, Str, timestamp};
+use crate::json::{Elements, MAX_DOCS, Str, is_object, timestamp};
 use crate::walk::Text;
 
 /// Wrapper keys that carry no conversation, left out when a whole record
@@ -205,6 +205,9 @@ fn parse_line<'b>(
     arena: &'b Bump,
     out: &mut Yielded<'b>,
 ) -> serde_json::Result<()> {
+    if !is_object(line) {
+        return Err(serde_json::Error::custom("not an object"));
+    }
     let record: Record<'b> = serde_json::from_slice(line)?;
     let docs = RecordDocs::new(entry, &record, arena);
     if let (Some(child), Some(parent)) = (docs.session, docs.main) {

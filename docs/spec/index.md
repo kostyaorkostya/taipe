@@ -459,10 +459,10 @@ Anthropic Messages API (https://platform.claude.com/docs/en/api/messages):
   that also has `agentId` is a subagent's: its docs belong to the session
   `<sessionId>/<agentId>` and carry `sessionId` as their main session. A
   record without `sessionId` has no session.
-- A record parses when its line is JSON that holds no key of the record
-  twice ([Untrusted input](#untrusted-input)), whose `type`, `uuid`,
-  `sessionId`, `agentId` and `timestamp` are each a UTF-8 string or null
-  where present, whose `message` and `content` are UTF-8, and in which
+- A record parses when its line is a JSON object that holds no key of
+  the record twice ([Untrusted input](#untrusted-input)), whose `type`,
+  `uuid`, `sessionId`, `agentId` and `timestamp` are each a UTF-8 string
+  or null where present, whose `message` and `content` are UTF-8, and in which
   every string the parser reads and every value it takes strings from
   can be read: none holds a number out of range or an escape that is no
   character. A record whose doc is of its strings outside the wrapper

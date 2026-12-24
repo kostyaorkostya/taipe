@@ -466,6 +466,25 @@ fn unparsable_lines_are_indexed_raw() {
     }
 }
 
+#[test]
+fn a_line_of_json_that_is_not_an_object_is_indexed_raw() {
+    for line in [
+        r#"["x",null,null,null,null,null,{"k":"hiddenpossum"}]"#,
+        r#" ["user","u-1","s-1","a-7","2026-10-06T06:03:34.806Z",{"role":"user","content":"hi"}]"#,
+        r#""hiddenpossum""#,
+        "42",
+        "null",
+    ] {
+        let (docs, links) = parse_with_links(&entry(Kept::Whole(Bytes::from(line))));
+        assert_eq!(docs.len(), 1, "{line}: {docs:?}");
+        let doc = &docs[0];
+        assert_eq!((doc.kind, doc.text.as_str()), (Kind::Other, line), "{line}");
+        assert!(matches!(doc.key, DocKey::Line { .. }), "{line}");
+        assert_eq!((doc.session, doc.main, doc.ts), (None, None, Some(STORED)));
+        assert_eq!(links, [], "{line}");
+    }
+}
+
 /// A doc's number, kind, text, tool and call.
 type Summary<'d> = (u32, Kind, &'d str, Option<&'d str>, Option<&'d str>);
 

@@ -28,7 +28,7 @@ use taipe_core::log::Harness;
 /// Version of what indexing makes of an entry; bump it with any change to a
 /// parser's docs or links or to the placeholder of a skipped or a lost
 /// entry, which rebuilds every index.
-pub const VERSION: u32 = 9;
+pub const VERSION: u32 = 10;
 
 pub const CLAUDE_CODE: &str = "claude-code-cli";
 

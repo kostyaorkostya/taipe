@@ -10,7 +10,7 @@ use taipe_core::index::{
 };
 use taipe_core::log::{Entry, Kept};
 
-use crate::json::{Elements, MAX_DOCS, Str, timestamp};
+use crate::json::{Elements, MAX_DOCS, Str, is_object, timestamp};
 use crate::walk::Text;
 
 /// The number of the doc of a record's first tool call.
@@ -126,12 +126,6 @@ struct Call<'a> {
     name: Option<Str<'a>>,
     #[serde(borrow, default)]
     args: Option<&'a RawValue>,
-}
-
-/// Whether `json` is an object, so that a struct read from it cannot be read
-/// from an array, which serde's derived structs also accept.
-fn is_object(json: &[u8]) -> bool {
-    json.trim_ascii_start().first() == Some(&b'{')
 }
 
 impl Parser for AntigravityCli {

@@ -48,6 +48,12 @@ pub fn timestamp(text: &str) -> Option<Timestamp> {
         .map(|ts| Timestamp(ts.as_millisecond()))
 }
 
+/// Whether `json` is an object, so that a struct read from it cannot be read
+/// from an array, which serde's derived structs also accept.
+pub fn is_object(json: &[u8]) -> bool {
+    json.trim_ascii_start().first() == Some(&b'{')
+}
+
 /// Collects a JSON array's elements unparsed, into the arena.
 pub struct Elements<'b>(pub &'b Bump);
 
