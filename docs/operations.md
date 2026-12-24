@@ -40,7 +40,7 @@ and how to turn each on.
 
 | Key | Meaning | Default |
 |---|---|---|
-| `data` | Directory holding `format`, `logs/`, `indexes/` and `control/`, and `tmp/` unless `temp.path` is set. Must be an absolute path: SQLite would look up a narrowed process's working directory to resolve a relative one. Must be below the root of its file system: the root holds `lost+found`, and the starter refuses a data directory that holds something and no `format` (see [Running the server](#running-the-server)). | required |
+| `data` | Directory holding `format`, `logs/`, `indexes/` and `control/`, and `tmp/` unless `temp.path` is set. Must be an absolute path: SQLite would look up a narrowed process's working directory to resolve a relative one. The root of an ext2, ext3 or ext4 file system holds `lost+found`, which the starter refuses as something with no `format` (see [Running the server](#running-the-server)), so `data` names a directory below it. | required |
 | `temp.path` | The server's temporary directory. Each run of the starter makes a directory in it for each process that opens files, where SQLite writes what it spills, and removes it as the server stops ([spec/processes.md](spec/processes.md#trees)). As it starts, the starter removes every directory in it named as an incarnation id, so it belongs to one server. Its files hold what the databases hold, so it needs the data directory's protection. On a tmpfs its files are charged to memory, as if `temp.spill` had no bound. Must be an absolute path. | `tmp/` under `data` |
 | `temp.spill` | Bytes of a statement journal a process keeps in memory before it writes it to its temporary directory. 0 writes every one. At most 2,147,483,647. | 1 MiB |
 | `key` | File of the server's static key. See below. | required |
@@ -256,17 +256,17 @@ it reads.
   server again.
 - Data. The starter creates `format`, `logs/`, `indexes/` and `control/`
   under `data`. The databases need one host and a local file system.
-- The data directory's format. `format` holds the version of the format
-  of what `data` holds, 1 for this build
+- The data directory's format. `format` holds the version of the data
+  directory's format, 1 for this build
   ([spec/storage.md](spec/storage.md#layout)). In either mode, before it
   makes anything under `data`, the starter refuses to start, with a
-  report that names the format this build reads besides what it found,
+  report that names what it found and the format this build reads,
   when `format` holds another version (`the data directory ... is of
   format ...`), holds no version (`... holds no format version but ...`,
   quoting at most its first 64 bytes) or cannot be read, and when there
   is no `format` but `data` holds something (``... holds something and no
   `format` ``), such as the trees of a build that wrote none, or the
-  `lost+found` of a file system's root.
+  `lost+found` at the root of an ext2, ext3 or ext4 file system.
 - Another format. A data directory of another format moves to this
   build's through a backup and a restore alone: back it up with a build
   that reads its format, then restore the backup with this build, in
