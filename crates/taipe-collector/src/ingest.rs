@@ -1759,8 +1759,14 @@ mod tests {
     }
 
     async fn answer_next(ingestion: &mut Ingestion<'_>) {
-        let answer = ingestion.upload.answer().await.unwrap();
+        let answer = within_deadline(ingestion.upload.answer()).await.unwrap();
         ingestion.answered(answer);
+    }
+
+    async fn within_deadline<T>(future: impl Future<Output = T>) -> T {
+        timeout(Duration::from_secs(10), future)
+            .await
+            .expect("done within the deadline")
     }
 
     const CORRUPT_DRAW: Duration = Duration::from_mins(3);
@@ -1815,7 +1821,7 @@ mod tests {
         ingestion.pump().unwrap();
         assert_eq!(ingestion.in_flight.len(), 1);
         assert_eq!(ingestion.streams[b"claude/s.jsonl".as_slice()].nul.tries, 0);
-        ingestion.settle().await.unwrap();
+        within_deadline(ingestion.settle()).await.unwrap();
         drop(ingestion);
         assert_eq!(
             upload.heads, 2,
@@ -1847,9 +1853,14 @@ mod tests {
             ingestion.pump().unwrap();
             answer_next(&mut ingestion).await;
         }
-        clock.advance(DRAWN_CORRUPT_WAIT);
+        clock.advance(DRAWN_CORRUPT_WAIT + Duration::from_secs(1));
         for _ in 0..2 {
             ingestion.pump().unwrap();
+            assert_eq!(
+                ingestion.in_flight.len(),
+                1,
+                "taken up once its wait has passed"
+            );
             answer_next(&mut ingestion).await;
         }
         assert_eq!(warnings.said("the server found an append corrupt"), 2);
@@ -1859,7 +1870,7 @@ mod tests {
         clock.advance(Duration::from_nanos(1));
         ingestion.pump().unwrap();
         assert_eq!(ingestion.in_flight.len(), 1);
-        ingestion.settle().await.unwrap();
+        within_deadline(ingestion.settle()).await.unwrap();
         drop(ingestion);
         assert_eq!(upload.heads, 3);
         assert_eq!(stored(&upload), [line(0, 0, "a\n")]);
@@ -1905,7 +1916,7 @@ mod tests {
             ["claude/s.jsonl", "claude/c.jsonl"],
             "the corrupt stream is taken up with another request in flight"
         );
-        ingestion.settle().await.unwrap();
+        within_deadline(ingestion.settle()).await.unwrap();
         drop(ingestion);
         assert_eq!(texts(&upload), ["1\n", "2\n", "a\n"]);
     }
@@ -1968,15 +1979,17 @@ mod tests {
         fs::write(dir.path().join("s.jsonl"), "1\n2\n").unwrap();
         ingestion.offer(lines(dir.path(), "s.jsonl"));
         ingestion.pump().unwrap();
-        let ended = ingestion.upload.answer().await.unwrap_err();
-        ingestion.lost(ended).await.unwrap();
+        let ended = within_deadline(ingestion.upload.answer())
+            .await
+            .unwrap_err();
+        within_deadline(ingestion.lost(ended)).await.unwrap();
         assert!(
             ingestion.streams.is_empty(),
             "the restart forgot every stream"
         );
         assert_eq!(ingestion.next_wake(), None);
         ingestion.offer(lines(dir.path(), "c.jsonl"));
-        ingestion.settle().await.unwrap();
+        within_deadline(ingestion.settle()).await.unwrap();
         drop(ingestion);
         assert_eq!(texts(&upload), ["1\n", "a\n"]);
     }
