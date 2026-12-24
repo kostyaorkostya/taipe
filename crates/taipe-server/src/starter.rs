@@ -13,8 +13,6 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
 use std::time::Duration;
-use taipe_core::VERSION;
-use taipe_core::clock::Instant;
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
@@ -28,7 +26,8 @@ use rustix::system::sysinfo;
 use rustix::thread::disable_transparent_huge_pages;
 use sha2::{Digest as _, Sha256};
 use strum::{IntoStaticStr, VariantArray};
-use taipe_core::clock::Clock;
+use taipe_core::VERSION;
+use taipe_core::clock::{Clock, Instant};
 use taipe_core::log::StorageError;
 use taipe_ipc::{CANCEL_SLOTS, IncarnationId};
 use taipe_log::report_failure;
