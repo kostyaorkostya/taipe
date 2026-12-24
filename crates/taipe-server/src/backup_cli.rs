@@ -382,8 +382,7 @@ impl Records {
     }
 }
 
-/// Creates `path` for a file the CLI writes, with mode 0600 less the
-/// umask, refusing one already there.
+/// Creates `path` for a file the CLI writes, refusing one already there.
 fn create(path: &Path) -> Result<File, CliError> {
     OpenOptions::new()
         .write(true)
