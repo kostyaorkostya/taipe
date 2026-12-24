@@ -87,9 +87,11 @@ impl Inherited {
 
     /// Adopts the sockets socket activation passed to this process: named
     /// by `LISTEN_FDNAMES` as systemd names them, or by `positional` in
-    /// order when nothing names them, as systemfd passes them. Returns none
+    /// order when nothing names them, as systemfd passes them. Adopts none
     /// unless `LISTEN_FDS` is set and `LISTEN_PID`, when set, is this
-    /// process. Unsets the variables, as `sd_listen_fds` can.
+    /// process. Unsets the variables, as `sd_listen_fds` can. Then marks
+    /// close-on-exec every descriptor but standard input, output and error,
+    /// so that none this process was started with reaches a program it runs.
     ///
     /// # Safety
     ///
@@ -98,9 +100,22 @@ impl Inherited {
     /// # Errors
     ///
     /// Returns [`InheritError::Malformed`] if the variables do not describe
-    /// sockets, or name fewer than `positional` holds, and what
-    /// [`Self::adopt`] returns.
+    /// sockets, or name fewer than `positional` holds, what [`Self::adopt`]
+    /// returns, and [`InheritError::Io`] if the descriptors cannot be marked.
     pub unsafe fn from_activation(positional: &[&str]) -> Result<Self, InheritError> {
+        // SAFETY: as the caller promises.
+        let activated = unsafe { Self::activated(positional) }?;
+        mark_close_on_exec()?;
+        Ok(activated)
+    }
+
+    /// Adopts the sockets socket activation passed, as
+    /// [`Self::from_activation`] does.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Self::from_starter`].
+    unsafe fn activated(positional: &[&str]) -> Result<Self, InheritError> {
         let var = |name| env::var(name).ok();
         let (count, pid, first, fd_names) = (
             var("LISTEN_FDS"),
@@ -277,6 +292,25 @@ impl Inherited {
         }
         Ok(File::from(fd))
     }
+}
+
+/// Marks close-on-exec every descriptor of this process but standard input,
+/// output and error, in one call.
+fn mark_close_on_exec() -> io::Result<()> {
+    // SAFETY: close_range(2) with `CLOSE_RANGE_CLOEXEC` sets the flag on the
+    // open descriptors of the range; it closes none and touches no memory.
+    let marked = unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            LISTEN_FDS_START.cast_unsigned(),
+            libc::c_uint::MAX,
+            libc::CLOSE_RANGE_CLOEXEC,
+        )
+    };
+    if marked < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn kind(name: &str, expected: &'static str) -> InheritError {

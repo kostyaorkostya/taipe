@@ -1,6 +1,7 @@
 // Each test binary compiles this module and uses only part of it.
 #![allow(dead_code)]
 
+use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Write};
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -81,22 +82,33 @@ impl Server {
     /// Starts the server as [`Self::start`] does, with a backup server on
     /// `backup.sock` beside the admin socket.
     pub fn start_with_backup(data: &Path, extra: &str) -> Self {
+        Self::start_with_backup_and_environment(data, extra, &[])
+    }
+
+    /// Starts the server as [`Self::start_with_backup`] does, with the
+    /// variables `environment` set.
+    pub fn start_with_backup_and_environment(
+        data: &Path,
+        extra: &str,
+        environment: &[(&str, &OsStr)],
+    ) -> Self {
         let listen = format!("backup = \"{}\"\n", data.join("backup.sock").display());
-        Self::launch_listening(data, "", &listen, extra, None, false, None)
+        Self::launch_listening(data, "", &listen, extra, None, false, environment)
     }
 
     /// Starts the server as [`Self::start`] does, with a metrics server on
     /// `metrics.sock` beside the admin socket.
     pub fn start_with_metrics(data: &Path, extra: &str) -> Self {
         let listen = format!("metrics = \"{}\"\n", data.join("metrics.sock").display());
-        Self::launch_listening(data, "", &listen, extra, None, false, None)
+        Self::launch_listening(data, "", &listen, extra, None, false, &[])
     }
 
     /// Starts the server as [`Self::start_with_metrics`] does, telling
     /// systemd's notify `socket` of its readiness.
     pub fn start_notifying(data: &Path, extra: &str, socket: &Path) -> Self {
         let listen = format!("metrics = \"{}\"\n", data.join("metrics.sock").display());
-        Self::launch_listening(data, "", &listen, extra, None, false, Some(socket))
+        let notify = [("NOTIFY_SOCKET", socket.as_os_str())];
+        Self::launch_listening(data, "", &listen, extra, None, false, &notify)
     }
 
     /// Starts the server as [`Self::start_notifying`] does, with a backup
@@ -107,7 +119,8 @@ impl Server {
             data.join("metrics.sock").display(),
             data.join("backup.sock").display()
         );
-        Self::launch_listening(data, "", &listen, extra, None, false, Some(socket))
+        let notify = [("NOTIFY_SOCKET", socket.as_os_str())];
+        Self::launch_listening(data, "", &listen, extra, None, false, &notify)
     }
 
     /// Starts the server as [`Self::start_with_backup`] does, in restore
@@ -120,7 +133,7 @@ impl Server {
     /// Starts the server in restore mode, listening besides the admin
     /// socket as `listening` says, in the `listen` section.
     pub fn start_restoring_listening(data: &Path, listening: &str, extra: &str) -> Self {
-        Self::launch_listening(data, "", listening, extra, None, true, None)
+        Self::launch_listening(data, "", listening, extra, None, true, &[])
     }
 
     /// Starts the server as [`Self::start`] does, holding besides its fresh
@@ -136,7 +149,7 @@ impl Server {
     }
 
     fn launch(data: &Path, top: &str, extra: &str, activated: Option<Vec<OwnedFd>>) -> Self {
-        Self::launch_listening(data, top, "", extra, activated, false, None)
+        Self::launch_listening(data, top, "", extra, activated, false, &[])
     }
 
     fn launch_listening(
@@ -146,7 +159,7 @@ impl Server {
         extra: &str,
         activated: Option<Vec<OwnedFd>>,
         restore: bool,
-        notify: Option<&Path>,
+        environment: &[(&str, &OsStr)],
     ) -> Self {
         let key = data.join("server.key");
         if !key.exists() {
@@ -184,9 +197,7 @@ impl Server {
         // As on a host of two NUMA nodes, where mimalloc asks the kernel
         // which CPU each new thread runs on, sandboxed or not.
         command.env("MIMALLOC_USE_NUMA_NODES", "2");
-        if let Some(socket) = notify {
-            command.env("NOTIFY_SOCKET", socket);
-        }
+        command.envs(environment.iter().copied());
         let mut starter = command
             .args(["run", "--config"])
             .arg(&config)

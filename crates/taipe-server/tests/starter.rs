@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
 use std::net::{SocketAddr, TcpListener};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixDatagram, UnixListener};
 use std::path::Path;
 use std::process::Command;
@@ -15,7 +15,7 @@ use std::time::Duration;
 use taipe_core::clock::{Clock as _, SystemClock};
 
 use hex::FromHex;
-use rustix::io::fcntl_dupfd_cloexec;
+use rustix::io::{FdFlags, fcntl_dupfd_cloexec, fcntl_setfd};
 use rustix::process::{Pid, Signal, kill_process};
 use sha2::{Digest as _, Sha256};
 use strum::VariantArray;
@@ -720,6 +720,60 @@ fn each_process_holds_only_what_it_was_handed() {
             thread::sleep(Duration::from_millis(10));
         }
     }
+}
+
+/// Returns the roles of the processes of `server`, a server started with a
+/// backup socket, that hold what `fd` opens, `starter` for the starter, once
+/// each process has run the binary.
+fn holders(server: &Server, fd: impl AsFd) -> Vec<&'static str> {
+    let opened = std::fs::File::from(fd.as_fd().try_clone_to_owned().unwrap())
+        .metadata()
+        .unwrap();
+    server.reported("sandboxed", HANDED.len());
+    let starter = i32::try_from(server.starter.id()).unwrap();
+    std::iter::once(("starter", starter))
+        .chain(HANDED.iter().map(|&(role, _)| (role, server.pid_of(role))))
+        .filter(|&(_, pid)| {
+            std::fs::read_dir(format!("/proc/{pid}/fd"))
+                .unwrap()
+                .filter_map(|entry| std::fs::metadata(entry.unwrap().path()).ok())
+                .any(|held| (held.dev(), held.ino()) == (opened.dev(), opened.ino()))
+        })
+        .map(|(role, _)| role)
+        .collect()
+}
+
+#[test]
+fn a_descriptor_the_starter_was_started_with_reaches_no_process() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    let stray = std::fs::File::create(dir.path().join("stray")).unwrap();
+    fcntl_setfd(&stray, FdFlags::empty()).unwrap();
+    let server = Server::start_with_backup(dir.path(), "");
+    fcntl_setfd(&stray, FdFlags::CLOEXEC).unwrap();
+    assert_eq!(holders(&server, &stray), ["starter"]);
+}
+
+#[test]
+fn sockets_activation_names_for_another_process_reach_no_process() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    let foreign = TcpListener::bind("127.0.0.1:0").unwrap();
+    fcntl_setfd(&foreign, FdFlags::empty()).unwrap();
+    let first = foreign.as_raw_fd().to_string();
+    let pid = std::process::id().to_string();
+    let server = Server::start_with_backup_and_environment(
+        dir.path(),
+        "",
+        &[
+            ("LISTEN_FDS", "1".as_ref()),
+            ("LISTEN_FDS_FIRST_FD", first.as_ref()),
+            ("LISTEN_PID", pid.as_ref()),
+        ],
+    );
+    fcntl_setfd(&foreign, FdFlags::CLOEXEC).unwrap();
+    assert_ne!(server.address("ingest"), foreign.local_addr().unwrap());
+    assert_eq!(holders(&server, &foreign), ["starter"]);
 }
 
 #[test]
