@@ -1812,6 +1812,7 @@ mod tests {
         answer_next(&mut ingestion).await;
         assert_eq!(warnings.said("the server found an append corrupt"), 1);
         fs::write(&path, "x\nb\n").unwrap();
+        ingestion.offer(lines(dir.path(), "s.jsonl"));
         clock.advance(CORRUPT_WAIT.saturating_sub(Duration::from_nanos(1)));
         ingestion.pump().unwrap();
         assert!(ingestion.in_flight.is_empty());
