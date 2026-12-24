@@ -308,13 +308,15 @@ it reads.
   A data directory takes one restore: another `admin restore` is refused
   until the data directory is emptied. A restore cut short leaves
   `logs/.restoring`, and the server starts in no other mode until the
-  data directory is emptied and the restore run again. The admin CLI reads
-  the backup's header before it connects to either socket, so a file it
-  cannot open or read, or that is not a backup, is refused with nothing
-  begun, and the server takes a restore as before. When the admin CLI
-  reports "the restore failed after it began", `logs/.restoring` tells the
-  outcome: gone, the restore finished; there, empty the data directory and
-  run the restore again. A restore refused
+  data directory is emptied and the restore run again. A file the admin
+  CLI cannot open, or whose header it cannot read or is not a backup's,
+  is refused with nothing begun, and the server takes a restore as before
+  ([spec/backup.md](spec/backup.md#restore)); a backup cut short or
+  damaged past its header fails after the restore began. When the admin
+  CLI reports `the restore failed after it began` or `the restore may
+  have begun`, `logs/.restoring` tells the outcome: gone, the restore
+  finished; there, empty the data directory and run the restore again. A
+  restore refused
   because one has begun leaves the earlier restore's outcome as it was. Once the restore finishes, stop the server and start it
   as usual. Collectors then send again what their files hold past the
   backup.
