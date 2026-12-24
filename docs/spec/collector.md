@@ -139,7 +139,9 @@ its head, which the server commits in the same transaction as the entries
 - The collector verifies a transcript's stream in full, with the head it
   reads, when discovery first offers its file, after a connection ends
   with a request of the stream unanswered ([wire.md](wire.md#ingest)),
-  and after a rewrite it detects; and with the head the answer carries,
+  after a rewrite it detects, and when it takes the stream up again
+  after a `Corrupt` answer ([Corrupt answers](#corrupt-answers)); and
+  with the head the answer carries,
   when an append is answered with a head other than the one the append
   ends at, and on any `Conflict`.
 - A write-once stream takes its head in the same cases but a detected
@@ -206,6 +208,18 @@ a wait drawn up to its unavailable backoff's ceiling has passed. A
 draws no other. The backoff's ceiling starts at 1 s and doubles, up to
 60 s, with each wait drawn, and goes back to 1 s once a request is
 answered otherwise.
+
+## Corrupt answers
+
+When an append is answered `Corrupt` ([log.md](log.md#appends)), the
+collector reports it, naming the stream, and sends no request of that
+stream until a wait drawn at random has passed
+([operations.md](../operations.md#running-the-collector) gives it). It
+then takes the stream up again: it verifies the stream in full, with the
+head it reads ([Resuming](#resuming)), and goes on from there. Each
+`Corrupt` answer is reported and draws a wait of its own. Other streams
+go on meanwhile. Starting over ([The start nonce](#the-start-nonce))
+forgets the stream and its wait.
 
 ## Giving up
 
