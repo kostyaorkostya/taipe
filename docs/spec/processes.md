@@ -1240,7 +1240,7 @@ The metrics server answers on the metrics socket over HTTP/1.0 or 1.1
 - It closes a connection 10 s after it accepted it, answered or not.
 - `taipe_build_info` is no page's metric: its label values are the
   SHA-256 the starter handed the metrics server, in lowercase hex, the
-  build's version, `VERSION` in `crates/taipe-log`, and
+  build's version (`VERSION` in `crates/taipe-core/src/lib.rs`), and
   `starter.build_label`, the one text a scrape carries that the build
   does not fix. The version and `starter.build_label` are written with
   `\`, `"` and a line feed escaped as `\\`, `\"` and `\n`, as the text
