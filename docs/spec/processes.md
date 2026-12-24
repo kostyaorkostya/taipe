@@ -114,10 +114,16 @@ of a run is the starter's own build, with a fresh address space
 ([ADR 0026](../decisions/0026-starter-reexecs-itself-with-named-descriptors.md)).
 
 - The starter checks the whole configuration before it starts any process:
-  a setting a process would refuse stops the server at once.
+  a setting a process would refuse stops the server at once. So does a
+  rule a process would refuse in the file `ingest.worker.rules_file`
+  names ([log.md](log.md#redaction)), or that file when the starter
+  cannot read or parse it.
 - It hands each process the configuration file's text in a sealed memfd.
   Every process reads it whole and takes its part, so a restarted process
   runs the configuration the server started with.
+- It hands the bytes of the file `ingest.worker.rules_file` names to the
+  ingest worker alone, in a sealed memfd named `rules`, so a restarted
+  ingest worker redacts with the rules the server started with.
 - It starts one process at a time and passes it exactly that process's
   descriptors, by name, in `TAIPE_FDS` (such as
   `listener:5,worker:6,control:7`). A process adopts each descriptor by
