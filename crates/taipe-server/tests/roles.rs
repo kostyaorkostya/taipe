@@ -1210,7 +1210,7 @@ fn file_rule() -> Rule {
 }
 
 #[test]
-fn a_rules_file_alone_gives_the_ingest_worker_its_rules() {
+fn a_rules_file_alone_is_read_as_written_and_its_rules_put_first() {
     let dir = TempDir::new().unwrap();
     let (config, path) = with_rules_file(dir.path(), FILE_RULE.as_bytes(), "");
     config.validate().unwrap();

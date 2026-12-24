@@ -132,18 +132,17 @@ async fn a_tree_is_collected_and_a_restart_resumes_where_it_left_off() {
     );
 }
 
-#[compio::test]
-async fn the_ingest_worker_redacts_with_the_rules_of_the_rules_file() {
+const FILE_RULE: &str = "[[rules]]\nid = \"file-token\"\nregex = \"FILE[A-Z]{8,32}\"\n";
+
+/// Collects into the server `start` starts on a registered data directory
+/// two lines, one that [`FILE_RULE`] matches and one it does not, and
+/// asserts that the first alone is stored redacted.
+async fn redacts_by_the_file_rule(start: impl FnOnce(&Path) -> Server) {
     let dir = TempDir::new().unwrap();
     let tree = TempDir::new().unwrap();
     fs::create_dir(dir.path().join("data")).unwrap();
     register(dir.path());
-    fs::write(
-        dir.path().join("rules.toml"),
-        "[[rules]]\nid = \"file-token\"\nregex = \"FILE[A-Z]{8,32}\"\n",
-    )
-    .unwrap();
-    let server = Server::start(dir.path(), "rules_file = \"rules.toml\"\n");
+    let server = start(dir.path());
     let credential = Credential {
         private_key: Zeroizing::new(WRITER_KEY),
         server_key: server.public(),
@@ -161,6 +160,20 @@ async fn the_ingest_worker_redacts_with_the_rules_of_the_rules_file() {
         .map(|(_, _, line)| line)
         .collect();
     assert_eq!(stored, ["{\"t\":\"[RDCTD]\"}\n", "{\"t\":\"FILEab\"}\n"]);
+}
+
+#[compio::test]
+async fn the_ingest_worker_redacts_with_the_rules_of_the_rules_file() {
+    redacts_by_the_file_rule(|dir| {
+        fs::write(dir.join("rules.toml"), FILE_RULE).unwrap();
+        Server::start(dir, "rules_file = \"rules.toml\"\n")
+    })
+    .await;
+}
+
+#[compio::test]
+async fn a_rules_file_alone_gives_the_ingest_worker_its_rules() {
+    redacts_by_the_file_rule(|dir| Server::start_with_rules_file_alone(dir, FILE_RULE)).await;
 }
 
 fn collector_bin() -> PathBuf {

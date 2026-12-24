@@ -148,6 +148,22 @@ impl Server {
         Self::launch(data, &top, "", None)
     }
 
+    /// Starts the server as [`Self::start`] does, its rules those of the
+    /// file `rules.toml` in `data`, written as `rules`, and no
+    /// `ingest.worker.rules`.
+    pub fn start_with_rules_file_alone(data: &Path, rules: &str) -> Self {
+        std::fs::write(data.join("rules.toml"), rules).unwrap();
+        Self::launch_configured(
+            data,
+            "",
+            "",
+            "rules_file = \"rules.toml\"\n",
+            None,
+            false,
+            &[],
+        )
+    }
+
     fn launch(data: &Path, top: &str, extra: &str, activated: Option<Vec<OwnedFd>>) -> Self {
         Self::launch_listening(data, top, "", extra, activated, false, &[])
     }
@@ -157,6 +173,29 @@ impl Server {
         top: &str,
         listening: &str,
         extra: &str,
+        activated: Option<Vec<OwnedFd>>,
+        restore: bool,
+        environment: &[(&str, &OsStr)],
+    ) -> Self {
+        let worker = format!("rules = []\n{extra}");
+        Self::launch_configured(
+            data,
+            top,
+            listening,
+            &worker,
+            activated,
+            restore,
+            environment,
+        )
+    }
+
+    /// Starts the server with `worker` in the `ingest.worker` section, after
+    /// its `sync`, and with the rest as [`Self::launch_listening`] has it.
+    fn launch_configured(
+        data: &Path,
+        top: &str,
+        listening: &str,
+        worker: &str,
         activated: Option<Vec<OwnedFd>>,
         restore: bool,
         environment: &[(&str, &OsStr)],
@@ -189,7 +228,7 @@ impl Server {
             &config,
             format!(
                 "data = \"{}\"\nkey = \"server.key\"\n{top}\n[log]\nformat = \"json\"\n\n\
-                 {listen}\n[ingest.worker]\nrules = []\nsync = \"10ms\"\n{extra}",
+                 {listen}\n[ingest.worker]\nsync = \"10ms\"\n{worker}",
                 data.join("data").display()
             ),
         )
