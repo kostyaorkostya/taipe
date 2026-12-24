@@ -323,27 +323,33 @@ mode ([operations.md](../operations.md),
    `logs/.restoring`, the marker synced, before it starts any process.
    The starter refuses to start the server other than in restore mode
    while the marker is there, or cannot tell whether it is.
-2. The admin CLI begins a restore, which the admin server admits only in
+2. The admin CLI opens the backup, a file or standard input, and reads
+   the file's header ([File format](#file-format)) before it sends
+   anything on the admin or the backup socket. It refuses a file it
+   cannot open, whose first chunk does not check, or whose first record
+   is not a backup's header, and begins nothing: the data directory then
+   takes a restore as it did before.
+3. The admin CLI begins a restore, which the admin server admits only in
    restore mode and only if no restore has begun in the data directory.
    The admin server records the restore in the control database, and keeps that record
    once the restore ends ([registry.md](registry.md#operations)). In
    restore mode the admin server admits no other operation and no change.
-3. The admin CLI replays the backup's audit records through the admin
+4. The admin CLI replays the backup's audit records through the admin
    socket, in order. The admin server applies a record as recorded, with
    its `seq`, time and user, if its `seq` is one past the last applied and
    `check` admits its change, and only within a restore whose replay has
    not ended ([registry.md](registry.md#audit-log) states which records
    are applied all or none).
-4. The admin CLI sends each section through the backup socket. In restore
+5. The admin CLI sends each section through the backup socket. In restore
    mode the ingest worker creates no log of its own accord: it creates a
    topic's log with the section's first store call, if the registry marks
    the topic live, and stores the section's entries in order
    ([log.md](log.md)). A section that does not end at its end fails the
    restore.
-5. The admin CLI ends the replay once it has replayed the last record.
+6. The admin CLI ends the replay once it has replayed the last record.
    From then on the admin server refuses every replay of the restore,
    one of no records included.
-6. The admin CLI finishes the restore, which the backup server passes on
+7. The admin CLI finishes the restore, which the backup server passes on
    to the ingest worker as a call of its own, naming the operation, and
    answers as the worker does. The ingest worker refuses it unless the
    registry holds the restore as the operation in progress, with its
