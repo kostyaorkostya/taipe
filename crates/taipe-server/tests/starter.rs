@@ -797,6 +797,26 @@ fn activation_variables_that_describe_no_sockets_stop_the_starter_before_any_pro
 }
 
 #[test]
+fn a_configuration_file_that_cannot_be_read_stops_the_starter_before_any_process_naming_it() {
+    let dir = TempDir::new().unwrap();
+    let config = dir.path().join("server.toml");
+    let run = Command::new(BIN)
+        .args(["run", "--config"])
+        .arg(&config)
+        .output()
+        .unwrap();
+    assert!(!run.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&run.stderr).trim_end(),
+        format!(
+            "taipe-starter: the server did not start: cannot read {}: No such file or \
+             directory (os error 2)",
+            config.display()
+        )
+    );
+}
+
+#[test]
 fn every_process_narrows_itself_before_it_runs() {
     let dir = TempDir::new().unwrap();
     std::fs::create_dir(dir.path().join("data")).unwrap();
