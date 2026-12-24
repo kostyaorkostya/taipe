@@ -320,9 +320,9 @@ mode ([operations.md](../operations.md),
 1. The starter refuses restore mode unless the data directory is missing
    or empty ([storage.md](storage.md#layout) says what counts as empty),
    and makes `format` if it is not there, the trees and the marker
-   `logs/.restoring`, the marker synced, before it starts any process. The starter refuses to start the server
-   other than in restore mode while the marker is there, or cannot tell
-   whether it is.
+   `logs/.restoring`, the marker synced, before it starts any process.
+   The starter refuses to start the server other than in restore mode
+   while the marker is there, or cannot tell whether it is.
 2. The admin CLI begins a restore, which the admin server admits only in
    restore mode and only if no restore has begun in the data directory.
    The admin server records the restore in the control database, and keeps that record
