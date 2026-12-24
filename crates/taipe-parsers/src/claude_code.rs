@@ -445,4 +445,6 @@ fn clean<'b>(text: Cow<'b, str>, arena: &'b Bump) -> &'b str {
 }
 
 #[cfg(test)]
+mod sample;
+#[cfg(test)]
 mod tests;

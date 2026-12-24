@@ -8,6 +8,7 @@ harness has a parser.
 | Directory | Harness | Version | Store |
 |---|---|---|---|
 | `antigravity-cli/` | Google Antigravity CLI | 1.5.31 | JSONL, one directory per conversation |
+| `claude-code/` | Anthropic Claude Code | 2.1.332 | JSONL, one file per session and per subagent |
 | `codex/` | OpenAI Codex CLI | 0.177.4 | JSONL rollouts |
 | `qwen-code/` | Qwen Code | 0.29.1 | JSONL |
 | `kimi-code/` | Kimi Code CLI | 2.10.0 | JSONL, one file per agent |
@@ -17,7 +18,7 @@ harness has a parser.
 
 A directory is named after the product. The name a collector's root gives
 a harness is settled when the harness gets a parser: `antigravity-cli` for
-Antigravity CLI.
+Antigravity CLI, `claude-code-cli` for Claude Code.
 
 ## What a directory holds
 
@@ -75,3 +76,5 @@ and is not under taipe's licence. Each README names the licence, and
 `licenses/` holds the licence files of the open-source harnesses.
 Antigravity CLI is proprietary; its logs hold no system prompt, only the
 short framing it puts around prompts.
+Claude Code is proprietary too, and its logs hold its system prompt and
+tool descriptions.

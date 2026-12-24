@@ -1,0 +1,63 @@
+-tmp-taipe-sample-work/11111111-1111-4111-8111-111111111111.jsonl:3	prompt	11111111-1111-4111-8111-111111111111	-	-	TAIPE_PLAIN say something
+-tmp-taipe-sample-work/11111111-1111-4111-8111-111111111111.jsonl:4	other	11111111-1111-4111-8111-111111111111	-	-	/tmp/taipe-sample-work\nlinux\nbash\nLinux 6.12.122+deb13-amd64
+-tmp-taipe-sample-work/11111111-1111-4111-8111-111111111111.jsonl:5	other	11111111-1111-4111-8111-111111111111	-	-	claude-opus-5-5\nOpus 5.5\nJune 2026\nYou are powered by the mo
+-tmp-taipe-sample-work/11111111-1111-4111-8111-111111111111.jsonl:6	other	11111111-1111-4111-8111-111111111111	-	-	CronCreate\nCronDelete\nCronList\nEnterWorktree\nExitWorktree\nMo
+-tmp-taipe-sample-work/11111111-1111-4111-8111-111111111111.jsonl:7	other	11111111-1111-4111-8111-111111111111	-	-	claude\nExplore\ngeneral-purpose\nPlan\n- claude: Catch-all for 
+-tmp-taipe-sample-work/11111111-1111-4111-8111-111111111111.jsonl:8	other	11111111-1111-4111-8111-111111111111	-	-	- dataviz: Use this skill whenever you are about to create A
+-tmp-taipe-sample-work/11111111-1111-4111-8111-111111111111.jsonl:11	other	11111111-1111-4111-8111-111111111111	-	-	2026-12-24\n<system-reminder>\nToday's date is 2026-12-24.\n</s
+-tmp-taipe-sample-work/11111111-1111-4111-8111-111111111111.jsonl:12	other	11111111-1111-4111-8111-111111111111	-	-	\nYou are an agent working with the user toward their goals, 
+-tmp-taipe-sample-work/11111111-1111-4111-8111-111111111111.jsonl:14	other	11111111-1111-4111-8111-111111111111	-	-	# Environment\nYou have been invoked in the following environ
+-tmp-taipe-sample-work/11111111-1111-4111-8111-111111111111.jsonl:16	thinking	11111111-1111-4111-8111-111111111111	-	-	A plain answer is enough.
+-tmp-taipe-sample-work/11111111-1111-4111-8111-111111111111.jsonl:17	response	11111111-1111-4111-8111-111111111111	-	-	Plain answer without tools.
+-tmp-taipe-sample-work/11111111-1111-4111-8111-111111111111.jsonl:20	other	11111111-1111-4111-8111-111111111111	-	-	\nYou are an agent working with the user toward their goals, 
+-tmp-taipe-sample-work/22222222-2222-4222-8222-222222222222.jsonl:3	prompt	22222222-2222-4222-8222-222222222222	-	-	TAIPE_TOOLS run the tools
+-tmp-taipe-sample-work/22222222-2222-4222-8222-222222222222.jsonl:4	other	22222222-2222-4222-8222-222222222222	-	-	/tmp/taipe-sample-work\nlinux\nbash\nLinux 6.12.122+deb13-amd64
+-tmp-taipe-sample-work/22222222-2222-4222-8222-222222222222.jsonl:5	other	22222222-2222-4222-8222-222222222222	-	-	claude-opus-5-5\nOpus 5.5\nJune 2026\nYou are powered by the mo
+-tmp-taipe-sample-work/22222222-2222-4222-8222-222222222222.jsonl:6	other	22222222-2222-4222-8222-222222222222	-	-	CronCreate\nCronDelete\nCronList\nEnterWorktree\nExitWorktree\nMo
+-tmp-taipe-sample-work/22222222-2222-4222-8222-222222222222.jsonl:7	other	22222222-2222-4222-8222-222222222222	-	-	claude\nExplore\ngeneral-purpose\nPlan\n- claude: Catch-all for 
+-tmp-taipe-sample-work/22222222-2222-4222-8222-222222222222.jsonl:8	other	22222222-2222-4222-8222-222222222222	-	-	- dataviz: Use this skill whenever you are about to create A
+-tmp-taipe-sample-work/22222222-2222-4222-8222-222222222222.jsonl:11	other	22222222-2222-4222-8222-222222222222	-	-	2026-12-24\n<system-reminder>\nToday's date is 2026-12-24.\n</s
+-tmp-taipe-sample-work/22222222-2222-4222-8222-222222222222.jsonl:12	other	22222222-2222-4222-8222-222222222222	-	-	\nYou are an agent working with the user toward their goals, 
+-tmp-taipe-sample-work/22222222-2222-4222-8222-222222222222.jsonl:14	other	22222222-2222-4222-8222-222222222222	-	-	# Environment\nYou have been invoked in the following environ
+-tmp-taipe-sample-work/22222222-2222-4222-8222-222222222222.jsonl:17	thinking	22222222-2222-4222-8222-222222222222	-	-	Three tools at once, two of them failing.
+-tmp-taipe-sample-work/22222222-2222-4222-8222-222222222222.jsonl:18	response	22222222-2222-4222-8222-222222222222	-	-	Running the tools now.
+-tmp-taipe-sample-work/22222222-2222-4222-8222-222222222222.jsonl:19	tool_call	22222222-2222-4222-8222-222222222222	Bash	toolu_taipe_echo	Bash\necho taipe-tool-output\nEcho
+-tmp-taipe-sample-work/22222222-2222-4222-8222-222222222222.jsonl:20	tool_call	22222222-2222-4222-8222-222222222222	Bash	toolu_taipe_cat	Bash\ncat /nonexistent/taipe-missing\nRead a missing file
+-tmp-taipe-sample-work/22222222-2222-4222-8222-222222222222.jsonl:21	tool_call	22222222-2222-4222-8222-222222222222	Read	toolu_taipe_read	Read\n/nonexistent/taipe-missing-too
+-tmp-taipe-sample-work/22222222-2222-4222-8222-222222222222.jsonl:24	tool_output	22222222-2222-4222-8222-222222222222	Read	toolu_taipe_read	File does not exist. Note: your current working directory is
+-tmp-taipe-sample-work/22222222-2222-4222-8222-222222222222.jsonl:25	tool_output	22222222-2222-4222-8222-222222222222	Bash	toolu_taipe_cat	Exit code 1\ncat: /nonexistent/taipe-missing: No such file or
+-tmp-taipe-sample-work/22222222-2222-4222-8222-222222222222.jsonl:26	tool_output	22222222-2222-4222-8222-222222222222	Bash	toolu_taipe_echo	taipe-tool-output
+-tmp-taipe-sample-work/22222222-2222-4222-8222-222222222222.jsonl:27	other	22222222-2222-4222-8222-222222222222	-	-	\nYou are an agent working with the user toward their goals, 
+-tmp-taipe-sample-work/22222222-2222-4222-8222-222222222222.jsonl:29	response	22222222-2222-4222-8222-222222222222	-	-	One command printed taipe-tool-output; two calls failed.
+-tmp-taipe-sample-work/22222222-2222-4222-8222-222222222222.jsonl:38	prompt	22222222-2222-4222-8222-222222222222	-	-	TAIPE_RESUME what happened before?
+-tmp-taipe-sample-work/22222222-2222-4222-8222-222222222222.jsonl:40	response	22222222-2222-4222-8222-222222222222	-	-	Resumed: the earlier turn ran two commands.
+-tmp-taipe-sample-work/33333333-3333-4333-8333-333333333333/subagents/agent-ae7daf1862a1ad85c.jsonl:1	prompt	33333333-3333-4333-8333-333333333333/ae7daf1862a1ad85c	-	-	TAIPE_CHILD: run echo and report back.
+-tmp-taipe-sample-work/33333333-3333-4333-8333-333333333333/subagents/agent-ae7daf1862a1ad85c.jsonl:1	link	33333333-3333-4333-8333-333333333333/ae7daf1862a1ad85c	33333333-3333-4333-8333-333333333333
+-tmp-taipe-sample-work/33333333-3333-4333-8333-333333333333/subagents/agent-ae7daf1862a1ad85c.jsonl:2	other	33333333-3333-4333-8333-333333333333/ae7daf1862a1ad85c	-	-	CronCreate\nCronDelete\nCronList\nEnterWorktree\nExitWorktree\nMo
+-tmp-taipe-sample-work/33333333-3333-4333-8333-333333333333/subagents/agent-ae7daf1862a1ad85c.jsonl:3	other	33333333-3333-4333-8333-333333333333/ae7daf1862a1ad85c	-	-	/tmp/taipe-sample-work\nlinux\nbash\nLinux 6.12.122+deb13-amd64
+-tmp-taipe-sample-work/33333333-3333-4333-8333-333333333333/subagents/agent-ae7daf1862a1ad85c.jsonl:4	other	33333333-3333-4333-8333-333333333333/ae7daf1862a1ad85c	-	-	claude-opus-5-5\nOpus 5.5\nJune 2026\nYou are powered by the mo
+-tmp-taipe-sample-work/33333333-3333-4333-8333-333333333333/subagents/agent-ae7daf1862a1ad85c.jsonl:5	other	33333333-3333-4333-8333-333333333333/ae7daf1862a1ad85c	-	-	- dataviz: Use this skill whenever you are about to create A
+-tmp-taipe-sample-work/33333333-3333-4333-8333-333333333333/subagents/agent-ae7daf1862a1ad85c.jsonl:7	other	33333333-3333-4333-8333-333333333333/ae7daf1862a1ad85c	-	-	2026-12-24\n<system-reminder>\nToday's date is 2026-12-24.\n</s
+-tmp-taipe-sample-work/33333333-3333-4333-8333-333333333333/subagents/agent-ae7daf1862a1ad85c.jsonl:8	other	33333333-3333-4333-8333-333333333333/ae7daf1862a1ad85c	-	-	You are an agent for Claude Code, Anthropic's official CLI f
+-tmp-taipe-sample-work/33333333-3333-4333-8333-333333333333/subagents/agent-ae7daf1862a1ad85c.jsonl:10	other	33333333-3333-4333-8333-333333333333/ae7daf1862a1ad85c	-	-	The following deferred tools are now available via ToolSearc
+-tmp-taipe-sample-work/33333333-3333-4333-8333-333333333333/subagents/agent-ae7daf1862a1ad85c.jsonl:12	thinking	33333333-3333-4333-8333-333333333333/ae7daf1862a1ad85c	-	-	I am the subagent and will echo.
+-tmp-taipe-sample-work/33333333-3333-4333-8333-333333333333/subagents/agent-ae7daf1862a1ad85c.jsonl:13	tool_call	33333333-3333-4333-8333-333333333333/ae7daf1862a1ad85c	Bash	toolu_taipe_child_echo	Bash\necho taipe-child-output\nChild echo
+-tmp-taipe-sample-work/33333333-3333-4333-8333-333333333333/subagents/agent-ae7daf1862a1ad85c.jsonl:14	tool_output	33333333-3333-4333-8333-333333333333/ae7daf1862a1ad85c	Bash	toolu_taipe_child_echo	taipe-child-output
+-tmp-taipe-sample-work/33333333-3333-4333-8333-333333333333/subagents/agent-ae7daf1862a1ad85c.jsonl:15	other	33333333-3333-4333-8333-333333333333/ae7daf1862a1ad85c	-	-	You are an agent for Claude Code, Anthropic's official CLI f
+-tmp-taipe-sample-work/33333333-3333-4333-8333-333333333333/subagents/agent-ae7daf1862a1ad85c.jsonl:16	other	33333333-3333-4333-8333-333333333333/ae7daf1862a1ad85c	-	-	claude\nExplore\ngeneral-purpose\nPlan\n- claude: Catch-all for 
+-tmp-taipe-sample-work/33333333-3333-4333-8333-333333333333/subagents/agent-ae7daf1862a1ad85c.jsonl:17	other	33333333-3333-4333-8333-333333333333/ae7daf1862a1ad85c	-	-	Available agent types for the Agent tool:\n- claude: Catch-al
+-tmp-taipe-sample-work/33333333-3333-4333-8333-333333333333/subagents/agent-ae7daf1862a1ad85c.jsonl:19	response	33333333-3333-4333-8333-333333333333/ae7daf1862a1ad85c	-	-	TAIPE_CHILD_REPORT: echo printed taipe-child-output.
+-tmp-taipe-sample-work/33333333-3333-4333-8333-333333333333.jsonl:3	prompt	33333333-3333-4333-8333-333333333333	-	-	TAIPE_SUBAGENT start a subagent
+-tmp-taipe-sample-work/33333333-3333-4333-8333-333333333333.jsonl:4	other	33333333-3333-4333-8333-333333333333	-	-	/tmp/taipe-sample-work\nlinux\nbash\nLinux 6.12.122+deb13-amd64
+-tmp-taipe-sample-work/33333333-3333-4333-8333-333333333333.jsonl:5	other	33333333-3333-4333-8333-333333333333	-	-	claude-opus-5-5\nOpus 5.5\nJune 2026\nYou are powered by the mo
+-tmp-taipe-sample-work/33333333-3333-4333-8333-333333333333.jsonl:6	other	33333333-3333-4333-8333-333333333333	-	-	CronCreate\nCronDelete\nCronList\nEnterWorktree\nExitWorktree\nMo
+-tmp-taipe-sample-work/33333333-3333-4333-8333-333333333333.jsonl:7	other	33333333-3333-4333-8333-333333333333	-	-	claude\nExplore\ngeneral-purpose\nPlan\n- claude: Catch-all for 
+-tmp-taipe-sample-work/33333333-3333-4333-8333-333333333333.jsonl:8	other	33333333-3333-4333-8333-333333333333	-	-	- dataviz: Use this skill whenever you are about to create A
+-tmp-taipe-sample-work/33333333-3333-4333-8333-333333333333.jsonl:11	other	33333333-3333-4333-8333-333333333333	-	-	2026-12-24\n<system-reminder>\nToday's date is 2026-12-24.\n</s
+-tmp-taipe-sample-work/33333333-3333-4333-8333-333333333333.jsonl:12	other	33333333-3333-4333-8333-333333333333	-	-	\nYou are an agent working with the user toward their goals, 
+-tmp-taipe-sample-work/33333333-3333-4333-8333-333333333333.jsonl:14	other	33333333-3333-4333-8333-333333333333	-	-	# Environment\nYou have been invoked in the following environ
+-tmp-taipe-sample-work/33333333-3333-4333-8333-333333333333.jsonl:17	response	33333333-3333-4333-8333-333333333333	-	-	Starting a subagent.
+-tmp-taipe-sample-work/33333333-3333-4333-8333-333333333333.jsonl:18	tool_call	33333333-3333-4333-8333-333333333333	Agent	toolu_taipe_agent	Agent\nEcho researcher\nTAIPE_CHILD: run echo and report back.
+-tmp-taipe-sample-work/33333333-3333-4333-8333-333333333333.jsonl:22	tool_output	33333333-3333-4333-8333-333333333333	Agent	toolu_taipe_agent	  <tools-used-before-summary>Bash</tools-used-before-summary
+-tmp-taipe-sample-work/33333333-3333-4333-8333-333333333333.jsonl:23	other	33333333-3333-4333-8333-333333333333	-	-	\nYou are an agent working with the user toward their goals, 
+-tmp-taipe-sample-work/33333333-3333-4333-8333-333333333333.jsonl:25	response	33333333-3333-4333-8333-333333333333	-	-	The subagent reported taipe-child-output.

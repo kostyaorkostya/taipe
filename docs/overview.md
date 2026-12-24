@@ -322,8 +322,8 @@ Processes and storage:
 - Ingestion is tested with kills, restarts, truncations and rewrites,
   checked by an oracle that compares, per generation, the entries stored
   with the lines the files held.
-- Parsers run over the committed samples where a harness has one, over
-  real Claude Code transcripts when `TAIPE_CORPUS` names them, and under
+- Parsers run over their harnesses' committed samples, over real Claude Code
+  transcripts when `TAIPE_CORPUS` names them, and under
   each parser's fuzz target: every entry yields docs or is left out by
   rule, and nothing panics.
 - Search is compared with the reference page by page on generated input.
