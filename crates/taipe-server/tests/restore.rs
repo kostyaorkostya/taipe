@@ -3,7 +3,7 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
-use std::process::Output;
+use std::process::{Command, Output};
 use std::time::Duration;
 
 use taipe_backup::{Convert, Kind, Writer};
@@ -422,13 +422,103 @@ fn a_restore_opens_its_file_before_it_reaches_the_admin_server() {
     assert!(stderr.contains("cannot open"), "{stderr}");
 }
 
+/// The empty section of the topic of [`register`].
+fn empty_section() -> Section {
+    Section {
+        topic: support::TOPIC,
+        end: log::End::start(support::TOPIC),
+    }
+}
+
+/// Writes at `path` a backup of no audit records and `sections`, each
+/// empty.
+fn backup_file(path: &Path, sections: usize) {
+    let mut records = Vec::new();
+    for _ in 0..sections {
+        records.extend([
+            Record::from(record::Body::SectionStart(empty_section().into_record())),
+            Record::from(record::Body::SectionEnd(empty_section().into_record())),
+        ]);
+    }
+    rewritten(path, Kind::Backup, &records);
+}
+
+/// Asserts that `refused`, a restore of `file`, failed with `said` after
+/// the restore began, and that the server of `dir` refuses another restore
+/// of it for that reason.
+fn failed_after_it_began(dir: &Path, file: &Path, refused: &Output, said: &str) {
+    assert_eq!(refused.status.code(), Some(1), "{said}");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains(&format!("the restore failed after it began: {said}")),
+        "{stderr}"
+    );
+    let again = restore(dir, file);
+    let stderr = String::from_utf8_lossy(&again.stderr);
+    assert!(
+        stderr.contains("a restore has begun in the data directory"),
+        "{said}: {stderr}"
+    );
+}
+
+#[test]
+fn a_restore_with_no_admin_server_is_refused_naming_its_socket() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("empty.backup");
+    backup_file(&file, 0);
+    let refused = restore(dir.path(), &file);
+    assert_eq!(refused.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    let said = format!(
+        "cannot reach the admin server at {}",
+        dir.path().join("admin.sock").display()
+    );
+    assert!(stderr.contains(&said), "{stderr}");
+    assert!(!stderr.contains("the restore "), "{stderr}");
+}
+
+#[test]
+fn a_backup_cut_short_after_its_header_fails_after_the_restore_began() {
+    let (dir, server) = restoring();
+    let mut writer = Writer::new(Kind::Backup).unwrap();
+    let start = record::Body::SectionStart(empty_section().into_record());
+    writer.push(&Record::from(start)).unwrap();
+    let mut header = Vec::new();
+    writer.drain_output(&mut header);
+    let cut = dir.path().join("cut.backup");
+    fs::write(&cut, &header).unwrap();
+
+    let refused = restore(dir.path(), &cut);
+    let said = format!("{} is not a backup", cut.display());
+    failed_after_it_began(dir.path(), &cut, &refused, &said);
+    drop(server);
+}
+
+#[test]
+fn a_restore_whose_backup_server_is_unreachable_fails_after_it_began() {
+    for sections in [0, 1] {
+        let (dir, server) = restoring();
+        let file = dir.path().join("whole.backup");
+        backup_file(&file, sections);
+        let nowhere = dir.path().join("nowhere.sock");
+        let refused = ran(Command::new(support::BIN)
+            .arg("admin")
+            .arg("--socket")
+            .arg(dir.path().join("admin.sock"))
+            .arg("--backup-socket")
+            .arg(&nowhere)
+            .arg("restore")
+            .arg(&file));
+        let said = format!("cannot reach the backup server at {}", nowhere.display());
+        failed_after_it_began(dir.path(), &file, &refused, &said);
+        drop(server);
+    }
+}
+
 /// Writes at `path` an archive file of the topic of [`register`], empty.
 fn archive_file(path: &Path) {
     let mut writer = Writer::new(Kind::ArchiveFile).unwrap();
-    let empty = Section {
-        topic: support::TOPIC,
-        end: log::End::start(support::TOPIC),
-    };
+    let empty = empty_section();
     for body in [
         record::Body::SectionStart(empty.into_record()),
         record::Body::SectionEnd(empty.into_record()),
