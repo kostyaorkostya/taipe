@@ -1,18 +1,11 @@
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use serde::Deserialize;
 use taipe_core::log::{Kept, PLACEHOLDER, Redact};
-use taipe_redact::{MIN_MATCH_LEN, MIN_PREFIX_LEN, RedactionRules, Rule, RuleError};
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Config {
-    rules: Vec<Rule>,
-}
+use taipe_redact::{MIN_MATCH_LEN, MIN_PREFIX_LEN, RedactionRules, Rule, RuleError, RulesFile};
 
 fn parse(toml: &str) -> Result<Vec<Rule>, toml::de::Error> {
-    toml::from_str::<Config>(toml).map(|config| config.rules)
+    toml::from_str::<RulesFile>(toml).map(|file| file.rules)
 }
 
 fn builtin() -> Vec<Rule> {

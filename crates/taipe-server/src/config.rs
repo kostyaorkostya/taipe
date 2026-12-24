@@ -1,12 +1,13 @@
+use std::io;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
 use taipe_core::log::ReadLimit;
 use taipe_core::registry::Capability;
-use taipe_redact::{RedactionRules, RuleError};
+use taipe_redact::{RedactionRules, Rule, RuleError, RulesFile};
 use taipe_roles::backup::Batching;
 use taipe_roles::{acl, indexer, ingest, query, verifier};
 use taipe_wire::auth::Listener;
@@ -285,6 +286,10 @@ pub enum ConfigError {
     #[error("ingest.worker.rules: {0}")]
     Rule(#[from] RuleError),
     #[error(
+        "ingest.worker.rules or ingest.worker.rules_file must be given, as no rules are built in"
+    )]
+    NoRules,
+    #[error(
         "data must be an absolute path: each process resolves it alone, and a sandboxed one \
          cannot look up its working directory"
     )]
@@ -408,7 +413,11 @@ impl ServerConfig {
         if starter.build_label.len() > StarterSection::MAX_BUILD_LABEL {
             return Err(ConfigError::LongBuildLabel);
         }
-        RedactionRules::new(self.ingest.worker.rules.iter().cloned())?;
+        let worker = &self.ingest.worker;
+        if worker.rules.is_none() && worker.rules_file.is_none() {
+            return Err(ConfigError::NoRules);
+        }
+        RedactionRules::new(worker.rules.iter().flatten().cloned())?;
         self.validate_resources()?;
         self.chaos.validate()?;
         if self.verifier.every.is_zero() {
@@ -441,6 +450,41 @@ impl ServerConfig {
             return Err(ConfigError::FencesPastFrame(most));
         }
         Ok(())
+    }
+
+    /// Reads the file of rules `ingest.worker.rules_file` names, beside the
+    /// configuration file at `config` if relative, and checks its rules and
+    /// those of `ingest.worker.rules` as the ingest worker will take them.
+    /// Returns the file's text, or `None` if the key is unset.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RulesFileError`], naming the file, if it cannot be read or
+    /// parsed or a rule is refused.
+    pub fn read_rules_file(&self, config: &Path) -> Result<Option<String>, RulesFileError> {
+        let Some(name) = &self.ingest.worker.rules_file else {
+            return Ok(None);
+        };
+        let path = config.parent().unwrap_or(Path::new(".")).join(name);
+        let text = std::fs::read_to_string(&path).map_err(|error| RulesFileError::Read {
+            path: path.clone(),
+            error,
+        })?;
+        let file: RulesFile = toml::from_str(&text).map_err(|error| RulesFileError::Parse {
+            path: path.clone(),
+            error: Box::new(error),
+        })?;
+        RedactionRules::new(self.worker_rules(file.rules))
+            .map_err(|error| RulesFileError::Rule { path, error })?;
+        Ok(Some(text))
+    }
+
+    /// Returns the rules the ingest worker redacts with: `file`, those of the
+    /// file `ingest.worker.rules_file` names, then `ingest.worker.rules`.
+    fn worker_rules(&self, file: Vec<Rule>) -> Vec<Rule> {
+        file.into_iter()
+            .chain(self.ingest.worker.rules.iter().flatten().cloned())
+            .collect()
     }
 
     /// Returns the directory holding each incarnation's temporary
@@ -479,11 +523,18 @@ impl ServerConfig {
         usize::try_from(self.backup.longest_call(entry)).unwrap_or(usize::MAX)
     }
 
-    pub fn into_ingest_worker(self) -> IngestConfig {
+    /// Returns the ingest worker's part, `file` being the rules of the file
+    /// `ingest.worker.rules_file` names, which go before those of
+    /// `ingest.worker.rules`.
+    pub fn into_ingest_worker(self, file: Vec<Rule>) -> IngestConfig {
+        let rules = self.worker_rules(file);
         IngestConfig {
             data: self.data,
             checkpoints: self.checkpoints,
-            ingest: self.ingest.worker,
+            ingest: ingest::Config {
+                rules: Some(rules),
+                ..self.ingest.worker
+            },
             line_ceiling: self.ingest.front.line_ceiling.get(),
         }
     }
@@ -581,6 +632,20 @@ impl ServerConfig {
             line_ceiling: self.ingest.front.line_ceiling.get(),
         }
     }
+}
+
+/// Why the file of rules `ingest.worker.rules_file` names is refused.
+#[derive(Debug, thiserror::Error)]
+pub enum RulesFileError {
+    #[error("cannot read {}: {error}", .path.display())]
+    Read { path: PathBuf, error: io::Error },
+    #[error("{}: {error}", .path.display())]
+    Parse {
+        path: PathBuf,
+        error: Box<toml::de::Error>,
+    },
+    #[error("{}, then ingest.worker.rules: {error}", .path.display())]
+    Rule { path: PathBuf, error: RuleError },
 }
 
 #[cfg(test)]

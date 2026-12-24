@@ -62,8 +62,8 @@ pub use admin_cli::AdminArgs;
 pub use backup::backup;
 pub use chaos::{ChaosConfig, ChaosError, ChaosMode};
 pub use config::{
-    CgroupMode, ConfigError, IngestSection, Listen, QuerySection, QueryWorkerSection, ServerConfig,
-    StarterSection,
+    CgroupMode, ConfigError, IngestSection, Listen, QuerySection, QueryWorkerSection,
+    RulesFileError, ServerConfig, StarterSection,
 };
 pub use print::PrintArgs;
 pub use role::{Process, Role};

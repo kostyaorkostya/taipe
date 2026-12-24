@@ -2393,6 +2393,86 @@ fn in_restore_mode_each_process_is_handed_exactly_its_named_descriptors() {
     );
 }
 
+const RULES_FILE: &str = "rules_file = \"rules.toml\"\n";
+
+/// Writes a file of one rule to `rules.toml` in `dir`, where the
+/// configuration [`RULES_FILE`] adds names it.
+fn write_rules_file(dir: &Path) {
+    std::fs::write(
+        dir.join("rules.toml"),
+        "[[rules]]\nid = \"file-token\"\nregex = \"FILE[A-Z]{8,32}\"\n",
+    )
+    .unwrap();
+}
+
+#[test]
+fn only_the_ingest_worker_is_handed_the_rules_file() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    write_rules_file(dir.path());
+    let server = Server::start_with_backup(dir.path(), RULES_FILE);
+    let mut expected = HANDED;
+    expected[0].1 = &[
+        "front",
+        "voucher-key",
+        "connection-key-root",
+        "backup",
+        "rules",
+    ];
+    each_was_handed(&server, &expected);
+    server.reported("serving", 2);
+}
+
+#[test]
+fn in_restore_mode_only_the_ingest_worker_is_handed_the_rules_file() {
+    let dir = TempDir::new().unwrap();
+    write_rules_file(dir.path());
+    let server = Server::start_restoring(dir.path(), RULES_FILE);
+    each_was_handed(
+        &server,
+        &[
+            ("ingest-worker", &["backup", "rules"]),
+            ("backup", &["listener", "worker"]),
+            ("indexer", &[]),
+            ("verifier", &[]),
+            ("admin", &["listener"]),
+        ],
+    );
+}
+
+#[test]
+fn a_rules_file_refused_stops_the_starter_before_any_process_naming_it() {
+    let refused = [
+        None,
+        Some("rules =\n"),
+        Some("[[rules]]\nid = \"short\"\nregex = \"FILEab\"\n"),
+    ];
+    for file in refused {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir(dir.path().join("data")).unwrap();
+        if let Some(file) = file {
+            std::fs::write(dir.path().join("rules.toml"), file).unwrap();
+        }
+        let server = Server::start(dir.path(), RULES_FILE);
+        let error = server.error_of("the server did not start");
+        let named = dir.path().join("rules.toml").display().to_string();
+        assert!(error.contains(&named), "{file:?}: {error}");
+        let lines = server.lines.lock().unwrap().clone();
+        assert!(!server.wait().success());
+        assert!(
+            lines
+                .iter()
+                .all(|line| line["fields"]["message"] != "spawned"),
+            "{lines:#?}"
+        );
+        assert_eq!(
+            std::fs::read_dir(dir.path().join("data")).unwrap().count(),
+            0,
+            "{file:?}"
+        );
+    }
+}
+
 #[test]
 fn a_backup_socket_handed_over_puts_the_backup_server_in_the_ingest_group() {
     let dir = TempDir::new().unwrap();

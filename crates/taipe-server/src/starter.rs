@@ -52,7 +52,7 @@ use crate::readiness::{Readiness, Reading, SdNotify};
 use crate::resources::{Limits, ResourcesError};
 use crate::temp::TempDirs;
 use crate::watchdog::{HeartbeatPages, Page};
-use crate::{ConfigError, Process, Role, ServerConfig};
+use crate::{ConfigError, Process, Role, RulesFileError, ServerConfig};
 
 const INGEST: &str = "ingest";
 const QUERY: &str = "query";
@@ -96,6 +96,8 @@ pub enum StartError {
     },
     #[error(transparent)]
     Config(#[from] ConfigError),
+    #[error(transparent)]
+    RulesFile(#[from] RulesFileError),
     #[error(transparent)]
     Log(#[from] crate::LogError),
     #[error("the key {0} must be a file of 32 bytes that only its owner can read")]
@@ -212,6 +214,9 @@ pub fn run(
 struct Shared {
     config: ServerConfig,
     config_fd: OwnedFd,
+    /// A sealed memfd of the text of the file of rules
+    /// `ingest.worker.rules_file` names, for the ingest worker.
+    rules: Option<OwnedFd>,
     /// The files of the server's keys: the primary key, then the previous
     /// ones in the configuration's order.
     key: Vec<File>,
@@ -380,13 +385,10 @@ impl Starter {
         clock: Box<dyn Clock>,
     ) -> Result<Self, StartError> {
         let restore = mode == Mode::Restore;
-        let read = |path: &Path| {
-            fs::read_to_string(path).map_err(|error| StartError::Read {
-                path: path.to_owned(),
-                error,
-            })
-        };
-        let text = read(path)?;
+        let text = fs::read_to_string(path).map_err(|error| StartError::Read {
+            path: path.to_owned(),
+            error,
+        })?;
         let config: ServerConfig = toml::from_str(&text).map_err(|error| StartError::Parse {
             path: path.to_owned(),
             error: Box::new(error),
@@ -397,6 +399,7 @@ impl Starter {
             warn!(%error, "cannot keep the processes off transparent huge pages");
         }
         config.validate()?;
+        let rules = Self::seal_rules(&config, path)?;
         let sha256 = Self::report_build(executable, &config.starter.build_label)?;
         Self::prepare_data(&config.data, mode)?;
         Trees::of(&config.data).create()?;
@@ -435,6 +438,7 @@ impl Starter {
         let shared = Shared {
             config,
             config_fd,
+            rules,
             key,
             public_key: publics[0],
             public_keys: sealed_copy("taipe-public-keys", publics.as_flattened())?,
@@ -1335,7 +1339,14 @@ impl Starter {
             .transpose()?;
         let worker_backup = backup_channel
             .as_ref()
-            .map(|(_, worker, _)| (fds::BACKUP, worker.as_fd()));
+            .map(|(_, worker, _)| (fds::BACKUP, worker.as_fd()))
+            .into_iter()
+            .chain(
+                self.shared
+                    .rules
+                    .as_ref()
+                    .map(|rules| (fds::RULES, rules.as_fd())),
+            );
         let start_backup = |members: &mut Vec<Member>| -> io::Result<()> {
             if let Some((listener, _, backup)) = &backup_channel {
                 members.push(self.spawn(
@@ -1349,7 +1360,7 @@ impl Starter {
             Ok(())
         };
         let Some(ingest) = &self.shared.ingest else {
-            let worker_fds: Vec<_> = worker_backup.into_iter().collect();
+            let worker_fds: Vec<_> = worker_backup.collect();
             members.push(self.spawn(Process::IngestWorker, &worker_fds)?);
             return start_backup(members);
         };
@@ -1765,6 +1776,15 @@ impl Member {
 }
 
 impl Starter {
+    /// Reads the file of rules that `config`, read from `path`, names,
+    /// checking its rules, into a sealed memfd; `None` if it names none.
+    fn seal_rules(config: &ServerConfig, path: &Path) -> Result<Option<OwnedFd>, StartError> {
+        let Some(text) = config.read_rules_file(path)? else {
+            return Ok(None);
+        };
+        Ok(Some(sealed_copy("taipe-rules", text.as_bytes())?))
+    }
+
     /// Opens the primary key and the previous keys `config` names, the
     /// configuration file being at `path`, and returns them with their public
     /// keys.

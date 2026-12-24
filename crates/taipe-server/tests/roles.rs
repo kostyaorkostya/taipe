@@ -31,7 +31,7 @@ use taipe_core::registry::{
 use taipe_core::search::{Counts, Interrupt, PlainSeal, Query, Search as _};
 use taipe_ipc::frame::{FrameReader, write_frame, write_message};
 use taipe_ipc::{CANCEL_SLOTS, Cancels, Client, IncarnationId, PollClient, Protocol, Stream};
-use taipe_redact::Rule;
+use taipe_redact::{Rule, RuleError};
 use taipe_roles::acl::{self, Acl, Unauthorized};
 use taipe_roles::backup::Batching;
 use taipe_roles::indexer::{Round, Scheduler, Unwatched};
@@ -43,7 +43,8 @@ use taipe_roles::query::{self, Queries, Search, Show};
 use taipe_server::{
     AclConfig, ChaosError, Checkpoints, ConfigError, FrontConfig, FrontError, IndexerConfig,
     IngestConfig, IngestFrontChannels, LogFormat, LogLevel, QueryConfig, QueryFrontChannels,
-    RunError, ServerConfig, indexer, ingest, ingest_front, ingest_restoring, query_front,
+    RulesFileError, RunError, ServerConfig, indexer, ingest, ingest_front, ingest_restoring,
+    query_front,
 };
 use taipe_sqlite::{
     SqliteIndexReader, SqliteIndexes, SqliteLogs, SqliteReader, SqliteRegistry,
@@ -98,7 +99,8 @@ fn lines_indexer() -> Indexer {
 
 fn ingest_config() -> taipe_roles::ingest::Config {
     taipe_roles::ingest::Config {
-        rules: vec![Rule::new("test-token", "TOKEN[A-Z]{8,32}")],
+        rules: Some(vec![Rule::new("test-token", "TOKEN[A-Z]{8,32}")]),
+        rules_file: None,
         sync: Duration::from_millis(10),
         backup_share: taipe_roles::ingest::BackupShare::default(),
     }
@@ -1171,7 +1173,7 @@ fn a_config_file_needs_only_the_data_the_key_and_the_rules() {
     assert_eq!(indexer.data, PathBuf::from("/var/lib/taipe"));
     assert_eq!(indexer.indexer.poll, Duration::from_millis(250));
 
-    for missing in ["data", "key", "rules"] {
+    for missing in ["data", "key"] {
         let text = LEAST
             .lines()
             .filter(|line| !line.starts_with(missing))
@@ -1179,6 +1181,137 @@ fn a_config_file_needs_only_the_data_the_key_and_the_rules() {
             .join("\n");
         assert!(server_config(&text).is_err(), "{missing}");
     }
+}
+
+#[test]
+fn a_config_file_with_neither_rules_nor_a_rules_file_is_refused() {
+    let config = server_config(&LEAST.replace("rules = []\n", "")).unwrap();
+    let error = config.validate().unwrap_err();
+    assert!(matches!(error, ConfigError::NoRules), "{error}");
+}
+
+/// Writes `file` to `rules.toml` in `dir`, and returns a configuration
+/// naming it as `ingest.worker.rules_file`, with `rules` besides, and the
+/// path of a configuration file in `dir`.
+fn with_rules_file(dir: &Path, file: &[u8], rules: &str) -> (ServerConfig, PathBuf) {
+    fs::write(dir.join("rules.toml"), file).unwrap();
+    let text = LEAST.replace(
+        "rules = []\n",
+        &format!("rules_file = \"rules.toml\"\n{rules}"),
+    );
+    (server_config(&text).unwrap(), dir.join("server.toml"))
+}
+
+const FILE_RULE: &str = "[[rules]]\nid = \"file-token\"\nregex = \"FILE[A-Z]{8,32}\"\n";
+
+fn file_rule() -> Rule {
+    Rule::new("file-token", "FILE[A-Z]{8,32}")
+}
+
+#[test]
+fn a_rules_file_alone_gives_the_ingest_worker_its_rules() {
+    let dir = TempDir::new().unwrap();
+    let (config, path) = with_rules_file(dir.path(), FILE_RULE.as_bytes(), "");
+    config.validate().unwrap();
+    let text = config.read_rules_file(&path).unwrap();
+    assert_eq!(text.as_deref(), Some(FILE_RULE));
+    let worker = config.into_ingest_worker(vec![file_rule()]);
+    assert_eq!(worker.ingest.rules, Some(vec![file_rule()]));
+}
+
+#[test]
+fn the_rules_file_s_rules_come_before_the_configuration_s() {
+    let dir = TempDir::new().unwrap();
+    let own = "rules = [{ id = \"own-token\", regex = \"OWN[A-Z]{8,32}\" }]\n";
+    let (config, path) = with_rules_file(dir.path(), FILE_RULE.as_bytes(), own);
+    config.validate().unwrap();
+    assert_eq!(
+        config.read_rules_file(&path).unwrap().as_deref(),
+        Some(FILE_RULE)
+    );
+    let worker = config.into_ingest_worker(vec![file_rule()]);
+    assert_eq!(
+        worker.ingest.rules,
+        Some(vec![file_rule(), Rule::new("own-token", "OWN[A-Z]{8,32}")])
+    );
+}
+
+#[test]
+fn a_config_file_without_a_rules_file_reads_none() {
+    let config = server_config(LEAST).unwrap();
+    let read = config.read_rules_file(Path::new("/nonexistent/server.toml"));
+    assert_eq!(read.unwrap(), None);
+}
+
+#[test]
+fn a_rules_file_that_cannot_be_read_or_parsed_is_refused_naming_it() {
+    let dir = TempDir::new().unwrap();
+    let named = dir.path().join("rules.toml").display().to_string();
+    let (config, path) = with_rules_file(dir.path(), b"", "");
+    fs::remove_file(dir.path().join("rules.toml")).unwrap();
+    let error = config.read_rules_file(&path).unwrap_err();
+    assert!(matches!(error, RulesFileError::Read { .. }), "{error}");
+    assert!(
+        error
+            .to_string()
+            .starts_with(&format!("cannot read {named}: ")),
+        "{error}"
+    );
+
+    let malformed: [&[u8]; 5] = [
+        b"rules =\n",
+        b"",
+        b"rules = []\nallowlist = []\n",
+        b"[[rules]]\nid = \"tok\"\nregex = 'tok_[a-z]{8}'\nkeywords = [\"tok_\"]\n",
+        b"rules = []\n\xff\n",
+    ];
+    for file in malformed {
+        let (config, path) = with_rules_file(dir.path(), file, "");
+        let error = config.read_rules_file(&path).unwrap_err();
+        assert!(error.to_string().contains(&named), "{file:?}: {error}");
+    }
+}
+
+#[test]
+fn a_rule_of_the_rules_file_is_admitted_as_one_of_the_configuration_is() {
+    let dir = TempDir::new().unwrap();
+    let named = dir.path().join("rules.toml").display().to_string();
+    let short = b"[[rules]]\nid = \"short\"\nregex = \"FILEab\"\n";
+    let (config, path) = with_rules_file(dir.path(), short, "");
+    let error = config.read_rules_file(&path).unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            RulesFileError::Rule { error: RuleError::TooShort { id }, .. } if id == "short"
+        ),
+        "{error}"
+    );
+    assert!(error.to_string().starts_with(&named), "{error}");
+
+    let twice = "rules = [{ id = \"file-token\", regex = \"OWN[A-Z]{8,32}\" }]\n";
+    let (config, path) = with_rules_file(dir.path(), FILE_RULE.as_bytes(), twice);
+    config.validate().unwrap();
+    let error = config.read_rules_file(&path).unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            RulesFileError::Rule { error: RuleError::Duplicate { id }, .. } if id == "file-token"
+        ),
+        "{error}"
+    );
+}
+
+#[test]
+fn the_starting_rules_load_through_an_absolute_rules_file() {
+    let starting = Path::new(env!("CARGO_MANIFEST_DIR")).join("../taipe-redact/rules.toml");
+    let text = LEAST.replace(
+        "rules = []\n",
+        &format!("rules_file = \"{}\"\n", starting.display()),
+    );
+    let config = server_config(&text).unwrap();
+    config.validate().unwrap();
+    let read = config.read_rules_file(Path::new("/nonexistent/server.toml"));
+    assert_eq!(read.unwrap(), Some(fs::read_to_string(&starting).unwrap()));
 }
 
 #[test]
@@ -1231,8 +1364,8 @@ freshness = "30s"
     assert_eq!(config.query.worker.lanes.get(), 3);
     assert_eq!(config.query.front.search_budget, Duration::from_secs(7));
 
-    let worker = server_config(&text).unwrap().into_ingest_worker();
-    assert_eq!(worker.ingest.rules.len(), 1);
+    let worker = server_config(&text).unwrap().into_ingest_worker(Vec::new());
+    assert_eq!(worker.ingest.rules.map(|rules| rules.len()), Some(1));
     assert_eq!(worker.checkpoints.every, Duration::from_millis(250));
     let ingest_acl = server_config(&text).unwrap().into_ingest_acl();
     assert_eq!(ingest_acl.acl.capabilities, [Capability::Write]);

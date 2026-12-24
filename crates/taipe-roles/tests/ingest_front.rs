@@ -241,7 +241,8 @@ fn worker_with<L: log::Logs + Send + 'static>(mut logs: L) -> (UnixStream, Serve
     let served = thread::spawn(move || {
         let mut registry = MemoryRegistry::new().reader();
         let config = ingest::Config {
-            rules: Vec::new(),
+            rules: Some(Vec::new()),
+            rules_file: None,
             sync: Duration::from_secs(1),
             backup_share: ingest::BackupShare::default(),
         };

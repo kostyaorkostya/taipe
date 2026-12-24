@@ -25,6 +25,7 @@ use taipe_ipc::{CANCEL_SLOTS, Cancels, IncarnationId, PollClient, Stream};
 use taipe_log::report_failure;
 use taipe_metrics::table::TABLE;
 use taipe_metrics::{BuildInfo, MetricsPage, MetricsRead, MetricsWrite, ReadOnlyPage};
+use taipe_redact::{Rule, RulesFile};
 use taipe_roles::Mode;
 use taipe_roles::heartbeat::ProcessHeartbeat;
 use taipe_roles::indexer::Suspect;
@@ -75,6 +76,7 @@ pub(crate) mod fds {
     pub const HEARTBEAT: &str = "heartbeat";
     pub const METRICS: &str = "metrics";
     pub const BACKUP: &str = "backup";
+    pub const RULES: &str = "rules";
 
     /// Names one of a query channel's lanes, such as `worker-0`, or one of
     /// the previous keys, such as `previous-key-0`.
@@ -107,6 +109,8 @@ pub enum ChildError {
     Sandbox(#[from] SandboxError),
     #[error("cannot read the configuration: {0}")]
     Config(String),
+    #[error("cannot read the rules: {0}")]
+    Rules(String),
     #[error("cannot configure SQLite: {0}")]
     Sqlite(StorageError),
     #[error("the server's key is not 32 bytes")]
@@ -365,6 +369,7 @@ impl Child {
     }
 
     fn run_ingest_worker(mut self) -> Result<(), ChildError> {
+        let rules = self.take_rules()?;
         let frame = self.config.ingest_frame();
         let every = self.config.starter.beat_every();
         if self.mode == Mode::Restore {
@@ -374,7 +379,7 @@ impl Child {
             let heartbeat: Arc<dyn ProcessHeartbeat + Send + Sync> =
                 Arc::new(Beats(self.heartbeat));
             crate::ingest_restoring(
-                self.config.into_ingest_worker(),
+                self.config.into_ingest_worker(rules),
                 &mut backup,
                 self.incarnation,
                 backup_frame,
@@ -402,7 +407,7 @@ impl Child {
         let metrics: Arc<dyn MetricsWrite + Send + Sync> = Arc::new(self.metrics);
         let heartbeat: Arc<dyn ProcessHeartbeat + Send + Sync> = Arc::new(Beats(self.heartbeat));
         crate::ingest(
-            self.config.into_ingest_worker(),
+            self.config.into_ingest_worker(rules),
             channels,
             &keys,
             self.incarnation,
@@ -655,6 +660,18 @@ impl Child {
             return Err(ChildError::Size(fds::PUBLIC_KEYS));
         }
         Ok(keys.to_vec())
+    }
+
+    /// Takes the rules of the file `ingest.worker.rules_file` names, which
+    /// the starter hands over when the configuration names one.
+    fn take_rules(&mut self) -> Result<Vec<Rule>, ChildError> {
+        if self.config.ingest.worker.rules_file.is_none() {
+            return Ok(Vec::new());
+        }
+        let text = read_all(&self.fds.take_file(fds::RULES)?)?;
+        let file: RulesFile = toml::from_str(&String::from_utf8_lossy(&text))
+            .map_err(|error| ChildError::Rules(error.to_string()))?;
+        Ok(file.rules)
     }
 
     /// Takes the memfd named `name`, failing unless it is sealed against

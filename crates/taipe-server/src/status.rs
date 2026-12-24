@@ -132,8 +132,8 @@ impl StatusArgs {
             .map(Self::rfc3339)
     }
 
-    /// Reads and checks the configuration file as the starter does, but for
-    /// the key, which it does not read.
+    /// Reads and checks the configuration file, and the file of rules it
+    /// names, as the starter does, but for the key, which it does not read.
     fn config(&self) -> Result<ServerConfig, Box<dyn std::error::Error>> {
         let path = self.config.display();
         let text = fs::read_to_string(&self.config).map_err(|error| format!("{path}: {error}"))?;
@@ -142,6 +142,7 @@ impl StatusArgs {
         config
             .validate()
             .map_err(|error| format!("{path}: {error}"))?;
+        config.read_rules_file(&self.config)?;
         Ok(config)
     }
 }

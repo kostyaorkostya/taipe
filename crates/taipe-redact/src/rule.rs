@@ -32,6 +32,13 @@ impl Rule {
     }
 }
 
+/// A file of rules, such as this crate's `rules.toml`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RulesFile {
+    pub rules: Vec<Rule>,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum RuleError {
     #[error("rule {id}: {error}")]

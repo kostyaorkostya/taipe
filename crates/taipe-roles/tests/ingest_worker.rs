@@ -55,7 +55,8 @@ fn rules() -> Vec<Rule> {
 
 fn config() -> Config {
     Config {
-        rules: rules(),
+        rules: Some(rules()),
+        rules_file: None,
         sync: Duration::from_secs(1),
         backup_share: BackupShare::default(),
     }
@@ -966,7 +967,7 @@ fn lines_are_redacted_before_they_are_stored() {
 #[test]
 fn an_invalid_rule_is_refused_at_start() {
     let mut config = config();
-    config.rules.push(Rule::new("short", "ab"));
+    config.rules = Some(vec![Rule::new("short", "ab")]);
     let mut registry = MemoryRegistry::new().reader();
     assert!(Worker::new(&mut MemoryLogs::default(), &mut registry, config).is_err());
 }
@@ -981,7 +982,7 @@ fn the_config_reads_the_starting_rules_shape() {
         "#,
     )
     .unwrap();
-    assert_eq!(config.rules, rules());
+    assert_eq!(config.rules, Some(rules()));
     assert_eq!(config.sync, Duration::from_secs(1));
 }
 

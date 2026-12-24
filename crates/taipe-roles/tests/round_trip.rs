@@ -171,6 +171,15 @@ fn backup(registry: &mut MemoryRegistry, logs: &MemoryLogs) -> Vec<u8> {
     out
 }
 
+fn worker_config() -> Config {
+    Config {
+        rules: Some(Vec::new()),
+        rules_file: None,
+        sync: Duration::from_secs(1),
+        backup_share: BackupShare::default(),
+    }
+}
+
 /// Restores `file` into a fresh registry and logs, as the admin CLI does
 /// against a server in restore mode, through the backup server's calls to
 /// the ingest worker, and returns them.
@@ -179,11 +188,7 @@ fn restore(file: &[u8]) -> (MemoryRegistry, MemoryLogs) {
     let mut logs = MemoryLogs::default();
     let mut worker_reader = registry.reader();
     let mut backup_reader = registry.reader();
-    let config = Config {
-        rules: Vec::new(),
-        sync: Duration::from_secs(1),
-        backup_share: BackupShare::default(),
-    };
+    let config = worker_config();
     let mut admin = Admin::new(
         &mut registry,
         SERVER_KEY,
@@ -405,11 +410,7 @@ fn written_after(
         Some(unarchived)
     );
     let mut reader = restored.reader();
-    let config = Config {
-        rules: Vec::new(),
-        sync: Duration::from_secs(1),
-        backup_share: BackupShare::default(),
-    };
+    let config = worker_config();
     let mut worker = Worker::new(restored_logs, &mut reader, config).unwrap();
     let synced = worker.sync(&());
     assert_eq!((synced.created, synced.stranded), (vec![], vec![]));

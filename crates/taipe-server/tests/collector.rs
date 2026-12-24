@@ -132,6 +132,37 @@ async fn a_tree_is_collected_and_a_restart_resumes_where_it_left_off() {
     );
 }
 
+#[compio::test]
+async fn the_ingest_worker_redacts_with_the_rules_of_the_rules_file() {
+    let dir = TempDir::new().unwrap();
+    let tree = TempDir::new().unwrap();
+    fs::create_dir(dir.path().join("data")).unwrap();
+    register(dir.path());
+    fs::write(
+        dir.path().join("rules.toml"),
+        "[[rules]]\nid = \"file-token\"\nregex = \"FILE[A-Z]{8,32}\"\n",
+    )
+    .unwrap();
+    let server = Server::start(dir.path(), "rules_file = \"rules.toml\"\n");
+    let credential = Credential {
+        private_key: Zeroizing::new(WRITER_KEY),
+        server_key: server.public(),
+    };
+    fs::create_dir(tree.path().join("p")).unwrap();
+    fs::write(
+        tree.path().join("p/s.jsonl"),
+        "{\"t\":\"FILEABCDEFGH\"}\n{\"t\":\"FILEab\"}\n",
+    )
+    .unwrap();
+
+    collect(&server, credential, tree.path(), Duration::from_secs(4)).await;
+    let stored: Vec<String> = stored(dir.path())
+        .into_iter()
+        .map(|(_, _, line)| line)
+        .collect();
+    assert_eq!(stored, ["{\"t\":\"[RDCTD]\"}\n", "{\"t\":\"FILEab\"}\n"]);
+}
+
 fn collector_bin() -> PathBuf {
     let bin = Path::new(BIN).with_file_name("taipe-collector");
     assert!(
