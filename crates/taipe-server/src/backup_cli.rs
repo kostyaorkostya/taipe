@@ -186,11 +186,22 @@ pub(crate) fn restore(
     input: &Input,
 ) -> Result<(), CliError> {
     let mut file = Records::new(input.open()?);
-    if !file.starts_as(Kind::Backup)? {
+    let starts = file.starts_as(Kind::Backup).map_err(|error| match error {
+        CliError::Io(error) => CliError::Unreadable {
+            path: input.name(),
+            error,
+        },
+        other => other,
+    })?;
+    if !starts {
         return Err(CliError::NotBackup(input.name()));
     }
     let mut admin = Connection::open(admin_socket)?;
-    let Begun { operation, .. } = admin.ask(AdminRequest::BeginRestore)?;
+    let Begun { operation, .. } = match admin.ask(AdminRequest::BeginRestore) {
+        Ok(begun) => begun,
+        Err(refused @ CliError::Failed(_)) => return Err(refused),
+        Err(error) => return Err(CliError::MayHaveBegun(Box::new(error))),
+    };
     restore_begun(admin, backup_socket, operation, file, &input.name())
         .map_err(|error| CliError::RestoreFailed(Box::new(error)))
 }
@@ -703,5 +714,41 @@ impl BackupConnection {
         let mut out = Vec::new();
         self.client.drain_output(&mut out);
         let _ = self.stream.write_all(&out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::net::UnixListener;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn a_begin_whose_answer_is_lost_is_reported_as_one_that_may_have_begun() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("backup");
+        let mut writer = Writer::new(Kind::Backup).unwrap();
+        writer.finish().unwrap();
+        let mut bytes = Vec::new();
+        writer.drain_output(&mut bytes);
+        std::fs::write(&file, bytes).unwrap();
+        let admin_socket = dir.path().join("admin.sock");
+        let listener = UnixListener::bind(&admin_socket).unwrap();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 1 << 10]);
+        });
+
+        let restored = restore(
+            &admin_socket,
+            &dir.path().join("backup.sock"),
+            &Input::File(file),
+        );
+        assert!(
+            matches!(restored, Err(CliError::MayHaveBegun(_))),
+            "{restored:?}"
+        );
     }
 }

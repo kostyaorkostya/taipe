@@ -393,6 +393,7 @@ async fn a_restore_left_unfinished_keeps_its_marker_and_the_server_from_serving(
             stderr.contains("a restore has begun in the data directory"),
             "{said}: {stderr}"
         );
+        assert!(!stderr.contains("the restore "), "{said}: {stderr}");
         assert!(marker.exists(), "{said}");
         assert!(
             !server
@@ -452,6 +453,8 @@ async fn a_file_refused_before_the_restore_begins_leaves_the_server_to_take_one(
     fs::write(&text, "not a backup\n".repeat(100)).unwrap();
     let empty = source.path().join("empty");
     fs::write(&empty, "").unwrap();
+    let directory = source.path().join("directory");
+    fs::create_dir(&directory).unwrap();
     let unreadable = source.path().join("unreadable.backup");
     fs::copy(&file, &unreadable).unwrap();
     fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
@@ -462,13 +465,14 @@ async fn a_file_refused_before_the_restore_begins_leaves_the_server_to_take_one(
         (&unreadable, "cannot open"),
         (&archive, "is not a backup"),
         (&text, "cannot read the file"),
+        (&directory, "directory: Is a directory"),
         (&empty, "is not a backup"),
     ] {
         let refused = restore(dir.path(), path);
         assert_eq!(refused.status.code(), Some(1), "{said}");
         let stderr = String::from_utf8_lossy(&refused.stderr);
         assert!(stderr.contains(said), "{said}: {stderr}");
-        assert!(!stderr.contains("after it began"), "{said}: {stderr}");
+        assert!(!stderr.contains("the restore "), "{said}: {stderr}");
     }
     let piped = admin(dir.path())
         .args(["restore", "--", "-"])
@@ -525,6 +529,7 @@ async fn a_second_restore_after_one_of_an_empty_backup_is_refused_and_leaves_no_
         stderr.contains("a restore has begun in the data directory"),
         "{stderr}"
     );
+    assert!(!stderr.contains("the restore "), "{stderr}");
     drop(server);
 
     let server = Server::start_with_backup(dir.path(), "");

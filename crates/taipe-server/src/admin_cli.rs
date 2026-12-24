@@ -297,6 +297,8 @@ pub(crate) enum CliError {
     File { path: String, error: io::Error },
     #[error("cannot open {path}: {error}")]
     Open { path: String, error: io::Error },
+    #[error("cannot read {path}: {error}")]
+    Unreadable { path: String, error: io::Error },
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error("the admin server broke the protocol: {0}")]
@@ -329,6 +331,8 @@ pub(crate) enum CliError {
     NotBackup(String),
     #[error("the restore failed after it began: {0}")]
     RestoreFailed(Box<CliError>),
+    #[error("the restore may have begun: {0}")]
+    MayHaveBegun(Box<CliError>),
     #[error("the removal was not confirmed: the topic is live, and the file archives nothing")]
     Declined,
     #[error("name a topic and its capabilities, or give --list, not both")]
