@@ -26,7 +26,7 @@ use taipe_core::log::{self, Appended, Harness};
 use taipe_core::log::{IdentityId, TopicId};
 use taipe_core::registry::{Change, PublicKey, RegistryWrite};
 use taipe_proto::backup::v1::{Record, record};
-use taipe_sqlite::SqliteRegistry;
+use taipe_sqlite::{FORMAT, SqliteRegistry, format_path};
 use taipe_wire::ingest::{self, Event, IngestClient, Reason};
 use taipe_wire::noise::{ClientHandshake, Established, Transport};
 
@@ -325,6 +325,7 @@ impl Drop for Server {
 }
 
 pub fn register(data: &Path) {
+    write_format(&data.join("data"));
     let mut registry = SqliteRegistry::open(data.join("data")).unwrap();
     let created = Change::CreateTopic {
         id: TOPIC,
@@ -340,6 +341,13 @@ pub fn register(data: &Path) {
         list: false,
     };
     registry.apply(writer, Timestamp(0)).unwrap();
+}
+
+/// Writes this build's `format` into the data directory `data`, as the
+/// starter does when it makes the trees.
+pub fn write_format(data: &Path) {
+    std::fs::create_dir_all(data).unwrap();
+    std::fs::write(format_path(data), format!("{FORMAT}\n")).unwrap();
 }
 
 /// Writes a server key to `path` as an operator does:

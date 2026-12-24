@@ -498,6 +498,7 @@ fn in_restore_mode_the_metrics_server_runs_with_its_socket() {
 #[test]
 fn a_process_that_cannot_serve_reads_as_not_serving_beside_those_that_serve() {
     let dir = TempDir::new().unwrap();
+    support::write_format(&dir.path().join("data"));
     std::fs::create_dir_all(dir.path().join("data/control/registry/control.db")).unwrap();
     let _server = started(dir.path(), "[starter]\ncgroups = \"off\"\n");
     support::wait_for(

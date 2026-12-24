@@ -34,7 +34,7 @@ use taipe_log::report_failure;
 use taipe_metrics::table::ExitReason;
 use taipe_roles::Mode;
 use taipe_roles::indexer::Suspect;
-use taipe_sqlite::{Trees, is_restoring, mark_restoring};
+use taipe_sqlite::{FORMAT, Trees, format_path, is_restoring, mark_restoring, staged_format_path};
 use taipe_sys::{InheritError, Inherited, JoinCgroup, SharedTable, SignalFd};
 use taipe_wire::auth::{ConnectionKeyRoot, TicketKey, VoucherKey};
 use taipe_wire::noise::ServerKey;
@@ -112,6 +112,28 @@ pub enum StartError {
         .0.display()
     )]
     Restoring(PathBuf),
+    #[error(
+        "the data directory {} is of format {found}, and this build reads format {}: back it up with a build that reads it, and restore the backup into an empty data directory with this one",
+        .data.display(),
+        FORMAT
+    )]
+    OtherFormat { data: PathBuf, found: String },
+    #[error(
+        "{} holds no format version but \"{held}\", and this build reads format {}",
+        .path.display(),
+        FORMAT
+    )]
+    NoVersion { path: PathBuf, held: String },
+    #[error("cannot read {}: {error}; this build reads format {}", .path.display(), FORMAT)]
+    FormatUnreadable { path: PathBuf, error: io::Error },
+    #[error(
+        "the data directory {} holds something and no `format`, and this build reads format {} only from a data directory that names it, or one that is missing or empty",
+        .0.display(),
+        FORMAT
+    )]
+    NoFormat(PathBuf),
+    #[error("{}: {error}", .path.display())]
+    At { path: PathBuf, error: io::Error },
     #[error("nothing to listen on for {0}: neither socket activation nor `listen.{0}` gives it")]
     NoListener(&'static str),
     #[error("cannot listen for {name}: {error}")]
@@ -372,7 +394,7 @@ impl Starter {
         }
         config.validate()?;
         let sha256 = Self::report_build(executable, &config.starter.build_label)?;
-        Self::check_mode(&config.data, mode)?;
+        Self::prepare_data(&config.data, mode)?;
         Trees::of(&config.data).create()?;
         if restore {
             mark_restoring(&config.data)?;
@@ -493,22 +515,116 @@ impl Starter {
         }
     }
 
-    /// Refuses restore mode unless `data` is missing or empty, and any other
-    /// mode while a restore into `data` is unfinished.
-    fn check_mode(data: &Path, mode: Mode) -> Result<(), StartError> {
+    /// Refuses `data` unless its `format` holds this build's version, or it
+    /// holds nothing but a staged `format`; then refuses restore mode unless
+    /// `data` holds nothing else, and any other mode while a restore into
+    /// `data` is unfinished. Writes `format` where there is none, and syncs
+    /// `data`, so that no tree made after can outlive `format` across a power
+    /// loss.
+    fn prepare_data(data: &Path, mode: Mode) -> Result<(), StartError> {
+        let format = format_path(data);
+        let staged = staged_format_path(data);
+        let (found, others) = match fs::read_dir(data) {
+            Ok(entries) => {
+                let (mut found, mut others) = (false, false);
+                for entry in entries {
+                    let entry = data.join(entry?.file_name());
+                    if entry == format {
+                        found = true;
+                    } else if entry != staged {
+                        others = true;
+                    }
+                }
+                (found, others)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (false, false),
+            Err(error) => return Err(error.into()),
+        };
+        if found {
+            Self::check_format(data, &format)?;
+        } else if others {
+            return Err(StartError::NoFormat(data.to_owned()));
+        }
         if mode == Mode::Restore {
-            let held = match fs::read_dir(data) {
-                Ok(mut held) => held.next().is_some(),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-                Err(error) => return Err(error.into()),
-            };
-            if held {
+            if others {
                 return Err(StartError::NotEmpty(data.to_owned()));
             }
         } else if is_restoring(data)? {
             return Err(StartError::Restoring(data.to_owned()));
         }
-        Ok(())
+        if !found {
+            Self::write_format(data, &staged, &format)?;
+        }
+        File::open(data)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|error| StartError::At {
+                path: data.to_owned(),
+                error,
+            })
+    }
+
+    /// Refuses the data directory `data` unless its `format`, at `path`,
+    /// holds this build's version.
+    fn check_format(data: &Path, path: &Path) -> Result<(), StartError> {
+        const MOST: usize = 64;
+        let mut held = Vec::new();
+        File::open(path)
+            .and_then(|file| file.take(MOST as u64 + 1).read_to_end(&mut held))
+            .map_err(|error| StartError::FormatUnreadable {
+                path: path.to_owned(),
+                error,
+            })?;
+        let version = held
+            .strip_suffix(b"\n")
+            .filter(|digits| {
+                held.len() <= MOST
+                    && !digits.is_empty()
+                    && digits.iter().all(u8::is_ascii_digit)
+                    && (digits.len() == 1 || digits[0] != b'0')
+            })
+            .map(|digits| String::from_utf8_lossy(digits).into_owned());
+        match version {
+            Some(version) if version == FORMAT.to_string() => Ok(()),
+            Some(found) => Err(StartError::OtherFormat {
+                data: data.to_owned(),
+                found,
+            }),
+            None => {
+                let mut quoted = held[..held.len().min(MOST)].escape_ascii().to_string();
+                if held.len() > MOST {
+                    quoted.push_str("...");
+                }
+                Err(StartError::NoVersion {
+                    path: path.to_owned(),
+                    held: quoted,
+                })
+            }
+        }
+    }
+
+    /// Writes this build's version to `format` under `data`, staged at
+    /// `staged` and synced before it is renamed into place.
+    fn write_format(data: &Path, staged: &Path, format: &Path) -> Result<(), StartError> {
+        let at = |path: &Path| {
+            let path = path.to_owned();
+            move |error| StartError::At { path, error }
+        };
+        fs::create_dir_all(data).map_err(at(data))?;
+        let content = format!("{FORMAT}\n");
+        // Neither truncated nor removed first: another starter may be about to
+        // rename this file, and must not find it emptied.
+        fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(staged)
+            .and_then(|file| {
+                file.write_all_at(content.as_bytes(), 0)?;
+                file.set_len(content.len() as u64)?;
+                file.sync_all()
+            })
+            .map_err(at(staged))?;
+        fs::rename(staged, format).map_err(at(format))
     }
 
     /// Draws `N` bytes from `random`.

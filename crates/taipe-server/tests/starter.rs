@@ -24,7 +24,9 @@ use taipe_core::registry::{PublicKey, RegistryWrite};
 use taipe_metrics::table::{self, TABLE};
 use taipe_metrics::{MetricsPage, MetricsRead, MetricsWrite, ReadOnlyPage};
 use taipe_server::{Process, ServerConfig};
-use taipe_sqlite::{SqliteReader, SqliteRegistry, log_path, restoring_marker};
+use taipe_sqlite::{
+    SqliteReader, SqliteRegistry, format_path, log_path, restoring_marker, staged_format_path,
+};
 use taipe_wire::admin::{
     AdminAnswer, AdminClient, AdminRequest, Event as AdminEvent, Failure as AdminFailure,
     Reason as AdminReason,
@@ -421,7 +423,7 @@ async fn a_verifier_chaos_kills_blames_no_entry() {
 }
 
 #[test]
-fn the_starter_makes_the_trees_and_the_temporary_directory_alone() {
+fn the_starter_makes_the_format_the_trees_and_the_temporary_directory_alone() {
     let dir = TempDir::new().unwrap();
     std::fs::create_dir(dir.path().join("data")).unwrap();
     let server = Server::start(dir.path(), "");
@@ -431,7 +433,7 @@ fn the_starter_makes_the_trees_and_the_temporary_directory_alone() {
         .map(|entry| entry.unwrap().file_name())
         .collect();
     trees.sort();
-    assert_eq!(trees, ["control", "indexes", "logs", "tmp"]);
+    assert_eq!(trees, ["control", "format", "indexes", "logs", "tmp"]);
 }
 
 #[test]
@@ -1836,6 +1838,7 @@ fn incarnations(temp: &Path) -> Vec<String> {
 #[compio::test]
 async fn the_query_cli_searches_and_shows_what_a_collector_appended() {
     let dir = TempDir::new().unwrap();
+    support::write_format(&dir.path().join("data"));
     let temp = dir.path().join("data/tmp");
     let left = temp.join(hex::encode([9; 32]));
     std::fs::create_dir_all(left.join("indexer")).unwrap();
@@ -2888,4 +2891,168 @@ fn a_notify_socket_nothing_listens_on_is_reported_and_the_server_serves() {
     let created = ran(support::admin(dir.path()).args(["topic", "create", "agents"]));
     succeeded(&created);
     assert_eq!(server.starter.try_wait().unwrap(), None);
+}
+
+/// Returns what the starter reported on refusing to start on `dir`, in
+/// restore mode if `restore`, once it has stopped having started no process.
+fn refused(dir: &Path, restore: bool) -> String {
+    let server = if restore {
+        Server::start_restoring(dir, "")
+    } else {
+        Server::start(dir, "")
+    };
+    let error = server.error_of("the server did not start");
+    let lines = Arc::clone(&server.lines);
+    assert!(!server.wait().success());
+    let spawned = lines
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|line| line["fields"]["message"] == "spawned")
+        .count();
+    assert_eq!(spawned, 0, "{error}");
+    error
+}
+
+/// Starts the server on `dir`, in restore mode if `restore`, until it has
+/// started a process, and returns what its data directory then holds.
+fn accepted(dir: &Path, restore: bool) -> Vec<String> {
+    let server = if restore {
+        Server::start_restoring(dir, "")
+    } else {
+        Server::start(dir, "")
+    };
+    server.reported("spawned", 1);
+    let data = dir.join("data");
+    assert_eq!(std::fs::read(format_path(&data)).unwrap(), b"1\n");
+    let mut held: Vec<_> = std::fs::read_dir(&data)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    held.sort();
+    held
+}
+
+#[test]
+fn a_missing_or_empty_data_directory_gets_its_format_in_either_mode() {
+    for restore in [false, true] {
+        let missing = TempDir::new().unwrap();
+        let held = accepted(missing.path(), restore);
+        assert!(held.contains(&"format".to_owned()), "{held:?}");
+        assert!(!held.contains(&".format".to_owned()), "{held:?}");
+
+        let empty = TempDir::new().unwrap();
+        std::fs::create_dir(empty.path().join("data")).unwrap();
+        let held = accepted(empty.path(), restore);
+        assert!(held.contains(&"format".to_owned()), "{held:?}");
+        assert!(!held.contains(&".format".to_owned()), "{held:?}");
+    }
+}
+
+#[test]
+fn a_data_directory_of_another_format_is_refused_before_anything_is_made() {
+    for restore in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::write(format_path(&data), "2\n").unwrap();
+        let error = refused(dir.path(), restore);
+        assert!(error.contains(&data.display().to_string()), "{error}");
+        assert!(error.contains("of format 2,"), "{error}");
+        assert!(error.contains("reads format 1"), "{error}");
+        let held: Vec<_> = std::fs::read_dir(&data)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(held, ["format"]);
+    }
+}
+
+#[test]
+fn a_format_of_the_longest_version_read_names_it() {
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    let version = format!("1{}", "0".repeat(62));
+    support::write_format(&data);
+    std::fs::write(format_path(&data), format!("{version}\n")).unwrap();
+    let error = refused(dir.path(), false);
+    assert!(error.contains(&format!("of format {version},")), "{error}");
+}
+
+#[test]
+fn a_data_directory_with_trees_and_no_format_is_refused_in_either_mode() {
+    for restore in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let data = dir.path().join("data");
+        taipe_sqlite::Trees::of(&data).create().unwrap();
+        let error = refused(dir.path(), restore);
+        assert!(error.contains("holds something and no `format`"), "{error}");
+        assert!(error.contains("reads format 1"), "{error}");
+        assert!(!format_path(&data).exists());
+    }
+}
+
+#[test]
+fn a_format_that_holds_no_version_is_refused_quoting_what_it_holds() {
+    let long = format!("1{}\n", "0".repeat(63));
+    let long_quoted = format!("\"1{}...\"", "0".repeat(63));
+    for (held, quoted) in [
+        ("1", "\"1\""),
+        ("01\n", "\"01\\n\""),
+        ("", "\"\""),
+        ("\n", "\"\\n\""),
+        ("1\r\n", "\"1\\r\\n\""),
+        ("1\n\n", "\"1\\n\\n\""),
+        (long.as_str(), long_quoted.as_str()),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let data = dir.path().join("data");
+        support::write_format(&data);
+        std::fs::write(format_path(&data), held).unwrap();
+        let error = refused(dir.path(), false);
+        assert!(
+            error.contains(&format!("holds no format version but {quoted},")),
+            "{held:?}: {error}"
+        );
+        assert!(error.contains("reads format 1"), "{error}");
+    }
+}
+
+#[test]
+fn a_format_that_cannot_be_read_is_refused_naming_the_version_read() {
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(format_path(&data)).unwrap();
+    let error = refused(dir.path(), false);
+    assert!(error.contains("cannot read"), "{error}");
+    assert!(error.contains("reads format 1"), "{error}");
+}
+
+#[test]
+fn a_staged_format_left_by_a_start_cut_short_is_replaced_in_either_mode() {
+    for restore in [false, true] {
+        for staged in ["", "1", "1\n\n\n\n"] {
+            let dir = TempDir::new().unwrap();
+            let data = dir.path().join("data");
+            std::fs::create_dir(&data).unwrap();
+            std::fs::write(staged_format_path(&data), staged).unwrap();
+            let held = accepted(dir.path(), restore);
+            assert!(
+                !held.contains(&".format".to_owned()),
+                "{staged:?}: {held:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_format_written_before_the_trees_is_accepted_in_either_mode() {
+    for restore in [false, true] {
+        let dir = TempDir::new().unwrap();
+        support::write_format(&dir.path().join("data"));
+        let held = accepted(dir.path(), restore);
+        for tree in ["control", "indexes", "logs"] {
+            assert!(held.contains(&tree.to_owned()), "{held:?}");
+        }
+    }
 }
