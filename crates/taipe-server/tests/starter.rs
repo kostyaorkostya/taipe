@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
 use std::net::{SocketAddr, TcpListener};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixDatagram, UnixListener};
 use std::path::Path;
 use std::process::Command;
@@ -726,25 +726,21 @@ fn each_process_holds_only_what_it_was_handed() {
 /// backup socket, that hold what `fd` opens, `starter` for the starter, once
 /// each process has run the binary.
 fn holders(server: &Server, fd: impl AsFd) -> Vec<&'static str> {
-    let opened = std::fs::File::from(fd.as_fd().try_clone_to_owned().unwrap())
-        .metadata()
-        .unwrap();
+    let opened = std::fs::read_link(format!("/proc/self/fd/{}", fd.as_fd().as_raw_fd()))
+        .unwrap()
+        .display()
+        .to_string();
     server.reported("sandboxed", HANDED.len());
     let starter = i32::try_from(server.starter.id()).unwrap();
     std::iter::once(("starter", starter))
         .chain(HANDED.iter().map(|&(role, _)| (role, server.pid_of(role))))
-        .filter(|&(_, pid)| {
-            std::fs::read_dir(format!("/proc/{pid}/fd"))
-                .unwrap()
-                .filter_map(|entry| std::fs::metadata(entry.unwrap().path()).ok())
-                .any(|held| (held.dev(), held.ino()) == (opened.dev(), opened.ino()))
-        })
+        .filter(|&(_, pid)| descriptors(pid).contains(&opened))
         .map(|(role, _)| role)
         .collect()
 }
 
 #[test]
-fn a_descriptor_the_starter_was_started_with_reaches_no_process() {
+fn a_descriptor_the_starter_was_started_with_reaches_no_process_it_starts() {
     let dir = TempDir::new().unwrap();
     std::fs::create_dir(dir.path().join("data")).unwrap();
     let stray = std::fs::File::create(dir.path().join("stray")).unwrap();
@@ -755,7 +751,7 @@ fn a_descriptor_the_starter_was_started_with_reaches_no_process() {
 }
 
 #[test]
-fn sockets_activation_names_for_another_process_reach_no_process() {
+fn sockets_activation_names_for_another_process_reach_no_process_it_starts() {
     let dir = TempDir::new().unwrap();
     std::fs::create_dir(dir.path().join("data")).unwrap();
     let foreign = TcpListener::bind("127.0.0.1:0").unwrap();
