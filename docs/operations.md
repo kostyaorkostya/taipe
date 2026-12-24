@@ -300,7 +300,10 @@ it reads.
 - A backup runs while the server serves, and writes to a file or to
   standard output, so it can be piped to an encrypting tool. Encrypting
   and signing backups and archive files is the operator's job: they hold
-  every entry, and the secrets redaction missed.
+  every entry, and the secrets redaction missed. A backup or archive file
+  the admin CLI writes is a new file of mode 0600, less the umask, so its
+  owner alone can read it whatever the umask; standard output is the
+  caller's.
 - A restore needs the server in restore mode, `taipe-server run --config
   <file> --restore`, on a missing or empty data directory. The server then
   serves the admin socket, the backup socket and, if it has one, the

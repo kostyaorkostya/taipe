@@ -3,6 +3,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -381,11 +382,13 @@ impl Records {
     }
 }
 
-/// Creates `path` for a file the CLI writes, refusing one already there.
+/// Creates `path` for a file the CLI writes, with mode 0600 less the
+/// umask, refusing one already there.
 fn create(path: &Path) -> Result<File, CliError> {
     OpenOptions::new()
         .write(true)
         .create_new(true)
+        .mode(0o600)
         .open(path)
         .map_err(|error| CliError::File {
             path: path.display().to_string(),

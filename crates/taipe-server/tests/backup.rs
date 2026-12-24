@@ -1,6 +1,7 @@
 //! Backups and archiving through the admin CLI, against a running server.
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::Duration;
@@ -157,6 +158,69 @@ async fn two_backups_of_unchanged_storage_are_the_same_bytes() {
     let stdout = ran(admin(dir.path()).args(["backup", "--", "-"]));
     succeeded(&stdout);
     assert_eq!(stdout.stdout, fs::read(&files[0]).unwrap());
+}
+
+/// Returns `command` run through a shell that first sets the umask to
+/// `umask`, so that the test process keeps its own.
+fn under_umask(umask: &str, command: &Command) -> Command {
+    let mut shell = Command::new("/bin/sh");
+    shell
+        .arg("-c")
+        .arg(format!("umask {umask}; exec \"$0\" \"$@\""))
+        .arg(command.get_program())
+        .args(command.get_args());
+    shell
+}
+
+fn mode_of(path: &Path) -> u32 {
+    fs::metadata(path).unwrap().permissions().mode() & 0o7777
+}
+
+/// Backs a server up to a new file under `umask` and returns the file's mode.
+async fn backed_up_under(umask: &str) -> u32 {
+    let (dir, server) = serving();
+    append(&server, log::Head::empty(0), 0, 1).await;
+    let file = dir.path().join("backup");
+    succeeded(&ran(&mut under_umask(
+        umask,
+        admin(dir.path()).arg("backup").arg(&file),
+    )));
+    mode_of(&file)
+}
+
+/// Archives the topic to a new file under `umask` and returns the file's
+/// mode.
+async fn archived_under(umask: &str) -> u32 {
+    let (dir, server) = serving();
+    append(&server, log::Head::empty(0), 0, 1).await;
+    let file = dir.path().join("topic.archive");
+    succeeded(&ran(&mut under_umask(
+        umask,
+        admin(dir.path())
+            .args(["topic", "archive", "topic", "--yes"])
+            .arg(&file),
+    )));
+    mode_of(&file)
+}
+
+#[compio::test]
+async fn a_backup_file_has_mode_0600_under_umask_022() {
+    assert_eq!(backed_up_under("022").await, 0o600);
+}
+
+#[compio::test]
+async fn a_backup_file_has_mode_0600_under_umask_000() {
+    assert_eq!(backed_up_under("000").await, 0o600);
+}
+
+#[compio::test]
+async fn an_archive_file_has_mode_0600_under_umask_022() {
+    assert_eq!(archived_under("022").await, 0o600);
+}
+
+#[compio::test]
+async fn an_archive_file_has_mode_0600_under_umask_000() {
+    assert_eq!(archived_under("000").await, 0o600);
 }
 
 #[test]
