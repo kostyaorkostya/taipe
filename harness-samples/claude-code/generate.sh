@@ -41,7 +41,6 @@ run() {
 		HOME="$scratch/home" \
 		TERM=dumb \
 		CLAUDE_CONFIG_DIR="$out" \
-		CLAUDE_CODE_PLUGIN_CACHE_DIR="$scratch/plugins" \
 		CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
 		ANTHROPIC_API_KEY=taipe-fake-key \
 		ANTHROPIC_BASE_URL="http://127.0.0.1:$port" \

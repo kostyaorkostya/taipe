@@ -6,11 +6,19 @@ involved.
 
 ## Harness
 
-- Claude Code 2.1.332, the native executable (`claude --version` prints
-  `2.1.332 (Claude Code)`).
-- Generated on 2026-12-24, on a machine whose managed settings
-  (`/etc/claude-code/managed-settings.json`) define a `Stop` hook: each
-  turn's `stop_hook_summary` record names it.
+- Claude Code 2.1.332, the Debian package `claude-code` 2.1.332-1 of
+  Anthropic's apt repository `https://downloads.claude.ai/claude-code/apt/stable`.
+  The executable, `/usr/bin/claude`, has the sha256
+  `a2df1f41bb00250992926420d0063f89b127cb81abdd284dbefb80c50ff1d026`.
+- Generated on 2026-12-24, on a machine with managed settings
+  (`/etc/claude-code/managed-settings.json`), which apply under
+  `--safe-mode` too. Their hooks ran on every hook event, and their `env`
+  was added to the run's environment. Two of them shape the records: the
+  `Stop` hook, which each turn's `stop_hook_summary` record names, and
+  `CLAUDE_CODE_DISABLE_AGENT_PROGRESS_SUMMARIES=1`, without which the
+  subagent's run may write progress summaries. Their
+  `CLAUDE_CODE_PLUGIN_CACHE_DIR=/tmp/claude-plugins` made the run write
+  there, outside the output directory.
 
 ## Regenerating
 
@@ -30,7 +38,7 @@ records name. Session ids are fixed with `--session-id`.
 
 `fake_model.py` answers `POST /v1/messages`, streamed when the request
 says `stream`. It picks the scenario from a marker in the first user
-message and the turn from the number of `tool_result` blocks so far. A
+message, or `TAIPE_RESUME` in any user message, and the turn from the number of `tool_result` blocks so far. A
 request without `tools` gets a fixed one-line answer.
 
 ## Scenarios
@@ -60,8 +68,8 @@ subagent's id, hashes of request shapes, durations, and the order in which
 the results of the three parallel calls are written, which follows the
 order they finish in. Fixed by the script: session ids, tool call ids,
 message ids, prompts, model output, the model and the working directory.
-The records hold the kernel version and `/tmp/claude-<uid>`, the
-harness's temporary directory.
+The records hold the kernel version and the path of the managed `Stop`
+hook, `/etc/claude-code/hooks/jj-snapshot`.
 
 ## Not covered
 
