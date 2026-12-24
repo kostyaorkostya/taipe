@@ -113,7 +113,7 @@ pub enum StartError {
     )]
     Restoring(PathBuf),
     #[error(
-        "the data directory {} is of format {found}, and this build reads format {}: back it up with a build that reads it, and restore the backup into an empty data directory with this one",
+        "the data directory {} is of format {found}, and this build reads format {}: back it up with a build that reads it, and restore the backup into a missing or empty data directory with this one",
         .data.display(),
         FORMAT
     )]
@@ -132,8 +132,12 @@ pub enum StartError {
         FORMAT
     )]
     NoFormat(PathBuf),
-    #[error("{}: {error}", .path.display())]
-    At { path: PathBuf, error: io::Error },
+    #[error("cannot list the data directory {}: {error}", .path.display())]
+    ListData { path: PathBuf, error: io::Error },
+    #[error("cannot write the data directory's format at {}: {error}", .path.display())]
+    WriteFormat { path: PathBuf, error: io::Error },
+    #[error("cannot sync the data directory {}: {error}", .path.display())]
+    SyncData { path: PathBuf, error: io::Error },
     #[error("nothing to listen on for {0}: neither socket activation nor `listen.{0}` gives it")]
     NoListener(&'static str),
     #[error("cannot listen for {name}: {error}")]
@@ -524,11 +528,15 @@ impl Starter {
     fn prepare_data(data: &Path, mode: Mode) -> Result<(), StartError> {
         let format = format_path(data);
         let staged = staged_format_path(data);
+        let listed = |error| StartError::ListData {
+            path: data.to_owned(),
+            error,
+        };
         let (found, others) = match fs::read_dir(data) {
             Ok(entries) => {
                 let (mut found, mut others) = (false, false);
                 for entry in entries {
-                    let entry = data.join(entry?.file_name());
+                    let entry = data.join(entry.map_err(listed)?.file_name());
                     if entry == format {
                         found = true;
                     } else if entry != staged {
@@ -538,7 +546,7 @@ impl Starter {
                 (found, others)
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => (false, false),
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(listed(error)),
         };
         if found {
             Self::check_format(data, &format)?;
@@ -557,7 +565,7 @@ impl Starter {
         }
         File::open(data)
             .and_then(|dir| dir.sync_all())
-            .map_err(|error| StartError::At {
+            .map_err(|error| StartError::SyncData {
                 path: data.to_owned(),
                 error,
             })
@@ -607,7 +615,7 @@ impl Starter {
     fn write_format(data: &Path, staged: &Path, format: &Path) -> Result<(), StartError> {
         let at = |path: &Path| {
             let path = path.to_owned();
-            move |error| StartError::At { path, error }
+            move |error| StartError::WriteFormat { path, error }
         };
         fs::create_dir_all(data).map_err(at(data))?;
         let content = format!("{FORMAT}\n");
@@ -624,7 +632,7 @@ impl Starter {
                 file.sync_all()
             })
             .map_err(at(staged))?;
-        fs::rename(staged, format).map_err(at(format))
+        fs::rename(staged, format).map_err(at(staged))
     }
 
     /// Draws `N` bytes from `random`.

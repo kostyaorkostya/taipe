@@ -2951,14 +2951,14 @@ fn a_missing_or_empty_data_directory_gets_its_format_in_either_mode() {
 
 #[test]
 fn a_data_directory_of_another_format_is_refused_before_anything_is_made() {
-    for restore in [false, true] {
+    for (restore, version) in [(false, "2"), (true, "2"), (false, "0")] {
         let dir = TempDir::new().unwrap();
         let data = dir.path().join("data");
         std::fs::create_dir(&data).unwrap();
-        std::fs::write(format_path(&data), "2\n").unwrap();
+        std::fs::write(format_path(&data), format!("{version}\n")).unwrap();
         let error = refused(dir.path(), restore);
         assert!(error.contains(&data.display().to_string()), "{error}");
-        assert!(error.contains("of format 2,"), "{error}");
+        assert!(error.contains(&format!("of format {version},")), "{error}");
         assert!(error.contains("reads format 1"), "{error}");
         let held: Vec<_> = std::fs::read_dir(&data)
             .unwrap()
@@ -2966,6 +2966,64 @@ fn a_data_directory_of_another_format_is_refused_before_anything_is_made() {
             .collect();
         assert_eq!(held, ["format"]);
     }
+}
+
+#[test]
+fn restore_mode_on_data_of_another_format_names_both_formats() {
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    taipe_sqlite::Trees::of(&data).create().unwrap();
+    std::fs::write(format_path(&data), "2\n").unwrap();
+    let error = refused(dir.path(), true);
+    assert!(error.contains("of format 2,"), "{error}");
+    assert!(error.contains("reads format 1"), "{error}");
+}
+
+#[test]
+fn a_data_directory_that_cannot_be_listed_is_refused_naming_it() {
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    std::fs::write(&data, b"").unwrap();
+    let error = refused(dir.path(), false);
+    assert!(
+        error.contains(&format!(
+            "cannot list the data directory {}",
+            data.display()
+        )),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_data_directory_that_cannot_be_made_is_refused_naming_it() {
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    std::os::unix::fs::symlink(dir.path().join("nowhere"), &data).unwrap();
+    let error = refused(dir.path(), false);
+    assert!(
+        error.contains(&format!(
+            "cannot write the data directory's format at {}:",
+            data.display()
+        )),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_staged_format_that_cannot_be_written_is_refused_naming_it() {
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    let staged = staged_format_path(&data);
+    std::fs::create_dir_all(&staged).unwrap();
+    let error = refused(dir.path(), false);
+    assert!(
+        error.contains(&format!(
+            "cannot write the data directory's format at {}:",
+            staged.display()
+        )),
+        "{error}"
+    );
+    assert!(!format_path(&data).exists());
 }
 
 #[test]
