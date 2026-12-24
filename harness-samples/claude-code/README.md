@@ -64,9 +64,11 @@ Left out: `.claude.json` and `backups/`, the harness's own state.
 ## What varies per run
 
 Record `uuid`, `parentUuid`, `promptId`, `timestamp` and other times, the
-subagent's id, hashes of request shapes, durations, and the order in which
+subagent's id, hashes of request shapes, durations, the order in which
 the results of the three parallel calls are written, which follows the
-order they finish in. Fixed by the script: session ids, tool call ids,
+order they finish in, and where the harness's metadata records
+(`last-prompt`, `atis-latch`, `tools-used`) fall between the others,
+which moves the line numbers in `docs.txt`. Fixed by the script: session ids, tool call ids,
 message ids, prompts, model output, the model and the working directory.
 The records hold the kernel version and the path of the managed `Stop`
 hook, `/etc/claude-code/hooks/jj-snapshot`.
