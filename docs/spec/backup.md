@@ -340,7 +340,8 @@ mode ([operations.md](../operations.md),
    `check` admits its change, and only within a restore whose replay has
    not ended ([registry.md](registry.md#audit-log) states which records
    are applied all or none).
-5. The admin CLI sends each section through the backup socket. In restore
+5. The admin CLI sends each section through the backup socket, which it
+   connects to only once it has replayed every audit record. In restore
    mode the ingest worker creates no log of its own accord: it creates a
    topic's log with the section's first store call, if the registry marks
    the topic live, and stores the section's entries in order
