@@ -323,12 +323,13 @@ mode ([operations.md](../operations.md),
    `logs/.restoring`, the marker synced, before it starts any process.
    The starter refuses to start the server other than in restore mode
    while the marker is there, or cannot tell whether it is.
-2. The admin CLI opens the backup, a file or standard input, and reads
-   the file's header ([File format](#file-format)) before it sends
-   anything on the admin or the backup socket. It refuses a file it
-   cannot open, whose first chunk does not check, or whose first record
-   is not a backup's header, and begins nothing: the data directory then
-   takes a restore as it did before.
+2. The admin CLI reads the backup's header
+   ([File format](#file-format)), from the file it opens or from standard
+   input, before it connects to the admin or the backup socket. It
+   refuses a file it cannot open or read, one that ends before its first
+   record, one whose first chunk does not check, and one whose first
+   record is not a backup's header, and begins nothing: the data
+   directory then takes a restore as it did before.
 3. The admin CLI begins a restore, which the admin server admits only in
    restore mode and only if no restore has begun in the data directory.
    The admin server records the restore in the control database, and keeps that record
