@@ -44,22 +44,32 @@ indexes/<topic id in hex>/index.db   one index per topic
   - `logs/.restoring`, which marks a data directory that a restore has
     not finished. The starter starts the server in no mode but restore
     mode while it is there.
-- `format` holds the version of the data directory's format, 1, in
-  decimal and followed by a newline. The one version covers everything
-  under the data directory: its layout, the three schemas and the
-  encodings of what their columns hold.
+- `format` holds the version of the data directory's format, 1, as
+  ASCII decimal digits with no sign and no leading zero, followed by one
+  newline. Content of any other shape holds no version. The one version
+  covers everything under the data directory: its layout, the three
+  schemas and the encodings of what their columns hold.
 - Each kind of database carries an `application_id`, and the format's
   version as its `user_version`. A file with another kind's id, or
   another version, is refused, so a log is never opened as an index.
-- The starter writes `format` when the data directory is missing or
-  empty, whole and synced with the data directory, before it makes the
-  trees. So a data directory that holds a tree holds `format`.
-- Before it starts any process, the starter refuses a data directory
-  whose `format` holds another version or no version, and one that holds
-  something but no `format`, with one report naming what it found and
-  the version it reads ([operations.md](../operations.md)). In restore
-  mode it refuses, in their place, a data directory that holds anything
-  ([backup.md](backup.md#restore)).
+- At every start, in either mode, before it makes anything under the
+  data directory or starts any process, the starter refuses a data
+  directory whose `format` holds another version or no version, and one
+  that has no `format` and holds anything but `.format`. One report names
+  what it found and the format's version this build reads
+  ([operations.md](../operations.md)). For restore mode's rule that the
+  data directory be missing or empty
+  ([backup.md](backup.md#restore)), a `format` that holds this build's
+  version and a `.format` count as nothing.
+- `.format` is where the starter stages `format`: when the data
+  directory has no `format`, the starter writes this build's version and
+  its newline into `.format`, replacing whatever it holds, syncs the
+  file, and renames it to `format`. It is there only while a start writes
+  `format`, or after one was cut short.
+- At every start that passes these checks, whether it wrote `format` or
+  found it, the starter then syncs the data directory, and only after
+  that makes the trees. So a data directory that holds a tree holds
+  `format`.
 
 ## One writer per tree
 
