@@ -16,6 +16,22 @@ pub(crate) const LOG_FILE: &str = "log.db";
 pub(crate) const INDEX_FILE: &str = "index.db";
 pub(crate) const CONTROL_FILE: &str = "control.db";
 
+/// The version of the data directory's format: its layout, the schemas and
+/// the encodings of what their columns hold. Each database carries it as its
+/// `user_version`, and the data directory in its file `format`.
+pub const FORMAT: u32 = 1;
+
+/// Returns the file under `data` that holds the version of its format.
+pub fn format_path(data: &Path) -> PathBuf {
+    data.join("format")
+}
+
+/// Returns where the starter stages `format` under `data` before renaming
+/// it into place at [`format_path`].
+pub fn staged_format_path(data: &Path) -> PathBuf {
+    data.join(".format")
+}
+
 /// Returns the tree holding every topic's log.
 pub(crate) fn logs(data: &Path) -> PathBuf {
     data.join("logs")

@@ -113,7 +113,6 @@ const PAST_EVERY_CHAIN: [u8; 33] = [0xff; 33];
 const SCHEMA: Schema = Schema::new(
     "index",
     *b"tpix",
-    1,
     concat!(
         "
 CREATE TABLE header (

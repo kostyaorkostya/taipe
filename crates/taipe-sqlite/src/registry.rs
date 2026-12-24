@@ -26,7 +26,6 @@ use crate::wal::retry_recovery;
 const SCHEMA: Schema = Schema::new(
     "control",
     *b"tpct",
-    1,
     "
 CREATE TABLE topics (
     id BLOB PRIMARY KEY CHECK (length(id) = 16),

@@ -6,31 +6,26 @@ use taipe_core::log::TopicId;
 
 use crate::checkpoint::{CheckpointMode, checkpoint};
 use crate::error::{Error, Result};
+use crate::layout::FORMAT;
 use crate::wal;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// A database's tables, created at `version` and recognised by it through
-/// `user_version`. `application_id` tells the kinds of database apart, so
-/// a log is never opened as an index or the other way round.
+/// A database's tables, created at the data directory's [`FORMAT`] and
+/// recognised by it through `user_version`. `application_id` tells the kinds
+/// of database apart, so a log is never opened as an index or the other way
+/// round.
 pub struct Schema {
     kind: &'static str,
     application_id: i32,
-    version: u32,
     sql: &'static str,
 }
 
 impl Schema {
-    pub const fn new(
-        kind: &'static str,
-        application_id: [u8; 4],
-        version: u32,
-        sql: &'static str,
-    ) -> Self {
+    pub const fn new(kind: &'static str, application_id: [u8; 4], sql: &'static str) -> Self {
         Self {
             kind,
             application_id: i32::from_be_bytes(application_id),
-            version,
             sql,
         }
     }
@@ -109,7 +104,7 @@ impl Schema {
         conn.execute_batch(self.sql)?;
         init(conn)?;
         conn.pragma_update(None, "application_id", self.application_id)?;
-        conn.pragma_update(None, "user_version", self.version)?;
+        conn.pragma_update(None, "user_version", FORMAT)?;
         Ok(())
     }
 
@@ -123,10 +118,10 @@ impl Schema {
             });
         }
         let found = user_version(conn)?;
-        if found != self.version {
+        if found != FORMAT {
             return Err(Error::Version {
                 found,
-                expected: self.version,
+                expected: FORMAT,
             });
         }
         Ok(())
@@ -180,7 +175,6 @@ fn user_version(conn: &Connection) -> Result<u32> {
 pub const LOG: Schema = Schema::new(
     "log",
     *b"tplg",
-    1,
     "
 CREATE TABLE harnesses (
     id INTEGER PRIMARY KEY,
