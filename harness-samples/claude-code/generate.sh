@@ -48,7 +48,7 @@ run() {
 		HTTP_PROXY=http://127.0.0.1:9 \
 		NO_PROXY=127.0.0.1 \
 		timeout 120 "$harness" --safe-mode --model claude-opus-5-5 \
-		--allowedTools Bash,Read,Agent "$@") >/dev/null
+		--allowedTools Bash,Read,Agent "$@" </dev/null) >/dev/null
 }
 
 run --session-id "$plain" -p "TAIPE_PLAIN say something"
