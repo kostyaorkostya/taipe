@@ -581,3 +581,17 @@ fn the_flags_topic_goes_over_the_configurations_and_the_configurations_over_none
     let neither = searched_with(None, &["search", "refused"]);
     assert!(neither.contains("none"), "{neither}");
 }
+
+#[test]
+fn version_prints_the_line_of_the_version_file() {
+    let mut command = Command::new(BIN);
+    command.env_clear();
+    if let Some(profile) = env::var_os(PROFILE_VAR) {
+        command.env(PROFILE_VAR, profile);
+    }
+    let run = command.arg("--version").output().unwrap();
+    assert!(run.status.success(), "{}", run.status);
+    let file = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../VERSION"));
+    assert_eq!(String::from_utf8(run.stdout).unwrap(), file.unwrap());
+    assert_eq!(String::from_utf8_lossy(&run.stderr), "");
+}

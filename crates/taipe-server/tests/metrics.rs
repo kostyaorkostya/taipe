@@ -128,7 +128,10 @@ fn a_scrape_returns_the_starters_metrics_and_the_build() {
     assert!(
         has(
             &body,
-            &format!("taipe_build_info{{sha256=\"{digest}\",label=\"r1 \\\"rc\\\"\\\\x\"}} 1")
+            &format!(
+                "taipe_build_info{{sha256=\"{digest}\",version=\"{}\",label=\"r1 \\\"rc\\\"\\\\x\"}} 1",
+                taipe_core::VERSION
+            )
         ),
         "{body}"
     );

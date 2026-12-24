@@ -10,6 +10,7 @@ use compio::runtime::fd::PollFd;
 use futures_util::future::{Either, select};
 use rustix::process::Signal;
 use taipe_client::{Credential, CredentialError, Reach, TomlError};
+use taipe_core::VERSION;
 use taipe_core::clock::SystemClock;
 use taipe_log::{LogError, Sink, report_failure};
 use taipe_sys::{Sandbox, SandboxError, SignalFd, Syscalls, Tree};
@@ -136,6 +137,7 @@ impl Service {
             toml::from_str(&text).map_err(|error| RunError::Parse(TomlError::new(error, &text)))?;
         config.validate()?;
         let sink = config.log.init(Self::ROLE)?;
+        info!(version = VERSION, "build");
         let credentials = env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
         let credential = config
             .credential

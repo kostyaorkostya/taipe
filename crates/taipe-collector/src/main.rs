@@ -7,6 +7,7 @@ use std::process::ExitCode;
 use argh::FromArgs;
 use taipe_client::Keygen;
 use taipe_collector::Exit;
+use taipe_core::VERSION;
 use taipe_wire::OsRandom;
 
 #[global_allocator]
@@ -35,6 +36,10 @@ impl Args {
             return Err(Exit::Refused.into());
         };
         let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+        if rest == ["--version"] {
+            println!("{VERSION}");
+            return Err(ExitCode::SUCCESS);
+        }
         Self::from_args(&[name], &rest).map_err(|early| {
             if early.status.is_ok() {
                 println!("{}", early.output);

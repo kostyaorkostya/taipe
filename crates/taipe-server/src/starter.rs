@@ -13,6 +13,7 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
 use std::time::Duration;
+use taipe_core::VERSION;
 use taipe_core::clock::Instant;
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -468,11 +469,16 @@ impl Starter {
         }
     }
 
-    /// Reports the SHA-256 of the server's `executable` and the operator's
-    /// `label` as `build`, and returns the SHA-256.
+    /// Reports the SHA-256 of the server's `executable`, the build's version
+    /// and the operator's `label` as `build`, and returns the SHA-256.
     fn report_build(executable: File, label: &str) -> Result<[u8; 32], StartError> {
         let sha256 = Self::digest(executable).map_err(StartError::Executable)?;
-        info!(sha256 = hex::encode(sha256), label, "build");
+        info!(
+            sha256 = hex::encode(sha256),
+            version = VERSION,
+            label,
+            "build"
+        );
         Ok(sha256)
     }
 

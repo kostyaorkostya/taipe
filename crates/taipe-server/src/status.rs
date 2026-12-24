@@ -725,6 +725,7 @@ mod tests {
         Asked::Metrics.response(|out| {
             BuildInfo {
                 sha256: [0xab; 32],
+                version: "v1",
                 label,
             }
             .render(out);
@@ -774,6 +775,7 @@ mod tests {
         let answer = Asked::Metrics.response(|out| {
             BuildInfo {
                 sha256: [0xff; 32],
+                version: taipe_core::VERSION,
                 label: &"\"".repeat(4096),
             }
             .render(out);

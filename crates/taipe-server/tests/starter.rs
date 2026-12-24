@@ -2332,13 +2332,14 @@ fn the_starters_page_shows_each_start_and_exit_of_a_process() {
 }
 
 #[test]
-fn the_starter_reports_its_executables_digest_and_the_build_label() {
+fn the_starter_reports_its_executables_digest_the_version_and_the_build_label() {
     let dir = TempDir::new().unwrap();
     std::fs::create_dir(dir.path().join("data")).unwrap();
     let server = Server::start(dir.path(), "[starter]\nbuild_label = \"r1 \\\"rc\\\"\"\n");
     let build = server.reported("build", 1);
     let expected = Sha256::digest(std::fs::read(support::BIN).unwrap());
     assert_eq!(build[0]["fields"]["sha256"], hex::encode(expected));
+    assert_eq!(build[0]["fields"]["version"], taipe_core::VERSION);
     assert_eq!(build[0]["fields"]["label"], "r1 \"rc\"");
     assert_eq!(build[0]["role"], "starter");
 }

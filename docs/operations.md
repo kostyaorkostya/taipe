@@ -15,6 +15,11 @@ running the processes. The server also runs under another supervisor or
 by hand; where this guide names a systemd directive, it says what the
 directive provides.
 
+`taipe`, `taipe-server` and `taipe-collector`, given `--version` as
+their only argument, print the build's version, the line of the
+repository's file `VERSION`, and exit with status 0. A build of the
+repository says `unreleased`.
+
 How the processes work together is in
 [spec/processes.md](spec/processes.md). The Raspberry Pi kernels lack
 several features named here; [raspberry-pi.md](raspberry-pi.md) lists them
@@ -515,7 +520,8 @@ text or a query's terms. Keeping reports off the disk is the journal's
 configuration (`Storage=volatile`, or a `LogNamespace=` of its own).
 
 The starter reports `build` as it starts, with the SHA-256 of the
-server's executable and `starter.build_label`.
+server's executable, the build's version (`version`) and
+`starter.build_label`.
 
 Events an operator acts on:
 
@@ -638,9 +644,9 @@ records in its metrics page
   [spec/processes.md](spec/processes.md#scrapes) states every answer, and
   the bounds on a request, on the connections served at once and on how
   long one lasts.
-- `taipe_build_info{sha256="…",label="…"} 1` names the build: the SHA-256
-  of the server's executable, which the starter also reports in `build`,
-  and `starter.build_label`.
+- `taipe_build_info{sha256="…",version="…",label="…"} 1` names the
+  build: the SHA-256 of the server's executable, which the starter also
+  reports in `build`, the build's version and `starter.build_label`.
 - Every series of the starter and of each process the server runs is
   there from the start, at zero; a process the server does not run has
   no series but those the starter's page holds about it. Counters and
@@ -979,6 +985,8 @@ fields are refused.
   for any other reason but its being gone, it warns `cannot open`, naming
   the stream. When discovery cannot look at a file, for any reason but its
   being gone, it warns `cannot open`, naming the root and the path.
+- It reports `build` as it starts, with the build's version
+  (`version`).
 - It narrows itself as the server's processes do and reports `sandboxed`
   with how fully the kernel enforces Landlock.
 - With a Unix socket, it narrows itself to what is at the path as it

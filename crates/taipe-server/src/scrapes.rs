@@ -264,6 +264,7 @@ mod tests {
                     pages: vec![("starter", &starter as &dyn MetricsRead); copies],
                     build: BuildInfo {
                         sha256: [0xab; 32],
+                        version: "v1",
                         label: "r1",
                     },
                 };
@@ -393,12 +394,12 @@ mod tests {
         let lines: Vec<&str> = body.lines().collect();
         assert_eq!(
             lines[0],
-            "# HELP taipe_build_info Which build of the server runs: the SHA-256 of its executable and the label its configuration gives it."
+            "# HELP taipe_build_info Which build of the server runs: the SHA-256 of its executable, its version and the label its configuration gives it."
         );
         assert_eq!(
             lines[2],
             format!(
-                "taipe_build_info{{sha256=\"{}\",label=\"r1\"}} 1",
+                "taipe_build_info{{sha256=\"{}\",version=\"v1\",label=\"r1\"}} 1",
                 "ab".repeat(32)
             )
         );
@@ -579,6 +580,7 @@ mod tests {
                 pages: vec![("starter", &starter as &dyn MetricsRead)],
                 build: BuildInfo {
                     sha256: [0xab; 32],
+                    version: "v1",
                     label: "r1",
                 },
             };
@@ -611,6 +613,7 @@ mod tests {
                 pages: vec![("starter", &starter as &dyn MetricsRead)],
                 build: BuildInfo {
                     sha256: [0xab; 32],
+                    version: "v1",
                     label: "r1",
                 },
             };

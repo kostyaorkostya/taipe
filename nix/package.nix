@@ -13,6 +13,7 @@ rustPlatform.buildRustPackage {
       ../.cargo
       ../Cargo.lock
       ../Cargo.toml
+      ../VERSION
       ../crates
       ../proto
     ];

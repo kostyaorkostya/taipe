@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 use argh::{EarlyExit, FromArgs};
 use taipe_client::Keygen;
+use taipe_core::VERSION;
 use taipe_core::index::{HandlePrefix, Kind, PrefixError, RefPrefix, Timestamp};
 use taipe_core::log::TopicId;
 use taipe_core::search::{
@@ -704,8 +705,15 @@ impl Show {
 ///
 /// # Errors
 ///
-/// Returns what argh would: help to print, or an error.
+/// Returns what argh would: help to print, or an error; or, for
+/// `--version` alone, the build's version to print.
 pub fn parse(program: &str, args: &[&str]) -> Result<Args, EarlyExit> {
+    if args == ["--version"] {
+        return Err(EarlyExit {
+            output: format!("{VERSION}\n"),
+            status: Ok(()),
+        });
+    }
     Args::from_args(&[program], args).map_err(|exit| {
         let mut rest = args;
         let mut topic_given = false;

@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use argh::FromArgs;
+use taipe_core::VERSION;
 use taipe_core::clock::SystemClock;
 use taipe_roles::Mode;
 use taipe_server::{AdminArgs, PrintArgs, Process, StatusArgs, child, starter};
@@ -62,6 +63,10 @@ struct ProcessArgs {
 }
 
 fn main() -> ExitCode {
+    if std::env::args_os().skip(1).eq(["--version"]) {
+        println!("{VERSION}");
+        return ExitCode::SUCCESS;
+    }
     let args: Args = argh::from_env();
     match args.command {
         Command::Run(run) => {

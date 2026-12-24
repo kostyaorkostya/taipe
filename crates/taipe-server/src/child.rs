@@ -18,9 +18,9 @@ use futures_channel::oneshot;
 use hex::FromHex;
 use rustix::fs::{SealFlags, fcntl_get_seals};
 use rustix::process::{Signal, getppid, set_parent_process_death_signal};
-use taipe_core::Beat;
 use taipe_core::clock::SystemClock;
 use taipe_core::log::StorageError;
+use taipe_core::{Beat, VERSION};
 use taipe_ipc::{CANCEL_SLOTS, Cancels, IncarnationId, PollClient, Stream};
 use taipe_log::report_failure;
 use taipe_metrics::table::TABLE;
@@ -349,6 +349,7 @@ impl Child {
             pages,
             build: BuildInfo {
                 sha256,
+                version: VERSION,
                 label: &self.config.starter.build_label,
             },
         };

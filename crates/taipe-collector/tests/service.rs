@@ -508,3 +508,34 @@ fn a_server_of_neither_form_is_refused_as_a_configuration() {
     reports.read_to_string(&mut text).unwrap();
     assert!(text.contains("`server` is neither"), "{text}");
 }
+
+#[test]
+fn version_prints_the_line_of_the_version_file() {
+    let run = Command::new(BIN).arg("--version").output().unwrap();
+    assert!(run.status.success(), "{}", run.status);
+    let file = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../VERSION"));
+    assert_eq!(String::from_utf8(run.stdout).unwrap(), file.unwrap());
+    assert_eq!(String::from_utf8_lossy(&run.stderr), "");
+}
+
+#[test]
+fn the_collector_reports_its_version_once_as_it_starts() {
+    let dir = TempDir::new().unwrap();
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = configure(dir.path(), &silent.local_addr().unwrap().to_string());
+    let (mut child, reports) = start_reporting(&config);
+    let started: Vec<String> = reports
+        .lines()
+        .map_while(Result::ok)
+        .take_while(|line| !line.contains("resolved the server"))
+        .collect();
+    let _ = child.kill();
+    let _ = child.wait();
+    let builds: Vec<&String> = started
+        .iter()
+        .filter(|line| line.contains(r#""message":"build""#))
+        .collect();
+    assert_eq!(builds.len(), 1, "{started:?}");
+    let version = format!(r#""version":"{}""#, taipe_core::VERSION);
+    assert!(builds[0].contains(&version), "{}", builds[0]);
+}
