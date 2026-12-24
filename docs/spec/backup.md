@@ -370,8 +370,8 @@ mode ([operations.md](../operations.md),
   can ask again. It must ask again while the restore's admin connection
   is still open: the restore ends with that connection
   ([ADR 0031](../decisions/0031-backups-are-logical-and-restored-through-the-writers.md)).
-- A restore that fails or is cut short leaves the data directory to be
-  emptied and the restore run again from the start.
+- A restore that fails or is cut short once begun leaves the data
+  directory to be emptied and the restore run again from the start.
 - A restore records nothing in the audit log.
 - Restored entries keep the redaction they were stored with and are not
   redacted again
