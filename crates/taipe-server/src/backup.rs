@@ -785,8 +785,7 @@ mod tests {
         thread::spawn(move || {
             let mut logs = MemoryLogs::default();
             let config = Config {
-                rules: Some(Vec::new()),
-                rules_file: None,
+                rules: Vec::new(),
                 sync: Duration::from_secs(1),
                 backup_share: BackupShare::default(),
             };

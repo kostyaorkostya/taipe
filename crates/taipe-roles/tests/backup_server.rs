@@ -1139,8 +1139,7 @@ impl RestoreMarker for Marker {
 
 fn worker_config() -> Config {
     Config {
-        rules: Some(Vec::new()),
-        rules_file: None,
+        rules: Vec::new(),
         sync: Duration::from_secs(1),
         backup_share: BackupShare::default(),
     }

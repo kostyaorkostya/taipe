@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::time::Duration;
 use taipe_core::clock::Instant;
 
@@ -29,27 +28,14 @@ use super::{
 use crate::Unchecked;
 use crate::heartbeat::{Beating, ProcessHeartbeat};
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug)]
 pub struct Config {
     /// Redacts every line before it is stored.
-    pub rules: Option<Vec<Rule>>,
-    /// Names a file of rules to redact with before `rules`. The worker reads
-    /// no file: the server puts the file's rules first in `rules`.
-    pub rules_file: Option<PathBuf>,
+    pub rules: Vec<Rule>,
     /// Time between checks of the topic registry for topics created or
-    /// deleted, such as `1s`.
-    #[serde(
-        default = "default_sync",
-        with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required"
-    )]
+    /// deleted.
     pub sync: Duration,
-    #[serde(default)]
     pub backup_share: BackupShare,
-}
-
-fn default_sync() -> Duration {
-    Duration::from_secs(1)
 }
 
 /// The backup server's part of the worker's time while both its channel
@@ -226,7 +212,7 @@ impl<'a> Worker<'a> {
                 restoring: false,
                 stops: Stops::Unchecked,
             },
-            rules: RedactionRules::new(config.rules.into_iter().flatten())?,
+            rules: RedactionRules::new(config.rules)?,
             failed_trainings: HashMap::new(),
             every: config.sync,
             backup_share: config.backup_share,

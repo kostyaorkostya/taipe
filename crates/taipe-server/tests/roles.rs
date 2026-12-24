@@ -99,8 +99,7 @@ fn lines_indexer() -> Indexer {
 
 fn ingest_config() -> taipe_roles::ingest::Config {
     taipe_roles::ingest::Config {
-        rules: Some(vec![Rule::new("test-token", "TOKEN[A-Z]{8,32}")]),
-        rules_file: None,
+        rules: vec![Rule::new("test-token", "TOKEN[A-Z]{8,32}")],
         sync: Duration::from_millis(10),
         backup_share: taipe_roles::ingest::BackupShare::default(),
     }
@@ -1169,6 +1168,8 @@ fn a_config_file_needs_only_the_data_the_key_and_the_rules() {
     assert_eq!(config.query.worker.lanes.get(), 2);
     assert_eq!(config.query.front.max_in_flight.get(), 2);
     assert_eq!(config.checkpoints.every, Duration::from_secs(1));
+    assert_eq!(config.ingest.worker.sync, Duration::from_secs(1));
+    assert_eq!(config.ingest.worker.backup_share, BackupShare::default());
     let indexer = config.into_indexer();
     assert_eq!(indexer.data, PathBuf::from("/var/lib/taipe"));
     assert_eq!(indexer.indexer.poll, Duration::from_millis(250));
@@ -1216,7 +1217,7 @@ fn a_rules_file_alone_gives_the_ingest_worker_its_rules() {
     let text = config.read_rules_file(&path).unwrap();
     assert_eq!(text.as_deref(), Some(FILE_RULE));
     let worker = config.into_ingest_worker(vec![file_rule()]);
-    assert_eq!(worker.ingest.rules, Some(vec![file_rule()]));
+    assert_eq!(worker.ingest.rules, [file_rule()]);
 }
 
 #[test]
@@ -1232,7 +1233,7 @@ fn the_rules_file_s_rules_come_before_the_configuration_s() {
     let worker = config.into_ingest_worker(vec![file_rule()]);
     assert_eq!(
         worker.ingest.rules,
-        Some(vec![file_rule(), Rule::new("own-token", "OWN[A-Z]{8,32}")])
+        [file_rule(), Rule::new("own-token", "OWN[A-Z]{8,32}")]
     );
 }
 
@@ -1365,7 +1366,7 @@ freshness = "30s"
     assert_eq!(config.query.front.search_budget, Duration::from_secs(7));
 
     let worker = server_config(&text).unwrap().into_ingest_worker(Vec::new());
-    assert_eq!(worker.ingest.rules.map(|rules| rules.len()), Some(1));
+    assert_eq!(worker.ingest.rules.len(), 1);
     assert_eq!(worker.checkpoints.every, Duration::from_millis(250));
     let ingest_acl = server_config(&text).unwrap().into_ingest_acl();
     assert_eq!(ingest_acl.acl.capabilities, [Capability::Write]);

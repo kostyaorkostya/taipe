@@ -207,7 +207,7 @@ impl Listen {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IngestSection {
-    pub worker: ingest::Config,
+    pub worker: IngestWorkerSection,
     #[serde(default)]
     pub front: ingest::front::Config,
     #[serde(default)]
@@ -220,6 +220,32 @@ pub struct IngestSection {
         with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required"
     )]
     pub connection_ttl: Duration,
+}
+
+/// The ingest worker's section, of which the server makes its
+/// [`ingest::Config`].
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IngestWorkerSection {
+    /// Redaction rules, after those of `rules_file`.
+    pub rules: Option<Vec<Rule>>,
+    /// A file of redaction rules, which the starter reads.
+    pub rules_file: Option<PathBuf>,
+    /// Time between checks of the topic registry for topics created or
+    /// deleted, such as `1s`.
+    #[serde(
+        default = "IngestWorkerSection::default_sync",
+        with = "jiff::fmt::serde::unsigned_duration::friendly::compact::required"
+    )]
+    pub sync: Duration,
+    #[serde(default)]
+    pub backup_share: ingest::BackupShare,
+}
+
+impl IngestWorkerSection {
+    fn default_sync() -> Duration {
+        Duration::from_secs(1)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -532,8 +558,9 @@ impl ServerConfig {
             data: self.data,
             checkpoints: self.checkpoints,
             ingest: ingest::Config {
-                rules: Some(rules),
-                ..self.ingest.worker
+                rules,
+                sync: self.ingest.worker.sync,
+                backup_share: self.ingest.worker.backup_share,
             },
             line_ceiling: self.ingest.front.line_ceiling.get(),
         }
