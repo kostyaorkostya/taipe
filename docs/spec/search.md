@@ -409,8 +409,10 @@ query; the server never parses query syntax, and no LLM runs on it. The
 hits are the answer, and the calling agent does the synthesis
 ([ADR 0011](../decisions/0011-stateless-query-service-with-checked-references.md)).
 Its commands, options and defaults are its `--help`
-(`crates/taipe/src/args.rs`). The rest of this section leaves out its
-`keygen`, which makes a credential on the client host
+(`crates/taipe/src/args.rs`), and `--version`, which as its only
+argument prints the build's version ([operations.md](../operations.md)).
+The rest of this section leaves out its `keygen`, which makes a
+credential on the client host
 ([operations.md](../operations.md#a-clients-credential)), and its
 `skill`, which prints a skill for the agent
 ([operations.md](../operations.md#running-the-query-cli)). All its other
