@@ -33,10 +33,7 @@ fn main() -> ExitCode {
     let rest: Vec<&str> = words.iter().skip(1).map(String::as_str).collect();
     let parsed = match args::parse(program, &rest) {
         Ok(parsed) => parsed,
-        Err(exit) if exit.status.is_ok() => {
-            let _ = io::stdout().write_all(exit.output.as_bytes());
-            return ExitCode::SUCCESS;
-        }
+        Err(exit) if exit.status.is_ok() => return printed(&exit.output),
         Err(exit) => {
             let _ = io::stderr().write_all(exit.output.as_bytes());
             return ExitCode::from(2);
@@ -113,6 +110,17 @@ fn main() -> ExitCode {
                 clock,
             };
             execute(request, &invocation, &mut dial, out, err)
+        }
+    }
+}
+
+/// Writes `text` to standard output, failing when it cannot.
+fn printed(text: &str) -> ExitCode {
+    match io::stdout().write_all(text.as_bytes()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("cannot write to standard output: {error}");
+            ExitCode::FAILURE
         }
     }
 }

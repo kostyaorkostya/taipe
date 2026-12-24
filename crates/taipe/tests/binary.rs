@@ -595,3 +595,23 @@ fn version_prints_the_line_of_the_version_file() {
     assert_eq!(String::from_utf8(run.stdout).unwrap(), file.unwrap());
     assert_eq!(String::from_utf8_lossy(&run.stderr), "");
 }
+
+#[test]
+fn a_version_it_cannot_write_fails_saying_so() {
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let mut command = Command::new(BIN);
+    command.env_clear();
+    if let Some(profile) = env::var_os(PROFILE_VAR) {
+        command.env(PROFILE_VAR, profile);
+    }
+    let run = command.arg("--version").stdout(full).output().unwrap();
+    assert_eq!(run.status.code(), Some(1), "{}", run.status);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        stderr.starts_with("cannot write to standard output: "),
+        "{stderr}"
+    );
+}

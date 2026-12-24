@@ -519,6 +519,25 @@ fn version_prints_the_line_of_the_version_file() {
 }
 
 #[test]
+fn a_version_it_cannot_write_fails_saying_so() {
+    let full = fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let run = Command::new(BIN)
+        .arg("--version")
+        .stdout(full)
+        .output()
+        .unwrap();
+    assert_exit(run.status, Exit::Failed);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        stderr.starts_with("cannot write to standard output: "),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn the_collector_reports_its_version_once_as_it_starts() {
     let dir = TempDir::new().unwrap();
     let silent = TcpListener::bind("127.0.0.1:0").unwrap();

@@ -1,3 +1,4 @@
+use std::io::{self, Write as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -64,8 +65,13 @@ struct ProcessArgs {
 
 fn main() -> ExitCode {
     if std::env::args_os().skip(1).eq(["--version"]) {
-        println!("{VERSION}");
-        return ExitCode::SUCCESS;
+        return match writeln!(io::stdout(), "{VERSION}") {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("taipe-server: cannot write to standard output: {error}");
+                ExitCode::FAILURE
+            }
+        };
     }
     let args: Args = argh::from_env();
     match args.command {

@@ -1,6 +1,6 @@
 use std::env;
 use std::ffi::OsString;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -37,8 +37,13 @@ impl Args {
         };
         let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
         if rest == ["--version"] {
-            println!("{VERSION}");
-            return Err(ExitCode::SUCCESS);
+            return Err(match writeln!(io::stdout(), "{VERSION}") {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("cannot write to standard output: {error}");
+                    Exit::Failed.into()
+                }
+            });
         }
         Self::from_args(&[name], &rest).map_err(|early| {
             if early.status.is_ok() {
