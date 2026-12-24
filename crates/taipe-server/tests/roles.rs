@@ -1191,6 +1191,21 @@ fn a_config_file_with_neither_rules_nor_a_rules_file_is_refused() {
     assert!(matches!(error, ConfigError::NoRules), "{error}");
 }
 
+#[test]
+fn a_rule_of_the_configuration_that_is_refused_refuses_it_naming_the_key() {
+    let short = "rules = [{ id = \"short\", regex = \"OWNab\" }]\n";
+    let config = server_config(&LEAST.replace("rules = []\n", short)).unwrap();
+    let error = config.validate().unwrap_err();
+    assert!(
+        matches!(&error, ConfigError::Rule(RuleError::TooShort { id }) if id == "short"),
+        "{error}"
+    );
+    assert!(
+        error.to_string().starts_with("ingest.worker.rules: "),
+        "{error}"
+    );
+}
+
 /// Writes `file` to `rules.toml` in `dir`, and returns a configuration
 /// naming it as `ingest.worker.rules_file`, with `rules` besides, and the
 /// path of a configuration file in `dir`.
