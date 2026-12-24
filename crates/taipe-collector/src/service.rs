@@ -14,7 +14,7 @@ use taipe_core::VERSION;
 use taipe_core::clock::SystemClock;
 use taipe_log::{LogError, Sink, report_failure};
 use taipe_sys::{Sandbox, SandboxError, SignalFd, Syscalls, Tree};
-use taipe_wire::OsRandom;
+use taipe_wire::{OsRandom, Random};
 use tracing::{info, warn};
 use zeroize::Zeroizing;
 
@@ -209,17 +209,18 @@ impl Service {
                 self.config.rescan,
                 Box::new(SystemClock),
             )?;
+            let random: Arc<dyn Random + Send + Sync> = Arc::new(OsRandom);
             let connecting = pin!(Server::connect(
                 self.reach,
                 self.credential,
-                Arc::new(OsRandom),
+                Arc::clone(&random),
                 Box::new(SystemClock),
             ));
             let mut server = match select(connecting, stop.as_mut()).await {
                 Either::Left((server, _)) => server?,
                 Either::Right(((), _)) => return Ok(()),
             };
-            Ingestion::new(&mut server, &SystemClock)
+            Ingestion::new(&mut server, &SystemClock, &*random)
                 .run(Box::new(roots), stop)
                 .await?;
             Ok(())

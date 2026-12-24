@@ -80,7 +80,11 @@ async fn collect(server: &Server, credential: Credential, tree: &Path, long: Dur
         Box::new(taipe_core::clock::SystemClock),
     )
     .unwrap();
-    let mut ingestion = Ingestion::new(&mut upload, &taipe_core::clock::SystemClock);
+    let mut ingestion = Ingestion::new(
+        &mut upload,
+        &taipe_core::clock::SystemClock,
+        &taipe_wire::OsRandom,
+    );
     ingestion
         .run(Box::new(roots), Box::pin(compio::time::sleep(long)))
         .await

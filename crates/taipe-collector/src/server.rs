@@ -1787,7 +1787,7 @@ mod tests {
         }));
         let ran = timeout(
             Duration::from_secs(10),
-            Ingestion::new(&mut server, &clock).run(Box::new(changes), stop),
+            Ingestion::new(&mut server, &clock, &OsRandom).run(Box::new(changes), stop),
         )
         .await;
         assert!(matches!(ran, Ok(Ok(()))), "{ran:?}");
@@ -2143,7 +2143,7 @@ mod tests {
 
     /// Runs ingestion of what `changes` holds over `server` for `period`.
     async fn run_for(server: &mut Server, changes: Changes, period: Duration) {
-        Ingestion::new(server, &SystemClock)
+        Ingestion::new(server, &SystemClock, &OsRandom)
             .run(Box::new(changes), Box::pin(compio::time::sleep(period)))
             .await
             .unwrap();

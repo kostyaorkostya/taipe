@@ -234,7 +234,7 @@ impl Plan {
                 .reconnect()
                 .await
                 .expect("the in-memory destination reconnects");
-            let mut ingestion = Ingestion::new(&mut destination, &Fixed);
+            let mut ingestion = Ingestion::new(&mut destination, &Fixed, &taipe_wire::OsRandom);
             world.borrow_mut().start(Rc::clone(&ingestion.offers));
             let driver = Rc::clone(&world);
             let stop: Waiting<'static, ()> =
