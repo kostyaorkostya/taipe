@@ -7,8 +7,10 @@ use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use taipe_core::log;
+use taipe_wire::{Random, RandomError};
 use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Metadata, span};
 
@@ -136,6 +138,28 @@ impl Open for OneAtATime {
             }
             None => self.root.open(relative),
         }
+    }
+}
+
+/// Fills every draw with the bytes of a `u128`, little-endian, over and
+/// over.
+pub struct FixedRandom(u128);
+
+impl FixedRandom {
+    pub fn of(draw: Duration) -> Arc<Self> {
+        Arc::new(Self(draw.as_nanos()))
+    }
+}
+
+impl Random for FixedRandom {
+    fn fill(&self, bytes: &mut [u8]) -> Result<(), RandomError> {
+        for (byte, from) in bytes
+            .iter_mut()
+            .zip(self.0.to_le_bytes().into_iter().cycle())
+        {
+            *byte = from;
+        }
+        Ok(())
     }
 }
 

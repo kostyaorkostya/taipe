@@ -444,10 +444,7 @@ impl<'a> Ingestion<'a> {
                     Backoff::new(Self::CORRUPT_JITTER, Self::CORRUPT_JITTER).next(self.random);
                 let until = self.clock.now() + Self::CORRUPT_WAIT + wait;
                 *state = State::Corrupt { until };
-                self.corrupt_until = Some(
-                    self.corrupt_until
-                        .map_or(until, |earliest| earliest.min(until)),
-                );
+                Self::wake_by(&mut self.corrupt_until, until);
                 Ok(())
             }
             (Answer::Head(head), _) => stream.resolve(head, self.limits.line),
@@ -585,10 +582,7 @@ impl<'a> Ingestion<'a> {
         for (path, stream) in &mut self.streams {
             if let State::Corrupt { until } = stream.state {
                 if now < until {
-                    self.corrupt_until = Some(
-                        self.corrupt_until
-                            .map_or(until, |earliest| earliest.min(until)),
-                    );
+                    Self::wake_by(&mut self.corrupt_until, until);
                 } else {
                     stream.state = State::Unknown;
                     stream.nul = Nul::default();
@@ -599,6 +593,11 @@ impl<'a> Ingestion<'a> {
         for path in due {
             self.enqueue(path);
         }
+    }
+
+    /// Moves `wake` to `until`, unless it is already earlier.
+    fn wake_by(wake: &mut Option<Instant>, until: Instant) {
+        *wake = Some(wake.map_or(until, |earliest| earliest.min(until)));
     }
 
     /// Moves the pause's end to `until`, unless it is already later.
@@ -829,17 +828,17 @@ mod oracle;
 mod tests {
     use std::fs;
     use std::path::Path;
+    use std::sync::Arc;
 
     use taipe_core::log::{Kept, LogRead, Lsn, ReadLimit};
     use taipe_wire::ingest::{LINE_COST, MIN_LINE_CEILING};
 
     use super::*;
 
-    use taipe_wire::OsRandom;
-
     use crate::memory::{Fault, MemoryUpload};
-    use crate::testing::{OneAtATime, Opening, Warnings, append, claude_root};
+    use crate::testing::{FixedRandom, OneAtATime, Opening, Warnings, append, claude_root};
     use taipe_core::clock::SystemClock;
+    use taipe_wire::OsRandom;
 
     fn limits() -> Limits {
         Limits::new(1 << 20, 4).unwrap()
@@ -1764,29 +1763,13 @@ mod tests {
         ingestion.answered(answer);
     }
 
-    /// Fills every draw with the bytes of a `u128`, little-endian, over and
-    /// over.
-    struct Fixed(u128);
-
-    impl Random for Fixed {
-        fn fill(&self, bytes: &mut [u8]) -> Result<(), taipe_wire::RandomError> {
-            for (byte, from) in bytes
-                .iter_mut()
-                .zip(self.0.to_le_bytes().into_iter().cycle())
-            {
-                *byte = from;
-            }
-            Ok(())
-        }
-    }
-
     const CORRUPT_DRAW: Duration = Duration::from_mins(3);
 
-    /// The wait a corrupt stream draws from `Fixed` of [`CORRUPT_DRAW`].
-    const CORRUPT_WAIT: Duration = Duration::from_mins(8);
+    /// The wait a corrupt stream draws from [`CORRUPT_DRAW`].
+    const DRAWN_CORRUPT_WAIT: Duration = Duration::from_mins(8);
 
-    fn drawing_corrupt_waits() -> Fixed {
-        Fixed(CORRUPT_DRAW.as_nanos())
+    fn drawing_corrupt_waits() -> Arc<FixedRandom> {
+        FixedRandom::of(CORRUPT_DRAW)
     }
 
     #[compio::test]
@@ -1821,7 +1804,7 @@ mod tests {
             .unwrap()
             .nul
             .tries = Nul::TRIES;
-        clock.advance(CORRUPT_WAIT.saturating_sub(Duration::from_nanos(1)));
+        clock.advance(DRAWN_CORRUPT_WAIT.saturating_sub(Duration::from_nanos(1)));
         ingestion.pump().unwrap();
         assert!(ingestion.in_flight.is_empty());
         assert_eq!(
@@ -1864,13 +1847,13 @@ mod tests {
             ingestion.pump().unwrap();
             answer_next(&mut ingestion).await;
         }
-        clock.advance(CORRUPT_WAIT);
+        clock.advance(DRAWN_CORRUPT_WAIT);
         for _ in 0..2 {
             ingestion.pump().unwrap();
             answer_next(&mut ingestion).await;
         }
         assert_eq!(warnings.said("the server found an append corrupt"), 2);
-        clock.advance(CORRUPT_WAIT.saturating_sub(Duration::from_nanos(1)));
+        clock.advance(DRAWN_CORRUPT_WAIT.saturating_sub(Duration::from_nanos(1)));
         ingestion.pump().unwrap();
         assert!(ingestion.in_flight.is_empty());
         clock.advance(Duration::from_nanos(1));
@@ -1910,7 +1893,7 @@ mod tests {
             ingestion.streams[b"claude/c.jsonl".as_slice()].state,
             State::Corrupt { .. }
         ));
-        clock.advance(CORRUPT_WAIT.saturating_sub(Duration::from_nanos(1)));
+        clock.advance(DRAWN_CORRUPT_WAIT.saturating_sub(Duration::from_nanos(1)));
         fs::write(dir.path().join("s.jsonl"), "1\n2\n").unwrap();
         ingestion.offer(lines(dir.path(), "s.jsonl"));
         ingestion.pump().unwrap();
@@ -1950,7 +1933,7 @@ mod tests {
             }
             clock.advance(then);
         }
-        clock.advance(CORRUPT_WAIT.saturating_sub(apart));
+        clock.advance(DRAWN_CORRUPT_WAIT.saturating_sub(apart));
         ingestion.pump().unwrap();
         assert_eq!(ingestion.in_flight, ["claude/c1.jsonl"]);
         clock.advance(apart);

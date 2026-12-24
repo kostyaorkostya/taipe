@@ -657,6 +657,7 @@ mod tests {
 
     use super::*;
     use crate::service::{Exit, RunError};
+    use crate::testing::FixedRandom;
     use crate::{Changed, Changes, FileKind, Ingestion};
 
     const SERVER: [u8; 32] = [42; 32];
@@ -686,28 +687,6 @@ mod tests {
             busy: None,
             random: Arc::new(OsRandom),
             clock: Box::new(SystemClock),
-        }
-    }
-
-    /// Fills every draw with the bytes of a `u128`, little-endian, over and
-    /// over.
-    struct Fixed(u128);
-
-    impl Fixed {
-        fn of(wait: Duration) -> Arc<Self> {
-            Arc::new(Self(wait.as_nanos()))
-        }
-    }
-
-    impl Random for Fixed {
-        fn fill(&self, bytes: &mut [u8]) -> Result<(), RandomError> {
-            for (byte, from) in bytes
-                .iter_mut()
-                .zip(self.0.to_le_bytes().into_iter().cycle())
-            {
-                *byte = from;
-            }
-            Ok(())
         }
     }
 
@@ -1062,7 +1041,7 @@ mod tests {
     /// times as long.
     fn draw_each(dialer: &mut Dialer, wait: Duration) {
         dialer.backoff = Backoff::new(wait * 4, wait * 4);
-        dialer.random = Fixed::of(wait);
+        dialer.random = FixedRandom::of(wait);
     }
 
     /// Runs `dialing` for `period` against a server on `listener` that
@@ -1121,7 +1100,7 @@ mod tests {
     #[test]
     fn a_named_wait_draws_nothing_from_the_backoff() {
         let mut dialer = dialer(SocketAddr::from(([127, 0, 0, 1], 0)));
-        dialer.random = Fixed::of(Dialer::BACKOFF_FIRST * 2);
+        dialer.random = FixedRandom::of(Dialer::BACKOFF_FIRST * 2);
         dialer.busy = Some(Dialer::BACKOFF_MAX);
         assert_eq!(dialer.wait(), Dialer::BACKOFF_MAX);
         assert_eq!(dialer.wait(), Duration::from_nanos(999_999_999));
@@ -1206,7 +1185,7 @@ mod tests {
     fn a_wait_is_drawn_from_the_dialers_random() {
         let mut dialer = dialer(SocketAddr::from(([127, 0, 0, 1], 0)));
         for drawn in [Duration::ZERO, Duration::from_millis(400)] {
-            dialer.random = Fixed::of(drawn);
+            dialer.random = FixedRandom::of(drawn);
             assert_eq!(dialer.wait(), drawn);
         }
     }
@@ -1310,7 +1289,7 @@ mod tests {
         let error = server.answer().await.err().unwrap();
         assert!(matches!(error, UploadError::Ended(_)), "{error}");
         assert_eq!(server.dialer.busy, None);
-        server.dialer.random = Fixed::of(Dialer::BACKOFF_FIRST);
+        server.dialer.random = FixedRandom::of(Dialer::BACKOFF_FIRST);
         assert_eq!(server.dialer.wait(), Dialer::BACKOFF_FIRST);
         drop(server);
         serving.await.unwrap();
@@ -2547,7 +2526,7 @@ mod tests {
     #[compio::test]
     async fn an_unavailable_wait_is_drawn_from_the_collectors_random() {
         unavailable_with(|server, clock| {
-            server.dialer.random = Fixed::of(Duration::from_millis(300));
+            server.dialer.random = FixedRandom::of(Duration::from_millis(300));
             let start = clock.now();
             assert_eq!(
                 unavailable_at(server, clock, start),
