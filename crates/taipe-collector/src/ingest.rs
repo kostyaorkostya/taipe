@@ -1813,8 +1813,14 @@ mod tests {
         ingestion.pump().unwrap();
         answer_next(&mut ingestion).await;
         assert_eq!(warnings.said("the server found an append corrupt"), 1);
-        fs::write(&path, "x\nb\n").unwrap();
+        fs::write(&path, "x\n").unwrap();
         ingestion.offer(lines(dir.path(), "s.jsonl"));
+        ingestion
+            .streams
+            .get_mut(b"claude/s.jsonl".as_slice())
+            .unwrap()
+            .nul
+            .tries = Nul::TRIES;
         clock.advance(CORRUPT_WAIT.saturating_sub(Duration::from_nanos(1)));
         ingestion.pump().unwrap();
         assert!(ingestion.in_flight.is_empty());
@@ -1823,6 +1829,9 @@ mod tests {
             Some(clock.now() + Duration::from_nanos(1))
         );
         clock.advance(Duration::from_nanos(1));
+        ingestion.pump().unwrap();
+        assert_eq!(ingestion.in_flight.len(), 1);
+        assert_eq!(ingestion.streams[b"claude/s.jsonl".as_slice()].nul.tries, 0);
         ingestion.settle().await.unwrap();
         drop(ingestion);
         assert_eq!(
@@ -1831,7 +1840,7 @@ mod tests {
         );
         assert_eq!(
             stored(&upload),
-            [line(0, 0, "a\n"), line(1, 0, "x\n"), line(1, 1, "b\n")],
+            [line(0, 0, "a\n"), line(1, 0, "x\n")],
             "the file no longer holds the head, so the next generation starts"
         );
     }
@@ -1919,6 +1928,37 @@ mod tests {
     }
 
     #[compio::test]
+    async fn each_corrupt_stream_is_taken_up_at_the_end_of_its_own_wait() {
+        let _reporting = reporting_to(&Warnings::default());
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(dir.path().join("c1.jsonl"), "a\n").unwrap();
+        fs::write(dir.path().join("c2.jsonl"), "b\n").unwrap();
+        let mut upload = MemoryUpload::new(limits());
+        for _ in 0..2 {
+            upload.fault(Fault::Pass);
+            upload.fault(Fault::Corrupt);
+        }
+        let clock = Stepped::new();
+        let random = drawing_corrupt_waits();
+        let mut ingestion = Ingestion::new(&mut upload, &clock, &random);
+        let apart = Duration::from_mins(2);
+        for (relative, then) in [("c1.jsonl", apart), ("c2.jsonl", Duration::ZERO)] {
+            ingestion.offer(lines(dir.path(), relative));
+            for _ in 0..2 {
+                ingestion.pump().unwrap();
+                answer_next(&mut ingestion).await;
+            }
+            clock.advance(then);
+        }
+        clock.advance(CORRUPT_WAIT.saturating_sub(apart));
+        ingestion.pump().unwrap();
+        assert_eq!(ingestion.in_flight, ["claude/c1.jsonl"]);
+        clock.advance(apart);
+        ingestion.pump().unwrap();
+        assert_eq!(ingestion.in_flight, ["claude/c1.jsonl", "claude/c2.jsonl"]);
+    }
+
+    #[compio::test]
     async fn a_restarted_ingest_service_has_a_corrupt_stream_taken_up_at_once() {
         let _reporting = reporting_to(&Warnings::default());
         let dir = tempfile::TempDir::new().unwrap();
@@ -1944,7 +1984,9 @@ mod tests {
         }
         fs::write(dir.path().join("s.jsonl"), "1\n2\n").unwrap();
         ingestion.offer(lines(dir.path(), "s.jsonl"));
-        ingestion.settle().await.unwrap();
+        ingestion.pump().unwrap();
+        let ended = ingestion.upload.answer().await.unwrap_err();
+        ingestion.lost(ended).await.unwrap();
         assert!(
             ingestion.streams.is_empty(),
             "the restart forgot every stream"
