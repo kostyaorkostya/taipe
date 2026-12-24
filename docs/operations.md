@@ -33,7 +33,7 @@ and how to turn each on.
 `taipe-server run --config <file>` starts the server. The file is TOML.
 
 - Unknown fields are refused, so a typo fails at start.
-- The starter checks the whole file, and the file of rules
+- The starter checks the whole file, and the file that
   `ingest.worker.rules_file` names, before it starts any process.
 - A restarted process runs the configuration and the rules the server
   started with, not what the files hold by then. A change to either takes
@@ -58,7 +58,7 @@ and how to turn each on.
 | `checkpoints.every` | Time between checkpoints of every database. | `1s` |
 | `checkpoints.wal_limit` | Bytes past which a database's WAL is truncated. | 64 MiB |
 | `ingest.worker.rules` | Redaction rules, after those of `ingest.worker.rules_file`. Required unless `ingest.worker.rules_file` is given, since none are built in; `[]` redacts nothing. Format in [spec/log.md](spec/log.md#redaction). | required without `ingest.worker.rules_file` |
-| `ingest.worker.rules_file` | A file of redaction rules, such as `crates/taipe-redact/rules.toml` ([spec/log.md](spec/log.md#redaction)). A relative path is taken beside the configuration file. The starter reads it as it starts, and stops, naming the file, when it cannot read or parse it or refuses one of its rules. | unset |
+| `ingest.worker.rules_file` | A file of redaction rules, such as `crates/taipe-redact/rules.toml` ([spec/log.md](spec/log.md#redaction)). A relative path is taken beside the configuration file. The starter reads it as it starts, and stops, naming the file, when it cannot read or parse it or refuses its rules with those of `ingest.worker.rules`. | unset |
 | `ingest.worker.sync` | Time between checks of the registry for topics created or deleted. | `1s` |
 | `ingest.worker.backup_share` | The backup server's part of the ingest worker's time while both it and the ingest front have requests waiting; the front gets the rest ([spec/processes.md](spec/processes.md)). Above 0 and below 1. | 0.5 |
 | `ingest.front.line_ceiling` | The line ceiling, in bytes. A collector sends a line whole up to the ceiling less 256 bytes; longer ones arrive as stubs. At least 4,352 bytes, 4 KiB plus 256. At most 16 MiB less 8 KiB, so that an entry fits a record of a backup. It also bounds the text of an index's doc and what a reader of an index decodes. A change empties every index and builds it again; after a lowering, until a topic's index is rebuilt, a search or a show on it that reads a doc longer than the new ceiling fails. | 1 MiB |
@@ -747,8 +747,8 @@ running or a stopped server, as JSON lines, each one record whose `kind`
 says what it is
 ([ADR 0042](decisions/0042-status-reads-the-databases-and-the-metrics-socket.md)).
 It reads the file as it is now, which a running server may not have
-started with, and checks it and the file of rules it names as the
-starter does. It reads the configuration's `data` and needs read access
+started with, and checks it and the file that its
+`ingest.worker.rules_file` names as the starter does. It reads the configuration's `data` and needs read access
 to it, so it runs as the server's user or as root. It reads the control
 database, then each live topic's index and log, read-only, one topic at a
 time ([spec/storage.md](spec/storage.md#one-writer-per-tree)).
@@ -819,10 +819,11 @@ in lowercase hex, and times in UTC as RFC 3339 to the millisecond
 - A data directory without a control database, as before the server
   first ran with an admin socket, reads as an empty registry: no `topic`
   and no `identity` record.
-- It exits 1 when it cannot read the configuration, the file of rules it
-  names, or a control database that is there, printing nothing, and after
-  printing every record when a topic's log or index could not be read;
-  else 0, whether or not the state of the processes could be read.
+- It exits 1 when it cannot read the configuration, the file that its
+  `ingest.worker.rules_file` names, or a control database that is there,
+  printing nothing, and after printing every record when a topic's log or
+  index could not be read; else 0, whether or not the state of the
+  processes could be read.
 
 ### Terms of the output of status
 
