@@ -401,7 +401,11 @@ impl Starter {
         config.validate()?;
         let rules = Self::seal_rules(&config, path)?;
         let sha256 = Self::report_build(executable, &config.starter.build_label)?;
-        let has_format = Self::check_data(&config.data, mode)?;
+        Self::prepare_data(&config.data, mode)?;
+        Trees::of(&config.data).create()?;
+        if restore {
+            mark_restoring(&config.data)?;
+        }
         let (cgroups, limits, data_cap) = Self::set_up_limits(&config)?;
         let pressure = Self::watch_pressure(cgroups.as_ref());
         let credentials = env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
@@ -430,7 +434,6 @@ impl Starter {
         let chaos = Self::chaos(&config, cgroups.as_ref(), &*random, clock.now())?;
         let config_fd = sealed_copy("taipe-config", text.as_bytes())?;
         let incarnation = IncarnationId(Self::draw(&*random)?);
-        Self::make_data(&config.data, mode, has_format)?;
         let temp = TempDirs::create(config.temp(), incarnation)?;
         let shared = Shared {
             config,
@@ -523,8 +526,10 @@ impl Starter {
     /// Refuses `data` unless its `format` holds this build's version, or it
     /// holds nothing but a staged `format`; then refuses restore mode unless
     /// `data` holds nothing else, and any other mode while a restore into
-    /// `data` is unfinished. Returns whether `data` has a `format`.
-    fn check_data(data: &Path, mode: Mode) -> Result<bool, StartError> {
+    /// `data` is unfinished. Writes `format` where there is none, and syncs
+    /// `data`, so that no tree made after can outlive `format` across a power
+    /// loss.
+    fn prepare_data(data: &Path, mode: Mode) -> Result<(), StartError> {
         let format = format_path(data);
         let staged = staged_format_path(data);
         let listed = |error| StartError::ListData {
@@ -559,27 +564,15 @@ impl Starter {
         } else if is_restoring(data)? {
             return Err(StartError::Restoring(data.to_owned()));
         }
-        Ok(found)
-    }
-
-    /// Writes `format` under `data` unless `has_format`, syncs `data`, so that
-    /// no tree made after can outlive `format` across a power loss, then makes
-    /// the trees, and in restore mode marks a restore begun.
-    fn make_data(data: &Path, mode: Mode, has_format: bool) -> Result<(), StartError> {
-        if !has_format {
-            Self::write_format(data, &staged_format_path(data), &format_path(data))?;
+        if !found {
+            Self::write_format(data, &staged, &format)?;
         }
         File::open(data)
             .and_then(|dir| dir.sync_all())
             .map_err(|error| StartError::SyncData {
                 path: data.to_owned(),
                 error,
-            })?;
-        Trees::of(data).create()?;
-        if mode == Mode::Restore {
-            mark_restoring(data)?;
-        }
-        Ok(())
+            })
     }
 
     /// Refuses the data directory `data` unless its `format`, at `path`,
