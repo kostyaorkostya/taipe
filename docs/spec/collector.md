@@ -139,11 +139,10 @@ its head, which the server commits in the same transaction as the entries
 - The collector verifies a transcript's stream in full, with the head it
   reads, when discovery first offers its file, after a connection ends
   with a request of the stream unanswered ([wire.md](wire.md#ingest)),
-  after a rewrite it detects, and when it takes the stream up again
-  after a `Corrupt` answer ([Corrupt answers](#corrupt-answers)); and
-  with the head the answer carries,
-  when an append is answered with a head other than the one the append
-  ends at, and on any `Conflict`.
+  after a rewrite it detects, and when it takes the stream up again after
+  a `Corrupt` answer ([Corrupt answers](#corrupt-answers)); and with the
+  head the answer carries, when an append is answered with a head other
+  than the one the append ends at, and on any `Conflict`.
 - A write-once stream takes its head in the same cases but a detected
   rewrite, and then follows [Write-once files](#write-once-files).
 - While reading, the collector keeps a running generation chain, so each
@@ -214,12 +213,12 @@ answered otherwise.
 When an append is answered `Corrupt` ([log.md](log.md#appends)), the
 collector reports it, naming the stream, and sends no request of that
 stream until a wait drawn at random has passed
-([operations.md](../operations.md#running-the-collector) gives it). It
-then takes the stream up again: it verifies the stream in full, with the
-head it reads ([Resuming](#resuming)), and goes on from there. Each
-`Corrupt` answer is reported and draws a wait of its own. Other streams
-go on meanwhile. Starting over ([The start nonce](#the-start-nonce))
-forgets the stream and its wait.
+([operations.md](../operations.md#running-the-collector) gives it). Once
+the wait has passed, it takes the stream up again: it reads the stream's
+head and goes on from it as [Resuming](#resuming) says for the stream's
+kind. Each `Corrupt` answer, one after the stream is taken up included,
+draws a wait of its own. Other streams go on meanwhile. Starting over
+([The start nonce](#the-start-nonce)) forgets the stream and its wait.
 
 ## Giving up
 
