@@ -56,6 +56,8 @@ pub enum InheritError {
         name: String,
         expected: &'static str,
     },
+    #[error("cannot mark the inherited descriptors close-on-exec: {0}")]
+    Mark(io::Error),
     #[error(transparent)]
     Io(#[from] io::Error),
 }
@@ -90,8 +92,7 @@ impl Inherited {
     /// order when nothing names them, as systemfd passes them. Adopts none
     /// unless `LISTEN_FDS` is set and `LISTEN_PID`, when set, is this
     /// process. Unsets the variables, as `sd_listen_fds` can. Then marks
-    /// close-on-exec every descriptor but standard input, output and error,
-    /// so that none this process was started with reaches a program it runs.
+    /// close-on-exec every descriptor but standard input, output and error.
     ///
     /// # Safety
     ///
@@ -101,12 +102,13 @@ impl Inherited {
     ///
     /// Returns [`InheritError::Malformed`] if the variables do not describe
     /// sockets, or name fewer than `positional` holds, what [`Self::adopt`]
-    /// returns, and [`InheritError::Io`] if the descriptors cannot be marked.
+    /// returns, and [`InheritError::Mark`] if the descriptors cannot be
+    /// marked.
     pub unsafe fn from_activation(positional: &[&str]) -> Result<Self, InheritError> {
         // SAFETY: as the caller promises.
-        let activated = unsafe { Self::activated(positional) }?;
-        mark_close_on_exec()?;
-        Ok(activated)
+        let adopted = unsafe { Self::adopt_activated(positional) }?;
+        mark_close_on_exec().map_err(InheritError::Mark)?;
+        Ok(adopted)
     }
 
     /// Adopts the sockets socket activation passed, as
@@ -115,7 +117,7 @@ impl Inherited {
     /// # Safety
     ///
     /// As for [`Self::from_starter`].
-    unsafe fn activated(positional: &[&str]) -> Result<Self, InheritError> {
+    unsafe fn adopt_activated(positional: &[&str]) -> Result<Self, InheritError> {
         let var = |name| env::var(name).ok();
         let (count, pid, first, fd_names) = (
             var("LISTEN_FDS"),
@@ -295,7 +297,7 @@ impl Inherited {
 }
 
 /// Marks close-on-exec every descriptor of this process but standard input,
-/// output and error, in one call.
+/// output and error.
 fn mark_close_on_exec() -> io::Result<()> {
     // SAFETY: close_range(2) with `CLOSE_RANGE_CLOEXEC` sets the flag on the
     // open descriptors of the range; it closes none and touches no memory.
