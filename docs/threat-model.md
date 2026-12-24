@@ -179,10 +179,10 @@ of the whole server: what each process records, the state of each process
 (its starts and when it last started, its exits and why each last one
 failed, whether it runs), the kills under memory pressure, each fault
 chaos injected, and the build's SHA-256, its version and
-`starter.build_label`. Every
-label value of a metric in a page is listed in the build's table, so no
-metric carries a topic, an identity, a path, an entry's text or a query's
-terms ([ADR 0041](decisions/0041-metrics-are-pages-the-starter-keeps.md)).
+`starter.build_label`. Every label value of a metric in a page is listed
+in the build's table, so no metric carries a topic, an identity, a path,
+an entry's text or a query's terms
+([ADR 0041](decisions/0041-metrics-are-pages-the-starter-keeps.md)).
 This bounds a reader of another user. One that runs as the server's user,
 or as root, is the server host, which is trusted, and reaches every page
 and key through `/proc` without the metrics socket. Not defended: a
