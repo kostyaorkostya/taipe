@@ -103,6 +103,13 @@ keeps, writes and reads a page.
   executable's SHA-256 and the operator's `starter.build_label`.
 - Recording makes no system call and takes no lock.
 
+## Update, 2026-12-24
+
+`taipe_build_info` also carries the build's version, in a `version`
+label: the line of the file `VERSION` that every binary embeds, which
+reads `unreleased` but in a build a GitHub release stamped. The other
+metrics still carry no `version` label.
+
 ## References
 
 - Prometheus text exposition format 0.0.4:
