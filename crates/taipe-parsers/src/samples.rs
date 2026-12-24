@@ -124,7 +124,6 @@ impl Sample {
         lines
     }
 
-    /// The entry at `lsn` of `line`, under the root named `root_name`.
     fn entry(&self, lsn: Lsn, root_name: &str, line: &Line) -> Entry {
         let path = format!("{root_name}/{}", line.file);
         let kept = Kept::Whole(line.bytes.clone());
@@ -145,8 +144,6 @@ impl Sample {
         }
     }
 
-    /// Folds the files of the sample's `root/` that the documented root
-    /// collects, in the order of their paths.
     pub fn fold(&self) -> Folded {
         let (root_name, _) = self.documented_root();
         let mut lines = self.lines();

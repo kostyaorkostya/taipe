@@ -9,8 +9,8 @@ const SAMPLE: Sample = Sample {
     note: "../../docs/operations.md",
 };
 
-/// The rule of docs/spec/index.md that leaves out `line`, judged from the
-/// line alone, or `None` when it names none.
+/// The rule of docs/spec/index.md that leaves out `line`, judged from its
+/// file and its bytes, or `None` when it names none.
 fn left_out_by(line: &Line) -> Option<&'static str> {
     if line.file.ends_with(".meta.json") {
         return Some("a subagent's metadata file");
