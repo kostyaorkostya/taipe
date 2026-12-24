@@ -1875,6 +1875,7 @@ mod tests {
 
     #[compio::test]
     async fn other_streams_go_on_while_a_corrupt_one_waits_and_it_is_taken_up_among_them() {
+        let _reporting = reporting_to(&Warnings::default());
         let dir = tempfile::TempDir::new().unwrap();
         fs::write(dir.path().join("c.jsonl"), "a\n").unwrap();
         fs::write(dir.path().join("s.jsonl"), "1\n").unwrap();
@@ -1919,6 +1920,7 @@ mod tests {
 
     #[compio::test]
     async fn a_restarted_ingest_service_has_a_corrupt_stream_taken_up_at_once() {
+        let _reporting = reporting_to(&Warnings::default());
         let dir = tempfile::TempDir::new().unwrap();
         fs::write(dir.path().join("c.jsonl"), "a\n").unwrap();
         fs::write(dir.path().join("s.jsonl"), "1\n").unwrap();
@@ -2750,6 +2752,10 @@ mod tests {
     }
 
     /// Makes `warnings` the default for this thread while the guard lives.
+    /// Every test that reaches a report another test counts must call it:
+    /// while one dispatcher is registered, tracing-core caches a callsite's
+    /// interest from the first thread to reach it, and a thread without a
+    /// subscriber caches `never` for all.
     fn reporting_to(warnings: &Warnings) -> tracing::dispatcher::DefaultGuard {
         tracing::dispatcher::set_default(&tracing::Dispatch::new(warnings.clone()))
     }
