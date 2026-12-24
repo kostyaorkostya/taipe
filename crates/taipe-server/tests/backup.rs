@@ -160,15 +160,19 @@ async fn two_backups_of_unchanged_storage_are_the_same_bytes() {
     assert_eq!(stdout.stdout, fs::read(&files[0]).unwrap());
 }
 
-/// Returns `command` run through a shell that first sets the umask to
-/// `umask`, so that the test process keeps its own.
-fn under_umask(umask: &str, command: &Command) -> Command {
+/// Returns the admin CLI of [`admin`], run through a shell that first sets
+/// the umask to `umask`, so that the test process keeps its own.
+fn admin_under_umask(dir: &Path, umask: &str) -> Command {
     let mut shell = Command::new("/bin/sh");
     shell
         .arg("-c")
         .arg(format!("umask {umask}; exec \"$0\" \"$@\""))
-        .arg(command.get_program())
-        .args(command.get_args());
+        .arg(BIN)
+        .arg("admin")
+        .arg("--socket")
+        .arg(dir.join("admin.sock"))
+        .arg("--backup-socket")
+        .arg(dir.join("backup.sock"));
     shell
 }
 
@@ -181,10 +185,9 @@ async fn backed_up_under(umask: &str) -> u32 {
     let (dir, server) = serving();
     append(&server, log::Head::empty(0), 0, 1).await;
     let file = dir.path().join("backup");
-    succeeded(&ran(&mut under_umask(
-        umask,
-        admin(dir.path()).arg("backup").arg(&file),
-    )));
+    succeeded(&ran(admin_under_umask(dir.path(), umask)
+        .arg("backup")
+        .arg(&file)));
     mode_of(&file)
 }
 
@@ -194,12 +197,9 @@ async fn archived_under(umask: &str) -> u32 {
     let (dir, server) = serving();
     append(&server, log::Head::empty(0), 0, 1).await;
     let file = dir.path().join("topic.archive");
-    succeeded(&ran(&mut under_umask(
-        umask,
-        admin(dir.path())
-            .args(["topic", "archive", "topic", "--yes"])
-            .arg(&file),
-    )));
+    succeeded(&ran(admin_under_umask(dir.path(), umask)
+        .args(["topic", "archive", "topic", "--yes"])
+        .arg(&file)));
     mode_of(&file)
 }
 
