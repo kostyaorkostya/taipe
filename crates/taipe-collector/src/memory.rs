@@ -63,6 +63,8 @@ pub enum Fault {
     /// Carries the request out as usual, so that a later one meets a fault.
     Pass,
     Busy(Duration),
+    /// Answers the request `Corrupt`, carrying nothing out.
+    Corrupt,
     /// Carries the request out, then ends the connection before answering
     /// it, so that its outcome is unknown to the sender.
     Drop,
@@ -230,13 +232,16 @@ impl MemoryUpload {
         }
         let answer = match fault {
             Fault::Busy(retry_after) => Answer::Busy { retry_after },
+            Fault::Corrupt => Answer::Corrupt,
             _ => carry_out(&mut self.log)?,
         };
         if let Answer::Appended(Appended::Duplicate(_)) = answer {
             self.duplicates += 1;
         }
         match fault {
-            Fault::Pass | Fault::Busy(_) | Fault::Revert(_) => self.answers.push_back(answer),
+            Fault::Pass | Fault::Busy(_) | Fault::Corrupt | Fault::Revert(_) => {
+                self.answers.push_back(answer);
+            }
             Fault::Drop => self.connection = Connection::Ended,
             Fault::Vanish => self.connection = Connection::Vanished,
             Fault::Hang => self.connection = Connection::Hung,

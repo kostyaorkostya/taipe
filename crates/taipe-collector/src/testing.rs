@@ -139,8 +139,8 @@ impl Open for OneAtATime {
     }
 }
 
-/// Records the message of every warning reported while it is the default,
-/// set with [`tracing::dispatcher::set_default`].
+/// Records the message of every warning or error reported while it is the
+/// default, set with [`tracing::dispatcher::set_default`].
 #[derive(Clone, Default)]
 pub struct Warnings(Arc<Mutex<Vec<String>>>);
 
@@ -170,7 +170,7 @@ impl tracing::Subscriber for Warnings {
     fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
 
     fn event(&self, event: &Event<'_>) {
-        if *event.metadata().level() == Level::WARN {
+        if *event.metadata().level() <= Level::WARN {
             let mut message = Message::default();
             event.record(&mut message);
             self.0.lock().unwrap().push(message.0);

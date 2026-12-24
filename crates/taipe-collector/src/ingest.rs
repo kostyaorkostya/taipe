@@ -17,6 +17,7 @@ use rustix::io::Errno;
 use taipe_core::clock::Clock;
 use taipe_core::log::{self, Append, Appended, Head};
 use taipe_wire::noise::StartNonce;
+use taipe_wire::{Backoff, OsRandom, Random};
 use tracing::{error, info, warn};
 
 use crate::{
@@ -36,9 +37,12 @@ pub struct Ingestion<'a> {
     /// No request is started before it: a busy server's wait, or
     /// [`Ingestion::OPEN_RETRY`] after an open ran out of descriptors.
     paused_until: Option<Instant>,
+    /// The earliest end of a corrupt stream's wait.
+    corrupt_until: Option<Instant>,
     nul_wait: Duration,
     stop_wait: Duration,
     clock: &'a dyn Clock,
+    random: &'a dyn Random,
 }
 
 struct Stream {
@@ -59,7 +63,7 @@ enum State {
     Unknown,
     Lines { head: Head, reader: LineReader },
     Written { head: Option<Head> },
-    Corrupt,
+    Corrupt { until: Instant },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -82,6 +86,8 @@ impl Nul {
 impl<'a> Ingestion<'a> {
     const STOP_WAIT: Duration = Duration::from_secs(10);
     const OPEN_RETRY: Duration = Duration::from_secs(1);
+    const CORRUPT_WAIT: Duration = Duration::from_mins(5);
+    const CORRUPT_JITTER: Duration = Duration::from_mins(10);
 
     /// Ingests through `upload`, telling the time by `clock`.
     #[must_use]
@@ -95,9 +101,11 @@ impl<'a> Ingestion<'a> {
             turns: VecDeque::new(),
             in_flight: VecDeque::new(),
             paused_until: None,
+            corrupt_until: None,
             nul_wait: Nul::WAIT,
             stop_wait: Self::STOP_WAIT,
             clock,
+            random: &OsRandom,
         }
     }
 
@@ -124,7 +132,7 @@ impl<'a> Ingestion<'a> {
                 Some(stream) => {
                     if changed.id.rewrites(&stream.id, stream.state.read_to())
                         && stream.kind == FileKind::Lines
-                        && !matches!(stream.state, State::Corrupt)
+                        && !matches!(stream.state, State::Corrupt { .. })
                     {
                         stream.state = State::Unknown;
                         stream.nul = Nul::default();
@@ -292,6 +300,7 @@ impl<'a> Ingestion<'a> {
     }
 
     fn pump(&mut self) -> Result<(), UploadError> {
+        self.take_up_corrupt();
         if self
             .paused_until
             .is_some_and(|until| self.clock.now() < until)
@@ -339,7 +348,7 @@ impl<'a> Ingestion<'a> {
             return Ok(false);
         }
         let sent = match &mut stream.state {
-            State::Corrupt => return Ok(false),
+            State::Corrupt { .. } => return Ok(false),
             State::Unknown => {
                 self.upload.head(path)?;
                 Sent::Head
@@ -429,8 +438,15 @@ impl<'a> Ingestion<'a> {
                 Ok(())
             }
             (Answer::Corrupt, state) => {
-                error!(stream = %String::from_utf8_lossy(&path), "the server found an append corrupt; leaving the stream");
-                *state = State::Corrupt;
+                error!(stream = %String::from_utf8_lossy(&path), "the server found an append corrupt");
+                let wait =
+                    Backoff::new(Self::CORRUPT_JITTER, Self::CORRUPT_JITTER).next(self.random);
+                let until = self.clock.now() + Self::CORRUPT_WAIT + wait;
+                *state = State::Corrupt { until };
+                self.corrupt_until = Some(
+                    self.corrupt_until
+                        .map_or(until, |earliest| earliest.min(until)),
+                );
                 Ok(())
             }
             (Answer::Head(head), _) => stream.resolve(head, self.limits.line),
@@ -501,7 +517,7 @@ impl<'a> Ingestion<'a> {
             if let Some(stream) = self.streams.get_mut(&path) {
                 stream.sent = None;
                 stream.stale = true;
-                if !matches!(stream.state, State::Corrupt) {
+                if !matches!(stream.state, State::Corrupt { .. }) {
                     stream.state = State::Unknown;
                 }
             }
@@ -530,6 +546,7 @@ impl<'a> Ingestion<'a> {
     fn start_over(&mut self) {
         self.streams.clear();
         self.paused_until = None;
+        self.corrupt_until = None;
         self.offers.forget();
     }
 
@@ -555,16 +572,46 @@ impl<'a> Ingestion<'a> {
         }
     }
 
+    /// Takes up again, from its head, each corrupt stream whose wait has
+    /// passed.
+    fn take_up_corrupt(&mut self) {
+        let now = self.clock.now();
+        if self.corrupt_until.is_none_or(|until| now < until) {
+            return;
+        }
+        self.corrupt_until = None;
+        let mut due = Vec::new();
+        for (path, stream) in &mut self.streams {
+            if let State::Corrupt { until } = stream.state {
+                if now < until {
+                    self.corrupt_until = Some(
+                        self.corrupt_until
+                            .map_or(until, |earliest| earliest.min(until)),
+                    );
+                } else {
+                    stream.state = State::Unknown;
+                    stream.nul = Nul::default();
+                    due.push(path.clone());
+                }
+            }
+        }
+        for path in due {
+            self.enqueue(path);
+        }
+    }
+
     /// Moves the pause's end to `until`, unless it is already later.
     fn pause(paused_until: &mut Option<Instant>, until: Instant) {
         *paused_until = Some(paused_until.map_or(until, |paused| paused.max(until)));
     }
 
-    /// Returns the end of a pause while one applies, or else the earliest NUL
-    /// wait of a stale stream. The time must never be one that has passed
-    /// while [`Self::pump`] still can do nothing, or running waits zero for it
-    /// without yielding: so a pause hides every earlier time, and a NUL wait
-    /// is cleared once the read it holds back is made or abandoned.
+    /// Returns the end of a pause while one applies, or else the earliest of
+    /// the NUL waits of stale streams and the ends of corrupt streams' waits.
+    /// The time must never be one that has passed while [`Self::pump`] still
+    /// can do nothing, or running waits zero for it without yielding: so a
+    /// pause hides every earlier time, a NUL wait is cleared once the read it
+    /// holds back is made or abandoned, and [`Self::pump`] takes a corrupt
+    /// stream up, paused or not, once its wait has passed.
     fn next_wake(&self) -> Option<Instant> {
         let paused = self.paused_until.filter(|_| {
             self.streams
@@ -575,6 +622,7 @@ impl<'a> Ingestion<'a> {
             self.streams
                 .values()
                 .filter_map(|stream| stream.nul.until.filter(|_| stream.stale))
+                .chain(self.corrupt_until)
                 .min()
         })
     }
@@ -624,7 +672,7 @@ impl State {
     fn read_to(&self) -> u64 {
         match self {
             Self::Lines { reader, .. } => reader.read_to(),
-            Self::Unknown | Self::Written { .. } | Self::Corrupt => 0,
+            Self::Unknown | Self::Written { .. } | Self::Corrupt { .. } => 0,
         }
     }
 
@@ -1711,6 +1759,199 @@ mod tests {
     async fn answer_next(ingestion: &mut Ingestion<'_>) {
         let answer = ingestion.upload.answer().await.unwrap();
         ingestion.answered(answer);
+    }
+
+    /// Fills every draw with the bytes of a `u128`, little-endian, over and
+    /// over.
+    struct Fixed(u128);
+
+    impl Random for Fixed {
+        fn fill(&self, bytes: &mut [u8]) -> Result<(), taipe_wire::RandomError> {
+            for (byte, from) in bytes
+                .iter_mut()
+                .zip(self.0.to_le_bytes().into_iter().cycle())
+            {
+                *byte = from;
+            }
+            Ok(())
+        }
+    }
+
+    const CORRUPT_DRAW: Duration = Duration::from_mins(3);
+
+    /// The wait a corrupt stream draws from `Fixed` of [`CORRUPT_DRAW`].
+    const CORRUPT_WAIT: Duration = Duration::from_mins(8);
+
+    fn drawing_corrupt_waits() -> Fixed {
+        Fixed(CORRUPT_DRAW.as_nanos())
+    }
+
+    #[compio::test]
+    async fn a_corrupt_stream_is_sent_nothing_until_its_wait_has_passed_then_verified_in_full() {
+        let warnings = Warnings::default();
+        let _reporting = reporting_to(&warnings);
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("s.jsonl");
+        fs::write(&path, "a\n").unwrap();
+        let mut upload = MemoryUpload::new(limits());
+        upload.fault(Fault::Pass);
+        upload.fault(Fault::Pass);
+        upload.fault(Fault::Corrupt);
+        let clock = Stepped::new();
+        let random = drawing_corrupt_waits();
+        let mut ingestion = Ingestion::new(&mut upload, &clock);
+        ingestion.random = &random;
+        ingestion.offer(lines(dir.path(), "s.jsonl"));
+        for _ in 0..2 {
+            ingestion.pump().unwrap();
+            answer_next(&mut ingestion).await;
+        }
+        fs::write(&path, "a\nb\n").unwrap();
+        ingestion.offer(lines(dir.path(), "s.jsonl"));
+        ingestion.pump().unwrap();
+        answer_next(&mut ingestion).await;
+        assert_eq!(warnings.said("the server found an append corrupt"), 1);
+        fs::write(&path, "x\nb\n").unwrap();
+        clock.advance(CORRUPT_WAIT.saturating_sub(Duration::from_nanos(1)));
+        ingestion.pump().unwrap();
+        assert!(ingestion.in_flight.is_empty());
+        assert_eq!(
+            ingestion.next_wake(),
+            Some(clock.now() + Duration::from_nanos(1))
+        );
+        clock.advance(Duration::from_nanos(1));
+        ingestion.settle().await.unwrap();
+        drop(ingestion);
+        assert_eq!(
+            upload.heads, 2,
+            "one at the first offer, one at the take-up"
+        );
+        assert_eq!(
+            stored(&upload),
+            [line(0, 0, "a\n"), line(1, 0, "x\n"), line(1, 1, "b\n")],
+            "the file no longer holds the head, so the next generation starts"
+        );
+    }
+
+    #[compio::test]
+    async fn a_second_corrupt_answer_is_reported_and_waits_again() {
+        let warnings = Warnings::default();
+        let _reporting = reporting_to(&warnings);
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(dir.path().join("s.jsonl"), "a\n").unwrap();
+        let mut upload = MemoryUpload::new(limits());
+        for _ in 0..2 {
+            upload.fault(Fault::Pass);
+            upload.fault(Fault::Corrupt);
+        }
+        let clock = Stepped::new();
+        let random = drawing_corrupt_waits();
+        let mut ingestion = Ingestion::new(&mut upload, &clock);
+        ingestion.random = &random;
+        ingestion.offer(lines(dir.path(), "s.jsonl"));
+        for _ in 0..2 {
+            ingestion.pump().unwrap();
+            answer_next(&mut ingestion).await;
+        }
+        clock.advance(CORRUPT_WAIT);
+        for _ in 0..2 {
+            ingestion.pump().unwrap();
+            answer_next(&mut ingestion).await;
+        }
+        assert_eq!(warnings.said("the server found an append corrupt"), 2);
+        clock.advance(CORRUPT_WAIT.saturating_sub(Duration::from_nanos(1)));
+        ingestion.pump().unwrap();
+        assert!(ingestion.in_flight.is_empty());
+        clock.advance(Duration::from_nanos(1));
+        ingestion.pump().unwrap();
+        assert_eq!(ingestion.in_flight.len(), 1);
+        ingestion.settle().await.unwrap();
+        drop(ingestion);
+        assert_eq!(upload.heads, 3);
+        assert_eq!(stored(&upload), [line(0, 0, "a\n")]);
+    }
+
+    #[compio::test]
+    async fn other_streams_go_on_while_a_corrupt_one_waits_and_it_is_taken_up_among_them() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(dir.path().join("c.jsonl"), "a\n").unwrap();
+        fs::write(dir.path().join("s.jsonl"), "1\n").unwrap();
+        let mut upload = MemoryUpload::new(limits());
+        upload.fault(Fault::Pass);
+        upload.fault(Fault::Pass);
+        upload.fault(Fault::Corrupt);
+        let clock = Stepped::new();
+        let random = drawing_corrupt_waits();
+        let mut ingestion = Ingestion::new(&mut upload, &clock);
+        ingestion.random = &random;
+        let changes = vec![
+            changed(dir.path(), "c.jsonl", FileKind::Lines),
+            changed(dir.path(), "s.jsonl", FileKind::Lines),
+        ];
+        ingestion.offer(changes);
+        for _ in 0..2 {
+            ingestion.pump().unwrap();
+            assert_eq!(ingestion.in_flight.len(), 2);
+            answer_next(&mut ingestion).await;
+            answer_next(&mut ingestion).await;
+        }
+        assert!(matches!(
+            ingestion.streams[b"claude/c.jsonl".as_slice()].state,
+            State::Corrupt { .. }
+        ));
+        clock.advance(CORRUPT_WAIT.saturating_sub(Duration::from_nanos(1)));
+        fs::write(dir.path().join("s.jsonl"), "1\n2\n").unwrap();
+        ingestion.offer(lines(dir.path(), "s.jsonl"));
+        ingestion.pump().unwrap();
+        assert_eq!(ingestion.in_flight, ["claude/s.jsonl"]);
+        clock.advance(Duration::from_nanos(1));
+        ingestion.pump().unwrap();
+        assert_eq!(
+            ingestion.in_flight,
+            ["claude/s.jsonl", "claude/c.jsonl"],
+            "the corrupt stream is taken up with another request in flight"
+        );
+        ingestion.settle().await.unwrap();
+        drop(ingestion);
+        assert_eq!(texts(&upload), ["1\n", "2\n", "a\n"]);
+    }
+
+    #[compio::test]
+    async fn a_restarted_ingest_service_has_a_corrupt_stream_taken_up_at_once() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(dir.path().join("c.jsonl"), "a\n").unwrap();
+        fs::write(dir.path().join("s.jsonl"), "1\n").unwrap();
+        let mut upload = MemoryUpload::new(limits());
+        upload.fault(Fault::Pass);
+        upload.fault(Fault::Pass);
+        upload.fault(Fault::Corrupt);
+        upload.fault(Fault::Pass);
+        upload.fault(Fault::Restart(0));
+        let clock = Stepped::new();
+        let random = drawing_corrupt_waits();
+        let mut ingestion = Ingestion::new(&mut upload, &clock);
+        ingestion.random = &random;
+        ingestion.offer(vec![
+            changed(dir.path(), "c.jsonl", FileKind::Lines),
+            changed(dir.path(), "s.jsonl", FileKind::Lines),
+        ]);
+        for _ in 0..2 {
+            ingestion.pump().unwrap();
+            answer_next(&mut ingestion).await;
+            answer_next(&mut ingestion).await;
+        }
+        fs::write(dir.path().join("s.jsonl"), "1\n2\n").unwrap();
+        ingestion.offer(lines(dir.path(), "s.jsonl"));
+        ingestion.settle().await.unwrap();
+        assert!(
+            ingestion.streams.is_empty(),
+            "the restart forgot every stream"
+        );
+        assert_eq!(ingestion.next_wake(), None);
+        ingestion.offer(lines(dir.path(), "c.jsonl"));
+        ingestion.settle().await.unwrap();
+        drop(ingestion);
+        assert_eq!(texts(&upload), ["1\n", "a\n"]);
     }
 
     #[compio::test]
