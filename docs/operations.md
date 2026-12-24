@@ -1052,7 +1052,7 @@ Its exit status tells whether starting it again could help:
 
 | Status | Meaning |
 |---|---|
-| 0 | stopped by a signal |
+| 0 | stopped by a signal, or `--version`, `--help` or `keygen` done |
 | 1 | failed |
 | 2 | command line, configuration or credential refused |
 | 3 | identity denied |
