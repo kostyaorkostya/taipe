@@ -60,7 +60,7 @@ impl Input {
 
     fn open(&self) -> Result<Box<dyn Read>, CliError> {
         Ok(match self {
-            Self::File(path) => Box::new(File::open(path).map_err(|error| CliError::File {
+            Self::File(path) => Box::new(File::open(path).map_err(|error| CliError::Open {
                 path: path.display().to_string(),
                 error,
             })?),
@@ -176,21 +176,36 @@ impl TryFrom<AdminAnswer> for Replayed {
     }
 }
 
-/// Restores the backup `input` in one pass: begins a restore, replays the
-/// backup's audit records, stores each section, ends the replay and finishes
-/// the restore.
+/// Restores the backup `input` in one pass, once its header is read:
+/// begins a restore through the admin socket at `admin_socket`, replays the
+/// backup's audit records, stores each section, ends the replay and
+/// finishes the restore.
 pub(crate) fn restore(
-    mut admin: Connection,
+    admin_socket: &Path,
     backup_socket: &Path,
     input: &Input,
 ) -> Result<(), CliError> {
-    let Begun { operation, .. } = admin.ask(AdminRequest::BeginRestore)?;
     let mut file = Records::new(input.open()?);
-    let not_backup = || CliError::NotBackup(input.name());
     if !file.starts_as(Kind::Backup)? {
-        return Err(not_backup());
+        return Err(CliError::NotBackup(input.name()));
     }
-    let mut backup = BackupConnection::open(backup_socket)?;
+    let mut admin = Connection::open(admin_socket)?;
+    let Begun { operation, .. } = admin.ask(AdminRequest::BeginRestore)?;
+    restore_begun(admin, backup_socket, operation, file, &input.name())
+        .map_err(|error| CliError::RestoreFailed(Box::new(error)))
+}
+
+/// Carries out the restore `operation` that `admin` began, from the backup
+/// `file` named `name`, past its header.
+fn restore_begun(
+    mut admin: Connection,
+    backup_socket: &Path,
+    operation: OperationId,
+    mut file: Records,
+    name: &str,
+) -> Result<(), CliError> {
+    let not_backup = || CliError::NotBackup(name.to_owned());
+    let mut backup = None;
     let mut waiting = Vec::new();
     let mut waiting_bytes = 0;
     let (mut replayed, mut sections) = (0, 0);
@@ -208,7 +223,8 @@ pub(crate) fn restore(
             Some(record::Body::SectionStart(start)) => {
                 replayed += replay(&mut admin, &mut waiting)?;
                 let section = Section::from_record(start).map_err(CliError::Malformed)?;
-                backup.store(operation, section, &mut file)?;
+                BackupConnection::held(&mut backup, backup_socket)?
+                    .store(operation, section, &mut file)?;
                 sections += 1;
             }
             Some(record::Body::Trailer(_)) => break,
@@ -221,6 +237,10 @@ pub(crate) fn restore(
     }
     file.reader.finish()?;
     let Replayed = admin.ask(AdminRequest::EndReplay)?;
+    let mut backup = match backup {
+        Some(backup) => backup,
+        None => BackupConnection::open(backup_socket)?,
+    };
     match backup.ask(operation, BackupRequest::FinishRestore, &mut |_| Ok(()))?? {
         BackupAnswer::Finished => {}
         _ => return Err(Failure::Unspecified.into()),
@@ -489,6 +509,15 @@ impl BackupConnection {
             stream,
             client: BackupClient::new(Self::MAX_RECORD),
             chunk: vec![0; 1 << 16],
+        })
+    }
+
+    /// Returns the connection `slot` holds, connecting it to the backup
+    /// socket at `path` first if it holds none.
+    fn held<'s>(slot: &'s mut Option<Self>, path: &Path) -> Result<&'s mut Self, CliError> {
+        Ok(match slot {
+            Some(connection) => connection,
+            None => slot.insert(Self::open(path)?),
         })
     }
 

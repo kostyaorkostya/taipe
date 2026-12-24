@@ -619,7 +619,9 @@ mod tests {
     use taipe_core::log::conformance::{push, section_of, stream};
     use taipe_core::log::section::Section;
     use taipe_core::log::{LogWrite, MemoryLog, MemoryLogs, StorageError, TopicId};
-    use taipe_core::registry::{Change, MemoryRegistry, Operation, OperationId, RegistryWrite};
+    use taipe_core::registry::{
+        Audited, Change, MemoryRegistry, Operation, OperationId, RegistryRead, RegistryWrite,
+    };
     use taipe_core::search::MemoryReaders;
     use taipe_ipc::{IncarnationId, Server, Share};
     use taipe_proto::backup::v1::{Record, record};
@@ -750,7 +752,7 @@ mod tests {
     /// Serves `theirs` as the ingest worker of restore mode does, over
     /// `registry` and logs of its own.
     fn restoring_worker(registry: &MemoryRegistry, theirs: UnixStream) {
-        gated_worker(registry, theirs, None);
+        gated_worker(registry.reader(), theirs, None);
     }
 
     /// Runs each request as [`restoring_worker`] does, once it has said so
@@ -777,11 +779,10 @@ mod tests {
     impl taipe_ipc::Tick for Gated<'_, '_> {}
 
     fn gated_worker(
-        registry: &MemoryRegistry,
+        mut reader: impl RegistryRead + Send + 'static,
         mut theirs: UnixStream,
         gate: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
     ) {
-        let mut reader = registry.reader();
         thread::spawn(move || {
             let mut logs = MemoryLogs::default();
             let config = Config {
@@ -1007,6 +1008,117 @@ mod tests {
     }
 
     #[test]
+    fn a_restore_whose_replay_outlasts_the_idle_time_stores_its_sections() {
+        let dir = TempDir::new().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        drop(taipe_sqlite::SqliteRegistry::open(&data).unwrap());
+        let heartbeat: Arc<dyn ProcessHeartbeat + Send + Sync> = Arc::new(());
+
+        let admin_socket = dir.path().join("admin.sock");
+        let admin_listener = UnixListener::bind(&admin_socket).unwrap();
+        let (_admin_stopper, admin_stop) = UnixStream::pair().unwrap();
+        let (at, beating) = (data.clone(), heartbeat.clone());
+        thread::spawn(move || {
+            crate::admin::admin(
+                &at,
+                &admin_listener,
+                [9; 32],
+                admin_stop,
+                taipe_roles::Mode::Restore,
+                &taipe_wire::OsRandom,
+                &SystemClock,
+                &beating,
+                Duration::MAX,
+            )
+        });
+
+        // The admin server must open the control database before any reader:
+        // opened after one, its open can fail with SQLITE_READONLY.
+        crate::admin_cli::Connection::open(&admin_socket)
+            .unwrap()
+            .end();
+        let backup_socket = dir.path().join("backup.sock");
+        let listener = UnixListener::bind(&backup_socket).unwrap();
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        gated_worker(SqliteRegistryReader::new(&data), theirs, None);
+        let (_stopper, stop) = UnixStream::pair().unwrap();
+        let at = data.clone();
+        thread::spawn(move || {
+            let client = PollClient::<Protocol>::new(ours, None, INCARNATION, FRAME).unwrap();
+            let limits = Limits {
+                max_record: 1 << 20,
+                batching: Batching::default(),
+                timeout: SHORT,
+                turn_bytes: Serving::TURN_BYTES,
+            };
+            let mut readers = MemoryReaders::default();
+            let mut registry = SqliteRegistryReader::new(&at);
+            let role = Backup::new(&mut readers, &mut registry);
+            Serving::new(role, client, limits, &SystemClock, unbeaten())
+                .run(&listener, stop.as_fd())
+        });
+
+        let mut writer = taipe_backup::Writer::new(taipe_backup::Kind::Backup).unwrap();
+        let created = Audited {
+            seq: 1,
+            at: Timestamp(0),
+            uid: None,
+            change: Change::CreateTopic {
+                id: TOPIC,
+                name: "topic".into(),
+            },
+        };
+        writer
+            .push(&Record::from(record::Body::AuditRecord(
+                created.into_record(),
+            )))
+            .unwrap();
+        let mut header = Vec::new();
+        writer.drain_output(&mut header);
+        let (records, section) = section();
+        writer
+            .push(&Record::from(record::Body::SectionStart(
+                section.into_record(),
+            )))
+            .unwrap();
+        for record in &records {
+            writer.push(record).unwrap();
+        }
+        writer.finish().unwrap();
+        let mut rest = Vec::new();
+        writer.drain_output(&mut rest);
+        assert!(!header.is_empty() && !rest.is_empty());
+
+        let fifo = dir.path().join("backup");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
+        let writing = fifo.clone();
+        thread::spawn(move || {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(writing)
+                .unwrap();
+            file.write_all(&header).unwrap();
+            thread::sleep(3 * SHORT);
+            file.write_all(&rest).unwrap();
+        });
+
+        let restored = crate::backup_cli::restore(
+            &admin_socket,
+            &backup_socket,
+            &crate::backup_cli::Input::File(fifo),
+        );
+        assert!(restored.is_ok(), "{restored:?}");
+    }
+
+    #[test]
     fn the_backup_server_fails_a_store_the_ingest_worker_does_not_answer_at_30_s() {
         let data = TempDir::new().unwrap();
         let mut registry = taipe_sqlite::SqliteRegistry::open(data.path()).unwrap();
@@ -1122,7 +1234,7 @@ mod tests {
         let (arrived, arrivals) = mpsc::channel();
         let (go, gate) = mpsc::channel();
         let mut served = served(&registry, LONG, |theirs| {
-            gated_worker(&registry, theirs, Some((arrived, gate)));
+            gated_worker(registry.reader(), theirs, Some((arrived, gate)));
         });
         let (records, section) = section();
         served.send(BackupRequest::StoreSection { section }, &records);

@@ -1,6 +1,7 @@
 //! Restores through the admin CLI, against a server in restore mode.
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::Output;
 use std::time::Duration;
@@ -363,25 +364,7 @@ async fn a_restore_left_unfinished_keeps_its_marker_and_the_server_from_serving(
     assert!(whole.len() > 1 << 20, "{} bytes", whole.len());
     fs::write(&cut, &whole[..whole.len() * 3 / 4]).unwrap();
 
-    let archive = source.path().join("archive");
-    let mut writer = Writer::new(Kind::ArchiveFile).unwrap();
-    let empty = Section {
-        topic: support::TOPIC,
-        end: log::End::start(support::TOPIC),
-    };
-    for body in [
-        record::Body::SectionStart(empty.into_record()),
-        record::Body::SectionEnd(empty.into_record()),
-    ] {
-        writer.push(&Record::from(body)).unwrap();
-    }
-    writer.finish().unwrap();
-    let mut out = Vec::new();
-    writer.drain_output(&mut out);
-    fs::write(&archive, out).unwrap();
-
     for (path, said) in [
-        (&archive, "is not a backup"),
         (&missing, "has no section stored to its end"),
         (&unarchived, "has no section stored to its end"),
         (&short, "does not end at the LSN and topic chain it names"),
@@ -397,6 +380,10 @@ async fn a_restore_left_unfinished_keeps_its_marker_and_the_server_from_serving(
         assert_eq!(refused.status.code(), Some(1), "{said}");
         let stderr = String::from_utf8_lossy(&refused.stderr);
         assert!(stderr.contains(said), "{said}: {stderr}");
+        assert!(
+            stderr.contains("the restore failed after it began"),
+            "{said}: {stderr}"
+        );
         let marker = restoring_marker(&dir.path().join("data"));
         assert!(marker.exists(), "{said}");
         let again = restore(dir.path(), &file);
@@ -423,6 +410,86 @@ async fn a_restore_left_unfinished_keeps_its_marker_and_the_server_from_serving(
         assert!(error.contains("was not finished"), "{said}: {error}");
         assert!(!serving.wait().success());
     }
+}
+
+#[test]
+fn a_restore_opens_its_file_before_it_reaches_the_admin_server() {
+    let dir = TempDir::new().unwrap();
+    let refused = restore(dir.path(), &dir.path().join("missing.backup"));
+    assert_eq!(refused.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("cannot open"), "{stderr}");
+}
+
+/// Writes at `path` an archive file of the topic of [`register`], empty.
+fn archive_file(path: &Path) {
+    let mut writer = Writer::new(Kind::ArchiveFile).unwrap();
+    let empty = Section {
+        topic: support::TOPIC,
+        end: log::End::start(support::TOPIC),
+    };
+    for body in [
+        record::Body::SectionStart(empty.into_record()),
+        record::Body::SectionEnd(empty.into_record()),
+    ] {
+        writer.push(&Record::from(body)).unwrap();
+    }
+    writer.finish().unwrap();
+    let mut out = Vec::new();
+    writer.drain_output(&mut out);
+    fs::write(path, out).unwrap();
+}
+
+#[compio::test]
+async fn a_file_refused_before_the_restore_begins_leaves_the_server_to_take_one() {
+    let source = TempDir::new().unwrap();
+    let file = source.path().join("whole.backup");
+    let (_, registry) = backed_up(&file, false).await;
+    let missing = source.path().join("missing.backup");
+    let archive = source.path().join("archive");
+    archive_file(&archive);
+    let text = source.path().join("text");
+    fs::write(&text, "not a backup\n".repeat(100)).unwrap();
+    let empty = source.path().join("empty");
+    fs::write(&empty, "").unwrap();
+    let unreadable = source.path().join("unreadable.backup");
+    fs::copy(&file, &unreadable).unwrap();
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let (dir, server) = restoring();
+    for (path, said) in [
+        (&missing, "cannot open"),
+        (&unreadable, "cannot open"),
+        (&archive, "is not a backup"),
+        (&text, "cannot read the file"),
+        (&empty, "is not a backup"),
+    ] {
+        let refused = restore(dir.path(), path);
+        assert_eq!(refused.status.code(), Some(1), "{said}");
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(stderr.contains(said), "{said}: {stderr}");
+        assert!(!stderr.contains("after it began"), "{said}: {stderr}");
+    }
+    let piped = admin(dir.path())
+        .args(["restore", "--", "-"])
+        .stdin(fs::File::open(&archive).unwrap())
+        .output()
+        .unwrap();
+    assert_eq!(piped.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&piped.stderr);
+    assert!(
+        stderr.contains("standard input is not a backup"),
+        "{stderr}"
+    );
+
+    let restored = restore(dir.path(), &file);
+    succeeded(&restored);
+    let printed: serde_json::Value = serde_json::from_slice(&restored.stdout).unwrap();
+    assert_eq!(printed["sections"], 2);
+    let marker = restoring_marker(&dir.path().join("data"));
+    wait_for(|| !marker.exists(), "the marker's removal");
+    drop(server);
+    assert_eq!(held(dir.path()), registry);
 }
 
 #[compio::test]

@@ -295,6 +295,8 @@ pub(crate) enum CliError {
     },
     #[error("cannot write {path}: {error}")]
     File { path: String, error: io::Error },
+    #[error("cannot open {path}: {error}")]
+    Open { path: String, error: io::Error },
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error("the admin server broke the protocol: {0}")]
@@ -325,6 +327,8 @@ pub(crate) enum CliError {
     NotArchive(String),
     #[error("{0} is not a backup")]
     NotBackup(String),
+    #[error("the restore failed after it began: {0}")]
+    RestoreFailed(Box<CliError>),
     #[error("the removal was not confirmed: the topic is live, and the file archives nothing")]
     Declined,
     #[error("name a topic and its capabilities, or give --list, not both")]
@@ -358,7 +362,11 @@ impl AdminArgs {
                 return backup_cli::backup(open()?, &self.backup_socket, &Output::of(backup.file));
             }
             AdminCommand::Restore(restore) => {
-                return backup_cli::restore(open()?, &self.backup_socket, &Input::of(restore.file));
+                return backup_cli::restore(
+                    &self.socket,
+                    &self.backup_socket,
+                    &Input::of(restore.file),
+                );
             }
             AdminCommand::Topic(TopicArgs {
                 command: TopicCommand::Archive(TopicArchive { name, file, yes }),
@@ -590,7 +598,7 @@ pub(crate) struct Connection {
 }
 
 impl Connection {
-    fn open(path: &Path) -> Result<Self, CliError> {
+    pub(crate) fn open(path: &Path) -> Result<Self, CliError> {
         let stream = UnixStream::connect(path).map_err(|error| CliError::Connect {
             what: "admin",
             path: path.display().to_string(),
