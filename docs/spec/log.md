@@ -317,18 +317,19 @@ has the reasoning.
   `stored_digest` and every topic chain from there on.
 - No rules are built in. The server redacts with the rules of the file
   that the configuration's `ingest.worker.rules_file` names, then those of
-  its `ingest.worker.rules`; a configuration that gives neither key is
-  refused ([operations.md](../operations.md)).
+  its `ingest.worker.rules` ([operations.md](../operations.md) says which
+  the configuration must give).
 
 Rules:
 
 - A rule is an `id` and a `regex`, and any other field is refused (`Rule`
   in `crates/taipe-redact/src/rule.rs`). The `id` names the rule in errors
   and never reaches stored data.
-- The file `ingest.worker.rules_file` names is TOML holding one key,
+- The file that `ingest.worker.rules_file` names is TOML holding one key,
   `rules`, a list of rules; any other key is refused.
-  `crates/taipe-redact/rules.toml` is such a file. A rule of the file is
-  admitted or refused as one of `ingest.worker.rules` is.
+  `crates/taipe-redact/rules.toml` is such a file.
+- The file's rules and those of `ingest.worker.rules` are admitted as one
+  list, and two rules with one `id` are refused.
 - A rule is a regex over bytes. It is refused unless every match is
   between 8 bytes and 16 KiB long and starts with one of a finite set of
   literals of 3 bytes or more.
