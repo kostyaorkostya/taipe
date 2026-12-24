@@ -585,14 +585,19 @@ async fn a_key_holder_whose_key_is_no_longer_32_bytes_stops_before_it_serves() {
 }
 
 /// Returns what each descriptor of process `pid` names, as `readlink`
-/// shows it, such as `socket:[123]` or a path.
+/// shows it, such as `socket:[123]` or a path, skipping one closed while
+/// they are read.
 fn descriptors(pid: i32) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
-        return Vec::new();
-    };
-    entries
-        .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
-        .map(|target| target.display().to_string())
+    std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .unwrap_or_else(|error| panic!("descriptors of {pid}: {error}"))
+        .filter_map(|entry| {
+            let path = entry.unwrap().path();
+            match std::fs::read_link(&path) {
+                Ok(target) => Some(target.display().to_string()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => panic!("{}: {error}", path.display()),
+            }
+        })
         .collect()
 }
 
