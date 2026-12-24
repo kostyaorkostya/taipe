@@ -13,9 +13,11 @@ Terms are those of [GLOSSARY.md](../../GLOSSARY.md).
 
 ## Layout
 
-Every database is SQLite, under one data directory:
+Every database is SQLite, under one data directory, beside the file
+that names the directory's format:
 
 ```text
+format                           the format's version
 control/registry/control.db      the control database
 logs/<topic id in hex>/log.db    one log per topic
 indexes/<topic id in hex>/index.db   one index per topic
@@ -42,9 +44,22 @@ indexes/<topic id in hex>/index.db   one index per topic
   - `logs/.restoring`, which marks a data directory that a restore has
     not finished. The starter starts the server in no mode but restore
     mode while it is there.
-- Each kind of database carries an `application_id` and a `user_version`.
-  A file with another kind's id, or another version, is refused, so a log
-  is never opened as an index.
+- `format` holds the version of the data directory's format, 1, in
+  decimal and followed by a newline. The one version covers everything
+  under the data directory: its layout, the three schemas and the
+  encodings of what their columns hold.
+- Each kind of database carries an `application_id`, and the format's
+  version as its `user_version`. A file with another kind's id, or
+  another version, is refused, so a log is never opened as an index.
+- The starter writes `format` when the data directory is missing or
+  empty, whole and synced with the data directory, before it makes the
+  trees. So a data directory that holds a tree holds `format`.
+- Before it starts any process, the starter refuses a data directory
+  whose `format` holds another version or no version, and one that holds
+  something but no `format`, with one report naming what it found and
+  the version it reads ([operations.md](../operations.md)). In restore
+  mode it refuses, in their place, a data directory that holds anything
+  ([backup.md](backup.md#restore)).
 
 ## One writer per tree
 
