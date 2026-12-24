@@ -3157,6 +3157,21 @@ fn a_format_that_holds_no_version_is_refused_quoting_what_it_holds() {
 }
 
 #[test]
+fn a_format_of_the_longest_quoted_length_that_holds_no_version_is_quoted_whole() {
+    let held = format!("1{}", "0".repeat(63));
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    support::write_format(&data);
+    std::fs::write(format_path(&data), &held).unwrap();
+    let error = refused(dir.path(), false);
+    assert!(
+        error.contains(&format!("holds no format version but \"{held}\",")),
+        "{error}"
+    );
+    assert!(error.contains("reads format 1"), "{error}");
+}
+
+#[test]
 fn a_format_that_cannot_be_read_is_refused_naming_the_version_read() {
     let dir = TempDir::new().unwrap();
     let data = dir.path().join("data");
