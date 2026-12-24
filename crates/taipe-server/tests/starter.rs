@@ -778,6 +778,23 @@ fn sockets_activation_names_for_another_process_reach_no_process_it_starts() {
 }
 
 #[test]
+fn activation_variables_that_describe_no_sockets_stop_the_starter_before_any_process() {
+    let dir = TempDir::new().unwrap();
+    let run = Command::new(BIN)
+        .args(["run", "--config"])
+        .arg(dir.path().join("server.toml"))
+        .env("LISTEN_FDS", "x")
+        .output()
+        .unwrap();
+    assert!(!run.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&run.stderr).trim_end(),
+        "taipe-starter: the server did not start: LISTEN_FDS is not a list of names and \
+         descriptors, such as `listener:5,worker:6`"
+    );
+}
+
+#[test]
 fn every_process_narrows_itself_before_it_runs() {
     let dir = TempDir::new().unwrap();
     std::fs::create_dir(dir.path().join("data")).unwrap();
