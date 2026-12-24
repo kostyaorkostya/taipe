@@ -103,13 +103,6 @@ keeps, writes and reads a page.
   executable's SHA-256 and the operator's `starter.build_label`.
 - Recording makes no system call and takes no lock.
 
-## Update, 2026-12-24
-
-`taipe_build_info` also carries the build's version, in a `version`
-label: the line of the file `VERSION` that every binary embeds, which
-reads `unreleased` but in a build a GitHub release stamped. The other
-metrics still carry no `version` label.
-
 ## References
 
 - Prometheus text exposition format 0.0.4:
@@ -117,3 +110,10 @@ metrics still carry no `version` label.
 - `core::sync::atomic`, "Atomic accesses to read-only memory": only
   `Relaxed` loads of up to 8 bytes are defined on a read-only mapping, on
   x86_64 and aarch64.
+
+## Update, 2026-12-24
+
+`taipe_build_info` also carries the build's version, in a `version`
+label. A change of version forks only that one series, as a change of
+the SHA-256 already does, so the option rejected above still stands: the
+other metrics carry no `version` label.
