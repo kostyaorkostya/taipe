@@ -16,6 +16,8 @@
 mod antigravity_cli;
 mod claude_code;
 mod json;
+#[cfg(test)]
+mod samples;
 mod walk;
 
 pub use antigravity_cli::AntigravityCli;
