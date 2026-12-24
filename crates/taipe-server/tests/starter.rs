@@ -8,7 +8,7 @@ use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixDatagram, UnixListener};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -3227,5 +3227,187 @@ fn a_format_written_before_the_trees_is_accepted_in_either_mode() {
         for tree in ["control", "indexes", "logs"] {
             assert!(held.contains(&tree.to_owned()), "{held:?}");
         }
+    }
+}
+
+/// A configuration the starter refuses, in restore mode if `restore`: its
+/// `key`, its admin socket at `admin` and the rest of its `listen` section,
+/// both under the test's directory, and its `starter` and `ingest.worker`
+/// sections. The refusal says one of `says`.
+struct Refusal {
+    restore: bool,
+    key: &'static str,
+    admin: &'static str,
+    listen: &'static str,
+    starter: &'static str,
+    worker: &'static str,
+    says: &'static [&'static str],
+}
+
+impl Refusal {
+    const SERVING: Self = Self {
+        restore: false,
+        key: "server.key",
+        admin: "admin.sock",
+        listen: "ingest = \"127.0.0.1:0\"\nquery = \"127.0.0.1:0\"\n",
+        starter: "cgroups = \"off\"\n",
+        worker: "rules = []\n",
+        says: &[],
+    };
+
+    const RESTORING: Self = Self {
+        restore: true,
+        listen: "backup = \"DIR/backup.sock\"\n",
+        ..Self::SERVING
+    };
+
+    /// Starts the server so configured on a data directory that is missing
+    /// and on one that is empty, and holds that each start is refused before
+    /// any process, saying what it must, and leaves the directory as it was.
+    fn leaves_data_as_it_was(&self) {
+        for empty in [false, true] {
+            let dir = TempDir::new().unwrap();
+            write_key(&dir.path().join("server.key"));
+            let data = dir.path().join("data");
+            if empty {
+                std::fs::create_dir(&data).unwrap();
+            }
+            let config = dir.path().join("server.toml");
+            std::fs::write(
+                &config,
+                format!(
+                    "data = \"{}\"\nkey = \"{}\"\n[log]\nformat = \"json\"\n\
+                     [starter]\n{}[listen]\nadmin = \"{}\"\n{}[ingest.worker]\n{}",
+                    data.display(),
+                    self.key,
+                    self.starter,
+                    dir.path().join(self.admin).display(),
+                    self.listen
+                        .replace("DIR", &dir.path().display().to_string()),
+                    self.worker,
+                ),
+            )
+            .unwrap();
+            let log = dir.path().join("stderr");
+            let mut starter = Command::new(BIN)
+                .args(["run", "--config"])
+                .arg(&config)
+                .args(self.restore.then_some("--restore"))
+                .env_remove("CREDENTIALS_DIRECTORY")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(std::fs::File::create(&log).unwrap())
+                .spawn()
+                .unwrap();
+            let deadline = SystemClock.now() + WITHIN;
+            let status = loop {
+                if let Some(status) = starter.try_wait().unwrap() {
+                    break status;
+                }
+                if SystemClock.now() >= deadline {
+                    starter.kill().unwrap();
+                    starter.wait().unwrap();
+                    panic!("the starter did not stop");
+                }
+                thread::sleep(Duration::from_millis(10));
+            };
+            let stderr = std::fs::read_to_string(&log).unwrap();
+            assert!(!status.success(), "{stderr}");
+            let reports: Vec<serde_json::Value> = stderr
+                .lines()
+                .map(|line| {
+                    serde_json::from_str(line).unwrap_or_else(|_| panic!("not JSON: {line}"))
+                })
+                .collect();
+            let failures: Vec<&serde_json::Value> = reports
+                .iter()
+                .filter(|report| report["fields"]["message"] == "the server did not start")
+                .collect();
+            assert_eq!(failures.len(), 1, "{stderr}");
+            let error = failures[0]["fields"]["error"].as_str().unwrap();
+            assert!(self.says.iter().any(|says| error.contains(says)), "{error}");
+            assert!(
+                reports
+                    .iter()
+                    .all(|report| report["fields"]["message"] != "spawned"),
+                "{stderr}"
+            );
+            if empty {
+                assert_eq!(std::fs::read_dir(&data).unwrap().count(), 0, "{error}");
+            } else {
+                assert!(!data.exists(), "{error}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_start_refused_for_its_sockets_leaves_the_data_directory_as_it_was_in_either_mode() {
+    let refusals = [
+        Refusal {
+            listen: "query = \"127.0.0.1:0\"\n",
+            says: &["nothing to listen on for ingest"],
+            ..Refusal::SERVING
+        },
+        Refusal {
+            listen: "",
+            says: &["nothing to listen on for backup"],
+            ..Refusal::RESTORING
+        },
+        Refusal {
+            admin: "nowhere/admin.sock",
+            says: &["cannot listen for admin"],
+            ..Refusal::SERVING
+        },
+        Refusal {
+            admin: "nowhere/admin.sock",
+            says: &["cannot listen for admin"],
+            ..Refusal::RESTORING
+        },
+    ];
+    for refusal in refusals {
+        refusal.leaves_data_as_it_was();
+    }
+}
+
+#[test]
+fn a_start_refused_for_its_key_leaves_the_data_directory_as_it_was_in_either_mode() {
+    for mode in [Refusal::SERVING, Refusal::RESTORING] {
+        Refusal {
+            key: "missing.key",
+            says: &["missing.key must be a file of 32 bytes"],
+            ..mode
+        }
+        .leaves_data_as_it_was();
+    }
+}
+
+#[test]
+fn a_start_refused_for_its_limits_leaves_the_data_directory_as_it_was_in_either_mode() {
+    for mode in [Refusal::SERVING, Refusal::RESTORING] {
+        Refusal {
+            starter: "cgroups = \"require\"\n",
+            says: &["is not marked delegated", "holds processes besides"],
+            ..mode
+        }
+        .leaves_data_as_it_was();
+        Refusal {
+            starter: "cgroups = \"off\"\n[resources]\nmemory = 268435456\n",
+            says: &["is below the"],
+            ..mode
+        }
+        .leaves_data_as_it_was();
+    }
+}
+
+#[test]
+fn a_start_refused_for_its_rules_file_leaves_the_data_directory_as_it_was_in_either_mode() {
+    for mode in [Refusal::SERVING, Refusal::RESTORING] {
+        Refusal {
+            worker: "rules = []\nrules_file = \"missing.toml\"\n",
+            says: &["missing.toml"],
+            ..mode
+        }
+        .leaves_data_as_it_was();
     }
 }
