@@ -538,6 +538,19 @@ fn a_version_it_cannot_write_fails_saying_so() {
 }
 
 #[test]
+fn a_version_whose_reader_closed_early_succeeds() {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let run = Command::new(BIN)
+        .arg("--version")
+        .stdout(writer)
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{}", run.status);
+    assert_eq!(String::from_utf8_lossy(&run.stderr), "");
+}
+
+#[test]
 fn the_collector_reports_its_version_once_as_it_starts() {
     let dir = TempDir::new().unwrap();
     let silent = TcpListener::bind("127.0.0.1:0").unwrap();

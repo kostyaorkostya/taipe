@@ -597,21 +597,39 @@ fn version_prints_the_line_of_the_version_file() {
 }
 
 #[test]
-fn a_version_it_cannot_write_fails_saying_so() {
-    let full = std::fs::OpenOptions::new()
-        .write(true)
-        .open("/dev/full")
-        .unwrap();
-    let mut command = Command::new(BIN);
-    command.env_clear();
-    if let Some(profile) = env::var_os(PROFILE_VAR) {
-        command.env(PROFILE_VAR, profile);
+fn a_version_or_help_it_cannot_write_fails_saying_so() {
+    for arg in ["--version", "--help"] {
+        let full = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let mut command = Command::new(BIN);
+        command.env_clear();
+        if let Some(profile) = env::var_os(PROFILE_VAR) {
+            command.env(PROFILE_VAR, profile);
+        }
+        let run = command.arg(arg).stdout(full).output().unwrap();
+        assert_eq!(run.status.code(), Some(1), "{arg}: {}", run.status);
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(
+            stderr.starts_with("cannot write to standard output: "),
+            "{arg}: {stderr}"
+        );
     }
-    let run = command.arg("--version").stdout(full).output().unwrap();
-    assert_eq!(run.status.code(), Some(1), "{}", run.status);
-    let stderr = String::from_utf8_lossy(&run.stderr);
-    assert!(
-        stderr.starts_with("cannot write to standard output: "),
-        "{stderr}"
-    );
+}
+
+#[test]
+fn a_version_or_help_whose_reader_closed_early_succeeds() {
+    for arg in ["--version", "--help"] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let mut command = Command::new(BIN);
+        command.env_clear();
+        if let Some(profile) = env::var_os(PROFILE_VAR) {
+            command.env(PROFILE_VAR, profile);
+        }
+        let run = command.arg(arg).stdout(writer).output().unwrap();
+        assert!(run.status.success(), "{arg}: {}", run.status);
+        assert_eq!(String::from_utf8_lossy(&run.stderr), "", "{arg}");
+    }
 }

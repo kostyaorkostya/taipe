@@ -38,11 +38,11 @@ impl Args {
         let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
         if rest == ["--version"] {
             return Err(match writeln!(io::stdout(), "{VERSION}") {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(error) => {
+                Err(error) if error.kind() != io::ErrorKind::BrokenPipe => {
                     eprintln!("cannot write to standard output: {error}");
                     Exit::Failed.into()
                 }
+                _ => ExitCode::SUCCESS,
             });
         }
         Self::from_args(&[name], &rest).map_err(|early| {

@@ -66,11 +66,11 @@ struct ProcessArgs {
 fn main() -> ExitCode {
     if std::env::args_os().skip(1).eq(["--version"]) {
         return match writeln!(io::stdout(), "{VERSION}") {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
+            Err(error) if error.kind() != io::ErrorKind::BrokenPipe => {
                 eprintln!("taipe-server: cannot write to standard output: {error}");
                 ExitCode::FAILURE
             }
+            _ => ExitCode::SUCCESS,
         };
     }
     let args: Args = argh::from_env();

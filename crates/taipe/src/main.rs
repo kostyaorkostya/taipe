@@ -114,14 +114,15 @@ fn main() -> ExitCode {
     }
 }
 
-/// Writes `text` to standard output, failing when it cannot.
+/// Writes `text` to standard output, failing when it cannot, unless its
+/// reader closed it early.
 fn printed(text: &str) -> ExitCode {
     match io::stdout().write_all(text.as_bytes()) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
+        Err(error) if error.kind() != io::ErrorKind::BrokenPipe => {
             eprintln!("cannot write to standard output: {error}");
             ExitCode::FAILURE
         }
+        _ => ExitCode::SUCCESS,
     }
 }
 

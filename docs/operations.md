@@ -17,9 +17,11 @@ directive provides.
 
 `taipe`, `taipe-server` and `taipe-collector`, given `--version` as
 their only argument, print the build's version, the line of the
-repository's file `VERSION`, and exit with status 0; one that cannot
-write it to standard output says so on standard error and exits with
-status 1. A build of the repository says `unreleased`.
+repository's file `VERSION`. A build of the repository says
+`unreleased`. Each, and the query CLI given `--help`, exits 0 once the
+text is printed, when the reader of its standard output closed it early,
+and when its standard output is not open; and 1, saying so on standard
+error, when it cannot print to an open standard output.
 
 How the processes work together is in
 [spec/processes.md](spec/processes.md). The Raspberry Pi kernels lack
