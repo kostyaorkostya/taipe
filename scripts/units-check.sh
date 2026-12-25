@@ -24,6 +24,7 @@ server_units=("${server_sockets[@]}" taipe-server.service)
 restore_units=(taipe-restore-admin.socket taipe-restore-backup.socket taipe-server-restore.service)
 collector_units=(srv-taipe-roots-claude.mount taipe-collector.service)
 server_package=$2
+collector_package=$3
 address=127.0.0.1
 failed=0
 
@@ -104,11 +105,25 @@ for unit in "${server_units[@]}" "${restore_units[@]}"; do
 done
 check "taipe-server.service exposure at most 0.4" exposed_at_most taipe-server.service 4
 
+check "the server's unit is inactive before the first admin command" \
+	test "$(systemctl is-active taipe-server.service)" = inactive
+set +e
 topic=$(taipe-server admin topic create agents | jq -r .id)
+topic_status=$?
+set -e
 topic_made() {
-	[[ $topic =~ ^[0-9a-f]+$ ]]
+	[[ $topic_status -eq 0 && $topic =~ ^[0-9a-f]+$ ]]
 }
-check "the server answers on its admin socket, which started it" topic_made
+if topic_made; then
+	ok "the first admin command makes the topic through the admin socket"
+else
+	fail "the first admin command makes the topic through the admin socket"
+	exit 1
+fi
+server_activated() {
+	[[ $(systemctl show --property=ActiveState --value taipe-server.service) =~ ^(active|activating)$ ]]
+}
+check "the admin socket started the server's unit" server_activated
 if systemctl start "${server_units[@]}"; then
 	ok "systemd counts the server started once every process served"
 else
@@ -210,15 +225,18 @@ check "the transcript shows as the collector's in the mount" test "$(stat -c %u 
 check "another user cannot reach the mount" reader_cannot_reach
 check "the agent's own file is still the agent's" test "$(stat -c %u ~agent/.claude/projects/proj/s1.jsonl)" = "$agent_uid"
 
-server_restarted() {
+restarted() {
 	local now
-	now=$(systemctl show --property=MainPID --value taipe-server.service)
-	[[ $now != 0 && $now != "$1" ]]
+	now=$(systemctl show --property=MainPID --value "$1")
+	[[ $now != 0 && $now != "$2" ]]
 }
 server_before=$(systemctl show --property=MainPID --value taipe-server.service)
 dpkg -i "$server_package"
-check "reinstalling taipe-server restarts the running server" server_restarted "$server_before"
+check "reinstalling taipe-server restarts the running server" restarted taipe-server.service "$server_before"
 check "every process of the reinstalled server runs, started once" processes_up
+collector_before=$(systemctl show --property=MainPID --value taipe-collector.service)
+dpkg -i "$collector_package"
+check "reinstalling taipe-collector restarts the running collector" restarted taipe-collector.service "$collector_before"
 
 files=$(mktemp -d)
 archive_file=$files/agents.archive
@@ -327,7 +345,7 @@ check "taipe-server-restore.service exposure at most 0.4" exposed_at_most taipe-
 check "the third backup restores through the restore unit's sockets" restores
 systemctl stop "${restore_units[@]}"
 check "the server starts again after the restore" systemctl enable --now "${server_units[@]}"
-check "the server runs as a new process after the restore" server_restarted "$server_before"
+check "the server runs as a new process after the restore" restarted taipe-server.service "$server_before"
 check "the collector starts again after the restore" systemctl start taipe-collector.service
 check "the reader finds both markers with the credentials issued before" eventually finds_both
 check "status shows the log at the end it had" eventually log_ends_at "$log_end"
