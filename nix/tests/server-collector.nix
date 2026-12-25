@@ -396,6 +396,15 @@
           stopped(server, server_units)
       with subtest("taipe-server-restore.service exposure at most 0.4"):
           exposed_at_most(server, "taipe-server-restore.service", 4)
+      restore_pid = server.get_unit_property("taipe-server-restore.service", "MainPID")
+      with subtest("a switch while the restore unit runs is refused, naming the unit"):
+          refusal = server.fail("/run/current-system/bin/switch-to-configuration test 2>&1")
+          assert "taipe-server-restore.service is running" in refusal, refusal
+      with subtest("the refused switch leaves the restore unit running and the server stopped"):
+          server.require_unit_state("taipe-server-restore.service")
+          pid = server.get_unit_property("taipe-server-restore.service", "MainPID")
+          assert pid == restore_pid != "0", pid
+          stopped(server, server_units)
       with subtest("the third backup restores through the restore unit's sockets"):
           server.succeed(f"{restore_admin} restore {files}/3 >/dev/null")
       server.succeed(f"systemctl stop {' '.join(restore_units)}")

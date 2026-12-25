@@ -83,6 +83,19 @@ in
     };
     systemd.services.taipe-server-restore.serviceConfig.LoadCredential = keyCredential;
 
+    system.preSwitchChecks.taipe-server-restore = ''
+      case "''${2-}" in
+      switch | test | check)
+        case $(${config.systemd.package}/bin/systemctl is-active taipe-server-restore.service || true) in
+        active | activating | reloading | refreshing)
+          echo "taipe-server-restore.service is running: a switch would stop it. Stop it first, or set NIXOS_NO_CHECK=1."
+          exit 1
+          ;;
+        esac
+        ;;
+      esac
+    '';
+
     systemd.sockets = {
       taipe-ingest = {
         wantedBy = [ "sockets.target" ];
