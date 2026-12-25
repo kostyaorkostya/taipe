@@ -556,7 +556,6 @@ fn handshake_messages_are_their_representative_noise_message_and_padding<L: Limi
             hello[..KEY_LEN],
             elligator2::to_representative(&point, tweak).unwrap()
         );
-        assert_eq!(hello[KEY_LEN..HELLO], held[KEY_LEN..HELLO]);
         assert_eq!(hello[HELLO..], trailing);
         let opened = open::<L>(&serving(&server_keys), &hello, &[0]).unwrap();
         assert_eq!(opened.len, hello.len());

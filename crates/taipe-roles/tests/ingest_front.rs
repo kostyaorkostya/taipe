@@ -1898,13 +1898,13 @@ async fn bytes_after_a_hello_before_its_reply_leave_it_unanswered_and_unadmitted
 /// The length of a hello's Noise message.
 const NOISE_HELLO: usize = 1306;
 
-/// The private key of a previous server key, which no hello of these tests
-/// pins.
-const PREVIOUS: u8 = 41;
+/// The private key of the server's primary key, which no hello of these
+/// tests pins.
+const PRIMARY: u8 = 41;
 
-/// A front on a held key holder holding the server's key and a previous
-/// one, of `config`, with a hello of `WRITER` padded with at least one
-/// byte.
+/// A front on a held key holder holding a primary key and the server's key
+/// as its previous one, of `config`, with a hello of `WRITER` to the
+/// previous key padded with at least one byte.
 async fn front_with_a_previous_key(
     config: Config,
 ) -> (
@@ -1919,14 +1919,14 @@ async fn front_with_a_previous_key(
     let acl = acl_server_on(&registry(), caps(&config), started, FixedWall(wall)).await;
     let (handshake, hello) = writer_hello_at(wall, Seeded(AtomicU64::new(0)));
     assert!(hello.len() > NOISE_HELLO);
-    let held = Held::start(vec![[PREVIOUS; 32], [SERVER; 32]]).await;
-    let keys = vec![public(PREVIOUS), public(SERVER)];
+    let held = Held::start(vec![[PRIMARY; 32], [SERVER; 32]]).await;
+    let keys = vec![public(PRIMARY), public(SERVER)];
     let (front, running) = front_holding(config, keys, held.client.clone(), acl).await;
     (held, front, running, handshake, hello)
 }
 
 #[compio::test]
-async fn a_hello_whose_padding_follows_its_first_call_is_answered_on_a_second_under_its_key() {
+async fn a_hello_to_a_previous_key_whose_padding_follows_its_first_call_is_answered_on_a_second() {
     let (held, front, _running, mut handshake, hello) = front_with_a_previous_key(CONFIG).await;
     let mut stream = listen(&front).arrive(1);
     write(&mut stream, &hello[..NOISE_HELLO]).await;
