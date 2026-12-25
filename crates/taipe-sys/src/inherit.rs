@@ -36,8 +36,8 @@ pub struct Inherited {
 
 #[derive(Debug, thiserror::Error)]
 pub enum InheritError {
-    #[error("{0} is not a list of names and descriptors, such as `listener:5,worker:6`")]
-    Malformed(&'static str),
+    #[error("TAIPE_FDS is not a list of names and descriptors, such as `listener:5,worker:6`")]
+    Malformed,
     #[error("{0} does not describe the sockets passed by socket activation")]
     Activation(&'static str),
     #[error("descriptors were adopted already")]
@@ -81,7 +81,7 @@ impl Inherited {
     /// Returns [`InheritError::Malformed`] if `TAIPE_FDS` is missing or not
     /// such a list, and what [`Self::adopt`] returns.
     pub unsafe fn from_starter() -> Result<Self, InheritError> {
-        let named = env::var("TAIPE_FDS").map_err(|_| InheritError::Malformed("TAIPE_FDS"))?;
+        let named = env::var("TAIPE_FDS").map_err(|_| InheritError::Malformed)?;
         // SAFETY: no other thread runs to read the environment meanwhile,
         // as the caller promises.
         unsafe { env::remove_var("TAIPE_FDS") };
@@ -326,20 +326,22 @@ fn kind(name: &str, expected: &'static str) -> InheritError {
 
 /// Parses `TAIPE_FDS`: names and descriptors, such as `listener:5,worker:6`.
 fn parse_named(value: &str) -> Result<Vec<(String, RawFd)>, InheritError> {
-    let malformed = || InheritError::Malformed("TAIPE_FDS");
     value
         .split(',')
         .filter(|pair| !pair.is_empty())
         .map(|pair| {
-            let (name, fd) = pair.split_once(':').ok_or_else(malformed)?;
+            let (name, fd) = pair.split_once(':').ok_or(InheritError::Malformed)?;
             let named = !name.is_empty()
                 && name
                     .bytes()
                     .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
             if !named {
-                return Err(malformed());
+                return Err(InheritError::Malformed);
             }
-            Ok((name.to_owned(), fd.parse().map_err(|_| malformed())?))
+            Ok((
+                name.to_owned(),
+                fd.parse().map_err(|_| InheritError::Malformed)?,
+            ))
         })
         .collect()
 }
