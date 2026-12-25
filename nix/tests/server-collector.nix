@@ -36,7 +36,10 @@
         services.taipe-collector = {
           enable = true;
           credentialFile = "/etc/taipe/collector.credential";
-          serverAddress = "${nodes.server.networking.primaryIPAddress} ${nodes.server.networking.primaryIPv6Address}";
+          serverAddresses = [
+            nodes.server.networking.primaryIPAddress
+            nodes.server.networking.primaryIPv6Address
+          ];
           roots.agent = {
             directory = "/srv/agent";
             owner = "agent";

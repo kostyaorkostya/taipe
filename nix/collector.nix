@@ -41,10 +41,9 @@ in
       description = "Absolute path of the credential `identity issue` printed, handed to the unit with LoadCredential=.";
     };
 
-    serverAddress = lib.mkOption {
-      type = lib.types.nullOr lib.types.str;
-      default = null;
-      description = "The server's address, the one the collector's unit allows, as IPAddressAllow= takes it. Null keeps the unit's own.";
+    serverAddresses = lib.mkOption {
+      type = lib.types.nonEmptyListOf lib.types.str;
+      description = "The server's addresses, the only ones the collector's unit allows, each as IPAddressAllow= takes it.";
     };
 
     roots = lib.mkOption {
@@ -114,10 +113,7 @@ in
       serviceConfig = {
         LoadCredential = "collector.credential:${cfg.credentialFile}";
         BindReadOnlyPaths = [ "" ] ++ rootPaths;
-        IPAddressAllow = lib.mkIf (cfg.serverAddress != null) [
-          ""
-          cfg.serverAddress
-        ];
+        IPAddressAllow = [ "" ] ++ cfg.serverAddresses;
       };
     };
   };
