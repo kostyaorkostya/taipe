@@ -51,6 +51,7 @@ check "shellcheck -S warning on ${#shells[@]} scripts" shellcheck -S warning "${
 check "shfmt -d -i 0 on ${#shells[@]} scripts" shfmt -d -i 0 "${shells[@]}"
 # actionlint does not know the runner labels of 2026.
 check actionlint actionlint -ignore 'label "ubuntu-26\.04(-arm)?" is unknown'
+check "fuzz-cache-check.sh" scripts/fuzz-cache-check.sh
 
 while IFS= read -r -d '' unit; do
 	check "systemd-analyze verify $unit" verify_unit "$unit"
