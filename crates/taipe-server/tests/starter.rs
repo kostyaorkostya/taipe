@@ -3259,7 +3259,7 @@ fn refused_leaving_data(start: impl Fn(&Path) -> Server) -> [String; 2] {
 
 /// Starts the server in `dir` with a backup socket, configured with `extra`
 /// besides, in restore mode if `restore`.
-fn start_with_backup(dir: &Path, restore: bool, extra: &str) -> Server {
+fn start_in(dir: &Path, restore: bool, extra: &str) -> Server {
     if restore {
         Server::start_restoring(dir, extra)
     } else {
@@ -3273,7 +3273,7 @@ fn a_start_refused_for_its_sockets_leaves_the_data_directory_as_it_was_in_either
         for socket in ["admin", "backup"] {
             for error in refused_leaving_data(|dir| {
                 std::fs::create_dir(dir.join(format!("{socket}.sock"))).unwrap();
-                start_with_backup(dir, restore, "")
+                start_in(dir, restore, "")
             }) {
                 assert!(
                     error.contains(&format!("cannot listen for {socket}:")),
@@ -3285,6 +3285,43 @@ fn a_start_refused_for_its_sockets_leaves_the_data_directory_as_it_was_in_either
     for error in refused_leaving_data(|dir| Server::start_restoring_listening(dir, "", "")) {
         assert!(error.contains("nothing to listen on for backup"), "{error}");
     }
+    for restore in [false, true] {
+        for error in refused_leaving_data(|dir| {
+            let metrics = dir.join("metrics.sock");
+            std::fs::create_dir(&metrics).unwrap();
+            if restore {
+                let listening = format!(
+                    "backup = \"{}\"\nmetrics = \"{}\"\n",
+                    dir.join("backup.sock").display(),
+                    metrics.display()
+                );
+                Server::start_restoring_listening(dir, &listening, "")
+            } else {
+                Server::start_with_metrics(dir, "")
+            }
+        }) {
+            assert!(error.contains("cannot listen for metrics:"), "{error}");
+        }
+    }
+}
+
+#[test]
+fn a_start_refused_for_its_network_listeners_leaves_the_data_directory_as_it_was() {
+    for error in refused_leaving_data(|dir| {
+        let ingest = TcpListener::bind("127.0.0.1:0").unwrap();
+        Server::start_with(dir, "", Some(consecutive(&[&ingest])))
+    }) {
+        assert!(error.contains("nothing to listen on for query"), "{error}");
+    }
+    for error in refused_leaving_data(|dir| {
+        let local = UnixListener::bind(dir.join("handed.sock")).unwrap();
+        Server::start_with(dir, "", Some(consecutive(&[&local])))
+    }) {
+        assert!(
+            error.contains("descriptor ingest is not a listening TCP socket"),
+            "{error}"
+        );
+    }
 }
 
 #[test]
@@ -3294,7 +3331,7 @@ fn a_start_refused_for_its_key_leaves_the_data_directory_as_it_was_in_either_mod
             let key = dir.join("server.key");
             std::fs::write(&key, [7; 31]).unwrap();
             std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
-            start_with_backup(dir, restore, "")
+            start_in(dir, restore, "")
         }) {
             assert!(error.contains("must be a file of 32 bytes"), "{error}");
         }
@@ -3304,14 +3341,14 @@ fn a_start_refused_for_its_key_leaves_the_data_directory_as_it_was_in_either_mod
 #[test]
 fn a_start_refused_for_its_limits_leaves_the_data_directory_as_it_was_in_either_mode() {
     for restore in [false, true] {
-        for error in refused_leaving_data(|dir| {
-            start_with_backup(dir, restore, "[starter]\ncgroups = \"require\"\n")
-        }) {
+        for error in
+            refused_leaving_data(|dir| start_in(dir, restore, "[starter]\ncgroups = \"require\"\n"))
+        {
             assert!(not_the_servers(&error), "{error}");
         }
-        for error in refused_leaving_data(|dir| {
-            start_with_backup(dir, restore, "[resources]\nmemory = 268435456\n")
-        }) {
+        for error in
+            refused_leaving_data(|dir| start_in(dir, restore, "[resources]\nmemory = 268435456\n"))
+        {
             assert!(error.contains("is below the"), "{error}");
         }
     }
@@ -3320,9 +3357,9 @@ fn a_start_refused_for_its_limits_leaves_the_data_directory_as_it_was_in_either_
 #[test]
 fn a_start_refused_for_its_rules_file_leaves_the_data_directory_as_it_was_in_either_mode() {
     for restore in [false, true] {
-        for error in refused_leaving_data(|dir| {
-            start_with_backup(dir, restore, "rules_file = \"missing.toml\"\n")
-        }) {
+        for error in
+            refused_leaving_data(|dir| start_in(dir, restore, "rules_file = \"missing.toml\"\n"))
+        {
             assert!(error.contains("missing.toml"), "{error}");
         }
     }
