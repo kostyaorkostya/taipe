@@ -1854,13 +1854,12 @@ mod tests {
             answer_next(&mut ingestion).await;
         }
         clock.advance(DRAWN_CORRUPT_WAIT + Duration::from_secs(1));
-        for _ in 0..2 {
+        for step in [
+            "taken up once its wait has passed",
+            "appended once its head is verified",
+        ] {
             ingestion.pump().unwrap();
-            assert_eq!(
-                ingestion.in_flight.len(),
-                1,
-                "taken up once its wait has passed"
-            );
+            assert_eq!(ingestion.in_flight.len(), 1, "{step}");
             answer_next(&mut ingestion).await;
         }
         assert_eq!(warnings.said("the server found an append corrupt"), 2);
