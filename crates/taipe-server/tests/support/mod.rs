@@ -123,6 +123,12 @@ impl Server {
         Self::launch_listening(data, "", &listen, extra, None, false, &notify)
     }
 
+    /// Starts the server as [`Self::start`] does, listening besides the
+    /// admin socket as `listening` says, in the `listen` section.
+    pub fn start_listening(data: &Path, listening: &str, extra: &str) -> Self {
+        Self::launch_listening(data, "", listening, extra, None, false, &[])
+    }
+
     /// Starts the server as [`Self::start_with_backup`] does, in restore
     /// mode.
     pub fn start_restoring(data: &Path, extra: &str) -> Self {

@@ -2997,11 +2997,16 @@ fn a_notify_socket_nothing_listens_on_is_reported_and_the_server_serves() {
 /// Returns what the starter reported on refusing to start on `dir`, in
 /// restore mode if `restore`, once it has stopped having started no process.
 fn refused(dir: &Path, restore: bool) -> String {
-    let server = if restore {
+    refusal(if restore {
         Server::start_restoring(dir, "")
     } else {
         Server::start(dir, "")
-    };
+    })
+}
+
+/// Returns what `server` reported on refusing to start, once it has stopped
+/// having started no process.
+fn refusal(server: Server) -> String {
     let error = server.error_of("the server did not start");
     let lines = Arc::clone(&server.lines);
     assert!(!server.wait().success());
@@ -3227,6 +3232,121 @@ fn a_format_written_before_the_trees_is_accepted_in_either_mode() {
         let held = accepted(dir.path(), restore);
         for tree in ["control", "indexes", "logs"] {
             assert!(held.contains(&tree.to_owned()), "{held:?}");
+        }
+    }
+}
+
+/// Starts the server by `start` in a directory whose data directory is
+/// missing, then in one whose data directory is empty, and returns what
+/// each refusal said, having held that it left the data directory as it
+/// was.
+fn refused_leaving_data(start: impl Fn(&Path) -> Server) -> [String; 2] {
+    [false, true].map(|empty| {
+        let dir = TempDir::new().unwrap();
+        let data = dir.path().join("data");
+        if empty {
+            std::fs::create_dir(&data).unwrap();
+        }
+        let error = refusal(start(dir.path()));
+        if empty {
+            assert_eq!(std::fs::read_dir(&data).unwrap().count(), 0, "{error}");
+        } else {
+            assert!(!data.exists(), "{error}");
+        }
+        error
+    })
+}
+
+/// Starts the server in `dir` with a backup socket, configured with `extra`
+/// besides, in restore mode if `restore`.
+fn start_with_backup(dir: &Path, restore: bool, extra: &str) -> Server {
+    if restore {
+        Server::start_restoring(dir, extra)
+    } else {
+        Server::start_with_backup(dir, extra)
+    }
+}
+
+#[test]
+fn a_start_refused_for_its_sockets_leaves_the_data_directory_as_it_was_in_either_mode() {
+    for restore in [false, true] {
+        for socket in ["admin", "backup"] {
+            for error in refused_leaving_data(|dir| {
+                std::fs::create_dir(dir.join(format!("{socket}.sock"))).unwrap();
+                start_with_backup(dir, restore, "")
+            }) {
+                assert!(
+                    error.contains(&format!("cannot listen for {socket}:")),
+                    "{error}"
+                );
+            }
+        }
+    }
+    for error in refused_leaving_data(|dir| Server::start_restoring_listening(dir, "", "")) {
+        assert!(error.contains("nothing to listen on for backup"), "{error}");
+    }
+}
+
+#[test]
+fn a_start_refused_for_its_key_leaves_the_data_directory_as_it_was_in_either_mode() {
+    for restore in [false, true] {
+        for error in refused_leaving_data(|dir| {
+            let key = dir.join("server.key");
+            std::fs::write(&key, [7; 31]).unwrap();
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+            start_with_backup(dir, restore, "")
+        }) {
+            assert!(error.contains("must be a file of 32 bytes"), "{error}");
+        }
+    }
+}
+
+#[test]
+fn a_start_refused_for_its_limits_leaves_the_data_directory_as_it_was_in_either_mode() {
+    for restore in [false, true] {
+        for error in refused_leaving_data(|dir| {
+            start_with_backup(dir, restore, "[starter]\ncgroups = \"require\"\n")
+        }) {
+            assert!(not_the_servers(&error), "{error}");
+        }
+        for error in refused_leaving_data(|dir| {
+            start_with_backup(dir, restore, "[resources]\nmemory = 268435456\n")
+        }) {
+            assert!(error.contains("is below the"), "{error}");
+        }
+    }
+}
+
+#[test]
+fn a_start_refused_for_its_rules_file_leaves_the_data_directory_as_it_was_in_either_mode() {
+    for restore in [false, true] {
+        for error in refused_leaving_data(|dir| {
+            start_with_backup(dir, restore, "rules_file = \"missing.toml\"\n")
+        }) {
+            assert!(error.contains("missing.toml"), "{error}");
+        }
+    }
+}
+
+#[test]
+fn a_socket_path_in_the_data_directory_is_refused_naming_its_key_in_either_mode() {
+    for restore in [false, true] {
+        for error in refused_leaving_data(|dir| {
+            let listening = format!(
+                "backup = \"{}\"\n",
+                dir.join("data").join("backup.sock").display()
+            );
+            if restore {
+                Server::start_restoring_listening(dir, &listening, "")
+            } else {
+                Server::start_listening(dir, &listening, "")
+            }
+        }) {
+            assert!(
+                error.contains("listen.backup must be a path outside data"),
+                "{error}"
+            );
+            assert!(error.contains("/data/backup.sock is in it"), "{error}");
         }
     }
 }

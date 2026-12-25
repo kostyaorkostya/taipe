@@ -187,13 +187,18 @@ pub struct Listen {
 }
 
 impl Listen {
-    /// Returns the keys of the first two sockets set to the same path.
-    fn shared_path(&self) -> Option<(&'static str, &'static str)> {
-        let paths = [
+    /// Returns the Unix sockets' keys, each with its path.
+    fn paths(&self) -> [(&'static str, &Option<PathBuf>); 3] {
+        [
             ("admin", &self.admin),
             ("backup", &self.backup),
             ("metrics", &self.metrics),
-        ];
+        ]
+    }
+
+    /// Returns the keys of the first two sockets set to the same path.
+    fn shared_path(&self) -> Option<(&'static str, &'static str)> {
+        let paths = self.paths();
         paths.iter().enumerate().find_map(|(at, &(first, path))| {
             let path = path.as_ref()?;
             paths[at + 1..]
@@ -201,6 +206,44 @@ impl Listen {
                 .find(|&&(_, other)| other.as_ref() == Some(path))
                 .map(|&(second, _)| (first, second))
         })
+    }
+
+    /// Returns the key and the path of the first socket whose path lies in
+    /// `data`, both resolved as the kernel would resolve them now.
+    fn in_data(&self, data: &Path) -> Option<(&'static str, &Path)> {
+        let data = Self::resolved(data);
+        self.paths().into_iter().find_map(|(key, path)| {
+            let path = path.as_deref()?;
+            Self::resolved(path)
+                .starts_with(&data)
+                .then_some((key, path))
+        })
+    }
+
+    /// Returns `path`, taken from the working directory if relative, with
+    /// its longest leading part that exists made canonical and the rest
+    /// kept as it is.
+    fn resolved(path: &Path) -> PathBuf {
+        let mut rest = Vec::new();
+        let mut at = path.to_owned();
+        loop {
+            let probed = if at.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                &at
+            };
+            if let Ok(found) = std::fs::canonicalize(probed) {
+                return rest
+                    .iter()
+                    .rev()
+                    .fold(found, |found, name| found.join(name));
+            }
+            let Some(name) = at.file_name() else {
+                return path.to_owned();
+            };
+            rest.push(name.to_owned());
+            at.pop();
+        }
     }
 }
 
@@ -326,6 +369,12 @@ pub enum ConfigError {
     SpillPastInt,
     #[error("listen.{1} must be a path other than listen.{0}, as each is a socket of its own")]
     SharedSocketPath(&'static str, &'static str),
+    #[error(
+        "listen.{key} must be a path outside data, so that a start the starter refuses leaves \
+         data as it was, and {} is in it",
+        .path.display()
+    )]
+    SocketInData { key: &'static str, path: PathBuf },
     #[error("ingest.worker.sync must be longer than zero")]
     ZeroSync,
     #[error(
@@ -384,6 +433,22 @@ pub enum ConfigError {
 }
 
 impl ServerConfig {
+    /// Refuses a socket path that lies in `data`, both resolved from the
+    /// working directory as the file system holds them now.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first socket path refused.
+    pub fn validate_socket_paths(&self) -> Result<(), ConfigError> {
+        match self.listen.in_data(&self.data) {
+            Some((key, path)) => Err(ConfigError::SocketInData {
+                key,
+                path: path.to_owned(),
+            }),
+            None => Ok(()),
+        }
+    }
+
     /// Checks what each process would refuse once started, and the
     /// resources, so that the starter refuses them before starting any.
     ///
@@ -950,6 +1015,69 @@ mod tests {
             ServerConfig::for_test("[listen]\nadmin = \"/run/a\"\n")
                 .validate()
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_socket_path_in_data_is_refused_naming_its_key_however_either_is_spelled() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let dangling = dir.path().join("dangling");
+        std::os::unix::fs::symlink(dir.path().join("nowhere"), &dangling).unwrap();
+        let here = std::env::current_dir().unwrap();
+        let validated = |data: &Path, key: &str, socket: &Path| {
+            let mut config =
+                ServerConfig::for_test(&format!("[listen]\n{key} = \"{}\"\n", socket.display()));
+            config.data = data.to_owned();
+            config.validate_socket_paths()
+        };
+        for (data, key, socket) in [
+            (
+                real.join("missing"),
+                "admin",
+                real.join("missing/admin.sock"),
+            ),
+            (link.clone(), "backup", real.join("backup.sock")),
+            (real.clone(), "metrics", link.join("metrics.sock")),
+            (real.clone(), "admin", real.clone()),
+            (dangling.clone(), "backup", dangling.join("backup.sock")),
+            (here.clone(), "metrics", PathBuf::from("metrics.sock")),
+            (
+                here.join("missing"),
+                "admin",
+                PathBuf::from("missing/admin.sock"),
+            ),
+        ] {
+            let refused = validated(&data, key, &socket).unwrap_err();
+            assert!(
+                matches!(&refused, ConfigError::SocketInData { key: k, path } if *k == key && *path == socket),
+                "{refused}"
+            );
+        }
+        for (data, socket) in [
+            (real.clone(), dir.path().join("admin.sock")),
+            (dir.path().join("re"), real.join("admin.sock")),
+            (real.clone(), PathBuf::from("admin.sock")),
+            (here.join("missing"), PathBuf::from("admin.sock")),
+            (here.clone(), PathBuf::from("missing/..")),
+        ] {
+            assert!(
+                validated(&data, "admin", &socket).is_ok(),
+                "{}",
+                socket.display()
+            );
+        }
+        let socket = real.join("admin.sock");
+        assert_eq!(
+            validated(&real, "admin", &socket).unwrap_err().to_string(),
+            format!(
+                "listen.admin must be a path outside data, so that a start the starter refuses \
+                 leaves data as it was, and {} is in it",
+                socket.display()
+            )
         );
     }
 

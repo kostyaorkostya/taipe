@@ -53,6 +53,12 @@ indexes/<topic id in hex>/index.db   one index per topic
 - Each kind of database carries an `application_id`, and the format's
   version as its `user_version`. A file with another kind's id, or
   another version, is refused, so a log is never opened as an index.
+- The starter makes nothing under the data directory until it has read
+  the rules file and the keys, set up the limits and taken every socket,
+  and it refuses a configured socket path in the data directory
+  ([operations.md](../operations.md)). So a start refused for any of
+  these, in either mode, leaves a missing data directory missing and an
+  empty one empty.
 - At every start, in either mode, before it makes anything under the
   data directory or starts any process, the starter refuses a data
   directory whose `format` holds another version or no version, and one

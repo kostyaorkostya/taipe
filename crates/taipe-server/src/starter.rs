@@ -399,13 +399,9 @@ impl Starter {
             warn!(%error, "cannot keep the processes off transparent huge pages");
         }
         config.validate()?;
+        config.validate_socket_paths()?;
         let rules = Self::seal_rules(&config, path)?;
         let sha256 = Self::report_build(executable, &config.starter.build_label)?;
-        Self::prepare_data(&config.data, mode)?;
-        Trees::of(&config.data).create()?;
-        if restore {
-            mark_restoring(&config.data)?;
-        }
         let (cgroups, limits, data_cap) = Self::set_up_limits(&config)?;
         let pressure = Self::watch_pressure(cgroups.as_ref());
         let credentials = env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
@@ -432,6 +428,11 @@ impl Starter {
             warn!(name, "handed a socket the server has no use for");
         }
         let chaos = Self::chaos(&config, cgroups.as_ref(), &*random, clock.now())?;
+        Self::prepare_data(&config.data, mode)?;
+        Trees::of(&config.data).create()?;
+        if restore {
+            mark_restoring(&config.data)?;
+        }
         let config_fd = sealed_copy("taipe-config", text.as_bytes())?;
         let incarnation = IncarnationId(Self::draw(&*random)?);
         let temp = TempDirs::create(config.temp(), incarnation)?;
