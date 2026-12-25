@@ -146,9 +146,9 @@ package's comes from `sysusers.d/taipe-collector.conf`.
 | `key` | File of the server's static key. See below. | required |
 | `previous_keys` | Files of keys the server held before `key`, which it still answers. See below. | `[]` |
 | `listen.ingest`, `listen.query` | Addresses to listen on when the sockets are not handed over. | unset |
-| `listen.admin` | Path of the admin socket when it is not handed over. Unset and not handed over: no admin server runs, and restore mode refuses to start. Must be a path outside `data` ([spec/storage.md](spec/storage.md#layout)): as it starts, the starter refuses a socket path that leads into `data`, or to `data` itself, naming the key and the path. It tells directories apart by device and inode, so a symbolic link or a bind mount leading into `data` counts, and takes a relative socket path from its working directory and each `..` below a directory not yet made as a step back up. | unset |
-| `listen.backup` | Path of the backup socket when it is not handed over. Unset and not handed over: nothing serves backups, restores or archiving, and restore mode refuses to start. Must be a path other than `listen.admin`, and outside `data` as `listen.admin` is. | unset |
-| `listen.metrics` | Path of the metrics socket when it is not handed over. Unset and not handed over: no metrics server runs, and the processes still record their metrics. Must be a path other than `listen.admin` and `listen.backup`, and outside `data` as `listen.admin` is. | unset |
+| `listen.admin` | Path of the admin socket when it is not handed over. Unset and not handed over: no admin server runs, and restore mode refuses to start. Must be an absolute path, as `data` must. Must be a path outside `data` ([spec/storage.md](spec/storage.md#layout)): as it starts, the starter refuses a socket path that leads into `data`, or to `data` itself, naming the key and the path. It tells directories apart by device and inode, so a symbolic link or a bind mount leading into `data` counts, and takes each `..` below a directory not yet made as a step back up. | unset |
+| `listen.backup` | Path of the backup socket when it is not handed over. Unset and not handed over: nothing serves backups, restores or archiving, and restore mode refuses to start. Must be an absolute path other than `listen.admin`, and outside `data` as `listen.admin` is. | unset |
+| `listen.metrics` | Path of the metrics socket when it is not handed over. Unset and not handed over: no metrics server runs, and the processes still record their metrics. Must be an absolute path other than `listen.admin` and `listen.backup`, and outside `data` as `listen.admin` is. | unset |
 | `backup.batch_bytes` | Bytes of an encoded store call within which the backup server ends a batch of a restore or an unarchiving. A call passes it only when it holds a single entry that, with the call's envelope, does, which an entry near the line ceiling can; the ingest worker holds one batch in memory. At most 4 GiB less one byte, the longest frame of the backup server's channel. | 1 MiB |
 | `backup.in_flight_bytes` | Bytes of encoded calls the backup server lets wait for the ingest worker on its channel, in memory; the calls number at most this over `backup.batch_bytes`, rounded down, plus one ([spec/backup.md](spec/backup.md)). At least twice `backup.batch_bytes`, so that one call waits while the worker runs another; at twice, that holds only while each call fits `backup.batch_bytes`. Keep this over `backup.batch_bytes` below about 270: the ingest worker writes its answers blocking, and that many small answers must fit its socket's buffer, which charges each about 768 bytes, so about 270 fit the default 208 KiB. | 4 MiB |
 | `log.format` | `auto`, `journald` or `json`. | `auto` |
@@ -913,8 +913,7 @@ topic's index and log, read-only, one topic at a time
 ([spec/storage.md](spec/storage.md#one-writer-per-tree)).
 
 It learns the state of the processes from the metrics socket alone:
-`--metrics-socket <path>` if given, else `listen.metrics`, which, when
-relative, it takes from its own working directory. A socket handed over by
+`--metrics-socket <path>` if given, else `listen.metrics`. A socket handed over by
 activation need not be at `listen.metrics`, even when that is set, and
 `--metrics-socket` then names it. Such a socket accepts while its socket
 unit listens, the server stopped or not: scraping it starts a stopped

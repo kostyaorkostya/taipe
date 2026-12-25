@@ -222,12 +222,10 @@ struct Location {
 }
 
 impl Location {
-    /// Returns where `path` leads, taken from the working directory if
-    /// relative.
+    /// Returns where the absolute `path` leads.
     fn of(path: &Path) -> Self {
-        let root = if path.is_absolute() { "/" } else { "." };
         let mut location = Self {
-            dir: PathBuf::from(root),
+            dir: PathBuf::from("/"),
             below: Vec::new(),
         };
         for component in path.components() {
@@ -396,6 +394,8 @@ pub enum ConfigError {
     RelativeData,
     #[error("temp.path must be an absolute path, as data must")]
     RelativeTemp,
+    #[error("listen.{0} must be an absolute path, as data must")]
+    RelativeSocket(&'static str),
     #[error("temp.spill must be at most {}", i32::MAX)]
     SpillPastInt,
     #[error("listen.{1} must be a path other than listen.{0}, as each is a socket of its own")]
@@ -464,7 +464,7 @@ pub enum ConfigError {
 
 impl ServerConfig {
     /// Refuses a socket path that leads into `data` as the file system holds
-    /// them now, a relative one taken from the working directory.
+    /// them now, in a configuration [`Self::validate`] passed.
     ///
     /// # Errors
     ///
@@ -501,6 +501,14 @@ impl ServerConfig {
             .is_some_and(|path| path.is_relative())
         {
             return Err(ConfigError::RelativeTemp);
+        }
+        if let Some((key, _)) = self
+            .listen
+            .paths()
+            .into_iter()
+            .find(|(_, path)| path.as_ref().is_some_and(|path| path.is_relative()))
+        {
+            return Err(ConfigError::RelativeSocket(key));
         }
         if i32::try_from(self.temp.spill).is_err() {
             return Err(ConfigError::SpillPastInt);
@@ -1020,6 +1028,25 @@ mod tests {
     }
 
     #[test]
+    fn a_relative_socket_path_is_refused_naming_its_key() {
+        for key in ["admin", "backup", "metrics"] {
+            let config = ServerConfig::for_test(&format!("[listen]\n{key} = \"{key}.sock\"\n"));
+            let refused = config.validate().unwrap_err();
+            assert!(
+                matches!(refused, ConfigError::RelativeSocket(named) if named == key),
+                "{refused}"
+            );
+            assert_eq!(
+                refused.to_string(),
+                format!("listen.{key} must be an absolute path, as data must")
+            );
+            let config =
+                ServerConfig::for_test(&format!("[listen]\n{key} = \"/run/{key}.sock\"\n"));
+            config.validate().unwrap();
+        }
+    }
+
+    #[test]
     fn two_sockets_listening_at_one_path_are_refused() {
         let validated = |admin: &str, backup: &str, metrics: &str| {
             ServerConfig::for_test(&format!(
@@ -1064,7 +1091,6 @@ mod tests {
         std::os::unix::fs::symlink(dir.path().join("nowhere"), &dangling).unwrap();
         let stale = real.join("stale.sock");
         std::fs::write(&stale, b"").unwrap();
-        let here = std::env::current_dir().unwrap();
         let validated = |data: &Path, key: &str, socket: &Path| {
             let mut config =
                 ServerConfig::for_test(&format!("[listen]\n{key} = \"{}\"\n", socket.display()));
@@ -1081,13 +1107,7 @@ mod tests {
             (real.clone(), "metrics", link.join("metrics.sock")),
             (real.clone(), "admin", real.clone()),
             (dangling.clone(), "backup", dangling.join("backup.sock")),
-            (here.clone(), "metrics", PathBuf::from("metrics.sock")),
-            (
-                here.join("missing"),
-                "admin",
-                PathBuf::from("missing/admin.sock"),
-            ),
-            (here.clone(), "admin", PathBuf::from("missing/..")),
+            (real.clone(), "admin", real.join("missing/..")),
             (
                 dir.path().join("missing/../real"),
                 "backup",
@@ -1109,8 +1129,6 @@ mod tests {
         for (data, socket) in [
             (real.clone(), dir.path().join("admin.sock")),
             (dir.path().join("re"), real.join("admin.sock")),
-            (real.clone(), PathBuf::from("admin.sock")),
-            (here.join("missing"), PathBuf::from("admin.sock")),
             (real.clone(), real.join("missing/../../admin.sock")),
             (dangling.clone(), dir.path().join("nowhere/admin.sock")),
         ] {
