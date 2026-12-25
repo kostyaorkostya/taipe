@@ -79,9 +79,9 @@
     server.succeed(f"{admin} topic create agents")
     credential = server.succeed(f"{admin} identity issue collector --write agents")
 
-    collector.succeed("install -d -m 700 /etc/taipe")
-    collector.succeed(f"printf %s {shlex.quote(credential)} > /etc/taipe/collector.credential")
-    collector.succeed("chmod 600 /etc/taipe/collector.credential")
+    collector.succeed(
+        f"printf %s {shlex.quote(credential)} | install -m 600 /dev/stdin /etc/taipe/collector.credential"
+    )
     collector.succeed("install -d -m 755 /srv/agent/proj")
     collector.succeed(
         "echo '{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hello\"}}'"
