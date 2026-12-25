@@ -405,6 +405,7 @@
       with subtest("taipe-server-restore.service exposure at most 0.4"):
           exposed_at_most(server, "taipe-server-restore.service", 4)
       switch = "/run/current-system/bin/switch-to-configuration"
+      owner_switch = "/run/current-system/specialisation/owned-by-agent2/bin/switch-to-configuration"
       restore_pid = server.get_unit_property("taipe-server-restore.service", "MainPID")
       with subtest("a dry-activate while the restore unit runs goes ahead"):
           server.succeed(f"{switch} dry-activate")
@@ -462,9 +463,7 @@
           f"install -o agent -g users -m 0600 /dev/null {agent_file}",
       )
       with subtest("a switch that changes the root's owner goes ahead"):
-          collector.succeed(
-              "/run/current-system/specialisation/owned-by-agent2/bin/switch-to-configuration test"
-          )
+          collector.succeed(f"{owner_switch} test")
       with subtest("the switch mounted the root again"):
           mounted = collector.get_unit_property(mount_unit, mounted_at)
           assert mounted != mount_before, mounted
