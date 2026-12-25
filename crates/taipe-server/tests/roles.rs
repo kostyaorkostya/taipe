@@ -1331,6 +1331,24 @@ fn the_starting_rules_load_through_an_absolute_rules_file() {
 }
 
 #[test]
+fn the_packaged_configuration_takes_the_installed_rules_file_alone() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let packaged = manifest.join("../../packaging/systemd/server.toml");
+    let mut config = server_config(&fs::read_to_string(&packaged).unwrap()).unwrap();
+    config.validate().unwrap();
+    assert!(config.ingest.worker.rules.is_none());
+    assert_eq!(
+        config.ingest.worker.rules_file.as_deref(),
+        Some(Path::new("/usr/share/taipe/rules.toml"))
+    );
+
+    let starting = manifest.join("../taipe-redact/rules.toml");
+    config.ingest.worker.rules_file = Some(starting.clone());
+    let read = config.read_rules_file(&packaged);
+    assert_eq!(read.unwrap(), Some(fs::read_to_string(&starting).unwrap()));
+}
+
+#[test]
 fn each_process_takes_its_section_of_the_config_file() {
     let text = format!(
         r#"{LEAST}

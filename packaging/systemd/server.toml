@@ -5,4 +5,4 @@ key = "server.key"
 admin = "/run/taipe/admin.sock"
 
 [ingest.worker]
-rules = []
+rules_file = "/usr/share/taipe/rules.toml"
