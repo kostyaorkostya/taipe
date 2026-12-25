@@ -10,6 +10,15 @@ let
   cfg = config.services.taipe-server;
   toml = pkgs.formats.toml { };
   configFile = toml.generate "taipe-server.toml" cfg.settings;
+  keyCredential = "server.key:${cfg.keyFile}";
+  socketAddress =
+    listener:
+    lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Address taipe-${listener}.socket listens on, as ListenStream= takes it. Null keeps the unit's own.";
+    };
+  listenOn = address: lib.optionals (address != null) [ "" address ];
 in
 {
   options.services.taipe-server = {
@@ -23,7 +32,12 @@ in
 
     keyFile = lib.mkOption {
       type = lib.types.str;
-      description = "Absolute path of the server's key, handed to the unit with LoadCredential=.";
+      description = "Absolute path of the server's key, handed to the units with LoadCredential=.";
+    };
+
+    sockets = {
+      ingest = socketAddress "ingest";
+      query = socketAddress "query";
     };
 
     settings = lib.mkOption {
@@ -37,36 +51,33 @@ in
     services.taipe-server.settings = {
       data = lib.mkDefault "/var/lib/taipe";
       key = "server.key";
-      listen = {
-        admin = lib.mkDefault "/run/taipe/admin.sock";
-        metrics = lib.mkDefault "/run/taipe/metrics.sock";
-      };
+      listen.admin = lib.mkDefault "/run/taipe/admin.sock";
+      ingest.worker.rules_file = lib.mkDefault "${cfg.package}/share/taipe/rules.toml";
     };
 
     environment.etc."taipe/server.toml".source = configFile;
     environment.systemPackages = [ cfg.package ];
+    systemd.packages = [ cfg.package ];
 
     systemd.services.taipe-server = {
-      description = "taipe server";
-      after = [ "network.target" ];
       wantedBy = [ "multi-user.target" ];
       restartTriggers = [ configFile ];
-      serviceConfig = {
-        Type = "notify";
-        NotifyAccess = "main";
-        ExecStart = "${lib.getExe' cfg.package "taipe-server"} run --config ${configFile}";
-        DynamicUser = true;
-        StateDirectory = "taipe";
-        RuntimeDirectory = "taipe";
-        LoadCredential = "server.key:${cfg.keyFile}";
-        KillMode = "mixed";
-        Restart = "on-failure";
-        Delegate = "cpu memory pids";
-        TasksMax = 2048;
-        LimitNOFILE = 65536;
-        ProtectControlGroups = "private";
-        OOMScoreAdjust = -500;
+      serviceConfig.LoadCredential = keyCredential;
+    };
+    systemd.services.taipe-server-restore.serviceConfig.LoadCredential = keyCredential;
+
+    systemd.sockets = {
+      taipe-ingest = {
+        wantedBy = [ "sockets.target" ];
+        listenStreams = listenOn cfg.sockets.ingest;
       };
+      taipe-query = {
+        wantedBy = [ "sockets.target" ];
+        listenStreams = listenOn cfg.sockets.query;
+      };
+      taipe-admin.wantedBy = [ "sockets.target" ];
+      taipe-backup.wantedBy = [ "sockets.target" ];
+      taipe-metrics.wantedBy = [ "sockets.target" ];
     };
   };
 }

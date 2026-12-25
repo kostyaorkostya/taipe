@@ -15,6 +15,7 @@ rustPlatform.buildRustPackage {
       ../Cargo.toml
       ../VERSION
       ../crates
+      ../packaging/systemd
       ../proto
     ];
   };
@@ -27,6 +28,13 @@ rustPlatform.buildRustPackage {
   ];
   dontCargoUseSystemLibs = true;
   doCheck = false;
+
+  postInstall = ''
+    install -D -m 0644 -t $out/share/taipe crates/taipe-redact/rules.toml
+    install -D -m 0644 -t $out/lib/systemd/system packaging/systemd/*.socket packaging/systemd/*.service
+    substituteInPlace $out/lib/systemd/system/*.service --replace-fail /usr/bin/ $out/bin/
+    install -D -m 0644 -t $out/lib/tmpfiles.d packaging/systemd/tmpfiles.d/taipe-collector.conf
+  '';
 
   meta = {
     description = "Keeps the session logs AI coding agents write and lets agents search them";
