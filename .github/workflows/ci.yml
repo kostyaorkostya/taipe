@@ -173,7 +173,11 @@ jobs:
           TAIPE_PERF_CGROUP=$cg/perf TAIPE_PERF_BINARIES=$PWD/target/debug uv run --directory perf pytest
 
   nixos:
-    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-26.04, ubuntu-26.04-arm]
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

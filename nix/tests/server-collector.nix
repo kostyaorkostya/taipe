@@ -4,6 +4,8 @@
 {
   name = "taipe-server-collector";
 
+  requiredFeatures.kvm = false;
+
   nodes = {
     server =
       { config, ... }:
