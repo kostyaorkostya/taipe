@@ -1,5 +1,5 @@
 use std::io::{self, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use argh::FromArgs;
@@ -63,17 +63,61 @@ struct ProcessArgs {
     process: Process,
 }
 
-fn main() -> ExitCode {
-    if std::env::args_os().skip(1).eq(["--version"]) {
-        return match writeln!(io::stdout(), "{VERSION}") {
-            Err(error) if error.kind() != io::ErrorKind::BrokenPipe => {
-                eprintln!("taipe-server: cannot write to standard output: {error}");
+impl Args {
+    /// Parses the command line as `argh::from_env` does, but returns the
+    /// exit status of `--version`, `--help` or a refused command line
+    /// rather than print with `println!`, which panics on a failed write.
+    fn parse() -> Result<Self, ExitCode> {
+        let mut args = Vec::new();
+        for arg in std::env::args_os() {
+            match arg.into_string() {
+                Ok(arg) => args.push(arg),
+                Err(arg) => {
+                    eprintln!("Invalid utf8: {}", arg.to_string_lossy());
+                    return Err(ExitCode::FAILURE);
+                }
+            }
+        }
+        let Some((path, rest)) = args.split_first() else {
+            eprintln!("No program name, argv is empty");
+            return Err(ExitCode::FAILURE);
+        };
+        let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+        if rest == ["--version"] {
+            return Err(printed(VERSION));
+        }
+        let name = Path::new(path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(path);
+        Self::from_args(&[name], &rest).map_err(|early| {
+            if early.status.is_ok() {
+                printed(&early.output)
+            } else {
+                eprintln!("{}\nRun {name} --help for more information.", early.output);
                 ExitCode::FAILURE
             }
-            _ => ExitCode::SUCCESS,
-        };
+        })
     }
-    let args: Args = argh::from_env();
+}
+
+/// Writes `text` and a newline to standard output, failing when it cannot,
+/// unless its reader closed it early.
+fn printed(text: &str) -> ExitCode {
+    match writeln!(io::stdout(), "{text}") {
+        Err(error) if error.kind() != io::ErrorKind::BrokenPipe => {
+            eprintln!("taipe-server: cannot write to standard output: {error}");
+            ExitCode::FAILURE
+        }
+        _ => ExitCode::SUCCESS,
+    }
+}
+
+fn main() -> ExitCode {
+    let args = match Args::parse() {
+        Ok(args) => args,
+        Err(exit) => return exit,
+    };
     match args.command {
         Command::Run(run) => {
             #[allow(unsafe_code)]
