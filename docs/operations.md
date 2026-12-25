@@ -334,6 +334,14 @@ with sockets of its own, `taipe-restore-admin.socket` and
   (`LISTEN_FDNAMES`), or unnamed in that order, as systemfd passes them.
   Each name takes one socket; one listening on `[::]` takes IPv4 too
   unless `BindIPv6Only=ipv6-only`. A socket of another name is reported.
+  The starter takes them when `LISTEN_FDS` is set and `LISTEN_PID` is
+  unset or its own process id; a `LISTEN_PID` that names another process,
+  or is not a number, leaves them untaken. It refuses to start, reporting
+  `the server did not start` with `<variable> does not describe the
+  sockets passed by socket activation`, when `LISTEN_FDS` is not a number
+  above 0, or is above 5 with no `LISTEN_FDNAMES`, when `LISTEN_FDNAMES`
+  does not hold as many names as `LISTEN_FDS` counts, or when
+  `LISTEN_FDS_FIRST_FD` is not a number.
   Without activation the starter binds the `listen` addresses.
 - The admin socket. Whoever can open it holds every capability over topics
   and identities, so its file permissions are the access control. The
@@ -722,6 +730,14 @@ server's executable, the build's version (`version`) and
 
 Events an operator acts on:
 
+- `the server did not start`, from the starter, with the error, when it
+  stops before it starts any process: it cannot open the server's
+  executable or read its configuration, the socket activation variables
+  do not describe the sockets
+  ([Running the server](#running-the-server)), or its configuration,
+  keys, limits, sockets or data directory stop the start.
+  Until it has set up its reports from the configuration, it is the line
+  `taipe-starter: the server did not start: ` followed by the error;
 - the public key and any previous keys, from each front as it starts
   serving, and from each ACL server an identity the first time it
   connects through a previous key (`an identity pins a previous key`);
