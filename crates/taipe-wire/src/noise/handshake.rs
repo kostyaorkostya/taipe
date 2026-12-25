@@ -527,7 +527,9 @@ impl Answer {
 impl ServerKeys {
     /// Reads the Noise message at the front of `hello`, a hello as
     /// [`HelloReader::held`] returns it, under the keys whose indices are
-    /// `candidates`, tried in turn, drawing nothing. Returns `None` if it
+    /// `candidates`, tried in turn. It draws nothing itself: `random` is the
+    /// source the reply's ephemeral key and KEM encapsulation are drawn
+    /// from once [`Opened::reply`] writes it. Returns `None` if it
     /// decrypts under none, names more padding than a hello carries, is
     /// shorter than its Noise message or longer than any hello, or if a
     /// candidate names no key or the same key as another.
@@ -620,8 +622,10 @@ pub struct Opened<L> {
 
 impl<L: Limits> Opened<L> {
     /// Replies to the hello announcing `limits`, the connection's `keys`,
-    /// its `lifetime`, in nanoseconds, and `start_nonce`, drawing what the
-    /// reply needs from `random`.
+    /// its `lifetime`, in nanoseconds, and `start_nonce`, drawing the mask
+    /// seed, the padding and the representative's tweak from `random`, and
+    /// the ephemeral key and KEM encapsulation from the source the hello
+    /// was opened with.
     ///
     /// # Errors
     ///

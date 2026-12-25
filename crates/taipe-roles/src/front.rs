@@ -237,7 +237,9 @@ impl Accepting {
 /// The state of a front that its connections share, whatever protocol they
 /// speak past the handshake.
 pub(crate) struct Gate {
-    /// The public keys of the server's keys, the primary key first.
+    /// The public keys of the server's keys, the primary key first. A hello
+    /// is passed to the key holder with each as a candidate, so only their
+    /// count is read.
     keys: Vec<[u8; KEY_LEN]>,
     key_holder: Rc<KeyHolderCalls>,
     fences: Rc<Fences>,
