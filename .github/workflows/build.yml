@@ -86,7 +86,7 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
         run: sudo scripts/cgroup-check.sh "dist/taipe-server-$TARGET"
-      - name: Run the example units of a server, a collector and a query CLI
+      - name: Run a server, a collector, a query CLI and every operation under the example units
         env:
           TARGET: ${{ matrix.target }}
         run: sudo scripts/units-check.sh "dist/taipe-$TARGET" "dist/taipe-server-$TARGET" "dist/taipe-collector-$TARGET"
