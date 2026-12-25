@@ -310,3 +310,23 @@ fn a_metrics_server_without_the_builds_digest_stops() {
         "{reported}"
     );
 }
+
+#[test]
+fn a_process_without_its_descriptors_listed_stops() {
+    let spawning = SPAWNING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let ran = Command::new(BIN)
+        .args(["process", "metrics"])
+        .env_remove("TAIPE_FDS")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    drop(spawning);
+    assert!(!ran.status.success());
+    let reported = String::from_utf8(ran.stderr).unwrap();
+    assert!(
+        reported.contains("TAIPE_FDS is not a list of names and descriptors"),
+        "{reported}"
+    );
+}
