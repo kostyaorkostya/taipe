@@ -12,7 +12,7 @@ usage() {
 	exit 2
 }
 
-[[ $# -eq 1 && $1 =~ ^[1-9][0-9]*$ ]] || usage
+[[ $# -eq 1 && $1 =~ ^[1-9][0-9]{0,9}$ ]] && (($1 <= 4294967295)) || usage
 seed=$1
 
 fuzz=$(cd "$(dirname "${BASH_SOURCE[0]}")/../fuzz" && pwd)
