@@ -136,6 +136,10 @@ the server module, whether or not it enables the server: it stops
 set `NIXOS_NO_CHECK=1`, which skips every pre-switch check. `boot` and
 `dry-activate` go ahead.
 
+A switch that changes a root's `owner` or `directory` restarts that
+root's mount and the collector, and exits 4 if a process holds the mount
+busy.
+
 ## The server's configuration file
 
 `taipe-server run --config <file>` starts the server. The file is TOML.
