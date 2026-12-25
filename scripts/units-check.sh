@@ -77,6 +77,7 @@ systemd-tmpfiles --create /etc/tmpfiles.d/taipe-collector.conf
 head -c32 /dev/urandom >/etc/taipe/server.key
 chmod 0600 /etc/taipe/server.key
 install -m 0644 "$units/server.toml" /etc/taipe/server.toml
+install -D -m 0644 "$units/../../crates/taipe-redact/rules.toml" /usr/share/taipe/rules.toml
 sed "s/192\.0\.2\.10/$address/" "$units/collector.toml" >/etc/taipe/collector.toml
 for unit in "${server_units[@]}" "${restore_units[@]}"; do
 	install -m 0644 "$units/$unit" "/etc/systemd/system/$unit"
