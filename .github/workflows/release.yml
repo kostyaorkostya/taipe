@@ -59,6 +59,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
+          COMMIT: ${{ github.sha }}
+        shell: bash
         run: |
           rm dist/taipe-bench-*
           sed -i '/ taipe-bench-/d' dist/SHA256SUMS
@@ -66,4 +68,12 @@ jobs:
           prerelease=()
           [[ $TAG != *-* ]] || prerelease=(--prerelease)
           gh release create "$TAG" --verify-tag --draft --generate-notes "${prerelease[@]}" dist/*
+          object=$(gh api "repos/{owner}/{repo}/git/ref/tags/$TAG" --jq '.object.type + " " + .object.sha')
+          while [[ $object == "tag "* ]]; do
+            object=$(gh api "repos/{owner}/{repo}/git/tags/${object#tag }" --jq '.object.type + " " + .object.sha')
+          done
+          [[ $object == "commit $COMMIT" ]] || {
+            echo "tag $TAG now names $object, not the commit $COMMIT this run built; the release stays a draft" >&2
+            exit 1
+          }
           gh release edit "$TAG" --draft=false
