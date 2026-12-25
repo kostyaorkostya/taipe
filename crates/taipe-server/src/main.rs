@@ -75,7 +75,6 @@ impl Args {
             eprintln!("No program name, argv is empty");
             return Err(ExitCode::FAILURE);
         };
-        let path = path.to_string_lossy();
         let mut rest = Vec::new();
         for arg in args {
             match arg.into_string() {
@@ -90,11 +89,11 @@ impl Args {
         if rest == ["--version"] {
             return Err(printed(VERSION));
         }
-        let name = Path::new(&*path)
+        let name = Path::new(&path)
             .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or(&path);
-        Self::from_args(&[name], &rest).map_err(|early| {
+            .unwrap_or(&path)
+            .to_string_lossy();
+        Self::from_args(&[&name], &rest).map_err(|early| {
             if early.status.is_ok() {
                 printed(&early.output)
             } else {
