@@ -56,9 +56,9 @@ indexes/<topic id in hex>/index.db   one index per topic
 - The starter makes nothing under the data directory until it has read
   the rules file and the keys, set up the limits and taken every socket,
   and it refuses a configured socket path in the data directory
-  ([operations.md](../operations.md)). So a start refused for any of
-  these, in either mode, leaves a missing data directory missing and an
-  empty one empty.
+  ([operations.md](../operations.md)). So a start refused for its rules
+  file, a key, its limits or a socket, in either mode, leaves a missing
+  data directory missing and an empty one empty.
 - At every start, in either mode, before it makes anything under the
   data directory or starts any process, the starter refuses a data
   directory whose `format` holds another version or no version, and one

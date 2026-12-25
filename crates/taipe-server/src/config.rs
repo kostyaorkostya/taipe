@@ -401,8 +401,7 @@ pub enum ConfigError {
     #[error("listen.{1} must be a path other than listen.{0}, as each is a socket of its own")]
     SharedSocketPath(&'static str, &'static str),
     #[error(
-        "listen.{key} must be a path outside data, so that a start the starter refuses leaves \
-         data as it was, and {} is in it",
+        "listen.{key} must be a path outside data, and {} is in it",
         .path.display()
     )]
     SocketInData { key: &'static str, path: PathBuf },
@@ -1125,8 +1124,7 @@ mod tests {
         assert_eq!(
             validated(&real, "admin", &socket).unwrap_err().to_string(),
             format!(
-                "listen.admin must be a path outside data, so that a start the starter refuses \
-                 leaves data as it was, and {} is in it",
+                "listen.admin must be a path outside data, and {} is in it",
                 socket.display()
             )
         );
