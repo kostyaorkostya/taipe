@@ -30,14 +30,19 @@ verify_unit() {
 	}
 }
 
-shells=()
-while IFS= read -r -d '' file; do
-	first=
-	IFS= read -r first <"$file" || true
-	if [[ $first =~ ^#!.*[/[:space:]](ba|da)?sh([[:space:]]|$) ]]; then
-		shells+=("$file")
-	fi
-done < <(find scripts packaging -type f -print0 | sort -z)
+shell_scripts() {
+	local file first
+	printf '%s\0' scripts/*.sh
+	while IFS= read -r -d '' file; do
+		first=
+		IFS= read -r first <"$file" || true
+		if [[ $first =~ ^#!.*[/[:space:]](ba|da)?sh([[:space:]]|$) ]]; then
+			printf '%s\0' "$file"
+		fi
+	done < <(find scripts packaging -type f -print0)
+}
+
+mapfile -d '' -t shells < <(shell_scripts | sort -zu)
 
 check "shellcheck -S warning on ${#shells[@]} scripts" shellcheck -S warning "${shells[@]}"
 # A printer flag turns off .editorconfig, whose [*] section would indent a
