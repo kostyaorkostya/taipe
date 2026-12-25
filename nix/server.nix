@@ -65,49 +65,54 @@ in
     };
   };
 
-  config = lib.mkIf cfg.enable {
-    services.taipe-server.settings = {
-      data = lib.mkDefault "/var/lib/taipe";
-      key = "server.key";
-      listen.admin = lib.mkDefault "/run/taipe/admin.sock";
-    };
-
-    environment.etc."taipe/server.toml".source = configFile;
-    environment.systemPackages = [ cfg.package ];
-    systemd.packages = [ units ];
-
-    systemd.services.taipe-server = {
-      wantedBy = [ "multi-user.target" ];
-      restartTriggers = [ configFile ];
-      serviceConfig.LoadCredential = keyCredential;
-    };
-    systemd.services.taipe-server-restore.serviceConfig.LoadCredential = keyCredential;
-
-    system.preSwitchChecks.taipe-server-restore = ''
-      case "''${2-}" in
-      switch | test | check)
-        case $(${config.systemd.package}/bin/systemctl is-active taipe-server-restore.service || true) in
-        active | activating | reloading | refreshing)
-          echo "taipe-server-restore.service is running: a switch would stop it. Stop it first, or set NIXOS_NO_CHECK=1."
-          exit 1
+  config = lib.mkMerge [
+    {
+      # Unconditional: a switch runs the new configuration's checks, and one
+      # that disables the server would stop a running restore.
+      system.preSwitchChecks.taipe-server-restore = ''
+        case "''${2-}" in
+        switch | test | check)
+          case $(${config.systemd.package}/bin/systemctl is-active taipe-server-restore.service || true) in
+          active | activating | reloading | refreshing)
+            echo "taipe-server-restore.service is running: a switch would stop it. Stop it first, or set NIXOS_NO_CHECK=1."
+            exit 1
+            ;;
+          esac
           ;;
         esac
-        ;;
-      esac
-    '';
+      '';
+    }
+    (lib.mkIf cfg.enable {
+      services.taipe-server.settings = {
+        data = lib.mkDefault "/var/lib/taipe";
+        key = "server.key";
+        listen.admin = lib.mkDefault "/run/taipe/admin.sock";
+      };
 
-    systemd.sockets = {
-      taipe-ingest = {
-        wantedBy = [ "sockets.target" ];
-        listenStreams = listenOn cfg.sockets.ingest;
+      environment.etc."taipe/server.toml".source = configFile;
+      environment.systemPackages = [ cfg.package ];
+      systemd.packages = [ units ];
+
+      systemd.services.taipe-server = {
+        wantedBy = [ "multi-user.target" ];
+        restartTriggers = [ configFile ];
+        serviceConfig.LoadCredential = keyCredential;
       };
-      taipe-query = {
-        wantedBy = [ "sockets.target" ];
-        listenStreams = listenOn cfg.sockets.query;
+      systemd.services.taipe-server-restore.serviceConfig.LoadCredential = keyCredential;
+
+      systemd.sockets = {
+        taipe-ingest = {
+          wantedBy = [ "sockets.target" ];
+          listenStreams = listenOn cfg.sockets.ingest;
+        };
+        taipe-query = {
+          wantedBy = [ "sockets.target" ];
+          listenStreams = listenOn cfg.sockets.query;
+        };
+        taipe-admin.wantedBy = [ "sockets.target" ];
+        taipe-backup.wantedBy = [ "sockets.target" ];
+        taipe-metrics.wantedBy = [ "sockets.target" ];
       };
-      taipe-admin.wantedBy = [ "sockets.target" ];
-      taipe-backup.wantedBy = [ "sockets.target" ];
-      taipe-metrics.wantedBy = [ "sockets.target" ];
-    };
-  };
+    })
+  ];
 }
