@@ -222,22 +222,27 @@ search_denied() {
 	if refusal=$(search --json "$marker" 2>/dev/null); then return 1; fi
 	jq -e '.refused == "denied"' <<<"$refusal" >/dev/null
 }
-status_shows_no_log() {
-	server_status | jq -se --arg id "$topic" 'any(.[]; .kind == "topic" and .id == $id and .state == "archived" and .log_end == null)' >/dev/null
+status_shows_archived() {
+	server_status | jq -se --arg id "$topic" 'any(.[]; .kind == "topic" and .id == $id and .state == "archived")' >/dev/null
 }
-collector_exited() {
+log_removed() {
+	[[ ! -e /var/lib/private/taipe/logs/$topic/log.db ]]
+}
+collector_gave_up() {
 	[[ $(systemctl show --property=ActiveState --value taipe-collector.service) == failed &&
-		$(systemctl show --property=ExecMainStatus --value taipe-collector.service) == "$1" ]]
+		$(systemctl show --property=ExecMainStatus --value taipe-collector.service) == "$1" &&
+		$(systemctl show --property=NRestarts --value taipe-collector.service) == 0 ]]
 }
 check "the topic archives with the collector running" archives
 check "the topic lists as archived" lists_archived
 check "the reader's search of the archived topic is denied" search_denied
-check "status shows the archived topic without a log" status_shows_no_log
+check "status shows the topic archived" status_shows_archived
+check "the archived topic's log is removed" eventually log_removed
 second=m$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')
 printf '{"type":"user","sessionId":"s1","uuid":"u2","timestamp":"2026-12-19T10:01:00.000Z","message":{"role":"user","content":"find %s please"}}\n' "$second" >>~agent/.claude/projects/proj/s1.jsonl
-check "the collector is denied and exits with status 3" eventually collector_exited 3
+check "the collector is denied and exits with status 3, not restarted" eventually collector_gave_up 3
 sleep 1
-check "the collector's unit stays down" collector_exited 3
+check "the collector's unit stays down" collector_gave_up 3
 
 unarchives() {
 	"${admin[@]}" topic unarchive agents "$archive" >/dev/null
@@ -257,6 +262,21 @@ restore_unit_failed() {
 	[[ $(systemctl show --property=ActiveState --value taipe-server-restore.service) == failed &&
 		$(systemctl show --property=SubState --value taipe-server-restore.service) == failed ]]
 }
+server_units_stopped() {
+	local unit state
+	for unit in "${server_units[@]}"; do
+		state=$(systemctl show --property=ActiveState --value "$unit")
+		[[ $state == inactive ]] || {
+			echo "$unit is $state"
+			return 1
+		}
+	done
+}
+server_restarted() {
+	local now
+	now=$(systemctl show --property=MainPID --value taipe-server.service)
+	[[ $now != 0 && $now != "$1" ]]
+}
 restore_refused() {
 	! systemctl start taipe-server-restore.service 2>/dev/null && eventually restore_unit_failed
 }
@@ -273,14 +293,18 @@ log_ends_at() {
 }
 check "a third backup is taken" backs_up 3
 systemctl stop taipe-collector.service
+server_before=$(systemctl show --property=MainPID --value taipe-server.service)
 check "the restore unit refuses a state directory that holds something" restore_refused
+check "the refused restore unit leaves the server and its sockets stopped" server_units_stopped
 find /var/lib/private/taipe -mindepth 1 -delete
 systemctl reset-failed taipe-server-restore.service
 check "the restore unit starts on an empty state directory" systemctl start taipe-server-restore.service
+check "the server and its sockets stay stopped while the restore unit runs" server_units_stopped
 check "taipe-server-restore.service exposure at most 0.4" exposed_at_most taipe-server-restore.service 4
 check "the third backup restores through the restore unit's sockets" restores
 systemctl stop taipe-server-restore.service taipe-restore-admin.socket taipe-restore-backup.socket
 check "the server starts again after the restore" systemctl start "${server_units[@]}"
+check "the server runs as a new process after the restore" server_restarted "$server_before"
 check "the collector starts again after the restore" systemctl start taipe-collector.service
 check "the reader finds both markers with the credentials issued before" eventually finds_both
 check "status shows the log at the end it had" eventually log_ends_at "$log_end"
