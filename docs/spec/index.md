@@ -462,13 +462,13 @@ Anthropic Messages API (https://platform.claude.com/docs/en/api/messages):
 - A record parses when its line is a JSON object that holds no key of
   the record twice ([Untrusted input](#untrusted-input)), whose `type`,
   `uuid`, `sessionId`, `agentId` and `timestamp` are each a UTF-8 string
-  or null where present, whose `message` and `content` are UTF-8, and in which
-  every string the parser reads and every value it takes strings from
-  can be read: none holds a number out of range or an escape that is no
-  character. A record whose doc is of its strings outside the wrapper
-  keys parses only when its whole line is UTF-8. Any other is a line that
-  does not parse: one `Other` doc of its raw text, dated by the entry's
-  stored time.
+  or null where present, whose `message` and `content` are UTF-8, and in
+  which every string the parser reads and every value it takes strings
+  from can be read: none holds a number out of range or an escape that
+  is no character. A record whose doc is of its strings outside the
+  wrapper keys parses only when its whole line is UTF-8. Any other is a
+  line that does not parse: one `Other` doc of its raw text, dated by the
+  entry's stored time.
 - Every record with both `sessionId` and `agentId`, whether it yields
   docs or not, states the parent link from `<sessionId>/<agentId>` to
   `sessionId`. A line that does not parse, and a stub, state none.
