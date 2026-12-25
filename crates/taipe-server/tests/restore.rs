@@ -444,8 +444,8 @@ fn backup_file(path: &Path, sections: usize) {
 }
 
 /// Asserts that `refused`, a restore of `file`, failed with `said` after
-/// the restore began, and that the server of `dir` refuses another restore
-/// of it for that reason.
+/// the restore began, and that the server of `dir` then refuses another
+/// restore of it before it begins, saying a restore has begun.
 fn failed_after_it_began(dir: &Path, file: &Path, refused: &Output, said: &str) {
     assert_eq!(refused.status.code(), Some(1), "{said}");
     let stderr = String::from_utf8_lossy(&refused.stderr);
@@ -454,11 +454,13 @@ fn failed_after_it_began(dir: &Path, file: &Path, refused: &Output, said: &str) 
         "{stderr}"
     );
     let again = restore(dir, file);
+    assert_eq!(again.status.code(), Some(1), "{said}");
     let stderr = String::from_utf8_lossy(&again.stderr);
     assert!(
         stderr.contains("a restore has begun in the data directory"),
         "{said}: {stderr}"
     );
+    assert!(!stderr.contains("the restore "), "{said}: {stderr}");
 }
 
 #[test]
