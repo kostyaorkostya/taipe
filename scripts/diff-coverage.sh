@@ -3,7 +3,7 @@
 set -euo pipefail
 
 usage() {
-	echo "usage: ${0##*/} [-r BASE] [CARGO-LLVM-COV-ARG...]" >&2
+	echo "usage: ${0##*/} [-r BASE] [CARGO-LLVM-COV-REPORT-ARG...]" >&2
 	exit 2
 }
 

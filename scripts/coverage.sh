@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Runs the workspace tests under cargo-llvm-cov, forwarding arguments to its
-# report.
+# Runs the workspace tests under cargo-llvm-cov and reports their coverage,
+# forwarding arguments to `cargo llvm-cov report`.
 set -euo pipefail
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
