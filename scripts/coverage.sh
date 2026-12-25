@@ -12,9 +12,9 @@ cd "$repo"
 export LLVM_PROFILE_FILE_NAME='taipe-%p-%m%c.profraw'
 export RUSTFLAGS="${RUSTFLAGS-} -C llvm-args=-runtime-counter-relocation"
 
-# A process killed while the runtime writes its profile, before main, leaves
-# it cut short; the starter kills processes as it stops. Such a profile holds
-# no counts that matter, so the merge goes on past it, warning on stderr.
+# --no-report also keeps the profiles of earlier runs, which the report would
+# merge; cargo-llvm-cov's README has `clean --workspace` come first.
+cargo llvm-cov clean --workspace
 cargo llvm-cov --workspace --locked --no-report
 
 # A process run under a umask that clears the owner's read, as the backup
@@ -23,4 +23,7 @@ cargo llvm-cov --workspace --locked --no-report
 target=$(cargo metadata --format-version 1 --no-deps | jq -r .target_directory)
 find "$target/llvm-cov-target" -maxdepth 1 -name '*.profraw' -exec chmod u+r {} +
 
+# A process killed while the runtime writes its profile, before main, leaves
+# it cut short; the starter kills processes as it stops. Such a profile holds
+# no counts that matter, so the merge goes on past it, warning on stderr.
 cargo llvm-cov report --failure-mode=all "$@"
