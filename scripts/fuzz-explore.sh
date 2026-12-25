@@ -5,6 +5,7 @@
 set -euo pipefail
 
 seconds_per_target=900
+seconds_per_input=60
 
 usage() {
 	echo "usage: ${0##*/} SEED" >&2
@@ -28,7 +29,7 @@ for source in fuzz_targets/*.rs; do
 		seeds=("seeds/$target")
 	fi
 	mkdir -p "corpus/$target"
-	if ! cargo fuzz run --target "$host" "$target" "corpus/$target" "${seeds[@]}" -- -max_total_time="$seconds_per_target" -seed="$seed"; then
+	if ! cargo fuzz run --target "$host" "$target" "corpus/$target" "${seeds[@]}" -- -max_total_time="$seconds_per_target" -timeout="$seconds_per_input" -seed="$seed"; then
 		failed+=("$target")
 	fi
 done
