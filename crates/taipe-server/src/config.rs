@@ -249,8 +249,10 @@ impl Location {
     }
 
     /// Whether `inner` leads to what `self` leads to or below it, telling
-    /// directories apart by their device and inode, so that a symbolic link
-    /// or a bind mount leading into `self` is seen.
+    /// directories apart by their device and inode, so that `inner` reaching
+    /// `self` through a symbolic link, a `..`, or a bind mount of `self` or
+    /// of a directory above it is seen. A bind mount of a directory inside
+    /// `self` is not: `..` at its root leaves the mount.
     fn holds(&self, inner: &Self) -> bool {
         let at = Self::identity(&self.dir);
         if !self.below.is_empty() {
