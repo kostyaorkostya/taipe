@@ -3,9 +3,9 @@
 # by the install steps of docs/operations.md, runs a server and a collector
 # reading an agent's transcripts under the packages' units and a query CLI
 # against them, checks the sandbox the units ask for is in force, and takes a
-# backup, an archiving, an unarchiving and a restore through the units. It
-# adds users, packages and files to this machine, so run it as root on a
-# disposable one.
+# backup, an archiving, an unarchiving, a reinstall and an upgrade with a
+# restore through the units. It adds users, packages and files to this
+# machine, so run it as root on a disposable one.
 set -euo pipefail
 
 usage() {
@@ -23,6 +23,7 @@ server_sockets=(taipe-ingest.socket taipe-query.socket taipe-admin.socket taipe-
 server_units=("${server_sockets[@]}" taipe-server.service)
 restore_units=(taipe-restore-admin.socket taipe-restore-backup.socket taipe-server-restore.service)
 collector_units=(srv-taipe-roots-claude.mount taipe-collector.service)
+server_package=$2
 address=127.0.0.1
 failed=0
 
@@ -209,6 +210,16 @@ check "the transcript shows as the collector's in the mount" test "$(stat -c %u 
 check "another user cannot reach the mount" reader_cannot_reach
 check "the agent's own file is still the agent's" test "$(stat -c %u ~agent/.claude/projects/proj/s1.jsonl)" = "$agent_uid"
 
+server_restarted() {
+	local now
+	now=$(systemctl show --property=MainPID --value taipe-server.service)
+	[[ $now != 0 && $now != "$1" ]]
+}
+server_before=$(systemctl show --property=MainPID --value taipe-server.service)
+dpkg -i "$server_package"
+check "reinstalling taipe-server restarts the running server" server_restarted "$server_before"
+check "every process of the reinstalled server runs, started once" processes_up
+
 files=$(mktemp -d)
 archive_file=$files/agents.archive
 backs_up() {
@@ -286,11 +297,6 @@ server_units_stopped() {
 		}
 	done
 }
-server_restarted() {
-	local now
-	now=$(systemctl show --property=MainPID --value taipe-server.service)
-	[[ $now != 0 && $now != "$1" ]]
-}
 restore_refused() {
 	! systemctl start taipe-server-restore.service 2>/dev/null && eventually restore_unit_failed
 }
@@ -310,14 +316,17 @@ systemctl stop taipe-collector.service
 server_before=$(systemctl show --property=MainPID --value taipe-server.service)
 check "the restore unit refuses a data directory that holds something" restore_refused
 check "the refused restore unit leaves the server and its sockets stopped" server_units_stopped
-find /var/lib/private/taipe -mindepth 1 -delete
 systemctl reset-failed taipe-server-restore.service
+systemctl disable --now taipe-ingest.socket taipe-query.socket taipe-admin.socket taipe-backup.socket taipe-metrics.socket taipe-server.service
+dpkg -i "$server_package"
+check "an upgrade starts none of the server's disabled units" server_units_stopped
+find /var/lib/private/taipe -mindepth 1 -delete
 check "the restore unit starts on an empty data directory" systemctl start taipe-server-restore.service
 check "the server and its sockets stay stopped while the restore unit runs" server_units_stopped
 check "taipe-server-restore.service exposure at most 0.4" exposed_at_most taipe-server-restore.service 4
 check "the third backup restores through the restore unit's sockets" restores
 systemctl stop "${restore_units[@]}"
-check "the server starts again after the restore" systemctl start "${server_units[@]}"
+check "the server starts again after the restore" systemctl enable --now "${server_units[@]}"
 check "the server runs as a new process after the restore" server_restarted "$server_before"
 check "the collector starts again after the restore" systemctl start taipe-collector.service
 check "the reader finds both markers with the credentials issued before" eventually finds_both
