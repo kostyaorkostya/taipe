@@ -104,6 +104,10 @@ in
       where = rootPath name;
       options = "bind,ro,X-mount.idmap=${idmap root}";
       mountConfig.DirectoryMode = "0700";
+      # A switch reloads a mount whose Options= alone changed, and a remount
+      # cannot change an idmap. restartTriggers would name its store file
+      # after the list entry, which is no valid name.
+      unitConfig.X-Restart-Triggers = "${root.directory} ${idmap root}";
     }) cfg.roots;
 
     systemd.services.taipe-collector = {

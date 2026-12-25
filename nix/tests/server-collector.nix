@@ -34,11 +34,18 @@
       { nodes, ... }:
       {
         imports = [ self.nixosModules.collector ];
+        system.switch.enable = true;
         systemd.services.taipe-collector.wantedBy = pkgs.lib.mkForce [ ];
         users.users.agent = {
           isNormalUser = true;
           uid = 1000;
         };
+        users.users.agent2 = {
+          isNormalUser = true;
+          uid = 1001;
+        };
+        specialisation.owned-by-agent2.configuration.services.taipe-collector.roots.claude.owner =
+          pkgs.lib.mkForce "agent2";
         services.taipe-collector = {
           enable = true;
           credentialFile = "/etc/taipe/collector.credential";
@@ -436,5 +443,48 @@
 
       with subtest("every process of the restarted server runs, started once"):
           server.succeed(processes_up)
+
+
+      def root_mount_id() -> str:
+          return collector.succeed(
+              "findmnt --noheadings --output ID --mountpoint /srv/taipe/roots/claude"
+          ).strip()
+
+
+      mount_before = root_mount_id()
+      collector_before = collector.get_unit_property("taipe-collector.service", "MainPID")
+      with subtest("a switch that changes nothing leaves the root's mount and the collector as they were"):
+          collector.succeed(f"{switch} test")
+          assert root_mount_id() == mount_before, mount_before
+          pid = collector.get_unit_property("taipe-collector.service", "MainPID")
+          assert pid == collector_before != "0", pid
+
+      overflow_uid = collector.succeed("cat /proc/sys/fs/overflowuid").strip()
+      agent2_file = f"{agent_root}/proj/agent2"
+      collector.succeed(
+          f"chmod -R g+rX {agent_root}",
+          f"install -o agent2 -g users -m 0600 /dev/null {agent2_file}",
+      )
+      with subtest("a switch that changes the root's owner goes ahead"):
+          collector.succeed(
+              "/run/current-system/specialisation/owned-by-agent2/bin/switch-to-configuration test"
+          )
+      with subtest("the switch mounted the root again"):
+          assert root_mount_id() != mount_before, mount_before
+      with subtest("the new owner's file shows as the collector's in the mount"):
+          owner = collector.succeed("stat -c %u /srv/taipe/roots/claude/proj/agent2")
+          assert owner.strip() == collector_uid, owner
+      with subtest("the old owner's file shows as the overflow uid in the mount"):
+          owner = collector.succeed("stat -c %u /srv/taipe/roots/claude/proj/s1.jsonl")
+          assert owner.strip() == overflow_uid, owner
+      with subtest("the switch restarted the collector"):
+          collector.wait_for_unit("taipe-collector.service")
+          collector_pid = collector.get_unit_property("taipe-collector.service", "MainPID")
+          assert collector_pid not in ("0", collector_before), collector_pid
+      with subtest("the restarted collector sees the new owner's file as its own"):
+          owner = collector.succeed(
+              f"nsenter --target {collector_pid} --mount stat -c %u /srv/taipe/roots/claude/proj/agent2"
+          )
+          assert owner.strip() == collector_uid, owner
     '';
 }
