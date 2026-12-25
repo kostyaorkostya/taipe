@@ -38,6 +38,23 @@ jobs:
           mkdir "$RUNNER_TEMP/actionlint"
           tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP/actionlint" actionlint
           echo "$RUNNER_TEMP/actionlint" >>"$GITHUB_PATH"
+      - name: Put the systemd-analyze of Debian trixie, the oldest supported system, on PATH
+        run: |
+          docker build --tag systemd-trixie - <<'EOF'
+          FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+          RUN rm /etc/apt/sources.list.d/debian.sources \
+              && echo 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20261218T000000Z trixie main' >/etc/apt/sources.list \
+              && apt-get update \
+              && apt-get install --yes --no-install-recommends systemd
+          EOF
+          mkdir "$RUNNER_TEMP/systemd"
+          cat >"$RUNNER_TEMP/systemd/systemd-analyze" <<'EOF'
+          #!/bin/sh
+          exec docker run --rm --volume "$PWD:$PWD:ro" --workdir "$PWD" systemd-trixie systemd-analyze "$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/systemd/systemd-analyze"
+          echo "$RUNNER_TEMP/systemd" >>"$GITHUB_PATH"
+          "$RUNNER_TEMP/systemd/systemd-analyze" --version | grep "^systemd 257 "
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo deny --locked check
