@@ -41,7 +41,10 @@ Sees uniformly random bytes in writes of random size: no length or message
 boundary travels in the clear, and the ephemeral keys travel as
 Elligator2 representatives, which look uniform
 ([spec/wire.md](spec/wire.md),
-[ADR 0020](decisions/0020-unobservable-wire.md)). One who records traffic
+[ADR 0020](decisions/0020-unobservable-wire.md)). One who also holds the
+server's public key, as every credential does, learns no more from a
+handshake's bytes: nothing outside its encryption depends on that key or
+on a message's length. One who records traffic
 to decrypt it with a later quantum computer gets no content, since the
 keys of a connection also depend on ML-KEM-768
 ([ADR 0018](decisions/0018-hybrid-forward-secrecy-with-ml-kem-768.md)).
@@ -288,9 +291,9 @@ take the server's keys, decrypt a recorded hello or get a forged hello
 accepted: the ACL server admits a hello only by the ticket its key holder
 sealed ([ADR 0034](decisions/0034-a-key-holder-per-group.md)). Of the
 hellos it hands on, it learns whether each decrypted under one of the
-server's keys and whether the ACL server admitted it or told it busy, and
-it can spot a replay of one it saw; it never learns why a hello was
-refused.
+server's keys, under which and how long it is, and whether the ACL
+server admitted it or told it busy, and it can spot a replay of one it
+saw; it never learns why a hello was refused.
 
 The query worker alone holds the cursor key
 ([spec/processes.md](spec/processes.md#the-cursor-key)), so a query front

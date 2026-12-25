@@ -68,8 +68,8 @@ A handshake message is, in order:
 | Bytes | Content |
 |---|---|
 | 32 | The Elligator2 representative of the sender's ephemeral public key |
-| 2 | The length of the rest, big-endian `u16`, XORed with the mask |
 | rest | What follows the ephemeral key in the Noise message |
+| 0 to 1023 | Padding |
 
 - The Noise transcript uses the point, not the representative: a sender
   replaces the first 32 bytes of the message Noise wrote with a
@@ -80,11 +80,11 @@ A handshake message is, in order:
   added to it, as `elligator2::generate` does. The representative is drawn
   with a random tweak that picks the map's branch and fills its two high
   bits. Static keys are ordinary X25519 keys.
-- The mask is the first two bytes of BLAKE3 in key derivation mode with the
-  context `taipe hello length v1`, over the server's static public key (32
-  bytes) and then the representative (32 bytes).
 - The KEM public key and ciphertext travel encrypted, as `hfs` places them
   after a DH, so they take no encoding of their own.
+- The Noise message has one size for each message on each listener, given
+  below. Its payload ends with the length of the padding, big-endian
+  `u16`, from 0 to 1023.
 
 The hello, Noise message 1, has this rest:
 
@@ -92,21 +92,22 @@ The hello, Noise message 1, has this rest:
 |---|---|
 | 1184 + 16 | The KEM public key, encrypted |
 | 32 + 16 | The client's static public key, encrypted |
-| 8 + padding + 16 | The payload, encrypted |
+| 8 + 2 + 16 | The payload, encrypted |
 
 Its payload is the client's clock as big-endian `u64` nanoseconds since the
-Unix epoch, then padding. The rest is 1272 to 2295 bytes long.
+Unix epoch, then the length of the padding. Its Noise message is 1306
+bytes long, and the hello 1306 to 2329.
 
 The reply, Noise message 2, has this rest:
 
 | Bytes | Content |
 |---|---|
 | 1088 + 16 | The KEM ciphertext, encrypted |
-| (124 for ingest, 116 for query) + padding + 16 | The payload, encrypted |
+| (124 for ingest, 116 for query) + 2 + 16 | The payload, encrypted |
 
 Its payload is the mask seed, the connection's request key and response
-key, its lifetime, the start nonce, and the limits the client must keep,
-then padding:
+key, its lifetime, the start nonce, the limits the client must keep, and
+the length of the padding:
 
 | Bytes | Content |
 |---|---|
@@ -117,16 +118,19 @@ then padding:
 | 8 | The start nonce |
 | 8 | The line ceiling in bytes, big-endian `u64`; ingest only |
 | 4 | `max_in_flight`, big-endian `u32` |
+| 2 | The length of the padding, big-endian `u16` |
 
-The rest is 1244 to 2267 bytes long for ingest and 1236 to 2259 for query.
+Its Noise message is 1278 bytes long for ingest and 1270 for query, and
+the reply 1278 to 2301 and 1270 to 2293.
 
 On the ingest listener the start nonce is 8 bytes the key holder draws at
 random once, as it starts, and writes in every reply until it exits. On
 the query listener it is 8 zero bytes, and a client ignores it. The
 collector reads it as [collector.md](collector.md#the-start-nonce) states.
 
-Padding is a uniformly random 0 to 1023 bytes in each message. A receiver
-ignores its content.
+Padding is 0 to 1023 bytes in each message, its length uniformly random
+and its bytes random. It is outside the Noise message, so nothing
+encrypts or authenticates it, and a receiver ignores its content.
 
 ### What the server does with a hello
 
@@ -143,21 +147,18 @@ ignores its content.
   answers a hello to any of them through the key it is to. Nothing on the
   wire names that key
   ([ADR 0030](../decisions/0030-previous-server-keys-by-trial-decryption.md)).
-- The server unmasks a hello's length under each of its keys. A key under
-  which the length is outside the shortest and longest rest above is ruled
-  out, and a hello is discarded from its header once every key is. The
-  server tries a key once the bytes so far are as long as the hello under
-  that key, and builds its handshake state only then, so before that it
-  holds at most the longest hello. Bytes past a hello's length under a key
-  rule that key out: a client sends nothing between its hello and the
-  reply.
+- The server tries each of its keys on a hello's Noise message, the
+  primary key first, and answers only once it holds the padding the
+  payload names as well, so it holds at most the longest hello. A byte
+  past the padding, read before the reply, makes the hello a bad one: a
+  client sends nothing between its hello and the reply.
 - The server never reacts to a bad hello. One that does not decode, fails
-  its AEAD, names an unknown key, or is stale or replayed is read and
-  discarded with everything after it, and the connection closes when the
-  client gives up or at a deadline counted from accept. The deadline is the
-  same whether the server still waits for a hello or already discards one,
-  and is drawn once by each front as it starts, between two configured
-  bounds
+  its AEAD, names more than 1023 bytes of padding, names an unknown key,
+  or is stale or replayed is read and discarded with everything after it,
+  and the connection closes when the client gives up or at a deadline
+  counted from accept. The deadline is the same whether the server still
+  waits for a hello or already discards one, and is drawn once by each
+  front as it starts, between two configured bounds
   ([ADR 0020](../decisions/0020-unobservable-wire.md)).
 - A front holds a capped number of handshakes in progress, in all and for
   each source. At the first cap it stops accepting; past the second it
@@ -171,10 +172,10 @@ ignores its content.
   fenced, closed nor past the end of their lifetime (see Lifetime),
   except those the hello would fence. A connection told busy is not
   counted.
-- The client checks the reply's length against its service's shortest and
-  longest rest, and fails the connection on any other length, or on a
-  reply whose line ceiling is below 4352 bytes or whose `max_in_flight`
-  is zero.
+- The client reads the reply's Noise message, of its service's size,
+  then the padding it names, and fails the connection on a reply that
+  names more than 1023 bytes of padding, whose line ceiling is below 4352
+  bytes or whose `max_in_flight` is zero.
 - A client that gets no reply must not try an older major version.
 - Each of the server's public keys is derived from its private key, never
   configured beside it.

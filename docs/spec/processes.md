@@ -348,34 +348,42 @@ A front, its key holder and its ACL server share the server's side of a
 handshake ([ADR 0034](../decisions/0034-a-key-holder-per-group.md));
 [wire.md](wire.md) states what a client sees of it.
 
-- The front unmasks a hello's length under each public key. Each time the
-  bytes reach the hello's length under some keys, it calls its key holder
-  with the hello, its representative decoded to the point, and the
-  indices of those keys.
+- Once the bytes of a hello reach its Noise message
+  ([wire.md](wire.md#handshake-messages)), the front calls its key holder
+  with the indices of every key, in order, and the bytes of the hello it
+  holds when the call's turn comes, its representative decoded to the
+  point.
 - The front makes one call to its key holder at a time, each with its
-  connection's handshake deadline; a connection calls for a hello's next
-  length only once its previous call is answered. A call's place among the
-  waiting calls is decided when it is queued: a call queued while its
-  front had a hello from its source admitted recently, within the past
-  hour or within `<service>.connection_ttl` if that is longer, goes ahead
-  of every waiting call queued otherwise; a busy or refused hello does not
-  count. Among the calls that go ahead, and among the others, the front
+  connection's handshake deadline; a connection makes its second call
+  only once its first is answered. A call's place among the waiting calls
+  is decided when it is queued: a call queued while its front had a hello
+  from its source admitted recently, within the past hour or within
+  `<service>.connection_ttl` if that is longer, goes ahead of every
+  waiting call queued otherwise; a busy or refused hello does not count. Among the calls that go ahead, and among the others, the front
   shares the key holder between the prefixes of the calls' sources, the
   /24 of an IPv4 source and the /48 of an IPv6 one, then within a prefix
   between sources, charging each call the number of keys it lists; a
   source's calls go in the order they were queued. A call still waiting
-  when its connection's handshake ends leaves the queue unmade. A call
-  whose deadline passes counts as an answer that no key decrypts the
-  hello.
+  when its connection's handshake ends, or when the front has discarded
+  its hello, leaves the queue unmade. A call whose deadline passes counts
+  as an answer that no key decrypts the hello.
 - A front keeps at most `<service>.front.max_connections` sources with a
   hello admitted recently, and past them forgets the source whose last
   admission is the oldest.
 - The key holder answers that no key decrypts the hello when the hello is
-  longer than a hello can be ([wire.md](wire.md)), when an index is
-  outside its keys or repeats another, or when none of the listed keys
-  decrypts it. The front then reads on for the keys under which the hello
-  is longer, and discards it once none is left.
-- When a key decrypts the hello, the key holder draws a connection id of
+  shorter than its Noise message or longer than a hello can be
+  ([wire.md](wire.md)), when an index is outside its keys or repeats
+  another, when none of the listed keys, tried in order, decrypts its
+  Noise message, when its payload names more padding than a hello can
+  carry, or when the hello is longer than its Noise message and the
+  padding it names. The front then discards the hello.
+- When a key decrypts the hello and it is shorter than its Noise message
+  and the padding it names, the key holder answers with that key's index
+  and the hello's length, and draws and mints nothing. The front reads on
+  until it holds that length, then calls again with that index alone. It
+  discards the hello on a second answer of this kind.
+- When a key decrypts the hello and it is as long as its Noise message
+  and the padding it names, the key holder draws a connection id of
   16 random bytes and the connection's lifetime, uniformly between half
   `<service>.connection_ttl` and the whole of it
   ([operations.md](../operations.md)), derives the connection's request
@@ -384,10 +392,11 @@ handshake ([ADR 0034](../decisions/0034-a-key-holder-per-group.md));
   service's limits from the configuration, and answers with the
   reply, the connection's transport keys, the handshake hash after the
   reply, the mask seed and a ticket.
-- A front that, before it sends the reply, reads a byte past the length
-  at which the hello decrypted drops the answer: it sends no reply and
-  discards what follows, as it does a bad hello. A byte read before the
-  key holder answered also keeps it from passing the ticket on.
+- A front that, before it sends the reply, reads a byte past the hello's
+  length, or past the longest hello before it knows that length, drops
+  any answer: it makes no further call, sends no reply and discards what
+  follows, as it does a bad hello. A byte read after the bytes it passed
+  in its call also keeps it from passing the ticket on.
 - The front passes the ticket to its ACL server with `Admit`. On a refusal
   it sends nothing and discards the connection as it does a bad hello. On
   busy it sends the reply, then `End` with `BUSY` and a wait it draws
