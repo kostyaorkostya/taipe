@@ -84,14 +84,20 @@ jobs:
           [[ $TAG != *-* ]] || prerelease=true
           release=$(gh api "repos/{owner}/{repo}/releases" -f tag_name="$TAG" -F draft=true -F prerelease="$prerelease" -F generate_release_notes=true --jq '"\(.id) \(.upload_url | split("{")[0])"')
           id=${release%% *}
-          trap 'gh api -X DELETE "repos/{owner}/{repo}/releases/$id" --silent' EXIT
+          trap 'echo "deleting the draft release $id" >&2; gh api -X DELETE "repos/{owner}/{repo}/releases/$id" --silent' EXIT
           for file in dist/*; do
             retry gh api "${release#* }" --input "$file" -f name="${file#dist/}" -H "Content-Type: application/octet-stream" --silent
           done
-          names_built_commit || {
-            echo "tag $TAG does not name the commit $COMMIT this run built, or could not be read; deleting release $id" >&2
+          names_built_commit || case $? in
+          1)
+            echo "tag $TAG names $out, not the commit $COMMIT this run built" >&2
             exit 1
-          }
+            ;;
+          *)
+            echo "tag $TAG could not be read to check that it names the commit $COMMIT this run built" >&2
+            exit 1
+            ;;
+          esac
           trap - EXIT
           retry gh api -X PATCH "repos/{owner}/{repo}/releases/$id" -F draft=false --silent || {
             echo "release $id could not be published; it is left as it is, draft or published" >&2
@@ -100,7 +106,7 @@ jobs:
           names_built_commit || case $? in
           1)
             echo "tag $TAG moved off the commit $COMMIT while release $id was published; deleting it" >&2
-            gh api -X DELETE "repos/{owner}/{repo}/releases/$id" --silent
+            retry gh api -X DELETE "repos/{owner}/{repo}/releases/$id" --silent
             exit 1
             ;;
           *)
