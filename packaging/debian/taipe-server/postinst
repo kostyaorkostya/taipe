@@ -11,10 +11,12 @@ if [ "$1" = configure ]; then
 	fi
 	if [ -d /run/systemd/system ]; then
 		systemctl daemon-reload
-		if [ -z "$2" ]; then
-			systemctl start taipe-ingest.socket taipe-query.socket taipe-admin.socket \
-				taipe-backup.socket taipe-metrics.socket || true
-		else
+		for socket in taipe-ingest.socket taipe-query.socket taipe-admin.socket taipe-backup.socket taipe-metrics.socket; do
+			if systemctl --quiet is-enabled "$socket"; then
+				systemctl start "$socket" || true
+			fi
+		done
+		if [ -n "$2" ]; then
 			systemctl try-restart taipe-server.service || true
 		fi
 	fi
