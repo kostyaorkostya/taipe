@@ -1093,6 +1093,8 @@ mod tests {
         std::os::unix::fs::symlink(dir.path().join("nowhere"), &dangling).unwrap();
         let stale = real.join("stale.sock");
         std::fs::write(&stale, b"").unwrap();
+        let deep = real.join("a/b");
+        std::fs::create_dir_all(&deep).unwrap();
         let validated = |data: &Path, key: &str, socket: &Path| {
             let mut config =
                 ServerConfig::for_test(&format!("[listen]\n{key} = \"{}\"\n", socket.display()));
@@ -1121,6 +1123,7 @@ mod tests {
                 dir.path().join("missing/../link/metrics.sock"),
             ),
             (real.clone(), "admin", stale.clone()),
+            (real.clone(), "backup", deep.join("backup.sock")),
         ] {
             let refused = validated(&data, key, &socket).unwrap_err();
             assert!(
