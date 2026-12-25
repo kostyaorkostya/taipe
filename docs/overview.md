@@ -310,6 +310,8 @@ Processes and storage:
 - Redaction of personal data and of secrets no rule names: conversation
   text is archived and indexed as it is.
 - Wiring taipe into hosts and sandboxes: the operator's job.
+- A full disk: what the server does when its data directory is full is not
+  defined.
 
 ## Testing
 
