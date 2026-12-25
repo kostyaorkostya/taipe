@@ -20,10 +20,10 @@ their only argument, print the build's version, the line of the file
 `VERSION` in the tree it was built from. A build by the release
 workflow, run for a tag, says its tag and the first twelve characters of
 its commit, as `v0.1.0 af63fa484e88`; every other build says
-`unreleased`. Each, and the query CLI given `--help`, exits 0 once the
-text is printed, when the reader of its standard output closed it early,
-and when its standard output is not open; and 1, saying so on standard
-error, when it cannot print to an open standard output.
+`unreleased`. Each, and the query CLI and the collector given `--help`,
+exits 0 once the text is printed, when the reader of its standard output
+closed it early, and when its standard output is not open; and 1, saying
+so on standard error, when it cannot print to an open standard output.
 
 How the processes work together is in
 [spec/processes.md](spec/processes.md).
@@ -96,6 +96,35 @@ runuser -u reader -- taipe --config ~reader/.config/taipe/query.toml --topic "$t
   ([Running the collector](#running-the-collector)).
 - The search finds `TERMS` once the collector has uploaded a transcript
   that holds them.
+
+## The NixOS modules
+
+The flake's `nixosModules.server` and `nixosModules.collector` install
+the units of `packaging/systemd` ([Running the server](#running-the-server),
+[Running the collector](#running-the-collector)) and enable the server's
+unit and its five sockets, and the collector's unit.
+
+| Option | Type | Meaning | Default |
+|---|---|---|---|
+| `services.taipe-server.enable` | boolean | Runs the server. | `false` |
+| `services.taipe-server.package` | package | The build whose executable and units are installed. | the flake's `default` package |
+| `services.taipe-server.keyFile` | string | Absolute path of the server's key, handed to the units with `LoadCredential=`. | required |
+| `services.taipe-server.sockets.ingest`, `services.taipe-server.sockets.query` | null or string | The address `taipe-ingest.socket` or `taipe-query.socket` listens on, as `ListenStream=` takes it; null keeps the unit's own. | `null` |
+| `services.taipe-server.settings` | TOML | `/etc/taipe/server.toml` ([The server's configuration file](#the-servers-configuration-file)). The module sets `key`, and `data` and `listen.admin` unless given. | `{}` |
+| `services.taipe-collector.enable` | boolean | Runs the collector. | `false` |
+| `services.taipe-collector.package` | package | The build whose executable and unit are installed. | the flake's `default` package |
+| `services.taipe-collector.credentialFile` | string | Absolute path of the credential `identity issue` printed, handed to the unit with `LoadCredential=`. | required |
+| `services.taipe-collector.serverAddresses` | non-empty list of strings | The server's addresses, the only ones the collector's unit allows, each as `IPAddressAllow=` takes it. | required |
+| `services.taipe-collector.roots.<name>.directory` | string | Absolute path of an agent's directory, mounted read-only at `/srv/taipe/roots/<name>`, its owner shown as the collector's user. A root in `settings` takes that path. | required in a root |
+| `services.taipe-collector.roots.<name>.owner` | string | The user in `users.users` who owns the directory; its uid and its group's gid must be set. | required in a root |
+| `services.taipe-collector.settings` | TOML | `/etc/taipe/collector.toml` ([Running the collector](#running-the-collector)). The module sets `credential`. | `{}` |
+
+The server module names no rules: a site gives `ingest.worker.rules` or
+`ingest.worker.rules_file` in `settings`, as the configuration table
+says. The package's starting rules are at
+`<package>/share/taipe/rules.toml`. The collector's user,
+`taipe-collector`, has uid and gid 399 under the module; the Debian
+package's comes from `sysusers.d/taipe-collector.conf`.
 
 ## The server's configuration file
 
@@ -875,10 +904,11 @@ says what it is
 ([ADR 0042](decisions/0042-status-reads-the-databases-and-the-metrics-socket.md)).
 It reads the file as it is now, which a running server may not have
 started with, and checks it and the file that its
-`ingest.worker.rules_file` names as the starter does. It reads the configuration's `data` and needs read access
-to it, so it runs as the server's user or as root. It reads the control
-database, then each live topic's index and log, read-only, one topic at a
-time ([spec/storage.md](spec/storage.md#one-writer-per-tree)).
+`ingest.worker.rules_file` names as the starter does. It reads the
+configuration's `data` and needs read access to it, so it runs as the
+server's user or as root. It reads the control database, then each live
+topic's index and log, read-only, one topic at a time
+([spec/storage.md](spec/storage.md#one-writer-per-tree)).
 
 It learns the state of the processes from the metrics socket alone:
 `--metrics-socket <path>` if given, else `listen.metrics`, which, when

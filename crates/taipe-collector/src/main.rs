@@ -37,23 +37,28 @@ impl Args {
         };
         let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
         if rest == ["--version"] {
-            return Err(match writeln!(io::stdout(), "{VERSION}") {
-                Err(error) if error.kind() != io::ErrorKind::BrokenPipe => {
-                    eprintln!("cannot write to standard output: {error}");
-                    Exit::Failed.into()
-                }
-                _ => ExitCode::SUCCESS,
-            });
+            return Err(printed(VERSION));
         }
         Self::from_args(&[name], &rest).map_err(|early| {
             if early.status.is_ok() {
-                println!("{}", early.output);
-                ExitCode::SUCCESS
+                printed(&early.output)
             } else {
                 eprintln!("{}", early.output);
                 Exit::Refused.into()
             }
         })
+    }
+}
+
+/// Writes `text` and a newline to standard output, failing when it cannot,
+/// unless its reader closed it early.
+fn printed(text: &str) -> ExitCode {
+    match writeln!(io::stdout(), "{text}") {
+        Err(error) if error.kind() != io::ErrorKind::BrokenPipe => {
+            eprintln!("cannot write to standard output: {error}");
+            Exit::Failed.into()
+        }
+        _ => ExitCode::SUCCESS,
     }
 }
 
