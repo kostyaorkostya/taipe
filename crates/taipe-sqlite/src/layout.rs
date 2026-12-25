@@ -91,7 +91,8 @@ pub fn restoring_marker(data: &Path) -> PathBuf {
 }
 
 /// Makes the marker of a restore under `data`, durably, before anything of
-/// the restore is stored.
+/// the restore is stored: it syncs the marker, `logs/`, which holds its
+/// name, and `data`, which holds the names of the trees.
 ///
 /// # Errors
 ///
@@ -101,7 +102,8 @@ pub fn mark_restoring(data: &Path) -> Result<(), StorageError> {
     fs::File::create(&marker)
         .and_then(|file| file.sync_all())
         .map_err(|error| failed_at(&marker, &error))?;
-    sync_dir(&logs(data))
+    sync_dir(&logs(data))?;
+    sync_dir(data)
 }
 
 /// Removes the marker of a restore under `data`, durably.
@@ -432,5 +434,28 @@ mod tests {
             error.starts_with(&format!("{}: ", logs(&data).display())),
             "{error}"
         );
+    }
+
+    #[test]
+    fn marking_a_restore_syncs_the_data_directory_that_holds_the_trees() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let data = dir.path().join("data");
+        Trees::of(&data).create().unwrap();
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o300)).unwrap();
+        if fs::File::open(&data).is_ok() {
+            return;
+        }
+
+        let error = mark_restoring(&data).map_err(|error| error.to_string());
+
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
+        let error = error.unwrap_err();
+        assert!(
+            error.starts_with(&format!("{}: ", data.display())),
+            "{error}"
+        );
+        assert!(restoring_marker(&data).exists());
     }
 }
