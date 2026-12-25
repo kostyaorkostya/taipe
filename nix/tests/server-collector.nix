@@ -456,10 +456,10 @@
           assert pid == collector_before != "0", pid
 
       overflow_uid = collector.succeed("cat /proc/sys/fs/overflowuid").strip()
-      agent2_file = f"{agent_root}/proj/agent2"
+      agent_file = f"{agent_root}/agent"
       collector.succeed(
-          f"chmod -R g+rX {agent_root}",
-          f"install -o agent2 -g users -m 0600 /dev/null {agent2_file}",
+          f"chown -R agent2:users {agent_root}",
+          f"install -o agent -g users -m 0600 /dev/null {agent_file}",
       )
       with subtest("a switch that changes the root's owner goes ahead"):
           collector.succeed(
@@ -468,20 +468,21 @@
       with subtest("the switch mounted the root again"):
           mounted = collector.get_unit_property(mount_unit, mounted_at)
           assert mounted != mount_before, mounted
-      with subtest("the new owner's file shows as the collector's in the mount"):
-          owner = collector.succeed("stat -c %u /srv/taipe/roots/claude/proj/agent2")
+      with subtest("the new owner's transcript shows as the collector's in the mount"):
+          owner = collector.succeed("stat -c %u /srv/taipe/roots/claude/proj/s1.jsonl")
           assert owner.strip() == collector_uid, owner
       with subtest("the old owner's file shows as the overflow uid in the mount"):
-          owner = collector.succeed("stat -c %u /srv/taipe/roots/claude/proj/s1.jsonl")
+          owner = collector.succeed("stat -c %u /srv/taipe/roots/claude/agent")
           assert owner.strip() == overflow_uid, owner
       with subtest("the switch restarted the collector"):
           collector.wait_for_unit("taipe-collector.service")
           collector_pid = collector.get_unit_property("taipe-collector.service", "MainPID")
           assert collector_pid not in ("0", collector_before), collector_pid
-      with subtest("the restarted collector sees the new owner's file as its own"):
-          owner = collector.succeed(
-              f"nsenter --target {collector_pid} --mount stat -c %u /srv/taipe/roots/claude/proj/agent2"
+      with subtest("the restarted collector reads the new owner's transcript as its own"):
+          collector.succeed(
+              f"nsenter --target {collector_pid} --mount"
+              f" setpriv --reuid={collector_uid} --regid={collector_gid} --clear-groups"
+              " cat /srv/taipe/roots/claude/proj/s1.jsonl"
           )
-          assert owner.strip() == collector_uid, owner
     '';
 }
