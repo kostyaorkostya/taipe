@@ -1,7 +1,10 @@
+use std::ffi::OsString;
+use std::fs;
 use std::io;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -207,43 +210,71 @@ impl Listen {
                 .map(|&(second, _)| (first, second))
         })
     }
+}
 
-    /// Returns the key and the path of the first socket whose path lies in
-    /// `data`, both resolved as the kernel would resolve them now.
-    fn in_data(&self, data: &Path) -> Option<(&'static str, &Path)> {
-        let data = Self::resolved(data);
-        self.paths().into_iter().find_map(|(key, path)| {
-            let path = path.as_deref()?;
-            Self::resolved(path)
-                .starts_with(&data)
-                .then_some((key, path))
-        })
+/// Where a path leads once the directories it names are made: the deepest
+/// directory it names that exists, found as the kernel resolves the path,
+/// and the names below that directory, each `..` among them taken back off
+/// the name before it.
+struct Location {
+    dir: PathBuf,
+    below: Vec<OsString>,
+}
+
+impl Location {
+    /// Returns where `path` leads, taken from the working directory if
+    /// relative.
+    fn of(path: &Path) -> Self {
+        let root = if path.is_absolute() { "/" } else { "." };
+        let mut location = Self {
+            dir: PathBuf::from(root),
+            below: Vec::new(),
+        };
+        for component in path.components() {
+            match component {
+                Component::Normal(name)
+                    if location.below.is_empty()
+                        && fs::metadata(location.dir.join(name))
+                            .is_ok_and(|found| found.is_dir()) =>
+                {
+                    location.dir.push(name);
+                }
+                Component::Normal(name) => location.below.push(name.to_owned()),
+                Component::ParentDir if location.below.is_empty() => location.dir.push(".."),
+                Component::ParentDir => {
+                    location.below.pop();
+                }
+                Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+            }
+        }
+        location
     }
 
-    /// Returns `path`, taken from the working directory if relative, with
-    /// its longest leading part that exists made canonical and the rest
-    /// kept as it is.
-    fn resolved(path: &Path) -> PathBuf {
-        let mut rest = Vec::new();
-        let mut at = path.to_owned();
-        loop {
-            let probed = if at.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                &at
-            };
-            if let Ok(found) = std::fs::canonicalize(probed) {
-                return rest
-                    .iter()
-                    .rev()
-                    .fold(found, |found, name| found.join(name));
-            }
-            let Some(name) = at.file_name() else {
-                return path.to_owned();
-            };
-            rest.push(name.to_owned());
-            at.pop();
+    /// Whether `inner` leads to what `self` leads to or below it, telling
+    /// directories apart by their device and inode, so that a symbolic link
+    /// or a bind mount leading into `self` is seen.
+    fn holds(&self, inner: &Self) -> bool {
+        let at = Self::identity(&self.dir);
+        if !self.below.is_empty() {
+            return Self::identity(&inner.dir) == at && inner.below.starts_with(&self.below);
         }
+        let mut dir = inner.dir.clone();
+        let mut found = Self::identity(&dir);
+        while let Some(here) = found {
+            if Some(here) == at {
+                return true;
+            }
+            dir.push("..");
+            found = Self::identity(&dir).filter(|&up| up != here);
+        }
+        false
+    }
+
+    /// Returns the device and inode of the directory at `dir`.
+    fn identity(dir: &Path) -> Option<(u64, u64)> {
+        fs::metadata(dir)
+            .ok()
+            .map(|found| (found.dev(), found.ino()))
     }
 }
 
@@ -433,20 +464,25 @@ pub enum ConfigError {
 }
 
 impl ServerConfig {
-    /// Refuses a socket path that lies in `data`, both resolved from the
-    /// working directory as the file system holds them now.
+    /// Refuses a socket path that leads into `data` as the file system holds
+    /// them now, a relative one taken from the working directory.
     ///
     /// # Errors
     ///
-    /// Returns the first socket path refused.
+    /// Returns the first socket path refused, as configured.
     pub fn validate_socket_paths(&self) -> Result<(), ConfigError> {
-        match self.listen.in_data(&self.data) {
-            Some((key, path)) => Err(ConfigError::SocketInData {
-                key,
-                path: path.to_owned(),
-            }),
-            None => Ok(()),
+        let data = Location::of(&self.data);
+        for (key, path) in self.listen.paths() {
+            if let Some(path) = path
+                && data.holds(&Location::of(path))
+            {
+                return Err(ConfigError::SocketInData {
+                    key,
+                    path: path.clone(),
+                });
+            }
         }
+        Ok(())
     }
 
     /// Checks what each process would refuse once started, and the
@@ -1027,6 +1063,8 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let dangling = dir.path().join("dangling");
         std::os::unix::fs::symlink(dir.path().join("nowhere"), &dangling).unwrap();
+        let stale = real.join("stale.sock");
+        std::fs::write(&stale, b"").unwrap();
         let here = std::env::current_dir().unwrap();
         let validated = |data: &Path, key: &str, socket: &Path| {
             let mut config =
@@ -1050,6 +1088,18 @@ mod tests {
                 "admin",
                 PathBuf::from("missing/admin.sock"),
             ),
+            (here.clone(), "admin", PathBuf::from("missing/..")),
+            (
+                dir.path().join("missing/../real"),
+                "backup",
+                real.join("backup.sock"),
+            ),
+            (
+                real.clone(),
+                "metrics",
+                dir.path().join("missing/../link/metrics.sock"),
+            ),
+            (real.clone(), "admin", stale.clone()),
         ] {
             let refused = validated(&data, key, &socket).unwrap_err();
             assert!(
@@ -1062,7 +1112,8 @@ mod tests {
             (dir.path().join("re"), real.join("admin.sock")),
             (real.clone(), PathBuf::from("admin.sock")),
             (here.join("missing"), PathBuf::from("admin.sock")),
-            (here.clone(), PathBuf::from("missing/..")),
+            (real.clone(), real.join("missing/../../admin.sock")),
+            (dangling.clone(), dir.path().join("nowhere/admin.sock")),
         ] {
             assert!(
                 validated(&data, "admin", &socket).is_ok(),
