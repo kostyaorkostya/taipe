@@ -508,7 +508,7 @@ mod tests {
             + starter;
         for (unit, key) in [
             (
-                include_str!("../../../docs/systemd/taipe-server.service"),
+                include_str!("../../../packaging/systemd/taipe-server.service"),
                 "TasksMax=",
             ),
             (include_str!("../../../nix/server.nix"), "TasksMax = "),

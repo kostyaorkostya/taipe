@@ -189,7 +189,7 @@ issued again.
 
 ## Running the server
 
-`docs/systemd/` holds example units for systemd 257 or later, which
+`packaging/systemd/` holds example units for systemd 257 or later, which
 `scripts/units-check.sh` installs and runs on a disposable machine.
 `taipe-server.service` runs the server as a dynamic user, its main process
 the starter, with the sockets of `taipe-ingest.socket`,
@@ -1103,8 +1103,8 @@ user's) into an otherwise empty tree (`TemporaryFileSystem=`), its
 credential from `LoadCredential=`, and `IPAddressDeny=any` with
 `IPAddressAllow=` the server's address.
 
-`docs/systemd/` holds such a unit, `taipe-collector.service`, with what it
-needs:
+`packaging/systemd/` holds such a unit, `taipe-collector.service`, with what
+it needs:
 
 - `sysusers.d/taipe-collector.conf`: the collector's user, with a fixed
   uid, since an idmapped mount names uids, not users, and is made before

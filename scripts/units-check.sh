@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Installs the example units of docs/systemd with the given executables, runs
-# a server, a collector reading an agent's transcripts and a query CLI against
-# them, and checks the sandbox the units ask for is in force. It adds users,
-# units and files to this machine, so run it as root on a disposable one.
+# Installs the example units of packaging/systemd with the given executables,
+# runs a server, a collector reading an agent's transcripts and a query CLI
+# against them, and checks the sandbox the units ask for is in force. It adds
+# users, units and files to this machine, so run it as root on a disposable one.
 set -euo pipefail
 
 usage() {
@@ -16,7 +16,7 @@ usage() {
 	exit 2
 }
 
-units=$(cd "$(dirname "${BASH_SOURCE[0]}")/../docs/systemd" && pwd)
+units=$(cd "$(dirname "${BASH_SOURCE[0]}")/../packaging/systemd" && pwd)
 server_units=(taipe-ingest.socket taipe-query.socket taipe-admin.socket taipe-metrics.socket taipe-server.service)
 collector_units=(srv-taipe-roots-claude.mount taipe-collector.service)
 address=127.0.0.1
