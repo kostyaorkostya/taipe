@@ -74,3 +74,34 @@ The fronts unmask hello lengths under the server's public keys and hold
 no private key ([ADR 0034](0034-a-key-holder-per-group.md)). The starter
 derives each public key from its private key and hands the public keys
 to the fronts, so they are still never configured.
+
+## Update, 2026-12-24
+
+The handshake messages carry no length and no mask, and the fronts
+unmask nothing. A mask under the server's public key hid the length from
+no one who holds that key, which every credential holds and the server
+reports as it starts: they could unmask it and compare it with the size
+of the flight, since a client sends nothing between its hello and the
+reply, and tell from a recording that the peer is a taipe server and
+which of its keys the client pins. That is the reason the frame masks
+are not made from public values. Each message is now its Noise message,
+of one size for each message and listener, whose encrypted payload ends
+with the length of the padding, then that many random bytes outside
+Noise ([spec/wire.md](../spec/wire.md#handshake-messages)). A message can
+have the same sizes as before.
+
+Nothing authenticates the padding. Its content changes no key and no
+transcript. An attacker on the path who changes its length makes the
+front discard the hello or wait out its deadline, or the client's first
+frame fail, as cutting the connection does; and that the bytes past the
+Noise message go unread tells it no more than relaying a client's hello
+does, which [the threat model](../threat-model.md) leaves undefended.
+
+A mask only the two ends can compute was the other fix. It needs the
+server's private key, which the front does not hold, so the front would
+ask its key holder twice for every hello; without a mask, only a hello
+whose padding the front does not hold when its first call is taken needs
+a second
+([ADR 0034](0034-a-key-holder-per-group.md#update-2026-12-24)).
+Narrowing the claim above was the other option, and the operator chose
+the fix.

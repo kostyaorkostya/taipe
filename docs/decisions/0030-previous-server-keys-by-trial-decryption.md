@@ -55,3 +55,16 @@ keys. The ticket it mints names the server key the hello decrypted
 under, by its public key, and each ACL server, not each front, reports an
 identity the first time it connects through a previous key after the ACL
 server starts.
+
+## Update, 2026-12-24
+
+A hello carries no length the front could unmask
+([ADR 0020](0020-unobservable-wire.md#update-2026-12-24)). The front
+lists every key for every hello, the primary key first, and the key
+holder tries them in that order. A hello therefore costs an exchange and
+an AEAD for each key up to the one it decrypts under, and one that
+decrypts under none costs one for each key the server holds, whoever
+sent it. A hello whose padding the front passes in a second call costs
+one more, under the key that decrypted it
+([spec/processes.md](../spec/processes.md#the-handshake)). Nothing on the
+wire names the key.

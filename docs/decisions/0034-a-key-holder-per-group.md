@@ -380,3 +380,23 @@ to a search or a show whose topic field is empty and to a head or an
 append, and `INVALID` to a search or a show whose topic field is
 neither empty nor 16 bytes; lists as before. The ACL server, alone, can
 vouch for a search or a show naming no topic on any topic.
+
+## Update, 2026-12-24
+
+The front no longer unmasks a hello's length
+([ADR 0020](0020-unobservable-wire.md#update-2026-12-24)). Once it holds
+a hello's Noise message it calls its key holder listing every key, and
+the call is charged that many. When the hello's padding is not all in
+the call as its turn comes, the key holder answers with the key that
+decrypted it and the hello's length, and draws and mints nothing; the
+front then calls once more, listing that key alone and charged one, once
+it holds the whole hello. A connection makes at most two calls. The key
+holder mints the ticket and writes the reply only for a hello passed
+whole, so the lifetime still counts from after the hello's last byte,
+and a front still cannot lengthen it.
+
+- A front learns from the first answer under which key a hello decrypted
+  and how long it is.
+- A hello that takes two calls waits its turn twice, so on a loaded key
+  holder, or with its last byte close to its deadline, it can miss a
+  deadline that one call would have met.
