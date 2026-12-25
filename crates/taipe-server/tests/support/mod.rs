@@ -50,7 +50,7 @@ pub struct Server {
 /// Kills a starter and aborts the test binary, naming the test that made
 /// the deadline, if it is still held past [`Deadline::AFTER`].
 ///
-/// A watchdog thread does it, outside the test's executor, so that it ends
+/// A thread of its own does it, outside the test's executor, so that it ends
 /// a test spinning in a poll that never returns, or waiting on a starter
 /// that restarts a process forever. The starter is killed first, since the
 /// abort would leave it running; its processes follow it.

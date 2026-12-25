@@ -223,7 +223,7 @@ impl Visit for Message {
 /// Aborts the test binary, naming the test that made it, if it is still
 /// held past [`Deadline::AFTER`].
 ///
-/// A watchdog thread does it, outside the test's executor, so that it ends
+/// A thread of its own does it, outside the test's executor, so that it ends
 /// a test spinning in a poll that never returns, where no timeout future
 /// can fire.
 pub struct Deadline {
