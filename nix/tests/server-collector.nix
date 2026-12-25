@@ -448,7 +448,7 @@
       mounted_at = "ActiveEnterTimestampMonotonic"
       mount_before = collector.get_unit_property(mount_unit, mounted_at)
       collector_before = collector.get_unit_property("taipe-collector.service", "MainPID")
-      with subtest("a switch that changes nothing leaves the root's mount and the collector as they were"):
+      with subtest("a switch to the running configuration leaves the root's mount and the collector as they were"):
           collector.succeed(f"{switch} test")
           mounted = collector.get_unit_property(mount_unit, mounted_at)
           assert mounted == mount_before, mounted
