@@ -65,15 +65,46 @@ jobs:
           rm dist/taipe-bench-*
           sed -i '/ taipe-bench-/d' dist/SHA256SUMS
           (cd dist && sha256sum --check SHA256SUMS && [[ $(wc -l <SHA256SUMS) -eq $(($(find . -type f | wc -l) - 1)) ]])
-          prerelease=()
-          [[ $TAG != *-* ]] || prerelease=(--prerelease)
-          gh release create "$TAG" --verify-tag --draft --generate-notes "${prerelease[@]}" dist/*
-          object=$(gh api "repos/{owner}/{repo}/git/ref/tags/$TAG" --jq '.object.type + " " + .object.sha')
-          while [[ $object == "tag "* ]]; do
-            object=$(gh api "repos/{owner}/{repo}/git/tags/${object#tag }" --jq '.object.type + " " + .object.sha')
+          retry() {
+            for _ in 1 2 3; do
+              out=$("$@") && return
+              sleep 0.2
+            done
+            out=$("$@")
+          }
+          names_built_commit() {
+            retry gh api "repos/{owner}/{repo}/git/ref/tags/$ref" --jq '.object.type + " " + .object.sha' || return 2
+            while [[ $out == "tag "* ]]; do
+              retry gh api "repos/{owner}/{repo}/git/tags/${out#tag }" --jq '.object.type + " " + .object.sha' || return 2
+            done
+            [[ $out == "commit $COMMIT" ]]
+          }
+          ref=$(jq -rn --arg tag "$TAG" '$tag | @uri')
+          prerelease=false
+          [[ $TAG != *-* ]] || prerelease=true
+          release=$(gh api "repos/{owner}/{repo}/releases" -f tag_name="$TAG" -F draft=true -F prerelease="$prerelease" -F generate_release_notes=true --jq '"\(.id) \(.upload_url | split("{")[0])"')
+          id=${release%% *}
+          trap 'gh api -X DELETE "repos/{owner}/{repo}/releases/$id" --silent' EXIT
+          for file in dist/*; do
+            retry gh api "${release#* }" --input "$file" -f name="${file#dist/}" -H "Content-Type: application/octet-stream" --silent
           done
-          [[ $object == "commit $COMMIT" ]] || {
-            echo "tag $TAG now names $object, not the commit $COMMIT this run built; the release stays a draft" >&2
+          names_built_commit || {
+            echo "tag $TAG does not name the commit $COMMIT this run built, or could not be read; deleting release $id" >&2
             exit 1
           }
-          gh release edit "$TAG" --draft=false
+          trap - EXIT
+          retry gh api -X PATCH "repos/{owner}/{repo}/releases/$id" -F draft=false --silent || {
+            echo "release $id could not be published; it is left as it is, draft or published" >&2
+            exit 1
+          }
+          names_built_commit || case $? in
+          1)
+            echo "tag $TAG moved off the commit $COMMIT while release $id was published; deleting it" >&2
+            gh api -X DELETE "repos/{owner}/{repo}/releases/$id" --silent
+            exit 1
+            ;;
+          *)
+            echo "release $id was published, but tag $TAG could not be read back to check that it names $COMMIT" >&2
+            exit 1
+            ;;
+          esac
