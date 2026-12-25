@@ -8,7 +8,7 @@ mod transport;
 
 pub use handshake::{
     Answer, Answered, ClientHandshake, Established, HandshakeError, Hello, HelloReader, Lifetime,
-    Limits, Reached, ServerKey, ServerKeys, StartNonce,
+    Limits, Opened, ServerKey, ServerKeys, StartNonce,
 };
 pub use transport::{Transport, TransportError};
 

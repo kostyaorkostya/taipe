@@ -30,7 +30,7 @@ use taipe_ipc::{Client, Method, Unanswered};
 use taipe_wire::Random;
 use taipe_wire::auth::{ConnectionId, FenceVoucher, Ticket};
 use taipe_wire::message::MAX_MESSAGE;
-use taipe_wire::noise::{HelloReader, KEY_LEN, Reached, Transport};
+use taipe_wire::noise::{HelloReader, KEY_LEN, Transport};
 use tracing::{debug, warn};
 
 use crate::acl::{Acl, Admit, Admitted, Closed, Refused, Unauthorized};
@@ -497,11 +497,7 @@ impl Gate {
         deadline: Instant,
         source: Source,
     ) -> io::Result<Option<Established>> {
-        let hellos = RefCell::new(Hellos {
-            reader: HelloReader::new(&self.keys),
-            read: 0,
-            reached: VecDeque::new(),
-        });
+        let hello = RefCell::new(HelloReader::default());
         let arrived = Event::new();
         let reading = async {
             let mut chunk = Vec::with_capacity(HANDSHAKE_CHUNK);
@@ -512,31 +508,15 @@ impl Gate {
                 if read? == 0 {
                     return io::Result::Ok(());
                 }
-                let mut hellos = hellos.borrow_mut();
-                hellos.read += chunk.len();
-                if let Some(reached) = hellos.reader.push(&chunk) {
-                    let at = hellos.read;
-                    hellos.reached.push_back((reached, at));
-                    arrived.notify_all();
-                }
+                hello.borrow_mut().push(&chunk);
+                arrived.notify_all();
             }
         };
         let answering = async {
-            loop {
-                until(&arrived, || !hellos.borrow().reached.is_empty()).await;
-                let (reached, at) = hellos
-                    .borrow_mut()
-                    .reached
-                    .pop_front()
-                    .expect("a hello was passed on");
-                match self
-                    .answer(reached, deadline, source, &|| hellos.borrow().read > at)
-                    .await
-                {
-                    Outcome::Established(established) => return *established,
-                    Outcome::NoCandidate => {}
-                    Outcome::Discard => future::pending::<()>().await,
-                }
+            until(&arrived, || hello.borrow().is_reached()).await;
+            match self.answer(&hello, &arrived, deadline, source).await {
+                Some(established) => established,
+                None => future::pending().await,
             }
         };
         // Dropping `reading` once a hello is admitted can drop a read in
@@ -548,55 +528,98 @@ impl Gate {
         }
     }
 
-    /// Has the key holder answer `reached`, a hello the front read, by
-    /// `deadline`, and the ACL server admit its ticket, unless bytes arrived
-    /// past it before either answered, as `passed` tells. An acceptance
-    /// counts `source` among the sources admitted recently.
+    /// Has the key holder answer the hello `hello` holds, whose Noise
+    /// message has arrived, by `deadline`, under every key and then, once
+    /// the hello is whole if it was not, under the key it decrypted under;
+    /// then has the ACL server admit its ticket, unless bytes arrived past
+    /// the hello before either answered. An acceptance counts `source` among
+    /// the sources admitted recently. Returns `None` if the hello gets no
+    /// reply.
     async fn answer(
         &self,
-        Reached { hello, candidates }: Reached,
+        hello: &RefCell<HelloReader>,
+        arrived: &Event,
         deadline: Instant,
         source: Source,
-        passed: &dyn Fn() -> bool,
-    ) -> Outcome {
-        let Handshaken { answer, ticket } = match self
-            .key_holder
-            .call(Handshake { hello, candidates }, deadline, source)
-            .await
-        {
-            Ok(Some(handshaken)) => handshaken,
-            Ok(None) | Err(taipe_ipc::Error::Unanswered(Unanswered::Expired)) => {
-                return Outcome::NoCandidate;
-            }
-            Err(error) => {
-                warn!(%error, "the key holder did not answer a hello");
-                return Outcome::Discard;
+    ) -> Option<Established> {
+        let every = (0..).zip(&self.keys).map(|(index, _)| index).collect();
+        let (answer, ticket) = match self.call(hello, every, deadline, source).await? {
+            Handshaken::Answered { answer, ticket } => (answer, ticket),
+            Handshaken::Longer { key, len } => {
+                hello.borrow_mut().told(len);
+                until(arrived, || {
+                    let hello = hello.borrow();
+                    hello.is_whole() || hello.is_discarding()
+                })
+                .await;
+                let Handshaken::Answered { answer, ticket } =
+                    self.call(hello, vec![key], deadline, source).await?
+                else {
+                    return None;
+                };
+                (answer, ticket)
             }
         };
-        if passed() {
+        if hello.borrow().is_discarding() {
             debug!("bytes arrived after a hello, before its reply");
-            return Outcome::Discard;
+            return None;
         }
         let admission = self.admit(ticket).await;
         if let Ok(Ok(Admission::Accepted { .. })) = admission {
             self.key_holder.admitted(source);
         }
         match admission {
-            Ok(Ok(_)) if passed() => {
+            Ok(Ok(_)) if hello.borrow().is_discarding() => {
                 debug!("bytes arrived after a hello, before its reply");
-                Outcome::Discard
+                None
             }
             Ok(Ok(admission)) => {
                 let (transport, reply) = answer.into_parts(Rc::clone(&self.random));
-                Outcome::Established(Box::new((admission, transport, reply)))
+                Some((admission, transport, reply))
             }
             Ok(Err(Refused)) => {
                 debug!("hello refused");
-                Outcome::Discard
+                None
             }
             Err(error) => {
                 warn!(%error, "the ACL server did not answer a ticket");
-                Outcome::Discard
+                None
+            }
+        }
+    }
+
+    /// Has the key holder answer the bytes `hello` holds when the call's
+    /// turn comes, under the keys whose indices are `candidates`, by
+    /// `deadline`. Returns `None` if it does not answer, or if `hello` is
+    /// discarding by then. An answer with a ticket tells `hello` that the
+    /// hello is as long as the bytes passed.
+    async fn call(
+        &self,
+        hello: &RefCell<HelloReader>,
+        candidates: Vec<u32>,
+        deadline: Instant,
+        source: Source,
+    ) -> Option<Handshaken> {
+        let passed = Cell::new(0);
+        let held = || {
+            let hello = hello.borrow();
+            passed.set(hello.held().len());
+            (!hello.is_discarding()).then(|| hello.held().to_vec())
+        };
+        match self
+            .key_holder
+            .call(candidates, &held, deadline, source)
+            .await
+        {
+            Ok(Some(answered @ Handshaken::Answered { .. })) => {
+                hello.borrow_mut().told(passed.get());
+                Some(answered)
+            }
+            Ok(handshaken) => handshaken,
+            Err(taipe_ipc::Error::Unanswered(Unanswered::Expired)) => None,
+            Err(error) => {
+                warn!(%error, "the key holder did not answer a hello");
+                None
             }
         }
     }
@@ -856,13 +879,18 @@ impl KeyHolderCalls {
         })
     }
 
+    /// Calls the key holder with the hello `hello` gives when the call's
+    /// turn comes, under the keys whose indices are `candidates`, charging
+    /// one trial decryption for each. A call whose `hello` gives `None`
+    /// leaves the queue unmade and answers `None`.
     async fn call(
         self: &Rc<Self>,
-        handshake: Handshake,
+        candidates: Vec<u32>,
+        hello: &dyn Fn() -> Option<Vec<u8>>,
         deadline: Instant,
         source: Source,
     ) -> Result<Option<Handshaken>, taipe_ipc::Error> {
-        let charge = handshake.candidates.len() as u64;
+        let charge = candidates.len() as u64;
         let turn = self
             .hellos
             .borrow_mut()
@@ -872,10 +900,15 @@ impl KeyHolderCalls {
             !self.in_flight.get() && self.hellos.borrow().first() == Some(turn)
         })
         .await;
+        let Some(hello) = hello() else {
+            return Ok(None);
+        };
         let started = self.hellos.borrow_mut().pop();
         drop(waiting);
         self.in_flight.set(true);
-        let call = self.client.call_by(handshake, deadline, &*self.clock);
+        let call = self
+            .client
+            .call_by(Handshake { hello, candidates }, deadline, &*self.clock);
         let (answer, answered) = oneshot::channel();
         let calls = Rc::clone(self);
         compio::runtime::spawn(async move {
@@ -1148,25 +1181,6 @@ impl Recent {
 /// An admitted connection: what the ACL server admitted it as, its
 /// transport, and message 2, to send before the first frame.
 type Established = (Admission, Transport, Vec<u8>);
-
-/// What one hello the front passed on came to.
-enum Outcome {
-    Established(Box<Established>),
-    /// It decrypted under none of the keys it was passed on for; a longer
-    /// hello may still arrive.
-    NoCandidate,
-    /// It gets no reply, and everything the client sends is discarded.
-    Discard,
-}
-
-/// What a connection's handshake has read: the hello so far, the bytes read,
-/// and each hello passed on that waits for the key holder, with the bytes
-/// read when it was passed on.
-struct Hellos {
-    reader: HelloReader,
-    read: usize,
-    reached: VecDeque<(Reached, usize)>,
-}
 
 /// The handshakes in progress through one accept loop, in all and by source.
 struct Handshakes {
@@ -1767,10 +1781,17 @@ mod tests {
             std::sync::Arc::new(taipe_wire::OsRandom),
         )
         .unwrap();
-        let Reached { hello, candidates } = HelloReader::new(&[server]).push(&hello).unwrap();
-        let handshake = Handshake { hello, candidates };
-        let Handshaken { answer, .. } =
-            key_holder.handshake(&handshake, SystemClock.now()).unwrap();
+        let mut reader = HelloReader::default();
+        reader.push(&hello);
+        let handshake = Handshake {
+            hello: reader.held().to_vec(),
+            candidates: vec![0],
+        };
+        let Some(Handshaken::Answered { answer, .. }) =
+            key_holder.handshake(&handshake, SystemClock.now())
+        else {
+            panic!("the hello is answered");
+        };
         let (transport, reply) = answer.into_parts(std::rc::Rc::new(taipe_wire::OsRandom));
         (client, transport, reply)
     }
@@ -2770,14 +2791,10 @@ mod tests {
         deadline: Instant,
     ) -> compio::runtime::JoinHandle<Result<Option<Handshaken>, taipe_ipc::Error>> {
         let calls = Rc::clone(calls);
-        let handshake = Handshake {
-            hello: vec![hello],
-            candidates,
-        };
         compio::runtime::spawn(async move {
             compio::time::timeout(
                 deadline.saturating_duration_since(SystemClock.now()),
-                calls.call(handshake, deadline, SOURCE),
+                calls.call(candidates, &|| Some(vec![hello]), deadline, SOURCE),
             )
             .await
             .unwrap_or(Err(taipe_ipc::Error::Unanswered(Unanswered::Expired)))
@@ -2828,6 +2845,34 @@ mod tests {
         assert_eq!(held.asked().await, [3]);
         held.go.send(()).unwrap();
         assert!(matches!(second.await.unwrap(), Ok(None)));
+    }
+
+    #[compio::test]
+    async fn a_waiting_call_whose_hello_is_gone_by_its_turn_leaves_the_queue_unmade() {
+        let held = Held::start().await;
+        let calls = KeyHolderCalls::new(
+            held.client.clone(),
+            Recent::new(1, TTL),
+            MAX_IDLE,
+            std::rc::Rc::new(taipe_core::clock::SystemClock),
+        );
+        let in_flight = call(&calls, 0, vec![0], later());
+        assert_eq!(held.asked().await, [0]);
+        let gone = {
+            let calls = Rc::clone(&calls);
+            compio::runtime::spawn(
+                async move { calls.call(vec![0], &|| None, later(), SOURCE).await },
+            )
+        };
+        waiting(&calls, 1).await;
+        let next = call(&calls, 2, vec![0], later());
+        waiting(&calls, 2).await;
+        held.go.send(()).unwrap();
+        assert!(matches!(in_flight.await.unwrap(), Ok(None)));
+        assert!(matches!(gone.await.unwrap(), Ok(None)));
+        assert_eq!(held.asked().await, [2]);
+        held.go.send(()).unwrap();
+        assert!(matches!(next.await.unwrap(), Ok(None)));
     }
 
     #[compio::test]
@@ -2884,7 +2929,13 @@ mod tests {
     /// Has a gate on `SOURCE` pass a hello on to a key holder and its ticket
     /// to an ACL server that answers `admitted`. Returns the gate, what the
     /// hello came to, and the connections the ACL server is told closed.
-    async fn answered(admitted: Admitted) -> (Gate, Outcome, mpsc::Receiver<ConnectionId>) {
+    async fn answered(
+        admitted: Admitted,
+    ) -> (
+        Gate,
+        Option<super::Established>,
+        mpsc::Receiver<ConnectionId>,
+    ) {
         let key = ServerKey::new(Zeroizing::new([42; 32]));
         let server = *key.public();
         let (ours, mut theirs) = net::UnixStream::pair().unwrap();
@@ -2931,8 +2982,10 @@ mod tests {
             std::sync::Arc::new(taipe_wire::OsRandom),
         )
         .unwrap();
-        let reached = HelloReader::new(&[server]).push(&hello).unwrap();
-        let answer = gate.answer(reached, later(), SOURCE, &|| false);
+        let reader = RefCell::new(HelloReader::default());
+        reader.borrow_mut().push(&hello);
+        let arrived = Event::new();
+        let answer = gate.answer(&reader, &arrived, later(), SOURCE);
         let outcome = compio::time::timeout(Duration::from_secs(10), answer)
             .await
             .expect("the hello is answered within the limit");
@@ -2942,7 +2995,7 @@ mod tests {
     #[compio::test]
     async fn an_accepted_hello_makes_its_source_recent() {
         let (gate, outcome, closed) = answered(accepted(Vec::new())).await;
-        let Outcome::Established(established) = outcome else {
+        let Some(established) = outcome else {
             panic!("the hello is not answered");
         };
         assert!(
@@ -2952,7 +3005,7 @@ mod tests {
                 .recent
                 .contains(SOURCE, SystemClock.now())
         );
-        let (admission, _, _) = *established;
+        let (admission, _, _) = established;
         let recorded = recorded(Ok(Ok(admission)));
         let connection = recorded.connection();
         drop(recorded);
@@ -2962,7 +3015,7 @@ mod tests {
     #[compio::test]
     async fn a_busy_hello_leaves_its_source_out_of_the_recent_ones() {
         let (gate, outcome, _) = answered(Admitted::Busy).await;
-        assert!(matches!(outcome, Outcome::Established(_)));
+        assert!(outcome.is_some());
         assert!(
             !gate
                 .key_holder

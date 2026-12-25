@@ -65,11 +65,10 @@ fn hello(count: u8) -> (key_holder::Server<ingest::Limits>, Handshake) {
         Arc::new(OsRandom),
     )
     .expect("a hello");
-    let reached = HelloReader::new(&[pinned])
-        .push(&hello)
-        .expect("a whole hello");
+    let mut reader = HelloReader::default();
+    reader.push(&hello);
     let request = Handshake {
-        hello: reached.hello,
+        hello: reader.held().to_vec(),
         candidates: (0..u32::from(count)).collect(),
     };
     let ttl = Duration::from_mins(30);

@@ -1,11 +1,10 @@
 use std::marker::PhantomData;
 use std::mem;
-use std::ops::{Add, RangeInclusive};
+use std::ops::Add;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use blake3::Hasher;
 use snow::{Builder, HandshakeState};
 use taipe_core::registry::PublicKey;
 use zeroize::Zeroizing;
@@ -118,17 +117,23 @@ struct Protocol<L> {
 impl<L: Limits> Protocol<L> {
     const PARAMS: &str = "Noise_IKhfs_25519+Kyber1024_ChaChaPoly_BLAKE2s";
     const MAJOR: u32 = 1;
-    /// The reply's payload without padding: the mask seed, the request key,
-    /// the response key, the lifetime, the start nonce, then the limits.
+    /// The reply's payload without the padding's length: the mask seed, the
+    /// request key, the response key, the lifetime, the start nonce, then
+    /// the limits.
     const REPLY_PAYLOAD: usize = Transport::MASK_SEED_LEN
         + RequestKey::LEN
         + ResponseKey::LEN
         + Lifetime::LEN
         + StartNonce::LEN
         + L::LEN;
-    /// Message 2 after its representative, without padding: the KEM
+    /// Message 2 as Noise writes it: the ephemeral key, then the KEM
     /// ciphertext and the payload, each encrypted.
-    const REPLY_REST: usize = MlKem::CIPHERTEXT_LEN + TAG_LEN + Self::REPLY_PAYLOAD + TAG_LEN;
+    const REPLY: usize = KEY_LEN
+        + MlKem::CIPHERTEXT_LEN
+        + TAG_LEN
+        + Self::REPLY_PAYLOAD
+        + HelloFraming::PADDING_LEN
+        + TAG_LEN;
 
     fn new() -> Self {
         Self {
@@ -148,8 +153,8 @@ impl<L: Limits> Protocol<L> {
         StartNonce,
         &[u8],
     ) {
-        const FIELDS: &str = "a reply of a length it can have holds the mask seed, the keys, the \
-                              lifetime, the start nonce and the limits";
+        const FIELDS: &str = "a reply's payload holds the mask seed, the keys, the lifetime, the \
+                              start nonce and the limits";
         let (seed, rest) = payload
             .get(..Self::REPLY_PAYLOAD)
             .and_then(<[u8]>::split_first_chunk)
@@ -174,119 +179,103 @@ impl<L: Limits> Protocol<L> {
     }
 }
 
-/// How a handshake message travels: its representative, its remaining
-/// length masked under a key from the server's static public key, then the
-/// rest of snow's message.
-#[derive(Clone, Copy)]
-struct HelloFraming {
-    server: [u8; KEY_LEN],
-}
+/// How a handshake message travels: the message Noise writes, its point
+/// replaced by a representative, then padding outside Noise, whose length
+/// ends the message's payload.
+struct HelloFraming;
 
 impl HelloFraming {
-    const LEN_FIELD: usize = 2;
-    /// The representative and the masked length that open a message.
-    const HEADER: usize = KEY_LEN + Self::LEN_FIELD;
+    /// The padding's length at the end of a payload, big-endian.
+    const PADDING_LEN: usize = 2;
     const TIMESTAMP_LEN: usize = 8;
     const MAX_PADDING: usize = Padding::HELLO.max();
-    /// Message 1 after its representative, without padding: the KEM public
-    /// key, the static key and the timestamp, each encrypted.
-    const HELLO_REST: usize =
-        MlKem::PUBLIC_KEY_LEN + TAG_LEN + KEY_LEN + TAG_LEN + Self::TIMESTAMP_LEN + TAG_LEN;
+    /// Message 1 as Noise writes it: the ephemeral key, then the KEM public
+    /// key, the static key and the payload, each encrypted.
+    const HELLO: usize = KEY_LEN
+        + MlKem::PUBLIC_KEY_LEN
+        + TAG_LEN
+        + KEY_LEN
+        + TAG_LEN
+        + Self::TIMESTAMP_LEN
+        + Self::PADDING_LEN
+        + TAG_LEN;
+    const LONGEST_HELLO: usize = Self::HELLO + Self::MAX_PADDING;
 
-    fn padding(random: &dyn Random) -> Result<usize, HandshakeError> {
-        Padding::HELLO.draw(random).map_err(HandshakeError::Random)
-    }
-
-    fn mask(&self, representative: &[u8; KEY_LEN]) -> [u8; Self::LEN_FIELD] {
-        let hash = Hasher::new_derive_key("taipe hello length v1")
-            .update(&self.server)
-            .update(representative)
-            .finalize();
-        [hash.as_bytes()[0], hash.as_bytes()[1]]
-    }
-
-    /// Writes the next handshake message of `noise` with `payload` as the
-    /// wire carries it. snow writes after the length field, and the point it
-    /// writes first is then overwritten by the representative and the masked
-    /// length, so the message is built in place.
+    /// Writes the next handshake message of `noise`, `len` bytes as Noise
+    /// writes it, whose payload is `fields` then the length of the padding,
+    /// drawing the padding and the representative from `random`, and
+    /// returns it as the wire carries it.
     ///
     /// The representative is drawn afresh from the point, as
     /// `elligator2::generate` draws it: a random tweak picks the map's branch
     /// and fills the high bits, and any tweak encodes the same point.
     fn write(
-        &self,
         noise: &mut HandshakeState,
-        payload: &[u8],
-        longest_rest: usize,
+        fields: &[u8],
+        len: usize,
         random: &dyn Random,
     ) -> Result<Vec<u8>, HandshakeError> {
-        let mut wire = vec![0; Self::HEADER + longest_rest];
-        let len = noise.write_message(payload, &mut wire[Self::LEN_FIELD..])?;
-        wire.truncate(Self::LEN_FIELD + len);
-        let point = wire[Self::LEN_FIELD..Self::HEADER]
+        let padding = Padding::HELLO
+            .draw(random)
+            .map_err(HandshakeError::Random)?;
+        let mut payload = Zeroizing::new(Vec::with_capacity(fields.len() + Self::PADDING_LEN));
+        payload.extend_from_slice(fields);
+        payload.extend_from_slice(
+            &u16::try_from(padding)
+                .expect("padding fits its length field")
+                .to_be_bytes(),
+        );
+        let mut wire = vec![0; len + padding];
+        noise.write_message(&payload, &mut wire[..len])?;
+        let point = wire[..KEY_LEN]
             .try_into()
-            .map_err(|_| HandshakeError::Malformed)?;
+            .expect("a handshake message starts with its ephemeral key");
         let mut tweak = [0; 1];
         random.fill(&mut tweak).map_err(HandshakeError::Random)?;
         let representative = elligator2::to_representative(&point, tweak[0])
             .ok_or(HandshakeError::Unrepresentable)?;
-        let rest = u16::try_from(len - KEY_LEN).map_err(|_| HandshakeError::Malformed)?;
-        let mask = self.mask(&representative);
         wire[..KEY_LEN].copy_from_slice(&representative);
-        for (byte, (len, mask)) in wire[KEY_LEN..Self::HEADER]
-            .iter_mut()
-            .zip(rest.to_be_bytes().into_iter().zip(mask))
-        {
-            *byte = len ^ mask;
-        }
+        random
+            .fill(&mut wire[len..])
+            .map_err(HandshakeError::Random)?;
         Ok(wire)
     }
 
-    /// Returns the wire length of the message at the front of `inbound`, once
-    /// its header has arrived.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Err` if the rest of it would be outside `rest`.
-    fn wire_len(&self, inbound: &[u8], rest: RangeInclusive<usize>) -> Result<Option<usize>, ()> {
-        let Some((representative, after)) = inbound.split_first_chunk::<KEY_LEN>() else {
-            return Ok(None);
-        };
-        let Some(masked) = after.first_chunk::<{ Self::LEN_FIELD }>() else {
-            return Ok(None);
-        };
-        let mask = self.mask(representative);
-        let len = usize::from(u16::from_be_bytes([
-            masked[0] ^ mask[0],
-            masked[1] ^ mask[1],
-        ]));
-        if rest.contains(&len) {
-            Ok(Some(Self::HEADER + len))
-        } else {
-            Err(())
-        }
+    /// Returns the padding that `field`, a payload's last bytes, names;
+    /// `None` if more than a message carries.
+    fn padding(field: [u8; Self::PADDING_LEN]) -> Option<usize> {
+        let padding = usize::from(u16::from_be_bytes(field));
+        (padding <= Self::MAX_PADDING).then_some(padding)
     }
 
-    /// Turns the header at the front of `wire` back into what snow wrote:
-    /// the representative's point in place of its last 32 bytes, over the
-    /// masked length. A message of `wire_len` bytes on the wire is then
-    /// `wire[LEN_FIELD..wire_len]` to snow.
+    /// Turns the representative at the front of `wire` back into the point
+    /// Noise wrote.
     fn restore(wire: &mut [u8]) {
         let representative: [u8; KEY_LEN] = wire[..KEY_LEN]
             .try_into()
-            .expect("a header holds a representative");
-        wire[Self::LEN_FIELD..Self::HEADER]
-            .copy_from_slice(&elligator2::from_representative(&representative));
+            .expect("a message holds a representative");
+        wire[..KEY_LEN].copy_from_slice(&elligator2::from_representative(&representative));
     }
 }
 
 /// The client's end of a handshake with the listener of `L`'s service.
 pub struct ClientHandshake<L> {
-    noise: Option<HandshakeState>,
-    framing: HelloFraming,
+    replying: Replying<L>,
     inbound: Vec<u8>,
-    limits: PhantomData<L>,
     random: Arc<dyn Random + Send + Sync>,
+}
+
+/// How far the server's reply has arrived.
+enum Replying<L> {
+    /// Its Noise message has not all arrived.
+    Waiting(Box<HandshakeState>),
+    /// Its Noise message has arrived and been read; the reply ends after
+    /// `len` bytes.
+    Opened {
+        established: Box<Established<L>>,
+        len: usize,
+    },
+    Finished,
 }
 
 impl<L: Limits> ClientHandshake<L> {
@@ -312,22 +301,16 @@ impl<L: Limits> ClientHandshake<L> {
             .remote_public_key(server)?
             .build_initiator()?;
         let timestamp = u64::try_from(now.as_nanosecond()).map_err(|_| HandshakeError::Clock)?;
-        let mut payload = [0; HelloFraming::TIMESTAMP_LEN + HelloFraming::MAX_PADDING];
-        payload[..HelloFraming::TIMESTAMP_LEN].copy_from_slice(&timestamp.to_be_bytes());
-        let payload = &payload[..HelloFraming::TIMESTAMP_LEN + HelloFraming::padding(&*random)?];
-        let framing = HelloFraming { server: *server };
-        let hello = framing.write(
+        let hello = HelloFraming::write(
             &mut noise,
-            payload,
-            HelloFraming::HELLO_REST + HelloFraming::MAX_PADDING,
+            &timestamp.to_be_bytes(),
+            HelloFraming::HELLO,
             &*random,
         )?;
         Ok((
             Self {
-                noise: Some(noise),
-                framing,
+                replying: Replying::Waiting(Box::new(noise)),
                 inbound: Vec::new(),
-                limits: PhantomData,
                 random,
             },
             hello,
@@ -339,52 +322,66 @@ impl<L: Limits> ClientHandshake<L> {
     }
 
     /// Returns the transport and what the reply announces, once the server's
-    /// reply has arrived.
+    /// reply has arrived with its padding.
     ///
     /// # Errors
     ///
-    /// Returns [`HandshakeError`] if the reply is malformed, fails to
-    /// decrypt or announces a zero limit, or the transport was returned
-    /// already; the connection is then of no further use.
+    /// Returns [`HandshakeError`] if the reply fails to decrypt, names more
+    /// padding than a message carries or announces a zero limit, or the
+    /// transport was returned already; the connection is then of no further
+    /// use.
     pub fn finish(&mut self) -> Result<Option<Established<L>>, HandshakeError> {
-        if self.noise.is_none() {
-            return Err(HandshakeError::Finished);
-        }
-        let rest = Protocol::<L>::REPLY_REST;
-        let Some(wire_len) = self
-            .framing
-            .wire_len(&self.inbound, rest..=rest + HelloFraming::MAX_PADDING)
-            .map_err(|()| HandshakeError::Malformed)?
-        else {
-            return Ok(None);
+        let (established, len) = match mem::replace(&mut self.replying, Replying::Finished) {
+            Replying::Finished => return Err(HandshakeError::Finished),
+            Replying::Waiting(noise) if self.inbound.len() < Protocol::<L>::REPLY => {
+                self.replying = Replying::Waiting(noise);
+                return Ok(None);
+            }
+            Replying::Waiting(noise) => self.open(*noise)?,
+            Replying::Opened { established, len } => (established, len),
         };
-        if self.inbound.len() < wire_len {
+        if self.inbound.len() < len {
+            self.replying = Replying::Opened { established, len };
             return Ok(None);
         }
-        let mut noise = self.noise.take().ok_or(HandshakeError::Finished)?;
+        let mut established = *established;
+        established.transport.push(&self.inbound[len..]);
+        self.inbound = Vec::new();
+        Ok(Some(established))
+    }
+
+    /// Reads the reply's Noise message, which has arrived, and returns what
+    /// it announces with the length of the whole reply.
+    fn open(
+        &mut self,
+        mut noise: HandshakeState,
+    ) -> Result<(Box<Established<L>>, usize), HandshakeError> {
         HelloFraming::restore(&mut self.inbound);
-        let reply = &self.inbound[HelloFraming::LEN_FIELD..wire_len];
         let mut payload = Zeroizing::new(vec![
             0;
             Protocol::<L>::REPLY_PAYLOAD
-                + HelloFraming::MAX_PADDING
+                + HelloFraming::PADDING_LEN
         ]);
-        let len = noise.read_message(reply, &mut payload)?;
-        let (seed, keys, lifetime, start_nonce, limits) =
-            Protocol::<L>::reply_fields(&payload[..len]);
+        noise.read_message(&self.inbound[..Protocol::<L>::REPLY], &mut payload)?;
+        let padding = payload
+            .last_chunk()
+            .and_then(|field| HelloFraming::padding(*field))
+            .ok_or(HandshakeError::Malformed)?;
+        let (seed, keys, lifetime, start_nonce, limits) = Protocol::<L>::reply_fields(&payload);
         let limits = L::read(limits).ok_or(HandshakeError::Malformed)?;
         let (split, hash) = split(&mut noise);
         let random: Rc<dyn Random> = Rc::new(Arc::clone(&self.random));
-        let mut transport = Transport::new(&split, &hash, seed, true, random);
-        transport.push(&self.inbound[wire_len..]);
-        self.inbound = Vec::new();
-        Ok(Some(Established {
-            transport,
-            limits,
-            keys,
-            lifetime,
-            start_nonce,
-        }))
+        let transport = Transport::new(&split, &hash, seed, true, random);
+        Ok((
+            Box::new(Established {
+                transport,
+                limits,
+                keys,
+                lifetime,
+                start_nonce,
+            }),
+            Protocol::<L>::REPLY + padding,
+        ))
     }
 }
 
@@ -430,8 +427,8 @@ pub(super) fn split(noise: &mut HandshakeState) -> (Split, [u8; HASH_LEN]) {
 
 /// The server's static key pair. The public key is derived from the private
 /// one, so that the two cannot disagree: a server holding a public key of
-/// another pair would discard every hello, since each is masked and
-/// encrypted to the key its clients pin.
+/// another pair would discard every hello, since each is encrypted to the
+/// key its clients pin.
 #[derive(Clone)]
 pub struct ServerKey {
     private: Zeroizing<[u8; KEY_LEN]>,
@@ -528,34 +525,21 @@ impl Answer {
 }
 
 impl ServerKeys {
-    /// Answers `hello`, a hello as [`HelloReader`] passes it on, with a reply
-    /// announcing `limits`, the connection's `keys`, its `lifetime`, in
-    /// nanoseconds, and `start_nonce`, if it decrypts under one of the keys
-    /// whose indices are `candidates`, tried in turn. It draws what the
-    /// reply needs from `random`.
-    /// Returns `None` if it decrypts under none, if it is longer than any
-    /// hello, or if a candidate names no key or the same key as another.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`HandshakeError`] if snow or randomness fails writing the
-    /// reply.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the hello, the keys to try, each field of the reply and its randomness"
-    )]
-    pub fn answer<L: Limits>(
+    /// Reads the Noise message at the front of `hello`, a hello as
+    /// [`HelloReader::held`] returns it, under the keys whose indices are
+    /// `candidates`, tried in turn, drawing nothing. Returns `None` if it
+    /// decrypts under none, names more padding than a hello carries, is
+    /// shorter than its Noise message or longer than any hello, or if a
+    /// candidate names no key or the same key as another.
+    #[must_use]
+    pub fn open<L: Limits>(
         &self,
         hello: &[u8],
         candidates: &[u32],
-        limits: &L,
-        connection_keys: &ConnectionKeys,
-        lifetime: u64,
-        start_nonce: StartNonce,
         random: &Arc<dyn Random + Send + Sync>,
-    ) -> Result<Option<Answered>, HandshakeError> {
-        if hello.len() > KEY_LEN + HelloFraming::HELLO_REST + HelloFraming::MAX_PADDING {
-            return Ok(None);
+    ) -> Option<Opened<L>> {
+        if !(HelloFraming::HELLO..=HelloFraming::LONGEST_HELLO).contains(&hello.len()) {
+            return None;
         }
         let mut keys = Vec::with_capacity(self.0.len());
         for &candidate in candidates {
@@ -563,26 +547,26 @@ impl ServerKeys {
                 .ok()
                 .filter(|&at| at < self.0.len())
             {
-                Some(at) if !keys.contains(&at) => keys.push(at),
-                _ => return Ok(None),
+                Some(at) if !keys.iter().any(|&(_, kept)| kept == at) => keys.push((candidate, at)),
+                _ => return None,
             }
         }
         let protocol = Protocol::<L>::new();
-        for at in keys {
-            if let Some((noise, hello)) = Self::decrypt(&protocol, &self.0[at], hello, random) {
-                return Self::reply(
-                    noise,
-                    hello,
-                    limits,
-                    connection_keys,
-                    lifetime,
-                    start_nonce,
-                    &**random,
-                )
-                .map(Some);
-            }
-        }
-        Ok(None)
+        keys.into_iter().find_map(|(key, at)| {
+            Self::decrypt(
+                &protocol,
+                &self.0[at],
+                &hello[..HelloFraming::HELLO],
+                random,
+            )
+            .map(|(noise, hello, padding)| Opened {
+                noise: Box::new(noise),
+                hello,
+                key,
+                len: HelloFraming::HELLO + padding,
+                limits: PhantomData,
+            })
+        })
     }
 
     fn decrypt<L: Limits>(
@@ -590,7 +574,7 @@ impl ServerKeys {
         key: &ServerKey,
         hello: &[u8],
         random: &Arc<dyn Random + Send + Sync>,
-    ) -> Option<(HandshakeState, Hello)> {
+    ) -> Option<(HandshakeState, Hello, usize)> {
         let mut noise = protocol
             .builder(random)
             .ok()?
@@ -599,11 +583,14 @@ impl ServerKeys {
             .build_responder()
             .ok()?;
         let mut payload =
-            Zeroizing::new([0; HelloFraming::TIMESTAMP_LEN + HelloFraming::MAX_PADDING]);
-        let len = noise.read_message(hello, &mut payload[..]).ok()?;
+            Zeroizing::new([0; HelloFraming::TIMESTAMP_LEN + HelloFraming::PADDING_LEN]);
+        noise.read_message(hello, &mut payload[..]).ok()?;
         let client = <[u8; KEY_LEN]>::try_from(noise.get_remote_static()?).ok()?;
-        let timestamp = payload[..len].first_chunk::<{ HelloFraming::TIMESTAMP_LEN }>()?;
-        let nanos = i128::from(u64::from_be_bytes(*timestamp));
+        let (timestamp, padding) = payload.split_at(HelloFraming::TIMESTAMP_LEN);
+        let padding = HelloFraming::padding(padding.try_into().expect("a padding length field"))?;
+        let nanos = i128::from(u64::from_be_bytes(
+            timestamp.try_into().expect("a timestamp field"),
+        ));
         let timestamp = jiff::Timestamp::from_nanosecond(nanos).ok()?;
         let hash = <[u8; HASH_LEN]>::try_from(noise.get_handshake_hash()).ok()?;
         Some((
@@ -614,29 +601,46 @@ impl ServerKeys {
                 hash,
                 server: key.public,
             },
+            padding,
         ))
     }
+}
 
-    fn reply<L: Limits>(
-        mut noise: HandshakeState,
-        hello: Hello,
+/// A hello whose Noise message the key holder read, which it has not yet
+/// replied to.
+pub struct Opened<L> {
+    noise: Box<HandshakeState>,
+    pub hello: Hello,
+    /// The index of the server's key it decrypted under.
+    pub key: u32,
+    /// Its length on the wire, its padding included.
+    pub len: usize,
+    limits: PhantomData<L>,
+}
+
+impl<L: Limits> Opened<L> {
+    /// Replies to the hello announcing `limits`, the connection's `keys`,
+    /// its `lifetime`, in nanoseconds, and `start_nonce`, drawing what the
+    /// reply needs from `random`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HandshakeError`] if snow or randomness fails.
+    pub fn reply(
+        self,
         limits: &L,
         connection_keys: &ConnectionKeys,
         lifetime: u64,
         start_nonce: StartNonce,
         random: &dyn Random,
     ) -> Result<Answered, HandshakeError> {
-        let framing = HelloFraming {
-            server: hello.server,
-        };
+        let Self {
+            mut noise, hello, ..
+        } = self;
         let mut seed = Zeroizing::new([0; Transport::MASK_SEED_LEN]);
         random.fill(&mut *seed).map_err(HandshakeError::Random)?;
-        let mut payload = Zeroizing::new(vec![
-            0;
-            Protocol::<L>::REPLY_PAYLOAD
-                + HelloFraming::MAX_PADDING
-        ]);
-        let (seed_field, rest) = payload.split_at_mut(Transport::MASK_SEED_LEN);
+        let mut fields = Zeroizing::new(vec![0; Protocol::<L>::REPLY_PAYLOAD]);
+        let (seed_field, rest) = fields.split_at_mut(Transport::MASK_SEED_LEN);
         seed_field.copy_from_slice(&*seed);
         let (request_field, rest) = rest.split_at_mut(RequestKey::LEN);
         request_field.copy_from_slice(connection_keys.request.as_bytes());
@@ -646,14 +650,8 @@ impl ServerKeys {
         lifetime_field.copy_from_slice(&Lifetime::announced(lifetime).to_be_bytes());
         let (start_nonce_field, rest) = rest.split_at_mut(StartNonce::LEN);
         start_nonce_field.copy_from_slice(&start_nonce.0);
-        limits.write(&mut rest[..L::LEN]);
-        let payload = &payload[..Protocol::<L>::REPLY_PAYLOAD + HelloFraming::padding(random)?];
-        let reply = framing.write(
-            &mut noise,
-            payload,
-            Protocol::<L>::REPLY_REST + HelloFraming::MAX_PADDING,
-            random,
-        )?;
+        limits.write(rest);
+        let reply = HelloFraming::write(&mut noise, &fields, Protocol::<L>::REPLY, random)?;
         let (keys, hash) = split(&mut noise);
         Ok(Answered {
             hello,
@@ -665,131 +663,82 @@ impl ServerKeys {
     }
 }
 
-/// A hello whose bytes so far are as long as it is to some of the server's
-/// keys: the message as snow reads it, its header restored, with the indices
-/// of those keys.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Reached {
-    pub hello: Vec<u8>,
-    pub candidates: Vec<u32>,
-}
-
-enum Reading {
-    /// The header has not all arrived.
-    Header,
-    /// The header has arrived and been restored. Each candidate is a key's
-    /// index with the wire length the hello has if it is to that key, for
-    /// each key under which that length is one a hello can have and the
-    /// bytes so far have not reached.
-    Candidates(Vec<Candidate>),
-    Discarding,
-}
-
-#[derive(Clone, Copy)]
-struct Candidate {
-    server: u32,
-    wire_len: usize,
-}
-
-/// The front's end of a hello: it finds where the hello ends, holding no
-/// private key, for the key holder to decrypt it. It never reacts to a bad
-/// hello: one that no key could take leaves it discarding everything the
-/// client sends.
-///
-/// A hello's length is masked under the key its client pins, which only
-/// decrypting the hello tells. So it unmasks the length under each of the
-/// server's public keys, and passes the hello on each time the bytes so far
-/// are as long as it would be under some of them. A key whose length the
-/// bytes pass is ruled out, since a client sends nothing between its hello
-/// and the reply.
-///
-/// Until a whole hello has arrived it holds only the bytes so far, at most
-/// the longest hello, so a probe that never completes one costs no more.
+/// The front's end of a hello: it holds what the client sends, at most the
+/// longest hello and holding no private key, for the key holder to decrypt.
+/// It never reacts to a bad hello: one longer than a hello can be, or than
+/// the key holder found it to be, leaves it discarding everything the client
+/// sends, since a client sends nothing between its hello and the reply.
+#[derive(Default)]
 pub struct HelloReader {
-    keys: Vec<[u8; KEY_LEN]>,
     inbound: Vec<u8>,
-    state: Reading,
+    /// The hello's length on the wire, once the key holder has told it.
+    len: Option<usize>,
+    discarding: bool,
 }
 
 impl HelloReader {
-    /// Waits for a hello to one of `keys`, the public keys of the server's
-    /// keys, in the order of their indices.
+    /// Takes `bytes` the client sent.
+    pub fn push(&mut self, bytes: &[u8]) {
+        if self.discarding {
+            return;
+        }
+        let before = self.inbound.len();
+        if before + bytes.len() > self.len.unwrap_or(HelloFraming::LONGEST_HELLO) {
+            self.discard();
+            return;
+        }
+        self.inbound.extend_from_slice(bytes);
+        if before < HelloFraming::HELLO && self.is_reached() {
+            HelloFraming::restore(&mut self.inbound);
+        }
+    }
+
+    /// Records that the hello is `len` bytes long, as the key holder found.
+    pub fn told(&mut self, len: usize) {
+        self.len = Some(len);
+        if self.inbound.len() > len {
+            self.discard();
+        }
+    }
+
+    /// Returns whether the bytes so far hold the hello's Noise message, for
+    /// the key holder to read.
     #[must_use]
-    pub fn new(keys: &[[u8; KEY_LEN]]) -> Self {
-        Self {
-            keys: keys.to_vec(),
-            inbound: Vec::new(),
-            state: Reading::Header,
-        }
+    pub fn is_reached(&self) -> bool {
+        self.inbound.len() >= HelloFraming::HELLO
     }
 
-    /// Takes `bytes` the client sent, and returns the hello if the bytes so
-    /// far reach its length under some keys.
-    pub fn push(&mut self, bytes: &[u8]) -> Option<Reached> {
-        let candidates = match &mut self.state {
-            Reading::Discarding => return None,
-            Reading::Candidates(candidates) => {
-                let candidates = mem::take(candidates);
-                self.inbound.extend_from_slice(bytes);
-                candidates
-            }
-            Reading::Header => {
-                self.inbound.extend_from_slice(bytes);
-                self.candidates()?
-            }
-        };
-        let len = self.inbound.len();
-        let reached: Vec<_> = candidates
-            .iter()
-            .filter(|candidate| candidate.wire_len == len)
-            .map(|candidate| candidate.server)
-            .collect();
-        let hello = (!reached.is_empty()).then(|| Reached {
-            hello: self.inbound[HelloFraming::LEN_FIELD..].to_vec(),
-            candidates: reached,
-        });
-        let left: Vec<_> = candidates
-            .into_iter()
-            .filter(|candidate| candidate.wire_len > len)
-            .collect();
-        if let Some(longest) = left.iter().map(|candidate| candidate.wire_len).max() {
-            self.inbound.reserve_exact(longest - len);
-            self.state = Reading::Candidates(left);
-        } else {
-            self.state = Reading::Discarding;
-            self.inbound = Vec::new();
-        }
-        hello
+    /// Returns whether the bytes so far are the whole hello, as long as the
+    /// key holder found it to be.
+    #[must_use]
+    pub fn is_whole(&self) -> bool {
+        self.len == Some(self.inbound.len())
     }
 
-    /// Returns whether every key is ruled out, so that everything the client
-    /// sends is discarded.
+    /// Returns whether the client sent more than its hello, so that
+    /// everything it sends is discarded.
     #[must_use]
     pub fn is_discarding(&self) -> bool {
-        matches!(self.state, Reading::Discarding)
+        self.discarding
     }
 
-    /// Returns a candidate for each key under which the header's length is
-    /// one a hello can have, and restores the header; `None` while the
-    /// header has not all arrived.
-    fn candidates(&mut self) -> Option<Vec<Candidate>> {
-        let rest = HelloFraming::HELLO_REST..=HelloFraming::HELLO_REST + HelloFraming::MAX_PADDING;
-        let mut candidates = Vec::with_capacity(self.keys.len());
-        for (server, key) in (0..).zip(&self.keys) {
-            let framing = HelloFraming { server: *key };
-            match framing.wire_len(&self.inbound, rest.clone()) {
-                Ok(Some(wire_len)) => candidates.push(Candidate { server, wire_len }),
-                Ok(None) => return None,
-                Err(()) => {}
-            }
-        }
-        HelloFraming::restore(&mut self.inbound);
-        Some(candidates)
+    /// Returns the bytes so far, the representative turned back into its
+    /// point once the Noise message has arrived.
+    #[must_use]
+    pub fn held(&self) -> &[u8] {
+        &self.inbound
+    }
+
+    fn discard(&mut self) {
+        self.discarding = true;
+        self.inbound = Vec::new();
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use blake3::Hasher;
+
     use super::*;
     use crate::{OsRandom, ingest, query};
 
@@ -804,36 +753,43 @@ mod tests {
         }
     }
 
-    /// Runs a handshake of `L`'s service whose reply announces `limits`, and
-    /// returns the reply's payload as the client's snow state reads it.
-    fn payload_of<L: Limits>(limits: &L) -> Vec<u8> {
-        let server = ServerKey::new(Zeroizing::new([42; KEY_LEN]));
-        let (mut client, hello) =
-            ClientHandshake::<L>::start(&[7; KEY_LEN], server.public(), SENT, Counted::from(0))
-                .unwrap();
-        let reached = HelloReader::new(&[*server.public()]).push(&hello).unwrap();
-        let mut reply = ServerKeys::from(server)
-            .answer(
-                &reached.hello,
-                &reached.candidates,
+    /// Returns the reply a key holder holding `server` writes to `hello`,
+    /// read whole by a front, announcing `limits`.
+    fn reply_to<L: Limits>(server: ServerKey, hello: &[u8], limits: &L) -> Answered {
+        let mut reader = HelloReader::default();
+        reader.push(hello);
+        ServerKeys::from(server)
+            .open::<L>(reader.held(), &[0], &random())
+            .unwrap()
+            .reply(
                 limits,
                 &connection_keys(),
                 LIFETIME,
                 START_NONCE,
-                &Counted::from(1 << 40),
+                &*Counted::from(1 << 40),
             )
             .unwrap()
-            .unwrap()
-            .answer
-            .reply;
+    }
+
+    /// Runs a handshake of `L`'s service whose reply announces `limits`, and
+    /// returns the reply's payload as the client's snow state reads it, with
+    /// the reply's padding.
+    fn payload_of<L: Limits>(limits: &L) -> (Vec<u8>, usize) {
+        let server = ServerKey::new(Zeroizing::new([42; KEY_LEN]));
+        let (client, hello) =
+            ClientHandshake::<L>::start(&[7; KEY_LEN], server.public(), SENT, Counted::from(0))
+                .unwrap();
+        let mut reply = reply_to(server, &hello, limits).answer.reply;
         HelloFraming::restore(&mut reply);
-        let mut noise = client.noise.take().unwrap();
+        let Replying::Waiting(mut noise) = client.replying else {
+            panic!("the client waits for its reply");
+        };
         let mut payload = vec![0; reply.len()];
         let len = noise
-            .read_message(&reply[HelloFraming::LEN_FIELD..], &mut payload)
+            .read_message(&reply[..Protocol::<L>::REPLY], &mut payload)
             .unwrap();
         payload.truncate(len);
-        payload
+        (payload, reply.len() - Protocol::<L>::REPLY)
     }
 
     const LIFETIME_MS: u64 = 0x0102_0304_0506;
@@ -871,9 +827,10 @@ mod tests {
         max_in_flight: 1,
     };
 
-    /// Returns a genuine hello with `payload` to the server whose public key
-    /// is `server`, as a front passes it on to the key holder.
-    fn hello_with(server: &[u8; KEY_LEN], payload: &[u8]) -> Vec<u8> {
+    /// Returns the Noise message of a genuine hello to the server whose
+    /// public key is `server`, whose payload names `padding`, as a front
+    /// holds it.
+    fn hello_naming(server: &[u8; KEY_LEN], padding: u16) -> Vec<u8> {
         let mut noise = Protocol::<ingest::Limits>::new()
             .builder(&random())
             .unwrap()
@@ -883,59 +840,122 @@ mod tests {
             .unwrap()
             .build_initiator()
             .unwrap();
-        let longest = HelloFraming::HELLO_REST + payload.len();
-        let mut hello = HelloFraming { server: *server }
-            .write(&mut noise, payload, longest, &OsRandom)
+        let mut payload = SENT.as_nanosecond().to_be_bytes()[8..].to_vec();
+        payload.extend_from_slice(&padding.to_be_bytes());
+        let mut hello = vec![0; HelloFraming::HELLO];
+        noise.write_message(&payload, &mut hello).unwrap();
+        hello
+    }
+
+    #[test]
+    fn a_hello_naming_more_padding_than_a_hello_carries_is_not_opened() {
+        let server = ServerKey::new(Zeroizing::new([42; KEY_LEN]));
+        let public = *server.public();
+        let keys = ServerKeys::from(server);
+        for (padding, opened) in [(0, true), (1023, true), (1024, false), (u16::MAX, false)] {
+            let opened_as =
+                keys.open::<ingest::Limits>(&hello_naming(&public, padding), &[0], &random());
+            assert_eq!(
+                opened_as.map(|opened| (opened.len, opened.hello.timestamp)),
+                opened.then_some((HelloFraming::HELLO + usize::from(padding), SENT)),
+                "{padding}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_hello_is_opened_from_its_noise_message_to_the_longest_hello_and_no_further() {
+        let server = ServerKey::new(Zeroizing::new([42; KEY_LEN]));
+        let public = *server.public();
+        let keys = ServerKeys::from(server);
+        let hello = hello_naming(&public, 5);
+        for (len, opened) in [
+            (HelloFraming::HELLO - 1, false),
+            (HelloFraming::HELLO, true),
+            (HelloFraming::LONGEST_HELLO, true),
+            (HelloFraming::LONGEST_HELLO + 1, false),
+        ] {
+            let mut held = hello.clone();
+            held.resize(len, 0);
+            assert_eq!(
+                keys.open::<ingest::Limits>(&held, &[0], &random())
+                    .map(|opened| opened.len),
+                opened.then_some(HelloFraming::HELLO + 5),
+                "{len}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_hello_carries_the_clock_then_the_length_of_its_padding() {
+        let server = ServerKey::new(Zeroizing::new([42; KEY_LEN]));
+        let (_, hello) = ClientHandshake::<query::Limits>::start(
+            &[7; KEY_LEN],
+            server.public(),
+            SENT,
+            Counted::from(0),
+        )
+        .unwrap();
+        let mut held = hello.clone();
+        HelloFraming::restore(&mut held);
+        let mut noise = Protocol::<query::Limits>::new()
+            .builder(&random())
+            .unwrap()
+            .local_private_key(&[42; KEY_LEN])
+            .unwrap()
+            .build_responder()
             .unwrap();
-        HelloFraming::restore(&mut hello);
-        hello.split_off(HelloFraming::LEN_FIELD)
+        let mut payload = [0; 64];
+        let len = noise
+            .read_message(&held[..HelloFraming::HELLO], &mut payload)
+            .unwrap();
+        let padding = u16::try_from(hello.len() - HelloFraming::HELLO).unwrap();
+        let mut expected = SENT.as_nanosecond().to_be_bytes()[8..].to_vec();
+        expected.extend_from_slice(&padding.to_be_bytes());
+        assert_eq!(payload[..len], expected);
+    }
+
+    /// Returns what a client of the ingest service makes of a reply whose
+    /// payload names `padding`, followed by that many bytes.
+    fn finish_a_reply_naming(padding: u16) -> Result<bool, HandshakeError> {
+        let server = ServerKey::new(Zeroizing::new([42; KEY_LEN]));
+        let (mut client, hello) = ClientHandshake::<ingest::Limits>::start(
+            &[7; KEY_LEN],
+            server.public(),
+            SENT,
+            Counted::from(0),
+        )
+        .unwrap();
+        let mut reader = HelloReader::default();
+        reader.push(&hello);
+        let mut noise = ServerKeys::from(server)
+            .open::<ingest::Limits>(reader.held(), &[0], &random())
+            .unwrap()
+            .noise;
+        let mut payload = vec![0; Protocol::<ingest::Limits>::REPLY_PAYLOAD];
+        ingest::Limits {
+            line_ceiling: 1 << 20,
+            max_in_flight: 1,
+        }
+        .write(&mut payload[Protocol::<ingest::Limits>::REPLY_PAYLOAD - 12..]);
+        payload.extend_from_slice(&padding.to_be_bytes());
+        let mut reply = vec![0; Protocol::<ingest::Limits>::REPLY + usize::from(padding)];
+        noise
+            .write_message(&payload, &mut reply[..Protocol::<ingest::Limits>::REPLY])
+            .unwrap();
+        let point = reply[..KEY_LEN].try_into().unwrap();
+        reply[..KEY_LEN].copy_from_slice(&elligator2::to_representative(&point, 0).unwrap());
+        client.push(&reply);
+        client.finish().map(|established| established.is_some())
     }
 
     #[test]
-    fn a_hello_whose_payload_is_too_short_for_a_timestamp_gets_no_answer() {
-        let server = ServerKey::new(Zeroizing::new([42; KEY_LEN]));
-        let public = *server.public();
-        let keys = ServerKeys::from(server);
-        for payload in [7, 8] {
-            let hello = hello_with(&public, &vec![0; payload]);
-            let answered = keys
-                .answer(
-                    &hello,
-                    &[0],
-                    &LIMITS,
-                    &connection_keys(),
-                    LIFETIME,
-                    START_NONCE,
-                    &random(),
-                )
-                .unwrap();
-            assert_eq!(answered.is_some(), payload == 8, "{payload}");
-        }
-    }
-
-    #[test]
-    fn a_hello_as_long_as_a_hello_can_be_is_answered_and_one_a_byte_longer_is_not() {
-        let server = ServerKey::new(Zeroizing::new([42; KEY_LEN]));
-        let public = *server.public();
-        let keys = ServerKeys::from(server);
-        let longest = KEY_LEN + HelloFraming::HELLO_REST + HelloFraming::MAX_PADDING;
-        for (len, answered) in [(longest, true), (longest + 1, false)] {
-            let padding = len - (KEY_LEN + HelloFraming::HELLO_REST);
-            let hello = hello_with(&public, &vec![0; HelloFraming::TIMESTAMP_LEN + padding]);
-            assert_eq!(hello.len(), len);
-            let answer = keys
-                .answer(
-                    &hello,
-                    &[0],
-                    &LIMITS,
-                    &connection_keys(),
-                    LIFETIME,
-                    START_NONCE,
-                    &random(),
-                )
-                .unwrap();
-            assert_eq!(answer.is_some(), answered, "{len}");
-        }
+    fn a_reply_naming_more_padding_than_a_reply_carries_is_malformed() {
+        assert!(finish_a_reply_naming(1023).unwrap());
+        assert!(matches!(
+            finish_a_reply_naming(1024),
+            Err(HandshakeError::Malformed)
+        ));
     }
 
     #[test]
@@ -948,20 +968,7 @@ mod tests {
             Arc::new(OsRandom),
         )
         .unwrap();
-        let reached = HelloReader::new(&[*server.public()]).push(&hello).unwrap();
-        let answer = ServerKeys::from(server)
-            .answer(
-                &reached.hello,
-                &reached.candidates,
-                &LIMITS,
-                &connection_keys(),
-                LIFETIME,
-                START_NONCE,
-                &random(),
-            )
-            .unwrap()
-            .unwrap()
-            .answer;
+        let answer = reply_to(server, &hello, &LIMITS).answer;
         let secrets: Box<Secrets> = answer.secrets;
         let wiped: [&Zeroizing<[u8; 32]>; 3] =
             [&secrets.keys.send, &secrets.keys.receive, &secrets.seed];
@@ -973,16 +980,12 @@ mod tests {
     }
 
     #[test]
-    fn an_ingest_reply_carries_the_seed_the_keys_the_lifetime_the_nonce_and_the_limits() {
-        let payload = payload_of(&ingest::Limits {
+    fn an_ingest_reply_carries_the_seed_the_keys_the_lifetime_the_nonce_the_limits_and_padding() {
+        let (payload, padding) = payload_of(&ingest::Limits {
             line_ceiling: 0x1112_1314_1516_1718,
             max_in_flight: 0x090a_0b0c,
         });
-        assert!(
-            (124..=124 + 1023).contains(&payload.len()),
-            "{}",
-            payload.len()
-        );
+        assert_eq!(payload.len(), 126);
         assert_eq!(payload[32..64], [3; 32]);
         assert_eq!(payload[64..96], [4; 32]);
         assert_eq!(payload[96..104], [0, 0, 1, 2, 3, 4, 5, 6]);
@@ -993,23 +996,27 @@ mod tests {
                 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 9, 10, 11, 12
             ]
         );
+        assert_eq!(
+            payload[124..],
+            u16::try_from(padding).unwrap().to_be_bytes()
+        );
     }
 
     #[test]
-    fn a_query_reply_carries_the_mask_seed_both_keys_the_lifetime_the_nonce_and_the_cap() {
-        let payload = payload_of(&query::Limits {
+    fn a_query_reply_carries_the_mask_seed_both_keys_the_lifetime_the_nonce_the_cap_and_padding() {
+        let (payload, padding) = payload_of(&query::Limits {
             max_in_flight: 0x090a_0b0c,
         });
-        assert!(
-            (116..=116 + 1023).contains(&payload.len()),
-            "{}",
-            payload.len()
-        );
+        assert_eq!(payload.len(), 118);
         assert_eq!(payload[32..64], [3; 32]);
         assert_eq!(payload[64..96], [4; 32]);
         assert_eq!(payload[96..104], [0, 0, 1, 2, 3, 4, 5, 6]);
         assert_eq!(payload[104..112], START_NONCE.0);
         assert_eq!(payload[112..116], [9, 10, 11, 12]);
+        assert_eq!(
+            payload[116..],
+            u16::try_from(padding).unwrap().to_be_bytes()
+        );
     }
 
     #[test]
@@ -1022,24 +1029,11 @@ mod tests {
             Counted::from(0),
         )
         .unwrap();
-        let reached = HelloReader::new(&[*server.public()]).push(&hello).unwrap();
         let limits = ingest::Limits {
             line_ceiling: 1 << 20,
             max_in_flight: 1,
         };
-        let answer = ServerKeys::from(server)
-            .answer(
-                &reached.hello,
-                &reached.candidates,
-                &limits,
-                &connection_keys(),
-                LIFETIME,
-                START_NONCE,
-                &Counted::from(1 << 40),
-            )
-            .unwrap()
-            .unwrap()
-            .answer;
+        let answer = reply_to(server, &hello, &limits).answer;
         client.push(&answer.reply);
         let Established {
             lifetime,

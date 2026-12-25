@@ -4,6 +4,7 @@
 //! holder's start nonce, and mints a ticket for each hello it answers, for
 //! the ACL server to admit.
 
+use std::cmp::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use taipe_core::clock::{Clock, Instant};
@@ -31,8 +32,8 @@ pub enum Request {
     Handshake(Handshake),
 }
 
-/// Asks the key holder to answer `hello`, a hello as the front's reader
-/// passes it on, under the keys whose indices are `candidates`.
+/// Asks the key holder to answer `hello`, the bytes of a hello the front's
+/// reader holds, under the keys whose indices are `candidates`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Handshake {
     pub hello: Vec<u8>,
@@ -47,16 +48,20 @@ impl From<Handshake> for Request {
 
 impl Method<KeyHolder> for Handshake {
     /// `None` if the key holder does not answer the hello: see
-    /// [`ServerKeys::answer`].
+    /// [`ServerKeys::open`], and a hello longer than it opened as.
     type Response = Option<Handshaken>;
 }
 
-/// An answered hello: the answer the front replies and serves the
-/// connection from, and the ticket it hands the ACL server.
+/// What the key holder makes of a hello it opened.
 #[derive(Serialize, Deserialize)]
-pub struct Handshaken {
-    pub answer: Answer,
-    pub ticket: Ticket,
+pub enum Handshaken {
+    /// The hello is `len` bytes long, more than the front passed, and
+    /// decrypted under the key whose index is `key`. Nothing was drawn or
+    /// minted for it.
+    Longer { key: u32, len: usize },
+    /// The answer the front replies and serves the connection from, and the
+    /// ticket it hands the ACL server.
+    Answered { answer: Answer, ticket: Ticket },
 }
 
 /// Answers one front's hellos to the listener of `L`'s service.
@@ -147,6 +152,19 @@ impl<L: Limits> Server<L> {
 
     /// Answers `request` as [`Handshake`] asks, minting its ticket at `now`.
     pub fn handshake(&self, request: &Handshake, now: Instant) -> Option<Handshaken> {
+        let opened = self
+            .keys
+            .open::<L>(&request.hello, &request.candidates, &self.random)?;
+        match request.hello.len().cmp(&opened.len) {
+            Ordering::Greater => return None,
+            Ordering::Less => {
+                return Some(Handshaken::Longer {
+                    key: opened.key,
+                    len: opened.len,
+                });
+            }
+            Ordering::Equal => {}
+        }
         let mut connection = [0; ConnectionId::LEN];
         let mut nonce = [0; Ticket::NONCE_LEN];
         let mut lifetime = [0; size_of::<u64>()];
@@ -164,16 +182,14 @@ impl<L: Limits> Server<L> {
         };
         let connection = ConnectionId(connection);
         let connection_keys = self.root.keys(connection);
-        let answered = match self.keys.answer(
-            &request.hello,
-            &request.candidates,
+        let answered = match opened.reply(
             &self.limits,
             &connection_keys,
             lifetime,
             self.start_nonce,
-            &self.random,
+            &*self.random,
         ) {
-            Ok(answered) => answered?,
+            Ok(answered) => answered,
             Err(error) => {
                 error!(%error, "cannot answer a hello");
                 return None;
@@ -188,7 +204,7 @@ impl<L: Limits> Server<L> {
             now.as_nanos(),
             &answered.hello,
         );
-        Some(Handshaken {
+        Some(Handshaken::Answered {
             answer: answered.answer,
             ticket,
         })

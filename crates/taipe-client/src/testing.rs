@@ -264,26 +264,33 @@ pub fn hello_announcing(
     limits: &query::Limits,
 ) -> Option<Answer> {
     let keys = ServerKeys::from(key.clone());
-    let connection_keys = root().keys(CONNECTION);
-    let mut reader = HelloReader::new(&[*key.public()]);
-    loop {
-        if let Some(reached) = reader.push(&read(stream)?) {
-            let answered = keys
-                .answer(
-                    &reached.hello,
-                    &reached.candidates,
-                    limits,
-                    &connection_keys,
-                    LIFETIME,
-                    StartNonce([0; StartNonce::LEN]),
-                    &(Arc::new(OsRandom) as Arc<dyn Random + Send + Sync>),
-                )
-                .expect("a reply");
-            if let Some(answered) = answered {
-                return Some(answered.answer);
-            }
+    let random: Arc<dyn Random + Send + Sync> = Arc::new(OsRandom);
+    let mut reader = HelloReader::default();
+    let opened = loop {
+        reader.push(&read(stream)?);
+        if reader.is_reached() {
+            break keys.open::<query::Limits>(reader.held(), &[0], &random);
         }
+    };
+    let Some(opened) = opened else {
+        loop {
+            read(stream)?;
+        }
+    };
+    reader.told(opened.len);
+    while !reader.is_whole() {
+        reader.push(&read(stream)?);
     }
+    let answered = opened
+        .reply(
+            limits,
+            &root().keys(CONNECTION),
+            LIFETIME,
+            StartNonce([0; StartNonce::LEN]),
+            &*random,
+        )
+        .expect("a reply");
+    Some(answered.answer)
 }
 
 /// The server's end of one connection, past its handshake.

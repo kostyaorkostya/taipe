@@ -34,9 +34,7 @@ use taipe_roles::ingest::{self, Ingest, Worker};
 use taipe_roles::key_holder::{self, KeyHolder};
 use taipe_wire::auth;
 use taipe_wire::ingest::{self as wire, AppendFailure, Event, Failure, IngestClient, Reason};
-use taipe_wire::noise::{
-    ClientHandshake, Established, HelloReader, ServerKey, ServerKeys, Transport,
-};
+use taipe_wire::noise::{ClientHandshake, Established, ServerKey, ServerKeys, Transport};
 use zeroize::Zeroizing;
 
 pub mod keys;
@@ -1897,43 +1895,124 @@ async fn bytes_after_a_hello_before_its_reply_leave_it_unanswered_and_unadmitted
     replied(&mut handshake, &mut again).await;
 }
 
-/// Returns a private key other than the server's under which `hello` would
-/// end before it does, at the length this returns.
-fn shorter_key(hello: &[u8]) -> ([u8; 32], usize) {
-    (0_u32..1 << 16)
-        .find_map(|seed| {
-            let mut private = [0; 32];
-            private[..4].copy_from_slice(&seed.to_le_bytes());
-            let mut reader =
-                HelloReader::new(&[MontgomeryPoint::mul_base_clamped(private).to_bytes()]);
-            (1..hello.len())
-                .find(|&len| reader.push(&hello[len - 1..len]).is_some())
-                .map(|len| (private, len))
-        })
-        .expect("a decoy key among the first 2^16 seeds")
+/// The length of a hello's Noise message.
+const NOISE_HELLO: usize = 1306;
+
+/// The private key of a previous server key, which no hello of these tests
+/// pins.
+const PREVIOUS: u8 = 41;
+
+/// A front on a held key holder holding the server's key and a previous
+/// one, of `config`, with a hello of `WRITER` padded with at least one
+/// byte.
+async fn front_with_a_previous_key(
+    config: Config,
+) -> (
+    Held,
+    Rc<Front>,
+    Running,
+    ClientHandshake<wire::Limits>,
+    Vec<u8>,
+) {
+    let wall = jiff::Timestamp::constant(1_800_000_000, 0);
+    let started = wall - jiff::SignedDuration::from_secs(1);
+    let acl = acl_server_on(&registry(), caps(&config), started, FixedWall(wall)).await;
+    let (handshake, hello) = writer_hello_at(wall, Seeded(AtomicU64::new(0)));
+    assert!(hello.len() > NOISE_HELLO);
+    let held = Held::start(vec![[PREVIOUS; 32], [SERVER; 32]]).await;
+    let keys = vec![public(PREVIOUS), public(SERVER)];
+    let (front, running) = front_holding(config, keys, held.client.clone(), acl).await;
+    (held, front, running, handshake, hello)
 }
 
 #[compio::test]
-async fn a_hello_that_no_key_of_a_shorter_length_decrypts_is_answered_at_its_own() {
-    let wall = jiff::Timestamp::constant(1_800_000_000, 0);
-    let started = wall - jiff::SignedDuration::from_secs(1);
-    let acl = acl_server_on(&registry(), caps(&CONFIG), started, FixedWall(wall)).await;
-    let (mut handshake, hello) = writer_hello_at(wall, Seeded(AtomicU64::new(0)));
-    let (decoy, shorter) = shorter_key(&hello);
-    let held = Held::start(vec![decoy, [SERVER; 32]]).await;
-    let keys = vec![
-        MontgomeryPoint::mul_base_clamped(decoy).to_bytes(),
-        public(SERVER),
-    ];
-    let (front, _running) = front_holding(CONFIG, keys, held.client.clone(), acl).await;
+async fn a_hello_whose_padding_follows_its_first_call_is_answered_on_a_second_under_its_key() {
+    let (held, front, _running, mut handshake, hello) = front_with_a_previous_key(CONFIG).await;
     let mut stream = listen(&front).arrive(1);
-    write(&mut stream, &hello[..shorter]).await;
-    assert_eq!(held.asked().await, [0]);
+    write(&mut stream, &hello[..NOISE_HELLO]).await;
+    assert_eq!(held.asked().await, [0, 1]);
     held.go.send(()).unwrap();
-    write(&mut stream, &hello[shorter..]).await;
+    compio::time::sleep(Duration::from_millis(300)).await;
+    write(&mut stream, &hello[NOISE_HELLO..]).await;
     assert_eq!(held.asked().await, [1]);
     held.go.send(()).unwrap();
     replied(&mut handshake, &mut stream).await;
+}
+
+#[compio::test]
+async fn a_hello_whose_padding_comes_with_its_noise_message_takes_one_call() {
+    let (held, front, _running, mut handshake, hello) = front_with_a_previous_key(CONFIG).await;
+    let mut stream = listen(&front).arrive(1);
+    write(&mut stream, &hello).await;
+    assert_eq!(held.asked().await, [0, 1]);
+    held.go.send(()).unwrap();
+    replied(&mut handshake, &mut stream).await;
+    assert!(held.seen.try_recv().is_err(), "one call");
+}
+
+#[compio::test]
+async fn a_hello_whose_padding_arrives_while_its_call_waits_is_passed_whole_in_one_call() {
+    let (held, front, _running, mut handshake, hello) = front_with_a_previous_key(CONFIG).await;
+    let arrivals = listen(&front);
+    let (mut first_handshake, first_hello) = writer_hello_at(
+        jiff::Timestamp::constant(1_799_999_999, 500_000_000),
+        taipe_wire::OsRandom,
+    );
+    let mut first = arrivals.arrive(1);
+    write(&mut first, &first_hello).await;
+    assert_eq!(held.asked().await, [0, 1]);
+    let mut stream = arrivals.arrive(2);
+    write(&mut stream, &hello[..NOISE_HELLO]).await;
+    compio::time::sleep(Duration::from_millis(100)).await;
+    write(&mut stream, &hello[NOISE_HELLO..]).await;
+    compio::time::sleep(Duration::from_millis(100)).await;
+    held.go.send(()).unwrap();
+    replied(&mut first_handshake, &mut first).await;
+    assert_eq!(held.asked().await, [0, 1]);
+    held.go.send(()).unwrap();
+    replied(&mut handshake, &mut stream).await;
+    compio::time::sleep(Duration::from_millis(100)).await;
+    assert!(held.seen.try_recv().is_err(), "one call for each hello");
+}
+
+#[compio::test]
+async fn a_byte_past_the_padding_its_key_holder_named_leaves_a_hello_unanswered() {
+    let config = Config {
+        accepting: Accepting {
+            handshake_timeout_min: Duration::from_secs(2),
+            handshake_timeout_max: Duration::from_secs(2),
+            ..ACCEPTING
+        },
+        ..CONFIG
+    };
+    let (held, front, _running, _, hello) = front_with_a_previous_key(config).await;
+    let mut stream = listen(&front).arrive(1);
+    write(&mut stream, &hello[..NOISE_HELLO]).await;
+    assert_eq!(held.asked().await, [0, 1]);
+    held.go.send(()).unwrap();
+    compio::time::sleep(Duration::from_millis(100)).await;
+    write(&mut stream, &[&hello[NOISE_HELLO..], b"x"].concat()).await;
+    assert_eq!(read_to_end(&mut stream).await, b"");
+    assert!(held.seen.try_recv().is_err(), "no second call");
+}
+
+#[compio::test]
+async fn a_hello_whose_padding_never_arrives_is_closed_at_the_deadline_unanswered() {
+    let config = Config {
+        accepting: Accepting {
+            handshake_timeout_min: Duration::from_secs(1),
+            handshake_timeout_max: Duration::from_secs(1),
+            ..ACCEPTING
+        },
+        ..CONFIG
+    };
+    let (held, front, _running, _, hello) = front_with_a_previous_key(config).await;
+    let mut stream = listen(&front).arrive(1);
+    write(&mut stream, &hello[..hello.len() - 1]).await;
+    assert_eq!(held.asked().await, [0, 1]);
+    held.go.send(()).unwrap();
+    assert_eq!(read_to_end(&mut stream).await, b"");
+    assert!(held.seen.try_recv().is_err(), "no second call");
 }
 
 #[compio::test]

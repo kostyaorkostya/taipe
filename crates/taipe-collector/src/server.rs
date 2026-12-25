@@ -779,6 +779,13 @@ mod tests {
         hello_announcing(listener, limits, lifetime, START_NONCE).await
     }
 
+    /// Reads what the collector sent of its hello next.
+    async fn hello_sent(stream: &mut TcpStream) -> Vec<u8> {
+        let BufResult(read, chunk) = stream.read(Vec::with_capacity(1 << 16)).await;
+        assert_ne!(read.unwrap(), 0, "the collector sent its hello");
+        chunk
+    }
+
     /// Answers a hello as [`hello_lasting`] does, with a reply carrying
     /// `start_nonce`.
     async fn hello_announcing(
@@ -788,30 +795,31 @@ mod tests {
         start_nonce: StartNonce,
     ) -> (TcpStream, noise::Answer) {
         let (mut stream, _) = listener.accept().await.unwrap();
-        let mut reader = HelloReader::new(&[*server_key().public()]);
-        loop {
-            let BufResult(read, chunk) = stream.read(Vec::with_capacity(1 << 16)).await;
-            assert_ne!(read.unwrap(), 0, "the collector sent its hello");
-            if let Some(reached) = reader.push(&chunk) {
-                let answered = ServerKeys::from(server_key())
-                    .answer(
-                        &reached.hello,
-                        &reached.candidates,
-                        limits,
-                        &ConnectionKeys {
-                            request: RequestKey::new([3; RequestKey::LEN].into()),
-                            response: response_key(),
-                        },
-                        lifetime,
-                        start_nonce,
-                        &(Arc::new(Seeded(AtomicU64::new(1 << 40)))
-                            as Arc<dyn Random + Send + Sync>),
-                    )
-                    .unwrap()
-                    .expect("the collector's hello decrypts");
-                return (stream, answered.answer);
-            }
+        let random: Arc<dyn Random + Send + Sync> = Arc::new(Seeded(AtomicU64::new(1 << 40)));
+        let mut reader = HelloReader::default();
+        while !reader.is_reached() {
+            reader.push(&hello_sent(&mut stream).await);
         }
+        let opened = ServerKeys::from(server_key())
+            .open(reader.held(), &[0], &random)
+            .expect("the collector's hello decrypts");
+        reader.told(opened.len);
+        while !reader.is_whole() {
+            reader.push(&hello_sent(&mut stream).await);
+        }
+        let answered = opened
+            .reply(
+                limits,
+                &ConnectionKeys {
+                    request: RequestKey::new([3; RequestKey::LEN].into()),
+                    response: response_key(),
+                },
+                lifetime,
+                start_nonce,
+                &*random,
+            )
+            .unwrap();
+        (stream, answered.answer)
     }
 
     /// The response key every connection's reply announces.

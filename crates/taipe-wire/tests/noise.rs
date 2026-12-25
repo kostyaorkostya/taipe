@@ -1,6 +1,6 @@
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -13,7 +13,7 @@ use taipe_wire::auth::{ConnectionKeys, Method, RequestKey, ResponseKey};
 use taipe_wire::ingest::{Answer, Event, IngestClient};
 use taipe_wire::message::{Framed, MessageReader, write_encoded, write_message};
 use taipe_wire::noise::{
-    Answered, ClientHandshake, Established, HandshakeError, HelloReader, KEY_LEN, Limits, Reached,
+    Answered, ClientHandshake, Established, HandshakeError, HelloReader, KEY_LEN, Limits, Opened,
     ServerKey, ServerKeys, StartNonce, Transport, TransportError,
 };
 use taipe_wire::{OsRandom, Random, RandomError, ingest, query};
@@ -83,29 +83,43 @@ fn now() -> jiff::Timestamp {
     jiff::Timestamp::from_second(1_800_000_000).unwrap()
 }
 
-/// Reads `hello` whole as a front holding only `server`'s public key does,
-/// and returns what it passes on to the key holder.
-fn reached(server: &Keys, hello: &[u8]) -> Reached {
-    HelloReader::new(&[server.public])
-        .push(hello)
-        .expect("the hello reaches its length")
+/// A hello's Noise message, as long on both listeners.
+const HELLO: usize = 1306;
+/// An ingest reply's Noise message.
+const INGEST_REPLY: usize = 1278;
+/// A query reply's Noise message.
+const QUERY_REPLY: usize = 1270;
+/// The most padding a handshake message carries.
+const MAX_PADDING: usize = 1023;
+
+/// Returns what a front holds once `hello` has arrived whole.
+fn held(hello: &[u8]) -> Vec<u8> {
+    let mut reader = HelloReader::default();
+    reader.push(hello);
+    reader.held().to_vec()
+}
+
+/// Opens `hello`, read whole by a front, as a key holder of `L`'s service
+/// holding `keys` does, trying `candidates`.
+fn open<L: Limits>(keys: &ServerKeys, hello: &[u8], candidates: &[u32]) -> Option<Opened<L>> {
+    keys.open::<L>(&held(hello), candidates, &random())
+}
+
+/// Replies to `opened` announcing `limits`, drawing from `random`.
+fn reply_to<L: Limits>(
+    opened: Opened<L>,
+    limits: &L,
+    random: &dyn Random,
+) -> Result<Answered, HandshakeError> {
+    opened.reply(limits, &connection_keys(), LIFETIME, START_NONCE, random)
 }
 
 /// Answers `hello`, read whole by a front, as a key holder of `L`'s service
 /// holding `server`'s key does.
 fn answer<L: Limits>(server: &Keys, hello: &[u8], limits: &L) -> Option<Answered> {
-    let reached = reached(server, hello);
-    serving(server)
-        .answer(
-            &reached.hello,
-            &reached.candidates,
-            limits,
-            &connection_keys(),
-            LIFETIME,
-            START_NONCE,
-            &random(),
-        )
-        .unwrap()
+    let opened = open::<L>(&serving(server), hello, &[0])?;
+    assert_eq!(opened.len, hello.len());
+    Some(reply_to(opened, limits, &OsRandom).unwrap())
 }
 
 /// Starts a client of `L`'s service that pins `pinned`, and returns it with
@@ -176,58 +190,46 @@ fn a_hello_for_another_service_gets_no_answer() {
     assert!(answer(&server_keys, &hello, &LIMITS).is_none());
 }
 
-/// The length is masked with the pinned key, so this front reads a garbage
-/// length and waits for that many bytes before passing them on, and the key
-/// holder then fails to decrypt them.
 #[test]
 fn a_hello_to_another_servers_key_is_never_answered() {
     let (client_keys, server_keys, other) = (keys(), keys(), keys());
     let (_, hello) = hello_to::<ingest::Limits>(&client_keys, &other.public);
-    let mut reader = HelloReader::new(&[server_keys.public]);
-    let mut reached = reader.push(&hello);
-    for _ in 0..u16::MAX {
-        if let Some(reached) = reached.take() {
-            assert!(
-                serving(&server_keys)
-                    .answer(
-                        &reached.hello,
-                        &reached.candidates,
-                        &LIMITS,
-                        &connection_keys(),
-                        LIFETIME,
-                        START_NONCE,
-                        &random()
-                    )
-                    .unwrap()
-                    .is_none()
-            );
-        }
-        if reader.is_discarding() {
-            return;
-        }
-        reached = reader.push(&[0]);
-    }
-    assert!(reader.is_discarding());
+    assert!(open::<ingest::Limits>(&serving(&server_keys), &hello, &[0]).is_none());
 }
 
 #[test]
-fn bytes_after_the_hello_rule_out_its_only_key() {
-    let (client_keys, server_keys) = (keys(), keys());
-    let (_, mut hello) = hello_to::<ingest::Limits>(&client_keys, &server_keys.public);
-    hello.push(b'x');
-    let mut reader = HelloReader::new(&[server_keys.public]);
-    assert_eq!(reader.push(&hello), None);
-    assert!(reader.is_discarding());
-}
-
-#[test]
-fn a_reader_that_passed_its_hello_on_with_no_key_left_discards_the_rest() {
+fn bytes_after_the_hello_make_its_reader_discard() {
     let (client_keys, server_keys) = (keys(), keys());
     let (_, hello) = hello_to::<ingest::Limits>(&client_keys, &server_keys.public);
-    let mut reader = HelloReader::new(&[server_keys.public]);
-    assert!(reader.push(&hello).is_some());
+    let mut reader = HelloReader::default();
+    reader.push(&hello);
+    reader.told(hello.len());
+    assert!(reader.is_whole());
+    reader.push(b"x");
     assert!(reader.is_discarding());
-    assert_eq!(reader.push(&hello), None);
+    assert!(!reader.is_whole());
+    assert_eq!(reader.held(), b"");
+
+    let mut reader = HelloReader::default();
+    let mut sent = hello.clone();
+    sent.push(b'x');
+    reader.push(&sent);
+    reader.told(hello.len());
+    assert!(reader.is_discarding());
+}
+
+#[test]
+fn a_reader_told_a_hellos_length_waits_until_it_is_whole() {
+    let (client_keys, server_keys) = (keys(), keys());
+    let (_, hello) = hello_to::<ingest::Limits>(&client_keys, &server_keys.public);
+    let mut reader = HelloReader::default();
+    reader.push(&hello[..HELLO]);
+    reader.told(hello.len());
+    assert_eq!(reader.is_whole(), hello.len() == HELLO);
+    reader.push(&hello[HELLO..]);
+    assert!(reader.is_whole());
+    assert!(!reader.is_discarding());
+    assert_eq!(reader.held(), held(&hello));
 }
 
 #[test]
@@ -295,18 +297,9 @@ fn a_client_without_randomness_sends_no_hello() {
 fn a_server_without_randomness_sends_no_reply() {
     let (client_keys, server_keys) = (keys(), keys());
     let (_, hello) = hello_to::<ingest::Limits>(&client_keys, &server_keys.public);
-    let reached = reached(&server_keys, &hello);
-    let failing: Arc<dyn Random + Send + Sync> = Arc::new(Failing);
+    let opened = open::<ingest::Limits>(&serving(&server_keys), &hello, &[0]).unwrap();
     assert!(matches!(
-        serving(&server_keys).answer(
-            &reached.hello,
-            &reached.candidates,
-            &LIMITS,
-            &connection_keys(),
-            LIFETIME,
-            START_NONCE,
-            &failing,
-        ),
+        reply_to(opened, &LIMITS, &Failing),
         Err(HandshakeError::Random(_))
     ));
 }
@@ -346,29 +339,20 @@ impl Random for FailingAfter {
 fn a_reply_whose_randomness_fails_at_any_draw_fails_with_it() {
     let (client_keys, server_keys) = (keys(), keys());
     let (_, hello) = hello_to::<ingest::Limits>(&client_keys, &server_keys.public);
-    let reached = reached(&server_keys, &hello);
     let (mut ours, mut snows) = (0, 0);
     for draws in 0.. {
         let random: Arc<dyn Random + Send + Sync> = Arc::new(FailingAfter::new(draws));
-        match serving(&server_keys).answer(
-            &reached.hello,
-            &reached.candidates,
-            &LIMITS,
-            &connection_keys(),
-            LIFETIME,
-            START_NONCE,
-            &random,
-        ) {
-            Ok(answered) => {
-                assert!(answered.is_some());
-                break;
-            }
+        let opened = serving(&server_keys)
+            .open::<ingest::Limits>(&held(&hello), &[0], &random)
+            .unwrap();
+        match reply_to(opened, &LIMITS, &*random) {
+            Ok(_) => break,
             Err(HandshakeError::Random(_)) => ours += 1,
             Err(HandshakeError::Noise(snow::Error::Rng | snow::Error::Kem)) => snows += 1,
             Err(error) => panic!("{error}"),
         }
     }
-    assert!(ours == 3 && snows >= 2, "{ours} {snows}");
+    assert!(ours == 4 && snows >= 2, "{ours} {snows}");
 }
 
 #[test]
@@ -462,45 +446,180 @@ fn a_frame_sent_again_fails_to_open() {
     assert_eq!(data, b"once");
 }
 
-/// Returns a header whose length field unmasks to `len` at a server whose
-/// static public key is `server`.
-fn header(server: &[u8; KEY_LEN], len: u16) -> Vec<u8> {
-    let representative = [0x55; KEY_LEN];
-    let mask = blake3::Hasher::new_derive_key("taipe hello length v1")
-        .update(server)
-        .update(&representative)
-        .finalize();
-    let len = len.to_be_bytes();
-    let mut header = representative.to_vec();
-    header.push(len[0] ^ mask.as_bytes()[0]);
-    header.push(len[1] ^ mask.as_bytes()[1]);
-    header
+#[test]
+fn a_reader_holds_at_most_the_longest_hello() {
+    let longest = HELLO + MAX_PADDING;
+    let mut reader = HelloReader::default();
+    reader.push(&vec![0; longest]);
+    assert!(!reader.is_discarding());
+    assert_eq!(reader.held().len(), longest);
+    reader.push(&[0]);
+    assert!(reader.is_discarding());
+    assert_eq!(reader.held(), b"");
+
+    let mut reader = HelloReader::default();
+    reader.push(&vec![0; longest + 1]);
+    assert!(reader.is_discarding());
+    reader.push(&[0]);
+    assert!(!reader.is_reached());
+}
+
+/// Draws the same bytes in every run, BLAKE3's output over the number of
+/// draws so far, but for draw `padding.0`, whose first four bytes are
+/// `padding.1` as a padding's length is drawn, and records each draw.
+struct Script {
+    drawn: AtomicU64,
+    padding: (u64, u32),
+    fills: Mutex<Vec<Vec<u8>>>,
+}
+
+impl Script {
+    fn new(padding: (u64, u32)) -> Arc<Self> {
+        Arc::new(Self {
+            drawn: AtomicU64::new(0),
+            padding,
+            fills: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Returns the last two draws: a representative's tweak, then padding.
+    fn tweak_and_padding(&self) -> (u8, Vec<u8>) {
+        let fills = self.fills.lock().unwrap();
+        let [.., tweak, padding] = &fills[..] else {
+            panic!("a message draws its tweak and its padding last");
+        };
+        (tweak[0], padding.clone())
+    }
+}
+
+impl Random for Script {
+    fn fill(&self, bytes: &mut [u8]) -> Result<(), RandomError> {
+        let draw = self.drawn.fetch_add(1, Ordering::Relaxed);
+        blake3::Hasher::new()
+            .update(&draw.to_le_bytes())
+            .finalize_xof()
+            .fill(bytes);
+        if draw == self.padding.0 {
+            bytes[..4].copy_from_slice(&self.padding.1.to_le_bytes());
+        }
+        self.fills.lock().unwrap().push(bytes.to_vec());
+        Ok(())
+    }
+}
+
+/// Returns a hello of `L`'s service from `client` to `server` padded with
+/// `padding` bytes, with the client and the random source it drew from.
+fn padded_hello<L: Limits>(
+    client: &Keys,
+    server: &Keys,
+    padding: u32,
+) -> (ClientHandshake<L>, Vec<u8>, Arc<Script>) {
+    let script = Script::new((0, padding));
+    let random: Arc<dyn Random + Send + Sync> = script.clone();
+    let (handshake, hello) =
+        ClientHandshake::start(&client.private, &server.public, now(), random).unwrap();
+    (handshake, hello, script)
+}
+
+/// Returns the reply of `L`'s service announcing `limits` that `server`
+/// writes to `hello`, padded with `padding` bytes, with the random source
+/// it drew from. The key holder's ephemeral key is drawn the same in every
+/// run.
+fn padded_reply<L: Limits>(
+    server: &Keys,
+    hello: &[u8],
+    limits: &L,
+    padding: u32,
+) -> (Answered, Arc<Script>) {
+    let resolver: Arc<dyn Random + Send + Sync> = Script::new((u64::MAX, 0));
+    let opened = serving(server)
+        .open::<L>(&held(hello), &[0], &resolver)
+        .unwrap();
+    let script = Script::new((1, padding));
+    (reply_to(opened, limits, &*script).unwrap(), script)
+}
+
+/// Checks a hello and a reply of `L`'s service, whose replies' Noise
+/// message is `reply_len` bytes, byte for byte, for each length of padding.
+fn handshake_messages_are_their_representative_noise_message_and_padding<L: Limits>(
+    limits: &L,
+    reply_len: usize,
+) {
+    let (client_keys, server_keys) = (keys(), keys());
+    for padding in [0, 1, 700, 1023] {
+        let (mut client, hello, script) = padded_hello::<L>(&client_keys, &server_keys, padding);
+        let (tweak, trailing) = script.tweak_and_padding();
+        let held = held(&hello);
+        let point: [u8; KEY_LEN] = held[..KEY_LEN].try_into().unwrap();
+        assert_eq!(hello.len(), HELLO + padding as usize);
+        assert_eq!(
+            hello[..KEY_LEN],
+            elligator2::to_representative(&point, tweak).unwrap()
+        );
+        assert_eq!(hello[KEY_LEN..HELLO], held[KEY_LEN..HELLO]);
+        assert_eq!(hello[HELLO..], trailing);
+        let opened = open::<L>(&serving(&server_keys), &hello, &[0]).unwrap();
+        assert_eq!(opened.len, hello.len());
+        assert_eq!(opened.hello.timestamp, now());
+
+        let (answered, script) = padded_reply(&server_keys, &hello, limits, padding);
+        let reply = answered.answer.reply;
+        let (tweak, trailing) = script.tweak_and_padding();
+        let representative: [u8; KEY_LEN] = reply[..KEY_LEN].try_into().unwrap();
+        let point = elligator2::from_representative(&representative);
+        assert_eq!(reply.len(), reply_len + padding as usize);
+        assert_eq!(
+            representative,
+            elligator2::to_representative(&point, tweak).unwrap()
+        );
+        assert_eq!(reply[reply_len..], trailing);
+        client.push(&reply);
+        assert!(client.finish().unwrap().is_some(), "{padding}");
+    }
 }
 
 #[test]
-fn a_hello_longer_than_any_is_discarded_from_its_header() {
-    let server_keys = keys();
-    let longest = (0..64)
-        .map(|_| {
-            Client::start(
-                &keys().private,
-                &server_keys.public,
-                now(),
-                Arc::new(OsRandom),
-            )
-            .unwrap()
-            .1
-            .len()
-        })
-        .max()
-        .unwrap();
-    let mut reader = HelloReader::new(&[server_keys.public]);
-    assert_eq!(reader.push(&header(&server_keys.public, u16::MAX)), None);
-    assert!(reader.is_discarding());
-    let mut reader = HelloReader::new(&[server_keys.public]);
-    let fits = u16::try_from(longest - KEY_LEN - 2).unwrap();
-    assert_eq!(reader.push(&header(&server_keys.public, fits)), None);
-    assert!(!reader.is_discarding());
+fn ingest_handshake_messages_are_their_representative_noise_message_and_padding() {
+    handshake_messages_are_their_representative_noise_message_and_padding(&LIMITS, INGEST_REPLY);
+}
+
+#[test]
+fn query_handshake_messages_are_their_representative_noise_message_and_padding() {
+    handshake_messages_are_their_representative_noise_message_and_padding(
+        &QUERY_LIMITS,
+        QUERY_REPLY,
+    );
+}
+
+/// Asserts that `long` and `short`, one message padded differently, are
+/// alike but in the payload ending their Noise message of `len` bytes, the
+/// last `payload` of them, and past it.
+fn alike_outside_payload_and_padding(long: &[u8], short: &[u8], len: usize, payload: usize) {
+    assert_eq!(long[..len - payload], short[..len - payload]);
+    assert_ne!(long[len - payload..len], short[len - payload..len]);
+    assert!(long.len() > short.len());
+}
+
+#[test]
+fn two_hellos_padded_differently_differ_only_in_their_payload_and_padding() {
+    let (client_keys, server_keys) = (keys(), keys());
+    let (_, long, _) = padded_hello::<ingest::Limits>(&client_keys, &server_keys, 900);
+    let (_, short, _) = padded_hello::<ingest::Limits>(&client_keys, &server_keys, 3);
+    alike_outside_payload_and_padding(&long, &short, HELLO, 8 + 2 + 16);
+}
+
+#[test]
+fn two_replies_padded_differently_differ_only_in_their_payload_and_padding() {
+    let (client_keys, server_keys) = (keys(), keys());
+    let (_, hello) = hello_to::<query::Limits>(&client_keys, &server_keys.public);
+    let (long, _) = padded_reply(&server_keys, &hello, &QUERY_LIMITS, 1023);
+    let (short, _) = padded_reply(&server_keys, &hello, &QUERY_LIMITS, 0);
+    alike_outside_payload_and_padding(
+        &long.answer.reply,
+        &short.answer.reply,
+        QUERY_REPLY,
+        116 + 2 + 16,
+    );
 }
 
 proptest! {
@@ -544,20 +663,58 @@ fn a_tampered_reply_fails_to_decrypt() {
     let (client_keys, server_keys) = (keys(), keys());
     let (mut client, hello) = hello_to::<ingest::Limits>(&client_keys, &server_keys.public);
     let mut reply = answer(&server_keys, &hello, &LIMITS).unwrap().answer.reply;
-    let last = reply.len() - 1;
-    reply[last] ^= 1;
+    reply[INGEST_REPLY - 1] ^= 1;
     client.push(&reply);
     assert!(matches!(client.finish(), Err(HandshakeError::Noise(_))));
 }
 
 #[test]
-fn hello_lengths_are_bounded_by_the_shortest_and_longest_hello() {
-    let server_keys = keys();
-    for (rest, discarding) in [(1271, true), (1272, false), (2295, false), (2296, true)] {
-        let mut reader = HelloReader::new(&[server_keys.public]);
-        reader.push(&header(&server_keys.public, rest));
-        assert_eq!(reader.is_discarding(), discarding, "a rest of {rest} bytes");
+fn a_reply_whose_padding_was_changed_still_completes() {
+    let (client_keys, server_keys) = (keys(), keys());
+    let (mut client, hello) = hello_to::<ingest::Limits>(&client_keys, &server_keys.public);
+    let answered = loop {
+        let answered = answer(&server_keys, &hello, &LIMITS).unwrap();
+        if answered.answer.reply.len() > INGEST_REPLY {
+            break answered;
+        }
+    };
+    let (mut server, mut reply) = answered.answer.into_parts(Rc::new(OsRandom));
+    let last = reply.len() - 1;
+    reply[last] ^= 1;
+    server.seal(b"after", &mut reply).unwrap();
+    client.push(&reply);
+    let Established {
+        transport: mut client,
+        ..
+    } = client.finish().unwrap().unwrap();
+    let mut data = Vec::new();
+    client.open(&mut data).unwrap();
+    assert_eq!(data, b"after");
+}
+
+#[test]
+fn the_client_waits_through_the_replys_padding_and_keeps_what_follows() {
+    let (client_keys, server_keys) = (keys(), keys());
+    let (mut client, hello) = hello_to::<ingest::Limits>(&client_keys, &server_keys.public);
+    let (answered, _) = padded_reply(&server_keys, &hello, &LIMITS, 40);
+    let (mut server, mut reply) = answered.answer.into_parts(Rc::new(OsRandom));
+    server.seal(b"after", &mut reply).unwrap();
+    for (from, to) in [
+        (0, INGEST_REPLY - 1),
+        (INGEST_REPLY - 1, INGEST_REPLY),
+        (INGEST_REPLY, INGEST_REPLY + 39),
+    ] {
+        client.push(&reply[from..to]);
+        assert!(client.finish().unwrap().is_none(), "{to}");
     }
+    client.push(&reply[INGEST_REPLY + 39..]);
+    let Established {
+        transport: mut client,
+        ..
+    } = client.finish().unwrap().unwrap();
+    let mut data = Vec::new();
+    client.open(&mut data).unwrap();
+    assert_eq!(data, b"after");
 }
 
 /// Runs a handshake of `L`'s service whose reply announces `limits`, and
@@ -633,90 +790,53 @@ fn a_reply_announcing_a_zero_limit_is_malformed() {
     ));
 }
 
-/// Returns the rests of 32 replies of `L`'s service announcing `limits`.
-fn reply_rests<L: Limits>(limits: &L) -> std::collections::BTreeSet<usize> {
-    (0..32)
-        .map(|_| announce(limits).0.len() - KEY_LEN - 2)
-        .collect()
+/// Returns the lengths of 32 replies of `L`'s service announcing `limits`.
+fn reply_lengths<L: Limits>(limits: &L) -> std::collections::BTreeSet<usize> {
+    (0..32).map(|_| announce(limits).0.len()).collect()
 }
 
 #[test]
 fn replies_vary_in_length_between_their_services_shortest_and_longest() {
-    let ingest = reply_rests(&LIMITS);
+    let ingest = reply_lengths(&LIMITS);
     assert!(ingest.len() > 1, "{ingest:?}");
     assert!(
-        ingest.iter().all(|rest| (1244..=2267).contains(rest)),
+        ingest
+            .iter()
+            .all(|len| (INGEST_REPLY..=INGEST_REPLY + MAX_PADDING).contains(len)),
         "{ingest:?}"
     );
-    let query = reply_rests(&QUERY_LIMITS);
+    let query = reply_lengths(&QUERY_LIMITS);
     assert!(query.len() > 1, "{query:?}");
     assert!(
-        query.iter().all(|rest| (1236..=2259).contains(rest)),
+        query
+            .iter()
+            .all(|len| (QUERY_REPLY..=QUERY_REPLY + MAX_PADDING).contains(len)),
         "{query:?}"
     );
 }
 
-/// Returns what a client of `L`'s service makes of a reply whose header says
-/// its rest is `rest` bytes: whether it waits for the rest, or why it fails.
-fn reply_header_to<L: Limits>(rest: u16) -> Result<(), HandshakeError> {
+#[test]
+fn a_hello_arriving_a_byte_at_a_time_reaches_its_noise_message_with_its_last_byte() {
     let (client_keys, server_keys) = (keys(), keys());
-    let (mut client, _) = hello_to::<L>(&client_keys, &server_keys.public);
-    client.push(&header(&server_keys.public, rest));
-    client.finish().map(|finished| assert!(finished.is_none()))
+    let (_, hello) = hello_to::<ingest::Limits>(&client_keys, &server_keys.public);
+    let mut reader = HelloReader::default();
+    for (i, byte) in hello.iter().enumerate() {
+        reader.push(std::slice::from_ref(byte));
+        assert_eq!(reader.is_reached(), i + 1 >= HELLO, "byte {i}");
+    }
+    assert_eq!(reader.held(), held(&hello));
 }
 
 #[test]
-fn reply_lengths_are_bounded_by_each_services_shortest_and_longest_reply() {
-    for (rest, waits) in [(1243, false), (1244, true), (2267, true), (2268, false)] {
-        let read = reply_header_to::<ingest::Limits>(rest);
-        assert_eq!(read.is_ok(), waits, "an ingest reply's rest of {rest}");
-        assert!(read.is_ok() || matches!(read, Err(HandshakeError::Malformed)));
-    }
-    for (rest, waits) in [(1235, false), (1236, true), (2259, true), (2260, false)] {
-        let read = reply_header_to::<query::Limits>(rest);
-        assert_eq!(read.is_ok(), waits, "a query reply's rest of {rest}");
-        assert!(read.is_ok() || matches!(read, Err(HandshakeError::Malformed)));
-    }
-}
-
-#[test]
-fn a_hello_arriving_a_byte_at_a_time_is_passed_on_with_its_last_byte() {
+fn a_reader_holds_a_hello_as_snow_reads_it() {
     let (client_keys, server_keys) = (keys(), keys());
-    let (_, hello) = Client::start(
-        &client_keys.private,
-        &server_keys.public,
-        now(),
-        Arc::new(OsRandom),
-    )
-    .unwrap();
-    let mut reader = HelloReader::new(&[server_keys.public]);
-    let (last, before) = hello.split_last().unwrap();
-    for (i, byte) in before.iter().enumerate() {
-        assert_eq!(reader.push(std::slice::from_ref(byte)), None, "byte {i}");
-    }
-    assert_eq!(
-        reader.push(std::slice::from_ref(last)),
-        Some(reached(&server_keys, &hello))
-    );
-}
-
-#[test]
-fn a_reader_passes_a_hello_on_as_snow_reads_it_with_its_keys_index() {
-    let (client_keys, server_keys) = (keys(), keys());
-    let (_, hello) = Client::start(
-        &client_keys.private,
-        &server_keys.public,
-        now(),
-        Arc::new(OsRandom),
-    )
-    .unwrap();
-    let reached = reached(&server_keys, &hello);
-    assert_eq!(reached.candidates, [0]);
-    assert_eq!(reached.hello.len(), hello.len() - 2);
-    let point: [u8; KEY_LEN] = reached.hello[..KEY_LEN].try_into().unwrap();
+    let (_, hello) = hello_to::<ingest::Limits>(&client_keys, &server_keys.public);
+    let held = held(&hello);
+    assert_eq!(held.len(), hello.len());
+    let point: [u8; KEY_LEN] = held[..KEY_LEN].try_into().unwrap();
     let representative: [u8; KEY_LEN] = hello[..KEY_LEN].try_into().unwrap();
     assert_eq!(elligator2::from_representative(&representative), point);
-    assert_eq!(reached.hello[KEY_LEN..], hello[KEY_LEN + 2..]);
+    assert_eq!(held[KEY_LEN..], hello[KEY_LEN..]);
 }
 
 #[test]
@@ -729,68 +849,16 @@ fn hellos_differ_in_their_hash_and_a_replay_repeats_it() {
     assert_eq!(hash(&first), hash(&first));
 }
 
-/// Returns the wire length `hello` has to a server whose static public key
-/// is `server`, which is its true length only if the hello is to that key.
-fn wire_len_to(server: &[u8; KEY_LEN], hello: &[u8]) -> usize {
-    let mask = blake3::Hasher::new_derive_key("taipe hello length v1")
-        .update(server)
-        .update(&hello[..KEY_LEN])
-        .finalize();
-    let len = u16::from_be_bytes([
-        hello[KEY_LEN] ^ mask.as_bytes()[0],
-        hello[KEY_LEN + 1] ^ mask.as_bytes()[1],
-    ]);
-    KEY_LEN + 2 + usize::from(len)
-}
-
-/// Returns a hello from `client` to `pinned` whose wire length leaves room
-/// for a [`decoy`] two bytes shorter and one two bytes longer.
-fn hello_between_decoys(client: &Keys, pinned: &Keys) -> Vec<u8> {
-    let room = KEY_LEN + 2 + 1274..=KEY_LEN + 2 + 2293;
-    loop {
-        let (_, hello) = hello_to::<ingest::Limits>(client, &pinned.public);
-        if room.contains(&hello.len()) {
-            return hello;
-        }
-    }
-}
-
-/// Returns a server key other than `pinned` under which `hello` has a wire
-/// length a hello can have, and one that `fits` accepts given the hello's
-/// true length.
-fn decoy(pinned: &Keys, hello: &[u8], fits: impl Fn(usize, usize) -> bool) -> Keys {
-    let plausible = KEY_LEN + 2 + 1272..=KEY_LEN + 2 + 2295;
-    loop {
-        let other = keys();
-        let len = wire_len_to(&other.public, hello);
-        if plausible.contains(&len) && fits(len, wire_len_to(&pinned.public, hello)) {
-            return other;
-        }
-    }
-}
-
 #[test]
 fn a_hello_to_each_key_is_answered_under_it_and_completes() {
     let (client_keys, primary, previous) = (keys(), keys(), keys());
     let both = serving_both(&primary, &previous);
     for (index, pinned) in [&primary, &previous].into_iter().enumerate() {
         let (mut client, hello) = hello_to::<ingest::Limits>(&client_keys, &pinned.public);
-        let reached = HelloReader::new(&[primary.public, previous.public])
-            .push(&hello)
-            .unwrap();
-        assert!(reached.candidates.contains(&u32::try_from(index).unwrap()));
-        let answered = both
-            .answer(
-                &reached.hello,
-                &reached.candidates,
-                &LIMITS,
-                &connection_keys(),
-                LIFETIME,
-                START_NONCE,
-                &random(),
-            )
-            .unwrap()
-            .unwrap();
+        let opened = open::<ingest::Limits>(&both, &hello, &[0, 1]).unwrap();
+        assert_eq!(opened.key, u32::try_from(index).unwrap());
+        assert_eq!(opened.len, hello.len());
+        let answered = reply_to(opened, &LIMITS, &OsRandom).unwrap();
         assert_eq!(answered.hello.key, PublicKey(client_keys.public));
         assert_eq!(answered.hello.server, pinned.public);
         let (mut server, mut reply) = answered.answer.into_parts(Rc::new(OsRandom));
@@ -811,47 +879,12 @@ fn a_key_holder_tries_each_candidate_until_one_decrypts() {
     let (client_keys, primary, previous) = (keys(), keys(), keys());
     let both = serving_both(&primary, &previous);
     let (_, hello) = hello_to::<ingest::Limits>(&client_keys, &previous.public);
-    let reached = reached(&previous, &hello);
     for candidates in [[0, 1], [1, 0]] {
-        let answered = both
-            .answer(
-                &reached.hello,
-                &candidates,
-                &LIMITS,
-                &connection_keys(),
-                LIFETIME,
-                START_NONCE,
-                &random(),
-            )
-            .unwrap();
-        assert_eq!(answered.unwrap().hello.server, previous.public);
+        let opened = open::<ingest::Limits>(&both, &hello, &candidates).unwrap();
+        assert_eq!((opened.key, opened.hello.server), (1, previous.public));
     }
-    assert!(
-        both.answer(
-            &reached.hello,
-            &[0],
-            &LIMITS,
-            &connection_keys(),
-            LIFETIME,
-            START_NONCE,
-            &random()
-        )
-        .unwrap()
-        .is_none()
-    );
-    assert!(
-        both.answer(
-            &reached.hello,
-            &[],
-            &LIMITS,
-            &connection_keys(),
-            LIFETIME,
-            START_NONCE,
-            &random()
-        )
-        .unwrap()
-        .is_none()
-    );
+    assert!(open::<ingest::Limits>(&both, &hello, &[0]).is_none());
+    assert!(open::<ingest::Limits>(&both, &hello, &[]).is_none());
 }
 
 #[test]
@@ -859,33 +892,10 @@ fn a_key_holder_answers_nothing_for_a_candidate_naming_no_key_or_a_key_twice() {
     let (client_keys, primary, previous) = (keys(), keys(), keys());
     let both = serving_both(&primary, &previous);
     let (_, hello) = hello_to::<ingest::Limits>(&client_keys, &primary.public);
-    let reached = reached(&primary, &hello);
-    assert!(
-        both.answer(
-            &reached.hello,
-            &[0],
-            &LIMITS,
-            &connection_keys(),
-            LIFETIME,
-            START_NONCE,
-            &random()
-        )
-        .unwrap()
-        .is_some()
-    );
+    assert!(open::<ingest::Limits>(&both, &hello, &[0]).is_some());
     for candidates in [&[0, 2][..], &[2, 0], &[u32::MAX, 0], &[0, 0], &[1, 0, 1]] {
         assert!(
-            both.answer(
-                &reached.hello,
-                candidates,
-                &LIMITS,
-                &connection_keys(),
-                LIFETIME,
-                START_NONCE,
-                &random()
-            )
-            .unwrap()
-            .is_none(),
+            open::<ingest::Limits>(&both, &hello, candidates).is_none(),
             "{candidates:?}"
         );
     }
@@ -894,41 +904,18 @@ fn a_key_holder_answers_nothing_for_a_candidate_naming_no_key_or_a_key_twice() {
 #[test]
 fn a_key_holder_answers_nothing_for_a_hello_longer_than_any() {
     let (client_keys, server_keys) = (keys(), keys());
-    let mut reached = loop {
-        let (_, hello) = hello_to::<ingest::Limits>(&client_keys, &server_keys.public);
-        let reached = reached(&server_keys, &hello);
-        if reached.hello.len() < KEY_LEN + 2295 {
-            break reached;
-        }
-    };
-    reached.hello.resize(KEY_LEN + 2295, 0);
+    let (_, hello) = hello_to::<ingest::Limits>(&client_keys, &server_keys.public);
     let keys = serving(&server_keys);
+    let mut held = held(&hello);
+    held.resize(HELLO + MAX_PADDING, 0);
     assert!(
-        keys.answer(
-            &reached.hello,
-            &[0],
-            &LIMITS,
-            &connection_keys(),
-            LIFETIME,
-            START_NONCE,
-            &random()
-        )
-        .unwrap()
-        .is_none()
+        keys.open::<ingest::Limits>(&held, &[0], &random())
+            .is_some()
     );
-    reached.hello.push(0);
+    held.push(0);
     assert!(
-        keys.answer(
-            &reached.hello,
-            &[0],
-            &LIMITS,
-            &connection_keys(),
-            LIFETIME,
-            START_NONCE,
-            &random()
-        )
-        .unwrap()
-        .is_none()
+        keys.open::<ingest::Limits>(&held, &[0], &random())
+            .is_none()
     );
 }
 
@@ -937,100 +924,23 @@ fn a_hello_to_neither_key_is_discarded() {
     let (client_keys, primary, previous, other) = (keys(), keys(), keys(), keys());
     let (_, hello) = hello_to::<ingest::Limits>(&client_keys, &other.public);
     let both = serving_both(&primary, &previous);
-    let mut reader = HelloReader::new(&[primary.public, previous.public]);
-    let longest = [&primary, &previous]
-        .map(|key| wire_len_to(&key.public, &hello))
-        .into_iter()
-        .max()
-        .unwrap();
-    let mut reached = reader.push(&hello);
-    for _ in hello.len()..longest {
-        if let Some(reached) = reached.take() {
-            assert!(
-                both.answer(
-                    &reached.hello,
-                    &reached.candidates,
-                    &LIMITS,
-                    &connection_keys(),
-                    LIFETIME,
-                    START_NONCE,
-                    &random()
-                )
-                .unwrap()
-                .is_none()
-            );
-        }
-        reached = reader.push(&[0]);
-    }
-    assert!(reader.is_discarding());
-}
-
-#[test]
-fn a_hello_is_passed_on_whatever_length_it_has_under_the_other_key() {
-    let (client_keys, pinned) = (keys(), keys());
-    let hello = hello_between_decoys(&client_keys, &pinned);
-    let shorter = decoy(&pinned, &hello, |decoy, real| decoy + 1 < real);
-    let longer = decoy(&pinned, &hello, |decoy, real| decoy > real + 1);
-    for decoy in [&shorter, &longer] {
-        for publics in [[decoy.public, pinned.public], [pinned.public, decoy.public]] {
-            let real = u32::from(publics[1] == pinned.public);
-            let mut whole = HelloReader::new(&publics);
-            assert_eq!(whole.push(&hello).unwrap().candidates, [real]);
-            let mut bytewise = HelloReader::new(&publics);
-            let passed: Vec<_> = hello
-                .iter()
-                .filter_map(|byte| bytewise.push(std::slice::from_ref(byte)))
-                .collect();
-            assert_eq!(passed.last().unwrap().candidates, [real]);
-            assert_eq!(
-                passed.len(),
-                if decoy.public == shorter.public { 2 } else { 1 }
-            );
-        }
-    }
-}
-
-#[test]
-fn bytes_after_a_hello_rule_out_its_key_while_another_waits() {
-    let (client_keys, pinned) = (keys(), keys());
-    let hello = hello_between_decoys(&client_keys, &pinned);
-    let longer = decoy(&pinned, &hello, |decoy, real| decoy > real + 1);
-    let mut reader = HelloReader::new(&[pinned.public, longer.public]);
-    let mut sent = hello.clone();
-    sent.push(0);
-    assert_eq!(reader.push(&sent), None);
-    assert!(!reader.is_discarding());
-    let reached = reader
-        .push(&vec![0; wire_len_to(&longer.public, &hello) - sent.len()])
-        .unwrap();
-    assert_eq!(reached.candidates, [1]);
-    assert!(reader.is_discarding());
+    assert!(open::<ingest::Limits>(&both, &hello, &[0, 1]).is_none());
 }
 
 #[test]
 fn a_hello_hashes_alike_when_replayed_and_apart_to_each_key() {
     let (client_keys, primary, previous) = (keys(), keys(), keys());
     let both = serving_both(&primary, &previous);
-    let hash = |server: &Keys, hello: &[u8]| {
-        let reached = reached(server, hello);
-        both.answer(
-            &reached.hello,
-            &[0, 1],
-            &LIMITS,
-            &connection_keys(),
-            LIFETIME,
-            START_NONCE,
-            &random(),
-        )
-        .unwrap()
-        .unwrap()
-        .hello
-        .hash
+    let hash = |hello: &[u8]| {
+        open::<ingest::Limits>(&both, hello, &[0, 1])
+            .unwrap()
+            .hello
+            .hash
     };
     let to = |server: &Keys| hello_to::<ingest::Limits>(&client_keys, &server.public).1;
     let (to_previous, to_primary) = (to(&previous), to(&primary));
-    assert_eq!(hash(&previous, &to_previous), hash(&previous, &to_previous));
-    assert_ne!(hash(&previous, &to_previous), hash(&primary, &to_primary));
+    assert_eq!(hash(&to_previous), hash(&to_previous));
+    assert_ne!(hash(&to_previous), hash(&to_primary));
 }
 
 #[test]

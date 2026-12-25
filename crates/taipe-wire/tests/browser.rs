@@ -51,25 +51,23 @@ fn a_browser_completes_a_query_handshake_and_carries_data_both_ways() {
     )
     .unwrap();
 
-    let reached = HelloReader::new(&[server_keys.public])
-        .push(&hello)
-        .unwrap();
+    let mut reader = HelloReader::default();
+    reader.push(&hello);
     let connection_keys = ConnectionKeys {
         request: RequestKey::new(Zeroizing::new([3; RequestKey::LEN])),
         response: ResponseKey::new(Zeroizing::new([4; ResponseKey::LEN])),
     };
     let answered = ServerKeys::from(ServerKey::new(Zeroizing::new(server_keys.private)))
-        .answer(
-            &reached.hello,
-            &reached.candidates,
+        .open::<query::Limits>(reader.held(), &[0], &random)
+        .expect("the hello decrypts")
+        .reply(
             &LIMITS,
             &connection_keys,
             60_000_000_000,
             StartNonce([0; StartNonce::LEN]),
-            &random,
+            &*random,
         )
-        .unwrap()
-        .expect("the hello decrypts");
+        .unwrap();
     assert_eq!(answered.hello.key.0, client_keys.public);
     let (mut server, mut reply) = answered.answer.into_parts(Rc::new(OsRandom));
     server.seal(b"from the server", &mut reply).unwrap();
