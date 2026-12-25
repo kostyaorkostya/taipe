@@ -786,6 +786,7 @@ fn activation_variables_that_describe_no_sockets_stop_the_starter_before_any_pro
         .args(["run", "--config"])
         .arg(dir.path().join("server.toml"))
         .env("LISTEN_FDS", "x")
+        .env_remove("LISTEN_PID")
         .output()
         .unwrap();
     assert!(!run.status.success());
