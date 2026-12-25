@@ -6,10 +6,10 @@ use std::time::Duration;
 
 use libfuzzer_sys::fuzz_target;
 use snow::Builder;
-use taipe_fuzz::Repeating;
-use taipe_wire::Random;
 use taipe_core::clock::Instant;
+use taipe_fuzz::Repeating;
 use taipe_roles::key_holder::{Handshake, Handshaken, Server};
+use taipe_wire::Random;
 use taipe_wire::auth::{ConnectionKeyRoot, ConnectionKeys, RequestKey, ResponseKey, TicketKey};
 use taipe_wire::ingest;
 use taipe_wire::noise::{
@@ -146,7 +146,11 @@ fn genuine_hello(input: &[u8], piece: usize) {
     let mut reader = HelloReader::default();
     let mut chunks = hello.chunks(piece);
     while !reader.is_reached() {
-        reader.push(chunks.next().expect("a whole hello holds its Noise message"));
+        reader.push(
+            chunks
+                .next()
+                .expect("a whole hello holds its Noise message"),
+        );
     }
     let candidates = match call(&reader, vec![0, 1]) {
         Handshaken::Answered { .. } => {

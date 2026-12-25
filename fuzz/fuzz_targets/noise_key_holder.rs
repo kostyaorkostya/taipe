@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use libfuzzer_sys::fuzz_target;
 use snow::Builder;
-use taipe_core::registry::PublicKey;
 use taipe_core::clock::Instant;
+use taipe_core::registry::PublicKey;
 use taipe_fuzz::Repeating;
 use taipe_roles::key_holder::{Handshake, Handshaken, Server};
 use taipe_wire::Random;
