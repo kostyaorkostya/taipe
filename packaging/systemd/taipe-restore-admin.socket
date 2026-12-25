@@ -1,0 +1,9 @@
+[Unit]
+Description=taipe restore admin socket
+
+[Socket]
+ListenStream=/run/taipe-restore/admin.sock
+SocketMode=0600
+DirectoryMode=0700
+FileDescriptorName=admin
+Service=taipe-server-restore.service

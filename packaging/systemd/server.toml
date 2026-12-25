@@ -3,7 +3,6 @@ key = "server.key"
 
 [listen]
 admin = "/run/taipe/admin.sock"
-metrics = "/run/taipe/metrics.sock"
 
 [ingest.worker]
 rules = []

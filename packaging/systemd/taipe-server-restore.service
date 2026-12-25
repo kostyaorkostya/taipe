@@ -1,0 +1,58 @@
+[Unit]
+Description=taipe server in restore mode
+Requires=taipe-restore-admin.socket taipe-restore-backup.socket
+After=taipe-restore-admin.socket taipe-restore-backup.socket taipe-server.service taipe-ingest.socket taipe-query.socket taipe-admin.socket taipe-backup.socket taipe-metrics.socket
+Conflicts=taipe-server.service taipe-ingest.socket taipe-query.socket taipe-admin.socket taipe-backup.socket taipe-metrics.socket
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/local/bin/taipe-server run --config /etc/taipe/server.toml --restore
+Sockets=taipe-restore-admin.socket taipe-restore-backup.socket
+DynamicUser=yes
+User=taipe-server
+StateDirectory=taipe
+StateDirectoryMode=0700
+LoadCredential=server.key:/etc/taipe/server.key
+KillMode=mixed
+Restart=on-failure
+OOMScoreAdjust=-500
+Delegate=cpu memory pids
+# Not DelegateSubgroup=: before systemd 258 (f8f67eab70) it roots the cgroup
+# namespace at the subgroup, where the starter cannot make the processes'
+# cgroups.
+ProtectControlGroups=private
+TasksMax=2048
+LimitNOFILE=65536
+#MemoryMax=2G
+#MemoryLow=64M
+#CPUQuota=200%
+
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+PrivateUsers=self
+PrivateNetwork=yes
+PrivateDevices=yes
+PrivateIPC=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+RestrictAddressFamilies=AF_UNIX
+SocketBindDeny=any
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+UMask=0077

@@ -18,6 +18,7 @@ usage() {
 
 units=$(cd "$(dirname "${BASH_SOURCE[0]}")/../packaging/systemd" && pwd)
 server_units=(taipe-ingest.socket taipe-query.socket taipe-admin.socket taipe-backup.socket taipe-metrics.socket taipe-server.service)
+restore_units=(taipe-restore-admin.socket taipe-restore-backup.socket taipe-server-restore.service)
 collector_units=(srv-taipe-roots-claude.mount taipe-collector.service)
 address=127.0.0.1
 failed=0
@@ -75,7 +76,7 @@ head -c32 /dev/urandom >/etc/taipe/server.key
 chmod 0600 /etc/taipe/server.key
 install -m 0644 "$units/server.toml" /etc/taipe/server.toml
 sed "s/192\.0\.2\.10/$address/" "$units/collector.toml" >/etc/taipe/collector.toml
-for unit in "${server_units[@]}"; do
+for unit in "${server_units[@]}" "${restore_units[@]}"; do
 	install -m 0644 "$units/$unit" "/etc/systemd/system/$unit"
 done
 sed "s/u:1000:990:1 g:1000:990:1/u:$agent_uid:$collector_id:1 g:$agent_gid:$collector_id:1/" \
@@ -91,7 +92,7 @@ verifies() {
 		return 1
 	}
 }
-for unit in "${server_units[@]}" "${collector_units[@]}"; do
+for unit in "${server_units[@]}" "${restore_units[@]}" "${collector_units[@]}"; do
 	check "$unit verifies without a warning" verifies "$unit"
 done
 exposed_at_most() {
@@ -137,7 +138,7 @@ check "the reader finds what the collector uploaded" eventually found
 
 processes_up() {
 	local processes
-	processes=$(taipe-server status --config /etc/taipe/server.toml | jq -c 'select(.kind == "process")')
+	processes=$(taipe-server status --config /etc/taipe/server.toml --metrics-socket /run/taipe/metrics.sock | jq -c 'select(.kind == "process")')
 	jq -se 'length > 1 and all(.running and .starts == 1 and .last_exit == null)' <<<"$processes" >/dev/null || {
 		printf '%s\n' "$processes"
 		return 1

@@ -1,0 +1,9 @@
+[Unit]
+Description=taipe restore backup socket
+
+[Socket]
+ListenStream=/run/taipe-restore/backup.sock
+SocketMode=0600
+DirectoryMode=0700
+FileDescriptorName=backup
+Service=taipe-server-restore.service
