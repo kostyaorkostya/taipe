@@ -34,7 +34,6 @@
       { nodes, ... }:
       {
         imports = [ self.nixosModules.collector ];
-        system.switch.enable = true;
         systemd.services.taipe-collector.wantedBy = pkgs.lib.mkForce [ ];
         users.users.agent = {
           isNormalUser = true;
