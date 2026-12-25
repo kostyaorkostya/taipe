@@ -211,6 +211,9 @@ as_collector() {
 cannot_write() {
 	! as_collector touch /srv/taipe/roots/claude/proj/written 2>/dev/null
 }
+mount_is_read_only() {
+	findmnt --noheadings --output OPTIONS --mountpoint /srv/taipe/roots/claude | tr , '\n' | grep -x ro >/dev/null
+}
 reader_cannot_reach() {
 	! runuser -u reader -- ls /srv/taipe >/dev/null 2>&1
 }
@@ -220,6 +223,7 @@ check "the server has no network but loopback" test "$(nsenter --target "$starte
 check "the collector sees no home directory" test -z "$(in_ns "$collector" ls -A /home)"
 check "the collector sees only its root under /srv" test "$(in_ns "$collector" find /srv -mindepth 1 -maxdepth 3 | sort | tr '\n' ' ')" = "/srv/taipe /srv/taipe/roots /srv/taipe/roots/claude "
 check "the collector reads the agent's transcript as its own" test "$(as_collector cat /srv/taipe/roots/claude/proj/s1.jsonl)" != ""
+check "the root's mount is read-only" mount_is_read_only
 check "the collector cannot write into its root" cannot_write
 check "the transcript shows as the collector's in the mount" test "$(stat -c %u /srv/taipe/roots/claude/proj/s1.jsonl)" = "$collector_uid"
 check "another user cannot reach the mount" reader_cannot_reach
