@@ -50,7 +50,10 @@ listed in its `SHA256SUMS`: `taipe-server`, `taipe-collector` and
   `/usr/share/doc/taipe-collector/examples/srv-taipe-roots-claude.mount`.
   Installing it enables nothing, since it has no credential and no root
   yet.
-- An upgrade restarts the server and the collector, each if it runs.
+- An upgrade restarts the server and the collector, each if it runs. An
+  upgrade to a build of another data directory format takes the steps
+  [Backups, restores and archiving](#backups-restores-and-archiving)
+  gives.
 
 On one host, as root, these commands install the packages, make a topic,
 an identity for the collector and one for a reader, and run the reader's
@@ -415,6 +418,20 @@ with sockets of its own, `taipe-restore-admin.socket` and
   them again. It is started again on each refusal until its start limit,
   and is then left failed: before starting it again, run `systemctl
   reset-failed taipe-server-restore.service`.
+- Under the packages, an upgrade to a build of another data directory
+  format is a backup with the old build, an emptied data directory and a
+  restore with the new build. An upgrade starts the server's sockets that
+  are enabled, and a connection to one starts the server, so these steps
+  disable them first, so that the new build meets the emptied data
+  directory in restore mode alone:
+  1. `taipe-server admin backup <file>`, with the old build serving.
+  2. `systemctl disable --now taipe-ingest.socket taipe-query.socket
+     taipe-admin.socket taipe-backup.socket taipe-metrics.socket
+     taipe-server.service`.
+  3. `dpkg -i` the new `taipe-server` package.
+  4. `find /var/lib/private/taipe -mindepth 1 -delete`.
+  5. Steps 1 to 3 of the restore above, with `<file>`.
+  6. `systemctl enable --now` the units of step 2.
 - Archiving writes the archive file to a path, not to standard output,
   since the topic's log is removed once the file is written and checked.
   On a terminal the admin CLI asks before it lets the log be removed;
