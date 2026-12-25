@@ -12,6 +12,7 @@
       {
         imports = [ self.nixosModules.server ];
         virtualisation.memorySize = 2048;
+        system.switch.enable = true;
         environment.systemPackages = [ pkgs.jq ];
         networking.firewall.allowedTCPPorts = [ 7000 ];
         users.users.reader.isNormalUser = true;
