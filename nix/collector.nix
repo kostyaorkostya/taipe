@@ -10,7 +10,7 @@ let
   cfg = config.services.taipe-collector;
   toml = pkgs.formats.toml { };
   configFile = toml.generate "taipe-collector.toml" cfg.settings;
-  collector = config.users.users.taipe-collector;
+  collectorId = 399;
   units = pkgs.linkFarm "taipe-collector-units" {
     "lib/systemd/system/taipe-collector.service" = "${cfg.package}/lib/systemd/system/taipe-collector.service";
     "lib/tmpfiles.d/taipe-collector.conf" = "${cfg.package}/lib/tmpfiles.d/taipe-collector.conf";
@@ -24,7 +24,7 @@ let
     let
       owner = ownerOf root;
     in
-    "u:${toString owner.uid}:${toString collector.uid}:1 g:${toString (gidOf owner)}:${toString (gidOf collector)}:1";
+    "u:${toString owner.uid}:${toString collectorId}:1 g:${toString (gidOf owner)}:${toString collectorId}:1";
 in
 {
   options.services.taipe-collector = {
@@ -91,11 +91,11 @@ in
 
     users.users.taipe-collector = {
       isSystemUser = true;
-      uid = 990;
+      uid = collectorId;
       group = "taipe-collector";
       description = "taipe collector";
     };
-    users.groups.taipe-collector.gid = 990;
+    users.groups.taipe-collector.gid = collectorId;
 
     systemd.packages = [ units ];
     systemd.tmpfiles.packages = [ units ];
