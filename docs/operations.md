@@ -128,10 +128,10 @@ package's comes from `sysusers.d/taipe-collector.conf`.
 
 A switch starts the server's sockets and unit again, which stops a
 running restore unit. So while the restore unit is running, the server
-module's pre-switch check refuses `nixos-rebuild switch` and `test`, and
-`switch-to-configuration` `switch`, `test` and `check`, before they touch
-a unit, whether or not the new configuration enables the server. Stop the
-restore unit first
+module's pre-switch check refuses to activate a configuration that imports
+the server module, whether or not it enables the server: it stops
+`nixos-rebuild switch` and `test`, and `switch-to-configuration` `switch`,
+`test` and `check`, before they touch a unit. Stop the restore unit first
 ([Backups, restores and archiving](#backups-restores-and-archiving)), or
 set `NIXOS_NO_CHECK=1`, which skips every pre-switch check. `boot` and
 `dry-activate` go ahead.
