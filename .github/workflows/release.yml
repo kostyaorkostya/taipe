@@ -32,8 +32,8 @@ jobs:
             echo "the workspace has no package named taipe to read the version from" >&2
             exit 1
           }
-          [[ $TAG == "v$workspace" || $TAG == "v$workspace-"* ]] || {
-            echo "tag $TAG is not v$workspace, the workspace version, or v$workspace-<pre-release>" >&2
+          [[ $TAG == "v$workspace" || ($TAG == "v$workspace-"* && ${TAG#"v$workspace-"} =~ ^[0-9A-Za-z.+-]*$) ]] || {
+            echo "tag $TAG is not v$workspace, the workspace version, or v$workspace-<pre-release> of letters, digits and . + -" >&2
             exit 1
           }
           echo "version=$TAG ${COMMIT::12}" >>"$GITHUB_OUTPUT"
