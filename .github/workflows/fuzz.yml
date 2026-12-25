@@ -1,0 +1,176 @@
+name: fuzz
+
+on:
+  schedule:
+    - cron: "41 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check that each fuzz target's corpus is restored and saved
+        run: |
+          diff <(basename -s .rs fuzz/fuzz_targets/*.rs | sed p | sort) <(sed -n 's|^ *path: fuzz/corpus/||p' .github/workflows/fuzz.yml | sort)
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-fuzz@0.13.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: fuzz
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/backup_reader
+          key: fuzz-corpus-backup_reader-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: fuzz-corpus-backup_reader-
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/ipc_serve
+          key: fuzz-corpus-ipc_serve-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: fuzz-corpus-ipc_serve-
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/metrics_scrape
+          key: fuzz-corpus-metrics_scrape-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: fuzz-corpus-metrics_scrape-
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/noise_front
+          key: fuzz-corpus-noise_front-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: fuzz-corpus-noise_front-
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/noise_key_holder
+          key: fuzz-corpus-noise_key_holder-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: fuzz-corpus-noise_key_holder-
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/parse_antigravity_cli
+          key: fuzz-corpus-parse_antigravity_cli-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: fuzz-corpus-parse_antigravity_cli-
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/parse_claude_code
+          key: fuzz-corpus-parse_claude_code-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: fuzz-corpus-parse_claude_code-
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/stub_proof
+          key: fuzz-corpus-stub_proof-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: fuzz-corpus-stub_proof-
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/wire_backup_server
+          key: fuzz-corpus-wire_backup_server-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: fuzz-corpus-wire_backup_server-
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/wire_client
+          key: fuzz-corpus-wire_client-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: fuzz-corpus-wire_client-
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/wire_ingest_server
+          key: fuzz-corpus-wire_ingest_server-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: fuzz-corpus-wire_ingest_server-
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/wire_messages
+          key: fuzz-corpus-wire_messages-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: fuzz-corpus-wire_messages-
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/wire_query_server
+          key: fuzz-corpus-wire_query_server-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: fuzz-corpus-wire_query_server-
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/worker_open
+          key: fuzz-corpus-worker_open-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: fuzz-corpus-worker_open-
+      - run: scripts/fuzz-explore.sh "$(shuf --input-range 1-4294967295 --head-count 1)"
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts/
+          if-no-files-found: error
+      - if: always()
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/backup_reader
+          key: fuzz-corpus-backup_reader-${{ github.run_id }}-${{ github.run_attempt }}
+      - if: always()
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/ipc_serve
+          key: fuzz-corpus-ipc_serve-${{ github.run_id }}-${{ github.run_attempt }}
+      - if: always()
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/metrics_scrape
+          key: fuzz-corpus-metrics_scrape-${{ github.run_id }}-${{ github.run_attempt }}
+      - if: always()
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/noise_front
+          key: fuzz-corpus-noise_front-${{ github.run_id }}-${{ github.run_attempt }}
+      - if: always()
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/noise_key_holder
+          key: fuzz-corpus-noise_key_holder-${{ github.run_id }}-${{ github.run_attempt }}
+      - if: always()
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/parse_antigravity_cli
+          key: fuzz-corpus-parse_antigravity_cli-${{ github.run_id }}-${{ github.run_attempt }}
+      - if: always()
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/parse_claude_code
+          key: fuzz-corpus-parse_claude_code-${{ github.run_id }}-${{ github.run_attempt }}
+      - if: always()
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/stub_proof
+          key: fuzz-corpus-stub_proof-${{ github.run_id }}-${{ github.run_attempt }}
+      - if: always()
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/wire_backup_server
+          key: fuzz-corpus-wire_backup_server-${{ github.run_id }}-${{ github.run_attempt }}
+      - if: always()
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/wire_client
+          key: fuzz-corpus-wire_client-${{ github.run_id }}-${{ github.run_attempt }}
+      - if: always()
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/wire_ingest_server
+          key: fuzz-corpus-wire_ingest_server-${{ github.run_id }}-${{ github.run_attempt }}
+      - if: always()
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/wire_messages
+          key: fuzz-corpus-wire_messages-${{ github.run_id }}-${{ github.run_attempt }}
+      - if: always()
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/wire_query_server
+          key: fuzz-corpus-wire_query_server-${{ github.run_id }}-${{ github.run_attempt }}
+      - if: always()
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/worker_open
+          key: fuzz-corpus-worker_open-${{ github.run_id }}-${{ github.run_attempt }}
