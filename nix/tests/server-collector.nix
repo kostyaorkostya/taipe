@@ -13,37 +13,48 @@
       services.taipe-server = {
         enable = true;
         keyFile = "${pkgs.writeText "server.key" "0123456789abcdef0123456789abcdef"}";
+        sockets = {
+          ingest = "7000";
+          query = "7001";
+        };
         settings = {
           log.format = "json";
-          listen = {
-            ingest = "0.0.0.0:7000";
-            query = "0.0.0.0:7001";
-          };
           ingest.worker.rules = [ ];
         };
       };
     };
 
-    collector = {
-      imports = [ self.nixosModules.collector ];
-      systemd.services.taipe-collector.wantedBy = pkgs.lib.mkForce [ ];
-      services.taipe-collector = {
-        enable = true;
-        credentialFile = "/etc/taipe/collector.credential";
-        settings = {
-          server = "server:7000";
-          log.format = "json";
-          root = [
-            {
-              name = "agent";
-              path = "/srv/agent";
-              harness = "claude-code-cli";
-              transcripts = [ "**/*.jsonl" ];
-            }
-          ];
+    collector =
+      { nodes, ... }:
+      {
+        imports = [ self.nixosModules.collector ];
+        systemd.services.taipe-collector.wantedBy = pkgs.lib.mkForce [ ];
+        users.users.agent = {
+          isNormalUser = true;
+          uid = 1000;
+        };
+        services.taipe-collector = {
+          enable = true;
+          credentialFile = "/etc/taipe/collector.credential";
+          serverAddress = "${nodes.server.networking.primaryIPAddress} ${nodes.server.networking.primaryIPv6Address}";
+          roots.agent = {
+            directory = "/srv/agent";
+            owner = "agent";
+          };
+          settings = {
+            server = "server:7000";
+            log.format = "json";
+            root = [
+              {
+                name = "agent";
+                path = "/srv/taipe/roots/agent";
+                harness = "claude-code-cli";
+                transcripts = [ "**/*.jsonl" ];
+              }
+            ];
+          };
         };
       };
-    };
   };
 
   testScript = ''
@@ -51,7 +62,7 @@
     import shlex
 
     admin = "taipe-server admin --socket /run/taipe/admin.sock"
-    status = "taipe-server status --config /etc/taipe/server.toml"
+    status = "taipe-server status --config /etc/taipe/server.toml --metrics-socket /run/taipe/metrics.sock"
 
     start_all()
 
@@ -73,6 +84,7 @@
         "echo '{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hello\"}}'"
         " > /srv/agent/proj/session.jsonl"
     )
+    collector.succeed("chown -R agent:users /srv/agent")
     collector.systemctl("start taipe-collector.service")
     collector.wait_for_unit("taipe-collector.service")
 
