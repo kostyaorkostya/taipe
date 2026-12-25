@@ -444,18 +444,14 @@
       with subtest("every process of the restarted server runs, started once"):
           server.succeed(processes_up)
 
-
-      def root_mount_id() -> str:
-          return collector.succeed(
-              "findmnt --noheadings --output ID --mountpoint /srv/taipe/roots/claude"
-          ).strip()
-
-
-      mount_before = root_mount_id()
+      mount_unit = "srv-taipe-roots-claude.mount"
+      mounted_at = "ActiveEnterTimestampMonotonic"
+      mount_before = collector.get_unit_property(mount_unit, mounted_at)
       collector_before = collector.get_unit_property("taipe-collector.service", "MainPID")
       with subtest("a switch that changes nothing leaves the root's mount and the collector as they were"):
           collector.succeed(f"{switch} test")
-          assert root_mount_id() == mount_before, mount_before
+          mounted = collector.get_unit_property(mount_unit, mounted_at)
+          assert mounted == mount_before, mounted
           pid = collector.get_unit_property("taipe-collector.service", "MainPID")
           assert pid == collector_before != "0", pid
 
@@ -470,7 +466,8 @@
               "/run/current-system/specialisation/owned-by-agent2/bin/switch-to-configuration test"
           )
       with subtest("the switch mounted the root again"):
-          assert root_mount_id() != mount_before, mount_before
+          mounted = collector.get_unit_property(mount_unit, mounted_at)
+          assert mounted != mount_before, mounted
       with subtest("the new owner's file shows as the collector's in the mount"):
           owner = collector.succeed("stat -c %u /srv/taipe/roots/claude/proj/agent2")
           assert owner.strip() == collector_uid, owner
