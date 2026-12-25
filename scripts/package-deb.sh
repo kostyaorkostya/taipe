@@ -43,11 +43,11 @@ package() {
 		cat "$debian/$name/control"
 		printf 'Version: %s\nArchitecture: %s\n' "$version" "$arch"
 	} >"$root/DEBIAN/control"
-	for script in conffiles postinst prerm postrm; do
-		[[ -e $debian/$name/$script ]] || continue
-		if [[ $script == conffiles ]]; then
-			install -m 0644 "$debian/$name/$script" "$root/DEBIAN/$script"
-		else
+	if [[ -e $debian/$name/conffiles ]]; then
+		install -m 0644 "$debian/$name/conffiles" "$root/DEBIAN/conffiles"
+	fi
+	for script in postinst prerm postrm; do
+		if [[ -e $debian/$name/$script ]]; then
 			install -m 0755 "$debian/$name/$script" "$root/DEBIAN/$script"
 		fi
 	done
@@ -79,6 +79,8 @@ files taipe-collector 0644 /usr/share/doc/taipe-collector/examples "$units/srv-t
 package taipe
 files taipe 0755 /usr/bin "$bindir/taipe"
 
+# xz's multi-threaded output differs from its single-threaded output (xz(1),
+# --block-size), and dpkg-deb takes its thread count from the machine's cores.
 for name in taipe-server taipe-collector taipe; do
 	dpkg-deb --root-owner-group -Zxz -z6 --threads-max=1 --build "$stage/$name" "$outdir/${name}_$arch.deb"
 done

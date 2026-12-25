@@ -44,7 +44,7 @@ find_llvm_tool() {
 
 llvm_readelf=$(find_llvm_tool llvm-readelf)
 llvm_objcopy=$(find_llvm_tool llvm-objcopy)
-for tool in cargo-zigbuild zig jq; do
+for tool in cargo-zigbuild zig jq dpkg-deb; do
 	command -v "$tool" >/dev/null || {
 		echo "${0##*/}: $tool not on PATH" >&2
 		exit 1
