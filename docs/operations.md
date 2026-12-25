@@ -488,7 +488,9 @@ with sockets of its own, `taipe-restore-admin.socket` and
   reports it ([spec/backup.md](spec/backup.md#what-a-backup-holds)).
 - `print` checks each chunk and the order of the records, and stops at the
   first that does not check; `--salvage` goes on past such a chunk and
-  prints a line for it.
+  prints a line for it. It exits 0 when it has printed the file to its
+  end, and 1, naming the file and the error on standard error, when it
+  fails.
 - The admin CLI holds one chunk of the file it writes or reads: 1 MiB of
   records and the record that passes it, so at most 17 MiB, decoded and
   compressed. Writing, zstd's state at level 9 with a 2 MiB window takes
