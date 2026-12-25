@@ -19,6 +19,7 @@ if [[ $EUID -eq 0 && -d /run/systemd/system ]]; then
 	systemd=1
 	dir=$(mktemp -d /var/lib/taipe-cgroup-check.XXXXXX)
 	state=/var/lib/$unit
+	sockets=/run/$unit
 else
 	systemd=0
 	own=/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)
@@ -30,6 +31,7 @@ else
 	root=$parent/$unit
 	dir=$(mktemp -d)
 	state=$dir/state
+	sockets=$dir
 	added=()
 fi
 
@@ -74,8 +76,8 @@ format = "json"
 [listen]
 ingest = "127.0.0.1:0"
 query = "127.0.0.1:0"
-admin = "$state/admin.sock"
-backup = "$state/backup.sock"
+admin = "$sockets/admin.sock"
+backup = "$sockets/backup.sock"
 [ingest.worker]
 rules = []
 [chaos]
@@ -112,6 +114,7 @@ if ((systemd)); then
 		--property=NotifyAccess=main \
 		--property=DynamicUser=yes \
 		--property=StateDirectory="$unit" \
+		--property=RuntimeDirectory="$unit" \
 		--property=LoadCredential="server.key:$dir/server.key" \
 		--property="Delegate=cpu memory pids" \
 		--property=ProtectControlGroupsEx=private \
