@@ -69,6 +69,7 @@
     { nodes, ... }:
     ''
       import json
+      import os.path
       import re
       import secrets
       import shlex
@@ -91,7 +92,8 @@
           "${nodes.server.networking.primaryIPAddress}/32",
           "${nodes.server.networking.primaryIPv6Address}/128",
       }
-      transcript = "/home/agent/.claude/projects/proj/s1.jsonl"
+      agent_root = "${nodes.collector.services.taipe-collector.roots.claude.directory}"
+      transcript = f"{agent_root}/proj/s1.jsonl"
       query_config = "/home/reader/.config/taipe/query.toml"
       status = (
           "taipe-server status --config /etc/taipe/server.toml"
@@ -103,12 +105,8 @@
       )
 
 
-      def show(machine: BaseMachine, unit: str, prop: str) -> str:
-          return machine.get_unit_property(unit, prop)
-
-
       def verifies(machine: BaseMachine, unit: str) -> None:
-          path = show(machine, unit, "FragmentPath")
+          path = machine.get_unit_property(unit, "FragmentPath")
           out = machine.succeed(
               f"systemd-analyze verify --man=no {path} 2>&1 | grep taipe || true"
           )
@@ -116,7 +114,7 @@
 
 
       def exposed_at_most(machine: BaseMachine, unit: str, threshold: int) -> None:
-          path = show(machine, unit, "FragmentPath")
+          path = machine.get_unit_property(unit, "FragmentPath")
           machine.succeed(
               f"systemd-analyze security --offline=yes --threshold={threshold}"
               f" --no-pager {path}"
@@ -125,7 +123,7 @@
 
       def stopped(machine: BaseMachine, units: list[str]) -> None:
           for unit in units:
-              state = show(machine, unit, "ActiveState")
+              state = machine.get_unit_property(unit, "ActiveState")
               assert state == "inactive", f"{unit} is {state}"
 
 
@@ -179,13 +177,13 @@
           ]
           assert re.fullmatch("[0-9a-f]+", topic), topic
       with subtest("the admin socket started the server's unit"):
-          state = show(server, "taipe-server.service", "ActiveState")
+          state = server.get_unit_property("taipe-server.service", "ActiveState")
           assert state in ("active", "activating"), state
       with subtest("systemd counts the server started once every process served"):
           server.succeed(f"systemctl start {' '.join(server_units)}")
       with subtest("the server's status says every process serves"):
-          state = show(server, "taipe-server.service", "StatusText")
-          assert state == "every process serves", state
+          status_text = server.get_unit_property("taipe-server.service", "StatusText")
+          assert status_text == "every process serves", status_text
 
       credential = server.succeed("taipe-server admin identity issue collector --write agents")
       collector.succeed(
@@ -199,20 +197,23 @@
       with subtest("taipe-collector.service exposure at most 1.0"):
           exposed_at_most(collector, "taipe-collector.service", 10)
       with subtest("the collector's unit allows the server's addresses alone"):
-          allowed = set(show(collector, "taipe-collector.service", "IPAddressAllow").split())
+          allowed = set(collector.get_unit_property("taipe-collector.service", "IPAddressAllow").split())
           assert allowed == server_addresses, allowed
 
       marker = "m" + secrets.token_hex(12)
       collector.succeed(
-          "runuser -u agent -- install -d -m 0700 /home/agent/.claude"
-          " /home/agent/.claude/projects /home/agent/.claude/projects/proj",
+          f"runuser -u agent -- install -d -m 0700 {os.path.dirname(agent_root)}"
+          f" {agent_root} {agent_root}/proj",
           f"printf '%s\\n' {shlex.quote(transcript_line('u1', '2026-12-19T10:00:00.000Z', marker))}"
           f" | runuser -u agent -- install -m 0600 /dev/stdin {transcript}",
       )
 
       collector.succeed("systemctl start taipe-collector.service")
 
-      query_toml = 'server = "127.0.0.1:7001"\ncredential = "reader.credential"\n'
+      query_toml = (
+          'server = "127.0.0.1:${nodes.server.services.taipe-server.sockets.query}"\n'
+          'credential = "reader.credential"\n'
+      )
       server.succeed(
           "install -d -m 0700 -o reader -g users /home/reader/.config /home/reader/.config/taipe",
           "taipe-server admin identity issue reader --allow agents=read,search"
@@ -243,12 +244,12 @@
       with subtest("every process of the server runs, started once"):
           server.succeed(processes_up)
 
-      cgroup = show(server, "taipe-server.service", "ControlGroup")
+      cgroup = server.get_unit_property("taipe-server.service", "ControlGroup")
       server_pids = server.succeed(
           f"find /sys/fs/cgroup{cgroup} -name cgroup.procs -exec cat {{}} + | sort -n"
       ).split()
-      starter = show(server, "taipe-server.service", "MainPID")
-      collector_pid = show(collector, "taipe-collector.service", "MainPID")
+      starter = server.get_unit_property("taipe-server.service", "MainPID")
+      collector_pid = collector.get_unit_property("taipe-collector.service", "MainPID")
       with subtest("the server runs its processes"):
           assert len(server_pids) > 1, server_pids
       for pid in server_pids:
@@ -283,6 +284,11 @@
           assert collector.succeed(
               f"{as_collector} cat /srv/taipe/roots/claude/proj/s1.jsonl"
           ) != ""
+      with subtest("the root's mount is read-only"):
+          options = collector.succeed(
+              "findmnt --noheadings --output OPTIONS --mountpoint /srv/taipe/roots/claude"
+          )
+          assert "ro" in options.strip().split(","), options
       with subtest("the collector cannot write into its root"):
           collector.fail(f"{as_collector} touch /srv/taipe/roots/claude/proj/written")
       with subtest("the transcript shows as the collector's in the mount"):
@@ -376,7 +382,7 @@
       with subtest("a third backup is taken"):
           backs_up("3")
       collector.succeed("systemctl stop taipe-collector.service")
-      server_before = show(server, "taipe-server.service", "MainPID")
+      server_before = server.get_unit_property("taipe-server.service", "MainPID")
       with subtest("the restore unit refuses a data directory that holds something"):
           server.fail("systemctl start taipe-server-restore.service")
           server.wait_until_succeeds(restore_unit_failed)
@@ -396,7 +402,7 @@
       with subtest("the server starts again after the restore"):
           server.succeed(f"systemctl start {' '.join(server_units)}")
       with subtest("the server runs as a new process after the restore"):
-          now = show(server, "taipe-server.service", "MainPID")
+          now = server.get_unit_property("taipe-server.service", "MainPID")
           assert now not in ("0", server_before), now
       with subtest("the collector starts again after the restore"):
           collector.succeed("systemctl start taipe-collector.service")
