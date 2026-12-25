@@ -61,7 +61,7 @@ in
     settings = lib.mkOption {
       type = toml.type;
       default = { };
-      description = "The server's configuration file, as docs/operations.md describes it.";
+      description = "The server's configuration file, as docs/operations.md describes it. The package's starting rules are at `<package>/share/taipe/rules.toml`, for `ingest.worker.rules_file`.";
     };
   };
 
@@ -70,7 +70,6 @@ in
       data = lib.mkDefault "/var/lib/taipe";
       key = "server.key";
       listen.admin = lib.mkDefault "/run/taipe/admin.sock";
-      ingest.worker.rules_file = lib.mkDefault "${cfg.package}/share/taipe/rules.toml";
     };
 
     environment.etc."taipe/server.toml".source = configFile;
