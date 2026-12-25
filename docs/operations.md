@@ -39,17 +39,20 @@ listed in its `SHA256SUMS`: `taipe-server`, `taipe-collector` and
 - `taipe-server` installs the server's executable and units
   ([Running the server](#running-the-server)), `/etc/taipe/server.toml`,
   and the starting redaction rules as `/usr/share/taipe/rules.toml`,
-  which `server.toml` names in `ingest.worker.rules_file`; the operator's
-  own rules go in `ingest.worker.rules`. Installing it makes the server's
-  key, `/etc/taipe/server.key`, when there is none, enables the server's
-  sockets and unit, and starts the sockets, so the server starts at boot
-  or when a socket is first used.
+  which `server.toml` names in `ingest.worker.rules_file`. Installing it
+  makes the server's key, `/etc/taipe/server.key`, when there is none,
+  enables the server's sockets and unit, and, on a host booted with
+  systemd, starts the sockets, so the server starts at boot or when a
+  socket is first used.
 - `taipe-collector` installs the collector's executable, unit, user and
   `/srv/taipe` ([Running the collector](#running-the-collector)),
   `/etc/taipe/collector.toml`, and the mount unit as an example, as
-  `/usr/share/doc/taipe-collector/examples/srv-taipe-roots-claude.mount`.
-  Installing it enables nothing, since it has no credential and no root
-  yet.
+  `/usr/share/doc/taipe-collector/examples/srv-taipe-roots-claude.mount`,
+  which the steps below read. A host whose dpkg leaves out
+  `/usr/share/doc` (`--path-exclude`, dpkg(1)) has no such file; take it
+  from `packaging/systemd/srv-taipe-roots-claude.mount` in the release's
+  source instead. Installing `taipe-collector` enables nothing, since
+  the collector has no credential and no root yet.
 - An upgrade restarts the server and the collector, each if it runs. An
   upgrade to a build of another data directory format takes the steps
   [Backups, restores and archiving](#backups-restores-and-archiving)
@@ -59,7 +62,8 @@ On one host, as root, these commands install the packages, make a topic,
 an identity for the collector and one for a reader, and run the reader's
 first search; `scripts/units-check.sh` runs them. They take an agent's
 user `agent`, whose Claude Code writes under
-`/home/agent/.claude/projects`, a reader's user `reader`, and `jq`:
+`/home/agent/.claude/projects`, a reader's user `reader`, and `jq`. On
+arm64 the packages' names end in `_arm64.deb`.
 
 ```sh
 address=127.0.0.1
@@ -79,17 +83,18 @@ taipe-server admin identity issue reader --allow agents=read,search |
 	install -m 0600 -o reader -g reader /dev/stdin ~reader/.config/taipe/reader.credential
 printf 'server = "%s:4434"\ncredential = "reader.credential"\n' "$address" |
 	install -m 0600 -o reader -g reader /dev/stdin ~reader/.config/taipe/query.toml
-runuser -u reader -- taipe --config ~reader/.config/taipe/query.toml --topic "$topic" search WORDS
+runuser -u reader -- taipe --config ~reader/.config/taipe/query.toml --topic "$topic" search TERMS
 ```
 
 - `address` is the server's address as the collector and the reader
   reach it. The first `sed` puts it in the collector's configuration in
-  place of the example's, and the drop-in makes it the one address the
+  place of `192.0.2.10`, and the drop-in makes it the one address the
   collector's unit allows (`IPAddressAllow=`).
-- The mount unit shows the agent's files as the collector's user's
-  (`X-mount.idmap=`); give each root a mount of its own
+- The first `taipe-server admin` command starts the server through its
+  admin socket.
+- The second `sed` writes the mount unit for the agent's root
   ([Running the collector](#running-the-collector)).
-- The search finds `WORDS` once the collector has uploaded a transcript
+- The search finds `TERMS` once the collector has uploaded a transcript
   that holds them.
 
 ## The server's configuration file
@@ -255,8 +260,8 @@ issued again.
 
 ## Running the server
 
-`packaging/systemd/` holds the units, for systemd 257 or later, that the
-packages install ([Installing the packages](#installing-the-packages));
+`packaging/systemd/` holds the units that the packages install
+([Installing the packages](#installing-the-packages));
 `scripts/units-check.sh` installs the packages and runs the units on a
 disposable machine.
 `taipe-server.service` runs the server as a dynamic user, its main process
@@ -419,11 +424,12 @@ with sockets of its own, `taipe-restore-admin.socket` and
   and is then left failed: before starting it again, run `systemctl
   reset-failed taipe-server-restore.service`.
 - Under the packages, an upgrade to a build of another data directory
-  format is a backup with the old build, an emptied data directory and a
-  restore with the new build. An upgrade starts the server's sockets that
-  are enabled, and a connection to one starts the server, so these steps
-  disable them first, so that the new build meets the emptied data
-  directory in restore mode alone:
+  format ([Running the server](#running-the-server), Another format)
+  takes the steps below. Unless the restore unit is running, an upgrade
+  on a host booted with systemd starts the server's sockets that are
+  enabled, and a connection to one starts the server; step 2 disables
+  them, so that the new build meets the emptied data directory in restore
+  mode alone:
   1. `taipe-server admin backup <file>`, with the old build serving.
   2. `systemctl disable --now taipe-ingest.socket taipe-query.socket
      taipe-admin.socket taipe-backup.socket taipe-metrics.socket
@@ -1214,8 +1220,10 @@ user's) into an otherwise empty tree (`TemporaryFileSystem=`), its
 credential from `LoadCredential=`, and `IPAddressDeny=any` with
 `IPAddressAllow=` the server's address.
 
-`packaging/systemd/` holds such a unit, `taipe-collector.service`, which
-the `taipe-collector` package installs, with what it needs:
+`packaging/systemd/` holds such a unit, `taipe-collector.service`, and
+what it needs, which the `taipe-collector` package installs, the mount
+unit as an example only
+([Installing the packages](#installing-the-packages)):
 
 - `sysusers.d/taipe-collector.conf`: the collector's user, with a fixed
   uid, since an idmapped mount names uids, not users, and is made before
@@ -1232,9 +1240,8 @@ the `taipe-collector` package installs, with what it needs:
 - `collector.toml`: the configuration it reads.
 
 The steps of [Installing the packages](#installing-the-packages) put the
-host's uids and server address in place of the example's. Another home
-directory goes in the mount's `What=`, and each root takes a mount of its
-own.
+host's uids in the mount unit. Another home directory goes in the
+mount's `What=`, and each root takes a mount of its own.
 
 What the collector reads and sends is in
 [spec/collector.md](spec/collector.md).
