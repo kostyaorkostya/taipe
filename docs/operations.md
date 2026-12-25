@@ -198,16 +198,13 @@ the starter, with the sockets of `taipe-ingest.socket`,
 Handed its sockets, the server needs no network of its own, and the unit
 gives it none (`PrivateNetwork=`). The admin, backup and metrics sockets
 are in `/run/taipe`, reachable by root alone. `server.toml` is the
-configuration it reads. It sets no `listen.metrics`, since the starter
-in restore mode, handed no metrics socket, would bind one there and fail,
-so `taipe-server status` is given the metrics socket as
-`--metrics-socket /run/taipe/metrics.sock`.
+configuration it reads. `server.toml` sets no `listen.metrics`: give
+`taipe-server status` `--metrics-socket /run/taipe/metrics.sock`.
 `taipe-server-restore.service` runs the server in restore mode in the
 server's place, as the same dynamic user on the same state directory,
 with sockets of its own, `taipe-restore-admin.socket` and
 `taipe-restore-backup.socket`, at `/run/taipe-restore/admin.sock` and
-`/run/taipe-restore/backup.sock`, and none for metrics. Starting it stops
-`taipe-server.service` and each of its sockets
+`/run/taipe-restore/backup.sock`, and none for metrics
 ([Backups, restores and archiving](#backups-restores-and-archiving)).
 
 - The executable. The user the server runs as must be able to read the
@@ -332,11 +329,12 @@ with sockets of its own, `taipe-restore-admin.socket` and
   because one has begun leaves the earlier restore's outcome as it was. Once the restore finishes, stop the server and start it
   as usual. Collectors then send again what their files hold past the
   backup.
-- Under the units of `packaging/systemd`, with `/var/lib/taipe` missing
-  or empty, a restore takes these steps:
+- Under the units of `packaging/systemd`, with `/var/lib/private/taipe`
+  empty (`/var/lib/taipe` is a link to it), a restore takes these steps:
   1. `systemctl start taipe-server-restore.service`, which stops
-     `taipe-server.service` and its sockets, waits for them to stop, and
-     starts the restore unit's sockets and the restore unit.
+     `taipe-server.service` and its sockets, starts the restore unit's
+     sockets, and starts the restore unit once the server's units have
+     stopped.
   2. `taipe-server admin --socket /run/taipe-restore/admin.sock
      --backup-socket /run/taipe-restore/backup.sock restore <file>`.
   3. `systemctl stop taipe-server-restore.service
@@ -349,7 +347,9 @@ with sockets of its own, `taipe-restore-admin.socket` and
 
   The restore unit refuses a data directory that holds something, as
   restore mode does, and leaves the server's units stopped; step 4 starts
-  them again.
+  them again. It is started again on each refusal until its start limit,
+  and is then left failed: before starting it again, run `systemctl
+  reset-failed taipe-server-restore.service`.
 - Archiving writes the archive file to a path, not to standard output,
   since the topic's log is removed once the file is written and checked.
   On a terminal the admin CLI asks before it lets the log be removed;
