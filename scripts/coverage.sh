@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Runs the workspace tests under cargo-llvm-cov, forwarding arguments to it.
+# Runs the workspace tests under cargo-llvm-cov, forwarding arguments to its
+# report.
 set -euo pipefail
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -14,4 +15,12 @@ export RUSTFLAGS="${RUSTFLAGS-} -C llvm-args=-runtime-counter-relocation"
 # A process killed while the runtime writes its profile, before main, leaves
 # it cut short; the starter kills processes as it stops. Such a profile holds
 # no counts that matter, so the merge goes on past it, warning on stderr.
-cargo llvm-cov --workspace --locked --failure-mode=all "$@"
+cargo llvm-cov --workspace --locked --no-report
+
+# A process run under a umask that clears the owner's read, as the backup
+# tests run the CLI, writes a profile its owner cannot read, and
+# llvm-profdata crashes on it rather than go on past it.
+target=$(cargo metadata --format-version 1 --no-deps | jq -r .target_directory)
+find "$target/llvm-cov-target" -maxdepth 1 -name '*.profraw' -exec chmod u+r {} +
+
+cargo llvm-cov report --failure-mode=all "$@"
