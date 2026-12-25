@@ -112,7 +112,7 @@ unit and its five sockets, and the collector's unit.
 | `services.taipe-server.sockets.ingest`, `services.taipe-server.sockets.query` | null or string | The address `taipe-ingest.socket` or `taipe-query.socket` listens on, as `ListenStream=` takes it; null keeps the unit's own. | `null` |
 | `services.taipe-server.settings` | TOML | `/etc/taipe/server.toml` ([The server's configuration file](#the-servers-configuration-file)). The module sets `key`, and `data` and `listen.admin` unless given. | `{}` |
 | `services.taipe-collector.enable` | boolean | Runs the collector. | `false` |
-| `services.taipe-collector.package` | package | The build whose executable and unit are installed. | the flake's `default` package |
+| `services.taipe-collector.package` | package | The build whose unit and `tmpfiles.d` entry are installed; its executable goes on no `PATH`, the unit runs it from the store. | the flake's `default` package |
 | `services.taipe-collector.credentialFile` | string | Absolute path of the credential `identity issue` printed, handed to the unit with `LoadCredential=`. | required |
 | `services.taipe-collector.serverAddresses` | non-empty list of strings | The server's addresses, the only ones the collector's unit allows, each as `IPAddressAllow=` takes it. | required |
 | `services.taipe-collector.roots.<name>.directory` | string | Absolute path of an agent's directory, mounted read-only at `/srv/taipe/roots/<name>`, its owner shown as the collector's user. A root in `settings` takes that path. | required in a root |
