@@ -497,6 +497,19 @@ async fn an_archiving_to_a_file_already_there_or_without_a_backup_server_leaves_
     written_again(dir.path(), &server, head).await;
 }
 
+#[compio::test]
+async fn a_backup_to_a_file_already_there_is_refused_leaving_it_as_it_was() {
+    let (dir, server) = serving();
+    append(&server, log::Head::empty(0), 0, 1).await;
+    let file = dir.path().join("taken");
+    fs::write(&file, b"kept").unwrap();
+    let refused = ran(admin(dir.path()).arg("backup").arg(&file));
+    assert_eq!(refused.status.code(), Some(1));
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(said.contains("taken"), "{said}");
+    assert_eq!(fs::read(&file).unwrap(), b"kept");
+}
+
 /// Archives the topic to `file`, waiting until its log is removed.
 fn archived(dir: &Path, file: &Path) {
     succeeded(&ran(admin(dir)
