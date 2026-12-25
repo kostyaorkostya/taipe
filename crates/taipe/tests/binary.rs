@@ -233,6 +233,28 @@ fn help_goes_to_standard_output() {
 }
 
 #[test]
+fn a_program_name_that_is_not_utf8_prints_the_version_and_the_help() {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::process::CommandExt as _;
+
+    let version = format!("{}\n", taipe_core::VERSION);
+    for (arg, printed) in [
+        ("--version", version.as_str()),
+        ("--help", "Usage: taipe-\u{fffd} "),
+    ] {
+        let output = Command::new(BIN)
+            .arg0(std::ffi::OsStr::from_bytes(b"taipe-\xff"))
+            .arg(arg)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{arg}: {}", output.status);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.starts_with(printed), "{arg}: {stdout}");
+        assert_eq!(String::from_utf8_lossy(&output.stderr), "", "{arg}");
+    }
+}
+
+#[test]
 fn a_missing_configuration_names_where_it_looked() {
     let xdg = tempfile::tempdir().unwrap();
     let output = taipe(xdg.path(), &["search", "refused"]);

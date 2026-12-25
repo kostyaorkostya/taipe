@@ -568,6 +568,28 @@ fn help_it_cannot_write_fails_saying_so() {
 }
 
 #[test]
+fn a_program_name_that_is_not_utf8_prints_the_version_and_the_help() {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::process::CommandExt as _;
+
+    let version = format!("{}\n", taipe_core::VERSION);
+    for (arg, printed) in [
+        ("--version", version.as_str()),
+        ("--help", "Usage: taipe-\u{fffd} "),
+    ] {
+        let run = Command::new(BIN)
+            .arg0(std::ffi::OsStr::from_bytes(b"taipe-\xff"))
+            .arg(arg)
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{arg}: {}", run.status);
+        let stdout = String::from_utf8(run.stdout).unwrap();
+        assert!(stdout.starts_with(printed), "{arg}: {stdout}");
+        assert_eq!(String::from_utf8_lossy(&run.stderr), "", "{arg}");
+    }
+}
+
+#[test]
 fn the_collector_reports_its_version_once_as_it_starts() {
     let dir = TempDir::new().unwrap();
     let silent = TcpListener::bind("127.0.0.1:0").unwrap();

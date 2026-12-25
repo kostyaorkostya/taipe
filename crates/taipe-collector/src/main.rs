@@ -25,21 +25,23 @@ struct Args {
 
 impl Args {
     fn parse() -> Result<Self, ExitCode> {
-        let Ok(args) = env::args_os()
+        let mut args = env::args_os();
+        let Some(name) = args.next() else {
+            return Err(Exit::Refused.into());
+        };
+        let name = name.to_string_lossy();
+        let Ok(rest) = args
             .map(OsString::into_string)
             .collect::<Result<Vec<String>, _>>()
         else {
             eprintln!("an argument is not UTF-8");
             return Err(Exit::Refused.into());
         };
-        let Some((name, rest)) = args.split_first() else {
-            return Err(Exit::Refused.into());
-        };
         let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
         if rest == ["--version"] {
             return Err(printed(VERSION));
         }
-        Self::from_args(&[name], &rest).map_err(|early| {
+        Self::from_args(&[&name], &rest).map_err(|early| {
             if early.status.is_ok() {
                 printed(&early.output)
             } else {

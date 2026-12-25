@@ -66,30 +66,34 @@ struct ProcessArgs {
 impl Args {
     /// Parses the command line as `argh::from_env` does, but returns the
     /// exit status of `--version`, `--help` or a refused command line
-    /// rather than print with `println!`, which panics on a failed write.
+    /// rather than print with `println!`, which panics on a failed write,
+    /// and names the program lossily rather than refuse an argv[0] that is
+    /// not UTF-8.
     fn parse() -> Result<Self, ExitCode> {
-        let mut args = Vec::new();
-        for arg in std::env::args_os() {
+        let mut args = std::env::args_os();
+        let Some(path) = args.next() else {
+            eprintln!("No program name, argv is empty");
+            return Err(ExitCode::FAILURE);
+        };
+        let path = path.to_string_lossy();
+        let mut rest = Vec::new();
+        for arg in args {
             match arg.into_string() {
-                Ok(arg) => args.push(arg),
+                Ok(arg) => rest.push(arg),
                 Err(arg) => {
                     eprintln!("Invalid utf8: {}", arg.to_string_lossy());
                     return Err(ExitCode::FAILURE);
                 }
             }
         }
-        let Some((path, rest)) = args.split_first() else {
-            eprintln!("No program name, argv is empty");
-            return Err(ExitCode::FAILURE);
-        };
         let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
         if rest == ["--version"] {
             return Err(printed(VERSION));
         }
-        let name = Path::new(path)
+        let name = Path::new(&*path)
             .file_name()
             .and_then(|name| name.to_str())
-            .unwrap_or(path);
+            .unwrap_or(&path);
         Self::from_args(&[name], &rest).map_err(|early| {
             if early.status.is_ok() {
                 printed(&early.output)

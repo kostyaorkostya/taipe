@@ -18,20 +18,21 @@ use taipe_wire::OsRandom;
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() -> ExitCode {
-    let Ok(words) = std::env::args_os()
+    let mut words = std::env::args_os();
+    let program = words.next();
+    let program = program
+        .as_deref()
+        .and_then(|program| Path::new(program).file_name())
+        .map_or("taipe".into(), |name| name.to_string_lossy());
+    let Ok(rest) = words
         .map(OsString::into_string)
         .collect::<Result<Vec<String>, _>>()
     else {
         eprintln!("an argument is not UTF-8");
         return ExitCode::from(2);
     };
-    let program = words
-        .first()
-        .and_then(|program| Path::new(program).file_name())
-        .and_then(|name| name.to_str())
-        .unwrap_or("taipe");
-    let rest: Vec<&str> = words.iter().skip(1).map(String::as_str).collect();
-    let parsed = match args::parse(program, &rest) {
+    let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+    let parsed = match args::parse(&program, &rest) {
         Ok(parsed) => parsed,
         Err(exit) if exit.status.is_ok() => return printed(&exit.output),
         Err(exit) => {
@@ -66,7 +67,7 @@ fn main() -> ExitCode {
         };
     }
     let mut invocation = Invocation {
-        program: program.to_owned(),
+        program: program.into_owned(),
         config: parsed
             .config
             .as_ref()
