@@ -141,6 +141,7 @@ impl StatusArgs {
             toml::from_str(&text).map_err(|error| format!("{path}: {error}"))?;
         config
             .validate()
+            .and_then(|()| config.validate_socket_paths())
             .map_err(|error| format!("{path}: {error}"))?;
         config.read_rules_file(&self.config)?;
         Ok(config)

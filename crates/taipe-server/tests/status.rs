@@ -895,6 +895,38 @@ fn a_configuration_missing_or_not_toml_prints_nothing_and_says_why() {
 }
 
 #[test]
+fn status_refuses_a_socket_path_in_the_data_directory_as_the_starter_does() {
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    registry(&data);
+    let config = dir.path().join("server.toml");
+    let socket = data.join("metrics.sock");
+    fs::write(
+        &config,
+        format!(
+            "data = \"{}\"\nkey = \"server.key\"\n\n[listen]\nmetrics = \"{}\"\n\n\
+             [ingest.worker]\nrules = []\n",
+            data.display(),
+            socket.display()
+        ),
+    )
+    .unwrap();
+
+    let output = Running::start(&config, None).output();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stdout, b"");
+    let said = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        said.starts_with(&format!(
+            "taipe-server status: {}: listen.metrics must be a path outside data",
+            config.display()
+        )),
+        "{said}"
+    );
+    assert!(said.contains(&socket.display().to_string()), "{said}");
+}
+
+#[test]
 fn status_reads_the_rules_file_the_configuration_names_as_the_starter_does() {
     let dir = TempDir::new().unwrap();
     registry(&dir.path().join("data"));
