@@ -791,8 +791,8 @@ fn activation_variables_that_describe_no_sockets_stop_the_starter_before_any_pro
     assert!(!run.status.success());
     assert_eq!(
         String::from_utf8_lossy(&run.stderr).trim_end(),
-        "taipe-starter: the server did not start: LISTEN_FDS is not a list of names and \
-         descriptors, such as `listener:5,worker:6`"
+        "taipe-starter: the server did not start: LISTEN_FDS does not describe the sockets \
+         passed by socket activation"
     );
 }
 

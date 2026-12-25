@@ -38,6 +38,8 @@ pub struct Inherited {
 pub enum InheritError {
     #[error("{0} is not a list of names and descriptors, such as `listener:5,worker:6`")]
     Malformed(&'static str),
+    #[error("{0} does not describe the sockets passed by socket activation")]
+    Activation(&'static str),
     #[error("descriptors were adopted already")]
     Twice,
     #[error("descriptor {0} is not open, or not one to inherit")]
@@ -100,7 +102,7 @@ impl Inherited {
     ///
     /// # Errors
     ///
-    /// Returns [`InheritError::Malformed`] if the variables do not describe
+    /// Returns [`InheritError::Activation`] if the variables do not describe
     /// sockets, or name fewer than `positional` holds, what [`Self::adopt`]
     /// returns, and [`InheritError::Mark`] if the descriptors cannot be
     /// marked.
@@ -354,21 +356,21 @@ fn activated(
         .parse()
         .ok()
         .filter(|&count| count > 0)
-        .ok_or(InheritError::Malformed("LISTEN_FDS"))?;
+        .ok_or(InheritError::Activation("LISTEN_FDS"))?;
     let first: RawFd = first.map_or(Ok(LISTEN_FDS_START), |first| {
         first
             .parse()
-            .map_err(|_| InheritError::Malformed("LISTEN_FDS_FIRST_FD"))
+            .map_err(|_| InheritError::Activation("LISTEN_FDS_FIRST_FD"))
     })?;
     let names: Vec<&str> = if let Some(names) = names {
         let names: Vec<&str> = names.split(':').collect();
         if names.len() != usize::try_from(count).unwrap_or(0) {
-            return Err(InheritError::Malformed("LISTEN_FDNAMES"));
+            return Err(InheritError::Activation("LISTEN_FDNAMES"));
         }
         names
     } else {
         if usize::try_from(count).unwrap_or(0) > positional.len() {
-            return Err(InheritError::Malformed("LISTEN_FDS"));
+            return Err(InheritError::Activation("LISTEN_FDS"));
         }
         positional.to_vec()
     };
@@ -378,7 +380,7 @@ fn activated(
         .map(|(name, n)| {
             let fd = first
                 .checked_add(n)
-                .ok_or(InheritError::Malformed("LISTEN_FDS"))?;
+                .ok_or(InheritError::Activation("LISTEN_FDS"))?;
             Ok((name.to_owned(), fd))
         })
         .collect()
@@ -431,11 +433,26 @@ mod tests {
             activated("1", None, None, &order).unwrap(),
             named(&[("ingest", 3)])
         );
-        assert!(activated("3", None, None, &order).is_err());
-        assert!(activated("2", None, Some("ingest"), &order).is_err());
-        assert!(activated("0", None, None, &order).is_err());
-        assert!(activated("x", None, None, &order).is_err());
-        assert!(activated("1", Some("x"), None, &order).is_err());
+        assert!(matches!(
+            activated("3", None, None, &order),
+            Err(InheritError::Activation("LISTEN_FDS"))
+        ));
+        assert!(matches!(
+            activated("2", None, Some("ingest"), &order),
+            Err(InheritError::Activation("LISTEN_FDNAMES"))
+        ));
+        assert!(matches!(
+            activated("0", None, None, &order),
+            Err(InheritError::Activation("LISTEN_FDS"))
+        ));
+        assert!(matches!(
+            activated("x", None, None, &order),
+            Err(InheritError::Activation("LISTEN_FDS"))
+        ));
+        assert!(matches!(
+            activated("1", Some("x"), None, &order),
+            Err(InheritError::Activation("LISTEN_FDS_FIRST_FD"))
+        ));
     }
 
     #[test]
