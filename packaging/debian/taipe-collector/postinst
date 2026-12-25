@@ -1,0 +1,13 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = configure ]; then
+	systemd-sysusers taipe-collector.conf
+	systemd-tmpfiles --create taipe-collector.conf
+	if [ -d /run/systemd/system ]; then
+		systemctl daemon-reload
+		if [ -n "$2" ]; then
+			systemctl try-restart taipe-collector.service || true
+		fi
+	fi
+fi

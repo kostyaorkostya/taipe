@@ -16,6 +16,17 @@ declare -A profiles=(
 )
 targets=("$@")
 [[ ${#targets[@]} -gt 0 ]] || targets=(x86_64-unknown-linux-musl aarch64-unknown-linux-musl)
+declare -A debian_arches
+for target in "${targets[@]}"; do
+	case $target in
+	x86_64-*) debian_arches[$target]=amd64 ;;
+	aarch64-*) debian_arches[$target]=arm64 ;;
+	*)
+		echo "${0##*/}: no Debian architecture for $target" >&2
+		exit 1
+		;;
+	esac
+done
 
 find_llvm_tool() {
 	local name=$1 versioned
@@ -129,6 +140,13 @@ for target in "${targets[@]}"; do
 			exit 1
 		fi
 	done
+	bindir=$target_dir/deb/$target
+	rm -rf "$bindir"
+	mkdir -p "$bindir"
+	for bin in taipe taipe-server taipe-collector; do
+		cp "$dist/$bin-$target" "$bindir/$bin"
+	done
+	scripts/package-deb.sh "$bindir" "${debian_arches[$target]}" "$dist"
 done
 
 (cd "$dist" && sha256sum -- * >SHA256SUMS)

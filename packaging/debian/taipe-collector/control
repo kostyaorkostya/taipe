@@ -1,0 +1,6 @@
+Package: taipe-collector
+Maintainer: taipe
+Depends: systemd (>= 257)
+Description: taipe collector
+ Reads the session logs an AI coding agent writes and uploads them to a
+ taipe server. Its unit is installed but not enabled.

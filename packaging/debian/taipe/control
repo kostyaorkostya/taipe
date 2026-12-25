@@ -1,0 +1,5 @@
+Package: taipe
+Maintainer: taipe
+Description: taipe query CLI
+ Lists, searches and reads the topics of a taipe server that its identity
+ is allowed.

@@ -1,0 +1,21 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = configure ]; then
+	if [ ! -e /etc/taipe/server.key ]; then
+		(umask 077 && head -c32 /dev/urandom >/etc/taipe/server.key)
+	fi
+	if [ -z "$2" ]; then
+		systemctl --no-reload enable taipe-ingest.socket taipe-query.socket taipe-admin.socket \
+			taipe-backup.socket taipe-metrics.socket taipe-server.service
+	fi
+	if [ -d /run/systemd/system ]; then
+		systemctl daemon-reload
+		if [ -z "$2" ]; then
+			systemctl start taipe-ingest.socket taipe-query.socket taipe-admin.socket \
+				taipe-backup.socket taipe-metrics.socket || true
+		else
+			systemctl try-restart taipe-server.service || true
+		fi
+	fi
+fi

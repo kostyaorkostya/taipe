@@ -1,0 +1,6 @@
+Package: taipe-server
+Maintainer: taipe
+Depends: systemd (>= 257)
+Description: taipe server
+ Keeps the session logs that collectors upload, by topic, and answers
+ searches over them. Runs under the systemd units it installs.
