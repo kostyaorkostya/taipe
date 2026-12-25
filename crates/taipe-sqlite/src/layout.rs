@@ -91,8 +91,7 @@ pub fn restoring_marker(data: &Path) -> PathBuf {
 }
 
 /// Makes the marker of a restore under `data`, durably, before anything of
-/// the restore is stored: it syncs the marker, `logs/`, which holds its
-/// name, and `data`, which holds the names of the trees.
+/// the restore is stored.
 ///
 /// # Errors
 ///
@@ -418,6 +417,8 @@ fn hex(topic: TopicId) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use tempfile::TempDir;
 
     use super::*;
@@ -438,8 +439,6 @@ mod tests {
 
     #[test]
     fn marking_a_restore_syncs_the_data_directory_that_holds_the_trees() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = TempDir::new().unwrap();
         let data = dir.path().join("data");
         Trees::of(&data).create().unwrap();
