@@ -16,13 +16,14 @@ by hand; where this guide names a systemd directive, it says what the
 directive provides.
 
 `taipe`, `taipe-server` and `taipe-collector`, given `--version` as
-their only argument, print the build's version, the line of the
-repository's file `VERSION`. A release on GitHub says its tag and the
-first twelve characters of its commit, as `v0.1.0 af63fa484e88`; any
-other build says `unreleased`. Each, and the query CLI given `--help`,
-exits 0 once the text is printed, when the reader of its standard output
-closed it early, and when its standard output is not open; and 1, saying
-so on standard error, when it cannot print to an open standard output.
+their only argument, print the build's version, the line of the file
+`VERSION` in the tree it was built from. A build by the release
+workflow, run for a tag, says its tag and the first twelve characters of
+its commit, as `v0.1.0 af63fa484e88`; every other build says
+`unreleased`. Each, and the query CLI given `--help`, exits 0 once the
+text is printed, when the reader of its standard output closed it early,
+and when its standard output is not open; and 1, saying so on standard
+error, when it cannot print to an open standard output.
 
 How the processes work together is in
 [spec/processes.md](spec/processes.md).
