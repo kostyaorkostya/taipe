@@ -17,7 +17,7 @@ usage() {
 }
 
 units=$(cd "$(dirname "${BASH_SOURCE[0]}")/../packaging/systemd" && pwd)
-server_units=(taipe-ingest.socket taipe-query.socket taipe-admin.socket taipe-metrics.socket taipe-server.service)
+server_units=(taipe-ingest.socket taipe-query.socket taipe-admin.socket taipe-backup.socket taipe-metrics.socket taipe-server.service)
 collector_units=(srv-taipe-roots-claude.mount taipe-collector.service)
 address=127.0.0.1
 failed=0
@@ -138,12 +138,12 @@ check "the reader finds what the collector uploaded" eventually found
 processes_up() {
 	local processes
 	processes=$(taipe-server status --config /etc/taipe/server.toml | jq -c 'select(.kind == "process")')
-	jq -se 'length > 1 and all(if .name == "backup" then .starts == 0 else .running and .starts == 1 and .last_exit == null end)' <<<"$processes" >/dev/null || {
+	jq -se 'length > 1 and all(.running and .starts == 1 and .last_exit == null)' <<<"$processes" >/dev/null || {
 		printf '%s\n' "$processes"
 		return 1
 	}
 }
-check "every process of the server runs, started once, but backup, which has no socket" processes_up
+check "every process of the server runs, started once" processes_up
 
 sandboxed() {
 	local status

@@ -193,11 +193,12 @@ issued again.
 `scripts/units-check.sh` installs and runs on a disposable machine.
 `taipe-server.service` runs the server as a dynamic user, its main process
 the starter, with the sockets of `taipe-ingest.socket`,
-`taipe-query.socket`, `taipe-admin.socket` and `taipe-metrics.socket`.
+`taipe-query.socket`, `taipe-admin.socket`, `taipe-backup.socket` and
+`taipe-metrics.socket`.
 Handed its sockets, the server needs no network of its own, and the unit
-gives it none (`PrivateNetwork=`). The admin and metrics sockets are in
-`/run/taipe`, reachable by root alone. `server.toml` is the configuration
-it reads.
+gives it none (`PrivateNetwork=`). The admin, backup and metrics sockets
+are in `/run/taipe`, reachable by root alone. `server.toml` is the
+configuration it reads.
 
 - The executable. The user the server runs as must be able to read the
   server's executable, not only run it: the starter reads it for its

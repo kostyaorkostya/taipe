@@ -1,13 +1,13 @@
 [Unit]
 Description=taipe server
-Requires=taipe-ingest.socket taipe-query.socket taipe-admin.socket taipe-metrics.socket
-After=taipe-ingest.socket taipe-query.socket taipe-admin.socket taipe-metrics.socket
+Requires=taipe-ingest.socket taipe-query.socket taipe-admin.socket taipe-backup.socket taipe-metrics.socket
+After=taipe-ingest.socket taipe-query.socket taipe-admin.socket taipe-backup.socket taipe-metrics.socket
 
 [Service]
 Type=notify
 NotifyAccess=main
 ExecStart=/usr/local/bin/taipe-server run --config /etc/taipe/server.toml
-Sockets=taipe-ingest.socket taipe-query.socket taipe-admin.socket taipe-metrics.socket
+Sockets=taipe-ingest.socket taipe-query.socket taipe-admin.socket taipe-backup.socket taipe-metrics.socket
 DynamicUser=yes
 StateDirectory=taipe
 StateDirectoryMode=0700

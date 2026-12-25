@@ -1,0 +1,12 @@
+[Unit]
+Description=taipe backup socket
+
+[Socket]
+ListenStream=/run/taipe/backup.sock
+SocketMode=0600
+DirectoryMode=0700
+FileDescriptorName=backup
+Service=taipe-server.service
+
+[Install]
+WantedBy=sockets.target
