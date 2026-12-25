@@ -7,7 +7,7 @@ Conflicts=taipe-server.service taipe-ingest.socket taipe-query.socket taipe-admi
 [Service]
 Type=notify
 NotifyAccess=main
-ExecStart=/usr/local/bin/taipe-server run --config /etc/taipe/server.toml --restore
+ExecStart=/usr/bin/taipe-server run --config /etc/taipe/server.toml --restore
 Sockets=taipe-restore-admin.socket taipe-restore-backup.socket
 DynamicUser=yes
 User=taipe-server

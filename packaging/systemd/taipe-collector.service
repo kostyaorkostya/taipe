@@ -6,7 +6,7 @@ RequiresMountsFor=/srv/taipe/roots/claude
 
 [Service]
 Type=exec
-ExecStart=/usr/local/bin/taipe-collector --config /etc/taipe/collector.toml
+ExecStart=/usr/bin/taipe-collector --config /etc/taipe/collector.toml
 User=taipe-collector
 Group=taipe-collector
 LoadCredential=collector.credential:/etc/taipe/collector.credential

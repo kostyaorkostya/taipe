@@ -6,7 +6,7 @@ After=taipe-ingest.socket taipe-query.socket taipe-admin.socket taipe-backup.soc
 [Service]
 Type=notify
 NotifyAccess=main
-ExecStart=/usr/local/bin/taipe-server run --config /etc/taipe/server.toml
+ExecStart=/usr/bin/taipe-server run --config /etc/taipe/server.toml
 Sockets=taipe-ingest.socket taipe-query.socket taipe-admin.socket taipe-backup.socket taipe-metrics.socket
 DynamicUser=yes
 StateDirectory=taipe

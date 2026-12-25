@@ -55,9 +55,9 @@ journal() {
 
 trap 'if (($? || failed)); then journal; fi' EXIT
 
-install -m 0755 "$1" /usr/local/bin/taipe
-install -m 0755 "$2" /usr/local/bin/taipe-server
-install -m 0755 "$3" /usr/local/bin/taipe-collector
+install -m 0755 "$1" /usr/bin/taipe
+install -m 0755 "$2" /usr/bin/taipe-server
+install -m 0755 "$3" /usr/bin/taipe-collector
 
 useradd --create-home agent
 useradd --create-home reader
