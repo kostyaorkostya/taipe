@@ -28,6 +28,67 @@ error, when it cannot print to an open standard output.
 How the processes work together is in
 [spec/processes.md](spec/processes.md).
 
+## Installing the packages
+
+A release carries three Debian packages for each of amd64 and arm64,
+listed in its `SHA256SUMS`: `taipe-server`, `taipe-collector` and
+`taipe`, the query CLI. `taipe-server` and `taipe-collector` need systemd
+257 or later (`Depends: systemd (>= 257)`): Debian 13 (trixie), Ubuntu
+26.04 or later.
+
+- `taipe-server` installs the server's executable and units
+  ([Running the server](#running-the-server)), `/etc/taipe/server.toml`,
+  and the starting redaction rules as `/usr/share/taipe/rules.toml`,
+  which `server.toml` names in `ingest.worker.rules_file`; the operator's
+  own rules go in `ingest.worker.rules`. Installing it makes the server's
+  key, `/etc/taipe/server.key`, when there is none, enables the server's
+  sockets and unit, and starts the sockets, so the server starts at boot
+  or when a socket is first used.
+- `taipe-collector` installs the collector's executable, unit, user and
+  `/srv/taipe` ([Running the collector](#running-the-collector)),
+  `/etc/taipe/collector.toml`, and the mount unit as an example, as
+  `/usr/share/doc/taipe-collector/examples/srv-taipe-roots-claude.mount`.
+  Installing it enables nothing, since it has no credential and no root
+  yet.
+- An upgrade restarts the server and the collector, each if it runs.
+
+On one host, as root, these commands install the packages, make a topic,
+an identity for the collector and one for a reader, and run the reader's
+first search; `scripts/units-check.sh` runs them. They take an agent's
+user `agent`, whose Claude Code writes under
+`/home/agent/.claude/projects`, a reader's user `reader`, and `jq`:
+
+```sh
+address=127.0.0.1
+dpkg -i taipe_amd64.deb taipe-server_amd64.deb taipe-collector_amd64.deb
+topic=$(taipe-server admin topic create agents | jq -r .id)
+taipe-server admin identity issue collector --write agents >/etc/taipe/collector.credential
+chmod 0600 /etc/taipe/collector.credential
+sed -i "s/192\.0\.2\.10/$address/" /etc/taipe/collector.toml
+printf '[Service]\nIPAddressAllow=\nIPAddressAllow=%s\n' "$address" |
+	systemctl edit --stdin --drop-in=address.conf taipe-collector.service
+sed "s/u:1000:990:1 g:1000:990:1/u:$(id -u agent):$(id -u taipe-collector):1 g:$(id -g agent):$(id -g taipe-collector):1/" \
+	/usr/share/doc/taipe-collector/examples/srv-taipe-roots-claude.mount >/etc/systemd/system/srv-taipe-roots-claude.mount
+systemctl daemon-reload
+systemctl enable --now taipe-collector.service
+install -d -m 0700 -o reader -g reader ~reader/.config ~reader/.config/taipe
+taipe-server admin identity issue reader --allow agents=read,search |
+	install -m 0600 -o reader -g reader /dev/stdin ~reader/.config/taipe/reader.credential
+printf 'server = "%s:4434"\ncredential = "reader.credential"\n' "$address" |
+	install -m 0600 -o reader -g reader /dev/stdin ~reader/.config/taipe/query.toml
+runuser -u reader -- taipe --config ~reader/.config/taipe/query.toml --topic "$topic" search WORDS
+```
+
+- `address` is the server's address as the collector and the reader
+  reach it. The first `sed` puts it in the collector's configuration in
+  place of the example's, and the drop-in makes it the one address the
+  collector's unit allows (`IPAddressAllow=`).
+- The mount unit shows the agent's files as the collector's user's
+  (`X-mount.idmap=`); give each root a mount of its own
+  ([Running the collector](#running-the-collector)).
+- The search finds `WORDS` once the collector has uploaded a transcript
+  that holds them.
+
 ## The server's configuration file
 
 `taipe-server run --config <file>` starts the server. The file is TOML.
@@ -191,8 +252,10 @@ issued again.
 
 ## Running the server
 
-`packaging/systemd/` holds example units for systemd 257 or later, which
-`scripts/units-check.sh` installs and runs on a disposable machine.
+`packaging/systemd/` holds the units, for systemd 257 or later, that the
+packages install ([Installing the packages](#installing-the-packages));
+`scripts/units-check.sh` installs the packages and runs the units on a
+disposable machine.
 `taipe-server.service` runs the server as a dynamic user, its main process
 the starter, with the sockets of `taipe-ingest.socket`,
 `taipe-query.socket`, `taipe-admin.socket`, `taipe-backup.socket` and
@@ -548,7 +611,7 @@ per process, named as the process is: `ingest-front`, `ingest-worker`,
 
 `scripts/cgroup-check.sh` starts the server and checks its cgroups, limits
 and out-of-memory report on the host's kernel. Run as root under systemd,
-it starts the server as the example unit does. Otherwise it needs the
+it starts the server as `taipe-server.service` does. Otherwise it needs the
 parent of its own cgroup delegated to its user: it starts the server in a
 new cgroup there, marked delegated, with the cpu, memory and pids
 controllers the parent has, and the starter keeps the caller's
@@ -1134,8 +1197,8 @@ user's) into an otherwise empty tree (`TemporaryFileSystem=`), its
 credential from `LoadCredential=`, and `IPAddressDeny=any` with
 `IPAddressAllow=` the server's address.
 
-`packaging/systemd/` holds such a unit, `taipe-collector.service`, with what
-it needs:
+`packaging/systemd/` holds such a unit, `taipe-collector.service`, which
+the `taipe-collector` package installs, with what it needs:
 
 - `sysusers.d/taipe-collector.conf`: the collector's user, with a fixed
   uid, since an idmapped mount names uids, not users, and is made before
@@ -1151,8 +1214,10 @@ it needs:
   no other user reaches the mount.
 - `collector.toml`: the configuration it reads.
 
-Replace the example's uids, home directory and server address with the
-host's own, one mount for each root.
+The steps of [Installing the packages](#installing-the-packages) put the
+host's uids and server address in place of the example's. Another home
+directory goes in the mount's `What=`, and each root takes a mount of its
+own.
 
 What the collector reads and sends is in
 [spec/collector.md](spec/collector.md).

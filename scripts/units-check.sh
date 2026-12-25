@@ -1,24 +1,25 @@
 #!/usr/bin/env bash
-# Installs the example units of packaging/systemd with the given executables,
-# runs a server, a collector reading an agent's transcripts and a query CLI
-# against them, checks the sandbox the units ask for is in force, and takes a
-# backup, an archiving, an unarchiving and a restore through the units. It adds
-# users, units and files to this machine, so run it as root on a disposable one.
+# Installs the Debian packages of the server, the collector and the query CLI
+# by the install steps of docs/operations.md, runs a server, a collector reading
+# an agent's transcripts and a query CLI under the packages' units, checks the
+# sandbox the units ask for is in force, and takes a backup, an archiving, an
+# unarchiving and a restore through the units. It adds users, packages and
+# files to this machine, so run it as root on a disposable one.
 set -euo pipefail
 
 usage() {
-	echo "usage: ${0##*/} TAIPE TAIPE-SERVER TAIPE-COLLECTOR" >&2
+	echo "usage: ${0##*/} TAIPE.deb TAIPE-SERVER.deb TAIPE-COLLECTOR.deb" >&2
 	exit 2
 }
 
-[[ $# -eq 3 && -x $1 && -x $2 && -x $3 ]] || usage
+[[ $# -eq 3 && -f $1 && -f $2 && -f $3 ]] || usage
 [[ $EUID -eq 0 && -d /run/systemd/system ]] || {
 	echo "${0##*/}: run as root under systemd" >&2
 	exit 2
 }
 
-units=$(cd "$(dirname "${BASH_SOURCE[0]}")/../packaging/systemd" && pwd)
-server_units=(taipe-ingest.socket taipe-query.socket taipe-admin.socket taipe-backup.socket taipe-metrics.socket taipe-server.service)
+server_sockets=(taipe-ingest.socket taipe-query.socket taipe-admin.socket taipe-backup.socket taipe-metrics.socket)
+server_units=("${server_sockets[@]}" taipe-server.service)
 restore_units=(taipe-restore-admin.socket taipe-restore-backup.socket taipe-server-restore.service)
 collector_units=(srv-taipe-roots-claude.mount taipe-collector.service)
 address=127.0.0.1
@@ -55,55 +56,31 @@ journal() {
 
 trap 'if (($? || failed)); then journal; fi' EXIT
 
-install -m 0755 "$1" /usr/bin/taipe
-install -m 0755 "$2" /usr/bin/taipe-server
-install -m 0755 "$3" /usr/bin/taipe-collector
-
 useradd --create-home agent
 useradd --create-home reader
 agent_uid=$(id -u agent)
-agent_gid=$(id -g agent)
-collector_id=990
-while getent passwd "$collector_id" >/dev/null || getent group "$collector_id" >/dev/null; do
-	collector_id=$((collector_id - 1))
-done
 
-install -d -m 0755 /etc/taipe /etc/sysusers.d /etc/tmpfiles.d
-sed "s/ 990 / $collector_id /" "$units/sysusers.d/taipe-collector.conf" >/etc/sysusers.d/taipe-collector.conf
-install -m 0644 "$units/tmpfiles.d/taipe-collector.conf" /etc/tmpfiles.d/taipe-collector.conf
-systemd-sysusers /etc/sysusers.d/taipe-collector.conf
-systemd-tmpfiles --create /etc/tmpfiles.d/taipe-collector.conf
+dpkg -i "$@"
 
-head -c32 /dev/urandom >/etc/taipe/server.key
-chmod 0600 /etc/taipe/server.key
-install -m 0644 "$units/server.toml" /etc/taipe/server.toml
-install -D -m 0644 "$units/../../crates/taipe-redact/rules.toml" /usr/share/taipe/rules.toml
-sed "s/192\.0\.2\.10/$address/" "$units/collector.toml" >/etc/taipe/collector.toml
-for unit in "${server_units[@]}" "${restore_units[@]}"; do
-	install -m 0644 "$units/$unit" "/etc/systemd/system/$unit"
-done
-sed "s/u:1000:990:1 g:1000:990:1/u:$agent_uid:$collector_id:1 g:$agent_gid:$collector_id:1/" \
-	"$units/srv-taipe-roots-claude.mount" >/etc/systemd/system/srv-taipe-roots-claude.mount
-sed "s/192\.0\.2\.10/$address/" "$units/taipe-collector.service" >/etc/systemd/system/taipe-collector.service
-systemctl daemon-reload
-
-verifies() {
-	local out
-	out=$(systemd-analyze verify --man=no "/etc/systemd/system/$1" 2>&1 | grep taipe || true)
-	[[ -z $out ]] || {
-		printf '%s\n' "$out"
-		return 1
-	}
+collector_uid=$(id -u taipe-collector)
+collector_gid=$(id -g taipe-collector)
+key_made() {
+	[[ $(stat -c '%s %a %U' /etc/taipe/server.key) == "32 600 root" ]]
 }
-for unit in "${server_units[@]}" "${restore_units[@]}" "${collector_units[@]}"; do
-	check "$unit verifies without a warning" verifies "$unit"
-done
-exposed_at_most() {
-	systemd-analyze security --offline=yes --threshold="$2" --no-pager "/etc/systemd/system/$1" | grep -v '^✓' || true
-	systemd-analyze security --offline=yes --threshold="$2" --no-pager "/etc/systemd/system/$1" >/dev/null
+each_unit() {
+	local test=$1 unit
+	shift
+	for unit in "$@"; do
+		systemctl --quiet "$test" "$unit" || {
+			echo "$unit is $(systemctl "$test" "$unit")"
+			return 1
+		}
+	done
 }
-check "taipe-server.service exposure at most 0.4" exposed_at_most taipe-server.service 4
-check "taipe-collector.service exposure at most 1.0" exposed_at_most taipe-collector.service 10
+check "installing taipe-server made the server's key, root's alone" key_made
+check "installing taipe-server enabled the server's sockets and unit" each_unit is-enabled "${server_units[@]}"
+check "installing taipe-server started the server's sockets" each_unit is-active "${server_sockets[@]}"
+check "installing taipe-collector enabled nothing" test "$(systemctl is-enabled taipe-collector.service)" = disabled
 
 if systemctl start "${server_units[@]}"; then
 	ok "systemd counts the server started once every process served"
@@ -113,29 +90,58 @@ else
 fi
 check "the server's status says every process serves" \
 	test "$(systemctl show --property=StatusText --value taipe-server.service)" = "every process serves"
-admin=(taipe-server admin --socket /run/taipe/admin.sock)
+admin=(taipe-server admin)
 topic_created() {
-	topic=$("${admin[@]}" topic create agents 2>/dev/null | jq -r .id)
+	topic=$(taipe-server admin topic create agents 2>/dev/null | jq -r .id)
 }
 check "the server answers on its admin socket" eventually topic_created
-"${admin[@]}" identity issue collector --write agents >/etc/taipe/collector.credential
+taipe-server admin identity issue collector --write agents >/etc/taipe/collector.credential
 chmod 0600 /etc/taipe/collector.credential
-query=~reader/.config/taipe
-install -d -m 0700 -o reader -g reader ~reader/.config "$query"
-"${admin[@]}" identity issue reader --allow agents=read,search |
-	install -m 0600 -o reader -g reader /dev/stdin "$query/reader.credential"
-printf 'server = "%s:4434"\ncredential = "reader.credential"\n' "$address" |
-	install -m 0600 -o reader -g reader /dev/stdin "$query/query.toml"
+sed -i "s/192\.0\.2\.10/$address/" /etc/taipe/collector.toml
+printf '[Service]\nIPAddressAllow=\nIPAddressAllow=%s\n' "$address" |
+	systemctl edit --stdin --drop-in=address.conf taipe-collector.service
+sed "s/u:1000:990:1 g:1000:990:1/u:$(id -u agent):$(id -u taipe-collector):1 g:$(id -g agent):$(id -g taipe-collector):1/" \
+	/usr/share/doc/taipe-collector/examples/srv-taipe-roots-claude.mount >/etc/systemd/system/srv-taipe-roots-claude.mount
+systemctl daemon-reload
+
+unit_file() {
+	systemctl show --property=FragmentPath --value "$1"
+}
+verifies() {
+	local out
+	out=$(systemd-analyze verify --man=no "$(unit_file "$1")" 2>&1 | grep taipe || true)
+	[[ -z $out ]] || {
+		printf '%s\n' "$out"
+		return 1
+	}
+}
+for unit in "${server_units[@]}" "${restore_units[@]}" "${collector_units[@]}"; do
+	check "$unit verifies without a warning" verifies "$unit"
+done
+exposed_at_most() {
+	systemd-analyze security --offline=yes --threshold="$2" --no-pager "$(unit_file "$1")" | grep -v '^✓' || true
+	systemd-analyze security --offline=yes --threshold="$2" --no-pager "$(unit_file "$1")" >/dev/null
+}
+check "taipe-server.service exposure at most 0.4" exposed_at_most taipe-server.service 4
+check "taipe-collector.service exposure at most 1.0" exposed_at_most taipe-collector.service 10
+check "the collector's unit allows the server's address alone" \
+	test "$(systemctl show --property=IPAddressAllow --value taipe-collector.service)" = "$address/32"
 
 marker=m$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')
 install -d -m 0700 -o agent -g agent ~agent/.claude ~agent/.claude/projects ~agent/.claude/projects/proj
 printf '{"type":"user","sessionId":"s1","uuid":"u1","timestamp":"2026-12-19T10:00:00.000Z","message":{"role":"user","content":"find %s please"}}\n' "$marker" |
 	install -m 0600 -o agent -g agent /dev/stdin ~agent/.claude/projects/proj/s1.jsonl
 
-systemctl start taipe-collector.service
+systemctl enable --now taipe-collector.service
+
+install -d -m 0700 -o reader -g reader ~reader/.config ~reader/.config/taipe
+taipe-server admin identity issue reader --allow agents=read,search |
+	install -m 0600 -o reader -g reader /dev/stdin ~reader/.config/taipe/reader.credential
+printf 'server = "%s:4434"\ncredential = "reader.credential"\n' "$address" |
+	install -m 0600 -o reader -g reader /dev/stdin ~reader/.config/taipe/query.toml
 
 search() {
-	runuser -u reader -- taipe --config "$query/query.toml" --topic "$topic" search "$@"
+	runuser -u reader -- taipe --config ~reader/.config/taipe/query.toml --topic "$topic" search "$@"
 }
 finds() {
 	grep -q "$1" < <(search "$1" 2>/dev/null)
@@ -179,7 +185,7 @@ in_ns() {
 	nsenter --target "$pid" --mount "$@"
 }
 as_collector() {
-	in_ns "$collector" setpriv --reuid="$collector_id" --regid="$collector_id" --clear-groups "$@"
+	in_ns "$collector" setpriv --reuid="$collector_uid" --regid="$collector_gid" --clear-groups "$@"
 }
 cannot_write() {
 	! as_collector touch /srv/taipe/roots/claude/proj/written 2>/dev/null
@@ -194,7 +200,7 @@ check "the collector sees no home directory" test -z "$(in_ns "$collector" ls -A
 check "the collector sees only its root under /srv" test "$(in_ns "$collector" find /srv -mindepth 1 -maxdepth 3 | sort | tr '\n' ' ')" = "/srv/taipe /srv/taipe/roots /srv/taipe/roots/claude "
 check "the collector reads the agent's transcript as its own" test "$(as_collector cat /srv/taipe/roots/claude/proj/s1.jsonl)" != ""
 check "the collector cannot write into its root" cannot_write
-check "the transcript shows as the collector's in the mount" test "$(stat -c %u /srv/taipe/roots/claude/proj/s1.jsonl)" = "$collector_id"
+check "the transcript shows as the collector's in the mount" test "$(stat -c %u /srv/taipe/roots/claude/proj/s1.jsonl)" = "$collector_uid"
 check "another user cannot reach the mount" reader_cannot_reach
 check "the agent's own file is still the agent's" test "$(stat -c %u ~agent/.claude/projects/proj/s1.jsonl)" = "$agent_uid"
 
