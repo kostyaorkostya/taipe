@@ -1,16 +1,17 @@
 #![no_main]
 
 use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use libfuzzer_sys::fuzz_target;
 use snow::Builder;
 use taipe_core::registry::PublicKey;
+use taipe_core::clock::Instant;
 use taipe_fuzz::Repeating;
+use taipe_roles::key_holder::{Handshake, Handshaken, Server};
 use taipe_wire::Random;
-use taipe_wire::auth::{ConnectionKeys, RequestKey, ResponseKey};
-use taipe_wire::noise::{
-    ClientHandshake, HelloReader, KEY_LEN, Limits, ServerKey, ServerKeys, StartNonce,
-};
+use taipe_wire::auth::{ConnectionKeyRoot, TicketKey};
+use taipe_wire::noise::{ClientHandshake, HelloReader, KEY_LEN, Limits, ServerKey, ServerKeys};
 use taipe_wire::{ingest, query};
 use zeroize::Zeroizing;
 
@@ -18,9 +19,8 @@ const INGEST: ingest::Limits = ingest::Limits {
     line_ceiling: 1 << 20,
     max_in_flight: 8,
 };
-/// The lifetime every answered hello's reply carries, in nanoseconds.
-const LIFETIME: u64 = 1_800_000_000_000;
-const START_NONCE: StartNonce = StartNonce([1; StartNonce::LEN]);
+/// The length of a hello's Noise message.
+const NOISE_HELLO: usize = 1306;
 
 struct Keys {
     private: [u8; KEY_LEN],
@@ -37,18 +37,28 @@ fn keys() -> Keys {
     }
 }
 
-static CONNECTION_KEYS: LazyLock<ConnectionKeys> = LazyLock::new(|| ConnectionKeys {
-    request: RequestKey::new(Zeroizing::new([3; RequestKey::LEN])),
-    response: ResponseKey::new(Zeroizing::new([4; ResponseKey::LEN])),
-});
 static SERVER: LazyLock<Keys> = LazyLock::new(keys);
 static PREVIOUS: LazyLock<Keys> = LazyLock::new(keys);
 static CLIENT: LazyLock<Keys> = LazyLock::new(keys);
-static KEYS: LazyLock<ServerKeys> = LazyLock::new(|| {
-    ServerKeys::new(vec![
-        ServerKey::new(Zeroizing::new(SERVER.private)),
-        ServerKey::new(Zeroizing::new(PREVIOUS.private)),
-    ])
+fn ticket_key() -> TicketKey {
+    TicketKey::new(Zeroizing::new([5; TicketKey::LEN]))
+}
+
+/// A key holder of the ingest listener holding the server's key and its
+/// previous one.
+static KEY_HOLDER: LazyLock<Server<ingest::Limits>> = LazyLock::new(|| {
+    Server::new(
+        ServerKeys::new(vec![
+            ServerKey::new(Zeroizing::new(SERVER.private)),
+            ServerKey::new(Zeroizing::new(PREVIOUS.private)),
+        ]),
+        ticket_key(),
+        ConnectionKeyRoot::new(Zeroizing::new([6; ConnectionKeyRoot::LEN])),
+        INGEST,
+        Duration::from_secs(1800),
+        random(),
+    )
+    .unwrap()
 });
 /// A genuine hello to each of the server's keys, as the front passes it on,
 /// built once: making one draws ML-KEM and Elligator2 keys, which would
@@ -64,10 +74,9 @@ static HELLOS: LazyLock<[Vec<u8>; 2]> = LazyLock::new(|| {
         )
         .unwrap()
         .1;
-        HelloReader::new(&[server.public])
-            .push(&hello)
-            .unwrap()
-            .hello
+        let mut reader = HelloReader::default();
+        reader.push(&hello);
+        reader.held().to_vec()
     })
 });
 
@@ -103,8 +112,8 @@ fn candidates(byte: u8) -> Vec<u32> {
 
 // The first byte picks the mode in bits 0–1 and the candidates above them.
 // The modes are a key holder asked to answer raw bytes, a genuine hello to
-// either key mutated, and a client of either service reading raw bytes as
-// message 2.
+// either key mutated, padding and all, and a client of either service
+// reading raw bytes as message 2.
 fuzz_target!(|data: &[u8]| {
     let Some((&control, rest)) = data.split_first() else {
         return;
@@ -118,23 +127,27 @@ fuzz_target!(|data: &[u8]| {
     }
 });
 
+/// Asks the key holder to answer `hello` under `candidates`.
+fn handshake(hello: Vec<u8>, candidates: &[u32]) -> Option<Handshaken> {
+    let request = Handshake {
+        hello,
+        candidates: candidates.to_vec(),
+    };
+    KEY_HOLDER.handshake(&request, Instant::from_nanos(0))
+}
+
 fn raw_hello(bytes: &[u8], candidates: &[u32]) {
-    let answered = KEYS
-        .answer(
-            bytes,
-            candidates,
-            &INGEST,
-            &CONNECTION_KEYS,
-            LIFETIME,
-            START_NONCE,
-            &random(),
-        )
-        .unwrap();
-    assert!(answered.is_none(), "only a genuine hello is answered");
+    assert!(
+        handshake(bytes.to_vec(), candidates).is_none(),
+        "only a genuine hello is answered"
+    );
 }
 
 /// Reads `input` as a byte whose low bit picks the hello, then the
-/// mutations of the hello.
+/// mutations of the hello. A hello whose Noise message is the genuine one
+/// is answered with its key and length while it is shorter than the
+/// genuine one, and with a ticket naming its client and key once it is as
+/// long, whatever its padding holds.
 fn mutated_hello(input: &[u8], candidates: &[u32]) {
     let Some((&which, ops)) = input.split_first() else {
         return;
@@ -143,26 +156,31 @@ fn mutated_hello(input: &[u8], candidates: &[u32]) {
     let genuine = &HELLOS[which];
     let mut hello = genuine.clone();
     mutate(&mut hello, ops);
-    let Some(answered) = KEYS
-        .answer(
-            &hello,
-            candidates,
-            &INGEST,
-            &CONNECTION_KEYS,
-            LIFETIME,
-            START_NONCE,
-            &random(),
-        )
-        .unwrap()
-    else {
+    let len = hello.len();
+    let noise_message = hello.get(..NOISE_HELLO).map(<[u8]>::to_vec);
+    let Some(handshaken) = handshake(hello, candidates) else {
         return;
     };
-    assert_eq!(hello, *genuine, "only the genuine hello is answered");
+    assert_eq!(
+        noise_message.as_deref(),
+        Some(&genuine[..NOISE_HELLO]),
+        "only the genuine hello is opened"
+    );
     let index = u32::try_from(which).unwrap();
     assert!(candidates.contains(&index), "only under a candidate key");
-    let pinned = [&SERVER.public, &PREVIOUS.public][which];
-    assert_eq!(answered.hello.server, *pinned);
-    assert_eq!(answered.hello.key, PublicKey(CLIENT.public));
+    match handshaken {
+        Handshaken::Longer { key, len: whole } => {
+            assert_eq!((key, whole), (index, genuine.len()));
+            assert!(len < whole, "a hello passed whole is answered");
+        }
+        Handshaken::Answered { ticket, .. } => {
+            assert_eq!(len, genuine.len(), "a hello is answered at its length");
+            let sealed = ticket.open(&ticket_key()).unwrap();
+            let pinned = [&SERVER.public, &PREVIOUS.public][which];
+            assert_eq!(sealed.server, *pinned);
+            assert_eq!(sealed.key, PublicKey(CLIENT.public));
+        }
+    }
 }
 
 fn raw_reply<L: Limits>(bytes: &[u8]) {

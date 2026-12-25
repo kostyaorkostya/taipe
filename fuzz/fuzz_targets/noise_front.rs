@@ -2,12 +2,15 @@
 
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use libfuzzer_sys::fuzz_target;
 use snow::Builder;
 use taipe_fuzz::Repeating;
 use taipe_wire::Random;
-use taipe_wire::auth::{ConnectionKeys, RequestKey, ResponseKey};
+use taipe_core::clock::Instant;
+use taipe_roles::key_holder::{Handshake, Handshaken, Server};
+use taipe_wire::auth::{ConnectionKeyRoot, ConnectionKeys, RequestKey, ResponseKey, TicketKey};
 use taipe_wire::ingest;
 use taipe_wire::noise::{
     ClientHandshake, Established, HelloReader, KEY_LEN, ServerKey, ServerKeys, StartNonce,
@@ -19,9 +22,10 @@ const LIMITS: ingest::Limits = ingest::Limits {
     line_ceiling: 1 << 20,
     max_in_flight: 8,
 };
-/// The longest hello as snow reads it: the point, then the longest rest of
-/// message 1.
-const LONGEST_HELLO: usize = KEY_LEN + 2295;
+/// The length of a hello's Noise message.
+const NOISE_HELLO: usize = 1306;
+/// The longest hello: its Noise message and the most padding.
+const LONGEST_HELLO: usize = NOISE_HELLO + 1023;
 
 struct Keys {
     private: [u8; KEY_LEN],
@@ -41,7 +45,22 @@ fn keys() -> Keys {
 static SERVER: LazyLock<Keys> = LazyLock::new(keys);
 static PREVIOUS: LazyLock<Keys> = LazyLock::new(keys);
 static CLIENT: LazyLock<Keys> = LazyLock::new(keys);
-static PUBLICS: LazyLock<[[u8; KEY_LEN]; 2]> = LazyLock::new(|| [SERVER.public, PREVIOUS.public]);
+/// A key holder of the ingest listener holding the server's key and its
+/// previous one.
+static KEY_HOLDER: LazyLock<Server<ingest::Limits>> = LazyLock::new(|| {
+    Server::new(
+        ServerKeys::new(vec![
+            ServerKey::new(Zeroizing::new(SERVER.private)),
+            ServerKey::new(Zeroizing::new(PREVIOUS.private)),
+        ]),
+        TicketKey::new(Zeroizing::new([5; TicketKey::LEN])),
+        ConnectionKeyRoot::new(Zeroizing::new([6; ConnectionKeyRoot::LEN])),
+        LIMITS,
+        Duration::from_secs(1800),
+        Arc::new(Repeating::default()),
+    )
+    .unwrap()
+});
 /// A genuine hello to each of the server's keys, built once: making one
 /// draws ML-KEM and Elligator2 keys, which would dominate every run.
 static HELLOS: LazyLock<[Vec<u8>; 2]> = LazyLock::new(|| {
@@ -91,37 +110,75 @@ fuzz_target!(|data: &[u8]| {
     }
 });
 
-/// Checks what the reader passes on of `bytes`: each hello is as long as a
-/// hello can be at most, and names keys the reader holds, each once.
+/// Checks what the reader holds of `bytes`: everything so far, the
+/// representative decoded once a hello's Noise message has arrived, until
+/// it is more than the longest hello.
 fn raw_hello(bytes: &[u8], piece: usize) {
-    let mut reader = HelloReader::new(&*PUBLICS);
+    let mut reader = HelloReader::default();
     let mut read = 0;
     for chunk in bytes.chunks(piece) {
         read += chunk.len();
-        if let Some(reached) = reader.push(chunk) {
-            assert_eq!(reached.hello.len() + 2, read, "a hello is the bytes so far");
-            assert!(reached.hello.len() <= LONGEST_HELLO);
-            assert!(matches!(reached.candidates[..], [0] | [1] | [0, 1]));
+        reader.push(chunk);
+        assert_eq!(reader.is_discarding(), read > LONGEST_HELLO);
+        assert_eq!(
+            reader.is_reached(),
+            (NOISE_HELLO..=LONGEST_HELLO).contains(&read)
+        );
+        if reader.is_reached() {
+            assert_eq!(reader.held()[KEY_LEN..], bytes[KEY_LEN..read]);
+        } else if !reader.is_discarding() {
+            assert_eq!(reader.held(), &bytes[..read]);
         }
     }
 }
 
-/// Reads `input` as a byte whose low bit picks the hello, and checks that
-/// the reader passes it on with its key's index once all of it arrived,
-/// however it is cut.
+/// Reads `input` as a byte whose low bit picks the hello, and plays a front
+/// with its key holder: the first call, under both keys, once the Noise
+/// message has arrived, with the bytes so far, and if the key holder finds
+/// the hello longer, a second, under the key it names, once the hello is
+/// whole. Checks that the hello is answered however it is cut.
 fn genuine_hello(input: &[u8], piece: usize) {
     let Some(&which) = input.first() else {
         return;
     };
     let which = usize::from(which & 1);
     let hello = &HELLOS[which];
-    let mut reader = HelloReader::new(&*PUBLICS);
-    let mut last = None;
-    for chunk in hello.chunks(piece) {
-        last = reader.push(chunk);
+    let mut reader = HelloReader::default();
+    let mut chunks = hello.chunks(piece);
+    while !reader.is_reached() {
+        reader.push(chunks.next().expect("a whole hello holds its Noise message"));
     }
-    let reached = last.expect("a whole hello is passed on");
-    assert!(reached.candidates.contains(&u32::try_from(which).unwrap()));
+    let candidates = match call(&reader, vec![0, 1]) {
+        Handshaken::Answered { .. } => {
+            assert_eq!(reader.held().len(), hello.len());
+            return;
+        }
+        Handshaken::Longer { key, len } => {
+            assert_eq!((key, len), (u32::try_from(which).unwrap(), hello.len()));
+            reader.told(len);
+            vec![key]
+        }
+    };
+    for chunk in chunks {
+        assert!(!reader.is_whole());
+        reader.push(chunk);
+    }
+    assert!(reader.is_whole());
+    assert!(matches!(
+        call(&reader, candidates),
+        Handshaken::Answered { .. }
+    ));
+}
+
+/// Asks the key holder to answer what `reader` holds under `candidates`.
+fn call(reader: &HelloReader, candidates: Vec<u32>) -> Handshaken {
+    let request = Handshake {
+        hello: reader.held().to_vec(),
+        candidates,
+    };
+    KEY_HOLDER
+        .handshake(&request, Instant::from_nanos(0))
+        .expect("a genuine hello opens")
 }
 
 /// Reads `input` as a byte giving how many of the rest are data, the data,
@@ -158,11 +215,12 @@ fn session() -> (Transport, Transport) {
         Arc::clone(&random),
     )
     .unwrap();
-    let reached = HelloReader::new(&[SERVER.public]).push(&hello).unwrap();
+    let mut reader = HelloReader::default();
+    reader.push(&hello);
     let answered = ServerKeys::from(ServerKey::new(Zeroizing::new(SERVER.private)))
-        .answer(
-            &reached.hello,
-            &reached.candidates,
+        .open::<ingest::Limits>(reader.held(), &[0], &random)
+        .unwrap()
+        .reply(
             &LIMITS,
             &ConnectionKeys {
                 request: RequestKey::new(Zeroizing::new([3; RequestKey::LEN])),
@@ -170,9 +228,8 @@ fn session() -> (Transport, Transport) {
             },
             60_000_000_000,
             StartNonce([1; StartNonce::LEN]),
-            &random,
+            &*random,
         )
-        .unwrap()
         .unwrap();
     let (server, reply) = answered.answer.into_parts(Rc::new(random));
     client.push(&reply);
