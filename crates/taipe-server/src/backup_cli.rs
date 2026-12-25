@@ -386,8 +386,8 @@ impl Records {
     }
 }
 
-/// Creates `path` for a file the CLI writes and reads back, refusing one
-/// already there.
+/// Creates `path`, opened read-write, for a file the CLI writes, refusing
+/// one already there.
 fn create(path: &Path) -> Result<File, CliError> {
     OpenOptions::new()
         .read(true)
