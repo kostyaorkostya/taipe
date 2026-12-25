@@ -397,11 +397,14 @@
           stopped(server, server_units)
       with subtest("taipe-server-restore.service exposure at most 0.4"):
           exposed_at_most(server, "taipe-server-restore.service", 4)
+      switch = "/run/current-system/bin/switch-to-configuration"
       restore_pid = server.get_unit_property("taipe-server-restore.service", "MainPID")
+      with subtest("a dry-activate while the restore unit runs goes ahead"):
+          server.succeed(f"{switch} dry-activate")
       with subtest("a switch while the restore unit runs is refused, naming the unit"):
-          refusal = server.fail("/run/current-system/bin/switch-to-configuration test 2>&1")
+          refusal = server.fail(f"{switch} test 2>&1")
           assert "taipe-server-restore.service is running" in refusal, refusal
-      with subtest("the refused switch leaves the restore unit running and the server stopped"):
+      with subtest("the dry-activate and the refused switch leave the restore unit running and the server stopped"):
           server.require_unit_state("taipe-server-restore.service")
           pid = server.get_unit_property("taipe-server-restore.service", "MainPID")
           assert pid == restore_pid != "0", pid
@@ -409,6 +412,10 @@
       with subtest("the third backup restores through the restore unit's sockets"):
           server.succeed(f"{restore_admin} restore {files}/3 >/dev/null")
       server.succeed(f"systemctl stop {' '.join(restore_units)}")
+      with subtest("a switch after the restore unit stops goes ahead and starts the server's sockets and unit"):
+          server.succeed(f"{switch} test")
+          for unit in server_units:
+              server.wait_for_unit(unit)
       with subtest("the server starts again after the restore"):
           server.succeed(f"systemctl start {' '.join(server_units)}")
       with subtest("the server runs as a new process after the restore"):
