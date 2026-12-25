@@ -138,7 +138,10 @@ set `NIXOS_NO_CHECK=1`, which skips every pre-switch check. `boot` and
 
 A switch that changes a root's `owner` or `directory` restarts that
 root's mount and the collector, and exits 4 if a process holds the mount
-busy.
+busy. The mount then keeps the old owner, and a second switch changes
+nothing: once the path is free, run
+`systemctl restart srv-taipe-roots-<name>.mount`, then
+`systemctl start taipe-collector.service`.
 
 ## The server's configuration file
 
