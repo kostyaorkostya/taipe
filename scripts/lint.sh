@@ -20,11 +20,12 @@ check() {
 
 verify_unit() {
 	local out
-	# Where /etc/systemd is unreadable, as in a sandbox, systemd-analyze reports
-	# each directory under it, and the unit's executable is not installed where
-	# the lint runs; neither is about the unit.
+	# systemd-analyze also reports on the units this one pulls in, which on a
+	# host are the host's own, and, where /etc/systemd is unreadable, on each
+	# directory under it; only a line naming the unit is about it. Its
+	# executable is not installed where the lint runs.
 	out=$(systemd-analyze verify --man=no "$1" 2>&1 |
-		grep -v -e ': Permission denied$' -e ' is not executable: No such file or directory$' -e '^$' || true)
+		grep -F -e "${1##*/}" | grep -v -e ' is not executable: No such file or directory$' || true)
 	[[ -z $out ]] || {
 		printf '%s\n' "$out"
 		return 1
