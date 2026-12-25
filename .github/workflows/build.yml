@@ -89,7 +89,7 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
         run: sudo scripts/cgroup-check.sh "dist/taipe-server-$TARGET"
-      - name: Install the packages and run a server, a collector, a query CLI and every operation under their units
+      - name: Install the packages, run a server, a collector and every operation under their units and a query CLI against them
         env:
           ARCH: ${{ matrix.arch }}
         run: sudo scripts/units-check.sh "dist/taipe_$ARCH.deb" "dist/taipe-server_$ARCH.deb" "dist/taipe-collector_$ARCH.deb"

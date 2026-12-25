@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Installs the Debian packages of the server, the collector and the query CLI
-# by the install steps of docs/operations.md, runs a server, a collector reading
-# an agent's transcripts and a query CLI under the packages' units, checks the
-# sandbox the units ask for is in force, and takes a backup, an archiving, an
-# unarchiving and a restore through the units. It adds users, packages and
-# files to this machine, so run it as root on a disposable one.
+# by the install steps of docs/operations.md, runs a server and a collector
+# reading an agent's transcripts under the packages' units and a query CLI
+# against them, checks the sandbox the units ask for is in force, and takes a
+# backup, an archiving, an unarchiving and a restore through the units. It
+# adds users, packages and files to this machine, so run it as root on a
+# disposable one.
 set -euo pipefail
 
 usage() {
@@ -82,28 +83,6 @@ check "installing taipe-server enabled the server's sockets and unit" each_unit 
 check "installing taipe-server started the server's sockets" each_unit is-active "${server_sockets[@]}"
 check "installing taipe-collector enabled nothing" test "$(systemctl is-enabled taipe-collector.service)" = disabled
 
-if systemctl start "${server_units[@]}"; then
-	ok "systemd counts the server started once every process served"
-else
-	fail "systemd counts the server started once every process served"
-	exit 1
-fi
-check "the server's status says every process serves" \
-	test "$(systemctl show --property=StatusText --value taipe-server.service)" = "every process serves"
-admin=(taipe-server admin)
-topic_created() {
-	topic=$(taipe-server admin topic create agents 2>/dev/null | jq -r .id)
-}
-check "the server answers on its admin socket" eventually topic_created
-taipe-server admin identity issue collector --write agents >/etc/taipe/collector.credential
-chmod 0600 /etc/taipe/collector.credential
-sed -i "s/192\.0\.2\.10/$address/" /etc/taipe/collector.toml
-printf '[Service]\nIPAddressAllow=\nIPAddressAllow=%s\n' "$address" |
-	systemctl edit --stdin --drop-in=address.conf taipe-collector.service
-sed "s/u:1000:990:1 g:1000:990:1/u:$(id -u agent):$(id -u taipe-collector):1 g:$(id -g agent):$(id -g taipe-collector):1/" \
-	/usr/share/doc/taipe-collector/examples/srv-taipe-roots-claude.mount >/etc/systemd/system/srv-taipe-roots-claude.mount
-systemctl daemon-reload
-
 unit_file() {
 	systemctl show --property=FragmentPath --value "$1"
 }
@@ -115,14 +94,40 @@ verifies() {
 		return 1
 	}
 }
-for unit in "${server_units[@]}" "${restore_units[@]}" "${collector_units[@]}"; do
-	check "$unit verifies without a warning" verifies "$unit"
-done
 exposed_at_most() {
 	systemd-analyze security --offline=yes --threshold="$2" --no-pager "$(unit_file "$1")" | grep -v '^✓' || true
 	systemd-analyze security --offline=yes --threshold="$2" --no-pager "$(unit_file "$1")" >/dev/null
 }
+for unit in "${server_units[@]}" "${restore_units[@]}"; do
+	check "$unit verifies without a warning" verifies "$unit"
+done
 check "taipe-server.service exposure at most 0.4" exposed_at_most taipe-server.service 4
+
+topic=$(taipe-server admin topic create agents | jq -r .id)
+topic_made() {
+	[[ $topic =~ ^[0-9a-f]+$ ]]
+}
+check "the server answers on its admin socket, which started it" topic_made
+if systemctl start "${server_units[@]}"; then
+	ok "systemd counts the server started once every process served"
+else
+	fail "systemd counts the server started once every process served"
+	exit 1
+fi
+check "the server's status says every process serves" \
+	test "$(systemctl show --property=StatusText --value taipe-server.service)" = "every process serves"
+taipe-server admin identity issue collector --write agents |
+	install -m 0600 /dev/stdin /etc/taipe/collector.credential
+sed -i "s/192\.0\.2\.10/$address/" /etc/taipe/collector.toml
+printf '[Service]\nIPAddressAllow=\nIPAddressAllow=%s\n' "$address" |
+	systemctl edit --stdin --drop-in=address.conf taipe-collector.service
+sed "s/u:1000:990:1 g:1000:990:1/u:$(id -u agent):$(id -u taipe-collector):1 g:$(id -g agent):$(id -g taipe-collector):1/" \
+	/usr/share/doc/taipe-collector/examples/srv-taipe-roots-claude.mount >/etc/systemd/system/srv-taipe-roots-claude.mount
+systemctl daemon-reload
+
+for unit in "${collector_units[@]}"; do
+	check "$unit verifies without a warning" verifies "$unit"
+done
 check "taipe-collector.service exposure at most 1.0" exposed_at_most taipe-collector.service 10
 check "the collector's unit allows the server's address alone" \
 	test "$(systemctl show --property=IPAddressAllow --value taipe-collector.service)" = "$address/32"
@@ -207,7 +212,7 @@ check "the agent's own file is still the agent's" test "$(stat -c %u ~agent/.cla
 files=$(mktemp -d)
 archive_file=$files/agents.archive
 backs_up() {
-	"${admin[@]}" backup "$files/$1" >/dev/null
+	taipe-server admin backup "$files/$1" >/dev/null
 }
 prints() {
 	local records
@@ -219,10 +224,10 @@ check "two backups of storage that has not changed are the same bytes" cmp "$fil
 check "print reads the first backup without --salvage" prints "$files/1"
 
 archives() {
-	"${admin[@]}" topic archive --yes agents "$archive_file" >/dev/null
+	taipe-server admin topic archive --yes agents "$archive_file" >/dev/null
 }
 lists_archived() {
-	"${admin[@]}" topic list | jq -e --arg id "$topic" 'any(.[]; .id == $id and .state == "archived")' >/dev/null
+	taipe-server admin topic list | jq -e --arg id "$topic" 'any(.[]; .id == $id and .state == "archived")' >/dev/null
 }
 search_denied() {
 	local refusal
@@ -254,7 +259,7 @@ sleep 1
 check "the collector's unit stays down" collector_gave_up 3
 
 unarchives() {
-	"${admin[@]}" topic unarchive agents "$archive_file" >/dev/null
+	taipe-server admin topic unarchive agents "$archive_file" >/dev/null
 }
 finds_none() {
 	local hits

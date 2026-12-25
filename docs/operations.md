@@ -65,8 +65,8 @@ user `agent`, whose Claude Code writes under
 address=127.0.0.1
 dpkg -i taipe_amd64.deb taipe-server_amd64.deb taipe-collector_amd64.deb
 topic=$(taipe-server admin topic create agents | jq -r .id)
-taipe-server admin identity issue collector --write agents >/etc/taipe/collector.credential
-chmod 0600 /etc/taipe/collector.credential
+taipe-server admin identity issue collector --write agents |
+	install -m 0600 /dev/stdin /etc/taipe/collector.credential
 sed -i "s/192\.0\.2\.10/$address/" /etc/taipe/collector.toml
 printf '[Service]\nIPAddressAllow=\nIPAddressAllow=%s\n' "$address" |
 	systemctl edit --stdin --drop-in=address.conf taipe-collector.service
