@@ -83,12 +83,12 @@ pub(crate) fn backup(
     })?;
     let topics = admin.all_topics()?;
     let mut backup = BackupConnection::open(backup_socket)?;
-    let (file, path) = match output {
-        Output::File(path) => (Some(create(path)?), Some(path.clone())),
-        Output::Stdout => (None, None),
+    let file = match output {
+        Output::File(path) => Some((create(path)?, path)),
+        Output::Stdout => None,
     };
     let mut sink: Box<dyn Write + '_> = match &file {
-        Some(file) => Box::new(file),
+        Some((file, _)) => Box::new(file),
         None => Box::new(io::stdout().lock()),
     };
     let mut writer = Written::new(Kind::Backup, &mut *sink)?;
@@ -114,12 +114,12 @@ pub(crate) fn backup(
     drop(writer);
     sink.flush()?;
     drop(sink);
-    if let (Some(file), Some(path)) = (&file, &path) {
+    if let Some((file, path)) = &file {
         sync(file, path)?;
     }
     backup.finish();
-    match path {
-        Some(path) => admin.print(&json!({
+    match file {
+        Some((_, path)) => admin.print(&json!({
             "backup": path.display().to_string(),
             "sections": sections,
         })),
