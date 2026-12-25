@@ -79,8 +79,6 @@ files taipe-collector 0644 /usr/share/doc/taipe-collector/examples "$units/srv-t
 package taipe
 files taipe 0755 /usr/bin "$bindir/taipe"
 
-# xz's multi-threaded output differs from its single-threaded output (xz(1),
-# --block-size), and dpkg-deb takes its thread count from the machine's cores.
 for name in taipe-server taipe-collector taipe; do
 	dpkg-deb --root-owner-group -Zxz -z6 --threads-max=1 --build "$stage/$name" "$outdir/${name}_$arch.deb"
 done
