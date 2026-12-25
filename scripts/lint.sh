@@ -40,7 +40,9 @@ while IFS= read -r -d '' file; do
 done < <(find scripts packaging -type f -print0 | sort -z)
 
 check "shellcheck -S warning on ${#shells[@]} scripts" shellcheck -S warning "${shells[@]}"
-check "shfmt -d on ${#shells[@]} scripts" shfmt -d "${shells[@]}"
+# A printer flag turns off .editorconfig, whose [*] section would indent a
+# script without the .sh suffix with spaces.
+check "shfmt -d -i 0 on ${#shells[@]} scripts" shfmt -d -i 0 "${shells[@]}"
 # actionlint 1.7.12 does not know the runner labels of 2026.
 check actionlint actionlint -ignore 'label "ubuntu-26\.04(-arm)?" is unknown'
 
