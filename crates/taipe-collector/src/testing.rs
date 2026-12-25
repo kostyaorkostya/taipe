@@ -5,8 +5,11 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
+use std::process;
 use std::rc::Rc;
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::Duration;
 
 use taipe_core::log;
@@ -217,6 +220,41 @@ impl Visit for Message {
     }
 }
 
+/// Aborts the test binary, naming the test that made it, if it is still
+/// held past [`Deadline::AFTER`].
+///
+/// A watchdog thread does it, outside the test's executor, so that it ends
+/// a test spinning in a poll that never returns, where no timeout future
+/// can fire.
+pub struct Deadline {
+    _held: Sender<()>,
+}
+
+impl Deadline {
+    /// How long a test may hold a deadline: a bound on a hang of broken
+    /// code, never a measure of working code, so far past the slowest
+    /// passing test on a loaded runner.
+    const AFTER: Duration = Duration::from_mins(5);
+
+    pub fn start() -> Self {
+        Self::within(Self::AFTER)
+    }
+
+    fn within(limit: Duration) -> Self {
+        let test = thread::current().name().unwrap_or("a test").to_owned();
+        let (held, watching) = mpsc::channel();
+        thread::spawn(move || {
+            if watching.recv_timeout(limit) == Err(RecvTimeoutError::Timeout) {
+                // Not `eprintln!`: the test harness captures what it prints
+                // on a test's threads and would lose it in the abort.
+                let _ = writeln!(io::stderr(), "{test} ran past its deadline of {limit:?}");
+                process::abort();
+            }
+        });
+        Self { _held: held }
+    }
+}
+
 /// Numbers drawn from a seed, the same for the same seed on every run:
 /// `SplitMix64` (Steele, Lea and Flood, "Fast splittable pseudorandom number
 /// generators", OOPSLA 2014).
@@ -248,7 +286,56 @@ impl Draws {
 
 #[cfg(test)]
 mod tests {
+    use std::env;
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::process::{Command, Stdio};
+
+    use rustix::process::Signal;
+
     use super::*;
+
+    const SPIN: &str = "TAIPE_TEST_SPIN";
+
+    /// Spins without yielding past a short deadline when `SPIN` is set. Run
+    /// in a process of its own by
+    /// [`a_test_held_past_its_deadline_aborts_naming_itself`], since the
+    /// deadline aborts the whole process.
+    #[test]
+    #[ignore = "run as a child process by the deadline's test"]
+    fn spinning_past_a_deadline() {
+        if env::var_os(SPIN).is_none() {
+            return;
+        }
+        let _deadline = Deadline::within(Duration::from_millis(100));
+        loop {
+            std::hint::spin_loop();
+        }
+    }
+
+    #[test]
+    fn a_test_held_past_its_deadline_aborts_naming_itself() {
+        let spun = Command::new(env::current_exe().unwrap())
+            .args(["--exact", "testing::tests::spinning_past_a_deadline"])
+            .args(["--ignored", "--quiet"])
+            .env(SPIN, "1")
+            .stdout(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(spun.status.signal(), Some(Signal::ABORT.as_raw()));
+        let stderr = String::from_utf8(spun.stderr).unwrap();
+        assert!(
+            stderr.contains(
+                "testing::tests::spinning_past_a_deadline ran past its deadline of 100ms"
+            ),
+            "{stderr}"
+        );
+    }
+
+    #[test]
+    fn a_deadline_dropped_in_time_ends_nothing() {
+        drop(Deadline::within(Duration::from_millis(10)));
+        thread::sleep(Duration::from_millis(100));
+    }
 
     #[test]
     fn draws_from_seed_zero_are_splitmix64s() {

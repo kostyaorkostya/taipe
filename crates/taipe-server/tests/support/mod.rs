@@ -7,7 +7,8 @@ use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::process::{self, Child, Command, ExitStatus, Output, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -20,6 +21,7 @@ use compio::net::TcpStream;
 use curve25519_dalek::MontgomeryPoint;
 use hex::FromHex;
 use rustix::io::{FdFlags, fcntl_setfd};
+use rustix::process::{Pid, Signal, kill_process};
 use taipe_backup::{Event as FileEvent, Kind, Reader, Writer};
 use taipe_core::index::Timestamp;
 use taipe_core::log::{self, Appended, Harness};
@@ -42,6 +44,44 @@ pub const HANDSHAKE_WAIT: Duration = Duration::from_secs(1);
 pub struct Server {
     pub starter: Child,
     pub lines: Arc<Mutex<Vec<serde_json::Value>>>,
+    _deadline: Deadline,
+}
+
+/// Kills a starter and aborts the test binary, naming the test that made
+/// the deadline, if it is still held past [`Deadline::AFTER`].
+///
+/// A watchdog thread does it, outside the test's executor, so that it ends
+/// a test spinning in a poll that never returns, or waiting on a starter
+/// that restarts a process forever. The starter is killed first, since the
+/// abort would leave it running; its processes follow it.
+pub struct Deadline {
+    _held: Sender<()>,
+}
+
+impl Deadline {
+    /// How long a test may hold a deadline: a bound on a hang of broken
+    /// code, never a measure of working code, so far past the slowest
+    /// passing test on a loaded runner.
+    const AFTER: Duration = Duration::from_mins(5);
+
+    pub fn within(limit: Duration, starter: &Child) -> Self {
+        let test = thread::current().name().unwrap_or("a test").to_owned();
+        let starter = Pid::from_child(starter);
+        let (held, watching) = mpsc::channel();
+        thread::spawn(move || {
+            if watching.recv_timeout(limit) == Err(RecvTimeoutError::Timeout) {
+                // Not `eprintln!`: the test harness captures what it prints
+                // on a test's threads and would lose it in the abort.
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "{test} ran past its deadline of {limit:?}"
+                );
+                let _ = kill_process(starter, Signal::KILL);
+                process::abort();
+            }
+        });
+        Self { _held: held }
+    }
 }
 
 impl Server {
@@ -264,7 +304,11 @@ impl Server {
                 collected.lock().unwrap().push(parsed);
             }
         });
-        Self { starter, lines }
+        Self {
+            _deadline: Deadline::within(Deadline::AFTER, &starter),
+            starter,
+            lines,
+        }
     }
 
     /// Returns the address the server listens on for `service`, `ingest` or

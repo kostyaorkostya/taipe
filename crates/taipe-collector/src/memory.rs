@@ -12,9 +12,13 @@ use taipe_core::log::{
 };
 use taipe_wire::noise::StartNonce;
 
+use crate::testing::Deadline;
 use crate::{Answer, Limits, Upload, UploadError, Waiting};
 
 pub struct MemoryUpload {
+    /// Ends the test that made the upload if it spins or hangs, as one does
+    /// whose ingestion polls an upload that answers at once forever.
+    _deadline: Deadline,
     log: MemoryLog,
     /// Every append committed, in order, with the time it was stored at, so
     /// that a rollback can lose the newest of them.
@@ -99,6 +103,7 @@ impl MemoryUpload {
 
     pub fn new(limits: Limits) -> Self {
         Self {
+            _deadline: Deadline::start(),
             log: MemoryLog::new(Self::TOPIC),
             committed: Vec::new(),
             limits,
