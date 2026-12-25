@@ -476,11 +476,11 @@
           assert owner.strip() == overflow_uid, owner
       with subtest("the switch restarted the collector"):
           collector.wait_for_unit("taipe-collector.service")
-          collector_pid = collector.get_unit_property("taipe-collector.service", "MainPID")
-          assert collector_pid not in ("0", collector_before), collector_pid
+          restarted_pid = collector.get_unit_property("taipe-collector.service", "MainPID")
+          assert restarted_pid not in ("0", collector_before), restarted_pid
       with subtest("the restarted collector reads the new owner's transcript as its own"):
           collector.succeed(
-              f"nsenter --target {collector_pid} --mount"
+              f"nsenter --target {restarted_pid} --mount"
               f" setpriv --reuid={collector_uid} --regid={collector_gid} --clear-groups"
               " cat /srv/taipe/roots/claude/proj/s1.jsonl"
           )
