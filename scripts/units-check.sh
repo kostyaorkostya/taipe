@@ -225,14 +225,16 @@ search_denied() {
 status_shows_archived() {
 	server_status | jq -se --arg id "$topic" 'any(.[]; .kind == "topic" and .id == $id and .state == "archived")' >/dev/null
 }
+log=/var/lib/private/taipe/logs/$topic/log.db
 log_removed() {
-	[[ ! -e /var/lib/private/taipe/logs/$topic/log.db ]]
+	[[ ! -e $log ]]
 }
 collector_gave_up() {
 	[[ $(systemctl show --property=ActiveState --value taipe-collector.service) == failed &&
 		$(systemctl show --property=ExecMainStatus --value taipe-collector.service) == "$1" &&
 		$(systemctl show --property=NRestarts --value taipe-collector.service) == 0 ]]
 }
+check "the topic's log is in place before the archiving" test -e "$log"
 check "the topic archives with the collector running" archives
 check "the topic lists as archived" lists_archived
 check "the reader's search of the archived topic is denied" search_denied
