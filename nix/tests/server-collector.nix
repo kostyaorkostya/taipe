@@ -412,15 +412,17 @@
       with subtest("the third backup restores through the restore unit's sockets"):
           server.succeed(f"{restore_admin} restore {files}/3 >/dev/null")
       server.succeed(f"systemctl stop {' '.join(restore_units)}")
-      with subtest("a switch after the restore unit stops goes ahead and starts the server's sockets and unit"):
-          server.succeed(f"{switch} test")
-          for unit in server_units:
-              server.wait_for_unit(unit)
       with subtest("the server starts again after the restore"):
           server.succeed(f"systemctl start {' '.join(server_units)}")
       with subtest("the server runs as a new process after the restore"):
           now = server.get_unit_property("taipe-server.service", "MainPID")
           assert now not in ("0", server_before), now
+      with subtest("a switch after the restore unit stops goes ahead and leaves the server running as it was"):
+          server.succeed(f"{switch} test")
+          for unit in server_units:
+              server.require_unit_state(unit)
+          pid = server.get_unit_property("taipe-server.service", "MainPID")
+          assert pid == now, pid
       with subtest("the collector starts again after the restore"):
           collector.succeed("systemctl start taipe-collector.service")
       with subtest("the reader finds both markers with the credentials issued before"):
