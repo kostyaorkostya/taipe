@@ -619,9 +619,9 @@ collide with one whose streams the logs still hold
   reported ready, a process's slot reaches only `status` and systemd's
   `Status:` line, and its exit only its own group.
 - Where the kernel lacks Landlock, as the Raspberry Pi kernels do, a
-  process is held by seccomp and the unit's sandbox alone, and reports so
-  ([raspberry-pi.md](raspberry-pi.md)). A server process allowed to open
-  files can then reopen another's memfd through `/proc/<pid>/fd`, which
+  process is held by seccomp and the unit's sandbox alone, and reports so.
+  A server process allowed to open files can then reopen another's memfd
+  through `/proc/<pid>/fd`, which
   exposes the group keys and lets it write any metrics page, the starter's
   included, so that the metrics socket serves whatever it chooses as any
   process's metrics and state, and, unless Yama's `ptrace_scope` is 1 or

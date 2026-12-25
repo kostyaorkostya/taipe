@@ -348,7 +348,7 @@ Processes and storage:
 - [spec/backup.md](spec/backup.md): what backups and archive files hold,
   byte for byte, and how they are made and taken.
 - [threat-model.md](threat-model.md): who attacks, and what holds.
-- [operations.md](operations.md), [raspberry-pi.md](raspberry-pi.md):
-  what the operator configures and what the server reports.
+- [operations.md](operations.md): what the operator configures and what
+  the server reports.
 - [harnesses/](harnesses/): each agent's session log format.
 - [decisions/](decisions/): why it is this way, one record per decision.

@@ -24,9 +24,7 @@ and when its standard output is not open; and 1, saying so on standard
 error, when it cannot print to an open standard output.
 
 How the processes work together is in
-[spec/processes.md](spec/processes.md). The Raspberry Pi kernels lack
-several features named here; [raspberry-pi.md](raspberry-pi.md) lists them
-and how to turn each on.
+[spec/processes.md](spec/processes.md).
 
 ## The server's configuration file
 
@@ -345,6 +343,10 @@ it reads.
 - `print` checks each chunk and the order of the records, and stops at the
   first that does not check; `--salvage` goes on past such a chunk and
   prints a line for it.
+- The admin CLI holds one chunk of the file it writes or reads: 1 MiB of
+  records and the record that passes it, so at most 17 MiB, decoded and
+  compressed. Writing, zstd's state at level 9 with a 2 MiB window takes
+  about 11 MiB more.
 
 ## Resource limits
 
