@@ -19,6 +19,24 @@ let
       description = "Address taipe-${listener}.socket listens on, as ListenStream= takes it. Null keeps the unit's own.";
     };
   listenOn = address: lib.optionals (address != null) [ "" address ];
+  units = pkgs.linkFarm "taipe-server-units" (
+    map
+      (unit: {
+        name = "lib/systemd/system/${unit}";
+        path = "${cfg.package}/lib/systemd/system/${unit}";
+      })
+      [
+        "taipe-server.service"
+        "taipe-server-restore.service"
+        "taipe-ingest.socket"
+        "taipe-query.socket"
+        "taipe-admin.socket"
+        "taipe-backup.socket"
+        "taipe-metrics.socket"
+        "taipe-restore-admin.socket"
+        "taipe-restore-backup.socket"
+      ]
+  );
 in
 {
   options.services.taipe-server = {
@@ -57,7 +75,7 @@ in
 
     environment.etc."taipe/server.toml".source = configFile;
     environment.systemPackages = [ cfg.package ];
-    systemd.packages = [ cfg.package ];
+    systemd.packages = [ units ];
 
     systemd.services.taipe-server = {
       wantedBy = [ "multi-user.target" ];

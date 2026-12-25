@@ -11,6 +11,10 @@ let
   toml = pkgs.formats.toml { };
   configFile = toml.generate "taipe-collector.toml" cfg.settings;
   collector = config.users.users.taipe-collector;
+  units = pkgs.linkFarm "taipe-collector-units" {
+    "lib/systemd/system/taipe-collector.service" = "${cfg.package}/lib/systemd/system/taipe-collector.service";
+    "lib/tmpfiles.d/taipe-collector.conf" = "${cfg.package}/lib/tmpfiles.d/taipe-collector.conf";
+  };
   rootPath = name: "/srv/taipe/roots/${name}";
   rootPaths = map rootPath (lib.attrNames cfg.roots);
   ownerOf = root: config.users.users.${root.owner} or null;
@@ -93,8 +97,8 @@ in
     };
     users.groups.taipe-collector.gid = 990;
 
-    systemd.packages = [ cfg.package ];
-    systemd.tmpfiles.packages = [ cfg.package ];
+    systemd.packages = [ units ];
+    systemd.tmpfiles.packages = [ units ];
 
     systemd.mounts = lib.mapAttrsToList (name: root: {
       what = root.directory;
