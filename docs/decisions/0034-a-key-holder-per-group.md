@@ -395,8 +395,8 @@ holder mints the ticket and writes the reply only for a hello passed
 whole, so the lifetime still counts from after the hello's last byte,
 and a front still cannot lengthen it.
 
-- A front learns from the first answer under which key a hello decrypted
-  and how long it is.
+- A front that passes fewer bytes than the hello learns from the answer
+  under which key the hello decrypted and how long it is.
 - A hello that takes two calls waits its turn twice, so on a loaded key
   holder, or with its last byte close to its deadline, it can miss a
   deadline that one call would have met.

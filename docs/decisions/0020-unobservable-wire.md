@@ -90,18 +90,19 @@ with the length of the padding, then that many random bytes outside
 Noise ([spec/wire.md](../spec/wire.md#handshake-messages)). A message can
 have the same sizes as before.
 
-Nothing authenticates the padding. Its content changes no key and no
-transcript. An attacker on the path who changes its length makes the
-front discard the hello or wait out its deadline, or the client's first
-frame fail, as cutting the connection does; and that the bytes past the
-Noise message go unread tells it no more than relaying a client's hello
-does, which [the threat model](../threat-model.md) leaves undefended.
+Nothing authenticates the padding
+([threat model](../threat-model.md#attacker-on-the-path)). Its content
+changes no key and no transcript. An attacker on the path who changes
+its length makes the front discard the hello or wait out its deadline,
+or the client's first frame fail or the client wait out its deadline, as
+cutting the connection does; and that the bytes past the Noise message
+go uninterpreted tells it no more than relaying a client's hello does.
 
 A mask only the two ends can compute was the other fix. It needs the
 server's private key, which the front does not hold, so the front would
 ask its key holder twice for every hello; without a mask, only a hello
-whose padding the front does not hold when its first call is taken needs
-a second
+whose padding the front does not hold when its first call's turn comes
+needs a second
 ([ADR 0034](0034-a-key-holder-per-group.md#update-2026-12-24)).
 Narrowing the claim above was the other option, and the operator chose
 the fix.

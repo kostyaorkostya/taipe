@@ -83,8 +83,8 @@ A handshake message is, in order:
 - The KEM public key and ciphertext travel encrypted, as `hfs` places them
   after a DH, so they take no encoding of their own.
 - The Noise message has one size for each message on each listener, given
-  below. Its payload ends with the length of the padding, big-endian
-  `u16`, from 0 to 1023.
+  below. Its payload ends with the length of the padding, a big-endian
+  `u16`.
 
 The hello, Noise message 1, has this rest:
 
@@ -128,8 +128,8 @@ random once, as it starts, and writes in every reply until it exits. On
 the query listener it is 8 zero bytes, and a client ignores it. The
 collector reads it as [collector.md](collector.md#the-start-nonce) states.
 
-Padding is 0 to 1023 bytes in each message, its length uniformly random
-and its bytes random. It is outside the Noise message, so nothing
+Padding is 0 to 1023 bytes in each message, its length and its bytes
+uniformly random. It is outside the Noise message, so nothing
 encrypts or authenticates it, and a receiver ignores its content.
 
 ### What the server does with a hello
@@ -149,16 +149,17 @@ encrypts or authenticates it, and a receiver ignores its content.
   ([ADR 0030](../decisions/0030-previous-server-keys-by-trial-decryption.md)).
 - The server tries each of its keys on a hello's Noise message, the
   primary key first, and answers only once it holds the padding the
-  payload names as well, so it holds at most the longest hello. A byte
-  past the padding, read before the reply, makes the hello a bad one: a
-  client sends nothing between its hello and the reply.
+  payload names as well. A byte past the padding, or past the longest
+  hello, read before the reply makes the hello a bad one, so the server
+  holds at most the longest hello: a client sends nothing between its
+  hello and the reply.
 - The server never reacts to a bad hello. One that does not decode, fails
-  its AEAD, names more than 1023 bytes of padding, names an unknown key,
-  or is stale or replayed is read and discarded with everything after it,
-  and the connection closes when the client gives up or at a deadline
+  its AEAD, names more padding than a message can carry, names an unknown
+  key, or is stale or replayed is read and discarded with everything after
+  it, and the connection closes when the client gives up or at a deadline
   counted from accept. The deadline is the same whether the server still
-  waits for a hello or already discards one, and is drawn once by each
-  front as it starts, between two configured bounds
+  waits for a hello or already discards one, and is drawn once by each front
+  as it starts, between two configured bounds
   ([ADR 0020](../decisions/0020-unobservable-wire.md)).
 - A front holds a capped number of handshakes in progress, in all and for
   each source. At the first cap it stops accepting; past the second it
@@ -174,8 +175,8 @@ encrypts or authenticates it, and a receiver ignores its content.
   counted.
 - The client reads the reply's Noise message, of its service's size,
   then the padding it names, and fails the connection on a reply that
-  names more than 1023 bytes of padding, whose line ceiling is below 4352
-  bytes or whose `max_in_flight` is zero.
+  names more padding than a message can carry, whose line ceiling is
+  below 4352 bytes or whose `max_in_flight` is zero.
 - A client that gets no reply must not try an older major version.
 - Each of the server's public keys is derived from its private key, never
   configured beside it.

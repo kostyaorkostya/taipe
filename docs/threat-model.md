@@ -42,11 +42,12 @@ boundary travels in the clear, and the ephemeral keys travel as
 Elligator2 representatives, which look uniform
 ([spec/wire.md](spec/wire.md),
 [ADR 0020](decisions/0020-unobservable-wire.md)). One who also holds the
-server's public key, as every credential does, learns no more from a
-handshake's bytes: nothing outside its encryption depends on that key or
-on a message's length. One who records traffic
-to decrypt it with a later quantum computer gets no content, since the
-keys of a connection also depend on ML-KEM-768
+server's public key, as every credential does, learns from a
+handshake's bytes only the sizes and timing anyone sees: no byte outside
+its encryption takes a value that depends on that key or on where a
+message ends. One who records traffic to decrypt it with a later quantum
+computer gets no content, since the keys of a connection also depend on
+ML-KEM-768
 ([ADR 0018](decisions/0018-hybrid-forward-secrecy-with-ml-kem-768.md)).
 Such a computer could still learn which identities connected.
 
@@ -94,6 +95,10 @@ admitted recently past its handshake deadline
   hello it relays, so it goes first and its flood holds back every source
   not admitted recently
   ([ADR 0034](decisions/0034-a-key-holder-per-group.md)).
+- Not defended: nothing authenticates the padding of a handshake message,
+  so an attacker who changes its length makes the handshake fail, as
+  cutting the connection does
+  ([ADR 0020](decisions/0020-unobservable-wire.md#update-2026-12-24)).
 
 ### Holder of a credential
 
