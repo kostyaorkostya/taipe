@@ -506,13 +506,24 @@ mod tests {
             .map(|&process| process.max_threads(&config))
             .sum::<u64>()
             + starter;
-        let max: u64 = include_str!("../../../packaging/systemd/taipe-server.service")
-            .lines()
-            .find_map(|line| line.strip_prefix("TasksMax="))
-            .unwrap()
-            .parse()
-            .unwrap();
-        assert!(max >= needed, "TasksMax={max} below {needed}");
+        for (name, unit) in [
+            (
+                "taipe-server.service",
+                include_str!("../../../packaging/systemd/taipe-server.service"),
+            ),
+            (
+                "taipe-server-restore.service",
+                include_str!("../../../packaging/systemd/taipe-server-restore.service"),
+            ),
+        ] {
+            let max: u64 = unit
+                .lines()
+                .find_map(|line| line.strip_prefix("TasksMax="))
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(max >= needed, "{name}: TasksMax={max} below {needed}");
+        }
     }
 
     #[test]
