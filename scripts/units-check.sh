@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Installs the example units of packaging/systemd with the given executables,
 # runs a server, a collector reading an agent's transcripts and a query CLI
-# against them, and checks the sandbox the units ask for is in force. It adds
+# against them, checks the sandbox the units ask for is in force, and takes a
+# backup, an archiving, an unarchiving and a restore through the units. It adds
 # users, units and files to this machine, so run it as root on a disposable one.
 set -euo pipefail
 
@@ -47,11 +48,12 @@ eventually() {
 }
 
 journal() {
-	journalctl --unit=taipe-server.service --unit=taipe-collector.service \
-		--unit=srv-taipe-roots-claude.mount --output=short-precise --no-pager || true
+	journalctl --unit=taipe-server.service --unit=taipe-server-restore.service \
+		--unit=taipe-collector.service --unit=srv-taipe-roots-claude.mount \
+		--output=short-precise --no-pager || true
 }
 
-trap 'if ((failed)); then journal; fi' EXIT
+trap 'if (($? || failed)); then journal; fi' EXIT
 
 install -m 0755 "$1" /usr/local/bin/taipe
 install -m 0755 "$2" /usr/local/bin/taipe-server
@@ -131,15 +133,21 @@ printf '{"type":"user","sessionId":"s1","uuid":"u1","timestamp":"2026-12-19T10:0
 
 systemctl start taipe-collector.service
 
-found() {
-	grep -q "$marker" < <(runuser -u reader -- taipe --config "$query/query.toml" --topic "$topic" search "$marker" 2>/dev/null)
+search() {
+	runuser -u reader -- taipe --config "$query/query.toml" --topic "$topic" search "$@"
 }
-check "the reader finds what the collector uploaded" eventually found
+finds() {
+	grep -q "$1" < <(search "$1" 2>/dev/null)
+}
+check "the reader finds what the collector uploaded" eventually finds "$marker"
 
+server_status() {
+	taipe-server status --config /etc/taipe/server.toml --metrics-socket /run/taipe/metrics.sock
+}
 processes_up() {
 	local processes
-	processes=$(taipe-server status --config /etc/taipe/server.toml --metrics-socket /run/taipe/metrics.sock | jq -c 'select(.kind == "process")')
-	jq -se 'length > 1 and all(.running and .starts == 1 and .last_exit == null)' <<<"$processes" >/dev/null || {
+	processes=$(server_status | jq -c 'select(.kind == "process")')
+	jq -se 'length > 1 and any(.name == "backup") and all(.running and .starts == 1 and .last_exit == null)' <<<"$processes" >/dev/null || {
 		printf '%s\n' "$processes"
 		return 1
 	}
@@ -188,5 +196,97 @@ check "the collector cannot write into its root" cannot_write
 check "the transcript shows as the collector's in the mount" test "$(stat -c %u /srv/taipe/roots/claude/proj/s1.jsonl)" = "$collector_id"
 check "another user cannot reach the mount" reader_cannot_reach
 check "the agent's own file is still the agent's" test "$(stat -c %u ~agent/.claude/projects/proj/s1.jsonl)" = "$agent_uid"
+
+files=$(mktemp -d)
+archive=$files/agents.archive
+backs_up() {
+	"${admin[@]}" backup "$files/$1" >/dev/null
+}
+prints() {
+	local records
+	records=$(taipe-server print "$1") && grep -q "$marker" <<<"$records"
+}
+check "a first backup is taken" backs_up 1
+check "a second backup is taken" backs_up 2
+check "two backups of storage that has not changed are the same bytes" cmp "$files/1" "$files/2"
+check "print reads the first backup without --salvage" prints "$files/1"
+
+archives() {
+	"${admin[@]}" topic archive --yes agents "$archive" >/dev/null
+}
+lists_archived() {
+	"${admin[@]}" topic list | jq -e --arg id "$topic" 'any(.[]; .id == $id and .state == "archived")' >/dev/null
+}
+search_denied() {
+	local refusal
+	if refusal=$(search --json "$marker" 2>/dev/null); then return 1; fi
+	jq -e '.refused == "denied"' <<<"$refusal" >/dev/null
+}
+status_shows_no_log() {
+	server_status | jq -se --arg id "$topic" 'any(.[]; .kind == "topic" and .id == $id and .state == "archived" and .log_end == null)' >/dev/null
+}
+collector_exited() {
+	[[ $(systemctl show --property=ActiveState --value taipe-collector.service) == failed &&
+		$(systemctl show --property=ExecMainStatus --value taipe-collector.service) == "$1" ]]
+}
+check "the topic archives with the collector running" archives
+check "the topic lists as archived" lists_archived
+check "the reader's search of the archived topic is denied" search_denied
+check "status shows the archived topic without a log" status_shows_no_log
+second=m$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')
+printf '{"type":"user","sessionId":"s1","uuid":"u2","timestamp":"2026-12-19T10:01:00.000Z","message":{"role":"user","content":"find %s please"}}\n' "$second" >>~agent/.claude/projects/proj/s1.jsonl
+check "the collector is denied and exits with status 3" eventually collector_exited 3
+sleep 1
+check "the collector's unit stays down" collector_exited 3
+
+unarchives() {
+	"${admin[@]}" topic unarchive agents "$archive" >/dev/null
+}
+finds_none() {
+	local hits
+	hits=$(search "$1" 2>/dev/null) && ! grep -q "$1" <<<"$hits"
+}
+check "the topic unarchives" unarchives
+check "the reader finds the first marker again" eventually finds "$marker"
+check "the reader does not find the second marker" finds_none "$second"
+check "the collector starts again" systemctl start taipe-collector.service
+check "the reader finds the second marker, written to the unarchived topic" eventually finds "$second"
+
+log_end=$(server_status | jq -r --arg id "$topic" 'select(.kind == "topic" and .id == $id) | .log_end')
+restore_unit_failed() {
+	[[ $(systemctl show --property=ActiveState --value taipe-server-restore.service) == failed &&
+		$(systemctl show --property=SubState --value taipe-server-restore.service) == failed ]]
+}
+restore_refused() {
+	! systemctl start taipe-server-restore.service 2>/dev/null && eventually restore_unit_failed
+}
+restores() {
+	taipe-server admin --socket /run/taipe-restore/admin.sock --backup-socket /run/taipe-restore/backup.sock \
+		restore "$files/3" >/dev/null
+}
+finds_both() {
+	finds "$marker" && finds "$second"
+}
+log_ends_at() {
+	server_status | jq -se --arg id "$topic" --argjson end "$1" \
+		'$end > 0 and any(.[]; .kind == "topic" and .id == $id and .log_end == $end)' >/dev/null
+}
+check "a third backup is taken" backs_up 3
+systemctl stop taipe-collector.service
+check "the restore unit refuses a state directory that holds something" restore_refused
+find /var/lib/private/taipe -mindepth 1 -delete
+systemctl reset-failed taipe-server-restore.service
+check "the restore unit starts on an empty state directory" systemctl start taipe-server-restore.service
+check "taipe-server-restore.service exposure at most 0.4" exposed_at_most taipe-server-restore.service 4
+check "the third backup restores through the restore unit's sockets" restores
+systemctl stop taipe-server-restore.service taipe-restore-admin.socket taipe-restore-backup.socket
+check "the server starts again after the restore" systemctl start "${server_units[@]}"
+check "the collector starts again after the restore" systemctl start taipe-collector.service
+check "the reader finds both markers with the credentials issued before" eventually finds_both
+check "status shows the log at the end it had" eventually log_ends_at "$log_end"
+check "a fourth backup is taken" backs_up 4
+check "a backup of what a backup restored is the same bytes" cmp "$files/3" "$files/4"
+
+check "every process of the restarted server runs, started once" processes_up
 
 exit "$failed"
