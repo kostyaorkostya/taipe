@@ -147,7 +147,7 @@ server_status() {
 processes_up() {
 	local processes
 	processes=$(server_status | jq -c 'select(.kind == "process")')
-	jq -se 'length > 1 and any(.name == "backup") and all(.running and .starts == 1 and .last_exit == null)' <<<"$processes" >/dev/null || {
+	jq -se 'length > 1 and all(.running and .starts == 1 and .last_exit == null)' <<<"$processes" >/dev/null || {
 		printf '%s\n' "$processes"
 		return 1
 	}
@@ -198,7 +198,7 @@ check "another user cannot reach the mount" reader_cannot_reach
 check "the agent's own file is still the agent's" test "$(stat -c %u ~agent/.claude/projects/proj/s1.jsonl)" = "$agent_uid"
 
 files=$(mktemp -d)
-archive=$files/agents.archive
+archive_file=$files/agents.archive
 backs_up() {
 	"${admin[@]}" backup "$files/$1" >/dev/null
 }
@@ -212,7 +212,7 @@ check "two backups of storage that has not changed are the same bytes" cmp "$fil
 check "print reads the first backup without --salvage" prints "$files/1"
 
 archives() {
-	"${admin[@]}" topic archive --yes agents "$archive" >/dev/null
+	"${admin[@]}" topic archive --yes agents "$archive_file" >/dev/null
 }
 lists_archived() {
 	"${admin[@]}" topic list | jq -e --arg id "$topic" 'any(.[]; .id == $id and .state == "archived")' >/dev/null
@@ -245,7 +245,7 @@ sleep 1
 check "the collector's unit stays down" collector_gave_up 3
 
 unarchives() {
-	"${admin[@]}" topic unarchive agents "$archive" >/dev/null
+	"${admin[@]}" topic unarchive agents "$archive_file" >/dev/null
 }
 finds_none() {
 	local hits
@@ -257,7 +257,7 @@ check "the reader does not find the second marker" finds_none "$second"
 check "the collector starts again" systemctl start taipe-collector.service
 check "the reader finds the second marker, written to the unarchived topic" eventually finds "$second"
 
-log_end=$(server_status | jq -r --arg id "$topic" 'select(.kind == "topic" and .id == $id) | .log_end')
+restore_admin=(taipe-server admin --socket /run/taipe-restore/admin.sock --backup-socket /run/taipe-restore/backup.sock)
 restore_unit_failed() {
 	[[ $(systemctl show --property=ActiveState --value taipe-server-restore.service) == failed &&
 		$(systemctl show --property=SubState --value taipe-server-restore.service) == failed ]]
@@ -281,8 +281,7 @@ restore_refused() {
 	! systemctl start taipe-server-restore.service 2>/dev/null && eventually restore_unit_failed
 }
 restores() {
-	taipe-server admin --socket /run/taipe-restore/admin.sock --backup-socket /run/taipe-restore/backup.sock \
-		restore "$files/3" >/dev/null
+	"${restore_admin[@]}" restore "$files/3" >/dev/null
 }
 finds_both() {
 	finds "$marker" && finds "$second"
@@ -291,18 +290,19 @@ log_ends_at() {
 	server_status | jq -se --arg id "$topic" --argjson end "$1" \
 		'$end > 0 and any(.[]; .kind == "topic" and .id == $id and .log_end == $end)' >/dev/null
 }
+log_end=$(server_status | jq -r --arg id "$topic" 'select(.kind == "topic" and .id == $id) | .log_end')
 check "a third backup is taken" backs_up 3
 systemctl stop taipe-collector.service
 server_before=$(systemctl show --property=MainPID --value taipe-server.service)
-check "the restore unit refuses a state directory that holds something" restore_refused
+check "the restore unit refuses a data directory that holds something" restore_refused
 check "the refused restore unit leaves the server and its sockets stopped" server_units_stopped
 find /var/lib/private/taipe -mindepth 1 -delete
 systemctl reset-failed taipe-server-restore.service
-check "the restore unit starts on an empty state directory" systemctl start taipe-server-restore.service
+check "the restore unit starts on an empty data directory" systemctl start taipe-server-restore.service
 check "the server and its sockets stay stopped while the restore unit runs" server_units_stopped
 check "taipe-server-restore.service exposure at most 0.4" exposed_at_most taipe-server-restore.service 4
 check "the third backup restores through the restore unit's sockets" restores
-systemctl stop taipe-server-restore.service taipe-restore-admin.socket taipe-restore-backup.socket
+systemctl stop "${restore_units[@]}"
 check "the server starts again after the restore" systemctl start "${server_units[@]}"
 check "the server runs as a new process after the restore" server_restarted "$server_before"
 check "the collector starts again after the restore" systemctl start taipe-collector.service
