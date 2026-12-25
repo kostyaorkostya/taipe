@@ -336,12 +336,16 @@ with sockets of its own, `taipe-restore-admin.socket` and
   unless `BindIPv6Only=ipv6-only`. A socket of another name is reported.
   The starter takes them when `LISTEN_FDS` is set and `LISTEN_PID` is
   unset or its own process id; a `LISTEN_PID` that names another process,
-  or is not a number, leaves them untaken. It refuses to start, reporting
-  `the server did not start` with `<variable> does not describe the
-  sockets passed by socket activation`, when `LISTEN_FDS` is not a number
-  above 0, or is above 5 with no `LISTEN_FDNAMES`, when `LISTEN_FDNAMES`
-  does not hold as many names as `LISTEN_FDS` counts, or when
-  `LISTEN_FDS_FIRST_FD` is not a number.
+  or is not a number, leaves them untaken. A value of `LISTEN_FDS`,
+  `LISTEN_PID`, `LISTEN_FDNAMES` or `LISTEN_FDS_FIRST_FD` that is not
+  UTF-8 counts as unset. The starter refuses to start, reporting `the
+  server did not start` with `<variable> does not describe the sockets
+  passed by socket activation`, naming `LISTEN_FDS` when it is not a
+  number above 0, when it is above 5 with no `LISTEN_FDNAMES`, or when the
+  last descriptor it counts from `LISTEN_FDS_FIRST_FD` would be above
+  2147483647; naming `LISTEN_FDNAMES` when it does not hold as many names
+  as `LISTEN_FDS` counts; and naming `LISTEN_FDS_FIRST_FD` when it is not
+  a number.
   Without activation the starter binds the `listen` addresses.
 - The admin socket. Whoever can open it holds every capability over topics
   and identities, so its file permissions are the access control. The
@@ -717,8 +721,9 @@ Each process reports events to the journal, over its native protocol
 the stream `$JOURNAL_STREAM` names, with the field `ROLE` and the
 identifier `taipe-<process>`. Otherwise it writes each event to standard
 error as one JSON line led by its `role`. `log.format` forces either. A
-process that fails before it has read its configuration says so in a line
-of text on standard error.
+process that fails before it has set up its reports from the configuration
+says so in a line of text on standard error, `taipe-<process>: <report>:
+<error>`.
 
 Reports carry topics, LSNs, heads, paths and error text, never an entry's
 text or a query's terms. Keeping reports off the disk is the journal's
@@ -731,13 +736,14 @@ server's executable, the build's version (`version`) and
 Events an operator acts on:
 
 - `the server did not start`, from the starter, with the error, when it
-  stops before it starts any process: it cannot open the server's
-  executable or read its configuration, the socket activation variables
-  do not describe the sockets
+  stops before it starts any process, such as when it cannot open the
+  server's executable or read its configuration, the socket activation
+  variables do not describe the sockets
   ([Running the server](#running-the-server)), or its configuration,
-  keys, limits, sockets or data directory stop the start.
-  Until it has set up its reports from the configuration, it is the line
-  `taipe-starter: the server did not start: ` followed by the error;
+  keys, limits, cgroups, sockets, temporary directory or data directory
+  stop the start; and, before it reads its configuration, `cannot forbid
+  core dumps` and `cannot take signals`, with the error. After each of
+  the three the starter exits 1;
 - the public key and any previous keys, from each front as it starts
   serving, and from each ACL server an identity the first time it
   connects through a previous key (`an identity pins a previous key`);
