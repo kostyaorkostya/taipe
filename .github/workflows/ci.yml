@@ -38,6 +38,10 @@ jobs:
           mkdir "$RUNNER_TEMP/actionlint"
           tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP/actionlint" actionlint
           echo "$RUNNER_TEMP/actionlint" >>"$GITHUB_PATH"
+      - name: Lint with the runner's systemd-analyze, from systemd 259
+        run: |
+          systemd-analyze --version | grep "^systemd 259 "
+          scripts/lint.sh
       - name: Put the systemd-analyze of Debian trixie, the oldest supported system, on PATH
         run: |
           docker build --tag systemd-trixie - <<'EOF'
