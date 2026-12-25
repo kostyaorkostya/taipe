@@ -15,7 +15,8 @@ rustPlatform.buildRustPackage {
       ../Cargo.toml
       ../VERSION
       ../crates
-      ../packaging/systemd
+      (lib.fileset.fileFilter (file: file.hasExt "socket" || file.hasExt "service") ../packaging/systemd)
+      ../packaging/systemd/tmpfiles.d/taipe-collector.conf
       ../proto
     ];
   };
