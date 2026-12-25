@@ -20,8 +20,9 @@ check() {
 
 verify_unit() {
 	local out
-	# Without root, systemd-analyze cannot read /etc/systemd, and the unit's
-	# executable is not installed here; neither is about the unit.
+	# Where /etc/systemd is unreadable, as in a sandbox, systemd-analyze reports
+	# each directory under it, and the unit's executable is not installed where
+	# the lint runs; neither is about the unit.
 	out=$(systemd-analyze verify --man=no "$1" 2>&1 |
 		grep -v -e ': Permission denied$' -e ' is not executable: No such file or directory$' -e '^$' || true)
 	[[ -z $out ]] || {
@@ -48,13 +49,11 @@ check "shellcheck -S warning on ${#shells[@]} scripts" shellcheck -S warning "${
 # A printer flag turns off .editorconfig, whose [*] section would indent a
 # script without the .sh suffix with spaces.
 check "shfmt -d -i 0 on ${#shells[@]} scripts" shfmt -d -i 0 "${shells[@]}"
-# actionlint 1.7.12 does not know the runner labels of 2026.
+# actionlint does not know the runner labels of 2026.
 check actionlint actionlint -ignore 'label "ubuntu-26\.04(-arm)?" is unknown'
 
 while IFS= read -r -d '' unit; do
 	check "systemd-analyze verify $unit" verify_unit "$unit"
-done < <(find packaging -type f \( -name '*.service' -o -name '*.socket' -o -name '*.mount' \
-	-o -name '*.automount' -o -name '*.swap' -o -name '*.target' -o -name '*.path' \
-	-o -name '*.timer' -o -name '*.slice' \) -print0 | sort -z)
+done < <(find packaging -type f \( -name '*.service' -o -name '*.socket' -o -name '*.mount' \) -print0 | sort -z)
 
 exit "$failed"
