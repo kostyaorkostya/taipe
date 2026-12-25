@@ -1033,8 +1033,10 @@ mod tests {
             )
         });
 
-        // The admin server must open the control database before any reader:
-        // opened after one, its open can fail with SQLITE_READONLY.
+        // The admin server must open the control database before any reader
+        // in this process: SQLite's unix VFS shares one `-shm` mapping per
+        // file in a process, read-only when a `readonly_shm` reader opened
+        // it first, and the writer then fails with SQLITE_READONLY.
         crate::admin_cli::Connection::open(&admin_socket)
             .unwrap()
             .end();
