@@ -25,8 +25,13 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
           COMMIT: ${{ github.sha }}
+        shell: bash
         run: |
           workspace=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "taipe") | .version')
+          [[ -n $workspace ]] || {
+            echo "could not read the workspace version" >&2
+            exit 1
+          }
           [[ $TAG == "v$workspace" || $TAG == "v$workspace-"* ]] || {
             echo "tag $TAG is not v$workspace, the workspace version, or v$workspace-<pre-release>" >&2
             exit 1
