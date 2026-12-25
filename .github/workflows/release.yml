@@ -12,8 +12,32 @@ permissions:
   contents: read
 
 jobs:
+  tag:
+    runs-on: ubuntu-26.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the tag against the workspace version
+        id: version
+        env:
+          TAG: ${{ github.ref_name }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          workspace=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "taipe") | .version')
+          [[ $TAG == "v$workspace" || $TAG == "v$workspace-"* ]] || {
+            echo "tag $TAG is not v$workspace, the workspace version, or v$workspace-<pre-release>" >&2
+            exit 1
+          }
+          echo "version=$TAG ${COMMIT::12}" >>"$GITHUB_OUTPUT"
+
   build:
+    needs: tag
     uses: ./.github/workflows/build.yml
+    with:
+      version: ${{ needs.tag.outputs.version }}
 
   release:
     needs: build

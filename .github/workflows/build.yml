@@ -2,6 +2,11 @@ name: build
 
 on:
   workflow_call:
+    inputs:
+      version:
+        description: The version the binaries carry; a build without one says unreleased.
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -23,6 +28,11 @@ jobs:
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-zigbuild@0.24.1
+      - name: Stamp the version
+        if: inputs.version != ''
+        env:
+          VERSION: ${{ inputs.version }}
+        run: printf '%s\n' "$VERSION" >VERSION
       - run: scripts/release-build.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -56,12 +66,20 @@ jobs:
         working-directory: dist
         env:
           TARGET: ${{ matrix.target }}
+          VERSION: ${{ inputs.version }}
         run: |
           sha256sum --check SHA256SUMS
+          expected=${VERSION:-unreleased}
           for bin in taipe taipe-server taipe-collector taipe-bench; do
             for file in "$bin-$TARGET" "$bin-$TARGET.symbols"; do
               chmod +x "$file"
               "./$file" --help >/dev/null
+              [[ $bin != taipe-bench ]] || continue
+              version=$("./$file" --version)
+              [[ $version == "$expected" ]] || {
+                echo "$file --version says '$version', not '$expected'" >&2
+                exit 1
+              }
             done
           done
       - name: Check the server's cgroups under systemd
