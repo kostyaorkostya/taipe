@@ -621,13 +621,12 @@ collide with one whose streams the logs still hold
 - Where the kernel lacks Landlock, as the Raspberry Pi kernels do, a
   process is held by seccomp and the unit's sandbox alone, and reports so.
   A server process allowed to open files can then reopen another's memfd
-  through `/proc/<pid>/fd`, which
-  exposes the group keys and lets it write any metrics page, the starter's
-  included, so that the metrics socket serves whatever it chooses as any
-  process's metrics and state, and, unless Yama's `ptrace_scope` is 1 or
-  more, read and write another's memory through `/proc/<pid>/mem`, which
-  gives it whatever that process holds, the backup server's channel to the
-  ingest worker included
+  through `/proc/<pid>/fd`, which exposes the group keys and lets it write
+  any metrics page, the starter's included, so that the metrics socket
+  serves whatever it chooses as any process's metrics and state, and,
+  unless Yama's `ptrace_scope` is 1 or more, read and write another's
+  memory through `/proc/<pid>/mem`, which gives it whatever that process
+  holds, the backup server's channel to the ingest worker included
   ([ADR 0035](decisions/0035-the-backup-servers-channel-carries-no-key.md)).
   Where the starter makes cgroups, it can kill or freeze any server
   process by writing its cgroup's `cgroup.kill` or `cgroup.freeze`, and
