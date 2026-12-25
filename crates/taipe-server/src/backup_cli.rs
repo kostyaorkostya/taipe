@@ -2,7 +2,7 @@
 //! `admin restore`, `admin topic archive` and `admin topic unarchive`.
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, Read, Seek, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -83,9 +83,13 @@ pub(crate) fn backup(
     })?;
     let topics = admin.all_topics()?;
     let mut backup = BackupConnection::open(backup_socket)?;
-    let (mut sink, path): (Box<dyn Write>, _) = match output {
-        Output::File(path) => (Box::new(create(path)?), Some(path.clone())),
-        Output::Stdout => (Box::new(io::stdout().lock()), None),
+    let (file, path) = match output {
+        Output::File(path) => (Some(create(path)?), Some(path.clone())),
+        Output::Stdout => (None, None),
+    };
+    let mut sink: Box<dyn Write + '_> = match &file {
+        Some(file) => Box::new(file),
+        None => Box::new(io::stdout().lock()),
     };
     let mut writer = Written::new(Kind::Backup, &mut *sink)?;
     for record in audited {
@@ -110,8 +114,8 @@ pub(crate) fn backup(
     drop(writer);
     sink.flush()?;
     drop(sink);
-    if let Some(path) = &path {
-        sync(path)?;
+    if let (Some(file), Some(path)) = (&file, &path) {
+        sync(file, path)?;
     }
     backup.finish();
     match path {
@@ -142,15 +146,15 @@ pub(crate) fn archive(
     let mut backup = BackupConnection::open(backup_socket)?;
     let end = backup.pending_end(begun.operation, topic, clock)?;
     let section = Section { topic, end };
+    let mut sink = create(file)?;
     {
-        let mut sink = create(file)?;
         let mut writer = Written::new(Kind::ArchiveFile, &mut sink)?;
         backup.section(begun.operation, section, &mut writer)?;
         writer.finish()?;
     }
-    sync(file)?;
+    sync(&sink, file)?;
     backup.finish();
-    check_archive_file(file, section)?;
+    check_archive_file(sink, file, section)?;
     if !yes && !confirmed(name, file)? {
         admin.end();
         return Err(CliError::Declined);
@@ -382,9 +386,11 @@ impl Records {
     }
 }
 
-/// Creates `path` for a file the CLI writes, refusing one already there.
+/// Creates `path` for a file the CLI writes and reads back, refusing one
+/// already there.
 fn create(path: &Path) -> Result<File, CliError> {
     OpenOptions::new()
+        .read(true)
         .write(true)
         .create_new(true)
         .mode(0o600)
@@ -395,10 +401,10 @@ fn create(path: &Path) -> Result<File, CliError> {
         })
 }
 
-/// Syncs the file at `path` and the directory that holds it, since a file's
-/// own sync does not make its name durable (fsync(2)).
-fn sync(path: &Path) -> Result<(), CliError> {
-    File::open(path)?.sync_all()?;
+/// Syncs `file`, created at `path`, and the directory that holds it, since
+/// a file's own sync does not make its name durable (fsync(2)).
+fn sync(file: &File, path: &Path) -> Result<(), CliError> {
+    file.sync_all()?;
     let dir = match path.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir,
         _ => Path::new("."),
@@ -407,10 +413,12 @@ fn sync(path: &Path) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Reads the archive file at `path` back, checking every chunk and record
-/// and that it holds `section` alone, ending where it should.
-fn check_archive_file(path: &Path, section: Section) -> Result<(), CliError> {
-    let mut file = Records::new(Box::new(File::open(path)?));
+/// Reads the archive file `file`, created at `path`, back from its start,
+/// checking every chunk and record and that it holds `section` alone,
+/// ending where it should.
+fn check_archive_file(mut file: File, path: &Path, section: Section) -> Result<(), CliError> {
+    file.rewind()?;
+    let mut file = Records::new(Box::new(file));
     let mut fold = Fold::new(End::start(section.topic));
     let mut sections = Vec::new();
     while let Some(record) = file.next()? {

@@ -223,6 +223,16 @@ async fn an_archive_file_has_mode_0600_under_umask_000() {
     assert_eq!(archived_under("000").await, 0o600);
 }
 
+#[compio::test]
+async fn a_backup_file_is_written_under_a_umask_that_clears_its_owners_read() {
+    assert_eq!(backed_up_under("400").await, 0o200);
+}
+
+#[compio::test]
+async fn an_archive_file_is_written_and_checked_under_a_umask_that_clears_its_owners_read() {
+    assert_eq!(archived_under("400").await, 0o200);
+}
+
 #[test]
 fn the_same_entries_appended_at_other_times_back_up_to_other_bytes() {
     let lines: Vec<log::Line> = (0..30)
