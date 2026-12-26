@@ -291,6 +291,7 @@ mod tests {
     use std::process::{Command, Stdio};
 
     use rustix::process::Signal;
+    use taipe_core::clock::{Clock as _, SystemClock};
 
     use super::*;
 
@@ -314,15 +315,29 @@ mod tests {
 
     #[test]
     fn a_test_held_past_its_deadline_aborts_naming_itself() {
-        let spun = Command::new(env::current_exe().unwrap())
+        let mut spun = Command::new(env::current_exe().unwrap())
             .args(["--exact", "testing::tests::spinning_past_a_deadline"])
             .args(["--ignored", "--quiet"])
             .env(SPIN, "1")
             .stdout(Stdio::null())
-            .output()
+            .stderr(Stdio::piped())
+            .spawn()
             .unwrap();
-        assert_eq!(spun.status.signal(), Some(Signal::ABORT.as_raw()));
-        let stderr = String::from_utf8(spun.stderr).unwrap();
+        let within = Duration::from_secs(20);
+        let deadline = SystemClock.now() + within;
+        let status = loop {
+            if let Some(status) = spun.try_wait().unwrap() {
+                break status;
+            }
+            if SystemClock.now() >= deadline {
+                let _ = spun.kill();
+                let _ = spun.wait();
+                panic!("the spinning test did not end within {within:?}");
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(status.signal(), Some(Signal::ABORT.as_raw()));
+        let stderr = io::read_to_string(spun.stderr.take().unwrap()).unwrap();
         assert!(
             stderr.contains(
                 "testing::tests::spinning_past_a_deadline ran past its deadline of 100ms"

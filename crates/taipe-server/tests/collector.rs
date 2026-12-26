@@ -2,7 +2,8 @@ use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 use taipe_core::clock::{Clock as _, SystemClock};
@@ -346,22 +347,50 @@ fn gone(named: &Path) {
     }
 }
 
+/// Runs `command` and returns how it ended and its standard error, failing,
+/// and killing it, if it has not ended or its standard error is still open
+/// after [`WITHIN`].
+fn ended_within(command: &mut Command) -> (ExitStatus, String) {
+    let mut child = command
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let (read, reading) = mpsc::channel();
+    thread::spawn(move || read.send(std::io::read_to_string(stderr).unwrap()));
+    let deadline = SystemClock.now() + WITHIN;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if SystemClock.now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the child did not end within {WITHIN:?}");
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    let stderr = reading
+        .recv_timeout(deadline.saturating_duration_since(SystemClock.now()))
+        .expect("the child's standard error is held open after it ended");
+    (status, stderr)
+}
+
 #[test]
 fn a_test_held_past_its_deadline_aborts_naming_itself_and_kills_what_it_started() {
     let dir = TempDir::new().unwrap();
-    let spun = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "spinning_past_a_deadline",
-            "--ignored",
-            "--quiet",
-        ])
-        .env(SPIN_DIR, dir.path())
-        .stdout(Stdio::null())
-        .output()
-        .unwrap();
-    assert_eq!(spun.status.signal(), Some(Signal::ABORT.as_raw()));
-    let stderr = String::from_utf8(spun.stderr).unwrap();
+    let (status, stderr) = ended_within(
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "spinning_past_a_deadline",
+                "--ignored",
+                "--quiet",
+            ])
+            .env(SPIN_DIR, dir.path()),
+    );
+    assert_eq!(status.signal(), Some(Signal::ABORT.as_raw()));
     assert!(
         stderr.contains("spinning_past_a_deadline ran past its deadline of 100ms"),
         "{stderr}"
