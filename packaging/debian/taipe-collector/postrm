@@ -2,5 +2,5 @@
 set -e
 
 if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
-	systemctl daemon-reload
+  systemctl daemon-reload
 fi

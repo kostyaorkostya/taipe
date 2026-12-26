@@ -2,29 +2,29 @@
 set -e
 
 if [ "$1" = configure ]; then
-	if [ ! -e /etc/taipe/server.key ]; then
-		(umask 077 && head -c32 /dev/urandom >/etc/taipe/server.key)
-	fi
-	if [ -z "$2" ]; then
-		systemctl --no-reload enable taipe-ingest.socket taipe-query.socket taipe-admin.socket \
-			taipe-backup.socket taipe-metrics.socket taipe-server.service
-	fi
-	if [ -d /run/systemd/system ]; then
-		systemctl daemon-reload
-		case $(systemctl is-active taipe-server-restore.service || true) in
-		active | activating | reloading | refreshing)
-			echo "taipe-server-restore.service is running: the server's units were left as they are"
-			;;
-		*)
-			for socket in taipe-ingest.socket taipe-query.socket taipe-admin.socket taipe-backup.socket taipe-metrics.socket; do
-				if systemctl --quiet is-enabled "$socket"; then
-					systemctl start "$socket" || true
-				fi
-			done
-			if [ -n "$2" ]; then
-				systemctl try-restart taipe-server.service || true
-			fi
-			;;
-		esac
-	fi
+  if [ ! -e /etc/taipe/server.key ]; then
+    (umask 077 && head -c32 /dev/urandom >/etc/taipe/server.key)
+  fi
+  if [ -z "$2" ]; then
+    systemctl --no-reload enable taipe-ingest.socket taipe-query.socket taipe-admin.socket \
+      taipe-backup.socket taipe-metrics.socket taipe-server.service
+  fi
+  if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload
+    case $(systemctl is-active taipe-server-restore.service || true) in
+    active | activating | reloading | refreshing)
+      echo "taipe-server-restore.service is running: the server's units were left as they are"
+      ;;
+    *)
+      for socket in taipe-ingest.socket taipe-query.socket taipe-admin.socket taipe-backup.socket taipe-metrics.socket; do
+        if systemctl --quiet is-enabled "$socket"; then
+          systemctl start "$socket" || true
+        fi
+      done
+      if [ -n "$2" ]; then
+        systemctl try-restart taipe-server.service || true
+      fi
+      ;;
+    esac
+  fi
 fi

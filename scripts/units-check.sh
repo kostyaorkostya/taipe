@@ -9,14 +9,14 @@
 set -euo pipefail
 
 usage() {
-	echo "usage: ${0##*/} TAIPE.deb TAIPE-SERVER.deb TAIPE-COLLECTOR.deb" >&2
-	exit 2
+  echo "usage: ${0##*/} TAIPE.deb TAIPE-SERVER.deb TAIPE-COLLECTOR.deb" >&2
+  exit 2
 }
 
 [[ $# -eq 3 && -f $1 && -f $2 && -f $3 ]] || usage
 [[ $EUID -eq 0 && -d /run/systemd/system ]] || {
-	echo "${0##*/}: run as root under systemd" >&2
-	exit 2
+  echo "${0##*/}: run as root under systemd" >&2
+  exit 2
 }
 
 server_sockets=(taipe-ingest.socket taipe-query.socket taipe-admin.socket taipe-backup.socket taipe-metrics.socket)
@@ -29,32 +29,32 @@ address=127.0.0.1
 failed=0
 
 ok() {
-	echo "ok    $1"
+  echo "ok    $1"
 }
 
 fail() {
-	echo "FAIL  $1"
-	failed=1
+  echo "FAIL  $1"
+  failed=1
 }
 
 check() {
-	local what=$1
-	shift
-	if "$@"; then ok "$what"; else fail "$what"; fi
+  local what=$1
+  shift
+  if "$@"; then ok "$what"; else fail "$what"; fi
 }
 
 eventually() {
-	for _ in $(seq 150); do
-		"$@" && return 0
-		sleep 0.2
-	done
-	return 1
+  for _ in $(seq 150); do
+    "$@" && return 0
+    sleep 0.2
+  done
+  return 1
 }
 
 journal() {
-	journalctl --unit=taipe-server.service --unit=taipe-server-restore.service \
-		--unit=taipe-collector.service --unit=srv-taipe-roots-claude.mount \
-		--output=short-precise --no-pager || true
+  journalctl --unit=taipe-server.service --unit=taipe-server-restore.service \
+    --unit=taipe-collector.service --unit=srv-taipe-roots-claude.mount \
+    --output=short-precise --no-pager || true
 }
 
 trap 'if (($? || failed)); then journal; fi' EXIT
@@ -68,17 +68,17 @@ dpkg -i "$@"
 collector_uid=$(id -u taipe-collector)
 collector_gid=$(id -g taipe-collector)
 key_made() {
-	[[ $(stat -c '%s %a %U' /etc/taipe/server.key) == "32 600 root" ]]
+  [[ $(stat -c '%s %a %U' /etc/taipe/server.key) == "32 600 root" ]]
 }
 each_unit() {
-	local test=$1 unit
-	shift
-	for unit in "$@"; do
-		systemctl --quiet "$test" "$unit" || {
-			echo "$unit is $(systemctl "$test" "$unit")"
-			return 1
-		}
-	done
+  local test=$1 unit
+  shift
+  for unit in "$@"; do
+    systemctl --quiet "$test" "$unit" || {
+      echo "$unit is $(systemctl "$test" "$unit")"
+      return 1
+    }
+  done
 }
 check "installing taipe-server made the server's key, root's alone" key_made
 check "installing taipe-server enabled the server's sockets and unit" each_unit is-enabled "${server_units[@]}"
@@ -86,109 +86,109 @@ check "installing taipe-server started the server's sockets" each_unit is-active
 check "installing taipe-collector enabled nothing" test "$(systemctl is-enabled taipe-collector.service)" = disabled
 
 unit_file() {
-	systemctl show --property=FragmentPath --value "$1"
+  systemctl show --property=FragmentPath --value "$1"
 }
 verifies() {
-	local out
-	out=$(systemd-analyze verify --man=no "$(unit_file "$1")" 2>&1 | grep taipe || true)
-	[[ -z $out ]] || {
-		printf '%s\n' "$out"
-		return 1
-	}
+  local out
+  out=$(systemd-analyze verify --man=no "$(unit_file "$1")" 2>&1 | grep taipe || true)
+  [[ -z $out ]] || {
+    printf '%s\n' "$out"
+    return 1
+  }
 }
 exposed_at_most() {
-	systemd-analyze security --offline=yes --threshold="$2" --no-pager "$(unit_file "$1")" | grep -v '^✓' || true
-	systemd-analyze security --offline=yes --threshold="$2" --no-pager "$(unit_file "$1")" >/dev/null
+  systemd-analyze security --offline=yes --threshold="$2" --no-pager "$(unit_file "$1")" | grep -v '^✓' || true
+  systemd-analyze security --offline=yes --threshold="$2" --no-pager "$(unit_file "$1")" >/dev/null
 }
 for unit in "${server_units[@]}" "${restore_units[@]}"; do
-	check "$unit verifies without a warning" verifies "$unit"
+  check "$unit verifies without a warning" verifies "$unit"
 done
 check "taipe-server.service exposure at most 0.4" exposed_at_most taipe-server.service 4
 
 check "the server's unit is inactive before the first admin command" \
-	test "$(systemctl is-active taipe-server.service)" = inactive
+  test "$(systemctl is-active taipe-server.service)" = inactive
 set +e
 topic=$(taipe-server admin topic create agents | jq -r .id)
 topic_status=$?
 set -e
 topic_made() {
-	[[ $topic_status -eq 0 && $topic =~ ^[0-9a-f]+$ ]]
+  [[ $topic_status -eq 0 && $topic =~ ^[0-9a-f]+$ ]]
 }
 if topic_made; then
-	ok "the first admin command makes the topic through the admin socket"
+  ok "the first admin command makes the topic through the admin socket"
 else
-	fail "the first admin command makes the topic through the admin socket"
-	exit 1
+  fail "the first admin command makes the topic through the admin socket"
+  exit 1
 fi
 server_activated() {
-	[[ $(systemctl show --property=ActiveState --value taipe-server.service) =~ ^(active|activating)$ ]]
+  [[ $(systemctl show --property=ActiveState --value taipe-server.service) =~ ^(active|activating)$ ]]
 }
 check "the admin socket started the server's unit" server_activated
 if systemctl start "${server_units[@]}"; then
-	ok "systemd counts the server started once every process served"
+  ok "systemd counts the server started once every process served"
 else
-	fail "systemd counts the server started once every process served"
-	exit 1
+  fail "systemd counts the server started once every process served"
+  exit 1
 fi
 check "the server's status says every process serves" \
-	test "$(systemctl show --property=StatusText --value taipe-server.service)" = "every process serves"
+  test "$(systemctl show --property=StatusText --value taipe-server.service)" = "every process serves"
 taipe-server admin identity issue collector --write agents |
-	install -m 0600 /dev/stdin /etc/taipe/collector.credential
+  install -m 0600 /dev/stdin /etc/taipe/collector.credential
 sed -i "s/192\.0\.2\.10/$address/" /etc/taipe/collector.toml
 printf '[Service]\nIPAddressAllow=\nIPAddressAllow=%s\n' "$address" |
-	systemctl edit --stdin --drop-in=address.conf taipe-collector.service
+  systemctl edit --stdin --drop-in=address.conf taipe-collector.service
 sed "s/u:1000:990:1 g:1000:990:1/u:$(id -u agent):$(id -u taipe-collector):1 g:$(id -g agent):$(id -g taipe-collector):1/" \
-	/usr/share/doc/taipe-collector/examples/srv-taipe-roots-claude.mount >/etc/systemd/system/srv-taipe-roots-claude.mount
+  /usr/share/doc/taipe-collector/examples/srv-taipe-roots-claude.mount >/etc/systemd/system/srv-taipe-roots-claude.mount
 systemctl daemon-reload
 
 for unit in "${collector_units[@]}"; do
-	check "$unit verifies without a warning" verifies "$unit"
+  check "$unit verifies without a warning" verifies "$unit"
 done
 check "taipe-collector.service exposure at most 1.0" exposed_at_most taipe-collector.service 10
 check "the collector's unit allows the server's address alone" \
-	test "$(systemctl show --property=IPAddressAllow --value taipe-collector.service)" = "$address/32"
+  test "$(systemctl show --property=IPAddressAllow --value taipe-collector.service)" = "$address/32"
 
 marker=m$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')
 install -d -m 0700 -o agent -g agent ~agent/.claude ~agent/.claude/projects ~agent/.claude/projects/proj
 printf '{"type":"user","sessionId":"s1","uuid":"u1","timestamp":"2026-12-19T10:00:00.000Z","message":{"role":"user","content":"find %s please"}}\n' "$marker" |
-	install -m 0600 -o agent -g agent /dev/stdin ~agent/.claude/projects/proj/s1.jsonl
+  install -m 0600 -o agent -g agent /dev/stdin ~agent/.claude/projects/proj/s1.jsonl
 
 systemctl enable --now taipe-collector.service
 
 install -d -m 0700 -o reader -g reader ~reader/.config ~reader/.config/taipe
 taipe-server admin identity issue reader --allow agents=read,search |
-	install -m 0600 -o reader -g reader /dev/stdin ~reader/.config/taipe/reader.credential
+  install -m 0600 -o reader -g reader /dev/stdin ~reader/.config/taipe/reader.credential
 printf 'server = "%s:4434"\ncredential = "reader.credential"\n' "$address" |
-	install -m 0600 -o reader -g reader /dev/stdin ~reader/.config/taipe/query.toml
+  install -m 0600 -o reader -g reader /dev/stdin ~reader/.config/taipe/query.toml
 
 search() {
-	runuser -u reader -- taipe --config ~reader/.config/taipe/query.toml --topic "$topic" search "$@"
+  runuser -u reader -- taipe --config ~reader/.config/taipe/query.toml --topic "$topic" search "$@"
 }
 finds() {
-	grep -q "$1" < <(search "$1" 2>/dev/null)
+  grep -q "$1" < <(search "$1" 2>/dev/null)
 }
 check "the reader finds what the collector uploaded" eventually finds "$marker"
 
 server_status() {
-	taipe-server status --config /etc/taipe/server.toml --metrics-socket /run/taipe/metrics.sock
+  taipe-server status --config /etc/taipe/server.toml --metrics-socket /run/taipe/metrics.sock
 }
 processes_up() {
-	local processes
-	processes=$(server_status | jq -c 'select(.kind == "process")')
-	jq -se 'length > 1 and all(.running and .starts == 1 and .last_exit == null)' <<<"$processes" >/dev/null || {
-		printf '%s\n' "$processes"
-		return 1
-	}
+  local processes
+  processes=$(server_status | jq -c 'select(.kind == "process")')
+  jq -se 'length > 1 and all(.running and .starts == 1 and .last_exit == null)' <<<"$processes" >/dev/null || {
+    printf '%s\n' "$processes"
+    return 1
+  }
 }
 check "every process of the server runs, started once" processes_up
 
 sandboxed() {
-	local status
-	status=$(<"/proc/$1/status")
-	grep -q $'^NoNewPrivs:\t1$' <<<"$status" &&
-		grep -q $'^Seccomp:\t2$' <<<"$status" &&
-		grep -q $'^CapEff:\t0000000000000000$' <<<"$status" &&
-		grep -q $'^CapBnd:\t0000000000000000$' <<<"$status"
+  local status
+  status=$(<"/proc/$1/status")
+  grep -q $'^NoNewPrivs:\t1$' <<<"$status" &&
+    grep -q $'^Seccomp:\t2$' <<<"$status" &&
+    grep -q $'^CapEff:\t0000000000000000$' <<<"$status" &&
+    grep -q $'^CapBnd:\t0000000000000000$' <<<"$status"
 }
 
 cgroup=/sys/fs/cgroup$(systemctl show --property=ControlGroup --value taipe-server.service)
@@ -197,25 +197,25 @@ starter=$(systemctl show --property=MainPID --value taipe-server.service)
 collector=$(systemctl show --property=MainPID --value taipe-collector.service)
 check "the server runs its processes" test "${#server_pids[@]}" -gt 1
 for pid in "${server_pids[@]}" "$collector"; do
-	check "$(tr '\0' ' ' <"/proc/$pid/cmdline" | cut -c1-60) has no capability and a seccomp filter" sandboxed "$pid"
+  check "$(tr '\0' ' ' <"/proc/$pid/cmdline" | cut -c1-60) has no capability and a seccomp filter" sandboxed "$pid"
 done
 
 in_ns() {
-	local pid=$1
-	shift
-	nsenter --target "$pid" --mount "$@"
+  local pid=$1
+  shift
+  nsenter --target "$pid" --mount "$@"
 }
 as_collector() {
-	in_ns "$collector" setpriv --reuid="$collector_uid" --regid="$collector_gid" --clear-groups "$@"
+  in_ns "$collector" setpriv --reuid="$collector_uid" --regid="$collector_gid" --clear-groups "$@"
 }
 cannot_write() {
-	! as_collector touch /srv/taipe/roots/claude/proj/written 2>/dev/null
+  ! as_collector touch /srv/taipe/roots/claude/proj/written 2>/dev/null
 }
 mount_is_read_only() {
-	findmnt --noheadings --output OPTIONS --mountpoint /srv/taipe/roots/claude | tr , '\n' | grep -x ro >/dev/null
+  findmnt --noheadings --output OPTIONS --mountpoint /srv/taipe/roots/claude | tr , '\n' | grep -x ro >/dev/null
 }
 reader_cannot_reach() {
-	! runuser -u reader -- ls /srv/taipe >/dev/null 2>&1
+  ! runuser -u reader -- ls /srv/taipe >/dev/null 2>&1
 }
 
 check "the server sees no home directory" test -z "$(in_ns "$starter" ls -A /home)"
@@ -230,9 +230,9 @@ check "another user cannot reach the mount" reader_cannot_reach
 check "the agent's own file is still the agent's" test "$(stat -c %u ~agent/.claude/projects/proj/s1.jsonl)" = "$agent_uid"
 
 restarted() {
-	local now
-	now=$(systemctl show --property=MainPID --value "$1")
-	[[ $now != 0 && $now != "$2" ]]
+  local now
+  now=$(systemctl show --property=MainPID --value "$1")
+  [[ $now != 0 && $now != "$2" ]]
 }
 server_before=$(systemctl show --property=MainPID --value taipe-server.service)
 dpkg -i "$server_package"
@@ -245,11 +245,11 @@ check "reinstalling taipe-collector restarts the running collector" restarted ta
 files=$(mktemp -d)
 archive_file=$files/agents.archive
 backs_up() {
-	taipe-server admin backup "$files/$1" >/dev/null
+  taipe-server admin backup "$files/$1" >/dev/null
 }
 prints() {
-	local records
-	records=$(taipe-server print "$1") && grep -q "$marker" <<<"$records"
+  local records
+  records=$(taipe-server print "$1") && grep -q "$marker" <<<"$records"
 }
 check "a first backup is taken" backs_up 1
 check "a second backup is taken" backs_up 2
@@ -257,27 +257,27 @@ check "two backups of storage that has not changed are the same bytes" cmp "$fil
 check "print reads the first backup without --salvage" prints "$files/1"
 
 archives() {
-	taipe-server admin topic archive --yes agents "$archive_file" >/dev/null
+  taipe-server admin topic archive --yes agents "$archive_file" >/dev/null
 }
 lists_archived() {
-	taipe-server admin topic list | jq -e --arg id "$topic" 'any(.[]; .id == $id and .state == "archived")' >/dev/null
+  taipe-server admin topic list | jq -e --arg id "$topic" 'any(.[]; .id == $id and .state == "archived")' >/dev/null
 }
 search_denied() {
-	local refusal
-	if refusal=$(search --json "$marker" 2>/dev/null); then return 1; fi
-	jq -e '.refused == "denied"' <<<"$refusal" >/dev/null
+  local refusal
+  if refusal=$(search --json "$marker" 2>/dev/null); then return 1; fi
+  jq -e '.refused == "denied"' <<<"$refusal" >/dev/null
 }
 status_shows_archived() {
-	server_status | jq -se --arg id "$topic" 'any(.[]; .kind == "topic" and .id == $id and .state == "archived")' >/dev/null
+  server_status | jq -se --arg id "$topic" 'any(.[]; .kind == "topic" and .id == $id and .state == "archived")' >/dev/null
 }
 log=/var/lib/private/taipe/logs/$topic/log.db
 log_removed() {
-	[[ ! -e $log ]]
+  [[ ! -e $log ]]
 }
 collector_gave_up() {
-	[[ $(systemctl show --property=ActiveState --value taipe-collector.service) == failed &&
-		$(systemctl show --property=ExecMainStatus --value taipe-collector.service) == "$1" &&
-		$(systemctl show --property=NRestarts --value taipe-collector.service) == 0 ]]
+  [[ $(systemctl show --property=ActiveState --value taipe-collector.service) == failed &&
+    $(systemctl show --property=ExecMainStatus --value taipe-collector.service) == "$1" &&
+    $(systemctl show --property=NRestarts --value taipe-collector.service) == 0 ]]
 }
 check "the topic's log is in place before the archiving" test -e "$log"
 check "the topic archives with the collector running" archives
@@ -292,11 +292,11 @@ sleep 1
 check "the collector's unit stays down" collector_gave_up 3
 
 unarchives() {
-	taipe-server admin topic unarchive agents "$archive_file" >/dev/null
+  taipe-server admin topic unarchive agents "$archive_file" >/dev/null
 }
 finds_none() {
-	local hits
-	hits=$(search "$1" 2>/dev/null) && ! grep -q "$1" <<<"$hits"
+  local hits
+  hits=$(search "$1" 2>/dev/null) && ! grep -q "$1" <<<"$hits"
 }
 check "the topic unarchives" unarchives
 check "the reader finds the first marker again" eventually finds "$marker"
@@ -306,31 +306,31 @@ check "the reader finds the second marker, written to the unarchived topic" even
 
 restore_admin=(taipe-server admin --socket /run/taipe-restore/admin.sock --backup-socket /run/taipe-restore/backup.sock)
 restore_unit_failed() {
-	[[ $(systemctl show --property=ActiveState --value taipe-server-restore.service) == failed &&
-		$(systemctl show --property=SubState --value taipe-server-restore.service) == failed ]]
+  [[ $(systemctl show --property=ActiveState --value taipe-server-restore.service) == failed &&
+    $(systemctl show --property=SubState --value taipe-server-restore.service) == failed ]]
 }
 server_units_stopped() {
-	local unit state
-	for unit in "${server_units[@]}"; do
-		state=$(systemctl show --property=ActiveState --value "$unit")
-		[[ $state == inactive ]] || {
-			echo "$unit is $state"
-			return 1
-		}
-	done
+  local unit state
+  for unit in "${server_units[@]}"; do
+    state=$(systemctl show --property=ActiveState --value "$unit")
+    [[ $state == inactive ]] || {
+      echo "$unit is $state"
+      return 1
+    }
+  done
 }
 restore_refused() {
-	! systemctl start taipe-server-restore.service 2>/dev/null && eventually restore_unit_failed
+  ! systemctl start taipe-server-restore.service 2>/dev/null && eventually restore_unit_failed
 }
 restores() {
-	"${restore_admin[@]}" restore "$files/3" >/dev/null
+  "${restore_admin[@]}" restore "$files/3" >/dev/null
 }
 finds_both() {
-	finds "$marker" && finds "$second"
+  finds "$marker" && finds "$second"
 }
 log_ends_at() {
-	server_status | jq -se --arg id "$topic" --argjson end "$1" \
-		'$end > 0 and any(.[]; .kind == "topic" and .id == $id and .log_end == $end)' >/dev/null
+  server_status | jq -se --arg id "$topic" --argjson end "$1" \
+    '$end > 0 and any(.[]; .kind == "topic" and .id == $id and .log_end == $end)' >/dev/null
 }
 log_end=$(server_status | jq -r --arg id "$topic" 'select(.kind == "topic" and .id == $id) | .log_end')
 check "a third backup is taken" backs_up 3

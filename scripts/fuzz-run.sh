@@ -14,11 +14,11 @@ corpus=$(mktemp -d)
 trap 'rm -rf "$corpus"' EXIT
 
 for source in fuzz_targets/*.rs; do
-	target=$(basename "$source" .rs)
-	seeds=()
-	if [[ -d seeds/$target ]]; then
-		seeds=("seeds/$target")
-	fi
-	mkdir "$corpus/$target"
-	cargo fuzz run --target "$host" "$target" "$corpus/$target" "${seeds[@]}" -- -runs="$runs" -seed="$seed"
+  target=$(basename "$source" .rs)
+  seeds=()
+  if [[ -d seeds/$target ]]; then
+    seeds=("seeds/$target")
+  fi
+  mkdir "$corpus/$target"
+  cargo fuzz run --target "$host" "$target" "$corpus/$target" "${seeds[@]}" -- -runs="$runs" -seed="$seed"
 done

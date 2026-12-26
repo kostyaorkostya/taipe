@@ -2,5 +2,5 @@
 set -e
 
 if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
-	systemctl stop taipe-collector.service || true
+  systemctl stop taipe-collector.service || true
 fi

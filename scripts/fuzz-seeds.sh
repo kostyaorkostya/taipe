@@ -14,9 +14,9 @@ git -C "$checkout" fetch --quiet --depth 1 "$suite" "$commit"
 git -C "$checkout" checkout --quiet FETCH_HEAD
 
 for target in parse_claude_code parse_antigravity_cli; do
-	corpus=$root/fuzz/corpus/$target
-	mkdir -p "$corpus"
-	cp "$checkout"/test_parsing/*.json "$corpus"/
-	cp "$root"/fuzz/seeds/"$target"/* "$corpus"/
-	echo "$(find "$corpus" -type f | wc -l) seeds in $corpus"
+  corpus=$root/fuzz/corpus/$target
+  mkdir -p "$corpus"
+  cp "$checkout"/test_parsing/*.json "$corpus"/
+  cp "$root"/fuzz/seeds/"$target"/* "$corpus"/
+  echo "$(find "$corpus" -type f | wc -l) seeds in $corpus"
 done

@@ -12,4 +12,7 @@ trim_trailing_whitespace = true
 indent_size = 2
 
 [*.sh]
-indent_style = tab
+indent_size = 2
+
+[packaging/debian/*/{postinst,postrm,prerm}]
+indent_size = 2

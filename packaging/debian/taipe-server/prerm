@@ -2,6 +2,6 @@
 set -e
 
 if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
-	systemctl stop taipe-server-restore.service taipe-restore-admin.socket taipe-restore-backup.socket \
-		taipe-server.service taipe-ingest.socket taipe-query.socket taipe-admin.socket taipe-backup.socket taipe-metrics.socket || true
+  systemctl stop taipe-server-restore.service taipe-restore-admin.socket taipe-restore-backup.socket \
+    taipe-server.service taipe-ingest.socket taipe-query.socket taipe-admin.socket taipe-backup.socket taipe-metrics.socket || true
 fi

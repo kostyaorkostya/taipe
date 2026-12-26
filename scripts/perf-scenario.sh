@@ -6,8 +6,8 @@
 set -euo pipefail
 
 usage() {
-	echo "usage: ${0##*/} smoke|large DIST TARGET CGROUP RUNS" >&2
-	exit 2
+  echo "usage: ${0##*/} smoke|large DIST TARGET CGROUP RUNS" >&2
+  exit 2
 }
 
 [[ $# -eq 5 ]] || usage
@@ -24,10 +24,10 @@ corpus=$repo/perf/corpora/$scenario
 bench=$dist/taipe-bench-$target
 
 binaries() {
-	local suffix=$1
-	printf '%s\n' --server "$dist/taipe-server-$target$suffix" \
-		--collector "$dist/taipe-collector-$target$suffix" \
-		--bench "$bench"
+  local suffix=$1
+  printf '%s\n' --server "$dist/taipe-server-$target$suffix" \
+    --collector "$dist/taipe-collector-$target$suffix" \
+    --bench "$bench"
 }
 
 mkdir -p "$repo/perf/corpora" "$runs"
@@ -35,14 +35,14 @@ mkdir -p "$repo/perf/corpora" "$runs"
 mapfile -t stripped < <(binaries "")
 mapfile -t symbols < <(binaries .symbols)
 "$perf" run "$repo/perf/scenarios/$scenario-index.toml" --run-dir "$runs/$scenario-index" \
-	--cgroup "$cgroup" "${stripped[@]}" --keep-data
+  --cgroup "$cgroup" "${stripped[@]}" --keep-data
 data=$(jq -r .data.path "$runs/$scenario-index/manifest.json")
 "$bench" queries "$data"/data/indexes/*/index.db "$corpus/queries.jsonl" --seed 1 --per-cell 8
 rm -r "$data"
 
 status=0
 "$perf" run "$repo/perf/scenarios/$scenario.toml" --run-dir "$runs/$scenario" \
-	--cgroup "$cgroup" "${stripped[@]}" || status=$?
+  --cgroup "$cgroup" "${stripped[@]}" || status=$?
 "$perf" run "$repo/perf/scenarios/$scenario.toml" --run-dir "$runs/$scenario-profiled" \
-	--cgroup "$cgroup" "${symbols[@]}" --profile || status=$?
+  --cgroup "$cgroup" "${symbols[@]}" --profile || status=$?
 exit "$status"
