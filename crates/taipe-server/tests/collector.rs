@@ -306,10 +306,10 @@ async fn a_second_connection_of_an_identity_fences_the_first() {
 
 const SPIN_DIR: &str = "TAIPE_TEST_SPIN_DIR";
 
-/// Starts a server and a process of its own, as a test that spawns a
-/// collector does, writes their pids into the directory `SPIN_DIR` names,
-/// and spins without yielding past a short deadline. Run in a process of its
-/// own by
+/// Starts a server, a process of its own, as a test that spawns a collector
+/// does, and a shell whose child neither execs nor dies with it, writes
+/// their pids into the directory `SPIN_DIR` names, and spins without
+/// yielding past a short deadline. Run in a process of its own by
 /// [`a_test_held_past_its_deadline_aborts_naming_itself_and_kills_what_it_started`],
 /// since the deadline aborts the whole process.
 #[test]
@@ -321,8 +321,20 @@ fn spinning_past_a_deadline() {
     let dir = Path::new(&dir);
     let (server, _) = served(dir);
     let other = Collector(Command::new("sleep").arg("600").spawn().unwrap());
+    let grandchild = dir.join("grandchild");
+    let _shell = Collector(
+        Command::new("sh")
+            .arg("-c")
+            .arg(r#"sleep 600.5 & echo $! > "$0.new" && mv "$0.new" "$0"; wait; true"#)
+            .arg(&grandchild)
+            .spawn()
+            .unwrap(),
+    );
     fs::write(dir.join("starter"), server.starter.id().to_string()).unwrap();
     fs::write(dir.join("other"), other.0.id().to_string()).unwrap();
+    while !grandchild.exists() {
+        thread::sleep(Duration::from_millis(10));
+    }
     let _deadline = support::Deadline::within(Duration::from_millis(100));
     loop {
         std::hint::spin_loop();
@@ -333,6 +345,7 @@ fn spinning_past_a_deadline() {
 /// zombie.
 fn gone(named: &Path) {
     let pid = fs::read_to_string(named).unwrap();
+    let pid = pid.trim();
     let deadline = SystemClock.now() + WITHIN;
     while let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
         if stat.rsplit_once(") ").unwrap().1.starts_with('Z') {
@@ -397,4 +410,5 @@ fn a_test_held_past_its_deadline_aborts_naming_itself_and_kills_what_it_started(
     );
     gone(&dir.path().join("starter"));
     gone(&dir.path().join("other"));
+    gone(&dir.path().join("grandchild"));
 }

@@ -21,7 +21,7 @@ use compio::net::TcpStream;
 use curve25519_dalek::MontgomeryPoint;
 use hex::FromHex;
 use rustix::io::{FdFlags, fcntl_setfd};
-use rustix::process::{Pid, Signal, kill_process};
+use rustix::process::{Pid, Signal, getpid, kill_process, set_child_subreaper};
 use taipe_backup::{Event as FileEvent, Kind, Reader, Writer};
 use taipe_core::index::Timestamp;
 use taipe_core::log::{self, Appended, Harness};
@@ -47,15 +47,16 @@ pub struct Server {
     _deadline: Deadline,
 }
 
-/// Kills every process the test binary started and aborts it, naming the
-/// test that made the deadline, if it is still held past
+/// Kills the processes the test binary started, and theirs, and aborts it,
+/// naming the test that made the deadline, if it is still held past
 /// [`Deadline::AFTER`].
 ///
 /// A thread of its own does it, outside the test's executor, so that it ends
 /// a test spinning in a poll that never returns, or waiting on a starter
 /// that restarts a process forever. The processes are killed first, since
 /// the abort would leave them running, holding open whatever output of the
-/// test binary they inherited; a starter's processes follow it.
+/// test binary they inherited. A process another test thread starts after
+/// the last pass over them is left running.
 pub struct Deadline {
     _held: Sender<()>,
 }
@@ -81,30 +82,60 @@ impl Deadline {
                     std::io::stderr(),
                     "{test} ran past its deadline of {limit:?}"
                 );
-                Self::kill_children();
+                Self::kill_descendants();
                 process::abort();
             }
         });
         Self { _held: held }
     }
 
-    /// Kills every process whose parent is this one.
-    fn kill_children() {
+    /// How many passes [`Self::kill_descendants`] makes at most, 10 ms
+    /// apart: far more than the depth of any tree of processes a test
+    /// starts.
+    const PASSES: usize = 100;
+
+    /// Kills every live process below this one, pass after pass, until a
+    /// pass finds none.
+    ///
+    /// As a child subreaper this process becomes the parent of each orphan
+    /// below it, so that a process whose parent was killed is a child in
+    /// the next pass. Made one only here: before, every worker a starter
+    /// leaves would become a zombie child of the test binary rather than
+    /// be gone, as the tests that check a worker is gone expect.
+    fn kill_descendants() {
+        let _ = set_child_subreaper(Some(getpid()));
+        for _ in 0..Self::PASSES {
+            if Self::kill_children() == 0 {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Kills every process whose parent is this one and that is not a
+    /// zombie, returning how many.
+    fn kill_children() -> usize {
         let me = process::id().to_string();
+        let mut killed = 0;
         for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
             let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
                 continue;
             };
-            let parent = stat
-                .rsplit_once(") ")
-                .and_then(|(_, fields)| fields.split(' ').nth(1));
+            let Some((_, fields)) = stat.rsplit_once(") ") else {
+                continue;
+            };
+            let mut fields = fields.split(' ');
+            let (state, parent) = (fields.next(), fields.next());
             let pid = entry.file_name().to_str().and_then(|pid| pid.parse().ok());
             if parent == Some(me.as_str())
+                && state != Some("Z")
                 && let Some(pid) = pid.and_then(Pid::from_raw)
             {
                 let _ = kill_process(pid, Signal::KILL);
+                killed += 1;
             }
         }
+        killed
     }
 }
 
