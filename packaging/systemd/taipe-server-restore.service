@@ -3,6 +3,10 @@ Description=taipe server in restore mode
 Requires=taipe-restore-admin.socket taipe-restore-backup.socket
 After=taipe-restore-admin.socket taipe-restore-backup.socket taipe-server.service taipe-ingest.socket taipe-query.socket taipe-admin.socket taipe-backup.socket taipe-metrics.socket
 Conflicts=taipe-server.service taipe-ingest.socket taipe-query.socket taipe-admin.socket taipe-backup.socket taipe-metrics.socket
+# A refusal is retried until five starts fall within this interval. The
+# default 10 s is never reached where a refused start takes over 2 s, and
+# the unit is then restarted forever.
+StartLimitIntervalSec=5min
 
 [Service]
 Type=notify
