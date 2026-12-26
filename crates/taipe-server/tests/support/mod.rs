@@ -757,6 +757,16 @@ pub fn wait_for(mut done: impl FnMut() -> bool, what: &str) {
     }
 }
 
+/// Waits until a server listens on the Unix socket at `path`. The socket
+/// file exists from the bind, before the listen, and a connection in
+/// between is refused.
+pub fn wait_listening(path: &Path) {
+    wait_for(
+        || std::os::unix::net::UnixStream::connect(path).is_ok(),
+        "server listening on the socket",
+    );
+}
+
 /// Returns every record of the file at `path`, read strictly.
 pub fn records(path: &Path) -> Vec<Record> {
     let mut reader = Reader::new();

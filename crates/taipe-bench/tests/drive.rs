@@ -405,8 +405,8 @@ impl Serving {
         let server = Server::start(dir.path(), extra);
         let socket = dir.path().join("admin.sock");
         let deadline = SystemClock.now() + WITHIN;
-        while !socket.exists() {
-            assert!(SystemClock.now() < deadline, "no admin socket");
+        while std::os::unix::net::UnixStream::connect(&socket).is_err() {
+            assert!(SystemClock.now() < deadline, "no admin server listening");
             thread::sleep(Duration::from_millis(10));
         }
         let admin = |args: &[&str]| -> String {

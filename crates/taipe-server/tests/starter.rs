@@ -1204,11 +1204,7 @@ async fn an_identity_issued_with_the_admin_cli_appends_until_revoked() {
     std::fs::create_dir(dir.path().join("data")).unwrap();
     let server = Server::start(dir.path(), "");
     let socket = dir.path().join("admin.sock");
-    let deadline = SystemClock.now() + WITHIN;
-    while !socket.exists() {
-        assert!(SystemClock.now() < deadline, "no admin socket");
-        thread::sleep(Duration::from_millis(10));
-    }
+    support::wait_listening(&socket);
     let json = |out: String| -> serde_json::Value { serde_json::from_str(&out).unwrap() };
     let created = json(cli(&socket, &["topic", "create", "work"]));
     assert_eq!(created["name"], "work");
@@ -1274,11 +1270,7 @@ async fn a_credential_keygen_made_and_the_admin_cli_granted_completes_a_handshak
     std::fs::create_dir(dir.path().join("data")).unwrap();
     let server = Server::start(dir.path(), "");
     let socket = dir.path().join("admin.sock");
-    let deadline = SystemClock.now() + WITHIN;
-    while !socket.exists() {
-        assert!(SystemClock.now() < deadline, "no admin socket");
-        thread::sleep(Duration::from_millis(10));
-    }
+    support::wait_listening(&socket);
     let path = dir.path().join("laptop.json");
     let server_key = hex::encode(server.public());
     let keygen = <taipe_client::Keygen as argh::FromArgs>::from_args(
@@ -1321,11 +1313,7 @@ fn the_admin_cli_allows_and_disallows_topics_and_list_by_name() {
     std::fs::create_dir(dir.path().join("data")).unwrap();
     let _server = Server::start(dir.path(), "");
     let socket = dir.path().join("admin.sock");
-    let deadline = SystemClock.now() + WITHIN;
-    while !socket.exists() {
-        assert!(SystemClock.now() < deadline, "no admin socket");
-        thread::sleep(Duration::from_millis(10));
-    }
+    support::wait_listening(&socket);
     let json = |out: String| -> serde_json::Value { serde_json::from_str(&out).unwrap() };
     for name in ["work", "play"] {
         cli(&socket, &["topic", "create", name]);
@@ -1420,11 +1408,7 @@ async fn an_identity_allowed_two_topics_searches_each_over_the_wire() {
     std::fs::create_dir(dir.path().join("data")).unwrap();
     let server = Server::start(dir.path(), "");
     let socket = dir.path().join("admin.sock");
-    let deadline = SystemClock.now() + WITHIN;
-    while !socket.exists() {
-        assert!(SystemClock.now() < deadline, "no admin socket");
-        thread::sleep(Duration::from_millis(10));
-    }
+    support::wait_listening(&socket);
     let json = |out: String| -> serde_json::Value { serde_json::from_str(&out).unwrap() };
     let mut ids = HashMap::new();
     for name in ["work", "play"] {
@@ -1867,11 +1851,7 @@ async fn the_query_cli_searches_and_shows_what_a_collector_appended() {
     std::fs::write(temp.join("kept"), b"x").unwrap();
     let server = Server::start(dir.path(), "[temp]\nspill = 0\n");
     let socket = dir.path().join("admin.sock");
-    let deadline = SystemClock.now() + WITHIN;
-    while !socket.exists() {
-        assert!(SystemClock.now() < deadline, "no admin socket");
-        thread::sleep(Duration::from_millis(10));
-    }
+    support::wait_listening(&socket);
     let json = |out: String| -> serde_json::Value { serde_json::from_str(&out).unwrap() };
     cli(&socket, &["topic", "create", "work"]);
     let writer = json(cli(
@@ -2715,11 +2695,7 @@ async fn a_cursor_pages_its_own_search_alone_and_not_past_a_restart() {
     let dir = TempDir::new().unwrap();
     let server = Server::start(dir.path(), "");
     let socket = dir.path().join("admin.sock");
-    let deadline = SystemClock.now() + WITHIN;
-    while !socket.exists() {
-        assert!(SystemClock.now() < deadline, "no admin socket");
-        thread::sleep(Duration::from_millis(10));
-    }
+    support::wait_listening(&socket);
     cli(&socket, &["topic", "create", "work"]);
     let writer: serde_json::Value = serde_json::from_str(&cli(
         &socket,
