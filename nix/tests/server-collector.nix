@@ -212,7 +212,7 @@
           f"runuser -u agent -- install -d -m 0700 {os.path.dirname(agent_root)}"
           f" {agent_root} {agent_root}/proj",
           f"printf '%s\\n' {shlex.quote(transcript_line('u1', '2026-12-19T10:00:00.000Z', marker))}"
-          f" | runuser -u agent -- install -m 0600 /dev/stdin {transcript}",
+          f" | install -m 0600 -o agent -g users /dev/stdin {transcript}",
       )
 
       collector.succeed("systemctl start taipe-collector.service")
