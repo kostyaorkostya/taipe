@@ -305,10 +305,11 @@ async fn a_second_connection_of_an_identity_fences_the_first() {
 
 const SPIN_DIR: &str = "TAIPE_TEST_SPIN_DIR";
 
-/// Starts a server on the directory `SPIN_DIR` names, writes its starter's
-/// pid there, and spins without yielding past a short deadline. Run in a
-/// process of its own by
-/// [`a_test_held_past_its_deadline_aborts_naming_itself_and_kills_the_starter`],
+/// Starts a server and a process of its own, as a test that spawns a
+/// collector does, writes their pids into the directory `SPIN_DIR` names,
+/// and spins without yielding past a short deadline. Run in a process of its
+/// own by
+/// [`a_test_held_past_its_deadline_aborts_naming_itself_and_kills_what_it_started`],
 /// since the deadline aborts the whole process.
 #[test]
 #[ignore = "run as a child process by the deadline's test"]
@@ -316,20 +317,37 @@ fn spinning_past_a_deadline() {
     let Some(dir) = std::env::var_os(SPIN_DIR) else {
         return;
     };
-    let (server, _) = served(Path::new(&dir));
-    fs::write(
-        Path::new(&dir).join("starter"),
-        server.starter.id().to_string(),
-    )
-    .unwrap();
-    let _deadline = support::Deadline::within(Duration::from_millis(100), &server.starter);
+    let dir = Path::new(&dir);
+    let (server, _) = served(dir);
+    let other = Collector(Command::new("sleep").arg("600").spawn().unwrap());
+    fs::write(dir.join("starter"), server.starter.id().to_string()).unwrap();
+    fs::write(dir.join("other"), other.0.id().to_string()).unwrap();
+    let _deadline = support::Deadline::within(Duration::from_millis(100));
     loop {
         std::hint::spin_loop();
     }
 }
 
+/// Waits until the process whose pid the file `named` holds is gone or a
+/// zombie.
+fn gone(named: &Path) {
+    let pid = fs::read_to_string(named).unwrap();
+    let deadline = SystemClock.now() + WITHIN;
+    while let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
+        if stat.rsplit_once(") ").unwrap().1.starts_with('Z') {
+            return;
+        }
+        assert!(
+            SystemClock.now() < deadline,
+            "{} lives on: {stat}",
+            named.display()
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
-fn a_test_held_past_its_deadline_aborts_naming_itself_and_kills_the_starter() {
+fn a_test_held_past_its_deadline_aborts_naming_itself_and_kills_what_it_started() {
     let dir = TempDir::new().unwrap();
     let spun = Command::new(std::env::current_exe().unwrap())
         .args([
@@ -348,13 +366,6 @@ fn a_test_held_past_its_deadline_aborts_naming_itself_and_kills_the_starter() {
         stderr.contains("spinning_past_a_deadline ran past its deadline of 100ms"),
         "{stderr}"
     );
-    let starter = fs::read_to_string(dir.path().join("starter")).unwrap();
-    let deadline = SystemClock.now() + WITHIN;
-    while let Ok(stat) = fs::read_to_string(format!("/proc/{starter}/stat")) {
-        if stat.rsplit_once(") ").unwrap().1.starts_with('Z') {
-            break;
-        }
-        assert!(SystemClock.now() < deadline, "the starter lives on: {stat}");
-        thread::sleep(Duration::from_millis(10));
-    }
+    gone(&dir.path().join("starter"));
+    gone(&dir.path().join("other"));
 }

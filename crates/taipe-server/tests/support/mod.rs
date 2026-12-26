@@ -47,13 +47,15 @@ pub struct Server {
     _deadline: Deadline,
 }
 
-/// Kills a starter and aborts the test binary, naming the test that made
-/// the deadline, if it is still held past [`Deadline::AFTER`].
+/// Kills every process the test binary started and aborts it, naming the
+/// test that made the deadline, if it is still held past
+/// [`Deadline::AFTER`].
 ///
 /// A thread of its own does it, outside the test's executor, so that it ends
 /// a test spinning in a poll that never returns, or waiting on a starter
-/// that restarts a process forever. The starter is killed first, since the
-/// abort would leave it running; its processes follow it.
+/// that restarts a process forever. The processes are killed first, since
+/// the abort would leave them running, holding open whatever output of the
+/// test binary they inherited; a starter's processes follow it.
 pub struct Deadline {
     _held: Sender<()>,
 }
@@ -64,9 +66,12 @@ impl Deadline {
     /// passing test on a loaded runner.
     const AFTER: Duration = Duration::from_mins(5);
 
-    pub fn within(limit: Duration, starter: &Child) -> Self {
+    pub fn start() -> Self {
+        Self::within(Self::AFTER)
+    }
+
+    pub fn within(limit: Duration) -> Self {
         let test = thread::current().name().unwrap_or("a test").to_owned();
-        let starter = Pid::from_child(starter);
         let (held, watching) = mpsc::channel();
         thread::spawn(move || {
             if watching.recv_timeout(limit) == Err(RecvTimeoutError::Timeout) {
@@ -76,11 +81,30 @@ impl Deadline {
                     std::io::stderr(),
                     "{test} ran past its deadline of {limit:?}"
                 );
-                let _ = kill_process(starter, Signal::KILL);
+                Self::kill_children();
                 process::abort();
             }
         });
         Self { _held: held }
+    }
+
+    /// Kills every process whose parent is this one.
+    fn kill_children() {
+        let me = process::id().to_string();
+        for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            let parent = stat
+                .rsplit_once(") ")
+                .and_then(|(_, fields)| fields.split(' ').nth(1));
+            let pid = entry.file_name().to_str().and_then(|pid| pid.parse().ok());
+            if parent == Some(me.as_str())
+                && let Some(pid) = pid.and_then(Pid::from_raw)
+            {
+                let _ = kill_process(pid, Signal::KILL);
+            }
+        }
     }
 }
 
@@ -305,7 +329,7 @@ impl Server {
             }
         });
         Self {
-            _deadline: Deadline::within(Deadline::AFTER, &starter),
+            _deadline: Deadline::start(),
             starter,
             lines,
         }
