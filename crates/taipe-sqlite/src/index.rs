@@ -1579,10 +1579,21 @@ impl<'c> IndexTx<'c> {
         let position = self.0.checkpoint_at_or_before(Lsn::MAX)?.lsn;
         batch.assert_follows(position);
         let mut trainable = 0;
+        let mut inserted = Vec::with_capacity(batch.docs.len());
         for doc in &batch.docs {
-            if self.insert(topic, doc, encoder)? {
+            if let Some(id) = self.insert(topic, doc, encoder)? {
                 trainable += Doc::trainable(doc.text.len() as u64, doc.truncated);
+                inserted.push((id, doc.text));
             }
+        }
+        // FTS5 flushes its pending terms to a new segment at the start of each
+        // statement that writes `docs`, so the batch's docs are added to
+        // `docs_fts` after all of them, as one segment.
+        let mut fts = self
+            .0
+            .prepare_cached("INSERT INTO docs_fts (rowid, text) VALUES (:id, :text)")?;
+        for (id, text) in inserted {
+            fts.execute(named_params! { ":id": id, ":text": text })?;
         }
         self.0
             .prepare_cached("UPDATE header SET trainable = trainable + :trainable")?
@@ -1710,9 +1721,16 @@ impl<'c> IndexTx<'c> {
         )?)
     }
 
-    fn insert(&self, topic: TopicId, doc: &DocRef<'_>, encoder: &mut Encoder) -> Result<bool> {
+    /// Adds `doc` to `docs` but not to `docs_fts`, unless a copy of it is
+    /// stored, and returns its row's id.
+    fn insert(
+        &self,
+        topic: TopicId,
+        doc: &DocRef<'_>,
+        encoder: &mut Encoder,
+    ) -> Result<Option<i64>> {
         if self.0.stored_copy(doc.key, doc.id.n)?.is_some() {
-            return Ok(false);
+            return Ok(None);
         }
         let key = StoredKey::from(&doc.key);
         let rows = doc.rows(topic);
@@ -1765,10 +1783,7 @@ impl<'c> IndexTx<'c> {
                 },
                 |row| row.get("id"),
             )?;
-        self.0
-            .prepare_cached("INSERT INTO docs_fts (rowid, text) VALUES (:id, :text)")?
-            .execute(named_params! { ":id": id, ":text": doc.text })?;
-        Ok(true)
+        Ok(Some(id))
     }
 }
 
@@ -2004,6 +2019,39 @@ mod tests {
         assert_eq!(found("köln"), [1]);
         assert_eq!(found(r#""hi""#), [2]);
         assert_eq!(found("PLAIN"), [3]);
+    }
+
+    /// Returns the segments of `docs_fts`, from its structure record: a
+    /// 4-byte cookie, a 4-byte version for a structure V2, then the levels
+    /// and the segments as varints, each below 128 here.
+    fn fts_segments(index: &SqliteIndex) -> u8 {
+        let structure: Vec<u8> = index
+            .db
+            .conn
+            .query_row("SELECT block FROM docs_fts_data WHERE id = 10", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let at = if structure[4..8] == *b"\xff\x00\x00\x01" {
+            8
+        } else {
+            4
+        };
+        assert!(structure[at] < 0x80 && structure[at + 1] < 0x80);
+        structure[at + 1]
+    }
+
+    #[test]
+    fn a_batch_adds_one_fts_segment() {
+        let mut index = in_memory();
+        index.reset(HEADER).unwrap();
+        let docs: Vec<_> = (1..=40)
+            .map(|lsn| doc(lsn, 0, &format!("k{lsn}"), &format!("doc {lsn} term{lsn}")))
+            .collect();
+        apply(&mut index, 40, docs);
+        assert_eq!(fts_segments(&index), 1);
+        apply(&mut index, 41, vec![doc(41, 0, "k41", "doc 41")]);
+        assert_eq!(fts_segments(&index), 2);
     }
 
     #[test]
