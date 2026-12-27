@@ -2022,8 +2022,8 @@ mod tests {
     }
 
     /// Returns the segments of `docs_fts`, from its structure record: a
-    /// 4-byte cookie, a 4-byte version for a structure V2, then the levels
-    /// and the segments as varints, each below 128 here.
+    /// 4-byte cookie, the 4-byte mark of a structure V2, then the levels and
+    /// the segments as varints, each below 128 here.
     fn fts_segments(index: &SqliteIndex) -> u8 {
         let structure: Vec<u8> = index
             .db
@@ -2032,13 +2032,9 @@ mod tests {
                 row.get(0)
             })
             .unwrap();
-        let at = if structure[4..8] == *b"\xff\x00\x00\x01" {
-            8
-        } else {
-            4
-        };
-        assert!(structure[at] < 0x80 && structure[at + 1] < 0x80);
-        structure[at + 1]
+        assert_eq!(structure[4..8], *b"\xff\x00\x00\x01");
+        assert!(structure[8] < 0x80 && structure[9] < 0x80);
+        structure[9]
     }
 
     #[test]
