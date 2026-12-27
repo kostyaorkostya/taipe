@@ -1,13 +1,15 @@
 use std::ops::Range;
 
+use memchr::memmem::Finder;
+
 use super::fold::{fold, fold_into};
 
 /// Decides whether a doc's text matches a query's terms: `grep -F -i` per
 /// term, with case folded by [`fold`].
 #[derive(Clone, Debug)]
 pub(super) struct Matcher {
-    terms: Vec<String>,
-    exclude: Vec<String>,
+    terms: Vec<Finder<'static>>,
+    exclude: Vec<Finder<'static>>,
 }
 
 impl Matcher {
@@ -15,7 +17,10 @@ impl Matcher {
         let folded = |terms: &[String]| {
             terms
                 .iter()
-                .map(|term| term.chars().map(fold).collect())
+                .map(|term| {
+                    let term: String = term.chars().map(fold).collect();
+                    Finder::new(&term).into_owned()
+                })
                 .collect()
         };
         Self {
@@ -43,12 +48,12 @@ impl Matcher {
         if self
             .exclude
             .iter()
-            .any(|term| folded.contains(term.as_str()))
+            .any(|term| term.find(folded.as_bytes()).is_some())
         {
             return None;
         }
         for term in &self.terms {
-            let count = folded.matches(term.as_str()).count();
+            let count = term.find_iter(folded.as_bytes()).count();
             if count == 0 {
                 return None;
             }
@@ -68,10 +73,8 @@ impl Matcher {
             .terms
             .iter()
             .flat_map(|term| {
-                folded
-                    .text
-                    .match_indices(term.as_str())
-                    .map(|(at, found)| folded.original(at)..folded.original(at + found.len()))
+                term.find_iter(folded.text.as_bytes())
+                    .map(|at| folded.original(at)..folded.original(at + term.needle().len()))
             })
             .collect();
         ranges.sort_by_key(|range| (range.start, range.end));
@@ -143,6 +146,11 @@ mod tests {
             Some((26, vec![2, 1]))
         );
         assert_eq!(check(&m, "error only"), None);
+    }
+
+    #[test]
+    fn counts_occurrences_that_do_not_overlap() {
+        assert_eq!(check(&matcher(&["AA"], &[]), "aaaaa"), Some((5, vec![2])));
     }
 
     #[test]

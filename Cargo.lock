@@ -2551,6 +2551,7 @@ dependencies = [
  "curve25519-dalek",
  "hex",
  "jiff",
+ "memchr",
  "postcard",
  "proptest",
  "rustix",
