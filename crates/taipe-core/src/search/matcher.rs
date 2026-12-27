@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use super::fold::fold;
+use super::fold::{fold, fold_into};
 
 /// Decides whether a doc's text matches a query's terms: `grep -F -i` per
 /// term, with case folded by [`fold`].
@@ -38,9 +38,8 @@ impl Matcher {
         tf: &mut Vec<u32>,
     ) -> Option<usize> {
         tf.clear();
-        let chars = text.chars().count();
         folded.clear();
-        folded.extend(text.chars().map(fold));
+        let chars = fold_into(text, folded);
         if self
             .exclude
             .iter()

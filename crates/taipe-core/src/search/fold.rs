@@ -36,6 +36,35 @@ pub fn fold(c: char) -> char {
     char::from_u32(folded).unwrap_or(c)
 }
 
+/// Appends `text` folded with [`fold`] to `folded`, returning the length of
+/// `text` in characters.
+pub(super) fn fold_into(text: &str, folded: &mut String) -> usize {
+    let mut chars = 0;
+    let mut rest = text;
+    while !rest.is_empty() {
+        let ascii = rest
+            .bytes()
+            .position(|b| !b.is_ascii())
+            .unwrap_or(rest.len());
+        let (run, tail) = rest.split_at(ascii);
+        let start = folded.len();
+        folded.push_str(run);
+        folded[start..].make_ascii_lowercase();
+        chars += run.len();
+        let other = tail
+            .bytes()
+            .position(|b| b.is_ascii())
+            .unwrap_or(tail.len());
+        let (run, tail) = tail.split_at(other);
+        for c in run.chars() {
+            folded.push(fold(c));
+            chars += 1;
+        }
+        rest = tail;
+    }
+    chars
+}
+
 /// `(first codepoint, flags, length)` of each range that folds: the
 /// codepoints, or every second one from the first if bit 0 of the flags is
 /// set, fold to themselves plus `OFFSETS[flags >> 1]`, modulo 2¹⁶.
@@ -81,7 +110,23 @@ const OFFSETS: [u16; 77] = [
 
 #[cfg(test)]
 mod tests {
-    use super::fold;
+    use proptest::prelude::*;
+
+    use super::{fold, fold_into};
+
+    proptest! {
+        #[test]
+        fn fold_into_folds_each_char(
+            text in "[a-zA-Z0-9 ÄÖÜäöüßẞİΣσЖж\u{212A}\u{1C90}😀𐐀]{0,40}|\\PC{0,40}",
+            prefix in "\\PC{0,4}",
+        ) {
+            let mut folded = prefix.clone();
+            let chars = fold_into(&text, &mut folded);
+            let expected: String = prefix.chars().chain(text.chars().map(fold)).collect();
+            prop_assert_eq!(folded, expected);
+            prop_assert_eq!(chars, text.chars().count());
+        }
+    }
 
     #[test]
     fn folds_one_codepoint_to_one() {
