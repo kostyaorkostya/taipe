@@ -27,9 +27,11 @@ Here `00112233445566778899aabbccddeeff` stands for that id.
 
 A doc is a hit when it holds every term, ignoring case, as `grep -F -i`
 would find it. A term is searched as written, with no syntax: quote one
-that holds spaces. A term under three characters only narrows what longer
-terms found, and a search whose terms are all that short is refused. A term
-that starts with a dash goes after `-e`.
+that holds spaces. `search` requires at least one term (use `sessions` or
+`session` to browse without terms); a term under three characters only
+narrows what longer terms found, and a search with no terms or whose terms
+are all that short is refused. A term that starts with a dash goes after
+`-e`.
 
 ```sh
 taipe search 'connection refused' zigbuild

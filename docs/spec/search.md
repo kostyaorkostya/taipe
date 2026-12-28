@@ -421,7 +421,7 @@ topic, and built from the three requests:
 
 | Command | Built from |
 |---|---|
-| `search` | a search |
+| `search` | a search with at least one term |
 | `show` | `show`, which reads the log and the docs the index holds |
 | `session X` | a search with no terms, session `X`, oldest first |
 | `sessions` | a search with no terms, collapsed by session, newest first |
@@ -447,7 +447,11 @@ What it promises beyond the help text:
 - Terms are written as for `grep`: positional arguments, `-e TERM` for one
   that starts with a dash, and everything after `--`. A term is never
   interpreted, so `error: ENOENT`, `/etc/hosts` and a lowercase `and` are
-  searched for as written.
+  searched for as written. `search` requires at least one term, whether
+  or not filters or `--cursor` are given; one with none is a command line
+  it refuses, pointing to `session` for browsing one session and ending
+  with the command that lists sessions, printed as below with `--json`
+  when the command line has it.
 - A command line that names an unknown option is told how to search for
   it as a term, since agents search for flags such as `--no-verify`. Only
   `-h` and `--help` ask for help, so `help` is a term like any other.
