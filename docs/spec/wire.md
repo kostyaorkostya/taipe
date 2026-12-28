@@ -591,8 +591,8 @@ that does not.
   `taipe.admin.v1` and `taipe.backup.v1`, linted by `buf lint`
   (`buf.yaml`). They are live v1 contracts: changes must be
   backward-compatible and pass `buf breaking --against proto/v1.binpb`
-  under `WIRE_JSON` (`buf.yaml`), and breaking changes require explicit
-  operator approval and a new major version
+  under `WIRE_JSON` (`buf.yaml`), and breaking changes require a new
+  major version
   ([ADR 0021](../decisions/0021-protobuf-over-noise-without-grpc-or-http.md#update-2026-12-28)).
 
 ## References

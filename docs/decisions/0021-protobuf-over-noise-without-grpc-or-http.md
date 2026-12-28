@@ -60,6 +60,6 @@ pre-release exception in Invariants above no longer holds. The v1
 protobuf packages (`taipe.ingest.v1`, `taipe.query.v1`, `taipe.admin.v1`
 and `taipe.backup.v1`) no longer change in place: edits must pass
 `buf breaking --against proto/v1.binpb` under `WIRE_JSON` (`buf.yaml`),
-and breaking changes require explicit operator approval and a new major
-version. Channels between the server's processes remain postcard and are
-not part of the v1 wire contract.
+and breaking changes require a new major version. Channels between the
+server's processes remain postcard and are not part of the v1 wire
+contract.
