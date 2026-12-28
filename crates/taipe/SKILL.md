@@ -124,18 +124,18 @@ error, and 1 when a request gets no answer.
 
 - Command-line errors (exit 2) are refused locally before reading
   configuration or connecting: for example, `search` with no terms or only
-  short terms, an invalid flag, or a value of the wrong kind. They always
+  short terms, an invalid flag, or a value in the wrong form. They always
   print plain text on standard error, even under `--json`.
-- Server refusals and connection failures (exit 1) include server refusals
-  (`ambiguous`, `stale`, `not_indexed`, `denied`, `deadline` when past its
-  search budget or deadline, `busy`, and `unavailable`) and connection
-  failures (`connection`). They print a message on standard error saying
-  what happened and what to do next, ending with the command to run when
-  there is one, or with the commands offered for an ambiguous start. Under
-  `--json` they print instead a JSON object on standard output, with the
-  reason in `refused` and the message in `message`.
+- Server refusals and connection failures (exit 1) carry a reason:
+  `ambiguous`, `stale`, `not_indexed`, `denied`, `deadline` (a search past
+  its search budget, or another request past its deadline), `busy`,
+  `unavailable`, or `connection`. They print a message on standard error
+  saying what happened and what to do next, ending with the command to run
+  when there is one, or with the commands offered for an ambiguous start.
+  Under `--json` they print instead a JSON object on standard output, with
+  the reason in `refused` and the message in `message`.
 - Local failures to read the configuration or credential, resolve the
-  server's name, narrow the CLI, or write the answer also exit 1 and print
+  server's name, narrow itself, or write the answer also exit 1 and print
   plain text on standard error, even under `--json`. When taipe cannot read
   its configuration or its credential, or says to report a failure, tell
   the operator.
