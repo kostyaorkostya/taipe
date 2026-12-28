@@ -478,8 +478,12 @@ What it promises beyond the help text:
   unpadded base64url of 1 to 128 bytes is a command line it refuses. A
   cursor given to another search is sent, and the server refuses it as
   stale.
-- `--since` and `--until` resolve against the time of the first page's
-  command. `--cursor` with either is a command line it refuses, saying
+- `--since` and `--until` take an unsigned duration before now, such as
+  `90m`, `2h`, `7d`, `PT5M` or `3 days ago`, or a time or date in UTC
+  unless it names an offset, and resolve against the time of the first
+  page's command. A signed duration (one with a leading `+` or `-`, such
+  as `-5m`, `+5m`, `-PT5M` or `-3 days ago`) is a command line it
+  refuses. `--cursor` with either is a command line it refuses, saying
   that a cursor keeps its first page's time range.
 - Each page that has a next one prints the command that gives it. It
   carries no `--since` or `--until`, and gives the start of each session
