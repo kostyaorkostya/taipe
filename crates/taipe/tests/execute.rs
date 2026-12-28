@@ -1155,6 +1155,60 @@ fn a_command_line_past_the_caps_is_refused_before_connecting() {
 }
 
 #[test]
+fn search_without_terms_is_refused_with_exit_2_while_session_and_sessions_still_work() {
+    let token = token();
+    let mut fake = Fake::default();
+    let expected = format!(
+        "search requires at least one term (as a positional argument or after -e); use `session` \
+         with a handle to browse one session, or list sessions with: taipe --topic {TOPIC} \
+         sessions"
+    );
+    for args in [
+        &["search"][..],
+        &["search", "--since", "7d"],
+        &["search", "--kind", "prompt"],
+        &["search", "--tool", "Bash"],
+        &["search", "--not", "panic"],
+        &["search", "--cursor", &token],
+    ] {
+        let ran = run(&mut fake, args);
+        assert_eq!(ran.code, ExitCode::from(2), "{args:?}: {}", ran.err);
+        assert_eq!(ran.out, "", "{args:?}");
+        assert_eq!(ran.err, expected, "{args:?}");
+    }
+    let json = run(&mut fake, &["search", "--json"]);
+    assert_eq!(json.code, ExitCode::from(2));
+    assert_eq!(json.out, "");
+    assert_eq!(json.err, format!("{expected} --json"));
+    assert!(fake.read().is_empty());
+
+    let suggested = expected
+        .rsplit_once(": ")
+        .expect("ends with sessions command")
+        .1;
+    let mut fake = Fake::new([
+        Script::Search(Ok(page(vec![hit(4, "latest")], None))),
+        Script::Search(Ok(page(vec![hit(4, "inside")], None))),
+    ]);
+    let listed = run(&mut fake, &words_of(suggested));
+    assert_eq!(listed.code, ExitCode::SUCCESS, "{}", listed.err);
+    assert!(listed.out.contains("0d54d8fc"), "{}", listed.out);
+    let session = run(&mut fake, &["session", "0d54d8fc"]);
+    assert_eq!(session.code, ExitCode::SUCCESS, "{}", session.err);
+    assert!(session.out.contains("inside"), "{}", session.out);
+    let read = fake.read();
+    let [
+        Seen::Search(_, sessions_args),
+        Seen::Search(_, session_args),
+    ] = &read[..]
+    else {
+        panic!("{read:?}");
+    };
+    assert_eq!(sessions_args.query.terms, Vec::<String>::new());
+    assert_eq!(session_args.query.terms, Vec::<String>::new());
+}
+
+#[test]
 fn signed_since_and_until_durations_are_refused_with_exit_2() {
     let mut fake = Fake::default();
     for flag in ["--since", "--until"] {
@@ -1470,6 +1524,7 @@ fn an_ambiguous_session_under_the_session_command_offers_that_command() {
     };
     let mut fake = Fake::new([Script::Search(Err(ambiguous))]);
     let ran = run(&mut fake, &["session", "0d", "--kind", "prompt"]);
+    assert_eq!(ran.code, ExitCode::FAILURE);
     assert_eq!(
         ran.err.lines().nth(1),
         Some(

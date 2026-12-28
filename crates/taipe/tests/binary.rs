@@ -12,8 +12,9 @@ use hex::FromHex as _;
 use taipe_client::testing::{self, Request};
 use taipe_core::index::{Kind, Printed, Timestamp};
 use taipe_core::registry::PublicKey;
-use taipe_core::search::{Hit, Page, Snippet};
+use taipe_core::search::{Candidate, Hit, Input, Page, SealedCursor, Snippet};
 use taipe_wire::noise::ServerKey;
+use taipe_wire::query::Failure;
 
 const BIN: &str = env!("CARGO_BIN_EXE_taipe");
 const PROFILE_VAR: &str = "LLVM_PROFILE_FILE";
@@ -198,6 +199,108 @@ fn a_usage_error_exits_2_before_reading_any_configuration() {
     let output = taipe(xdg.path(), &["search", "--no-verify"]);
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("-e --no-verify"));
+}
+
+#[test]
+fn search_without_terms_exits_2_before_reading_any_configuration() {
+    let xdg = tempfile::tempdir().unwrap();
+    let token = taipe::token::Cursor(SealedCursor::new(b"server bytes".to_vec().into()).unwrap())
+        .to_string();
+    let expected = format!(
+        "search requires at least one term (as a positional argument or after -e); use `session` \
+         with a handle to browse one session, or list sessions with: taipe --topic {TOPIC} \
+         sessions\n"
+    );
+    for words in [
+        &["search"][..],
+        &["search", "--since", "7d"],
+        &["search", "--kind", "prompt"],
+        &["search", "--tool", "Bash"],
+        &["search", "--not", "panic"],
+        &["search", "--cursor", &token],
+    ] {
+        let output = taipe(xdg.path(), words);
+        assert_eq!(output.status.code(), Some(2), "{words:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "", "{words:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            expected,
+            "{words:?}"
+        );
+    }
+    let json = taipe(xdg.path(), &["search", "--json"]);
+    assert_eq!(json.status.code(), Some(2));
+    assert_eq!(String::from_utf8_lossy(&json.stdout), "");
+    assert_eq!(
+        String::from_utf8_lossy(&json.stderr),
+        format!("{} --json\n", expected.trim_end())
+    );
+}
+
+#[test]
+fn an_ambiguous_prefix_exits_1_from_the_binary() {
+    let xdg = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        for _ in 0..2 {
+            let (stream, _) = listener.accept().unwrap();
+            testing::serve(
+                stream,
+                &ServerKey::new(SERVER.into()),
+                |request, queries| {
+                    let Request::Search { reply, .. } = request else {
+                        panic!("only searches are sent");
+                    };
+                    reply.search(
+                        queries,
+                        Err(Failure::Ambiguous {
+                            input: Some(Input::Session(0)),
+                            candidates: vec![
+                                Candidate {
+                                    handle: Printed("0d54d8fc".to_owned()),
+                                    ts: Some(Timestamp(0)),
+                                    kind: Kind::Prompt,
+                                    text: "first".to_owned(),
+                                    len: 5,
+                                    tool: None,
+                                    session: None,
+                                    opens_cursor: false,
+                                },
+                                Candidate {
+                                    handle: Printed("0d54d8fd".to_owned()),
+                                    ts: Some(Timestamp(0)),
+                                    kind: Kind::Prompt,
+                                    text: "second".to_owned(),
+                                    len: 6,
+                                    tool: None,
+                                    session: None,
+                                    opens_cursor: false,
+                                },
+                            ],
+                            more: false,
+                        }),
+                    );
+                },
+            );
+        }
+    });
+    configure(xdg.path(), &address.to_string(), PublicKey::of(&SERVER).0);
+
+    let text = taipe(xdg.path(), &["session", "0d"]);
+    assert_eq!(text.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&text.stdout), "");
+    assert!(
+        String::from_utf8_lossy(&text.stderr).contains("`0d` starts more than one session"),
+        "{}",
+        String::from_utf8_lossy(&text.stderr)
+    );
+
+    let json = taipe(xdg.path(), &["session", "0d", "--json"]);
+    assert_eq!(json.status.code(), Some(1));
+    let parsed: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(parsed["refused"], "ambiguous");
+    assert_eq!(parsed["input"], "0d");
 }
 
 #[test]

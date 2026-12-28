@@ -65,7 +65,7 @@ pub enum Command {
 #[derive(FromArgs, Clone, PartialEq, Debug)]
 #[argh(subcommand, name = "search", help_triggers("-h", "--help"))]
 pub struct Search {
-    /// terms every doc must hold
+    /// terms every doc must hold (at least one, positional or via -e)
     #[argh(positional)]
     pub terms: Vec<String>,
     /// a term, which may start with a dash
@@ -386,9 +386,10 @@ impl Command {
     ///
     /// # Errors
     ///
-    /// Returns [`Usage`] for a command line past the core's caps, one that
-    /// gives a cursor with a time flag, one that gives a value of the wrong
-    /// kind, and one that gives `--topic` to `topics`.
+    /// Returns [`Usage`] for a command line past the core's caps, `search`
+    /// with no terms, one that gives a cursor with a time flag, one that
+    /// gives a value of the wrong kind, and one that gives `--topic` to
+    /// `topics`.
     ///
     /// # Panics
     ///
@@ -406,6 +407,14 @@ impl Command {
                 Ok(Request::Topics { args, topics })
             }
             Self::Search(search) => {
+                if search.terms().is_empty() {
+                    let sessions = invocation.command_as(&["sessions"], search.json);
+                    return Err(Usage(format!(
+                        "search requires at least one term (as a positional argument or after \
+                         -e); use `session` with a handle to browse one session, or list \
+                         sessions with: {sessions}"
+                    )));
+                }
                 let listing = Listing::Search(search.clone());
                 search.request(now, listing, topic, invocation)
             }
@@ -1182,6 +1191,61 @@ mod tests {
         assert!(refused(&["session", "x-y"]).ends_with(&format!(
             ": taipe --config '/etc/my taipe.toml' --topic {TOPIC} sessions"
         )));
+        assert!(refused(&["search"]).ends_with(&format!(
+            ": taipe --config '/etc/my taipe.toml' --topic {TOPIC} sessions"
+        )));
+    }
+
+    #[test]
+    fn search_requires_at_least_one_term() {
+        let token = cursor(b"server bytes");
+        let expected = format!(
+            "search requires at least one term (as a positional argument or after -e); use \
+             `session` with a handle to browse one session, or list sessions with: taipe \
+             --topic {TOPIC} sessions"
+        );
+        for args in [
+            &["search"][..],
+            &["search", "--since", "7d"],
+            &["search", "--until", "1h"],
+            &["search", "--kind", "prompt"],
+            &["search", "--tool", "Bash"],
+            &["search", "--not", "panic"],
+            &["search", "--session", "0d54d8fc"],
+            &["search", "--not-session", "0d54d8fc"],
+            &["search", "--order", "newest", "--collapse", "--limit", "5"],
+            &["search", "--cursor", &token],
+            &["search", "--since", "7d", "--cursor", &token],
+        ] {
+            assert_eq!(request(args), Err(Usage(expected.clone())), "{args:?}");
+        }
+        assert_eq!(
+            request(&["search", "--json"]),
+            Err(Usage(format!("{expected} --json")))
+        );
+        let without_topic = parse("taipe", &["search"])
+            .unwrap()
+            .command
+            .request(
+                now(),
+                &Invocation {
+                    program: "taipe".to_owned(),
+                    config: None,
+                    topic: None,
+                },
+            )
+            .unwrap_err()
+            .0;
+        assert!(
+            without_topic.ends_with("list sessions with: taipe sessions"),
+            "{without_topic}"
+        );
+        assert_eq!(query(&["search", "error"]).terms, ["error"]);
+        assert_eq!(
+            query(&["search", "-e", "--no-verify"]).terms,
+            ["--no-verify"]
+        );
+        assert_eq!(query(&["search", "--", "error"]).terms, ["error"]);
     }
 
     #[test]
