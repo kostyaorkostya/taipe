@@ -913,11 +913,19 @@ async fn an_identity_past_its_connections_is_told_to_come_back() {
     )
     .await;
     let _first = connect(&front, READER).await;
+    let log = Log::start();
     let mut second = shake(open(&front), READER).await;
     let Some(Event::End(Reason::Busy { retry_after_ms })) = second.event().await else {
         panic!("the second connection is not told to come back");
     };
     assert!(drawn_from(config().retry_after).contains(&retry_after_ms));
+    let logged = log.take();
+    assert!(
+        logged.contains(&format!(
+            "connection turned away source=192.0.2.1 retry_after_ms={retry_after_ms}"
+        )),
+        "{logged}"
+    );
     let mut other = connect(&front, OTHER).await;
     assert!(other.page("alpha").await.is_ok());
 }
@@ -1654,15 +1662,172 @@ async fn front_denying_on(worker: Client<Queries>) -> Listening {
 }
 
 #[compio::test]
-async fn a_denied_request_the_worker_does_not_answer_is_unavailable_and_reported_as_an_error() {
+async fn a_denied_request_the_worker_does_not_answer_is_unavailable_and_reported_as_a_warning() {
     let front = front_denying_on(unhelpful_worker(false).await).await;
     let mut cli = connect(&front, READER).await;
     let log = Log::start();
     assert_eq!(cli.page("alpha").await, Err(Failure::Unavailable));
     let logged = log.take();
     assert!(
-        logged.contains("ERROR") && logged.contains("the query worker did not answer a denial"),
+        logged.contains("WARN") && logged.contains("the query worker did not answer a denial"),
         "{logged}"
+    );
+    assert!(!logged.contains("ERROR"), "{logged}");
+}
+
+#[compio::test]
+async fn a_query_the_worker_does_not_answer_is_reported_as_a_warning_with_optional_hex_topic() {
+    let cfg = config();
+    let acl = acl_server(&listing_registry(), &cfg).await;
+    let front = front_over(
+        cfg,
+        acl,
+        vec![unhelpful_worker(false).await],
+        Arc::default(),
+    )
+    .await;
+    let mut reader = connect(&front, READER).await;
+    let log = Log::start();
+    assert_eq!(reader.page("alpha").await, Err(Failure::Unavailable));
+    let logged = log.take();
+    assert!(
+        logged.contains("WARN")
+            && logged.contains(&format!("the query worker did not answer topic={TOPIC}")),
+        "{logged}"
+    );
+    assert!(!logged.contains("ERROR"), "{logged}");
+    assert!(!logged.contains("TopicId("), "{logged}");
+
+    let cfg = config();
+    let acl = acl_server(&listing_registry(), &cfg).await;
+    let front = front_over(
+        cfg,
+        acl,
+        vec![unhelpful_worker(false).await],
+        Arc::default(),
+    )
+    .await;
+    let mut lister = connect(&front, LISTER).await;
+    let log = Log::start();
+    assert_eq!(lister.list(None).await, Err(Failure::Unavailable));
+    let logged = log.take();
+    assert!(
+        logged.contains("WARN") && logged.contains("the query worker did not answer"),
+        "{logged}"
+    );
+    assert!(!logged.contains("ERROR"), "{logged}");
+    assert!(!logged.contains("topic="), "{logged}");
+}
+
+#[compio::test]
+async fn busy_refusal_omits_topic_for_list_and_denial_and_logs_hex_topic_for_search() {
+    let cfg = Config {
+        max_in_flight: std::num::NonZeroU32::new(4).unwrap(),
+        max_queued_per_identity: std::num::NonZeroUsize::MIN,
+        max_queued_per_topic: std::num::NonZeroUsize::MIN,
+        ..config()
+    };
+    let acl = acl_server(&listing_registry(), &cfg).await;
+    let (worker, release) = recording_worker(&Asks::default(), &Arc::default()).await;
+    let front = front_over(cfg, acl, vec![worker], Arc::default()).await;
+    let mut reader = connect(&front, READER).await;
+    let mut lister = connect(&front, LISTER).await;
+    let log = Log::start();
+    reader.client.list(ListArgs { after: None }).unwrap();
+    reader.flush().await;
+    front.settle().await;
+    reader.client.list(ListArgs { after: None }).unwrap();
+    reader.client.list(ListArgs { after: None }).unwrap();
+    reader.flush().await;
+    front.settle().await;
+    lister.client.list(ListArgs { after: None }).unwrap();
+    lister.flush().await;
+    front.settle().await;
+    release.send(()).unwrap();
+    assert!(matches!(
+        reader.event().await,
+        Some(Event::List {
+            answer: Err(Failure::Denied),
+            ..
+        })
+    ));
+    assert!(matches!(
+        reader.event().await,
+        Some(Event::List {
+            answer: Err(Failure::Denied),
+            ..
+        })
+    ));
+    assert!(matches!(
+        reader.event().await,
+        Some(Event::List {
+            answer: Err(Failure::Busy { .. }),
+            ..
+        })
+    ));
+    assert!(matches!(
+        lister.event().await,
+        Some(Event::List {
+            answer: Err(Failure::Busy { .. }),
+            ..
+        })
+    ));
+    let logged = log.take();
+    let busies: Vec<_> = logged
+        .lines()
+        .filter(|line| line.contains("request refused as busy"))
+        .collect();
+    assert_eq!(busies.len(), 2, "{logged}");
+    assert!(
+        busies
+            .iter()
+            .any(|line| line.contains(&format!("identity={READER}"))),
+        "{logged}"
+    );
+    assert!(
+        busies
+            .iter()
+            .any(|line| line.contains(&format!("identity={LISTER}"))),
+        "{logged}"
+    );
+    for busy in busies {
+        assert!(!busy.contains("topic="), "{busy}");
+        assert!(!busy.contains("00000000000000000000000000000000"), "{busy}");
+    }
+
+    let cfg = Config {
+        max_in_flight: std::num::NonZeroU32::new(4).unwrap(),
+        max_queued_per_identity: std::num::NonZeroUsize::MIN,
+        max_queued_per_topic: std::num::NonZeroUsize::MIN,
+        ..config()
+    };
+    let front = front_with(cfg, 1).await;
+    let mut cli = connect(&front, READER).await;
+    cli.search("slow").await;
+    front.started("slow").await;
+    let log = Log::start();
+    cli.search("beta").await;
+    front.settle().await;
+    cli.search("gamma").await;
+    front.settle().await;
+    front.searched.lock().unwrap().stopped = true;
+    assert!(matches!(cli.event().await, Some(Event::Search { .. })));
+    assert!(matches!(cli.event().await, Some(Event::Search { .. })));
+    assert!(matches!(
+        cli.event().await,
+        Some(Event::Search {
+            answer: Err(Failure::Busy { .. }),
+            ..
+        })
+    ));
+    let logged = log.take();
+    let busy = logged
+        .lines()
+        .find(|line| line.contains("request refused as busy"))
+        .unwrap_or_else(|| panic!("{logged}"));
+    assert!(
+        busy.contains(&format!("topic={TOPIC} identity={READER}")),
+        "{busy}"
     );
 }
 

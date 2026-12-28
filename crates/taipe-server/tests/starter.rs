@@ -910,7 +910,13 @@ fn an_indexer_that_stops_beating_is_killed_and_started_again() {
     std::fs::create_dir(dir.path().join("data")).unwrap();
     let server = Server::start(dir.path(), STALLING);
     let stopped = stop_one(&server, "indexer");
-    reported_with(&server, INDEXER_KILLED, "pid", &stopped.into());
+    let kills = reported_with(&server, INDEXER_KILLED, "pid", &stopped.into());
+    let kill = kills
+        .iter()
+        .find(|line| line["fields"]["pid"] == stopped)
+        .unwrap();
+    assert_eq!(kill["fields"]["role"], "indexer");
+    assert!(kill["fields"].get("topic").is_none(), "{kill}");
     reported_with(&server, "restarting", "group", &"indexer".into());
     let mut spawned = 1;
     while !server

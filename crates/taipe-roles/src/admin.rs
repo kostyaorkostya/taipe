@@ -267,7 +267,12 @@ impl<'a> Admin<'a> {
                 }
             })?;
         self.operation = Some(operation);
-        info!(?operation, "began an operation");
+        info!(
+            operation = %operation.id(),
+            kind = operation.kind(),
+            topic = operation.topic().map(tracing::field::display),
+            "began an operation"
+        );
         Ok(AdminAnswer::Begun(Begun {
             operation: operation.id(),
             topic,
@@ -435,7 +440,10 @@ impl<'a> Admin<'a> {
 
     fn identity_now(&self, id: IdentityId) -> Result<Identity, Failure> {
         self.registry()?.identity(id).cloned().ok_or_else(|| {
-            error!(%id, "the identity just changed is gone from the registry");
+            error!(
+                identity = %id,
+                "the identity just changed is gone from the registry"
+            );
             Failure::Unavailable
         })
     }
@@ -466,7 +474,10 @@ impl<'a> Admin<'a> {
     /// Answers with topic `id` as the registry holds it now.
     fn answer_topic(&self, id: TopicId) -> Result<AdminAnswer, Failure> {
         let topic = self.registry()?.topic(id).cloned().ok_or_else(|| {
-            error!(%id, "the topic just changed is gone from the registry");
+            error!(
+                topic = %id,
+                "the topic just changed is gone from the registry"
+            );
             Failure::Unavailable
         })?;
         Ok(AdminAnswer::Topic(topic))
@@ -494,9 +505,21 @@ impl<'a> Admin<'a> {
 impl Drop for Admin<'_> {
     fn drop(&mut self) {
         if let Some(operation) = self.operation.take() {
+            let topic = operation.topic().map(tracing::field::display);
             match self.registry.end_operation() {
-                Ok(()) => info!(?operation, "ended the operation with its connection"),
-                Err(error) => error!(%error, ?operation, "cannot end the operation"),
+                Ok(()) => info!(
+                    operation = %operation.id(),
+                    kind = operation.kind(),
+                    topic,
+                    "ended the operation with its connection"
+                ),
+                Err(error) => error!(
+                    %error,
+                    operation = %operation.id(),
+                    kind = operation.kind(),
+                    topic,
+                    "cannot end the operation"
+                ),
             }
         }
     }

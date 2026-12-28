@@ -962,7 +962,13 @@ impl Worker<'_> {
             });
         match &stored {
             Ok((Appended::Conflict(head), _)) => {
-                debug!(%topic, ?head, "append conflicts with the head");
+                debug!(
+                    %topic,
+                    generation = head.generation,
+                    end = head.end,
+                    seq = head.seq,
+                    "append conflicts with the head"
+                );
             }
             Ok(_) => {}
             Err(AppendError::Log(error)) => report_refusal(topic, "append", error),
@@ -996,7 +1002,12 @@ impl Worker<'_> {
             }
         };
         if !trainable.is_due(failed_trainings.get(&topic).copied()) {
-            debug!(%topic, ?trainable, "training asked before the log is due");
+            debug!(
+                %topic,
+                bytes = trainable.bytes,
+                trained = trainable.trained,
+                "training asked before the log is due"
+            );
             return Err(TrainError::NotDue);
         }
         let started = clock.now();

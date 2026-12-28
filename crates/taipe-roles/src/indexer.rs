@@ -428,10 +428,8 @@ impl State {
         watchdog.beat(Some((topic, Suspect::Training { trained: due_at })));
         let started = clock.now();
         let trained = index.train(Sampling::BUDGET);
-        metrics.time(
-            table::INDEX_TRAINING_DURATION,
-            clock.now().saturating_duration_since(started),
-        );
+        let took = clock.now().saturating_duration_since(started);
+        metrics.time(table::INDEX_TRAINING_DURATION, took);
         watchdog.beat(None);
         match trained {
             Ok(Some(dictionary)) => {
@@ -442,6 +440,7 @@ impl State {
                     docs = dictionary.items,
                     sample = dictionary.sample,
                     size = dictionary.size,
+                    ?took,
                     "trained a dictionary"
                 );
             }

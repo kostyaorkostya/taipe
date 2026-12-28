@@ -1145,6 +1145,7 @@ impl Starter {
                     None => (None, None),
                 };
                 warn!(
+                    role,
                     pid,
                     topic = suspect.map(|(topic, _)| tracing::field::display(topic)),
                     lsn,

@@ -1267,11 +1267,19 @@ async fn a_connection_past_the_cap_is_told_to_come_back() {
     let (front, _, _running) = front_with(config).await;
     let arrivals = listen(&front);
     let mut first = connect(&arrivals, WRITER).await;
+    let log = Log::start();
     let mut second = connect(&arrivals, OTHER_WRITER).await;
     let Some(Event::End(Reason::Busy { retry_after_ms })) = second.event().await else {
         panic!("the second connection is not told to come back");
     };
     assert!((2500..7500).contains(&retry_after_ms));
+    let logged = log.take();
+    assert!(
+        logged.contains(&format!(
+            "connection turned away source=192.0.2.1 retry_after_ms={retry_after_ms}"
+        )),
+        "{logged}"
+    );
     assert_eq!(second.event().await, None);
 
     let id = first.client.head(b"/a").unwrap();
@@ -1881,12 +1889,18 @@ async fn bytes_after_a_hello_before_its_reply_leave_it_unanswered_and_unadmitted
     )
     .unwrap();
     let mut stream = arrivals.arrive(1);
+    let log = Log::start();
     write(&mut stream, &hello).await;
     assert_eq!(held.asked().await, [0]);
     write(&mut stream, b"x").await;
     compio::time::sleep(Duration::from_millis(200)).await;
     held.go.send(()).unwrap();
     assert_eq!(read_to_end(&mut stream).await, b"");
+    let logged = log.take();
+    assert!(
+        logged.contains("bytes arrived after a hello, before its reply source=192.0.2.1"),
+        "{logged}"
+    );
 
     let mut again = arrivals.arrive(1);
     write(&mut again, &hello).await;
@@ -2211,12 +2225,44 @@ async fn a_byte_after_a_hello_while_its_ticket_is_admitted_leaves_it_unanswered(
     };
     let (front, _running) = front_holding(config, vec![public(SERVER)], key_holder, acl).await;
     let mut stream = listen(&front).arrive(1);
+    let log = Log::start();
     write(&mut stream, &writer_hello().1).await;
     held.asked().await;
     write(&mut stream, b"x").await;
     compio::time::sleep(Duration::from_millis(200)).await;
     held.go.send(()).unwrap();
     assert_eq!(read_to_end(&mut stream).await, b"");
+    let logged = log.take();
+    assert!(
+        logged.contains("bytes arrived after a hello, before its reply source=192.0.2.1"),
+        "{logged}"
+    );
+}
+
+#[compio::test]
+async fn a_refused_hello_reports_its_source() {
+    let mut reg = registry();
+    apply(&mut reg, Change::RevokeIdentity { id: WRITER });
+    let acl = acl_server(&reg).await;
+    let key_holder = key_holder(CONFIG.limits()).await;
+    let config = Config {
+        accepting: Accepting {
+            handshake_timeout_min: Duration::from_millis(300),
+            handshake_timeout_max: Duration::from_millis(300),
+            ..ACCEPTING
+        },
+        ..CONFIG
+    };
+    let (front, _running) = front_holding(config, vec![public(SERVER)], key_holder, acl).await;
+    let mut stream = listen(&front).arrive(7);
+    let log = Log::start();
+    write(&mut stream, &writer_hello().1).await;
+    assert_eq!(read_to_end(&mut stream).await, b"");
+    let logged = log.take();
+    assert!(
+        logged.contains("hello refused source=192.0.2.7"),
+        "{logged}"
+    );
 }
 
 /// A front on a worker and `held`, whose replies announce `CONFIG`'s limits.

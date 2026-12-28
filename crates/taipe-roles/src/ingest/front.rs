@@ -721,16 +721,16 @@ impl shared::Front for Front {
 
     async fn busy(
         &self,
+        source: Source,
         transport: Transport,
         reply: Vec<u8>,
         writer: impl AsyncWrite,
     ) -> io::Result<()> {
-        debug!("connection turned away");
+        let retry_after_ms = self.budget.retry_after_ms();
+        debug!(%source, retry_after_ms, "connection turned away");
         let session = IngestServer::new(self.limits, Rc::clone(&self.budget));
         let connection = Connection::new(session, transport, reply);
-        connection.close(Reason::Busy {
-            retry_after_ms: self.budget.retry_after_ms(),
-        });
+        connection.close(Reason::Busy { retry_after_ms });
         connection.write(writer, self.gate.write_timeout()).await
     }
 

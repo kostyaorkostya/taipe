@@ -13,8 +13,10 @@ use taipe_wire::admin::{
     AdminAnswer, AdminRequest, Begun, Failure, Granted, Listed, OperationRefusal, PAGE,
 };
 
+mod reported;
 mod seeded;
 
+use reported::Log;
 use seeded::Seeded;
 
 const SERVER_KEY: [u8; 32] = [42; 32];
@@ -1485,4 +1487,212 @@ fn a_replace_that_cannot_read_the_registry_is_answered_unavailable_and_changes_n
         .answer(replacing(issue("agent", None, &[], true)), STAMP);
     assert_eq!(answered, Err(Failure::Unavailable));
     assert_eq!(registry.registry.audit(0, 100).unwrap(), before);
+}
+
+struct FailingEnd {
+    registry: MemoryRegistry,
+    fail_end: bool,
+    hide_after_apply: bool,
+    hidden: bool,
+}
+
+impl RegistryWrite for FailingEnd {
+    fn registry(&self) -> Result<Registry, StorageError> {
+        if self.hidden {
+            return Ok(Registry::default());
+        }
+        self.registry.registry()
+    }
+
+    fn apply_all_by(
+        &mut self,
+        changes: &[Change],
+        at: Timestamp,
+        uid: Option<u32>,
+    ) -> Result<(), ChangeError> {
+        self.registry.apply_all_by(changes, at, uid)?;
+        if self.hide_after_apply {
+            self.hidden = true;
+        }
+        Ok(())
+    }
+
+    fn audit(&self, after: u64, limit: usize) -> Result<Vec<Audited>, StorageError> {
+        self.registry.audit(after, limit)
+    }
+
+    fn replay(&mut self, records: &[Audited]) -> Result<u64, ChangeError> {
+        self.registry.replay(records)
+    }
+
+    fn end_replay(&mut self) -> Result<u64, StorageError> {
+        self.registry.end_replay()
+    }
+
+    fn begin(&mut self, operation: Operation) -> Result<(), BeginError> {
+        self.registry.begin(operation)
+    }
+
+    fn end_operation(&mut self) -> Result<(), StorageError> {
+        if self.fail_end {
+            return Err(StorageError::new("cannot end"));
+        }
+        self.registry.end_operation()
+    }
+}
+
+#[test]
+fn operation_reports_use_flat_fields() {
+    let mut registry = MemoryRegistry::new();
+    let topic = create(&mut registry, "work");
+
+    let log = Log::start();
+    let op = {
+        let mut admin = Admin::new(
+            &mut registry,
+            SERVER_KEY,
+            Mode::Serving,
+            &taipe_wire::OsRandom,
+        );
+        let Ok(AdminAnswer::Begun(Begun { operation, .. })) =
+            admin.answer(AdminRequest::BeginBackup, STAMP)
+        else {
+            panic!("backup did not begin");
+        };
+        operation
+    };
+    let logged = log.take();
+    let began = logged
+        .lines()
+        .find(|line| line.contains("began an operation"))
+        .unwrap_or_else(|| panic!("{logged}"));
+    assert!(
+        began.contains(&format!("operation={op} kind=\"backup\"")),
+        "{began}"
+    );
+    assert!(!began.contains("topic="), "{began}");
+    assert!(!began.contains("Backup {"), "{began}");
+    let ended = logged
+        .lines()
+        .find(|line| line.contains("ended the operation with its connection"))
+        .unwrap_or_else(|| panic!("{logged}"));
+    assert!(
+        ended.contains(&format!("operation={op} kind=\"backup\"")),
+        "{ended}"
+    );
+    assert!(!ended.contains("topic="), "{ended}");
+
+    let mut failing = FailingEnd {
+        registry,
+        fail_end: true,
+        hide_after_apply: false,
+        hidden: false,
+    };
+    let log = Log::start();
+    let op = {
+        let mut admin = Admin::new(
+            &mut failing,
+            SERVER_KEY,
+            Mode::Serving,
+            &taipe_wire::OsRandom,
+        );
+        let Ok(AdminAnswer::Begun(Begun { operation, .. })) = admin.answer(
+            AdminRequest::BeginArchiving {
+                name: "work".into(),
+            },
+            STAMP,
+        ) else {
+            panic!("archiving did not begin");
+        };
+        operation
+    };
+    let logged = log.take();
+    let began = logged
+        .lines()
+        .find(|line| line.contains("began an operation"))
+        .unwrap_or_else(|| panic!("{logged}"));
+    assert!(
+        began.contains(&format!("operation={op} kind=\"archiving\" topic={topic}")),
+        "{began}"
+    );
+    let failed = logged
+        .lines()
+        .find(|line| line.contains("cannot end the operation"))
+        .unwrap_or_else(|| panic!("{logged}"));
+    assert!(
+        failed.contains(&format!("operation={op} kind=\"archiving\" topic={topic}")),
+        "{failed}"
+    );
+}
+
+#[test]
+fn missing_row_reports_name_topic_and_identity_in_hex() {
+    let mut registry = MemoryRegistry::new();
+    let topic = create(&mut registry, "work");
+    let issued = match answer(&mut registry, issue("agent", None, &[], true)) {
+        Ok(AdminAnswer::Issued(issued)) => issued.identity,
+        other => panic!("{other:?}"),
+    };
+    let mut failing = FailingEnd {
+        registry,
+        fail_end: false,
+        hide_after_apply: true,
+        hidden: false,
+    };
+
+    let log = Log::start();
+    assert_eq!(
+        Admin::new(
+            &mut failing,
+            SERVER_KEY,
+            Mode::Serving,
+            &taipe_wire::OsRandom,
+        )
+        .answer(
+            AdminRequest::RenameTopic {
+                name: "work".into(),
+                new_name: "jobs".into(),
+            },
+            STAMP,
+        ),
+        Err(Failure::Unavailable)
+    );
+    let logged = log.take();
+    assert!(
+        logged.contains(&format!(
+            "the topic just changed is gone from the registry topic={topic}"
+        )),
+        "{logged}"
+    );
+    assert!(!logged.contains(" id="), "{logged}");
+    assert!(!logged.contains("TopicId("), "{logged}");
+
+    failing.hidden = false;
+    let log = Log::start();
+    assert_eq!(
+        Admin::new(
+            &mut failing,
+            SERVER_KEY,
+            Mode::Serving,
+            &taipe_wire::OsRandom,
+        )
+        .answer(
+            AdminRequest::Disallow {
+                name: "agent".into(),
+                topic: None,
+            },
+            STAMP,
+        ),
+        Err(Failure::Unavailable)
+    );
+    let logged = log.take();
+    assert!(
+        logged.contains(&format!(
+            "the identity just changed is gone from the registry identity={}",
+            issued.id
+        )),
+        "{logged}"
+    );
+    assert!(!logged.contains(" id="), "{logged}");
+    assert!(!logged.contains("IdentityId("), "{logged}");
 }

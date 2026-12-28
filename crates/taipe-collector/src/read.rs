@@ -22,6 +22,11 @@ impl LineLimit {
         (ceiling >= MIN_LINE_CEILING).then_some(Self { ceiling })
     }
 
+    #[must_use]
+    pub const fn ceiling(self) -> u64 {
+        self.ceiling
+    }
+
     /// Bytes of data a line takes at most: all of a line this long, and for
     /// a longer one, its stub's.
     fn data(self) -> u64 {

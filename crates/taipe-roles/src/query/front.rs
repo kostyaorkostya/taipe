@@ -25,7 +25,7 @@ use taipe_wire::auth::{
 use taipe_wire::noise::{KEY_LEN, Transport};
 use taipe_wire::query::{self as wire, QueryServer, Reason, Request, Unauthenticated};
 use taipe_wire::{Random, RetryAfter};
-use tracing::{debug, error, warn};
+use tracing::{debug, warn};
 
 use super::schedule::{self, Next, Scheduler};
 use super::{Answered, Deny, List, Queries, Search, Show};
@@ -313,22 +313,22 @@ enum Vouched {
 
 impl Vouched {
     /// Returns the job that runs `sent` under it, answering to `answer`,
-    /// and the topic the scheduler queues it under.
-    fn job(self, sent: Sent, answer: oneshot::Sender<Option<Given>>) -> (TopicId, Job) {
+    /// and the topic it runs on, `None` for a list.
+    fn job(self, sent: Sent, answer: oneshot::Sender<Option<Given>>) -> (Option<TopicId>, Job) {
         match self {
             Self::Search(voucher) => {
                 let topic = voucher.authorized.topic;
                 let forwarded = Forwarded::new(voucher, sent);
-                (topic, Job::Search(Search { forwarded }, answer))
+                (Some(topic), Job::Search(Search { forwarded }, answer))
             }
             Self::Show(voucher) => {
                 let topic = voucher.authorized.topic;
                 let forwarded = Forwarded::new(voucher, sent);
-                (topic, Job::Show(Show { forwarded }, answer))
+                (Some(topic), Job::Show(Show { forwarded }, answer))
             }
             Self::List(voucher) => {
                 let listed = Forwarded::new(voucher, sent);
-                (Front::NO_TOPIC, Job::List(List { listed }, answer))
+                (None, Job::List(List { listed }, answer))
             }
         }
     }
@@ -596,7 +596,7 @@ impl Front {
             Err(Unvouched::Denied(voucher)) => {
                 let denied = Forwarded::new(voucher, sent);
                 let job = Job::Deny(Deny { denied }, sender);
-                self.queue(Self::NO_TOPIC, identity, deadline, job);
+                self.queue(None, identity, deadline, job);
             }
             Err(Unvouched::Failed { given, close }) => {
                 if let Some(reason) = close {
@@ -652,20 +652,25 @@ impl Front {
 
     /// Queues `job` for the worker, or answers it as busy if its identity or
     /// topic has as many requests queued as it may.
-    fn queue(&self, topic: TopicId, identity: IdentityId, deadline: Instant, job: Job) {
+    fn queue(&self, topic: Option<TopicId>, identity: IdentityId, deadline: Instant, job: Job) {
         let queued = Queued {
             job,
             at: self.work.clock.now(),
         };
-        let pushed = self
-            .work
-            .scheduler
-            .borrow_mut()
-            .push(topic, identity, deadline, queued);
+        let pushed = self.work.scheduler.borrow_mut().push(
+            topic.unwrap_or(Self::NO_TOPIC),
+            identity,
+            deadline,
+            queued,
+        );
         match pushed {
             Ok(_) => self.work.changed.notify_all(),
             Err(Queued { job, .. }) => {
-                debug!(%topic, %identity, "request refused as busy");
+                debug!(
+                    topic = topic.map(tracing::field::display),
+                    %identity,
+                    "request refused as busy"
+                );
                 job.fail(Unauthenticated::Busy {
                     retry_after_ms: self.work.retry_after_ms(),
                 });
@@ -729,15 +734,15 @@ impl shared::Front for Front {
 
     async fn busy(
         &self,
+        source: Source,
         transport: Transport,
         reply: Vec<u8>,
         writer: impl AsyncWrite,
     ) -> io::Result<()> {
-        debug!("connection turned away");
+        let retry_after_ms = self.work.retry_after_ms();
+        debug!(%source, retry_after_ms, "connection turned away");
         let connection = Connection::new(QueryServer::new(self.config.limits()), transport, reply);
-        connection.close(Reason::Busy {
-            retry_after_ms: self.work.retry_after_ms(),
-        });
+        connection.close(Reason::Busy { retry_after_ms });
         connection.write(writer, self.gate.write_timeout()).await
     }
 
@@ -873,7 +878,7 @@ impl Job {
                 Unauthenticated::Unavailable
             }
             Err(error) => {
-                error!(%error, "the query worker did not answer a denial");
+                warn!(%error, "the query worker did not answer a denial");
                 Unauthenticated::Unavailable
             }
         };
@@ -897,7 +902,7 @@ impl Job {
                 Unauthenticated::Unavailable
             }
             Err(error) => {
-                error!(
+                warn!(
                     topic = topic.map(tracing::field::display),
                     %error,
                     "the query worker did not answer"

@@ -355,10 +355,11 @@ pub(crate) trait Front: 'static {
         writer: impl AsyncWrite,
     ) -> impl Future<Output = io::Result<()>>;
 
-    /// Sends `reply`, handshake message 2, to a connection over a cap on
-    /// connections, then ends it as busy.
+    /// Sends `reply`, handshake message 2, to a connection from `source`
+    /// over a cap on connections, then ends it as busy.
     fn busy(
         &self,
+        source: Source,
         transport: Transport,
         reply: Vec<u8>,
         writer: impl AsyncWrite,
@@ -459,9 +460,10 @@ pub(crate) trait Front: 'static {
         let gate = self.gate();
         let served = async {
             let (mut reader, writer) = stream.split();
+            let source = slot.source;
             let handshake = compio::time::timeout(
                 deadline.saturating_duration_since(gate.clock.now()),
-                gate.handshake(&mut reader, deadline, slot.source),
+                gate.handshake(&mut reader, deadline, source),
             );
             let established = match select(pin!(handshake), gate.stopping.clone().wait()).await {
                 Either::Left((Ok(established), _)) => established?,
@@ -476,7 +478,7 @@ pub(crate) trait Front: 'static {
                     self.established(identity, recorded, transport, reply, reader, writer)
                         .await
                 }
-                Admission::Busy => self.busy(transport, reply, writer).await,
+                Admission::Busy => self.busy(source, transport, reply, writer).await,
             }
         };
         match select(pin!(served), gate.aborting.clone().wait()).await {
@@ -563,7 +565,7 @@ impl Gate {
             }
         };
         if hello.borrow().is_discarding() {
-            debug!("bytes arrived after a hello, before its reply");
+            debug!(%source, "bytes arrived after a hello, before its reply");
             return None;
         }
         let admission = self.admit(ticket).await;
@@ -572,7 +574,7 @@ impl Gate {
         }
         match admission {
             Ok(Ok(_)) if hello.borrow().is_discarding() => {
-                debug!("bytes arrived after a hello, before its reply");
+                debug!(%source, "bytes arrived after a hello, before its reply");
                 None
             }
             Ok(Ok(admission)) => {
@@ -580,7 +582,7 @@ impl Gate {
                 Some((admission, transport, reply))
             }
             Ok(Err(Refused)) => {
-                debug!("hello refused");
+                debug!(%source, "hello refused");
                 None
             }
             Err(error) => {

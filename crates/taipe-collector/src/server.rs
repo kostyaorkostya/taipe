@@ -284,7 +284,11 @@ impl Dialer {
         loop {
             match self.connect_any().await {
                 Ok(connected) => {
-                    info!(limits = ?connected.limits, "connected");
+                    info!(
+                        line_ceiling = connected.limits.line.ceiling(),
+                        max_in_flight = connected.limits.in_flight.get(),
+                        "connected"
+                    );
                     self.connected_at = self.clock.now();
                     self.last_read = self.connected_at;
                     return Ok(connected);
@@ -606,7 +610,7 @@ impl From<Reason> for UploadError {
     fn from(reason: Reason) -> Self {
         match reason {
             Reason::Busy { retry_after_ms } => Self::Busy(Dialer::named_wait(retry_after_ms)),
-            other => Self::Ended(format!("the server ended the connection: {other:?}")),
+            other => Self::Ended(format!("the server ended the connection: {other}")),
         }
     }
 }
@@ -2852,5 +2856,113 @@ mod tests {
             peer.read_to_end(&mut out).unwrap();
             assert_eq!(out, b"out");
         }
+    }
+
+    #[test]
+    fn upload_error_formats_end_reasons_without_debug_variant_names() {
+        for (reason, expected) in [
+            (
+                Reason::Shutdown,
+                "the server ended the connection: shutting down",
+            ),
+            (
+                Reason::Expired,
+                "the server ended the connection: the connection lifetime ended",
+            ),
+            (
+                Reason::Protocol,
+                "the server ended the connection: the protocol was broken",
+            ),
+            (Reason::Done, "the server ended the connection: done"),
+            (
+                Reason::Unspecified,
+                "the server ended the connection: for a reason this build does not know",
+            ),
+        ] {
+            let error = UploadError::from(reason);
+            assert!(
+                matches!(&error, UploadError::Ended(text) if text == expected),
+                "{reason:?}: {error}"
+            );
+        }
+        assert!(matches!(
+            UploadError::from(Reason::Busy {
+                retry_after_ms: 2500
+            }),
+            UploadError::Busy(wait) if wait == Duration::from_millis(2500)
+        ));
+    }
+
+    #[compio::test]
+    async fn connected_reports_flat_limits() {
+        use std::fmt::Write as _;
+        use std::sync::Mutex;
+        use tracing::field::{Field, Visit};
+        use tracing::{Event, Metadata, span};
+
+        #[derive(Clone, Default)]
+        struct Capture(Arc<Mutex<Vec<String>>>);
+
+        #[derive(Default)]
+        struct Line(String);
+
+        impl Visit for Line {
+            fn record_u64(&mut self, field: &Field, value: u64) {
+                let _ = write!(self.0, " {}={value}", field.name());
+            }
+
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                let _ = write!(self.0, " {}={value:?}", field.name());
+            }
+        }
+
+        impl tracing::Subscriber for Capture {
+            fn enabled(&self, _: &Metadata<'_>) -> bool {
+                true
+            }
+
+            fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+                span::Id::from_u64(1)
+            }
+
+            fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+
+            fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+
+            fn event(&self, event: &Event<'_>) {
+                let mut line = Line::default();
+                event.record(&mut line);
+                self.0.lock().unwrap().push(line.0);
+            }
+
+            fn enter(&self, _: &span::Id) {}
+
+            fn exit(&self, _: &span::Id) {}
+        }
+
+        let (listener, address) = listener().await;
+        let server = compio::runtime::spawn(async move {
+            let mut front = Front::accept(&listener, LIMITS).await;
+            front.send(|_, _| {}).await;
+        });
+        let capture = Capture::default();
+        let _guard = tracing::dispatcher::set_default(&tracing::Dispatch::new(capture.clone()));
+        let _connected = dialer(address).dial().await.unwrap();
+        let lines = capture.0.lock().unwrap().clone();
+        let connected = lines
+            .iter()
+            .find(|line| line.contains("message=connected"))
+            .unwrap_or_else(|| panic!("no connected report: {lines:?}"));
+        assert!(
+            connected.contains(&format!("line_ceiling={}", LIMITS.line_ceiling)),
+            "{connected}"
+        );
+        assert!(
+            connected.contains(&format!("max_in_flight={}", LIMITS.max_in_flight)),
+            "{connected}"
+        );
+        assert!(!connected.contains("limits="), "{connected}");
+        assert!(!connected.contains("Limits"), "{connected}");
+        server.await.unwrap();
     }
 }

@@ -1130,7 +1130,13 @@ fn a_training_is_charged_to_its_topic_like_a_batch() {
         &metrics,
     );
 
+    let log = reported::Log::start();
     assert!(settle(&mut scheduler, &mut topics, &watchdog).is_empty());
+    let logged = log.take();
+    assert!(
+        logged.contains(&format!("trained a dictionary topic={A}")) && logged.contains("took=40ms"),
+        "{logged}"
+    );
     assert_eq!(topics.trainer.trained(A), [(88 * KIB, true)]);
     assert_eq!(metrics.counter(table::INDEX_TRAININGS), 1);
     let trainings = metrics.histogram(table::INDEX_TRAINING_DURATION);

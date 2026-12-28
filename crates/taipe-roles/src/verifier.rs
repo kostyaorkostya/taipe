@@ -176,13 +176,24 @@ impl Pass<'_> {
             Ok(report) if report.problems.is_empty() && report.topic_problems.is_empty() => {
                 debug!(%topic, entries = report.entries, "the log scrubs clean");
             }
-            Ok(report) => error!(
-                %topic,
-                problems = report.problems.len() + report.topic_problems.len(),
-                first = ?report.topic_problems.first().map(|problem| format!("{problem:?}"))
-                    .or_else(|| report.problems.first().map(|problem| format!("{:?}", problem.kind))),
-                "the log does not scrub clean"
-            ),
+            Ok(report) => {
+                let first = report
+                    .topic_problems
+                    .first()
+                    .map(|problem| format!("{problem:?}"))
+                    .or_else(|| {
+                        report
+                            .problems
+                            .first()
+                            .map(|problem| format!("{:?}", problem.kind))
+                    });
+                error!(
+                    %topic,
+                    problems = report.problems.len() + report.topic_problems.len(),
+                    first = first.as_deref(),
+                    "the log does not scrub clean"
+                );
+            }
             Err(error) => warn!(%topic, %error, "cannot scrub the log"),
         }
     }
@@ -933,8 +944,14 @@ mod tests {
             reports.contains("the log does not scrub clean"),
             "{reports}"
         );
+        assert!(reports.contains(&format!("topic={TOPIC}")), "{reports}");
         assert!(reports.contains("problems=1"), "{reports}");
-        assert!(reports.contains("Gap"), "{reports}");
+        assert!(
+            reports.contains(r#"first="Gap { expected: Lsn(2), found: Lsn(3) }""#),
+            "{reports}"
+        );
+        assert!(!reports.contains("Some("), "{reports}");
+        assert!(!reports.contains("TopicId("), "{reports}");
         let digest = Scrubbed {
             log: &log,
             report: Some(Report {
@@ -947,7 +964,11 @@ mod tests {
             }),
         };
         let reports = over(Fake::holding(&digest, &index));
-        assert!(reports.contains("StoredDigest"), "{reports}");
+        assert!(
+            reports.contains(r#"first="StoredDigest { seq: 0 }""#),
+            "{reports}"
+        );
+        assert!(!reports.contains("Some("), "{reports}");
 
         let unindexed = Fake {
             opens: Opens::Unindexed,

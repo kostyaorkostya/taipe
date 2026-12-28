@@ -219,6 +219,24 @@ impl Operation {
         }
     }
 
+    #[must_use]
+    pub fn kind(self) -> &'static str {
+        match self {
+            Self::Backup { .. } => "backup",
+            Self::Restore { .. } => "restore",
+            Self::Archiving { .. } => "archiving",
+            Self::Unarchiving { .. } => "unarchiving",
+        }
+    }
+
+    #[must_use]
+    pub fn topic(self) -> Option<TopicId> {
+        match self {
+            Self::Backup { .. } | Self::Restore { .. } => None,
+            Self::Archiving { topic, .. } | Self::Unarchiving { topic, .. } => Some(topic),
+        }
+    }
+
     /// Returns whether `change` completes the operation, and so ends it.
     #[must_use]
     pub fn is_completed_by(self, change: &Change) -> bool {
@@ -1082,6 +1100,14 @@ mod tests {
             assert!(!operation.is_completed_by(&unarchive(topic)));
             assert_eq!(operation.id(), id);
         }
+        assert_eq!(Operation::Backup { id }.kind(), "backup");
+        assert_eq!(Operation::Backup { id }.topic(), None);
+        assert_eq!(Operation::Restore { id }.kind(), "restore");
+        assert_eq!(Operation::Restore { id }.topic(), None);
+        assert_eq!(archiving.kind(), "archiving");
+        assert_eq!(archiving.topic(), Some(topic));
+        assert_eq!(unarchiving.kind(), "unarchiving");
+        assert_eq!(unarchiving.topic(), Some(topic));
     }
 
     #[test]

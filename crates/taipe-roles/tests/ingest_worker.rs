@@ -2433,3 +2433,52 @@ fn an_ingest_worker_serves_only_once_a_sync_has_read_the_registry() {
     drop(ours);
     server.join().unwrap();
 }
+
+#[test]
+fn conflict_and_early_training_reports_unpack_head_and_trainable_fields() {
+    let mut logs = memory(&[TOPIC]);
+    let mut registry = MemoryRegistry::new().reader();
+    let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
+    let stream = stream("a.jsonl");
+    let first_head = committed(worker.checked().append(append(
+        TOPIC,
+        &stream,
+        &after(log::Head::empty(0), &["one\n"]),
+    )));
+
+    let log = Log::start();
+    let conflict = appended(worker.checked().append(append(
+        TOPIC,
+        &stream,
+        &after(log::Head::empty(0), &["other\n"]),
+    )));
+    let logged = log.take();
+    assert_eq!(conflict, Said::Appended(Appended::Conflict(first_head)));
+    assert!(
+        logged.contains(&format!(
+            "append conflicts with the head topic={TOPIC} generation={} end={} seq={}",
+            first_head.generation, first_head.end, first_head.seq
+        )),
+        "{logged}"
+    );
+    assert!(!logged.contains("head="), "{logged}");
+    assert!(!logged.contains("Head {"), "{logged}");
+
+    let log = Log::start();
+    let trained = worker.checked().train(taipe_roles::ingest::Train {
+        topic: TOPIC,
+        trained: 0,
+        sample: 1024,
+    });
+    let logged = log.take();
+    assert_eq!(trained, Err(taipe_roles::ingest::TrainError::NotDue));
+    assert!(
+        logged.contains(&format!(
+            "training asked before the log is due topic={TOPIC} bytes={} trained=0",
+            "one\n".len()
+        )),
+        "{logged}"
+    );
+    assert!(!logged.contains("trainable="), "{logged}");
+    assert!(!logged.contains("Trainable {"), "{logged}");
+}
