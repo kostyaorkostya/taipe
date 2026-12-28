@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use bytes::Bytes;
 use proptest::prelude::*;
 use taipe_backup::{
@@ -7,7 +9,7 @@ use taipe_backup::{
 use taipe_core::index::Timestamp;
 use taipe_core::log::section::{self, Section};
 use taipe_core::log::{Digest, End, Harness, IdentityId, Kept, Lsn, StreamId, TopicId};
-use taipe_core::registry::{Audited, Change};
+use taipe_core::registry::{Audited, Capabilities, Change, PublicKey};
 use taipe_proto::backup::v1::{Record, entry, record};
 
 // Computed with Python's `blake3` package from docs/spec/backup.md, not with
@@ -512,5 +514,210 @@ fn no_chunk_is_empty_when_a_part_ends_as_its_chunk_fills() {
             "{len}"
         );
         assert_eq!(read_records(&bytes).unwrap(), written);
+    }
+}
+
+fn v1_backup_audits(topic: TopicId, writer_id: IdentityId, reader_id: IdentityId) -> Vec<Audited> {
+    vec![
+        Audited {
+            seq: 1,
+            at: Timestamp(1_700_000_000_000),
+            uid: Some(1000),
+            change: Change::CreateTopic {
+                id: topic,
+                name: "v1-topic".to_owned(),
+            },
+        },
+        Audited {
+            seq: 2,
+            at: Timestamp(1_700_000_001_000),
+            uid: Some(1000),
+            change: Change::AddIdentity {
+                id: writer_id,
+                name: "collector-1".to_owned(),
+                key: PublicKey([0x31; 32]),
+                write_topic: Some(topic),
+                allowances: BTreeMap::new(),
+                list: false,
+            },
+        },
+        Audited {
+            seq: 3,
+            at: Timestamp(1_700_000_002_000),
+            uid: None,
+            change: Change::AddIdentity {
+                id: reader_id,
+                name: "agent-1".to_owned(),
+                key: PublicKey([0x32; 32]),
+                write_topic: None,
+                allowances: BTreeMap::from([(
+                    topic,
+                    Capabilities {
+                        read: true,
+                        search: true,
+                    },
+                )]),
+                list: true,
+            },
+        },
+    ]
+}
+
+fn v1_backup_entries(writer_id: IdentityId) -> Vec<section::Entry> {
+    let compressible = b"taipe v1 backup compressible line\n".repeat(128);
+    let stub_orig = b"prefix-of-a-long-line-and-then-the-suffix\n";
+    vec![
+        section::Entry {
+            stream: StreamId::new(writer_id, "claude/session-1.jsonl"),
+            harness: Harness::from("claude-code-cli"),
+            generation: 0,
+            len: 20,
+            digest: Digest::of(b"{\"type\":\"user\"}\n1234"),
+            kept: Kept::Whole(Bytes::from_static(b"{\"type\":\"user\"}\n1234")),
+            redacted: false,
+            stored: Timestamp(1_700_000_010_000),
+        },
+        section::Entry {
+            stream: StreamId::new(writer_id, "claude/session-1.jsonl"),
+            harness: Harness::from("claude-code-cli"),
+            generation: 0,
+            len: compressible.len() as u64,
+            digest: Digest::of(&compressible),
+            kept: Kept::Whole(Bytes::from(compressible)),
+            redacted: false,
+            stored: Timestamp(1_700_000_011_000),
+        },
+        section::Entry {
+            stream: StreamId::new(writer_id, "claude/session-1.jsonl"),
+            harness: Harness::from("claude-code-cli"),
+            generation: 0,
+            len: 24,
+            digest: Digest::of(b"secret-line-before-redac"),
+            kept: Kept::Whole(Bytes::from_static(b"[REDACTED]")),
+            redacted: true,
+            stored: Timestamp(1_700_000_012_000),
+        },
+        section::Entry {
+            stream: StreamId::new(writer_id, "claude/session-2.jsonl"),
+            harness: Harness::from("claude-code-cli"),
+            generation: 1,
+            len: stub_orig.len() as u64,
+            digest: Digest::of(stub_orig),
+            kept: Kept::Stub {
+                prefix: Bytes::from_static(b"prefix"),
+                suffix: Bytes::from_static(b"suffix\n"),
+                chaining_values: Bytes::from(vec![0x5a; 64]),
+            },
+            redacted: false,
+            stored: Timestamp(1_700_000_013_000),
+        },
+        section::Entry {
+            stream: StreamId::new(writer_id, "claude/session-2.jsonl"),
+            harness: Harness::from("claude-code-cli"),
+            generation: 1,
+            len: 50,
+            digest: Digest::of(b"lost-entry-original-line"),
+            kept: Kept::Lost {
+                stored_digest: Digest::of(b"lost-entry-stored-bytes"),
+            },
+            redacted: false,
+            stored: Timestamp(1_700_000_014_000),
+        },
+    ]
+}
+
+fn v1_backup_expected() -> (Vec<Audited>, Section, Vec<section::Entry>) {
+    let topic = TopicId([0x10; 16]);
+    let writer_id = IdentityId([0x21; 16]);
+    let reader_id = IdentityId([0x22; 16]);
+    let sec = Section {
+        topic,
+        end: End {
+            lsn: Lsn(5),
+            topic_chain: Digest::of(b"v1-backup-end"),
+        },
+    };
+    (
+        v1_backup_audits(topic, writer_id, reader_id),
+        sec,
+        v1_backup_entries(writer_id),
+    )
+}
+
+const FROZEN_V1_BACKUP: &[u8] = include_bytes!("fixtures/v1/backup.taipe");
+
+#[test]
+fn a_frozen_v1_backup_decodes_its_audit_records_section_and_entries() {
+    let (expected_audits, expected_section, expected_entries) = v1_backup_expected();
+    let codecs: Vec<Codec> = chunks(FROZEN_V1_BACKUP)
+        .into_iter()
+        .map(|(.., header)| header.codec)
+        .collect();
+    assert_eq!(codecs, [Codec::None, Codec::Zstd, Codec::Zstd, Codec::None]);
+
+    let cuts: Vec<usize> = (0..FROZEN_V1_BACKUP.len()).step_by(17).collect();
+    for split in [&[][..], &cuts[..]] {
+        let events = read(&mut Reader::new(), FROZEN_V1_BACKUP, split).unwrap();
+        let decoded: Vec<Record> = events
+            .into_iter()
+            .map(|event| match event {
+                Event::Record(record) => *record,
+                damaged @ Event::Damaged { .. } => panic!("unexpected damaged chunk: {damaged:?}"),
+            })
+            .collect();
+
+        let mut iter = decoded.into_iter();
+        assert_eq!(iter.next(), Some(Kind::Backup.header()));
+
+        let mut audits = Vec::new();
+        for _ in 0..expected_audits.len() {
+            let Some(Record {
+                body: Some(record::Body::AuditRecord(audit)),
+            }) = iter.next()
+            else {
+                panic!("expected audit record");
+            };
+            audits.push(Audited::from_record(audit).unwrap());
+        }
+        assert_eq!(audits, expected_audits);
+
+        let Some(Record {
+            body: Some(record::Body::SectionStart(start)),
+        }) = iter.next()
+        else {
+            panic!("expected section start");
+        };
+        assert_eq!(Section::from_record(start).unwrap(), expected_section);
+
+        let mut entries = Vec::new();
+        for _ in 0..expected_entries.len() {
+            let Some(Record {
+                body: Some(record::Body::Entry(entry)),
+            }) = iter.next()
+            else {
+                panic!("expected entry");
+            };
+            entries.push(section::Entry::from_record(entry).unwrap());
+        }
+        assert_eq!(entries, expected_entries);
+
+        let Some(Record {
+            body: Some(record::Body::SectionEnd(end)),
+        }) = iter.next()
+        else {
+            panic!("expected section end");
+        };
+        assert_eq!(Section::from_record(end).unwrap(), expected_section);
+
+        let expected_count = (1 + expected_audits.len() + 1 + expected_entries.len() + 1) as u64;
+        assert_eq!(
+            iter.next(),
+            Some(Record::from(record::Body::Trailer(
+                taipe_proto::backup::v1::Trailer {
+                    records: expected_count,
+                },
+            )))
+        );
+        assert_eq!(iter.next(), None);
     }
 }
