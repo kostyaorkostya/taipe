@@ -29,9 +29,9 @@ A doc is a hit when it holds every term, ignoring case, as `grep -F -i`
 would find it. A term is searched as written, with no syntax: quote one
 that holds spaces. `search` requires at least one term (use `sessions` or
 `session` to browse without terms); a term under three characters only
-narrows what longer terms found, and a search with no terms or whose terms
-are all that short is refused. A term that starts with a dash goes after
-`-e`.
+narrows what longer terms found, and `search` with no terms or only short
+terms is refused locally on the command line (exit 2). A term that starts
+with a dash goes after `-e`.
 
 ```sh
 taipe search 'connection refused' zigbuild
@@ -91,8 +91,8 @@ hit printed.
   it.
 
 A start of a reference or a handle that more than one begins with is
-refused with commands that each name one of them: run the one you want, or
-give a longer start.
+refused by the server (exit 1) with commands that each name one of them:
+run the one you want, or give a longer start.
 
 ## Pages
 
@@ -119,13 +119,23 @@ taipe search 'connection refused' --not-session 0d54d8fc
 
 ## When a command fails
 
-taipe exits 0 with an answer, even one without hits, 1 when it got none,
-and 2 for a command line it refuses. A command line it refuses gets a
-message on standard error saying what is wrong with it. A request that
-gets no answer gets a message on standard error saying what happened and
-what to do next. It ends with the command to run when there is one, or,
-for a start that more than one reference or handle begins with, with the
-commands it offers. Under `--json` such a request prints instead a JSON
-object on standard output, with the reason in `refused` and the message in
-`message`. When taipe cannot read its configuration or its credential, or
-says to report it, tell the operator.
+taipe exits 0 with an answer, even one without hits, 2 for a command-line
+error, and 1 when a request gets no answer.
+
+- Command-line errors (exit 2) are refused locally before reading
+  configuration or connecting: for example, `search` with no terms or only
+  short terms, an invalid flag, or a value of the wrong kind. They always
+  print plain text on standard error, even under `--json`.
+- Server refusals and connection failures (exit 1) include server refusals
+  (`ambiguous`, `stale`, `not_indexed`, `denied`, `deadline` when past its
+  search budget or deadline, `busy`, and `unavailable`) and connection
+  failures (`connection`). They print a message on standard error saying
+  what happened and what to do next, ending with the command to run when
+  there is one, or with the commands offered for an ambiguous start. Under
+  `--json` they print instead a JSON object on standard output, with the
+  reason in `refused` and the message in `message`.
+- Local failures to read the configuration or credential, resolve the
+  server's name, narrow the CLI, or write the answer also exit 1 and print
+  plain text on standard error, even under `--json`. When taipe cannot read
+  its configuration or its credential, or says to report a failure, tell
+  the operator.
