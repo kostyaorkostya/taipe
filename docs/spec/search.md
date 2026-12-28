@@ -590,7 +590,14 @@ What it promises beyond the help text:
   identity, an identity that holds none of the capabilities the query
   listener serves ([registry.md](registry.md#authorization)), a clock off
   by more than the freshness window, or an address that is not the query
-  listener.
+  listener. A connection closed before any byte of the reply arrives is
+  reported separately, naming both path or forwarder causes (a forwarder
+  or proxy on the path could not reach the server and closed the
+  connection) and server-side causes that close without replying (the
+  server restarting or stopping, the front's cap on handshakes from one
+  source, or a server handshake deadline shorter than 10 seconds after
+  rejecting the hello), and telling the agent to try again or check the
+  path or forwarder.
 - A request or connection refused as busy is sent again after the wait the
   server named, held to at least half a second, for up to 30 seconds in
   all; one refused as unavailable once, after up to a second. Every other
@@ -606,10 +613,13 @@ What it promises beyond the help text:
 - A request refused as denied, unsupported, invalid or for a reason the
   CLI does not know, and a connection that fails or that the server ends
   without an answer, other than as busy, name no command. A connection
-  that could not be made or failed after its handshake, or that the
+  that could not be made or failed during or after its handshake
+  (including one closed after part of the reply arrived), or that the
   server ended as shutting down, idle or at the end of its lifetime, is
   told to try again; every other is told to report it to the operator. A
-  handshake the server does not answer is reported as stated above.
+  handshake the server does not answer within 10 seconds, or whose
+  connection closes before any byte of the reply arrives, is reported as
+  stated above.
 - A first page that ran past its search budget is told to narrow it with
   flags its command takes, such as more or longer terms, `--since`,
   `--kind` or `--tool` under `search`, `--kind` under `session`, and
