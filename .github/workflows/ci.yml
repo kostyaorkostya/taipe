@@ -59,6 +59,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo deny --locked check
       - run: buf lint
+      - run: buf breaking --against proto/v1.binpb
       - run: scripts/lint.sh
       - name: Lint with the runner's systemd-analyze, from systemd 259
         run: |
