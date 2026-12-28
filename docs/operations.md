@@ -824,6 +824,16 @@ Events an operator acts on:
   list voucher or a denial voucher whose tag does not verify, bytes that
   are not the voucher's request, or an ingest request that breaks a rule
   of its listener, which no honest front forwards;
+- from the ingest front, `connection established` and `connection
+  closed`, at `info` under a shared rate limit, for each connection
+  served past its handshake (including one dropped after the drain
+  timeout). Both carry `identity`, `source` and `connection`, and
+  `suppressed` when earlier connection reports were skipped since the
+  last one emitted; `connection closed` also carries `duration_ms` and
+  `reason` (`done`, `expired`, `fenced`, `shutdown`, `protocol`, `eof`
+  or `failed`). The query front reports the same events at `debug`,
+  without rate limiting, with `idle` in place of `fenced`
+  ([spec/processes.md](spec/processes.md#reports));
 - from the ingest front, `fenced connection cut short`, when as many
   fenced connections as `ingest.front.max_connections` are still
   finishing what their ACL server answered before the fencing, with how

@@ -1357,3 +1357,16 @@ error ([operations.md](../operations.md)).
   well as answered to the client. A refusal a client caused, such as an
   unknown topic or a conflict, is reported at debug level, so a peer
   cannot flood the reports.
+- For each connection served past its handshake, the ingest front reports
+  `connection established` and, when the connection ends, including when
+  the drain timeout drops it, `connection closed`, at `info` level under
+  a single rate limit shared by both reports. Each report carries the
+  identity, source and connection id, and `suppressed` when earlier
+  connection reports were skipped since the last one emitted; a close
+  report also carries the close reason and duration
+  ([operations.md](../operations.md#what-the-server-reports)). The query
+  front reports the same events at `debug` level without rate limiting.
+  Unauthenticated accepts, bad hellos, connections past the per-source
+  handshake cap, connections turned away as busy and hellos the ACL
+  server refused are reported at most at `debug` level and never as
+  established or closed.
