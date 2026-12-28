@@ -1155,6 +1155,44 @@ fn a_command_line_past_the_caps_is_refused_before_connecting() {
 }
 
 #[test]
+fn signed_since_and_until_durations_are_refused_with_exit_2() {
+    let mut fake = Fake::default();
+    for flag in ["--since", "--until"] {
+        for bad in ["-5m", "+5m", "-PT5M", "-3 days ago"] {
+            let ran = run(&mut fake, &["search", "refused", flag, bad]);
+            assert_eq!(ran.code, ExitCode::from(2), "{flag} {bad}: {}", ran.err);
+            assert!(ran.out.is_empty(), "{flag} {bad}: {}", ran.out);
+            assert!(
+                ran.err.contains("is neither a while ago"),
+                "{flag} {bad}: {}",
+                ran.err
+            );
+            let ran = run(&mut fake, &["sessions", flag, bad]);
+            assert_eq!(ran.code, ExitCode::from(2), "{flag} {bad}: {}", ran.err);
+            assert!(ran.out.is_empty(), "{flag} {bad}: {}", ran.out);
+        }
+    }
+}
+
+#[test]
+fn three_days_ago_resolves_identically_to_3d() {
+    let mut fake = Fake::new([
+        Script::Search(Ok(page(Vec::new(), None))),
+        Script::Search(Ok(page(Vec::new(), None))),
+    ]);
+    let ago = run(&mut fake, &["search", "refused", "--since", "3 days ago"]);
+    assert_eq!(ago.code, ExitCode::SUCCESS, "{}", ago.err);
+    let short = run(&mut fake, &["search", "refused", "--since", "3d"]);
+    assert_eq!(short.code, ExitCode::SUCCESS, "{}", short.err);
+    let read = fake.read();
+    let [Seen::Search(_, ago), Seen::Search(_, short)] = &read[..] else {
+        panic!("{read:?}");
+    };
+    assert_eq!(ago.query.filter.time, short.query.filter.time);
+    assert!(ago.query.filter.time.is_some());
+}
+
+#[test]
 fn show_prints_the_named_entry_among_its_neighbours() {
     let doc = |text: &str| ShownDoc {
         kind: Kind::Prompt,

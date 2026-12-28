@@ -44,7 +44,11 @@ impl FromStr for When {
     type Err = String;
 
     fn from_str(text: &str) -> Result<Self, String> {
-        if let Ok(ago) = text.parse::<Span>() {
+        let trimmed = text.trim();
+        if !trimmed.starts_with(['-', '+'])
+            && let Ok(ago) = text.parse::<Span>()
+            && (!ago.is_negative() || trimmed.ends_with("ago"))
+        {
             return Ok(Self::Ago(ago.abs()));
         }
         if let Ok(at) = text.parse::<Timestamp>() {
@@ -96,6 +100,8 @@ mod tests {
         assert_eq!(resolved("2h"), now - 2 * 3_600_000);
         assert_eq!(resolved("7d"), now - 7 * 86_400_000);
         assert_eq!(resolved("1w"), now - 7 * 86_400_000);
+        assert_eq!(resolved("PT5M"), now - 5 * 60_000);
+        assert_eq!(resolved("3 days ago"), resolved("3d"));
         assert_eq!(resolved("3 days ago"), now - 3 * 86_400_000);
         assert_eq!(resolved("1 month"), at("2026-10-09T12:00:00Z"));
     }
@@ -113,6 +119,23 @@ mod tests {
     #[test]
     fn far_back_is_the_earliest_time() {
         assert_eq!(resolved("19998y"), Timestamp::MIN.as_millisecond());
+    }
+
+    #[test]
+    fn refuses_signed_durations() {
+        for text in [
+            "-5m",
+            "+5m",
+            " -5m",
+            "-PT5M",
+            "+PT5M",
+            "-3 days ago",
+            "+3 days ago",
+            "1h -30m",
+            "P-5D",
+        ] {
+            assert!(text.parse::<When>().is_err(), "{text}");
+        }
     }
 
     #[test]
