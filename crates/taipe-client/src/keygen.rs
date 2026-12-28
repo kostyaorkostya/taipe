@@ -3,7 +3,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
-use argh::FromArgs;
+use argh::{ArgsInfo, FromArgs};
 use hex::FromHex as _;
 use taipe_wire::noise::KEY_LEN;
 use taipe_wire::{Random, RandomError};
@@ -14,7 +14,7 @@ use crate::Credential;
 /// prints the public key of its own key pair for the operator to grant.
 /// Without --output the credential goes to standard output and the public
 /// key to standard error.
-#[derive(FromArgs, Debug, PartialEq)]
+#[derive(FromArgs, ArgsInfo, Debug, PartialEq)]
 #[argh(subcommand, name = "keygen", help_triggers("-h", "--help"))]
 pub struct Keygen {
     /// the server's public key, 64 hex digits, as each front reports it and

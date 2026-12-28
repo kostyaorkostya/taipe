@@ -8,11 +8,11 @@ use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use argh::FromArgs;
+use argh::{ArgsInfo, FromArgs};
 
 /// Prints a SKILL.md, in the agentskills.io format, that tells an agent how
 /// to search with this CLI.
-#[derive(FromArgs, Clone, PartialEq, Debug)]
+#[derive(FromArgs, ArgsInfo, Clone, PartialEq, Debug)]
 #[argh(subcommand, name = "skill", help_triggers("-h", "--help"))]
 pub struct Skill {
     /// the file to write it to, which must not exist yet

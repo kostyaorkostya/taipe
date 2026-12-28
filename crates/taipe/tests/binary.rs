@@ -758,3 +758,77 @@ fn a_version_or_help_whose_reader_closed_early_succeeds() {
         assert_eq!(String::from_utf8_lossy(&run.stderr), "", "{arg}");
     }
 }
+
+#[test]
+fn attached_option_values_work_through_the_binary() {
+    let xdg = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        testing::serve(
+            stream,
+            &ServerKey::new(SERVER.into()),
+            |request, queries| {
+                let Request::Search {
+                    topic,
+                    search,
+                    reply,
+                } = request
+                else {
+                    panic!("only searches are sent");
+                };
+                assert_eq!(topic.map(|id| hex::encode(id.0)).as_deref(), Some(TOPIC));
+                assert_eq!(search.query.terms, ["--foo"]);
+                assert_eq!(search.query.limit, 5);
+                reply.search(queries, Ok(page("--foo matched")));
+            },
+        );
+    });
+    configure(xdg.path(), &address.to_string(), PublicKey::of(&SERVER).0);
+    let mut command = Command::new(BIN);
+    command.env_clear().env("XDG_CONFIG_HOME", xdg.path());
+    if let Some(profile) = env::var_os(PROFILE_VAR) {
+        command.env(PROFILE_VAR, profile);
+    }
+    let output = command
+        .args([
+            &format!("--topic={TOPIC}"),
+            "search",
+            "-e--foo",
+            "--limit=5",
+        ])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{err}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("--foo matched"),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    server.join().unwrap();
+
+    let skill_dir = tempfile::tempdir().unwrap();
+    let made = local(skill_dir.path(), &["skill", "-oSKILL.md"]);
+    assert!(
+        made.status.success(),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(skill_dir.path().join("SKILL.md")).unwrap(),
+        taipe::skill::Skill::TEXT
+    );
+
+    for (bad, expected) in [
+        (&["search", "foo", "--json=true"][..], "-e --json=true"),
+        (&["search", "foo", "--since=bogus"], "--since"),
+    ] {
+        let refused = taipe(xdg.path(), bad);
+        assert_eq!(refused.status.code(), Some(2), "{bad:?}");
+        assert_eq!(String::from_utf8_lossy(&refused.stdout), "", "{bad:?}");
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(stderr.contains(expected), "{bad:?}: {stderr}");
+    }
+}

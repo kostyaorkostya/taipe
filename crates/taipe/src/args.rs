@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use argh::{EarlyExit, FromArgs};
+use argh::{ArgsInfo, EarlyExit, FromArgs};
 use taipe_client::Keygen;
 use taipe_core::VERSION;
 use taipe_core::index::{HandlePrefix, Kind, PrefixError, RefPrefix, Timestamp};
@@ -31,7 +31,7 @@ pub const DEFAULT_CONTEXT: u32 = 3;
 /// Searches and reads the session logs kept in a topic, lists the topics
 /// this identity may use, makes a credential for this host, and prints a
 /// skill that tells an agent how to search with this CLI.
-#[derive(FromArgs, Debug)]
+#[derive(FromArgs, ArgsInfo, Debug)]
 pub struct Args {
     /// the configuration file; $XDG_CONFIG_HOME/taipe/query.toml unless
     /// given
@@ -46,7 +46,7 @@ pub struct Args {
     pub command: Command,
 }
 
-#[derive(FromArgs, Debug)]
+#[derive(FromArgs, ArgsInfo, Debug)]
 #[argh(subcommand)]
 #[allow(clippy::large_enum_variant, reason = "made once per run")]
 pub enum Command {
@@ -62,7 +62,7 @@ pub enum Command {
 /// Finds docs that hold every term, ignoring case, as `grep -F -i` would:
 /// `taipe --topic ID search "connection refused" zigbuild --not panic
 /// --since 7d`. A term that starts with a dash goes after -e, or after --.
-#[derive(FromArgs, Clone, PartialEq, Debug)]
+#[derive(FromArgs, ArgsInfo, Clone, PartialEq, Debug)]
 #[argh(subcommand, name = "search", help_triggers("-h", "--help"))]
 pub struct Search {
     /// terms every doc must hold (at least one, positional or via -e)
@@ -113,7 +113,7 @@ pub struct Search {
 }
 
 /// Shows an entry a hit named, with the entries around it in its file.
-#[derive(FromArgs, Clone, PartialEq, Debug)]
+#[derive(FromArgs, ArgsInfo, Clone, PartialEq, Debug)]
 #[argh(subcommand, name = "show", help_triggers("-h", "--help"))]
 pub struct Show {
     /// the entry's reference as a hit prints it, or a prefix of it
@@ -137,7 +137,7 @@ pub struct Show {
 }
 
 /// Lists the docs of a session and its descendants, oldest first.
-#[derive(FromArgs, Clone, PartialEq, Debug)]
+#[derive(FromArgs, ArgsInfo, Clone, PartialEq, Debug)]
 #[argh(subcommand, name = "session", help_triggers("-h", "--help"))]
 pub struct Session {
     /// the session's handle, or a prefix of it, as a hit or
@@ -160,7 +160,7 @@ pub struct Session {
 
 /// Lists main sessions, newest first, each by its newest doc, its
 /// descendants' included.
-#[derive(FromArgs, Clone, PartialEq, Debug)]
+#[derive(FromArgs, ArgsInfo, Clone, PartialEq, Debug)]
 #[argh(subcommand, name = "sessions", help_triggers("-h", "--help"))]
 pub struct Sessions {
     /// only sessions active from then on, as search takes it
@@ -182,7 +182,7 @@ pub struct Sessions {
 
 /// Lists the topics this identity may use, a page at a time, each as its
 /// id, its capabilities and its name: `taipe topics`.
-#[derive(FromArgs, Clone, PartialEq, Debug)]
+#[derive(FromArgs, ArgsInfo, Clone, PartialEq, Debug)]
 #[argh(subcommand, name = "topics", help_triggers("-h", "--help"))]
 pub struct Topics {
     /// the id after which the page starts, as a page's next command gives it
@@ -709,8 +709,183 @@ impl Show {
     }
 }
 
-/// Parses the command line after the program's name, as argh does, but
-/// says how to search for a term that argh took for an unknown option.
+struct ValueOptions {
+    long: &'static [&'static str],
+    short: &'static [&'static str],
+}
+
+impl ValueOptions {
+    const TOP_LEVEL: Self = Self {
+        long: &["--config", "--topic"],
+        short: &[],
+    };
+
+    const COMMANDS: &'static [(&'static str, Self)] = &[
+        (
+            "search",
+            Self {
+                long: &[
+                    "--term",
+                    "--not",
+                    "--order",
+                    "--not-session",
+                    "--session",
+                    "--tool",
+                    "--kind",
+                    "--since",
+                    "--until",
+                    "--limit",
+                    "--cursor",
+                ],
+                short: &["-e", "-x"],
+            },
+        ),
+        (
+            "show",
+            Self {
+                long: &["--before", "--after", "--context", "--from"],
+                short: &["-B", "-A", "-C"],
+            },
+        ),
+        (
+            "session",
+            Self {
+                long: &["--kind", "--limit", "--cursor"],
+                short: &[],
+            },
+        ),
+        (
+            "sessions",
+            Self {
+                long: &["--since", "--until", "--limit", "--cursor"],
+                short: &[],
+            },
+        ),
+        (
+            "topics",
+            Self {
+                long: &["--after"],
+                short: &[],
+            },
+        ),
+        (
+            "keygen",
+            Self {
+                long: &["--server-key", "--output"],
+                short: &["-o"],
+            },
+        ),
+        (
+            "skill",
+            Self {
+                long: &["--output"],
+                short: &["-o"],
+            },
+        ),
+    ];
+
+    fn for_command(name: &str) -> Option<&'static Self> {
+        Self::COMMANDS
+            .iter()
+            .find_map(|(command, options)| (*command == name).then_some(options))
+    }
+
+    fn has_long(&self, name: &str) -> bool {
+        self.long.contains(&name)
+    }
+
+    fn short_flag(&self, short: char) -> Option<&'static str> {
+        self.short
+            .iter()
+            .copied()
+            .find(|flag| flag.chars().nth(1) == Some(short))
+    }
+
+    fn takes_separate_value(&self, arg: &str) -> bool {
+        self.has_long(arg) || self.short.contains(&arg)
+    }
+
+    fn normalize<'a>(args: &[&'a str]) -> Vec<&'a str> {
+        enum Scope {
+            TopLevel,
+            Command(&'static ValueOptions),
+            UnknownCommand,
+        }
+
+        let mut out = Vec::with_capacity(args.len());
+        let mut scope = Scope::TopLevel;
+        let mut expecting_value = false;
+        let mut after_double_dash = false;
+
+        for &arg in args {
+            if after_double_dash {
+                out.push(arg);
+                continue;
+            }
+            if expecting_value {
+                expecting_value = false;
+                out.push(arg);
+                continue;
+            }
+            if arg == "--" {
+                after_double_dash = true;
+                out.push(arg);
+                continue;
+            }
+
+            let options = match scope {
+                Scope::TopLevel => &Self::TOP_LEVEL,
+                Scope::Command(options) => options,
+                Scope::UnknownCommand => {
+                    out.push(arg);
+                    continue;
+                }
+            };
+
+            if let Some((name, value)) = arg.split_once('=')
+                && options.has_long(name)
+            {
+                out.push(name);
+                out.push(value);
+                continue;
+            }
+
+            if let Some(rest) = arg.strip_prefix('-')
+                && !rest.starts_with('-')
+            {
+                let mut chars = rest.chars();
+                if let Some(short) = chars.next() {
+                    let value = chars.as_str();
+                    if !value.is_empty()
+                        && let Some(flag) = options.short_flag(short)
+                    {
+                        out.push(flag);
+                        out.push(value);
+                        continue;
+                    }
+                }
+            }
+
+            if options.takes_separate_value(arg) {
+                expecting_value = true;
+                out.push(arg);
+                continue;
+            }
+
+            if matches!(scope, Scope::TopLevel) && !arg.starts_with('-') && arg != "help" {
+                scope = Self::for_command(arg).map_or(Scope::UnknownCommand, Scope::Command);
+            }
+
+            out.push(arg);
+        }
+
+        out
+    }
+}
+
+/// Parses the command line after the program's name, as argh does, accepting
+/// `--option=value` and attached short option values before `--`, and saying
+/// how to search for a term that argh took for an unknown option.
 ///
 /// # Errors
 ///
@@ -723,8 +898,9 @@ pub fn parse(program: &str, args: &[&str]) -> Result<Args, EarlyExit> {
             status: Ok(()),
         });
     }
-    Args::from_args(&[program], args).map_err(|exit| {
-        let mut rest = args;
+    let normalized = ValueOptions::normalize(args);
+    Args::from_args(&[program], &normalized).map_err(|exit| {
+        let mut rest = normalized.as_slice();
         let mut topic_given = false;
         while let [option @ ("--config" | "--topic"), _, after @ ..] = rest {
             topic_given |= *option == "--topic";
@@ -738,24 +914,25 @@ pub fn parse(program: &str, args: &[&str]) -> Result<Args, EarlyExit> {
                 Some(quoted) => quoted.split('"').next(),
                 None => rest.lines().next(),
             });
-        match (exit.status, command, unknown) {
-            (Err(()), Some(&"topics"), Some("--topic")) => EarlyExit {
+        let key = unknown.map(|arg| arg.split_once('=').map_or(arg, |(name, _)| name));
+        match (exit.status, command, key, unknown) {
+            (Err(()), Some(&"topics"), Some("--topic"), _) => EarlyExit {
                 output: format!("{}\n", Topics::TAKES_NO_TOPIC),
                 status: Err(()),
             },
-            (Err(()), Some(&"keygen"), Some("--config" | "--topic")) => EarlyExit {
+            (Err(()), Some(&"keygen"), Some("--config" | "--topic"), _) => EarlyExit {
                 output: format!("{}\n", Command::KEYGEN_TAKES_NEITHER),
                 status: Err(()),
             },
-            (Err(()), Some(&"skill"), Some("--config" | "--topic")) => EarlyExit {
+            (Err(()), Some(&"skill"), Some("--config" | "--topic"), _) => EarlyExit {
                 output: format!("{}\n", Skill::TAKES_NEITHER),
                 status: Err(()),
             },
-            (Err(()), Some(_), Some("--topic")) if !topic_given => EarlyExit {
+            (Err(()), Some(_), Some("--topic"), _) if !topic_given => EarlyExit {
                 output: "--topic goes before the command, not after it\n".to_owned(),
                 status: Err(()),
             },
-            (Err(()), Some(&"search"), Some(unknown)) if unknown.starts_with('-') => EarlyExit {
+            (Err(()), Some(&"search"), _, Some(unknown)) if unknown.starts_with('-') => EarlyExit {
                 output: format!(
                     "{unknown:?} is not an option; to search for it, write -e {} or put it \
                      after --\n",
@@ -1344,6 +1521,448 @@ mod tests {
                 ))),
                 "{words:?}"
             );
+        }
+    }
+
+    #[test]
+    fn attached_short_option_values_parse_across_commands() {
+        let shown = |args: &[&str]| match request(args).unwrap() {
+            Request::Show { args, .. } => (args.before, args.after),
+            Request::Search { .. } | Request::Topics { .. } => panic!("not a show"),
+        };
+        assert_eq!(shown(&["show", "zyxwvuts", "-B0"]), (0, 3));
+        assert_eq!(shown(&["show", "zyxwvuts", "-A5"]), (3, 5));
+        assert_eq!(shown(&["show", "zyxwvuts", "-C3"]), (3, 3));
+        assert_eq!(shown(&["show", "zyxwvuts", "-C5"]), (5, 5));
+        assert_eq!(shown(&["show", "zyxwvuts", "-C5", "-A1", "-B0"]), (0, 1));
+
+        let q = query(&["search", "-e--foo", "-xbar", "-xpanic"]);
+        assert_eq!(q.terms, ["--foo"]);
+        assert_eq!(q.exclude, ["bar", "panic"]);
+        assert_eq!(query(&["search", "-e=foo"]).terms, ["=foo"]);
+
+        let key = "00".repeat(32);
+        let Command::Keygen(keygen) = parse("taipe", &["keygen", "--server-key", &key, "-ofile"])
+            .unwrap()
+            .command
+        else {
+            panic!("not keygen");
+        };
+        assert_eq!(keygen.output, Some(PathBuf::from("file")));
+
+        let Command::Skill(skill) = parse("taipe", &["skill", "-ofile"]).unwrap().command else {
+            panic!("not skill");
+        };
+        assert_eq!(skill.output, Some(PathBuf::from("file")));
+    }
+
+    #[test]
+    fn long_options_with_equals_parse_for_search_and_top_level() {
+        let top = parse(
+            "taipe",
+            &[
+                "--config=c.toml",
+                &format!("--topic={TOPIC}"),
+                "search",
+                "error",
+                "--limit=5",
+                "--since=7d",
+                "--until=1h",
+                "--order=newest",
+                "--kind=prompt",
+                "--tool=Bash",
+                "--session=0d54",
+                "--not-session=ff",
+                "--term=--foo",
+                "--not=panic",
+            ],
+        )
+        .unwrap();
+        assert_eq!(top.config, Some(PathBuf::from("c.toml")));
+        assert_eq!(top.topic, Some(TOPIC.parse().unwrap()));
+        let Request::Search { args, .. } = top.command.request(now(), &invocation(None)).unwrap()
+        else {
+            panic!("not a search");
+        };
+        assert_eq!(args.query.limit, 5);
+        assert_eq!(args.query.terms, ["error", "--foo"]);
+        assert_eq!(args.query.exclude, ["panic"]);
+        assert_eq!(args.query.order, Order::Newest);
+        assert_eq!(args.query.filter.kinds, [Kind::Prompt]);
+        assert_eq!(args.query.filter.tools, ["Bash"]);
+        assert_eq!(args.query.filter.sessions, [prefix("0d54")]);
+        assert_eq!(args.query.filter.exclude_sessions, [prefix("ff")]);
+        assert_eq!(
+            args.query.filter.time,
+            Some(
+                Timestamp(now().as_millisecond() - 7 * 86_400_000)
+                    ..Timestamp(now().as_millisecond() - 3_600_000)
+            )
+        );
+
+        let token = cursor(b"server bytes");
+        assert_eq!(
+            query(&["search", "error", &format!("--cursor={token}")])
+                .after
+                .unwrap()
+                .as_bytes(),
+            b"server bytes"
+        );
+
+        let config_named_search =
+            parse("taipe", &["--config=search", "show", "-B0", "zyxwvuts"]).unwrap();
+        assert_eq!(config_named_search.config, Some(PathBuf::from("search")));
+        let Command::Show(show) = config_named_search.command else {
+            panic!("not show");
+        };
+        assert_eq!(show.before, Some(0));
+
+        for (args, expected) in [
+            (&["search", "error", "--since=bogus"][..], "--since"),
+            (&["search", "error", "--limit="], "--limit"),
+        ] {
+            let err = parsed(args).unwrap_err();
+            assert!(err.status.is_err(), "{args:?}");
+            assert!(err.output.contains(expected), "{args:?}: {}", err.output);
+            assert!(!err.output.contains("-e "), "{args:?}: {}", err.output);
+        }
+
+        let bad_topic = parse("taipe", &["--topic=bogus", "search", "error"]).unwrap_err();
+        assert!(bad_topic.status.is_err());
+        assert!(bad_topic.output.contains("--topic"), "{}", bad_topic.output);
+    }
+
+    #[test]
+    fn long_options_with_equals_parse_for_other_commands() {
+        let token = cursor(b"server bytes");
+        let Request::Show { args, .. } = request(&[
+            "show",
+            "zyxwvuts",
+            "--before=0",
+            "--after=5",
+            "--context=4",
+            "--from=0:12",
+        ])
+        .unwrap() else {
+            panic!("not a show");
+        };
+        assert_eq!((args.before, args.after), (0, 5));
+        assert_eq!(
+            args.from,
+            Some(taipe_core::search::TextPosition { doc: 0, offset: 12 })
+        );
+
+        let one_session = query(&[
+            "session",
+            "0d54",
+            "--kind=prompt",
+            "--limit=5",
+            &format!("--cursor={token}"),
+        ]);
+        assert_eq!(one_session.filter.kinds, [Kind::Prompt]);
+        assert_eq!(one_session.limit, 5);
+        assert_eq!(one_session.after.unwrap().as_bytes(), b"server bytes");
+
+        let all_sessions = query(&["sessions", "--since=7d", "--until=1h", "--limit=5"]);
+        assert_eq!(all_sessions.limit, 5);
+        assert!(all_sessions.filter.time.is_some());
+        assert_eq!(
+            query(&["sessions", &format!("--cursor={token}")])
+                .after
+                .unwrap()
+                .as_bytes(),
+            b"server bytes"
+        );
+
+        let Command::Topics(topics) = parse("taipe", &["topics", &format!("--after={TOPIC}")])
+            .unwrap()
+            .command
+        else {
+            panic!("not topics");
+        };
+        assert_eq!(topics.after, Some(TOPIC.parse().unwrap()));
+
+        let key = "ab".repeat(32);
+        let Command::Keygen(keygen) = parse(
+            "taipe",
+            &[
+                "keygen",
+                &format!("--server-key={key}"),
+                "--output=cli.json",
+            ],
+        )
+        .unwrap()
+        .command
+        else {
+            panic!("not keygen");
+        };
+        assert_eq!(keygen.server_key, [0xab; 32]);
+        assert_eq!(keygen.output, Some(PathBuf::from("cli.json")));
+
+        let Command::Skill(skill) = parse("taipe", &["skill", "--output=SKILL.md"])
+            .unwrap()
+            .command
+        else {
+            panic!("not skill");
+        };
+        assert_eq!(skill.output, Some(PathBuf::from("SKILL.md")));
+    }
+
+    #[test]
+    fn switches_and_out_of_scope_options_are_not_split() {
+        for words in [
+            &["search", "error", "--json=true"][..],
+            &["search", "error", "--collapse=true"],
+            &["show", "zyxwvuts", "--json=true"],
+            &["session", "0d54", "--json=true"],
+            &["sessions", "--json=true"],
+            &["topics", "--json=true"],
+            &["search", "error", "--help=1"],
+            &["search", "error", "-hfoo"],
+            &["show", "zyxwvuts", "-hfoo"],
+        ] {
+            let exit = parse("taipe", words).unwrap_err();
+            assert!(exit.status.is_err(), "{words:?}: {}", exit.output);
+            let bad = words.last().unwrap();
+            assert!(
+                exit.output.contains(bad),
+                "{words:?}: expected {bad:?} in {}",
+                exit.output
+            );
+        }
+
+        let no_verify = parsed(&["search", "--no-verify=1"]).unwrap_err();
+        assert!(no_verify.status.is_err());
+        assert!(
+            no_verify.output.contains("-e --no-verify=1"),
+            "{}",
+            no_verify.output
+        );
+
+        let wrong_scope_short = parsed(&["search", "-B0"]).unwrap_err();
+        assert!(wrong_scope_short.status.is_err());
+        assert!(
+            wrong_scope_short.output.contains("-e -B0"),
+            "{}",
+            wrong_scope_short.output
+        );
+
+        let config_eq = parse("taipe", &["--config=c.toml", "search", "-rf"]).unwrap_err();
+        assert!(config_eq.status.is_err());
+        assert!(config_eq.output.contains("-e -rf"), "{}", config_eq.output);
+
+        for args in [
+            &["--topic", TOPIC, "search", "--topic=foo"][..],
+            &[&format!("--topic={TOPIC}"), "search", "--topic=foo"],
+        ] {
+            let exit = parse("taipe", args).unwrap_err();
+            assert!(exit.status.is_err(), "{args:?}");
+            assert!(
+                exit.output.contains("-e --topic=foo"),
+                "{args:?}: {}",
+                exit.output
+            );
+        }
+
+        let topic_eq = format!("--topic={TOPIC}");
+        for words in [
+            &["search", "x"][..],
+            &["show", "zyxwvuts"],
+            &["session", "0d54"],
+            &["sessions"],
+        ] {
+            let exit = parse("taipe", &[words, &[topic_eq.as_str()]].concat()).unwrap_err();
+            assert!(exit.status.is_err(), "{words:?}");
+            assert_eq!(
+                exit.output, "--topic goes before the command, not after it\n",
+                "{words:?}"
+            );
+        }
+
+        let key = "00".repeat(32);
+        for (words, says) in [
+            (&["topics", topic_eq.as_str()][..], Topics::TAKES_NO_TOPIC),
+            (
+                &["keygen", "--server-key", &key, topic_eq.as_str()],
+                Command::KEYGEN_TAKES_NEITHER,
+            ),
+            (
+                &["keygen", "--server-key", &key, "--config=q.toml"],
+                Command::KEYGEN_TAKES_NEITHER,
+            ),
+            (&["skill", topic_eq.as_str()], Skill::TAKES_NEITHER),
+            (&["skill", "--config=q.toml"], Skill::TAKES_NEITHER),
+        ] {
+            let exit = parse("taipe", words).unwrap_err();
+            assert!(exit.status.is_err(), "{words:?}");
+            assert_eq!(exit.output, format!("{says}\n"), "{words:?}");
+        }
+    }
+
+    #[test]
+    fn double_dash_separate_option_values_and_multibyte_short_options_stay_safe() {
+        let after_dd = query(&["search", "--", "-B0", "--limit=5"]);
+        assert_eq!(after_dd.terms, ["-B0", "--limit=5"]);
+        assert_eq!(after_dd.limit, DEFAULT_LIMIT);
+
+        let separate_val = query(&["search", "-e", "--limit=5", "--not", "-B0"]);
+        assert_eq!(separate_val.terms, ["--limit=5"]);
+        assert_eq!(separate_val.exclude, ["-B0"]);
+        assert_eq!(separate_val.limit, DEFAULT_LIMIT);
+
+        let dd_as_value = query(&["search", "foo", "-e", "--", "--limit=5"]);
+        assert_eq!(dd_as_value.terms, ["foo", "--"]);
+        assert_eq!(dd_as_value.limit, 5);
+
+        let config_as_command_name =
+            parse("taipe", &["--config", "search", "show", "-B0", "zyxwvuts"]).unwrap();
+        assert_eq!(config_as_command_name.config, Some(PathBuf::from("search")));
+        let Command::Show(show) = config_as_command_name.command else {
+            panic!("not show");
+        };
+        assert_eq!(show.before, Some(0));
+
+        let multibyte = parsed(&["search", "-é"]).unwrap_err();
+        assert!(multibyte.status.is_err());
+        assert!(multibyte.output.contains("-e '-é'"), "{}", multibyte.output);
+
+        let multibyte_attached = parsed(&["search", "-éfoo"]).unwrap_err();
+        assert!(multibyte_attached.status.is_err());
+        assert!(
+            multibyte_attached.output.contains("-e '-éfoo'"),
+            "{}",
+            multibyte_attached.output
+        );
+
+        let multibyte_value = parsed(&["show", "zyxwvuts", "-Bé"]).unwrap_err();
+        assert!(multibyte_value.status.is_err());
+        assert!(
+            multibyte_value.output.contains("'-B'"),
+            "{}",
+            multibyte_value.output
+        );
+    }
+
+    fn check_value_options_scope(
+        prefix: &[&str],
+        info: &argh::CommandInfoWithArgs,
+        table: &ValueOptions,
+        label: &str,
+    ) {
+        use argh::{FlagInfoKind, Optionality};
+
+        for pos in info.positionals {
+            assert_ne!(
+                pos.optionality,
+                Optionality::Greedy,
+                "{label}: greedy positional `{}` requires updating normalize",
+                pos.name
+            );
+        }
+
+        let mut expected_long = Vec::new();
+        let mut expected_short = Vec::new();
+        let mut switch_long = Vec::new();
+        let mut switch_short = vec!["-h".to_owned()];
+
+        for flag in info.flags {
+            match flag.kind {
+                FlagInfoKind::Option { .. } => {
+                    expected_long.push(flag.long);
+                    if let Some(short) = flag.short {
+                        expected_short.push(format!("-{short}"));
+                    }
+                }
+                FlagInfoKind::Switch => {
+                    switch_long.push(flag.long);
+                    if let Some(short) = flag.short {
+                        switch_short.push(format!("-{short}"));
+                    }
+                }
+            }
+        }
+
+        expected_long.sort_unstable();
+        expected_short.sort_unstable();
+
+        let mut actual_long: Vec<&str> = table.long.to_vec();
+        let mut actual_short: Vec<String> = table.short.iter().map(|s| (*s).to_owned()).collect();
+        actual_long.sort_unstable();
+        actual_short.sort_unstable();
+
+        assert_eq!(actual_long, expected_long, "{label}: long option mismatch");
+        assert_eq!(
+            actual_short, expected_short,
+            "{label}: short option mismatch"
+        );
+
+        for long in &expected_long {
+            let joined = format!("{long}=val");
+            let mut argv: Vec<&str> = prefix.to_vec();
+            argv.push(&joined);
+            let mut want: Vec<&str> = prefix.to_vec();
+            want.extend([*long, "val"]);
+            assert_eq!(
+                ValueOptions::normalize(&argv),
+                want,
+                "{label}: {joined} must split"
+            );
+        }
+
+        for short in &expected_short {
+            let joined = format!("{short}val");
+            let mut argv: Vec<&str> = prefix.to_vec();
+            argv.push(&joined);
+            let mut want: Vec<&str> = prefix.to_vec();
+            want.extend([short.as_str(), "val"]);
+            assert_eq!(
+                ValueOptions::normalize(&argv),
+                want,
+                "{label}: {joined} must split"
+            );
+        }
+
+        for sw in &switch_long {
+            let joined = format!("{sw}=true");
+            let mut argv: Vec<&str> = prefix.to_vec();
+            argv.push(&joined);
+            assert_eq!(
+                ValueOptions::normalize(&argv),
+                argv,
+                "{label}: switch {joined} must stay unsplit"
+            );
+        }
+
+        for sw in &switch_short {
+            let joined = format!("{sw}val");
+            let mut argv: Vec<&str> = prefix.to_vec();
+            argv.push(&joined);
+            assert_eq!(
+                ValueOptions::normalize(&argv),
+                argv,
+                "{label}: short switch {joined} must stay unsplit"
+            );
+        }
+    }
+
+    #[test]
+    fn value_options_table_matches_argh_args_info() {
+        let root = Args::get_args_info();
+        check_value_options_scope(&[], &root, &ValueOptions::TOP_LEVEL, "top-level");
+
+        let mut expected_commands: Vec<&str> = root.commands.iter().map(|sub| sub.name).collect();
+        expected_commands.sort_unstable();
+        let mut actual_commands: Vec<&str> = ValueOptions::COMMANDS
+            .iter()
+            .map(|(name, _)| *name)
+            .collect();
+        actual_commands.sort_unstable();
+        assert_eq!(actual_commands, expected_commands, "subcommand list drift");
+
+        for sub in &root.commands {
+            let table = ValueOptions::for_command(sub.name)
+                .unwrap_or_else(|| panic!("missing normalizer table for `{}`", sub.name));
+            check_value_options_scope(&[sub.name], &sub.command, table, sub.name);
         }
     }
 }
