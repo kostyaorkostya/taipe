@@ -452,6 +452,18 @@ What it promises beyond the help text:
   it refuses, pointing to `session` for browsing one session and ending
   with the command that lists sessions, printed as below with `--json`
   when the command line has it.
+- Any option that takes a value, whether before the command (`--config`,
+  `--topic`) or on a command (`keygen` and `skill` included), may be
+  written with its value attached: `--option=VALUE` for a long option
+  (such as `--limit=5`, `--since=7d` or `--topic=…`), or `-XVALUE` for a
+  short option (such as `-B0`, `-e--foo` or `-ofile`). Options that take
+  no value (such as `--collapse`, `--json`, `-h` and `--help`) and
+  unknown options are not split, so `--json=true` is a command line it
+  refuses, and an unknown option such as `--no-verify=1` under `search`
+  keeps its full argument in the refusal below. Splitting stops at `--`,
+  and does not apply to the argument taken as the value of a preceding
+  option written separately (so `-e --limit=5` keeps `--limit=5` as the
+  term).
 - A command line that names an unknown option is told how to search for
   it as a term, since agents search for flags such as `--no-verify`. Only
   `-h` and `--help` ask for help, so `help` is a term like any other.
