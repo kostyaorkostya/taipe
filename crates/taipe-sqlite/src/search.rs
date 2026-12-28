@@ -1118,9 +1118,10 @@ mod tests {
             let (page, reports) = reported(|| search(&damaged, &next).unwrap());
             assert_eq!(page, search(&unmatched, &next).unwrap(), "{next:?}");
             assert_ne!(page, search(&whole, &next).unwrap(), "{next:?}");
-            assert!(reports.contains("lsn: Lsn(12)"), "{reports}");
-            let topic = format!("topic={:?}", HEADER.topic);
+            assert!(reports.contains("doc=12:0"), "{reports}");
+            let topic = format!("topic={}", HEADER.topic);
             assert!(reports.contains(&topic), "{reports}");
+            assert!(!reports.contains("TopicId("), "{reports}");
         }
     }
 

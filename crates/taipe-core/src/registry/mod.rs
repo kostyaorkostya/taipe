@@ -6,6 +6,7 @@ pub mod conformance;
 mod memory;
 
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::ops::Bound;
 
 use crate::index::Timestamp;
@@ -123,9 +124,21 @@ pub trait RegistryRead {
 }
 
 /// An X25519 public key, an identity's credential.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PublicKey(pub [u8; 32]);
+
+impl fmt::Display for PublicKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+    }
+}
+
+impl fmt::Debug for PublicKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PublicKey({self})")
+    }
+}
 
 impl hex::FromHex for PublicKey {
     type Error = hex::FromHexError;
@@ -156,9 +169,21 @@ impl PublicKey {
 }
 
 /// Identifies an operation: random, made when it begins.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct OperationId(pub [u8; 16]);
+
+impl fmt::Display for OperationId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+    }
+}
+
+impl fmt::Debug for OperationId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "OperationId({self})")
+    }
+}
 
 /// A backup, a restore, an archiving or an unarchiving in progress.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1073,5 +1098,26 @@ mod tests {
             "read,own".parse::<Capabilities>(),
             Err(UnknownCapability("own".into()))
         );
+    }
+
+    #[test]
+    fn operation_id_and_public_key_format_as_lowercase_hex_and_compact_debug() {
+        let operation = OperationId([
+            0x00, 0x09, 0x1a, 0x2b, 0x3c, 0x4d, 0x5e, 0x6f, 0x70, 0x81, 0x92, 0xa3, 0xb4, 0xc5,
+            0xd6, 0xff,
+        ]);
+        let op_hex = "00091a2b3c4d5e6f708192a3b4c5d6ff";
+        assert_eq!(operation.to_string(), op_hex);
+        assert_eq!(format!("{operation:?}"), format!("OperationId({op_hex})"));
+
+        let mut key_bytes = [0u8; 32];
+        for (index, byte) in key_bytes.iter_mut().enumerate() {
+            *byte = u8::try_from(index * 8).unwrap();
+        }
+        let key = PublicKey(key_bytes);
+        let key_hex = hex::encode(key_bytes);
+        assert_eq!(key_hex.len(), 64);
+        assert_eq!(key.to_string(), key_hex);
+        assert_eq!(format!("{key:?}"), format!("PublicKey({key_hex})"));
     }
 }

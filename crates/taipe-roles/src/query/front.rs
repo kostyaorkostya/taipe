@@ -353,14 +353,14 @@ impl Unvouched {
         let (given, close) = match answered {
             Ok(Ok(voucher)) => return Ok(voucher),
             Ok(Err(Unauthorized::Denied(voucher))) => {
-                debug!(?identity, "request denied");
+                debug!(%identity, "request denied");
                 return Err(Self::Denied(voucher));
             }
             Ok(Err(Unauthorized::Unavailable)) => (unavailable, None),
             // The ACL server forgets a connection at the end of its
             // lifetime, so its refusal past then does not say why.
             Ok(Err(Unauthorized::Refused)) => {
-                debug!(?identity, "request refused by the ACL server");
+                debug!(%identity, "request refused by the ACL server");
                 (None, (now >= lifetime_end).then_some(Reason::Expired))
             }
             Err(error) => {
@@ -495,7 +495,7 @@ impl Front {
                         }
                         Ok(None) => break,
                         Err(error) => {
-                            debug!(?identity, %error, "query CLI broke the protocol");
+                            debug!(%identity, %error, "query CLI broke the protocol");
                             break;
                         }
                     }
@@ -665,7 +665,7 @@ impl Front {
         match pushed {
             Ok(_) => self.work.changed.notify_all(),
             Err(Queued { job, .. }) => {
-                debug!(?topic, ?identity, "request refused as busy");
+                debug!(%topic, %identity, "request refused as busy");
                 job.fail(Unauthenticated::Busy {
                     retry_after_ms: self.work.retry_after_ms(),
                 });
@@ -897,7 +897,11 @@ impl Job {
                 Unauthenticated::Unavailable
             }
             Err(error) => {
-                error!(?topic, %error, "the query worker did not answer");
+                error!(
+                    topic = topic.map(tracing::field::display),
+                    %error,
+                    "the query worker did not answer"
+                );
                 Unauthenticated::Unavailable
             }
         };

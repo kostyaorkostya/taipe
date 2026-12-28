@@ -11,6 +11,7 @@ mod topic;
 mod training;
 
 use std::error::Error;
+use std::fmt;
 use std::ops::Range;
 
 use bytes::Bytes;
@@ -282,6 +283,12 @@ impl Lsn {
     }
 }
 
+impl fmt::Display for Lsn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 /// Where a log ends: the LSN of its last entry and the topic chain there, or
 /// `Lsn(0)` and the seed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -415,9 +422,21 @@ impl ReadLimit {
 /// Identifies an identity for good: random, made when it is issued, so that
 /// a control database restored from an older backup never hands it out
 /// again.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct IdentityId(pub [u8; 16]);
+
+impl fmt::Display for IdentityId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+    }
+}
+
+impl fmt::Debug for IdentityId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "IdentityId({self})")
+    }
+}
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -778,4 +797,27 @@ pub enum AppendError {
     Stopped(Stopped),
     #[error(transparent)]
     Storage(#[from] StorageError),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identity_id_formats_as_lowercase_hex_and_compact_debug() {
+        let id = IdentityId([
+            0x00, 0x07, 0x0f, 0x10, 0xab, 0xcd, 0xef, 0xff, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab,
+            0xcd, 0xef,
+        ]);
+        let hex = "00070f10abcdefff0123456789abcdef";
+        assert_eq!(id.to_string(), hex);
+        assert_eq!(format!("{id:?}"), format!("IdentityId({hex})"));
+    }
+
+    #[test]
+    fn lsn_displays_as_decimal_and_keeps_tuple_debug() {
+        assert_eq!(Lsn(0).to_string(), "0");
+        assert_eq!(Lsn(42).to_string(), "42");
+        assert_eq!(format!("{:?}", Lsn(42)), "Lsn(42)");
+    }
 }

@@ -1,12 +1,26 @@
+use std::fmt;
+
 use super::{Digest, Entry, Harness, StreamId};
 
 const CONTEXT: &str = "taipe topic chain leaf v1";
 
 /// Identifies a topic for good: random, made when the topic is created, and
 /// kept through renames.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TopicId(pub [u8; 16]);
+
+impl fmt::Display for TopicId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+    }
+}
+
+impl fmt::Debug for TopicId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "TopicId({self})")
+    }
+}
 
 impl TopicId {
     /// Returns the topic chain at `Lsn(0)`. Seeding the chain with the topic
@@ -154,5 +168,16 @@ mod tests {
             .link_line(Digest::of(line))
             .link_line(Digest::of(next));
         assert_eq!(generation.to_string(), GENERATION);
+    }
+
+    #[test]
+    fn topic_id_formats_as_lowercase_hex_and_compact_debug() {
+        let id = TopicId([
+            0x00, 0x01, 0x0a, 0x10, 0xab, 0xcd, 0xef, 0xff, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc,
+            0xde, 0xf0,
+        ]);
+        let hex = "00010a10abcdefff123456789abcdef0";
+        assert_eq!(id.to_string(), hex);
+        assert_eq!(format!("{id:?}"), format!("TopicId({hex})"));
     }
 }

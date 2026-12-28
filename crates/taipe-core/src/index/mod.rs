@@ -11,6 +11,7 @@ mod verify;
 mod watch;
 
 use std::collections::{BTreeSet, HashMap};
+use std::fmt;
 use std::ops::Range;
 
 pub use bumpalo::Bump;
@@ -510,6 +511,12 @@ impl Batch<'_> {
 pub struct DocId {
     pub lsn: Lsn,
     pub n: u32,
+}
+
+impl fmt::Display for DocId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.lsn, self.n)
+    }
 }
 
 /// Milliseconds since the Unix epoch.
@@ -1434,6 +1441,12 @@ mod tests {
         assert_eq!(text_of("a\u{fffd}é€😀".as_bytes()), "a\u{fffd}é€😀");
         assert_eq!(text_of(b"a\0b\0"), "ab");
         assert_eq!(text_of(b""), "");
+    }
+
+    #[test]
+    fn doc_id_displays_as_lsn_colon_n() {
+        assert_eq!(DocId { lsn: Lsn(12), n: 0 }.to_string(), "12:0");
+        assert_eq!(DocId { lsn: Lsn(99), n: 7 }.to_string(), "99:7");
     }
 
     proptest! {

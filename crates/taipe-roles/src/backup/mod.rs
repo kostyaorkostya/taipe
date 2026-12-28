@@ -297,7 +297,7 @@ impl<'a> Backup<'a> {
     fn log(&mut self, topic: TopicId) -> Result<Option<&dyn LogRead>, Failure> {
         let log = self.readers.log(topic).map_err(Self::unavailable)?;
         if log.is_none() && self.seen.topic(topic).and_then(Topic::unarchived).is_some() {
-            error!(?topic, "the unarchived topic has no log");
+            error!(%topic, "the unarchived topic has no log");
             return Err(Failure::Unavailable);
         }
         Ok(log)

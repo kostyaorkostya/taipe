@@ -6,6 +6,8 @@
 //! vouchers, the ACL server's word to the worker that a request may run or
 //! was denied, or that a connection was fenced.
 
+use std::fmt;
+
 use bytes::Bytes;
 use chacha20poly1305::aead::AeadInOut;
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305};
@@ -20,9 +22,21 @@ use crate::noise::{HASH_LEN, Hello, KEY_LEN};
 
 /// Names one connection, drawn at random by the key holder when it answers
 /// the connection's hello.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ConnectionId(pub [u8; ConnectionId::LEN]);
+
+impl fmt::Display for ConnectionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+    }
+}
+
+impl fmt::Debug for ConnectionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ConnectionId({self})")
+    }
+}
 
 impl ConnectionId {
     pub const LEN: usize = 16;
@@ -930,4 +944,20 @@ struct Named<'a> {
     method: Method,
     id: u64,
     hash: &'a [u8; HASH_LEN],
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connection_id_formats_as_lowercase_hex_and_compact_debug() {
+        let id = ConnectionId([
+            0x00, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76,
+            0x54, 0xff,
+        ]);
+        let hex = "000123456789abcdeffedcba987654ff";
+        assert_eq!(id.to_string(), hex);
+        assert_eq!(format!("{id:?}"), format!("ConnectionId({hex})"));
+    }
 }

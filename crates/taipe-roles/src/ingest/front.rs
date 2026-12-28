@@ -377,7 +377,7 @@ impl Front {
                 }
                 Ok(None) => break,
                 Err(error) => {
-                    debug!(?identity, %error, "collector broke the protocol");
+                    debug!(%identity, %error, "collector broke the protocol");
                     break;
                 }
             }
@@ -569,7 +569,7 @@ impl Work {
         let next = match answer {
             Ok(answer) => self.training.borrow_mut().answered(topic, answer),
             Err(error) => {
-                warn!(?topic, %error, "the ingest worker did not answer a training");
+                warn!(%topic, %error, "the ingest worker did not answer a training");
                 self.training.borrow_mut().trained(topic)
             }
         };
@@ -699,7 +699,7 @@ impl shared::Front for Front {
                 }
                 Either::Left((voucher, driven)) => {
                     let _draining = Draining::new(&self.draining);
-                    debug!(?identity, "connection fenced");
+                    debug!(%identity, "connection fenced");
                     connection.fence();
                     let fenced = async { connection.fenced(self.work.fence(voucher, None).await) };
                     return join(driven, fenced).await.0;
@@ -708,7 +708,7 @@ impl shared::Front for Front {
             }
         };
         warn!(
-            ?identity,
+            %identity,
             draining = self.draining.get(),
             "fenced connection cut short"
         );
@@ -1005,7 +1005,7 @@ impl Unvouched {
         let (given, close) = match answered {
             Ok(Ok(voucher)) => return Ok(voucher),
             Ok(Err(Unauthorized::Denied(voucher))) => {
-                debug!(?identity, "request denied");
+                debug!(%identity, "request denied");
                 return Err(Self::Denied(voucher));
             }
             Ok(Err(Unauthorized::Unavailable)) => (Some(Answered::Unavailable), None),
@@ -1018,7 +1018,7 @@ impl Unvouched {
             // connection's lifetime ends it as expired: the ACL server
             // forgets a connection then, so its refusal does not say why.
             Ok(Err(Unauthorized::Refused)) => {
-                debug!(?identity, "request refused by the ACL server");
+                debug!(%identity, "request refused by the ACL server");
                 (None, (now >= lifetime_end).then_some(Reason::Expired))
             }
             Err(error) => {

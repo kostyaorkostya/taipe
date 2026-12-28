@@ -109,8 +109,7 @@ impl SqliteLog {
     }
 
     fn report_failed_load(&self, error: &io::Error) {
-        let topic = tracing::field::debug(self.db.topic());
-        warn!(topic, %error, "cannot load the log's dictionary");
+        warn!(topic = %self.db.topic(), %error, "cannot load the log's dictionary");
     }
 
     /// Copies committed pages from the WAL back into the database, returning
@@ -919,9 +918,10 @@ mod tests {
         );
         assert!(reports.contains("does not match its digest"), "{reports}");
         assert!(
-            reports.contains(&format!("topic={:?}", TopicId([1; 16]))),
+            reports.contains(&format!("topic={}", TopicId([1; 16]))),
             "{reports}"
         );
+        assert!(!reports.contains("TopicId("), "{reports}");
 
         let line = [RECORD, b"\n"].concat().repeat(3);
         push(&mut log, &stream(1, "a"), "claude-code-cli", &[&line]);

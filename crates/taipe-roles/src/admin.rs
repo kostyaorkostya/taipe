@@ -435,7 +435,7 @@ impl<'a> Admin<'a> {
 
     fn identity_now(&self, id: IdentityId) -> Result<Identity, Failure> {
         self.registry()?.identity(id).cloned().ok_or_else(|| {
-            error!(?id, "the identity just changed is gone from the registry");
+            error!(%id, "the identity just changed is gone from the registry");
             Failure::Unavailable
         })
     }
@@ -466,7 +466,7 @@ impl<'a> Admin<'a> {
     /// Answers with topic `id` as the registry holds it now.
     fn answer_topic(&self, id: TopicId) -> Result<AdminAnswer, Failure> {
         let topic = self.registry()?.topic(id).cloned().ok_or_else(|| {
-            error!(?id, "the topic just changed is gone from the registry");
+            error!(%id, "the topic just changed is gone from the registry");
             Failure::Unavailable
         })?;
         Ok(AdminAnswer::Topic(topic))

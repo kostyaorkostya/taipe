@@ -1146,7 +1146,7 @@ impl Starter {
                 };
                 warn!(
                     pid,
-                    topic = ?suspect.map(|(topic, _)| topic),
+                    topic = suspect.map(|(topic, _)| tracing::field::display(topic)),
                     lsn,
                     trained,
                     "the indexer stopped beating, killing it"
@@ -1212,22 +1212,22 @@ impl Starter {
                 match failed.suspect {
                     _ if injected => {}
                     Some((topic, Suspect::Entry(lsn))) => {
-                        warn!(?topic, lsn = lsn.0, "the indexer failed parsing an entry");
+                        warn!(%topic, lsn = lsn.0, "the indexer failed parsing an entry");
                     }
                     Some((topic, Suspect::Training { trained })) => {
-                        warn!(?topic, trained, "the indexer failed training a dictionary");
+                        warn!(%topic, trained, "the indexer failed training a dictionary");
                     }
                     None => {}
                 }
                 if let Some((topic, skipped)) = failed.skipped {
                     match skipped {
                         Suspect::Entry(lsn) => warn!(
-                            ?topic,
+                            %topic,
                             lsn = lsn.0,
                             "skipping the entry, which failed the indexer twice"
                         ),
                         Suspect::Training { trained } => warn!(
-                            ?topic,
+                            %topic,
                             trained, "skipping the training, which failed the indexer twice"
                         ),
                     }

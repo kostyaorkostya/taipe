@@ -1728,3 +1728,41 @@ fn a_running_indexer_serves_before_its_loop() {
     assert_eq!(recorder.served.get(), Some(0));
     assert_eq!(*recorder.beats.borrow(), [None, None]);
 }
+
+#[test]
+fn indexer_reports_use_hex_topics_and_decimal_lsns() {
+    let mut topics = MemoryIndexes::default();
+    topics.insert(A, log_of(A, &["a1", "a2"]));
+    let mut scheduler = scheduler(2);
+    let log = reported::Log::start();
+    assert!(settle(&mut scheduler, &mut topics, &Unwatched).is_empty());
+    let logged = log.take();
+    assert!(
+        logged.contains(&format!("indexed topic={A} lsn=2")),
+        "{logged}"
+    );
+    assert!(
+        logged.contains(&format!("caught up topic={A} lsn=2")),
+        "{logged}"
+    );
+    assert!(!logged.contains("TopicId("), "{logged}");
+    assert!(!logged.contains("Lsn("), "{logged}");
+
+    let mut damaged = Trainings::new(Trainer::default());
+    damaged
+        .damaged
+        .insert(A, Damaged(log_of(A, &["a1", "a2", "a3"])));
+    let mut scheduler = Clock::new().scheduler(16);
+    scheduler.discover(&mut damaged);
+    let log = reported::Log::start();
+    scheduler.round(&mut damaged, &Unwatched);
+    let logged = log.take();
+    assert!(
+        logged.contains(&format!(
+            "the log no longer extends the index; recovering topic={A} lsn=2"
+        )),
+        "{logged}"
+    );
+    assert!(!logged.contains("TopicId("), "{logged}");
+    assert!(!logged.contains("Lsn("), "{logged}");
+}

@@ -218,7 +218,7 @@ impl Storing {
         match error {
             BackupError::Refused(reason) => Failure::Refused(reason),
             BackupError::Storage(reason) => {
-                error!(?topic, reason, "the ingest worker failed to store");
+                error!(%topic, reason, "the ingest worker failed to store");
                 Failure::Unavailable
             }
         }
@@ -249,23 +249,23 @@ impl Storing {
         let late = self.deadline().is_some_and(|deadline| now >= deadline);
         if !self.end_taken {
             if late {
-                warn!(topic = ?self.section.topic, "the ingest worker did not answer in time");
+                warn!(topic = %self.section.topic, "the ingest worker did not answer in time");
                 self.fail(Failure::Unavailable, in_flight);
             }
             return None;
         }
         let topic = self.section.topic;
         if self.outstanding == 0 && self.stored.is_none() {
-            warn!(?topic, "the ingest worker did not end the section");
+            warn!(%topic, "the ingest worker did not end the section");
             self.fail(Failure::Unavailable, in_flight);
         } else if self.outstanding == 0 && in_flight.lost_training(topic) {
-            warn!(?topic, "the training of the section's log was not sent");
+            warn!(%topic, "the training of the section's log was not sent");
             self.fail(Failure::Unavailable, in_flight);
         } else if self.outstanding == 0 && !in_flight.trains(topic) {
-            info!(?topic, "stored a section");
+            info!(%topic, "stored a section");
             return Some(Ok(BackupAnswer::Stored));
         } else if late {
-            warn!(?topic, "the ingest worker did not answer in time");
+            warn!(%topic, "the ingest worker did not answer in time");
             self.fail(Failure::Unavailable, in_flight);
         } else {
             return None;

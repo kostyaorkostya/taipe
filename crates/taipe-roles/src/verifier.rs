@@ -80,7 +80,7 @@ pub fn run(
 ) {
     if let Some((topic, lsn)) = crashed {
         error!(
-            ?topic,
+            %topic,
             lsn = lsn.0,
             "the verifier failed parsing an entry the indexer had parsed"
         );
@@ -133,7 +133,7 @@ impl Pass<'_> {
                 Some((at, _)) if topic < at => continue,
                 Some((at, tries)) if topic == at && tries >= 2 => {
                     warn!(
-                        ?topic,
+                        %topic,
                         "the verifier passed over a topic two verifiers began and did not finish"
                     );
                     continue;
@@ -145,7 +145,7 @@ impl Pass<'_> {
                 Ok(Some(opened)) => opened,
                 Ok(None) => continue,
                 Err(error) => {
-                    warn!(?topic, %error, "cannot open the topic to verify");
+                    warn!(%topic, %error, "cannot open the topic to verify");
                     continue;
                 }
             };
@@ -156,15 +156,15 @@ impl Pass<'_> {
             match index.map(|index| self.index(topic, log, index, &beat)) {
                 None => {}
                 Some(Ok(Some((upto, findings)))) => {
-                    info!(?topic, upto = upto.0, findings, "verified the index");
+                    info!(%topic, upto = upto.0, findings, "verified the index");
                 }
                 Some(Ok(None)) => {
                     info!(
-                        ?topic,
+                        %topic,
                         "the index awaits its build, or its rebuild for other parsers or another line ceiling"
                     );
                 }
-                Some(Err(error)) => warn!(?topic, %error, "cannot verify the index"),
+                Some(Err(error)) => warn!(%topic, %error, "cannot verify the index"),
             }
             Self::scrub(topic, log);
         }
@@ -174,16 +174,16 @@ impl Pass<'_> {
     fn scrub(topic: TopicId, log: &dyn ScrubbedLog) {
         match log.scrub() {
             Ok(report) if report.problems.is_empty() && report.topic_problems.is_empty() => {
-                debug!(?topic, entries = report.entries, "the log scrubs clean");
+                debug!(%topic, entries = report.entries, "the log scrubs clean");
             }
             Ok(report) => error!(
-                ?topic,
+                %topic,
                 problems = report.problems.len() + report.topic_problems.len(),
                 first = ?report.topic_problems.first().map(|problem| format!("{problem:?}"))
                     .or_else(|| report.problems.first().map(|problem| format!("{:?}", problem.kind))),
                 "the log does not scrub clean"
             ),
-            Err(error) => warn!(?topic, %error, "cannot scrub the log"),
+            Err(error) => warn!(%topic, %error, "cannot scrub the log"),
         }
     }
 
@@ -257,54 +257,54 @@ impl Pass<'_> {
     fn report(topic: TopicId, finding: Finding) {
         match finding {
             Finding::Chain(lsn) => error!(
-                ?topic,
+                %topic,
                 lsn = lsn.0,
                 "the index's checkpoint is not the log's topic chain"
             ),
             Finding::Missing(id) => error!(
-                ?topic,
+                %topic,
                 lsn = id.lsn.0,
                 n = id.n,
                 "the index lacks a doc its entry parses to"
             ),
             Finding::Unexplained(id) => error!(
-                ?topic,
+                %topic,
                 lsn = id.lsn.0,
                 n = id.n,
                 "the index holds a doc its entry does not parse to"
             ),
             Finding::Differs(id) => error!(
-                ?topic,
+                %topic,
                 lsn = id.lsn.0,
                 n = id.n,
                 "the index holds a doc other than its entry parses to"
             ),
             Finding::LaterCopy(id) => error!(
-                ?topic,
+                %topic,
                 lsn = id.lsn.0,
                 n = id.n,
                 "the index holds a later copy of a doc in its place"
             ),
             Finding::Tool(id) => error!(
-                ?topic,
+                %topic,
                 lsn = id.lsn.0,
                 n = id.n,
                 "the index holds a doc with another tool than its call gives"
             ),
             Finding::Session(id) => error!(
-                ?topic,
+                %topic,
                 lsn = id.lsn.0,
                 n = id.n,
                 "the index holds a row of a doc's session or stored main session other than its entry parses to"
             ),
             Finding::Links(lsn) => error!(
-                ?topic,
+                %topic,
                 lsn = lsn.0,
                 "the index holds links other than its entry states"
             ),
             Finding::UnnamedSession(handle) => error!(
-                ?topic,
-                session = %hex::encode(handle.0),
+                %topic,
+                session = %handle,
                 "the index holds a session row that no doc names"
             ),
         }

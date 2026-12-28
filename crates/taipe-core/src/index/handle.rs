@@ -4,9 +4,21 @@ use std::str::FromStr;
 use crate::log::{Digest, Harness, TopicId};
 
 /// taipe's name for a session: the same in every index of its topic.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SessionHandle(pub [u8; 16]);
+
+impl fmt::Display for SessionHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+    }
+}
+
+impl fmt::Debug for SessionHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "SessionHandle({self})")
+    }
+}
 
 impl SessionHandle {
     /// Derives the handle of the session its parser names `session`, under
@@ -457,5 +469,16 @@ mod tests {
             printed(&[Digest::from_bytes(nearest)]),
             RefPrefix::spell(&ours)
         );
+    }
+
+    #[test]
+    fn session_handle_formats_as_lowercase_hex_and_compact_debug() {
+        let handle = SessionHandle([
+            0x00, 0x0d, 0x54, 0xd8, 0xfc, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xaa,
+            0xbb, 0xff,
+        ]);
+        let hex = "000d54d8fcabcdef0123456789aabbff";
+        assert_eq!(handle.to_string(), hex);
+        assert_eq!(format!("{handle:?}"), format!("SessionHandle({hex})"));
     }
 }

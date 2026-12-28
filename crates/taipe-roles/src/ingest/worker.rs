@@ -609,42 +609,42 @@ impl Topics<'_> {
 impl Synced {
     fn report(&self) {
         for topic in &self.created {
-            info!(?topic, "created the log");
+            info!(%topic, "created the log");
         }
         for topic in &self.stopped {
-            info!(?topic, "stopped the log for an archiving");
+            info!(%topic, "stopped the log for an archiving");
         }
         for topic in &self.resumed {
             info!(
-                ?topic,
+                %topic,
                 "resumed the log of a topic no longer being archived"
             );
         }
         for topic in &self.removed {
-            info!(?topic, "removed the log of a deleted topic");
+            info!(%topic, "removed the log of a deleted topic");
         }
         for topic in &self.removed_archived {
-            info!(?topic, "removed the log of an archived topic");
+            info!(%topic, "removed the log of an archived topic");
         }
         for (topic, end) in &self.ended_elsewhere {
             warn!(
-                ?topic,
+                %topic,
                 lsn = end.lsn.0,
                 "the log of an archived topic ends elsewhere than the registry recorded"
             );
         }
         for topic in &self.removed_staged {
-            info!(?topic, "removed the staged log of no unarchiving");
+            info!(%topic, "removed the staged log of no unarchiving");
         }
         for topic in &self.orphans {
-            warn!(?topic, "the log belongs to no topic in the registry");
+            warn!(%topic, "the log belongs to no topic in the registry");
         }
         for topic in &self.stranded {
-            error!(?topic, "the unarchived topic has no log");
+            error!(%topic, "the unarchived topic has no log");
         }
         for (topic, error) in &self.failed {
             if let Some(topic) = topic {
-                warn!(?topic, %error, "syncing the log failed");
+                warn!(%topic, %error, "syncing the log failed");
             } else {
                 warn!(%error, "syncing with the registry failed");
             }
@@ -955,18 +955,18 @@ impl Worker<'_> {
                 let trainable = log
                     .trainable()
                     .inspect_err(
-                        |error| warn!(?topic, %error, "reading the trainable bytes failed"),
+                        |error| warn!(%topic, %error, "reading the trainable bytes failed"),
                     )
                     .ok();
                 Ok((appended, trainable))
             });
         match &stored {
             Ok((Appended::Conflict(head), _)) => {
-                debug!(?topic, ?head, "append conflicts with the head");
+                debug!(%topic, ?head, "append conflicts with the head");
             }
             Ok(_) => {}
             Err(AppendError::Log(error)) => report_refusal(topic, "append", error),
-            Err(error) => debug!(?topic, %error, "append refused"),
+            Err(error) => debug!(%topic, %error, "append refused"),
         }
         stored
     }
@@ -996,14 +996,14 @@ impl Worker<'_> {
             }
         };
         if !trainable.is_due(failed_trainings.get(&topic).copied()) {
-            debug!(?topic, ?trainable, "training asked before the log is due");
+            debug!(%topic, ?trainable, "training asked before the log is due");
             return Err(TrainError::NotDue);
         }
         let started = clock.now();
         let outcome = log.train(trained, sample.min(Self::MAX_SAMPLE));
         match &outcome {
             Ok(Some(dictionary)) => info!(
-                ?topic,
+                %topic,
                 trained = dictionary.trained,
                 entries = dictionary.items,
                 sample = dictionary.sample,
@@ -1011,9 +1011,9 @@ impl Worker<'_> {
                 took = ?clock.now().saturating_duration_since(started),
                 "trained a dictionary"
             ),
-            Ok(None) => debug!(?topic, trained, "training asked on stale numbers"),
+            Ok(None) => debug!(%topic, trained, "training asked on stale numbers"),
             Err(error) => {
-                warn!(?topic, %error, "training a dictionary failed");
+                warn!(%topic, %error, "training a dictionary failed");
                 failed_trainings.insert(topic, trainable.bytes);
             }
         }
@@ -1054,11 +1054,12 @@ impl Worker<'_> {
         let stored = self.store_section(store, at);
         if let Err(error) = &stored {
             self.open = None;
+            let topic = topic.map(tracing::field::display);
             match error {
                 BackupError::Refused(reason) => {
-                    warn!(?topic, ?operation, reason, "refused a store");
+                    warn!(topic, %operation, reason, "refused a store");
                 }
-                BackupError::Storage(_) => error!(?topic, ?operation, %error, "storing failed"),
+                BackupError::Storage(_) => error!(topic, %operation, %error, "storing failed"),
             }
         }
         stored
@@ -1106,7 +1107,7 @@ impl Worker<'_> {
         }
         let trainable = log
             .trainable()
-            .inspect_err(|error| warn!(?topic, %error, "reading the trainable bytes failed"))
+            .inspect_err(|error| warn!(%topic, %error, "reading the trainable bytes failed"))
             .ok();
         if !ends {
             return Ok(backup::Stored {
@@ -1123,18 +1124,15 @@ impl Worker<'_> {
                 self.topics.logs.move_staged(topic)?;
                 self.failed_trainings.remove(&topic);
                 self.moved = Some(open);
-                info!(?topic, "moved the unarchived log into place");
+                info!(%topic, "moved the unarchived log into place");
                 Ended::InPlace
             }
             Operation::Unarchiving { end: archived, .. } => {
                 self.topics.logs.remove_staged(topic)?;
                 return Err(BackupError::Refused(format!(
-                    "the section of topic {} ends at LSN {}, not at the end it names, LSN {}, \
+                    "the section of topic {topic} ends at LSN {}, not at the end it names, LSN {}, \
                      and the topic was archived at, LSN {}",
-                    hex::encode(topic.0),
-                    end.lsn.0,
-                    open.section.end.lsn.0,
-                    archived.lsn.0
+                    end.lsn.0, open.section.end.lsn.0, archived.lsn.0
                 )));
             }
             _ if end == open.section.end => {
@@ -1143,10 +1141,8 @@ impl Worker<'_> {
             }
             _ => {
                 return Err(BackupError::Refused(format!(
-                    "the section of topic {} ends at LSN {}, not at the end it names, LSN {}",
-                    hex::encode(topic.0),
-                    end.lsn.0,
-                    open.section.end.lsn.0
+                    "the section of topic {topic} ends at LSN {}, not at the end it names, LSN {}",
+                    end.lsn.0, open.section.end.lsn.0
                 )));
             }
         };
@@ -1240,16 +1236,14 @@ impl Worker<'_> {
             beat.beat();
             let Some(&end) = self.restored.get(&(operation, topic)) else {
                 return Err(BackupError::Refused(format!(
-                    "topic {} has no section stored to its end",
-                    hex::encode(topic.0)
+                    "topic {topic} has no section stored to its end"
                 )));
             };
             let log = match self.topics.logs.log(topic)? {
                 Some(log) if log.end()? == end => log,
                 _ => {
                     return Err(BackupError::Refused(format!(
-                        "the log of topic {} does not end where its section did",
-                        hex::encode(topic.0)
+                        "the log of topic {topic} does not end where its section did"
                     )));
                 }
             };
@@ -1320,10 +1314,10 @@ impl From<log::TrainError> for TrainError {
 
 fn report_refusal(topic: TopicId, method: &str, error: &LogError) {
     match error {
-        LogError::Storage(_) => error!(?topic, method, %error, "request failed"),
-        LogError::Stranded => error!(?topic, method, "the unarchived topic has no log"),
+        LogError::Storage(_) => error!(%topic, method, %error, "request failed"),
+        LogError::Stranded => error!(%topic, method, "the unarchived topic has no log"),
         LogError::UnknownTopic | LogError::Stopped => {
-            debug!(?topic, method, %error, "request refused");
+            debug!(%topic, method, %error, "request refused");
         }
     }
 }

@@ -649,7 +649,8 @@ fn an_identity_admitted_through_a_previous_key_is_reported_once() {
         .collect();
     assert_eq!(reports.len(), 2, "{logged}");
     for (report, identity) in reports.iter().zip([WRITER, READER]) {
-        assert!(report.contains(&format!("{identity:?}")), "{report}");
+        assert!(report.contains(&format!("identity={identity}")), "{report}");
+        assert!(!report.contains("IdentityId("), "{report}");
         assert!(report.contains(&hex::encode(PREVIOUS)), "{report}");
     }
 }

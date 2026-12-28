@@ -824,12 +824,12 @@ impl IndexDb {
                     .header()
                     .ok()
                     .flatten()
-                    .map(|header| tracing::field::debug(header.topic));
+                    .map(|header| tracing::field::display(header.topic));
                 let doc = DocId {
                     lsn: Lsn(row.get("lsn")?),
                     n: row.get("n")?,
                 };
-                warn!(topic, doc = ?doc, %error, "a doc does not read back");
+                warn!(topic, %doc, %error, "a doc does not read back");
                 Ok(None)
             }
             Err(error) => Err(error),
@@ -883,7 +883,7 @@ impl IndexDb {
             .header()
             .ok()
             .flatten()
-            .map(|header| tracing::field::debug(header.topic));
+            .map(|header| tracing::field::display(header.topic));
         warn!(topic, %error, "cannot load the index's dictionary");
     }
 
@@ -2863,8 +2863,9 @@ mod tests {
                 reports.contains("cannot load the index's dictionary"),
                 "{sql}: {reports}"
             );
-            let topic = format!("topic={:?}", HEADER.topic);
+            let topic = format!("topic={}", HEADER.topic);
             assert!(reports.contains(&topic), "{sql}: {reports}");
+            assert!(!reports.contains("TopicId("), "{sql}: {reports}");
         }
 
         fn damage(path: &Path, sql: &str) {

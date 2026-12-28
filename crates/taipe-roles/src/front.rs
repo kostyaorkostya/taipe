@@ -1368,17 +1368,17 @@ impl<S: Session> Connection<S> {
             self.transport.borrow_mut().received(inbound);
             if read? == 0 {
                 if let Err(error) = self.transport.borrow().end() {
-                    debug!(?identity, %error, "connection cut inside a frame");
+                    debug!(%identity, %error, "connection cut inside a frame");
                 }
                 if let Err(error) = self.server.borrow_mut().eof() {
-                    debug!(?identity, %error, "connection cut short");
+                    debug!(%identity, %error, "connection cut short");
                 }
                 self.writable.notify_all();
                 return Ok(());
             }
             data.clear();
             if let Err(error) = self.transport.borrow_mut().open(&mut data) {
-                debug!(?identity, %error, "a frame failed");
+                debug!(%identity, %error, "a frame failed");
                 return Err(io::Error::other(error));
             }
             self.server.borrow_mut().push(&data);

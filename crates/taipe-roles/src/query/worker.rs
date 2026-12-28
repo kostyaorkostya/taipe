@@ -152,7 +152,11 @@ impl Serving<'_, '_> {
         match answer.authenticate(&key, id, hash) {
             Ok(answer) => Answered::Authenticated(answer),
             Err(error) => {
-                error!(?topic, %error, "an answer does not fit a message");
+                error!(
+                    topic = topic.map(tracing::field::display),
+                    %error,
+                    "an answer does not fit a message"
+                );
                 Answered::Unavailable
             }
         }
@@ -184,16 +188,16 @@ impl Service for Serving<'_, '_> {
                         .search_topic(topic, &search.query, &interrupt)
                 }
                 Err(detail) => {
-                    debug!(?topic, detail, "search refused as invalid");
+                    debug!(%topic, detail, "search refused as invalid");
                     Err(SearchError::Invalid(detail))
                 }
             };
             match &page {
                 Err(error @ (SearchError::Read(ReadError::Storage(_)) | SearchError::Seal(_))) => {
-                    error!(?topic, %error, "search failed");
+                    error!(%topic, %error, "search failed");
                 }
                 Err(SearchError::Invalid(_)) | Ok(_) => {}
-                Err(error) => debug!(?topic, %error, "search refused"),
+                Err(error) => debug!(%topic, %error, "search refused"),
             }
             Ok(serving.answered(
                 (authorized.connection, authorized.id, &authorized.hash),
@@ -218,9 +222,9 @@ impl Service for Serving<'_, '_> {
                 .and_then(|show| serving.worker.show_entry(topic, &show));
             match &shown {
                 Err(error @ ShowError::Read(ReadError::Storage(_))) => {
-                    error!(?topic, %error, "show failed");
+                    error!(%topic, %error, "show failed");
                 }
-                Err(error) => debug!(?topic, %error, "show refused"),
+                Err(error) => debug!(%topic, %error, "show refused"),
                 Ok(_) => {}
             }
             Ok(serving.answered(

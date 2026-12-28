@@ -196,11 +196,11 @@ pub struct Round {
 impl Round {
     fn report(&self) {
         for topic in &self.removed {
-            info!(?topic, "removed the index, whose log is gone");
+            info!(%topic, "removed the index, whose log is gone");
         }
         for (topic, error) in &self.failed {
             if let Some(topic) = topic {
-                warn!(?topic, %error, "indexing failed");
+                warn!(%topic, %error, "indexing failed");
             } else {
                 warn!(%error, "listing topics failed");
             }
@@ -410,7 +410,7 @@ impl State {
 
     fn due_at(&self, topic: TopicId, index: &dyn IndexWrite) -> Option<u64> {
         Indexer::due(index, self.failed_at)
-            .inspect_err(|error| warn!(?topic, %error, "training a dictionary failed"))
+            .inspect_err(|error| warn!(%topic, %error, "training a dictionary failed"))
             .ok()
             .flatten()
             .map(|trainable| trainable.bytes)
@@ -437,7 +437,7 @@ impl State {
             Ok(Some(dictionary)) => {
                 metrics.add(table::INDEX_TRAININGS, 1);
                 info!(
-                    ?topic,
+                    %topic,
                     trained = dictionary.trained,
                     docs = dictionary.items,
                     sample = dictionary.sample,
@@ -447,7 +447,7 @@ impl State {
             }
             Ok(None) => {}
             Err(error) => {
-                warn!(?topic, %error, "training a dictionary failed");
+                warn!(%topic, %error, "training a dictionary failed");
                 self.failed_at = Some(due_at);
             }
         }
@@ -465,7 +465,7 @@ impl State {
         match index.skip_training(trained) {
             Ok(()) => watchdog.clear_training_skip(topic),
             Err(error) => {
-                warn!(?topic, %error, "recording a training's skip failed");
+                warn!(%topic, %error, "recording a training's skip failed");
                 self.failed_at = self.failed_at.max(Some(trained));
             }
         }
@@ -537,7 +537,7 @@ fn turn(
             metrics.add(table::INDEX_DOCS, batch.docs);
             metrics.add(table::INDEX_DOC_TEXT_BYTES, batch.doc_text_bytes);
             metrics.add(table::INDEX_UNRECOGNISED_ENTRIES, batch.unrecognised);
-            debug!(?topic, lsn = ?batch.lsn, "indexed");
+            debug!(%topic, lsn = batch.lsn.0, "indexed");
             state.indexed_to(batch.lsn);
             state.caught_up = false;
             state.due = state.due_at(topic, index).is_some();
@@ -545,7 +545,7 @@ fn turn(
         }
         Ok(Step::CaughtUp(lsn)) => {
             if !state.caught_up {
-                debug!(?topic, ?lsn, "caught up");
+                debug!(%topic, lsn = lsn.0, "caught up");
             }
             state.indexed_to(lsn);
             state.caught_up = true;
@@ -553,8 +553,8 @@ fn turn(
         }
         Err(IndexError::Diverged(lsn)) => {
             info!(
-                ?topic,
-                ?lsn,
+                %topic,
+                lsn = lsn.0,
                 "the log no longer extends the index; recovering"
             );
             state.diverged = Some(lsn);

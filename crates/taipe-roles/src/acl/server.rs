@@ -647,7 +647,7 @@ impl<'a> Server<'a> {
     fn report_previous(&mut self, identity: IdentityId, server: &[u8; KEY_LEN]) {
         if *server != self.tickets.primary && self.on_previous.insert(identity) {
             info!(
-                ?identity,
+                %identity,
                 server_key = hex::encode(server),
                 "an identity pins a previous key"
             );

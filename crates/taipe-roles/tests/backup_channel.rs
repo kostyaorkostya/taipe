@@ -581,9 +581,13 @@ fn a_restore_section_opens_no_log_for_a_topic_that_is_not_live() {
     assert_eq!(refused(stored), "the topic is not live");
     let logged = log.take();
     assert!(
-        logged.contains(&format!("refused a store topic=Some({TOPIC:?})")),
+        logged.contains(&format!(
+            "refused a store topic={TOPIC} operation={RESTORE}"
+        )),
         "{logged}"
     );
+    assert!(!logged.contains("TopicId("), "{logged}");
+    assert!(!logged.contains("OperationId("), "{logged}");
     drop(worker);
     assert!(logs.get(TOPIC).is_none());
 }
@@ -1799,4 +1803,32 @@ fn a_store_failed_mid_section_leaves_the_section_unended_and_the_restore_unfinis
         )))
     );
     assert!(marker.present);
+}
+
+#[test]
+fn a_refused_store_without_a_section_omits_topic_and_formats_operation_as_hex() {
+    let registry = restoring();
+    let mut logs = MemoryLogs::default();
+    let mut reader = registry.reader();
+    let mut marker = marked();
+    let mut worker = Worker::new(&mut logs, &mut reader, config()).unwrap();
+    let log = Log::start();
+
+    let stored = worker
+        .serving_restore(&mut marker, &taipe_core::clock::SystemClock)
+        .store(Store {
+            operation: RESTORE,
+            opens: None,
+            entries: Vec::new(),
+            ends: true,
+        });
+
+    assert_eq!(refused(stored), "the call continues no section");
+    let logged = log.take();
+    assert!(
+        logged.contains(&format!("refused a store operation={RESTORE}")),
+        "{logged}"
+    );
+    assert!(!logged.contains("topic="), "{logged}");
+    assert!(!logged.contains("OperationId("), "{logged}");
 }

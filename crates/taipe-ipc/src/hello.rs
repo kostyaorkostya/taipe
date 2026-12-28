@@ -5,8 +5,20 @@ use crate::frame::write_frame;
 
 /// Identifies the incarnation a process belongs to, so that processes of
 /// different incarnations refuse to talk.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct IncarnationId(pub [u8; 32]);
+
+impl fmt::Display for IncarnationId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+    }
+}
+
+impl fmt::Debug for IncarnationId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "IncarnationId({self})")
+    }
+}
 
 impl hex::FromHex for IncarnationId {
     type Error = hex::FromHexError;
@@ -56,10 +68,37 @@ impl Hello {
 
 impl fmt::Display for Hello {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "protocol `{}` of incarnation ", self.protocol)?;
-        self.incarnation
-            .0
-            .iter()
-            .try_for_each(|byte| write!(f, "{byte:02x}"))
+        write!(
+            f,
+            "protocol `{}` of incarnation {}",
+            self.protocol, self.incarnation
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incarnation_id_formats_as_lowercase_hex_and_compact_debug() {
+        let mut bytes = [0u8; 32];
+        for (index, byte) in bytes.iter_mut().enumerate() {
+            *byte = u8::try_from(index * 8 + 1).unwrap();
+        }
+        bytes[0] = 0x00;
+        let id = IncarnationId(bytes);
+        let expected = hex::encode(bytes);
+        assert_eq!(expected.len(), 64);
+        assert_eq!(id.to_string(), expected);
+        assert_eq!(format!("{id:?}"), format!("IncarnationId({expected})"));
+        let hello = Hello {
+            incarnation: id,
+            protocol: "ingest".to_owned(),
+        };
+        assert_eq!(
+            hello.to_string(),
+            format!("protocol `ingest` of incarnation {expected}")
+        );
     }
 }
