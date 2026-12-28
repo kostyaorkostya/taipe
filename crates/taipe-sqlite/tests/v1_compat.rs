@@ -248,7 +248,7 @@ fn assert_schema(path: &Path, expected_app_id: i32, expected: &[(&str, &str, &st
             "SELECT type, name, tbl_name, sql
              FROM sqlite_schema
              WHERE sql IS NOT NULL
-               AND NOT (name LIKE 'docs_fts_%' OR tbl_name LIKE 'docs_fts_%')
+               AND NOT (name GLOB 'docs_fts_*' OR tbl_name GLOB 'docs_fts_*')
              ORDER BY type, name",
         )
         .unwrap();
@@ -271,9 +271,9 @@ fn assert_schema(path: &Path, expected_app_id: i32, expected: &[(&str, &str, &st
     assert_eq!(actual, expected);
 }
 
-// Holds an open read-write connection on a copied WAL-mode fixture so SQLite
-// materializes the `-wal` and `-shm` sidecars needed by `?readonly_shm=1`
-// readers without modifying the `.db` file itself.
+/// Holds an open read-write connection on a copied WAL-mode fixture so SQLite
+/// materializes the `-wal` and `-shm` sidecars needed by `?readonly_shm=1`
+/// readers without modifying the `.db` file itself.
 fn mount_wal_fixture(path: &Path, bytes: &[u8]) -> Connection {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).unwrap();
