@@ -411,8 +411,8 @@ hits are the answer, and the calling agent does the synthesis
 Its commands, options and defaults are its `--help`
 (`crates/taipe/src/args.rs`), and `--version`, which as its only
 argument prints the build's version ([operations.md](../operations.md)).
-The rest of this section leaves out its `keygen`, which makes a
-credential on the client host
+Apart from option syntax below, the rest of this section leaves out its
+`keygen`, which makes a credential on the client host
 ([operations.md](../operations.md#a-clients-credential)), and its
 `skill`, which prints a skill for the agent
 ([operations.md](../operations.md#running-the-query-cli)). All its other
@@ -458,9 +458,10 @@ What it promises beyond the help text:
   (such as `--limit=5`, `--since=7d` or `--topic=…`), or `-XVALUE` for a
   short option (such as `-B0`, `-e--foo` or `-ofile`). Options that take
   no value (such as `--collapse`, `--json`, `-h` and `--help`) and
-  unknown options are not split, so `--json=true` is a command line it
-  refuses, and an unknown option such as `--no-verify=1` under `search`
-  keeps its full argument in the refusal below. Splitting stops at `--`,
+  options not taken in that position (such as `--no-verify=1` or
+  `--topic=foo` under `search`) are not split, so `--json=true` is a
+  command line it refuses, and an option refused as unknown under
+  `search` is kept whole in the refusal below. Splitting stops at `--`,
   and does not apply to the argument taken as the value of a preceding
   option written separately (so `-e --limit=5` keeps `--limit=5` as the
   term).
