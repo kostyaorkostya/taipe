@@ -2500,10 +2500,34 @@ fn an_answer_past_what_a_message_holds_is_unavailable_and_reported_as_an_error()
     let logged = log.take();
     assert!(matches!(searched, Ok(Answered::Unavailable)));
     assert!(
+        logged.contains(&format!("an answer does not fit a message topic={TOPIC}")),
+        "{logged}"
+    );
+    assert!(logged.contains("ERROR"), "{logged}");
+    assert!(!logged.contains("Some("), "{logged}");
+    assert!(!logged.contains("TopicId("), "{logged}");
+
+    let oversized = TopicPage {
+        topics: vec![ListedTopic {
+            id: TOPIC,
+            name: "a".repeat(taipe_wire::message::MAX_MESSAGE),
+            capabilities: Capabilities::READ,
+        }],
+        more: false,
+    };
+    let log = Log::start();
+    let listed = worker
+        .serving(&KEYS)
+        .list(listing(None, oversized, u64::MAX));
+    let logged = log.take();
+    assert!(matches!(listed, Ok(Answered::Unavailable)));
+    assert!(
         logged.contains("an answer does not fit a message"),
         "{logged}"
     );
     assert!(logged.contains("ERROR"), "{logged}");
+    assert!(!logged.contains("topic="), "{logged}");
+    assert!(!logged.contains("None"), "{logged}");
 }
 
 /// A random source that gives each draw its count, or fails every draw.

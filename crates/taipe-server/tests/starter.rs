@@ -3378,7 +3378,7 @@ fn a_socket_path_in_the_data_directory_is_refused_naming_its_key_in_either_mode(
 }
 
 #[compio::test]
-async fn child_reports_omit_redundant_process_spans_and_query_worker_keeps_lane() {
+async fn process_reports_omit_redundant_process_spans_and_query_worker_keeps_lane() {
     let dir = TempDir::new().unwrap();
     std::fs::create_dir(dir.path().join("data")).unwrap();
     let server = Server::start_at_level(dir.path(), "debug", "[verifier]\nevery = \"10ms\"\n");

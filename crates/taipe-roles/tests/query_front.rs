@@ -1720,7 +1720,7 @@ async fn a_query_the_worker_does_not_answer_is_reported_as_a_warning_with_option
 }
 
 #[compio::test]
-async fn busy_refusal_omits_topic_for_list_and_denial_and_logs_hex_topic_for_search() {
+async fn busy_refusal_omits_topic_for_list_and_denial_and_reports_hex_topic_for_search() {
     let cfg = Config {
         max_in_flight: std::num::NonZeroU32::new(4).unwrap(),
         max_queued_per_identity: std::num::NonZeroUsize::MIN,
