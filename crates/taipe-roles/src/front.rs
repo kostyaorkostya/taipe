@@ -10,7 +10,7 @@ use std::fmt::{self, Display};
 use std::future::{self, Future};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::pin::pin;
 use std::rc::Rc;
 use std::time::Duration;
@@ -342,12 +342,17 @@ impl Gate {
 pub(crate) trait Front: 'static {
     fn gate(&self) -> &Gate;
 
-    /// Serves the connection of `identity`, whose handshake just completed
-    /// and which the ACL server recorded, until it ends. `reply` is handshake
-    /// message 2, to send before the first frame.
+    /// Serves the connection of `identity` from `source`, whose handshake
+    /// just completed and which the ACL server recorded, until it ends.
+    /// `reply` is handshake message 2, to send before the first frame.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each is a part the gate hands an established connection"
+    )]
     fn established(
         &self,
         identity: IdentityId,
+        source: Source,
         recorded: Recorded,
         transport: Transport,
         reply: Vec<u8>,
@@ -475,7 +480,7 @@ pub(crate) trait Front: 'static {
             };
             match admission {
                 Admission::Accepted { identity, recorded } => {
-                    self.established(identity, recorded, transport, reply, reader, writer)
+                    self.established(identity, source, recorded, transport, reply, reader, writer)
                         .await
                 }
                 Admission::Busy => self.busy(source, transport, reply, writer).await,
@@ -1280,6 +1285,116 @@ pub(crate) trait Session {
     /// Reads the end of the client's stream, returning why it was cut short
     /// if it was.
     fn eof(&mut self) -> Result<(), String>;
+    /// Returns why the connection is closing or ended, or `None` while open.
+    fn close_reason(&self) -> Option<&'static str>;
+}
+
+/// Single-bucket token rate limiter driven by an injected monotonic clock.
+pub(crate) struct LogRateLimit {
+    burst: u64,
+    refill_nanos: u64,
+    tokens: u64,
+    last_refill: Option<Instant>,
+    suppressed: u64,
+}
+
+impl LogRateLimit {
+    /// Creates a full bucket of `burst` tokens refilling one token per
+    /// `refill_interval`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `refill_interval` is zero or exceeds `u64::MAX` nanoseconds.
+    pub(crate) fn new(burst: NonZeroU64, refill_interval: Duration) -> Self {
+        let refill_nanos = u64::try_from(refill_interval.as_nanos())
+            .expect("refill_interval fits in u64 nanoseconds");
+        assert!(refill_nanos > 0, "refill_interval must be positive");
+        let burst = burst.get();
+        Self {
+            burst,
+            refill_nanos,
+            tokens: burst,
+            last_refill: None,
+            suppressed: 0,
+        }
+    }
+
+    /// Consumes a token at `now`, returning the number of events skipped
+    /// since the previous emit (`Some(suppressed)`), or `None` when
+    /// throttled.
+    pub(crate) fn allow(&mut self, now: Instant) -> Option<u64> {
+        self.refill(now);
+        if self.tokens > 0 {
+            self.tokens -= 1;
+            Some(std::mem::take(&mut self.suppressed))
+        } else {
+            self.suppressed = self.suppressed.saturating_add(1);
+            None
+        }
+    }
+
+    fn refill(&mut self, now: Instant) {
+        let Some(last) = self.last_refill else {
+            self.last_refill = Some(now);
+            return;
+        };
+        let elapsed_nanos = now.as_nanos().saturating_sub(last.as_nanos());
+        let added = elapsed_nanos / self.refill_nanos;
+        if added == 0 {
+            return;
+        }
+        self.tokens = self.tokens.saturating_add(added).min(self.burst);
+        if self.tokens == self.burst {
+            self.last_refill = Some(now);
+        } else {
+            self.last_refill = Some(Instant::from_nanos(
+                last.as_nanos() + added * self.refill_nanos,
+            ));
+        }
+    }
+}
+
+/// Emits a connection's close report on drop, including when a drain-timeout
+/// abort drops the connection task mid-await.
+pub(crate) struct CloseGuard<'a, S: Session, F: FnOnce(&'static str, u64, Instant)> {
+    clock: &'a dyn Clock,
+    connection: Rc<Connection<S>>,
+    started: Instant,
+    emit: Option<F>,
+}
+
+impl<'a, S: Session, F: FnOnce(&'static str, u64, Instant)> CloseGuard<'a, S, F> {
+    pub(crate) fn new(
+        clock: &'a dyn Clock,
+        connection: Rc<Connection<S>>,
+        started: Instant,
+        emit: F,
+    ) -> Self {
+        Self {
+            clock,
+            connection,
+            started,
+            emit: Some(emit),
+        }
+    }
+}
+
+impl<S: Session, F: FnOnce(&'static str, u64, Instant)> Drop for CloseGuard<'_, S, F> {
+    fn drop(&mut self) {
+        if let Some(emit) = self.emit.take() {
+            let now = self.clock.now();
+            let duration_ms =
+                u64::try_from(now.saturating_duration_since(self.started).as_millis())
+                    .unwrap_or(u64::MAX);
+            let reason = self
+                .connection
+                .server
+                .borrow()
+                .close_reason()
+                .unwrap_or("failed");
+            emit(reason, duration_ms, now);
+        }
+    }
 }
 
 /// One open connection, shared by the tasks that serve it and by the front,
@@ -1849,6 +1964,7 @@ mod tests {
         let (reader, writer) = ours.split();
         let established = front.established(
             IdentityId([7; 16]),
+            SOURCE,
             recorded,
             transport,
             reply.clone(),
@@ -3028,5 +3144,68 @@ mod tests {
                 .recent
                 .contains(SOURCE, SystemClock.now())
         );
+    }
+
+    #[test]
+    fn log_rate_limit_allows_burst_counts_suppressed_refills_and_resets() {
+        let mut limit = LogRateLimit::new(NonZeroU64::new(3).unwrap(), Duration::from_secs(1));
+        let start = Instant::from_nanos(10_000_000_000);
+
+        assert_eq!(limit.allow(start), Some(0));
+        assert_eq!(limit.allow(start), Some(0));
+        assert_eq!(limit.allow(start), Some(0));
+
+        assert_eq!(limit.allow(start), None);
+        assert_eq!(limit.allow(start + Duration::from_millis(200)), None);
+        assert_eq!(limit.allow(start + Duration::from_millis(500)), None);
+        assert_eq!(limit.allow(start + Duration::from_millis(999)), None);
+
+        let one_sec = start + Duration::from_secs(1);
+        assert_eq!(limit.allow(one_sec), Some(4));
+        assert_eq!(limit.allow(one_sec), None);
+
+        let three_sec = start + Duration::from_secs(3);
+        assert_eq!(limit.allow(three_sec), Some(1));
+        assert_eq!(limit.allow(three_sec), Some(0));
+        assert_eq!(limit.allow(three_sec), None);
+    }
+
+    #[test]
+    fn log_rate_limit_preserves_sub_interval_remainder_and_caps_at_burst() {
+        let mut limit = LogRateLimit::new(NonZeroU64::new(2).unwrap(), Duration::from_secs(1));
+        let start = Instant::from_nanos(1_000_000_000);
+
+        assert_eq!(limit.allow(start), Some(0));
+        assert_eq!(limit.allow(start), Some(0));
+        assert_eq!(limit.allow(start + Duration::from_millis(600)), None);
+
+        assert_eq!(limit.allow(start + Duration::from_millis(1200)), Some(1));
+        assert_eq!(limit.allow(start + Duration::from_millis(1999)), None);
+        assert_eq!(limit.allow(start + Duration::from_millis(2000)), Some(1));
+
+        let much_later = start + Duration::from_secs(100);
+        assert_eq!(limit.allow(much_later), Some(0));
+        assert_eq!(limit.allow(much_later), Some(0));
+        assert_eq!(limit.allow(much_later), None);
+    }
+
+    #[test]
+    fn log_rate_limit_handles_backwards_clock_and_saturating_extremes() {
+        let mut limit = LogRateLimit::new(NonZeroU64::new(2).unwrap(), Duration::from_secs(1));
+        let start = Instant::from_nanos(5_000_000_000);
+
+        assert_eq!(limit.allow(start), Some(0));
+        assert_eq!(limit.allow(start), Some(0));
+        assert_eq!(limit.allow(start - Duration::from_secs(3)), None);
+        assert_eq!(limit.allow(start + Duration::from_secs(1)), Some(1));
+
+        limit.suppressed = u64::MAX;
+        assert_eq!(limit.allow(start + Duration::from_secs(1)), None);
+        assert_eq!(limit.suppressed, u64::MAX);
+
+        let far = Instant::from_nanos(u64::MAX);
+        assert_eq!(limit.allow(far), Some(u64::MAX));
+        assert_eq!(limit.allow(far), Some(0));
+        assert_eq!(limit.allow(far), None);
     }
 }

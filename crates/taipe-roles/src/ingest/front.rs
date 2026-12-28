@@ -26,14 +26,17 @@ use taipe_wire::auth::{
 };
 use taipe_wire::ingest::{self, Budget, IngestServer, Reason, Reply, Request};
 use taipe_wire::noise::{KEY_LEN, Transport};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use super::schedule::Scheduler;
 use super::train::Training;
 use super::{Answered, Append, Deny, Fence, Head, Ingest, Stored, Train};
 use crate::Unchecked;
 use crate::acl::{Authorize, Unauthorized};
-use crate::front::{self as shared, Connection, Front as _, Gate, Listed, Recorded, Session};
+use crate::front::{
+    self as shared, CloseGuard, Connection, Front as _, Gate, Listed, LogRateLimit, Recorded,
+    Session,
+};
 pub use crate::front::{Accepting, HandshakeTimeout, Listener, Source};
 use crate::key_holder::KeyHolder;
 
@@ -199,6 +202,7 @@ pub struct Front {
     connections: RefCell<HashMap<ConnectionId, Rc<IngestConnection>>>,
     /// Fenced connections still draining.
     draining: Cell<usize>,
+    report_limit: RefCell<LogRateLimit>,
     metrics: Rc<dyn MetricsWrite>,
     _dispatching: JoinHandle<()>,
 }
@@ -220,6 +224,9 @@ enum Job {
 type Called<M> = Result<<M as Method<Ingest>>::Response, taipe_ipc::Error>;
 
 impl Front {
+    const REPORT_BURST: NonZeroU64 = NonZeroU64::new(20).unwrap();
+    const REPORT_REFILL: Duration = Duration::from_secs(1);
+
     /// Starts the task that sends requests to `worker`, so it must be called
     /// on a compio runtime. `connection_ttl` is the one `key_holder` draws
     /// lifetimes from. Records what the front reads and answers into
@@ -269,6 +276,7 @@ impl Front {
             max_connections: config.max_connections.get(),
             connections: RefCell::default(),
             draining: Cell::new(0),
+            report_limit: RefCell::new(LogRateLimit::new(Self::REPORT_BURST, Self::REPORT_REFILL)),
             metrics,
             _dispatching: dispatching,
         })
@@ -407,6 +415,50 @@ impl Front {
     fn record_connections(&self) {
         self.metrics
             .set(table::INGEST_CONNECTIONS, self.connections() as u64);
+    }
+
+    fn report_established(
+        &self,
+        identity: IdentityId,
+        source: Source,
+        connection: ConnectionId,
+        now: Instant,
+    ) {
+        let Some(suppressed) = self.report_limit.borrow_mut().allow(now) else {
+            return;
+        };
+        let suppressed = (suppressed > 0).then_some(suppressed);
+        info!(
+            %identity,
+            %source,
+            %connection,
+            suppressed,
+            "connection established"
+        );
+    }
+
+    fn report_closed(
+        &self,
+        identity: IdentityId,
+        source: Source,
+        connection: ConnectionId,
+        reason: &'static str,
+        duration_ms: u64,
+        now: Instant,
+    ) {
+        let Some(suppressed) = self.report_limit.borrow_mut().allow(now) else {
+            return;
+        };
+        let suppressed = (suppressed > 0).then_some(suppressed);
+        info!(
+            %identity,
+            %source,
+            %connection,
+            reason,
+            duration_ms,
+            suppressed,
+            "connection closed"
+        );
     }
 
     /// Queues each request, once its voucher is given, for the worker in the
@@ -658,15 +710,27 @@ impl shared::Front for Front {
     async fn established(
         &self,
         identity: IdentityId,
+        source: Source,
         recorded: Recorded,
         transport: Transport,
         reply: Vec<u8>,
         reader: impl AsyncRead,
         mut writer: impl AsyncWrite,
     ) -> io::Result<()> {
+        let connection_id = recorded.connection();
+        let started = self.gate.clock().now();
+        self.report_established(identity, source, connection_id, started);
         let outstanding = Outstanding::new(self);
         let session = IngestServer::new(self.limits, Rc::clone(&self.budget));
         let connection = Rc::new(Connection::new(session, transport, reply));
+        let _report = CloseGuard::new(
+            &**self.gate.clock(),
+            Rc::clone(&connection),
+            started,
+            |reason, duration_ms, now| {
+                self.report_closed(identity, source, connection_id, reason, duration_ms, now);
+            },
+        );
         if self.gate.is_stopping() {
             connection.close(Reason::Shutdown);
             return self
@@ -682,7 +746,7 @@ impl shared::Front for Front {
         }
         let _listed = Counted::new(
             self,
-            Listed::new(&self.connections, recorded.connection(), &connection),
+            Listed::new(&self.connections, connection_id, &connection),
         );
         let cut = {
             let driven = pin!(self.drive(
@@ -695,6 +759,7 @@ impl shared::Front for Front {
             ));
             match select(pin!(recorded.fenced()), driven).await {
                 Either::Left((voucher, _)) if self.draining.get() >= self.max_connections => {
+                    connection.server.borrow_mut().fence();
                     voucher
                 }
                 Either::Left((voucher, driven)) => {
@@ -848,6 +913,10 @@ impl Session for IngestServer {
 
     fn eof(&mut self) -> Result<(), String> {
         IngestServer::eof(self).map_err(|error| error.to_string())
+    }
+
+    fn close_reason(&self) -> Option<&'static str> {
+        IngestServer::close_reason(self).map(ingest::CloseReason::name)
     }
 }
 

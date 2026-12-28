@@ -2149,3 +2149,259 @@ async fn a_list_from_an_identity_without_list_is_denied_and_the_next_request_ans
     assert_eq!(cli.list(None).await, Err(Failure::Denied));
     assert!(cli.page("beta").await.is_ok());
 }
+
+fn connection_field(line: &str) -> &str {
+    let value = line
+        .split_whitespace()
+        .find_map(|token| token.strip_prefix("connection="))
+        .unwrap_or_else(|| panic!("missing connection field in {line}"));
+    assert_eq!(value.len(), 32, "expected 32 hex chars in {line}");
+    assert!(
+        value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+        "expected lowercase hex in {line}"
+    );
+    value
+}
+
+fn assert_debug_lifecycle_pair(logged: &str, identity: IdentityId, source: &str, reason: &str) {
+    let established: Vec<_> = logged
+        .lines()
+        .filter(|line| line.contains("DEBUG") && line.contains("connection established"))
+        .collect();
+    let closed: Vec<_> = logged
+        .lines()
+        .filter(|line| line.contains("DEBUG") && line.contains("connection closed"))
+        .collect();
+    assert_eq!(established.len(), 1, "{logged}");
+    assert_eq!(closed.len(), 1, "{logged}");
+    assert!(!logged.contains("INFO"), "{logged}");
+    let est = established[0];
+    let cls = closed[0];
+    assert!(
+        est.contains(&format!("identity={identity} source={source}")),
+        "{est}"
+    );
+    assert!(!est.contains("suppressed="), "{est}");
+    assert!(
+        cls.contains(&format!("identity={identity} source={source}")),
+        "{cls}"
+    );
+    assert_eq!(connection_field(est), connection_field(cls), "{logged}");
+    assert!(cls.contains(&format!("reason=\"{reason}\"")), "{cls}");
+    assert!(cls.contains("duration_ms="), "{cls}");
+    assert!(!cls.contains("suppressed="), "{cls}");
+}
+
+#[compio::test]
+async fn query_front_reports_connection_established_and_closed_at_debug() {
+    let front = front_with(
+        Config {
+            idle_timeout: Duration::from_millis(100),
+            ..config()
+        },
+        1,
+    )
+    .await;
+
+    let log = Log::start();
+    let mut cli = connect(&front, READER).await;
+    cli.client.finish();
+    cli.flush().await;
+    assert_eq!(cli.event().await, Some(Event::End(Reason::Done)));
+    assert_eq!(cli.event().await, None);
+    within_limit(async {
+        while front.front.connections() != 0 {
+            compio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    assert_debug_lifecycle_pair(&log.take(), READER, "192.0.2.1", "done");
+
+    let log = Log::start();
+    let mut cli = connect(&front, READER).await;
+    assert_eq!(cli.event().await, Some(Event::End(Reason::Idle)));
+    assert_eq!(cli.event().await, None);
+    within_limit(async {
+        while front.front.connections() != 0 {
+            compio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    assert_debug_lifecycle_pair(&log.take(), READER, "192.0.2.1", "idle");
+
+    let log = Log::start();
+    let cli = connect(&front, READER).await;
+    drop(cli);
+    within_limit(async {
+        while front.front.connections() != 0 {
+            compio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    assert_debug_lifecycle_pair(&log.take(), READER, "192.0.2.1", "eof");
+
+    let log = Log::start();
+    let mut cli = connect(&front, READER).await;
+    cli.send_a_frame_that_fails().await;
+    assert_eq!(cli.event().await, None);
+    within_limit(async {
+        while front.front.connections() != 0 {
+            compio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    assert_debug_lifecycle_pair(&log.take(), READER, "192.0.2.1", "failed");
+
+    let log = Log::start();
+    let mut cli = connect(&front, READER).await;
+    let mut bad = Vec::new();
+    taipe_wire::message::write_message(
+        &mut bad,
+        &taipe_proto::query::v1::QueryClientMessage { body: None },
+    )
+    .unwrap();
+    let mut frames = Vec::new();
+    cli.transport.seal(&bad, &mut frames).unwrap();
+    let BufResult(written, _) = cli.stream.write_all(frames).await;
+    written.unwrap();
+    assert_eq!(cli.event().await, Some(Event::End(Reason::Protocol)));
+    assert_eq!(cli.event().await, None);
+    within_limit(async {
+        while front.front.connections() != 0 {
+            compio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    assert_debug_lifecycle_pair(&log.take(), READER, "192.0.2.1", "protocol");
+
+    let cfg = config();
+    let acl = acl_server(&registry(), &cfg).await;
+    let searched = Arc::default();
+    let expiring_workers = workers(1, &searched).await;
+    let expiring = front_lasting(
+        cfg,
+        acl,
+        expiring_workers,
+        searched,
+        Duration::from_millis(100),
+        Rc::new(SystemClock),
+    )
+    .await;
+    let log = Log::start();
+    let mut cli = connect(&expiring, READER).await;
+    assert_eq!(cli.event().await, Some(Event::End(Reason::Expired)));
+    assert_eq!(cli.event().await, None);
+    within_limit(async {
+        while expiring.front.connections() != 0 {
+            compio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    assert_debug_lifecycle_pair(&log.take(), READER, "192.0.2.1", "expired");
+
+    let cfg = Config {
+        accepting: Accepting {
+            drain_timeout: Duration::from_millis(150),
+            ..config().accepting
+        },
+        ..config()
+    };
+    let acl = acl_server(&registry(), &cfg).await;
+    let searched = Arc::default();
+    let workers = workers(1, &searched).await;
+    let key_holder = key_holder(cfg.limits(), support::TTL).await;
+    let stopping_front = Rc::new(
+        Front::new(
+            cfg,
+            support::TTL,
+            vec![public(SERVER)],
+            key_holder,
+            acl,
+            workers,
+            Rc::new(taipe_wire::OsRandom),
+            Rc::new(SystemClock),
+            Rc::new(MemoryMetrics::new()),
+        )
+        .unwrap(),
+    );
+    let arrivals = Arrivals::default();
+    let (stop, stopped) = futures_channel::oneshot::channel();
+    let running = {
+        let listener = arrivals.clone();
+        let front = Rc::clone(&stopping_front);
+        compio::runtime::spawn(async move {
+            front
+                .run(listener, async {
+                    let _ = stopped.await;
+                })
+                .await;
+        })
+    };
+    let log = Log::start();
+    let mut cli = shake(arrivals.arrive(1), READER).await;
+    cli.search("slow").await;
+    within_limit(async {
+        while !searched
+            .lock()
+            .unwrap()
+            .started
+            .iter()
+            .any(|terms| terms == "slow")
+        {
+            compio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    stop.send(()).unwrap();
+    within_limit(running).await.unwrap();
+    let logged = log.take();
+    assert!(
+        logged.contains("dropping connections still open after the drain timeout"),
+        "{logged}"
+    );
+    assert_debug_lifecycle_pair(&logged, READER, "192.0.2.1", "shutdown");
+}
+
+#[compio::test]
+async fn query_front_pre_established_connections_never_report_established_or_closed() {
+    let cfg = Config {
+        max_connections: NonZeroUsize::MIN,
+        accepting: Accepting {
+            max_handshakes_per_source: NonZeroUsize::MIN,
+            handshake_timeout_min: Duration::from_millis(200),
+            handshake_timeout_max: Duration::from_millis(200),
+            ..config().accepting
+        },
+        ..config()
+    };
+    let front = front_with(cfg, 1).await;
+    let _live = connect(&front, READER).await;
+    within_limit(async {
+        while front.front.connections() != 1 {
+            compio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+
+    let log = Log::start();
+    drop(front.arrivals.arrive(10));
+    let held = front.arrivals.arrive(11);
+    compio::time::sleep(Duration::from_millis(20)).await;
+    let _capped = front.arrivals.arrive(11);
+    compio::time::sleep(Duration::from_millis(20)).await;
+    drop(held);
+    let mut busy = shake(front.arrivals.arrive(12), OTHER).await;
+    assert!(matches!(
+        busy.event().await,
+        Some(Event::End(Reason::Busy { .. }))
+    ));
+    assert_eq!(busy.event().await, None);
+
+    let logged = log.take();
+    assert!(!logged.contains("connection established"), "{logged}");
+    assert!(!logged.contains("connection closed"), "{logged}");
+    assert!(!logged.contains("INFO"), "{logged}");
+    assert!(logged.contains("connection turned away"), "{logged}");
+}

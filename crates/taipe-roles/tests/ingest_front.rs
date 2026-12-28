@@ -3084,9 +3084,14 @@ async fn a_cut_short_fenced_connection_whose_worker_answers_in_time_ends_with_it
     let log = Log::start();
     let last = connect(&arrivals, WRITER).await;
     assert_eq!(cut.event().await, Some(Event::Fenced { hello: last.hello }));
+    assert_eq!(cut.event().await, None);
+    serving(&front, 2).await;
     let logged = log.take();
     assert!(logged.contains("fenced connection cut short"), "{logged}");
-    assert_eq!(cut.event().await, None);
+    assert!(
+        logged.contains("connection closed") && logged.contains("reason=\"fenced\""),
+        "{logged}"
+    );
 
     for id in 0..FILLING {
         assert_eq!(
@@ -3255,4 +3260,337 @@ async fn a_request_vouched_for_after_its_workers_own_denial_is_not_run_and_goes_
     );
     assert_eq!(collector.event().await, Some(Event::End(Reason::Done)));
     assert_eq!(collector.event().await, None);
+}
+
+fn connection_field(line: &str) -> &str {
+    let value = line
+        .split_whitespace()
+        .find_map(|token| token.strip_prefix("connection="))
+        .unwrap_or_else(|| panic!("missing connection field in {line}"));
+    assert_eq!(value.len(), 32, "expected 32 hex chars in {line}");
+    assert!(
+        value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+        "expected lowercase hex in {line}"
+    );
+    value
+}
+
+fn assert_info_lifecycle_pair(logged: &str, identity: IdentityId, source: &str, reason: &str) {
+    let established: Vec<_> = logged
+        .lines()
+        .filter(|line| line.contains("INFO") && line.contains("connection established"))
+        .collect();
+    let closed: Vec<_> = logged
+        .lines()
+        .filter(|line| line.contains("INFO") && line.contains("connection closed"))
+        .collect();
+    assert_eq!(established.len(), 1, "{logged}");
+    assert_eq!(closed.len(), 1, "{logged}");
+    let est = established[0];
+    let cls = closed[0];
+    assert!(
+        est.contains(&format!("identity={identity} source={source}")),
+        "{est}"
+    );
+    assert!(!est.contains("suppressed="), "{est}");
+    assert!(
+        cls.contains(&format!("identity={identity} source={source}")),
+        "{cls}"
+    );
+    assert_eq!(connection_field(est), connection_field(cls), "{logged}");
+    assert!(cls.contains(&format!("reason=\"{reason}\"")), "{cls}");
+    assert!(cls.contains("duration_ms="), "{cls}");
+    assert!(!cls.contains("suppressed="), "{cls}");
+}
+
+#[compio::test]
+async fn ingest_front_reports_connection_established_and_closed_reasons_at_info() {
+    let (front, _, _running) = front().await;
+    let arrivals = listen(&front);
+
+    let log = Log::start();
+    let mut collector = connect(&arrivals, WRITER).await;
+    collector.client.finish();
+    collector.flush().await;
+    assert_eq!(collector.event().await, Some(Event::End(Reason::Done)));
+    assert_eq!(collector.event().await, None);
+    serving(&front, 0).await;
+    assert_info_lifecycle_pair(&log.take(), WRITER, "192.0.2.1", "done");
+
+    let log = Log::start();
+    let collector = connect(&arrivals, WRITER).await;
+    drop(collector);
+    serving(&front, 0).await;
+    assert_info_lifecycle_pair(&log.take(), WRITER, "192.0.2.1", "eof");
+
+    let log = Log::start();
+    let mut collector = connect(&arrivals, WRITER).await;
+    let mut bad = Vec::new();
+    taipe_wire::message::write_message(
+        &mut bad,
+        &taipe_proto::ingest::v1::IngestClientMessage { body: None },
+    )
+    .unwrap();
+    collector.send(&bad).await;
+    assert_eq!(collector.event().await, Some(Event::End(Reason::Protocol)));
+    assert_eq!(collector.event().await, None);
+    serving(&front, 0).await;
+    assert_info_lifecycle_pair(&log.take(), WRITER, "192.0.2.1", "protocol");
+
+    let log = Log::start();
+    let mut collector = connect(&arrivals, WRITER).await;
+    let mut frame = Vec::new();
+    collector.transport.seal(b"bytes", &mut frame).unwrap();
+    *frame.last_mut().unwrap() ^= 1;
+    let BufResult(written, _) = collector.stream.write_all(frame).await;
+    written.unwrap();
+    assert_eq!(collector.event().await, None);
+    serving(&front, 0).await;
+    assert_info_lifecycle_pair(&log.take(), WRITER, "192.0.2.1", "failed");
+
+    let log = Log::start();
+    let now = jiff::Timestamp::now();
+    let mut first = shake_at(arrivals.arrive(1), WRITER, now).await;
+    let mut second = shake_at(
+        arrivals.arrive(2),
+        WRITER,
+        now + jiff::SignedDuration::from_secs(1),
+    )
+    .await;
+    assert_eq!(
+        first.event().await,
+        Some(Event::Fenced {
+            hello: second.hello
+        })
+    );
+    assert_eq!(first.event().await, None);
+    serving(&front, 1).await;
+    let fenced_log = log.take();
+    let closed_fenced: Vec<_> = fenced_log
+        .lines()
+        .filter(|line| line.contains("INFO") && line.contains("connection closed"))
+        .collect();
+    assert_eq!(closed_fenced.len(), 1, "{fenced_log}");
+    assert!(
+        closed_fenced[0].contains(&format!("identity={WRITER} source=192.0.2.1"))
+            && closed_fenced[0].contains("reason=\"fenced\"")
+            && closed_fenced[0].contains("duration_ms="),
+        "{fenced_log}"
+    );
+    let established_first = fenced_log
+        .lines()
+        .find(|line| {
+            line.contains("INFO")
+                && line.contains("connection established")
+                && line.contains("source=192.0.2.1")
+        })
+        .unwrap_or_else(|| panic!("{fenced_log}"));
+    assert_eq!(
+        connection_field(established_first),
+        connection_field(closed_fenced[0]),
+        "{fenced_log}"
+    );
+    second.client.finish();
+    second.flush().await;
+    assert_eq!(second.event().await, Some(Event::End(Reason::Done)));
+
+    let (stream, served) = worker();
+    let (expiring_front, _running) = front_lasting(CONFIG, BRIEF_TTL, stream, served).await;
+    let expiring_arrivals = listen(&expiring_front);
+    let log = Log::start();
+    let mut expiring = connect(&expiring_arrivals, WRITER).await;
+    assert_eq!(expiring.event().await, Some(Event::End(Reason::Expired)));
+    assert_eq!(expiring.event().await, None);
+    serving(&expiring_front, 0).await;
+    assert_info_lifecycle_pair(&log.take(), WRITER, "192.0.2.1", "expired");
+}
+
+#[compio::test]
+async fn ingest_front_reports_connection_closed_on_shutdown_and_drain_abort() {
+    let (front, _, _running) = front().await;
+    let (arrivals, stop, running) = listen_until(&front);
+    let log = Log::start();
+    let mut collector = connect(&arrivals, WRITER).await;
+    stop.send(()).unwrap();
+    assert_eq!(collector.event().await, Some(Event::End(Reason::Shutdown)));
+    assert_eq!(collector.event().await, None);
+    within_limit(running).await.unwrap();
+    assert_info_lifecycle_pair(&log.take(), WRITER, "192.0.2.1", "shutdown");
+
+    let config = Config {
+        accepting: Accepting {
+            drain_timeout: Duration::from_millis(200),
+            ..ACCEPTING
+        },
+        ..CONFIG
+    };
+    let front = stalled_front(config, Rc::new(MemoryMetrics::new())).await;
+    let (arrivals, stop, running) = listen_until(&front);
+    let log = Log::start();
+    let mut collector = shake(arrivals.arrive(1), WRITER).await;
+    collector.client.head(b"/never").unwrap();
+    collector.flush().await;
+    settle().await;
+    stop.send(()).unwrap();
+    within_limit(running).await.unwrap();
+    let logged = log.take();
+    assert!(
+        logged.contains("dropping connections still open after the drain timeout"),
+        "{logged}"
+    );
+    assert_info_lifecycle_pair(&logged, WRITER, "192.0.2.1", "shutdown");
+}
+
+#[compio::test]
+async fn ingest_front_rate_limits_connection_reports_and_resets_suppressed() {
+    struct Manual(std::cell::Cell<taipe_core::clock::Instant>);
+    impl taipe_core::clock::Clock for Manual {
+        fn now(&self) -> taipe_core::clock::Instant {
+            self.0.get()
+        }
+        fn wall(&self) -> jiff::Timestamp {
+            SystemClock.wall()
+        }
+    }
+
+    let clock = Rc::new(Manual(std::cell::Cell::new(SystemClock.now())));
+    let registry = registry();
+    let acl = acl_server_with(&registry, caps(&CONFIG)).await;
+    let (stream, served) = worker();
+    let (client, driver) = Client::<Ingest>::connect(stream, INCARNATION, MAX_FRAME)
+        .await
+        .unwrap();
+    let _running = Running {
+        served,
+        driver: compio::runtime::spawn(driver),
+    };
+    let key_holder = key_holder(CONFIG.limits()).await;
+    let front = Rc::new(
+        Front::new(
+            CONFIG,
+            support::TTL,
+            vec![public(SERVER)],
+            key_holder,
+            acl,
+            client,
+            Rc::new(taipe_wire::OsRandom),
+            Rc::clone(&clock) as Rc<dyn taipe_core::clock::Clock>,
+            Rc::new(MemoryMetrics::new()),
+        )
+        .unwrap(),
+    );
+    let arrivals = listen(&front);
+
+    let log = Log::start();
+    for _ in 0..11 {
+        let mut collector = connect(&arrivals, WRITER).await;
+        collector.client.finish();
+        collector.flush().await;
+        assert_eq!(collector.event().await, Some(Event::End(Reason::Done)));
+        assert_eq!(collector.event().await, None);
+        serving(&front, 0).await;
+    }
+    let burst_log = log.take();
+    let est_count = burst_log
+        .lines()
+        .filter(|line| line.contains("INFO") && line.contains("connection established"))
+        .count();
+    let cls_count = burst_log
+        .lines()
+        .filter(|line| line.contains("INFO") && line.contains("connection closed"))
+        .count();
+    assert_eq!(est_count, 10, "{burst_log}");
+    assert_eq!(cls_count, 10, "{burst_log}");
+    assert!(!burst_log.contains("suppressed="), "{burst_log}");
+
+    clock.0.set(clock.0.get() + Duration::from_secs(2));
+    let log = Log::start();
+    let mut collector = connect(&arrivals, WRITER).await;
+    clock.0.set(clock.0.get() + Duration::from_millis(50));
+    collector.client.finish();
+    collector.flush().await;
+    assert_eq!(collector.event().await, Some(Event::End(Reason::Done)));
+    assert_eq!(collector.event().await, None);
+    serving(&front, 0).await;
+    let after = log.take();
+    let est = after
+        .lines()
+        .find(|line| line.contains("INFO") && line.contains("connection established"))
+        .unwrap_or_else(|| panic!("{after}"));
+    let cls = after
+        .lines()
+        .find(|line| line.contains("INFO") && line.contains("connection closed"))
+        .unwrap_or_else(|| panic!("{after}"));
+    assert!(est.contains("suppressed=2"), "{est}");
+    assert!(cls.contains("reason=\"done\""), "{cls}");
+    assert!(cls.contains("duration_ms=50"), "{cls}");
+    assert!(!cls.contains("suppressed="), "{cls}");
+}
+
+#[compio::test]
+async fn pre_established_connections_never_report_established_or_closed() {
+    let config = Config {
+        max_connections: NonZeroUsize::MIN,
+        accepting: Accepting {
+            max_handshakes_per_source: NonZeroUsize::MIN,
+            ..BRIEF_HANDSHAKES.accepting
+        },
+        ..CONFIG
+    };
+    let (front, _, _running) = front_with(config).await;
+    let arrivals = listen(&front);
+
+    let _live = connect(&arrivals, WRITER).await;
+    serving(&front, 1).await;
+
+    let log = Log::start();
+
+    drop(arrivals.arrive(10));
+    settle().await;
+
+    let mut bad = arrivals.arrive(11);
+    let BufResult(written, _) = bad.write_all(vec![0u8; 1400]).await;
+    written.unwrap();
+    settle().await;
+    drop(bad);
+    settle().await;
+
+    let held_handshake = arrivals.arrive(12);
+    settle().await;
+    let mut capped = arrivals.arrive(12);
+    assert_eq!(read_to_end(&mut capped).await, Vec::<u8>::new());
+    drop(held_handshake);
+    settle().await;
+
+    let (_, revoked_hello) = ClientHandshake::<wire::Limits>::start(
+        &[private_of(REVOKED); 32],
+        &public(SERVER),
+        jiff::Timestamp::now(),
+        std::sync::Arc::new(taipe_wire::OsRandom),
+    )
+    .unwrap();
+    let mut revoked = arrivals.arrive(13);
+    let BufResult(written, _) = revoked.write_all(revoked_hello).await;
+    written.unwrap();
+    assert_eq!(read_to_end(&mut revoked).await, Vec::<u8>::new());
+
+    let mut busy = shake(arrivals.arrive(14), OTHER_WRITER).await;
+    assert!(matches!(
+        busy.event().await,
+        Some(Event::End(Reason::Busy { .. }))
+    ));
+    assert_eq!(busy.event().await, None);
+
+    let logged = log.take();
+    assert!(!logged.contains("connection established"), "{logged}");
+    assert!(!logged.contains("connection closed"), "{logged}");
+    assert!(!logged.contains("INFO"), "{logged}");
+    assert!(
+        logged.contains("too many handshakes from one source"),
+        "{logged}"
+    );
+    assert!(logged.contains("hello refused"), "{logged}");
+    assert!(logged.contains("connection turned away"), "{logged}");
 }

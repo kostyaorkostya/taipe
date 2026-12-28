@@ -31,7 +31,9 @@ use super::schedule::{self, Next, Scheduler};
 use super::{Answered, Deny, List, Queries, Search, Show};
 use crate::Unchecked;
 use crate::acl::{Acl, Authorize, AuthorizeList, Unauthorized};
-use crate::front::{self as shared, Connection, Front as _, Gate, Listed, Recorded, Session};
+use crate::front::{
+    self as shared, CloseGuard, Connection, Front as _, Gate, Listed, Recorded, Session,
+};
 pub use crate::front::{Accepting, HandshakeTimeout, Listener, Source};
 use crate::key_holder::KeyHolder;
 
@@ -710,24 +712,48 @@ impl shared::Front for Front {
     async fn established(
         &self,
         identity: IdentityId,
+        source: Source,
         recorded: Recorded,
         transport: Transport,
         reply: Vec<u8>,
         reader: impl AsyncRead,
         writer: impl AsyncWrite,
     ) -> io::Result<()> {
+        let connection_id = recorded.connection();
+        let started = self.gate.clock().now();
+        debug!(
+            %identity,
+            %source,
+            connection = %connection_id,
+            "connection established"
+        );
         let connection = Rc::new(Connection::new(
             QueryServer::new(self.config.limits()),
             transport,
             reply,
         ));
+        let _report = CloseGuard::new(
+            &**self.gate.clock(),
+            Rc::clone(&connection),
+            started,
+            |reason, duration_ms, _| {
+                debug!(
+                    %identity,
+                    %source,
+                    connection = %connection_id,
+                    reason,
+                    duration_ms,
+                    "connection closed"
+                );
+            },
+        );
         if self.gate.is_stopping() {
             connection.close(Reason::Shutdown);
             return self
                 .drive(identity, &recorded, &connection, reader, writer)
                 .await;
         }
-        let _listed = Listed::new(&self.connections, recorded.connection(), &connection);
+        let _listed = Listed::new(&self.connections, connection_id, &connection);
         self.drive(identity, &recorded, &connection, reader, writer)
             .await
     }
@@ -1002,6 +1028,10 @@ impl Session for QueryServer {
 
     fn eof(&mut self) -> Result<(), String> {
         QueryServer::eof(self).map_err(|error| error.to_string())
+    }
+
+    fn close_reason(&self) -> Option<&'static str> {
+        QueryServer::close_reason(self).map(wire::CloseReason::name)
     }
 }
 
