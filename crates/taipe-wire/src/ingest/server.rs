@@ -56,7 +56,51 @@ pub struct IngestServer {
     pending: VecDeque<Slot>,
     closing: Option<Closing>,
     client_ended: bool,
+    truncated: bool,
     ended: bool,
+}
+
+/// Why an ingest connection ended, as observed by [`IngestServer`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CloseReason {
+    Done,
+    Expired,
+    Fenced,
+    Shutdown,
+    Protocol,
+    Busy,
+    Eof,
+    Unspecified,
+}
+
+impl CloseReason {
+    /// Returns the report label for this close reason.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Done => "done",
+            Self::Expired => "expired",
+            Self::Fenced => "fenced",
+            Self::Shutdown => "shutdown",
+            Self::Protocol => "protocol",
+            Self::Busy => "busy",
+            Self::Eof => "eof",
+            Self::Unspecified => "unspecified",
+        }
+    }
+}
+
+impl From<Reason> for CloseReason {
+    fn from(reason: Reason) -> Self {
+        match reason {
+            Reason::Unspecified => Self::Unspecified,
+            Reason::Done => Self::Done,
+            Reason::Shutdown => Self::Shutdown,
+            Reason::Protocol => Self::Protocol,
+            Reason::Busy { .. } => Self::Busy,
+            Reason::Expired => Self::Expired,
+        }
+    }
 }
 
 struct Slot {
@@ -178,6 +222,7 @@ impl IngestServer {
             pending: VecDeque::new(),
             closing: None,
             client_ended: false,
+            truncated: false,
             ended: false,
         }
     }
@@ -209,6 +254,17 @@ impl IngestServer {
     #[must_use]
     pub fn is_finished(&self) -> bool {
         self.ended
+    }
+
+    /// Returns why the connection is closing or ended, or `None` while open.
+    #[must_use]
+    pub fn close_reason(&self) -> Option<CloseReason> {
+        match &self.closing {
+            Some(Closing::Plain(reason)) => Some(CloseReason::from(*reason)),
+            Some(Closing::Fenced(_)) => Some(CloseReason::Fenced),
+            None if self.truncated => Some(CloseReason::Eof),
+            None => None,
+        }
     }
 
     /// Returns the next request whose messages and `Mac` have all arrived,
@@ -252,6 +308,7 @@ impl IngestServer {
         }
         self.ended = true;
         self.receiving = None;
+        self.truncated = true;
         Err(Error::Truncated)
     }
 
@@ -602,6 +659,7 @@ impl IngestServer {
     fn violated(&mut self, error: Error) -> Error {
         self.receiving = None;
         self.pending.clear();
+        self.closing.get_or_insert(Closing::Plain(Reason::Protocol));
         self.end(Reason::Protocol);
         error
     }

@@ -32,7 +32,52 @@ pub struct QueryServer {
     pending: VecDeque<Slot>,
     closing: Option<Reason>,
     client_ended: bool,
+    truncated: bool,
     ended: bool,
+}
+
+/// Why a query connection ended, as observed by [`QueryServer`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CloseReason {
+    Done,
+    Idle,
+    Expired,
+    Shutdown,
+    Protocol,
+    Busy,
+    Eof,
+    Unspecified,
+}
+
+impl CloseReason {
+    /// Returns the report label for this close reason.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Done => "done",
+            Self::Idle => "idle",
+            Self::Expired => "expired",
+            Self::Shutdown => "shutdown",
+            Self::Protocol => "protocol",
+            Self::Busy => "busy",
+            Self::Eof => "eof",
+            Self::Unspecified => "unspecified",
+        }
+    }
+}
+
+impl From<Reason> for CloseReason {
+    fn from(reason: Reason) -> Self {
+        match reason {
+            Reason::Unspecified => Self::Unspecified,
+            Reason::Done => Self::Done,
+            Reason::Shutdown => Self::Shutdown,
+            Reason::Protocol => Self::Protocol,
+            Reason::Busy { .. } => Self::Busy,
+            Reason::Idle => Self::Idle,
+            Reason::Expired => Self::Expired,
+        }
+    }
 }
 
 struct Slot {
@@ -126,6 +171,7 @@ impl QueryServer {
             pending: VecDeque::new(),
             closing: None,
             client_ended: false,
+            truncated: false,
             ended: false,
         }
     }
@@ -170,6 +216,16 @@ impl QueryServer {
         self.ended
     }
 
+    /// Returns why the connection is closing or ended, or `None` while open.
+    #[must_use]
+    pub fn close_reason(&self) -> Option<CloseReason> {
+        match self.closing {
+            Some(reason) => Some(CloseReason::from(reason)),
+            None if self.truncated => Some(CloseReason::Eof),
+            None => None,
+        }
+    }
+
     /// Returns the next request whose `Mac` has arrived, unless the cap on
     /// requests in flight is reached.
     ///
@@ -203,6 +259,7 @@ impl QueryServer {
             return Ok(());
         }
         self.ended = true;
+        self.truncated = true;
         Err(Error::Truncated)
     }
 
@@ -360,6 +417,7 @@ impl QueryServer {
     fn violated(&mut self, error: Error) -> Error {
         self.awaiting = None;
         self.pending.clear();
+        self.closing.get_or_insert(Reason::Protocol);
         self.end(Reason::Protocol);
         error
     }

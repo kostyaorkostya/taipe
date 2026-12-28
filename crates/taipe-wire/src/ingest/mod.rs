@@ -18,7 +18,7 @@ use crate::noise;
 pub use budget::Budget;
 pub use client::{Event, IngestClient, SendError};
 pub use forwarded::{Answer, fenced, open_append, open_denied, open_head};
-pub use server::{IngestServer, Reply, Request};
+pub use server::{CloseReason, IngestServer, Reply, Request};
 
 /// Most bytes of lines one `AppendData` message carries.
 pub const MAX_DATA: usize = MAX_MESSAGE - 8;

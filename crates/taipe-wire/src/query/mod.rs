@@ -21,7 +21,7 @@ use crate::{message, noise};
 pub use client::{Event, QueryClient, SendError};
 pub use cursor::CursorKey;
 pub use forwarded::{Answer, open_denied, open_list, open_search, open_show};
-pub use server::{QueryServer, Reply, Request};
+pub use server::{CloseReason, QueryServer, Reply, Request};
 pub use taipe_core::search::{MAX_CURSOR, SealedCursor};
 
 /// What the reply announces of a query connection.

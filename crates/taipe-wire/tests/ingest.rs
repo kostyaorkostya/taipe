@@ -2102,3 +2102,62 @@ fn a_request_left_unanswered_keeps_the_reason_the_connection_was_closed_with() {
         [Event::End(Reason::Shutdown)]
     );
 }
+
+#[test]
+fn ingest_server_reports_close_reason_for_each_termination_path() {
+    use wire::CloseReason;
+
+    let (mut client, mut server) = connected();
+    assert_eq!(server.close_reason(), None);
+    client.finish();
+    pump(&mut client, &mut server);
+    assert_eq!(server.close_reason(), Some(CloseReason::Done));
+    assert_eq!(CloseReason::Done.name(), "done");
+
+    let (_, mut server) = connected();
+    server.close(Reason::Expired);
+    assert_eq!(server.close_reason(), Some(CloseReason::Expired));
+    assert_eq!(CloseReason::Expired.name(), "expired");
+
+    let (_, mut server) = connected();
+    server.close(Reason::Shutdown);
+    assert_eq!(server.close_reason(), Some(CloseReason::Shutdown));
+    assert_eq!(CloseReason::Shutdown.name(), "shutdown");
+
+    let (_, mut server) = connected();
+    server.close(Reason::Busy { retry_after_ms: 1 });
+    assert_eq!(server.close_reason(), Some(CloseReason::Busy));
+    assert_eq!(CloseReason::Busy.name(), "busy");
+
+    let (_, mut server) = connected();
+    server.close(Reason::Unspecified);
+    assert_eq!(server.close_reason(), Some(CloseReason::Unspecified));
+    assert_eq!(CloseReason::Unspecified.name(), "unspecified");
+
+    let (_, mut server) = connected();
+    server.fence();
+    assert_eq!(server.close_reason(), Some(CloseReason::Fenced));
+    assert_eq!(CloseReason::Fenced.name(), "fenced");
+    server.fenced(None);
+    assert_eq!(server.close_reason(), Some(CloseReason::Fenced));
+
+    let (_, mut server) = connected();
+    let mut bad = Vec::new();
+    write_message(&mut bad, &IngestClientMessage { body: None }).unwrap();
+    server.push(&bad);
+    assert!(server.next_request(SystemClock.now()).is_err());
+    assert_eq!(server.close_reason(), Some(CloseReason::Protocol));
+    assert_eq!(CloseReason::Protocol.name(), "protocol");
+
+    let (_, mut server) = connected();
+    assert!(matches!(server.eof(), Err(Error::Truncated)));
+    assert_eq!(server.close_reason(), Some(CloseReason::Eof));
+    assert_eq!(CloseReason::Eof.name(), "eof");
+
+    let (mut client, mut server) = connected();
+    client.head(b"/a").unwrap();
+    let _ = pump(&mut client, &mut server);
+    server.close(Reason::Shutdown);
+    assert!(matches!(server.eof(), Err(Error::Truncated)));
+    assert_eq!(server.close_reason(), Some(CloseReason::Shutdown));
+}
