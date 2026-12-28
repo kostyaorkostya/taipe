@@ -22,7 +22,7 @@ use taipe_core::clock::Clock;
 use taipe_sqlite::SqliteRegistry;
 use taipe_wire::Random;
 use taipe_wire::admin::{AdminServer, Reason};
-use tracing::{debug, info_span};
+use tracing::debug;
 
 /// How long a connection may take to complete its next request, or to take
 /// what the server sends, before the server ends it.
@@ -57,7 +57,6 @@ pub fn admin(
     heartbeat: &Arc<dyn ProcessHeartbeat + Send + Sync>,
     every: Duration,
 ) -> io::Result<()> {
-    let _span = info_span!("admin").entered();
     let mut registry = SqliteRegistry::open(data)
         .and_then(|registry| registry.beating(heartbeat.clone()))
         .map_err(io::Error::other)?;

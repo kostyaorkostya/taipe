@@ -21,7 +21,7 @@ use taipe_roles::heartbeat::{Beating, ProcessHeartbeat};
 use taipe_roles::ingest::TrainError;
 use taipe_roles::ingest::backup::{Backup as Protocol, BackupError, Request, Stored};
 use taipe_sqlite::{SqliteReaders, SqliteRegistryReader};
-use tracing::{debug, info, info_span};
+use tracing::{debug, info};
 
 use crate::admin::{TIMEOUT, timespec};
 
@@ -55,7 +55,6 @@ pub fn backup(
     heartbeat: &Arc<dyn ProcessHeartbeat + Send + Sync>,
     every: Duration,
 ) -> io::Result<()> {
-    let _span = info_span!("backup").entered();
     let mut readers =
         SqliteReaders::one_log_at_a_time(data, line_ceiling).beating(heartbeat.clone());
     let mut registry = SqliteRegistryReader::new(data).beating(heartbeat.clone());

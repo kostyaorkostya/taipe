@@ -244,7 +244,6 @@ impl Child {
             Some(Control::Start) => {}
             Some(Control::Stop) | None => return Ok(()),
         }
-        let _span = tracing::info_span!("process", role = self.process.name()).entered();
         match self.process {
             Process::IngestWorker => self.run_ingest_worker(),
             Process::IngestAcl | Process::QueryAcl => self.run_acl(),

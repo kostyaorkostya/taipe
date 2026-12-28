@@ -228,7 +228,6 @@ pub fn ingest(
     heartbeat: &Arc<dyn ProcessHeartbeat + Send + Sync>,
     every: Duration,
 ) -> Result<(), RunError> {
-    let _span = info_span!("ingest").entered();
     let mut registry = SqliteRegistryReader::new(&config.data).beating(heartbeat.clone());
     let mut logs = SqliteLogs::new(config.data).beating(heartbeat.clone());
     let _checkpointer = logs
@@ -281,7 +280,6 @@ pub fn ingest_restoring(
     heartbeat: &Arc<dyn ProcessHeartbeat + Send + Sync>,
     every: Duration,
 ) -> Result<(), RunError> {
-    let _span = info_span!("ingest").entered();
     let mut registry = SqliteRegistryReader::new(&config.data).beating(heartbeat.clone());
     let mut marker = RestoringMarker {
         data: config.data.clone(),
@@ -419,7 +417,6 @@ pub fn acl(
     heartbeat: &Arc<dyn ProcessHeartbeat + Send + Sync>,
     every: Duration,
 ) -> Result<(), taipe_ipc::Error> {
-    let _span = info_span!("acl").entered();
     let mut registry = SqliteRegistryReader::new(&config.data).beating(heartbeat.clone());
     let tickets = acl::Tickets {
         key: ticket_key,
@@ -610,7 +607,6 @@ pub fn indexer(
     clock: Arc<dyn Clock + Send + Sync>,
     metrics: &Arc<dyn MetricsWrite + Send + Sync>,
 ) -> io::Result<()> {
-    let _span = info_span!("indexer").entered();
     let mut topics = SqliteIndexes::new(&config.data, config.line_ceiling);
     let _checkpointer = topics.checkpointer(
         config.checkpoints.every,
@@ -645,7 +641,6 @@ pub fn verifier(
     beat: &Arc<dyn Beat + Send + Sync>,
     every: Duration,
 ) {
-    let _span = info_span!("verifier").entered();
     let mut topics =
         SqliteReaders::new(&config.data, config.line_ceiling).beating(Arc::clone(beat));
     verifier::run(

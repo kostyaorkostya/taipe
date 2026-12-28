@@ -1530,7 +1530,14 @@ async fn a_collector_pinning_a_previous_key_is_served_and_reported_once() {
     }
     let reported = server.reported("an identity pins a previous key", 1);
     assert_eq!(reported.len(), 1, "{reported:#?}");
+    assert_eq!(reported[0]["role"], "ingest-acl");
+    assert_eq!(
+        reported[0]["fields"]["identity"],
+        support::WRITER.to_string()
+    );
     assert_eq!(reported[0]["fields"]["server_key"], hex::encode(previous));
+    assert!(reported[0].get("span").is_none(), "{reported:#?}");
+    assert!(reported[0].get("spans").is_none(), "{reported:#?}");
 }
 
 #[test]
@@ -3367,5 +3374,92 @@ fn a_socket_path_in_the_data_directory_is_refused_naming_its_key_in_either_mode(
             );
             assert!(error.contains("/data/backup.sock is in it"), "{error}");
         }
+    }
+}
+
+#[compio::test]
+async fn child_reports_omit_redundant_process_spans_and_query_worker_keeps_lane() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    let server = Server::start_at_level(dir.path(), "debug", "[verifier]\nevery = \"10ms\"\n");
+    let socket = dir.path().join("admin.sock");
+    support::wait_listening(&socket);
+    let json = |out: String| -> serde_json::Value { serde_json::from_str(&out).unwrap() };
+    let topic = json(cli(&socket, &["topic", "create", "work"]));
+    let topic_id = topic["id"].as_str().unwrap().to_owned();
+    let writer = json(cli(
+        &socket,
+        &["identity", "issue", "laptop", "--write", "work"],
+    ));
+    let reader = cli(
+        &socket,
+        &["identity", "issue", "agent", "--allow", "work=read,search"],
+    );
+    let credential = dir.path().join("agent.json");
+    std::fs::write(&credential, reader).unwrap();
+
+    let private = <[u8; 32]>::from_hex(writer["private_key"].as_str().unwrap()).unwrap();
+    let mut collector = Collector::connect_as(&server, &private).await;
+    let head = collector
+        .append(
+            log::Head::empty(0),
+            &prompt("u-1", "2026-11-09T10:00:00Z", "hello world"),
+        )
+        .await;
+    assert_eq!(head.seq, 1);
+    collector.finish().await;
+
+    server.reported("created the log", 1);
+    server.reported("verified the index", 1);
+
+    let address = server.address("query");
+    let mut dial = Polling::new(
+        taipe::TcpDial {
+            server: address.to_string(),
+            addresses: vec![address],
+            credential: taipe_client::Credential::load(&credential).unwrap(),
+            random: std::sync::Arc::new(taipe_wire::OsRandom),
+            clock: std::rc::Rc::new(taipe_core::clock::SystemClock),
+        },
+        &credential,
+    );
+    let (ok, _, _) = query_cli(&mut dial, &["--topic", &topic_id, "show", "zzzzzzzz"]);
+    assert!(!ok);
+    let refused = server.reported("show refused", 1);
+    let query_line = &refused[0];
+    assert_eq!(query_line["role"], "query-worker", "{query_line}");
+    assert_eq!(query_line["fields"]["topic"], topic_id, "{query_line}");
+    let spans = query_line["spans"]
+        .as_array()
+        .unwrap_or_else(|| panic!("missing lane span: {query_line}"));
+    assert!(
+        spans
+            .iter()
+            .any(|span| span["name"] == "query" && span["lane"].is_u64()),
+        "{query_line}"
+    );
+    assert!(
+        !spans.iter().any(|span| span["name"] == "process"),
+        "{query_line}"
+    );
+
+    let forbidden = [
+        "process", "ingest", "admin", "backup", "metrics", "acl", "indexer", "verifier",
+    ];
+    let lines = server.lines.lock().unwrap().clone();
+    for line in &lines {
+        if let Some(span) = line.get("span") {
+            let name = span["name"].as_str().unwrap_or("");
+            assert!(!forbidden.contains(&name), "redundant span in {line}");
+        }
+        if let Some(spans) = line.get("spans").and_then(serde_json::Value::as_array) {
+            for span in spans {
+                let name = span["name"].as_str().unwrap_or("");
+                assert!(!forbidden.contains(&name), "redundant span in {line}");
+            }
+        }
+        let line_text = line.to_string();
+        assert!(!line_text.contains("TopicId(["), "{line}");
+        assert!(!line_text.contains("IdentityId(["), "{line}");
     }
 }

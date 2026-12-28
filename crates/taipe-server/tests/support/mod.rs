@@ -167,6 +167,12 @@ impl Server {
         Self::start_with(data, extra, None)
     }
 
+    /// Starts the server as [`Self::start`] does, reporting at `level`.
+    pub fn start_at_level(data: &Path, level: &str, extra: &str) -> Self {
+        let worker = format!("rules = []\n{extra}");
+        Self::launch_with_level(data, "", "", &worker, None, false, &[], Some(level))
+    }
+
     /// Starts the server as [`Self::start`] does, but handing it `activated`,
     /// listeners in the order socket activation names them, as systemfd
     /// hands sockets over, rather than configuring where to listen.
@@ -301,6 +307,29 @@ impl Server {
         restore: bool,
         environment: &[(&str, &OsStr)],
     ) -> Self {
+        Self::launch_with_level(
+            data,
+            top,
+            listening,
+            worker,
+            activated,
+            restore,
+            environment,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_with_level(
+        data: &Path,
+        top: &str,
+        listening: &str,
+        worker: &str,
+        activated: Option<Vec<OwnedFd>>,
+        restore: bool,
+        environment: &[(&str, &OsStr)],
+        level: Option<&str>,
+    ) -> Self {
         let key = data.join("server.key");
         if !key.exists() {
             write_key(&key);
@@ -324,11 +353,12 @@ impl Server {
                 String::new()
             }
         };
+        let level = level.map_or_else(String::new, |level| format!("level = \"{level}\"\n"));
         let config = data.join("server.toml");
         std::fs::write(
             &config,
             format!(
-                "data = \"{}\"\nkey = \"server.key\"\n{top}\n[log]\nformat = \"json\"\n\n\
+                "data = \"{}\"\nkey = \"server.key\"\n{top}\n[log]\nformat = \"json\"\n{level}\n\
                  {listen}\n[ingest.worker]\nsync = \"10ms\"\n{worker}",
                 data.join("data").display()
             ),
