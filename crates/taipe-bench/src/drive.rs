@@ -81,7 +81,10 @@ impl Outcome {
     fn of_connect(error: &ConnectError) -> Self {
         match error {
             ConnectError::Connect(_) | ConnectError::Handshake(_) => Self::Failed,
-            ConnectError::Unanswered | ConnectError::Closed | ConnectError::Io(_) => Self::Closed,
+            ConnectError::Unanswered
+            | ConnectError::Closed
+            | ConnectError::Truncated
+            | ConnectError::Io(_) => Self::Closed,
         }
     }
 }

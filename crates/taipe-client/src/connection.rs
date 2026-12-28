@@ -23,20 +23,14 @@ pub enum ConnectError {
     Connect(io::Error),
     #[error("the server did not answer the hello in time")]
     Unanswered,
-    #[error("the server closed the connection without answering the hello")]
+    #[error("the connection closed before any handshake byte arrived")]
     Closed,
+    #[error("the handshake reply was cut short")]
+    Truncated,
     #[error(transparent)]
     Handshake(#[from] HandshakeError),
     #[error(transparent)]
     Io(io::Error),
-}
-
-impl ConnectError {
-    /// Returns whether the server stayed silent, as it does for every hello
-    /// it will not answer, so that the cause cannot be told from here.
-    pub fn is_silence(&self) -> bool {
-        matches!(self, Self::Unanswered | Self::Closed)
-    }
 }
 
 impl From<Wait> for ConnectError {
@@ -226,6 +220,7 @@ impl<S: Stream> Connection<S> {
         )?;
         write_by(&mut stream, &hello, deadline, &*clock)?;
         let mut chunk = vec![0; READ_CHUNK];
+        let mut received_any = false;
         let Established {
             transport,
             limits,
@@ -233,10 +228,19 @@ impl<S: Stream> Connection<S> {
             lifetime,
             ..
         } = loop {
-            let read = read_by(&mut stream, &mut chunk, deadline, &*clock)?;
+            let read = match read_by(&mut stream, &mut chunk, deadline, &*clock) {
+                Ok(read) => read,
+                Err(Wait::Expired) if received_any => return Err(ConnectError::Truncated),
+                Err(wait) => return Err(wait.into()),
+            };
             if read == 0 {
-                return Err(ConnectError::Closed);
+                return Err(if received_any {
+                    ConnectError::Truncated
+                } else {
+                    ConnectError::Closed
+                });
             }
+            received_any = true;
             handshake.push(&chunk[..read]);
             if let Some(finished) = handshake.finish()? {
                 break finished;

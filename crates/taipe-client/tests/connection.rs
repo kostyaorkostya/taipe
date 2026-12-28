@@ -242,7 +242,6 @@ fn no_address_is_a_failure_to_connect() {
     .err()
     .unwrap();
     assert!(matches!(error, ConnectError::Connect(_)), "{error}");
-    assert!(!error.is_silence());
 }
 
 #[test]
@@ -252,7 +251,6 @@ fn a_server_that_does_not_know_the_pinned_key_stays_silent_until_the_deadline() 
         .err()
         .unwrap();
     assert!(matches!(error, ConnectError::Unanswered), "{error}");
-    assert!(error.is_silence());
     assert!(SystemClock.now() >= deadline);
 }
 
@@ -275,11 +273,10 @@ fn a_reply_announcing_no_room_for_a_request_fails_the_handshake() {
         matches!(error, ConnectError::Handshake(HandshakeError::Malformed)),
         "{error}"
     );
-    assert!(!error.is_silence());
 }
 
 #[test]
-fn a_server_that_closes_before_answering_is_silence() {
+fn a_server_that_closes_before_answering_is_closed() {
     let closing = |mut stream: UnixStream| {
         testing::hello(&mut stream, &key());
     };
@@ -291,7 +288,38 @@ fn a_server_that_closes_before_answering_is_silence() {
     .err()
     .unwrap();
     assert!(matches!(error, ConnectError::Closed), "{error}");
-    assert!(error.is_silence());
+}
+
+#[test]
+fn a_connection_closed_after_partial_reply_bytes_is_truncated() {
+    let partial = |mut stream: UnixStream| {
+        let answered = testing::hello(&mut stream, &key()).unwrap();
+        stream.write_all(&answered.reply[..10]).unwrap();
+    };
+    let error = shake(
+        pair(partial),
+        PublicKey::of(&SERVER).0,
+        SystemClock.now() + ANSWERED,
+    )
+    .err()
+    .unwrap();
+    assert!(matches!(error, ConnectError::Truncated), "{error}");
+}
+
+#[test]
+fn a_connection_timing_out_after_partial_reply_bytes_is_truncated() {
+    let stalled = |mut stream: UnixStream| {
+        let answered = testing::hello(&mut stream, &key()).unwrap();
+        stream.write_all(&answered.reply[..10]).unwrap();
+        let mut chunk = [0; 64];
+        while stream.read(&mut chunk).is_ok_and(|read| read > 0) {}
+    };
+    let deadline = SystemClock.now() + UNANSWERED;
+    let error = shake(pair(stalled), PublicKey::of(&SERVER).0, deadline)
+        .err()
+        .unwrap();
+    assert!(matches!(error, ConnectError::Truncated), "{error}");
+    assert!(SystemClock.now() >= deadline);
 }
 
 #[test]
@@ -478,7 +506,6 @@ fn a_missing_unix_socket_is_a_failure_to_connect() {
         panic!("{error}");
     };
     assert_eq!(cause.kind(), io::ErrorKind::NotFound);
-    assert!(!error.is_silence());
 }
 
 /// Returns a path in `dir` longer than a Unix socket address holds

@@ -73,14 +73,19 @@ enum Seen {
     Waited(bool),
 }
 
+enum ConnectFailure {
+    Unanswered,
+    Closed,
+    Truncated,
+    Refused,
+}
+
 #[derive(Default)]
 struct Fake {
     scripts: VecDeque<Script>,
     read: Arc<Mutex<Vec<Seen>>>,
     waited: Vec<Duration>,
-    silent: bool,
-    /// Whether connecting fails before the handshake.
-    refused: bool,
+    connect_failure: Option<ConnectFailure>,
     random: Fixed,
 }
 
@@ -111,13 +116,15 @@ impl Dial for Fake {
     type Stream = UnixStream;
 
     fn dial(&mut self, deadline: Instant) -> Result<Connection<UnixStream>, ConnectError> {
-        if self.silent {
-            return Err(ConnectError::Unanswered);
-        }
-        if self.refused {
-            return Err(ConnectError::Connect(
-                std::io::ErrorKind::ConnectionRefused.into(),
-            ));
+        if let Some(failure) = &self.connect_failure {
+            return Err(match failure {
+                ConnectFailure::Unanswered => ConnectError::Unanswered,
+                ConnectFailure::Closed => ConnectError::Closed,
+                ConnectFailure::Truncated => ConnectError::Truncated,
+                ConnectFailure::Refused => {
+                    ConnectError::Connect(std::io::ErrorKind::ConnectionRefused.into())
+                }
+            });
         }
         let script = self.scripts.pop_front().expect("a script per connection");
         let (ours, theirs) = UnixStream::pair().unwrap();
@@ -844,7 +851,7 @@ fn a_connection_cut_before_the_answer_fails_the_command() {
 #[test]
 fn a_connection_that_cannot_be_made_says_to_try_again() {
     let mut fake = Fake {
-        refused: true,
+        connect_failure: Some(ConnectFailure::Refused),
         ..Fake::default()
     };
     let ran = run(&mut fake, &["search", "refused"]);
@@ -1090,7 +1097,7 @@ fn a_first_page_past_its_budget_is_told_to_narrow_it_with_flags_its_command_take
 #[test]
 fn a_silent_server_names_the_causes_it_cannot_tell_apart() {
     let mut fake = Fake {
-        silent: true,
+        connect_failure: Some(ConnectFailure::Unanswered),
         ..Fake::default()
     };
     let ran = run(&mut fake, &["search", "refused"]);
@@ -1098,6 +1105,42 @@ fn a_silent_server_names_the_causes_it_cannot_tell_apart() {
     for cause in ["server_key", "revoked", "clock", "query listener"] {
         assert!(ran.err.contains(cause), "{cause}: {}", ran.err);
     }
+}
+
+#[test]
+fn a_closed_handshake_points_at_forwarder_and_server_causes() {
+    let mut fake = Fake {
+        connect_failure: Some(ConnectFailure::Closed),
+        ..Fake::default()
+    };
+    let ran = run(&mut fake, &["search", "refused"]);
+    assert_eq!(ran.code, ExitCode::FAILURE);
+    for expected in [
+        "archive:4434",
+        "closed before any handshake byte",
+        "forwarder",
+        "per-source handshake cap",
+        "Try again",
+    ] {
+        assert!(ran.err.contains(expected), "{expected}: {}", ran.err);
+    }
+    assert!(!ran.err.contains("server_key"), "{}", ran.err);
+}
+
+#[test]
+fn a_truncated_handshake_reports_failed_connection() {
+    let mut fake = Fake {
+        connect_failure: Some(ConnectFailure::Truncated),
+        ..Fake::default()
+    };
+    let ran = run(&mut fake, &["search", "refused"]);
+    assert_eq!(ran.code, ExitCode::FAILURE);
+    assert!(
+        ran.err
+            .starts_with("cannot reach archive:4434: the handshake reply was cut short; try again"),
+        "{}",
+        ran.err
+    );
 }
 
 #[test]
@@ -1624,7 +1667,7 @@ fn under_json_a_server_refusal_is_one_line_on_standard_output_named_by_its_reaso
 #[test]
 fn under_json_a_connection_that_fails_is_one_line_on_standard_output() {
     let mut fake = Fake {
-        refused: true,
+        connect_failure: Some(ConnectFailure::Refused),
         ..Fake::default()
     };
     let ran = run(&mut fake, &["show", "zyxwvuts", "--json"]);
@@ -1642,12 +1685,18 @@ fn under_json_a_connection_that_fails_is_one_line_on_standard_output() {
         let ran = run(&mut fake, &["search", "refused", "--json"]);
         assert_eq!(refusal(&ran)["refused"], "connection");
     }
-    let mut fake = Fake {
-        silent: true,
-        ..Fake::default()
-    };
-    let ran = run(&mut fake, &["search", "refused", "--json"]);
-    assert_eq!(refusal(&ran)["refused"], "connection");
+    for failure in [
+        ConnectFailure::Unanswered,
+        ConnectFailure::Closed,
+        ConnectFailure::Truncated,
+    ] {
+        let mut fake = Fake {
+            connect_failure: Some(failure),
+            ..Fake::default()
+        };
+        let ran = run(&mut fake, &["search", "refused", "--json"]);
+        assert_eq!(refusal(&ran)["refused"], "connection");
+    }
 }
 
 #[test]

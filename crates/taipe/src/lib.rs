@@ -820,15 +820,26 @@ fn once<A: Ask>(dial: &mut impl Dial, request: &A) -> Result<Outcome<A::Answer>,
 }
 
 fn connect_message(server: &str, error: &ConnectError) -> String {
-    if error.is_silence() {
-        format!(
+    match error {
+        ConnectError::Unanswered => format!(
             "{server} did not answer the handshake. A taipe server answers only clients it \
              knows, so check that the credential's server_key is this server's, that the \
              identity is not revoked and is allowed a topic not deleted, or holds list, that \
              this host's clock is right, and that {server} is the server's query listener"
-        )
-    } else {
-        format!("cannot reach {server}: {error}; try again")
+        ),
+        ConnectError::Closed => format!(
+            "the connection to {server} closed before any handshake byte arrived. A forwarder \
+             or proxy on the path may have been unable to reach the server and closed the \
+             connection; the server can also close without replying when restarting or \
+             stopping, at the per-source handshake cap, or when its handshake deadline is \
+             shorter than {} s and the hello is not accepted. Try again or check the path and \
+             forwarder",
+            CONNECT_WAIT.as_secs()
+        ),
+        ConnectError::Connect(_)
+        | ConnectError::Truncated
+        | ConnectError::Handshake(_)
+        | ConnectError::Io(_) => format!("cannot reach {server}: {error}; try again"),
     }
 }
 
@@ -958,24 +969,64 @@ mod tests {
 
     #[test]
     fn an_unanswered_handshake_names_each_cause_the_cli_cannot_tell_apart() {
-        for silence in [ConnectError::Unanswered, ConnectError::Closed] {
-            let message = connect_message("taipe.example:7443", &silence);
-            for cause in [
-                "server_key is this server's",
-                "not revoked",
-                "allowed a topic not deleted, or holds list",
-                "clock",
-                "query listener",
-            ] {
-                assert!(message.contains(cause), "{cause}: {message}");
-            }
+        let message = connect_message("taipe.example:7443", &ConnectError::Unanswered);
+        for cause in [
+            "server_key is this server's",
+            "not revoked",
+            "allowed a topic not deleted, or holds list",
+            "clock",
+            "query listener",
+        ] {
+            assert!(message.contains(cause), "{cause}: {message}");
         }
+        assert!(
+            !message.contains("closed before any handshake byte"),
+            "{message}"
+        );
         let refused = ConnectError::Connect(std::io::ErrorKind::ConnectionRefused.into());
         let message = connect_message("taipe.example:7443", &refused);
         assert!(
             message.starts_with("cannot reach taipe.example:7443"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn a_closed_handshake_names_path_and_server_causes() {
+        let message = connect_message("taipe.example:7443", &ConnectError::Closed);
+        for expected in [
+            "taipe.example:7443",
+            "closed before any handshake byte",
+            "forwarder",
+            "proxy",
+            "restarting or stopping",
+            "per-source handshake cap",
+            "handshake deadline",
+            "Try again",
+        ] {
+            assert!(message.contains(expected), "{expected}: {message}");
+        }
+        for unexpected in ["server_key", "clock", "query listener"] {
+            assert!(!message.contains(unexpected), "{unexpected}: {message}");
+        }
+    }
+
+    #[test]
+    fn a_truncated_handshake_is_distinct_from_closed_and_unanswered() {
+        let message = connect_message("taipe.example:7443", &ConnectError::Truncated);
+        assert!(
+            message.starts_with("cannot reach taipe.example:7443"),
+            "{message}"
+        );
+        assert!(message.contains("cut short"), "{message}");
+        assert!(message.contains("try again"), "{message}");
+        for unexpected in [
+            "closed before any handshake byte",
+            "server_key",
+            "forwarder",
+        ] {
+            assert!(!message.contains(unexpected), "{unexpected}: {message}");
+        }
     }
 
     struct Sevens;
