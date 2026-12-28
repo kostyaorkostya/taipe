@@ -1358,15 +1358,13 @@ error ([operations.md](../operations.md)).
   unknown topic or a conflict, is reported at debug level, so a peer
   cannot flood the reports.
 - For each connection served past its handshake, the ingest front reports
-  `connection established` and, when the connection ends, including when
-  the drain timeout drops it, `connection closed`, at `info` level under
-  a single rate limit shared by both reports. Each report carries the
-  identity, source and connection id, and `suppressed` when earlier
-  connection reports were skipped since the last one emitted; a close
-  report also carries the close reason and duration
+  when it is established and when it ends, including when the drain
+  timeout drops it, at info level under a single rate limit shared by
+  both reports; when earlier connection reports were skipped since the
+  last one emitted, the next report carries their count
   ([operations.md](../operations.md#what-the-server-reports)). The query
-  front reports the same events at `debug` level without rate limiting.
-  Unauthenticated accepts, bad hellos, connections past the per-source
-  handshake cap, connections turned away as busy and hellos the ACL
-  server refused are reported at most at `debug` level and never as
-  established or closed.
+  front reports established and closed connections at debug level without
+  rate limiting. A front reports unauthenticated accepts, bad hellos,
+  connections past the per-source handshake cap, connections turned away
+  as busy and hellos the ACL server refused at most at debug level and
+  never as established or closed.
