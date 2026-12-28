@@ -1652,6 +1652,14 @@ mod tests {
             Some(taipe_core::search::TextPosition { doc: 0, offset: 12 })
         );
 
+        let Request::Show {
+            args: context_only, ..
+        } = request(&["show", "zyxwvuts", "--context=4"]).unwrap()
+        else {
+            panic!("not a show");
+        };
+        assert_eq!((context_only.before, context_only.after), (4, 4));
+
         let one_session = query(&[
             "session",
             "0d54",
@@ -1665,7 +1673,13 @@ mod tests {
 
         let all_sessions = query(&["sessions", "--since=7d", "--until=1h", "--limit=5"]);
         assert_eq!(all_sessions.limit, 5);
-        assert!(all_sessions.filter.time.is_some());
+        assert_eq!(
+            all_sessions.filter.time,
+            Some(
+                Timestamp(now().as_millisecond() - 7 * 86_400_000)
+                    ..Timestamp(now().as_millisecond() - 3_600_000)
+            )
+        );
         assert_eq!(
             query(&["sessions", &format!("--cursor={token}")])
                 .after
@@ -1840,6 +1854,22 @@ mod tests {
             multibyte_value.output.contains("'-B'"),
             "{}",
             multibyte_value.output
+        );
+    }
+
+    #[test]
+    fn unknown_command_and_top_level_help_preserve_scope() {
+        assert_eq!(
+            ValueOptions::normalize(&["bogus", "--config=c.toml", "search", "--limit=5"]),
+            ["bogus", "--config=c.toml", "search", "--limit=5"]
+        );
+        assert_eq!(
+            ValueOptions::normalize(&["help", "--config=c.toml"]),
+            ["help", "--config", "c.toml"]
+        );
+        assert_eq!(
+            ValueOptions::normalize(&["help", "search", "--limit=5"]),
+            ["help", "search", "--limit", "5"]
         );
     }
 
