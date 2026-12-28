@@ -126,7 +126,7 @@ error, and 1 when a request gets no answer.
   configuration or connecting: for example, `search` with no terms or only
   short terms, an invalid flag, or a value in the wrong form. They always
   print plain text on standard error, even under `--json`.
-- Server refusals and connection failures (exit 1) carry a reason:
+- Server refusals and connection failures (exit 1) carry a reason, such as
   `ambiguous`, `stale`, `not_indexed`, `denied`, `deadline` (a search past
   its search budget, or another request past its deadline), `busy`,
   `unavailable`, or `connection`. They print a message on standard error
