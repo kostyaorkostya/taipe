@@ -1290,7 +1290,7 @@ pub(crate) trait Session {
 }
 
 /// Single-bucket token rate limiter driven by an injected monotonic clock.
-pub(crate) struct LogRateLimit {
+pub(crate) struct ReportRateLimit {
     burst: u64,
     refill_nanos: u64,
     tokens: u64,
@@ -1298,7 +1298,7 @@ pub(crate) struct LogRateLimit {
     suppressed: u64,
 }
 
-impl LogRateLimit {
+impl ReportRateLimit {
     /// Creates a full bucket of `burst` tokens refilling one token per
     /// `refill_interval`.
     ///
@@ -3147,8 +3147,8 @@ mod tests {
     }
 
     #[test]
-    fn log_rate_limit_allows_burst_counts_suppressed_refills_and_resets() {
-        let mut limit = LogRateLimit::new(NonZeroU64::new(3).unwrap(), Duration::from_secs(1));
+    fn report_rate_limit_allows_burst_counts_suppressed_refills_and_resets() {
+        let mut limit = ReportRateLimit::new(NonZeroU64::new(3).unwrap(), Duration::from_secs(1));
         let start = Instant::from_nanos(10_000_000_000);
 
         assert_eq!(limit.allow(start), Some(0));
@@ -3171,8 +3171,8 @@ mod tests {
     }
 
     #[test]
-    fn log_rate_limit_preserves_sub_interval_remainder_and_caps_at_burst() {
-        let mut limit = LogRateLimit::new(NonZeroU64::new(2).unwrap(), Duration::from_secs(1));
+    fn report_rate_limit_preserves_sub_interval_remainder_and_caps_at_burst() {
+        let mut limit = ReportRateLimit::new(NonZeroU64::new(2).unwrap(), Duration::from_secs(1));
         let start = Instant::from_nanos(1_000_000_000);
 
         assert_eq!(limit.allow(start), Some(0));
@@ -3190,8 +3190,8 @@ mod tests {
     }
 
     #[test]
-    fn log_rate_limit_handles_backwards_clock_and_saturating_extremes() {
-        let mut limit = LogRateLimit::new(NonZeroU64::new(2).unwrap(), Duration::from_secs(1));
+    fn report_rate_limit_handles_backwards_clock_and_saturating_extremes() {
+        let mut limit = ReportRateLimit::new(NonZeroU64::new(2).unwrap(), Duration::from_secs(1));
         let start = Instant::from_nanos(5_000_000_000);
 
         assert_eq!(limit.allow(start), Some(0));

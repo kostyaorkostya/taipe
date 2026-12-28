@@ -34,7 +34,7 @@ use super::{Answered, Append, Deny, Fence, Head, Ingest, Stored, Train};
 use crate::Unchecked;
 use crate::acl::{Authorize, Unauthorized};
 use crate::front::{
-    self as shared, CloseGuard, Connection, Front as _, Gate, Listed, LogRateLimit, Recorded,
+    self as shared, CloseGuard, Connection, Front as _, Gate, Listed, Recorded, ReportRateLimit,
     Session,
 };
 pub use crate::front::{Accepting, HandshakeTimeout, Listener, Source};
@@ -202,7 +202,7 @@ pub struct Front {
     connections: RefCell<HashMap<ConnectionId, Rc<IngestConnection>>>,
     /// Fenced connections still draining.
     draining: Cell<usize>,
-    report_limit: RefCell<LogRateLimit>,
+    report_limit: RefCell<ReportRateLimit>,
     metrics: Rc<dyn MetricsWrite>,
     _dispatching: JoinHandle<()>,
 }
@@ -276,7 +276,10 @@ impl Front {
             max_connections: config.max_connections.get(),
             connections: RefCell::default(),
             draining: Cell::new(0),
-            report_limit: RefCell::new(LogRateLimit::new(Self::REPORT_BURST, Self::REPORT_REFILL)),
+            report_limit: RefCell::new(ReportRateLimit::new(
+                Self::REPORT_BURST,
+                Self::REPORT_REFILL,
+            )),
             metrics,
             _dispatching: dispatching,
         })
