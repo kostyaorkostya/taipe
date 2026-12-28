@@ -1540,3 +1540,21 @@ fn query_server_reports_close_reason_for_each_termination_path() {
     assert!(matches!(server.eof(), Err(Error::Truncated)));
     assert_eq!(server.close_reason(), Some(CloseReason::Idle));
 }
+
+#[test]
+fn query_server_keeps_eof_close_reason_when_closed_after_eof() {
+    use wire::CloseReason;
+
+    let (_, mut server) = connected();
+    assert!(matches!(server.eof(), Err(Error::Truncated)));
+    server.close(Reason::Shutdown);
+    assert_eq!(server.close_reason(), Some(CloseReason::Eof));
+
+    let (mut client, mut server) = connected();
+    client.list(ListArgs { after: None }).unwrap();
+    let (mut requests, _) = pump(&mut client, &mut server);
+    let answering = answering(requests.pop().unwrap());
+    assert!(matches!(server.eof(), Err(Error::Truncated)));
+    server.abandon(answering.reply);
+    assert_eq!(server.close_reason(), Some(CloseReason::Eof));
+}

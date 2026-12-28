@@ -2161,3 +2161,32 @@ fn ingest_server_reports_close_reason_for_each_termination_path() {
     assert!(matches!(server.eof(), Err(Error::Truncated)));
     assert_eq!(server.close_reason(), Some(CloseReason::Shutdown));
 }
+
+#[test]
+fn ingest_server_keeps_eof_close_reason_when_closed_after_eof() {
+    use wire::CloseReason;
+
+    let (_, mut server) = connected();
+    assert!(matches!(server.eof(), Err(Error::Truncated)));
+    server.close(Reason::Shutdown);
+    assert_eq!(server.close_reason(), Some(CloseReason::Eof));
+    server.fence();
+    assert_eq!(server.close_reason(), Some(CloseReason::Eof));
+
+    let (mut client, mut server) = connected();
+    client.head(b"/a").unwrap();
+    let (mut requests, _) = pump(&mut client, &mut server);
+    let reply = answering(requests.pop().unwrap());
+    assert!(matches!(server.eof(), Err(Error::Truncated)));
+    let denied = reply.authenticated(Answer::Denied);
+    server.deny(reply.reply, denied);
+    assert_eq!(server.close_reason(), Some(CloseReason::Eof));
+
+    let (mut client, mut server) = connected();
+    client.head(b"/b").unwrap();
+    let (mut requests, _) = pump(&mut client, &mut server);
+    let reply = answering(requests.pop().unwrap());
+    assert!(matches!(server.eof(), Err(Error::Truncated)));
+    server.abandon(reply.reply);
+    assert_eq!(server.close_reason(), Some(CloseReason::Eof));
+}

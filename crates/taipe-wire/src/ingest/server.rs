@@ -388,7 +388,9 @@ impl IngestServer {
         if let Some(receiving) = self.receiving.take() {
             self.pending.retain(|slot| slot.id != receiving.id);
         }
-        self.closing.get_or_insert(closing);
+        if !self.ended {
+            self.closing.get_or_insert(closing);
+        }
         self.flush();
     }
 

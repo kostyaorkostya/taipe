@@ -268,7 +268,9 @@ impl QueryServer {
     /// arrive is dropped unanswered.
     pub fn close(&mut self, reason: Reason) {
         self.awaiting = None;
-        self.closing.get_or_insert(reason);
+        if !self.ended {
+            self.closing.get_or_insert(reason);
+        }
         self.flush();
     }
 
