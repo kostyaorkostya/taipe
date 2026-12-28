@@ -478,3 +478,37 @@ impl Driver {
         (self.clock.now() - start).as_secs_f64()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn of_connect_maps_each_connect_error_variant() {
+        assert_eq!(
+            Outcome::of_connect(&ConnectError::Connect(
+                io::ErrorKind::ConnectionRefused.into()
+            )),
+            Outcome::Failed
+        );
+        assert_eq!(
+            Outcome::of_connect(&ConnectError::Handshake(
+                taipe_wire::noise::HandshakeError::Malformed
+            )),
+            Outcome::Failed
+        );
+        assert_eq!(
+            Outcome::of_connect(&ConnectError::Unanswered),
+            Outcome::Closed
+        );
+        assert_eq!(Outcome::of_connect(&ConnectError::Closed), Outcome::Closed);
+        assert_eq!(
+            Outcome::of_connect(&ConnectError::Truncated),
+            Outcome::Closed
+        );
+        assert_eq!(
+            Outcome::of_connect(&ConnectError::Io(io::ErrorKind::ConnectionReset.into())),
+            Outcome::Closed
+        );
+    }
+}

@@ -1,18 +1,21 @@
 //! A connection against a query listener made of the wire's own server
 //! ends, mostly over in-process streams.
 
+use std::cell::Cell;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use std::sync::mpsc;
+use std::rc::Rc;
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
-use taipe_core::clock::Instant;
-use taipe_core::clock::{Clock as _, SystemClock};
+use taipe_core::clock::{Clock, Instant, SystemClock};
 
 use taipe_client::testing::{self, Request, Server};
-use taipe_client::{ConnectError, Connection, Credential, Error, connect_unix_without_waiting};
+use taipe_client::{
+    ConnectError, Connection, Credential, Error, Stream, connect_unix_without_waiting,
+};
 use taipe_core::log::TopicId;
 use taipe_core::registry::PublicKey;
 use taipe_core::search::{Page, Query};
@@ -308,18 +311,75 @@ fn a_connection_closed_after_partial_reply_bytes_is_truncated() {
 
 #[test]
 fn a_connection_timing_out_after_partial_reply_bytes_is_truncated() {
-    let stalled = |mut stream: UnixStream| {
-        let answered = testing::hello(&mut stream, &key()).unwrap();
-        stream.write_all(&answered.reply[..10]).unwrap();
-        let mut chunk = [0; 64];
-        while stream.read(&mut chunk).is_ok_and(|read| read > 0) {}
+    struct ManualClock(Rc<Cell<Instant>>);
+
+    impl Clock for ManualClock {
+        fn now(&self) -> Instant {
+            self.0.get()
+        }
+
+        fn wall(&self) -> jiff::Timestamp {
+            jiff::Timestamp::from_second(1_700_000_000).unwrap()
+        }
+    }
+
+    struct StallingStream {
+        now: Rc<Cell<Instant>>,
+        deadline: Instant,
+        sent_partial: bool,
+    }
+
+    impl Read for StallingStream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if !self.sent_partial {
+                self.sent_partial = true;
+                let partial = [0x5a; 10];
+                buf[..partial.len()].copy_from_slice(&partial);
+                return Ok(partial.len());
+            }
+            self.now.set(self.deadline);
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+    }
+
+    impl Write for StallingStream {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Stream for StallingStream {
+        fn set_read_timeout(&self, _: Option<Duration>) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn set_write_timeout(&self, _: Option<Duration>) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let now = Rc::new(Cell::new(Instant::from_nanos(1_000)));
+    let deadline = now.get() + Duration::from_secs(10);
+    let stream = StallingStream {
+        now: Rc::clone(&now),
+        deadline,
+        sent_partial: false,
     };
-    let deadline = SystemClock.now() + UNANSWERED;
-    let error = shake(pair(stalled), PublicKey::of(&SERVER).0, deadline)
-        .err()
-        .unwrap();
+    let error = Connection::handshake(
+        stream,
+        &credential(PublicKey::of(&SERVER).0),
+        deadline,
+        Arc::new(taipe_wire::OsRandom),
+        Rc::new(ManualClock(Rc::clone(&now))),
+    )
+    .err()
+    .unwrap();
     assert!(matches!(error, ConnectError::Truncated), "{error}");
-    assert!(SystemClock.now() >= deadline);
+    assert_eq!(now.get(), deadline);
 }
 
 #[test]

@@ -1170,6 +1170,11 @@ fn signed_since_and_until_durations_are_refused_with_exit_2() {
             let ran = run(&mut fake, &["sessions", flag, bad]);
             assert_eq!(ran.code, ExitCode::from(2), "{flag} {bad}: {}", ran.err);
             assert!(ran.out.is_empty(), "{flag} {bad}: {}", ran.out);
+            assert!(
+                ran.err.contains("is neither a while ago"),
+                "{flag} {bad}: {}",
+                ran.err
+            );
         }
     }
 }
