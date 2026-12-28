@@ -52,3 +52,14 @@ bytes it decodes, which it could not over a request its front decoded and
 encoded again ([ADR 0034](0034-a-key-holder-per-group.md)). The channels
 stay postcard, and the invariant above holds for these bytes as for the
 wire.
+
+## Update, 2026-12-28
+
+taipe is now deployed with live wire peers and on-disk databases, so the
+pre-release exception in Invariants above no longer holds. The v1
+protobuf packages (`taipe.ingest.v1`, `taipe.query.v1`, `taipe.admin.v1`
+and `taipe.backup.v1`) no longer change in place: edits must pass
+`buf breaking --against proto/v1.binpb` under `WIRE_JSON` (`buf.yaml`),
+and breaking changes require explicit operator approval and a new major
+version. Channels between the server's processes remain postcard and are
+not part of the v1 wire contract.

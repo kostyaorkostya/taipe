@@ -588,8 +588,12 @@ that does not.
   256 bytes an append is charged for each line are constants of the major
   version.
 - The protobuf packages are `taipe.ingest.v1`, `taipe.query.v1`,
-  `taipe.admin.v1` and `taipe.backup.v1`, linted by `buf lint` (`buf.yaml`). taipe is
-  pre-release: the messages change in place, as `AGENTS.md` says.
+  `taipe.admin.v1` and `taipe.backup.v1`, linted by `buf lint`
+  (`buf.yaml`). They are live v1 contracts: changes must be
+  backward-compatible and pass `buf breaking --against proto/v1.binpb`
+  under `WIRE_JSON` (`buf.yaml`), and breaking changes require explicit
+  operator approval and a new major version
+  ([ADR 0021](../decisions/0021-protobuf-over-noise-without-grpc-or-http.md#update-2026-12-28)).
 
 ## References
 

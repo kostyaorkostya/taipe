@@ -1,11 +1,19 @@
 # Agents
 
-taipe is pre-release: no database, wire peer or API consumer exists outside
-this repository. Make breaking changes directly.
+taipe's wire protocols and on-disk storage formats are live v1 contracts,
+with deployed wire peers and on-disk databases. Do not break them without
+explicit operator approval.
 
-- Edit the SQLite schema in place, keeping its version at 1. No migrations,
-  no compatibility shims, no fallbacks for old data.
-- The same goes for protobuf messages, Rust APIs and the conformance suites.
+- Wire protocols (Noise handshake, framing, MACs, sealed cursors, and the
+  protobuf messages under `proto/`), the data directory layout
+  (`FORMAT = 1`), SQLite schemas (`control.db`, `log.db`, `index.db`), and
+  backup and archive file formats are v1. Breaking changes to any of them
+  are disallowed without explicit operator approval, a version bump, and a
+  migration plan.
+- Backward-compatible protobuf additions are allowed and must pass
+  `buf breaking --against proto/v1.binpb` (`buf.yaml`, `WIRE_JSON`).
+- Internal Rust APIs, the conformance suites, and non-persisted channel
+  and metrics page layouts remain free to change in place.
 - `docs/overview.md` and `docs/spec/` are the contract. When a change alters
   an invariant, a format or a protocol rule they state, update them in the
   same change. A change of tuning or of how the code does something touches
