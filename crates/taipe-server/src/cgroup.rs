@@ -34,6 +34,39 @@ pub enum Controller {
     Pids,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StartupCgroup {
+    path: Option<PathBuf>,
+    memory_max: Option<u64>,
+}
+
+impl StartupCgroup {
+    pub(crate) fn from_path(path: Option<PathBuf>) -> Self {
+        let memory_max = path.as_deref().and_then(Self::read_initial_memory_max);
+        Self { path, memory_max }
+    }
+
+    fn read_initial_memory_max(path: &Path) -> Option<u64> {
+        match Cgroups::read_max(&path.join(Cgroups::MEMORY_MAX)) {
+            ReadMax::Limit(bytes) => Some(bytes),
+            ReadMax::Max | ReadMax::Unavailable => None,
+        }
+    }
+
+    pub fn memory_max(&self) -> Option<u64> {
+        self.memory_max
+    }
+
+    fn current_memory_max(&self) -> Option<u64> {
+        let path = self.path.as_deref()?;
+        match Cgroups::read_max(&path.join(Cgroups::MEMORY_MAX)) {
+            ReadMax::Limit(bytes) => Some(bytes),
+            ReadMax::Max => None,
+            ReadMax::Unavailable => self.memory_max,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Cgroups {
     server: PathBuf,
@@ -76,18 +109,35 @@ impl Cgroups {
     const MIN_CPU_QUOTA: u64 = 1_000;
 
     /// Takes over the cgroup the starter runs in, as `mode` says, and
-    /// reports what it lacks.
+    /// reports what it lacks. Always captures the cgroup the starter started
+    /// in best-effort before moving into `supervisor`.
     ///
     /// # Errors
     ///
     /// Returns, under [`CgroupMode::Require`], why the cgroup cannot be
     /// taken over or which controller it lacks.
-    pub fn set_up(mode: CgroupMode) -> Result<Option<Self>, CgroupError> {
+    pub fn set_up(mode: CgroupMode) -> Result<(Option<Self>, StartupCgroup), CgroupError> {
+        Self::set_up_with(mode, Self::own())
+    }
+
+    pub(crate) fn set_up_with(
+        mode: CgroupMode,
+        own: Result<PathBuf, CgroupError>,
+    ) -> Result<(Option<Self>, StartupCgroup), CgroupError> {
+        let startup = StartupCgroup::from_path(own.as_ref().ok().cloned());
         if mode == CgroupMode::Off {
-            return Ok(None);
+            return Ok((None, startup));
         }
-        let taken = Self::own().and_then(|root| Self::take_over(&root));
-        Self::judge(taken, mode == CgroupMode::Require)
+        let taken = own.and_then(|root| Self::take_over(&root));
+        let cgroups = Self::judge(taken, mode == CgroupMode::Require)?;
+        let startup = match &cgroups {
+            Some(cgroups) => StartupCgroup {
+                path: Some(cgroups.root().to_owned()),
+                memory_max: cgroups.supervised_memory,
+            },
+            None => startup,
+        };
+        Ok((cgroups, startup))
     }
 
     fn own() -> Result<PathBuf, CgroupError> {
@@ -120,9 +170,7 @@ impl Cgroups {
             .collect();
         Self::make(&supervisor)?;
         Self::write(&supervisor.join(Self::PROCS), Self::SELF)?;
-        let supervised_memory = fs::read_to_string(root.join(Self::MEMORY_MAX))
-            .ok()
-            .and_then(|max| max.trim().parse().ok());
+        let supervised_memory = StartupCgroup::read_initial_memory_max(root);
         let cgroups = Self {
             server: root.join(Self::SERVER),
             controllers,
@@ -415,12 +463,20 @@ impl CounterBaseline {
 /// Tracks per-cgroup baselines of cumulative kernel counters across samples.
 #[derive(Debug, Default)]
 pub struct CgroupSampler {
+    startup: StartupCgroup,
     server: CounterBaseline,
     processes: [CounterBaseline; Process::VARIANTS.len()],
 }
 
 impl CgroupSampler {
     pub const INTERVAL: Duration = Duration::from_secs(5);
+
+    pub fn new(startup: StartupCgroup) -> Self {
+        Self {
+            startup,
+            ..Self::default()
+        }
+    }
 
     /// Samples `server` and every process cgroup, updating counter baselines
     /// and returning each cgroup's gauges and counter increments.
@@ -434,7 +490,7 @@ impl CgroupSampler {
         CgroupDelta,
         [(Process, CgroupDelta); Process::VARIANTS.len()],
     ) {
-        let server_max = Self::server_memory_max(cgroups, resources);
+        let server_max = self.server_memory_max(cgroups, resources);
         let server = match cgroups {
             Some(cgroups) => {
                 Self::sample_dir(cgroups, &cgroups.server, server_max, &mut self.server)
@@ -464,22 +520,25 @@ impl CgroupSampler {
         (server, processes)
     }
 
-    fn server_memory_max(cgroups: Option<&Cgroups>, resources: &Resources) -> u64 {
+    fn server_memory_max(&self, cgroups: Option<&Cgroups>, resources: &Resources) -> u64 {
         let configured = resources.memory.map(NonZeroU64::get);
-        let Some(cgroups) = cgroups.filter(|cgroups| cgroups.has(Controller::Memory)) else {
-            return configured.unwrap_or(0);
+        let server = match cgroups.filter(|cgroups| cgroups.has(Controller::Memory)) {
+            Some(cgroups) => match Cgroups::read_max(&cgroups.server.join(Cgroups::MEMORY_MAX)) {
+                ReadMax::Limit(bytes) => Some(bytes),
+                ReadMax::Max => None,
+                ReadMax::Unavailable => configured,
+            },
+            None => configured,
         };
-        let server = match Cgroups::read_max(&cgroups.server.join(Cgroups::MEMORY_MAX)) {
-            ReadMax::Limit(bytes) => Some(bytes),
-            ReadMax::Max => None,
-            ReadMax::Unavailable => configured,
+        let startup = match cgroups {
+            Some(cgroups) => match Cgroups::read_max(&cgroups.root().join(Cgroups::MEMORY_MAX)) {
+                ReadMax::Limit(bytes) => Some(bytes),
+                ReadMax::Max => None,
+                ReadMax::Unavailable => cgroups.supervised_memory,
+            },
+            None => self.startup.current_memory_max(),
         };
-        let delegated = match Cgroups::read_max(&cgroups.root().join(Cgroups::MEMORY_MAX)) {
-            ReadMax::Limit(bytes) => Some(bytes),
-            ReadMax::Max => None,
-            ReadMax::Unavailable => cgroups.supervised_memory,
-        };
-        match (server, delegated) {
+        match (server, startup) {
             (Some(a), Some(b)) => a.min(b),
             (Some(a), None) | (None, Some(a)) => a,
             (None, None) => 0,
@@ -1001,7 +1060,8 @@ mod tests {
 
     #[test]
     fn a_starter_without_cgroups_does_not_look_for_them() {
-        assert!(Cgroups::set_up(CgroupMode::Off).unwrap().is_none());
+        let (cgroups, _) = Cgroups::set_up(CgroupMode::Off).unwrap();
+        assert!(cgroups.is_none());
     }
 
     #[test]
@@ -1366,7 +1426,7 @@ mod tests {
         let mut sampler = CgroupSampler::default();
         let (server, processes) =
             sampler.sample(Some(&cgroups), &unset.resources, &unset_limits, Some(cap));
-        assert_eq!(server.memory_max, 0);
+        assert_eq!(server.memory_max, 2 * GIB);
         assert_eq!(
             process_delta(&processes, Process::Indexer),
             CgroupDelta {
@@ -1466,5 +1526,162 @@ mod tests {
         let (server, processes) = sampler.sample(Some(&cgroups), &config.resources, &limits, None);
         assert_eq!(server.memory_max, 2 * GIB);
         assert_eq!(process_delta(&processes, Process::Indexer).memory_max, GIB);
+    }
+
+    #[test]
+    fn set_up_captures_startup_cgroup_memory_max_without_delegation() {
+        let off_root = tempfile::tempdir().unwrap();
+        fs::write(off_root.path().join("memory.max"), format!("{}\n", 2 * GIB)).unwrap();
+        let (cgroups, startup) =
+            Cgroups::set_up_with(CgroupMode::Off, Ok(off_root.path().to_owned())).unwrap();
+        assert!(cgroups.is_none());
+        assert_eq!(startup.memory_max(), Some(2 * GIB));
+        assert!(!off_root.path().join("supervisor").exists());
+        assert!(!off_root.path().join("server").exists());
+
+        let undelegated = tempfile::tempdir().unwrap();
+        fs::write(
+            undelegated.path().join("memory.max"),
+            format!("{}\n", 3 * GIB),
+        )
+        .unwrap();
+        let (cgroups, startup) =
+            Cgroups::set_up_with(CgroupMode::Auto, Ok(undelegated.path().to_owned())).unwrap();
+        assert!(cgroups.is_none());
+        assert_eq!(startup.memory_max(), Some(3 * GIB));
+
+        let shared = delegated("cpu memory\n");
+        fs::write(shared.path().join("cgroup.procs"), "4242\n").unwrap();
+        fs::write(shared.path().join("memory.max"), format!("{}\n", 4 * GIB)).unwrap();
+        let (cgroups, startup) =
+            Cgroups::set_up_with(CgroupMode::Auto, Ok(shared.path().to_owned())).unwrap();
+        assert!(cgroups.is_none());
+        assert_eq!(startup.memory_max(), Some(4 * GIB));
+
+        let partial = delegated("cpu memory\n");
+        fs::write(partial.path().join("memory.max"), format!("{}\n", 5 * GIB)).unwrap();
+        fs::write(partial.path().join("server"), "blocks mkdir\n").unwrap();
+        let (cgroups, startup) =
+            Cgroups::set_up_with(CgroupMode::Auto, Ok(partial.path().to_owned())).unwrap();
+        assert!(cgroups.is_none());
+        assert!(partial.path().join("supervisor/cgroup.procs").exists());
+        assert_eq!(startup.path.as_deref(), Some(partial.path()));
+        assert_eq!(startup.memory_max(), Some(5 * GIB));
+
+        for mode in [CgroupMode::Off, CgroupMode::Auto] {
+            let (cgroups, startup) = Cgroups::set_up_with(mode, Err(CgroupError::Unknown)).unwrap();
+            assert!(cgroups.is_none());
+            assert_eq!(startup, StartupCgroup::default());
+        }
+
+        let missing = tempfile::tempdir().unwrap();
+        let (cgroups, startup) =
+            Cgroups::set_up_with(CgroupMode::Off, Ok(missing.path().to_owned())).unwrap();
+        assert!(cgroups.is_none());
+        assert_eq!(startup.memory_max(), None);
+
+        fs::write(missing.path().join("memory.max"), "max\n").unwrap();
+        let (_, startup) =
+            Cgroups::set_up_with(CgroupMode::Off, Ok(missing.path().to_owned())).unwrap();
+        assert_eq!(startup.memory_max(), None);
+
+        fs::write(missing.path().join("memory.max"), "not-a-number\n").unwrap();
+        let (_, startup) =
+            Cgroups::set_up_with(CgroupMode::Off, Ok(missing.path().to_owned())).unwrap();
+        assert_eq!(startup.memory_max(), None);
+
+        let err = Cgroups::set_up_with(CgroupMode::Require, Err(CgroupError::Unknown)).unwrap_err();
+        assert!(matches!(err, CgroupError::Unknown), "{err}");
+    }
+
+    #[test]
+    fn sampler_tracks_live_startup_memory_max_without_delegated_cgroups() {
+        let configured = config();
+        let unset = ServerConfig::for_test("");
+        let limits = Limits::new(&configured, None, 16 * GIB).unwrap();
+
+        let root = tempfile::tempdir().unwrap();
+        FakeStats {
+            mem_current: 500_000,
+            mem_peak: Some(900_000),
+            mem_max: &(2 * GIB).to_string(),
+            oom_kill: 4,
+            cpu_usage: 12_000,
+            nr_throttled: 3,
+            throttled_usec: 1_500,
+            mem_psi: Some((100, Some(50))),
+            io_psi: Some((200, Some(75))),
+        }
+        .write(root.path());
+
+        let (_, startup) =
+            Cgroups::set_up_with(CgroupMode::Off, Ok(root.path().to_owned())).unwrap();
+        let mut sampler = CgroupSampler::new(startup);
+
+        let (server, processes) = sampler.sample(None, &configured.resources, &limits, None);
+        assert_eq!(
+            server,
+            CgroupDelta {
+                memory_max: 2 * GIB,
+                ..CgroupDelta::default()
+            }
+        );
+        for (_, delta) in processes {
+            assert_eq!(delta.memory_current, 0);
+            assert_eq!(delta.memory_peak, 0);
+            assert_eq!(delta.oom_kills, 0);
+            assert_eq!(delta.cpu_usage_usec, 0);
+            assert_eq!(delta.cpu_throttled_periods, 0);
+            assert_eq!(delta.cpu_throttled_usec, 0);
+            assert_eq!(delta.memory_pressure_some_usec, 0);
+            assert_eq!(delta.memory_pressure_full_usec, 0);
+            assert_eq!(delta.io_pressure_some_usec, 0);
+            assert_eq!(delta.io_pressure_full_usec, 0);
+        }
+
+        fs::write(root.path().join("memory.max"), format!("{}\n", 3 * GIB)).unwrap();
+        let (server, _) = sampler.sample(None, &configured.resources, &limits, None);
+        assert_eq!(server.memory_max, 3 * GIB);
+
+        fs::write(root.path().join("memory.max"), format!("{}\n", 6 * GIB)).unwrap();
+        let (server, _) = sampler.sample(None, &configured.resources, &limits, None);
+        assert_eq!(server.memory_max, 4 * GIB);
+        let (server, _) = sampler.sample(None, &unset.resources, &limits, None);
+        assert_eq!(server.memory_max, 6 * GIB);
+
+        fs::write(root.path().join("memory.max"), "max\n").unwrap();
+        let (server, _) = sampler.sample(None, &configured.resources, &limits, None);
+        assert_eq!(server.memory_max, 4 * GIB);
+        let (server, _) = sampler.sample(None, &unset.resources, &limits, None);
+        assert_eq!(server.memory_max, 0);
+
+        fs::remove_file(root.path().join("memory.max")).unwrap();
+        let (server, _) = sampler.sample(None, &configured.resources, &limits, None);
+        assert_eq!(server.memory_max, 2 * GIB);
+        let (server, _) = sampler.sample(None, &unset.resources, &limits, None);
+        assert_eq!(server.memory_max, 2 * GIB);
+
+        let mut no_path = CgroupSampler::new(StartupCgroup::default());
+        let (server, _) = no_path.sample(None, &configured.resources, &limits, None);
+        assert_eq!(server.memory_max, 4 * GIB);
+        let (server, _) = no_path.sample(None, &unset.resources, &limits, None);
+        assert_eq!(server.memory_max, 0);
+
+        let pids_only = delegated("pids\n");
+        fs::write(
+            pids_only.path().join("memory.max"),
+            format!("{}\n", 2 * GIB),
+        )
+        .unwrap();
+        let cgroups = Cgroups::take_over(pids_only.path()).unwrap();
+        let mut sampler = CgroupSampler::default();
+        let (server, _) = sampler.sample(Some(&cgroups), &unset.resources, &limits, None);
+        assert_eq!(server.memory_max, 2 * GIB);
+        fs::write(pids_only.path().join("memory.max"), "max\n").unwrap();
+        let (server, _) = sampler.sample(Some(&cgroups), &unset.resources, &limits, None);
+        assert_eq!(server.memory_max, 0);
+        fs::remove_file(pids_only.path().join("memory.max")).unwrap();
+        let (server, _) = sampler.sample(Some(&cgroups), &unset.resources, &limits, None);
+        assert_eq!(server.memory_max, 2 * GIB);
     }
 }

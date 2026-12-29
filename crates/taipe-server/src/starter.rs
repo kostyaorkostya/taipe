@@ -47,7 +47,7 @@ use taipe_wire::{Backoff, Random};
 use tracing::{debug, error, info, warn};
 use zeroize::Zeroizing;
 
-use crate::cgroup::{CgroupError, CgroupSampler, Cgroups, Controller};
+use crate::cgroup::{CgroupError, CgroupSampler, Cgroups, Controller, StartupCgroup};
 use crate::chaos::{Chaos, ChaosMode, Fault, Injection};
 use crate::child::{BUILD_VAR, INCARNATION_VAR, RESTORE_VAR, SERVER_KEY_VAR, STARTER_VAR, fds};
 use crate::control::Control;
@@ -414,7 +414,7 @@ impl Starter {
         config.validate_socket_paths()?;
         let rules = Self::seal_rules(&config, path)?;
         let sha256 = Self::report_build(executable, &config.starter.build_label)?;
-        let (cgroups, limits, data_cap) = Self::set_up_limits(&config)?;
+        let (cgroups, startup, limits, data_cap) = Self::set_up_limits(&config)?;
         let pressure = Self::watch_pressure(cgroups.as_ref());
         let credentials = env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
         let (key, publics) = Self::open_keys(path, &config, credentials.as_deref())?;
@@ -476,6 +476,7 @@ impl Starter {
             topic_manifest_data.as_ref(),
             signals,
             cgroups,
+            startup,
             pressure,
             limits,
             data_cap,
@@ -541,6 +542,7 @@ impl Starter {
         topic_manifest: Option<&TopicManifest>,
         signals: SignalFd,
         cgroups: Option<Cgroups>,
+        startup: StartupCgroup,
         pressure: Option<Pressure>,
         limits: Limits,
         data_cap: Option<u64>,
@@ -572,7 +574,7 @@ impl Starter {
             readiness,
             pages,
             cgroups,
-            cgroup_sampler: CgroupSampler::default(),
+            cgroup_sampler: CgroupSampler::new(startup),
             next_cgroup_sample,
             next_storage_sample,
             pressure,
@@ -796,13 +798,18 @@ impl Starter {
 
     fn set_up_limits(
         config: &ServerConfig,
-    ) -> Result<(Option<Cgroups>, Limits, Option<u64>), StartError> {
-        let cgroups = Cgroups::set_up(config.starter.cgroups)?;
-        let host = Self::host_memory();
-        let supervised = cgroups
-            .as_ref()
-            .and_then(|cgroups| cgroups.supervised_memory);
-        let limits = Limits::new(config, supervised, host)?;
+    ) -> Result<(Option<Cgroups>, StartupCgroup, Limits, Option<u64>), StartError> {
+        let (cgroups, startup) = Cgroups::set_up(config.starter.cgroups)?;
+        Self::finish_limits(config, cgroups, startup, Self::host_memory())
+    }
+
+    fn finish_limits(
+        config: &ServerConfig,
+        cgroups: Option<Cgroups>,
+        startup: StartupCgroup,
+        host: u64,
+    ) -> Result<(Option<Cgroups>, StartupCgroup, Limits, Option<u64>), StartError> {
+        let limits = Limits::new(config, startup.memory_max(), host)?;
         let floors = config.memory_floors();
         if floors > host {
             warn!(
@@ -818,7 +825,7 @@ impl Starter {
             .is_some_and(|cgroups| cgroups.has(Controller::Memory));
         let data_cap = private.then(|| getrlimit(Resource::Data).maximum.unwrap_or(u64::MAX));
         Self::report_limits(cgroups.as_ref(), &limits);
-        Ok((cgroups, limits, data_cap))
+        Ok((cgroups, startup, limits, data_cap))
     }
 
     fn report_limits(cgroups: Option<&Cgroups>, limits: &Limits) {
@@ -2736,7 +2743,8 @@ mod tests {
 
     fn fake_starter(
         dir: &Path,
-        cgroups: Cgroups,
+        cgroups: Option<Cgroups>,
+        startup: StartupCgroup,
         config: ServerConfig,
         limits: Limits,
         now: std::sync::Arc<std::sync::Mutex<Instant>>,
@@ -2769,7 +2777,8 @@ mod tests {
             shared,
             topic_manifest,
             signals,
-            Some(cgroups),
+            cgroups,
+            startup,
             None,
             limits,
             None,
@@ -2802,7 +2811,15 @@ mod tests {
         write_fake_leaf_stats(&indexer_dir, 10_000, 2, 5_000, (100, 20), (300, 40));
 
         let now = Arc::new(Mutex::new(SystemClock.now()));
-        let mut starter = fake_starter(dir.path(), cgroups, config, limits, Arc::clone(&now), None);
+        let mut starter = fake_starter(
+            dir.path(),
+            Some(cgroups),
+            StartupCgroup::default(),
+            config,
+            limits,
+            Arc::clone(&now),
+            None,
+        );
         let indexer = Cgroup::Process(taipe_metrics::table::Process::Indexer);
         let page = || starter.pages.starter();
         assert_eq!(page().gauge(CGROUP_MEMORY_CURRENT.at(indexer)), 10_000);
@@ -2911,7 +2928,8 @@ mod tests {
         let now = Arc::new(Mutex::new(SystemClock.now()));
         let mut starter = fake_starter(
             &data,
-            cgroups,
+            Some(cgroups),
+            StartupCgroup::default(),
             config,
             limits,
             Arc::clone(&now),
@@ -3156,6 +3174,106 @@ mod tests {
             }),
             "{:?}",
             torn_events.said()
+        );
+    }
+
+    #[test]
+    fn finish_limits_uses_startup_memory_max_without_delegated_cgroups() {
+        use crate::CgroupMode;
+
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+
+        let config = ServerConfig::for_test("[starter]\ncgroups = \"off\"\n");
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("memory.max"), format!("{}\n", 4 * GIB)).unwrap();
+        let (cgroups, startup) =
+            Cgroups::set_up_with(config.starter.cgroups, Ok(root.path().to_owned())).unwrap();
+        assert!(cgroups.is_none());
+        let (cgroups, startup, limits, data_cap) =
+            Starter::finish_limits(&config, cgroups, startup, 16 * GIB).unwrap();
+        assert!(cgroups.is_none());
+        assert_eq!(startup.memory_max(), Some(4 * GIB));
+        assert!(data_cap.is_some());
+        assert_eq!(limits.of(Process::Indexer).memory, 4 * GIB * 2 / 5);
+
+        fs::write(root.path().join("memory.max"), format!("{}\n", 100 * MIB)).unwrap();
+        let (cgroups, startup) =
+            Cgroups::set_up_with(CgroupMode::Auto, Ok(root.path().to_owned())).unwrap();
+        assert!(cgroups.is_none());
+        let error = Starter::finish_limits(&config, cgroups, startup, 16 * GIB).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                StartError::Resources(ResourcesError::FloorsPastLimit { limit, .. })
+                if limit == 100 * MIB
+            ),
+            "{error}"
+        );
+
+        let (cgroups, startup) =
+            Cgroups::set_up_with(CgroupMode::Off, Err(CgroupError::Unknown)).unwrap();
+        let (_, _, limits, _) =
+            Starter::finish_limits(&config, cgroups, startup, 16 * GIB).unwrap();
+        assert_eq!(limits.of(Process::Indexer).memory, 16 * GIB * 2 / 5);
+    }
+
+    #[test]
+    fn starter_wait_samples_startup_memory_max_without_delegated_cgroups() {
+        use std::sync::{Arc, Mutex};
+        use taipe_metrics::MetricsRead as _;
+        use taipe_metrics::table::{
+            CGROUP_CPU_USAGE, CGROUP_IO_PRESSURE, CGROUP_MEMORY_CURRENT, CGROUP_MEMORY_MAX,
+            CGROUP_MEMORY_PEAK, CGROUP_MEMORY_PRESSURE, CGROUP_OOM_KILLS, Cgroup, PressureKind,
+        };
+
+        const GIB: u64 = 1 << 30;
+        let dir = tempfile::TempDir::new().unwrap();
+        let cg_root = tempfile::TempDir::new().unwrap();
+        fs::write(cg_root.path().join("memory.max"), format!("{}\n", 3 * GIB)).unwrap();
+        let config = ServerConfig::for_test(&format!(
+            "[starter]\ncgroups = \"off\"\n[resources]\nmemory = {}\n",
+            4 * GIB
+        ));
+        let (cgroups, startup) =
+            Cgroups::set_up_with(config.starter.cgroups, Ok(cg_root.path().to_owned())).unwrap();
+        assert!(cgroups.is_none());
+        let limits = Limits::new(&config, startup.memory_max(), 16 * GIB).unwrap();
+
+        let now = Arc::new(Mutex::new(SystemClock.now()));
+        let mut starter = fake_starter(
+            dir.path(),
+            None,
+            startup,
+            config,
+            limits,
+            Arc::clone(&now),
+            None,
+        );
+        assert_eq!(
+            starter
+                .pages
+                .starter()
+                .gauge(CGROUP_MEMORY_MAX.at(Cgroup::Server)),
+            3 * GIB
+        );
+
+        fs::write(cg_root.path().join("memory.max"), format!("{}\n", 2 * GIB)).unwrap();
+        *now.lock().unwrap() += CgroupSampler::INTERVAL;
+        starter.wait().unwrap();
+        let page = starter.pages.starter();
+        assert_eq!(page.gauge(CGROUP_MEMORY_MAX.at(Cgroup::Server)), 2 * GIB);
+        assert_eq!(page.gauge(CGROUP_MEMORY_CURRENT.at(Cgroup::Server)), 0);
+        assert_eq!(page.gauge(CGROUP_MEMORY_PEAK.at(Cgroup::Server)), 0);
+        assert_eq!(page.counter(CGROUP_OOM_KILLS.at(Cgroup::Server)), 0);
+        assert_eq!(page.counter(CGROUP_CPU_USAGE.at(Cgroup::Server)), 0);
+        assert_eq!(
+            page.counter(CGROUP_MEMORY_PRESSURE.at((Cgroup::Server, PressureKind::Some))),
+            0
+        );
+        assert_eq!(
+            page.counter(CGROUP_IO_PRESSURE.at((Cgroup::Server, PressureKind::Full))),
+            0
         );
     }
 }

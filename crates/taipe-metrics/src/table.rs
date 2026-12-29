@@ -83,7 +83,7 @@ table! {
     pub CGROUP_MEMORY_PEAK: gauge<Cgroup> "taipe_starter_cgroup_memory_peak_bytes" ["starter"]
         "Peak memory usage of the cgroup, in bytes (`memory.peak`, Linux 5.19+), as of the starter's last sample; 0 without cgroups, the memory controller or `memory.peak`.";
     pub CGROUP_MEMORY_MAX: gauge<Cgroup> "taipe_starter_cgroup_memory_max_bytes" ["starter"]
-        "Memory limit of the cgroup, in bytes (`memory.max`, or the starter's limit capped by its hard `RLIMIT_DATA` where the memory controller is absent; for `server`, the tighter of `server/memory.max` and the delegated cgroup's `memory.max` with the memory controller, or `resources.memory` without), as of the starter's last sample; 0 if unlimited or 0.";
+        "Memory limit of the cgroup, in bytes: `memory.max`, or the finite `RLIMIT_DATA` limit the starter applies without cgroups or the memory controller; for `server`, the tighter of `server/memory.max` (or `resources.memory` without cgroups or the memory controller) and the `memory.max` of the cgroup the starter started in, as of the starter's last sample; 0 if unlimited or 0.";
     pub CGROUP_OOM_KILLS: counter<Cgroup> "taipe_starter_cgroup_oom_kills_total" ["starter"]
         "Out-of-memory kills in the cgroup (`memory.events` `oom_kill`) since the incarnation started, as of the starter's last sample; 0 without cgroups or the memory controller.";
     pub CGROUP_CPU_USAGE: counter<Cgroup>(CounterUnit::Micros)
