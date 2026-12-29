@@ -150,17 +150,16 @@ of a run is the starter's own build, with a fresh address space
 - A process joins its cgroup before it runs the binary, so everything it
   charges from exec on is its own
   ([ADR 0027](../decisions/0027-delegated-cgroup-and-the-kill-order.md)).
-- At start, when delegated cgroups are in use or best-effort when they
-  are not (under `starter.cgroups = "off"`, an undelegated cgroup, or a
-  shared cgroup, without failing if the cgroup path or file cannot be
-  read), the starter reads its own cgroup's `memory.max` from the unified
-  `0::` entry of `/proc/self/cgroup`. When numeric, that limit feeds the
-  starter's memory limit calculation alongside `resources.memory` and
-  host memory, sizing `resources.<process>.memory_share` and refusing
-  startup if the processes' floors exceed it. Without cgroups or the
-  memory controller, the starter caps each process's `RLIMIT_DATA` at its
-  chosen limit, capped by the starter's hard `RLIMIT_DATA` and strictly
-  below `RLIM_INFINITY`.
+- At start, before moving into `supervisor` if it takes over a delegated
+  cgroup, the starter reads the `memory.max` of the cgroup it started in
+  from the unified `0::` entry of `/proc/self/cgroup` (best-effort
+  without failing if the path or file cannot be read when delegated
+  cgroups are not required). When numeric, that limit joins
+  `resources.memory` and host memory in computing the server's memory
+  limits ([operations.md](../operations.md#memory)). Without cgroups or
+  the memory controller, the starter caps each process's `RLIMIT_DATA` at
+  its chosen limit, or at the starter's hard `RLIMIT_DATA` if lower,
+  strictly below `RLIM_INFINITY`.
 - A process asks to be signalled when its parent dies and checks that its
   parent is the starter, so a dead starter takes its processes down.
 - Before it reads the configuration or a key, the starter sets its
@@ -1275,11 +1274,11 @@ incarnation runs it (including in restore mode), labelled with `cgroup`
 `crates/taipe-metrics/src/table.rs`, alongside `process="starter"`):
 
 - memory: current usage (`memory.current`), peak usage (`memory.peak`,
-  Linux 5.19+), and the memory limit (`memory.max`, or the finite
-  `RLIMIT_DATA` limit the starter applies where the memory controller is
-  absent; for `server`, the tighter of `server/memory.max` or
-  `resources.memory` and the starter's own cgroup's `memory.max`; 0 if
-  unlimited or 0);
+  Linux 5.19+), and the memory limit: `memory.max`, or the finite
+  `RLIMIT_DATA` limit the starter applies without cgroups or the memory
+  controller; for `server`, the tighter of `server/memory.max` (or
+  `resources.memory` without cgroups or the memory controller) and the
+  `memory.max` of the cgroup the starter started in; 0 if unlimited or 0;
 - out-of-memory kills (`memory.events` `oom_kill`);
 - CPU: usage time (`cpu.stat` `usage_usec`), throttled periods
   (`nr_throttled`), and throttled time (`throttled_usec`);
@@ -1294,15 +1293,15 @@ For `taipe_starter_cgroup_memory_max_bytes`:
   starter's chosen limit if the file cannot be read; `server` records
   the tighter of `server/memory.max` (falling back to `resources.memory`
   only if the file cannot be read, or unset if it reads `max`) and the
-  starter's own cgroup's `memory.max` (re-read on each sample, falling
-  back to its startup value only if the file cannot be read, or unset if
-  it reads `max`), or 0 if neither is set.
+  delegated cgroup's `memory.max` (re-read on each sample, falling back
+  to its startup value only if the file cannot be read, or unset if it
+  reads `max`), or 0 if neither is set.
 - Without cgroups or the memory controller, a process's cgroup records
   the finite `RLIMIT_DATA` limit the starter applies (the starter's
-  chosen limit capped by the starter's hard `RLIMIT_DATA` and strictly
+  chosen limit, or the starter's hard `RLIMIT_DATA` if lower, strictly
   below `RLIM_INFINITY`), and `server` records the tighter of
-  `resources.memory` and the starter's own cgroup's `memory.max`
-  (re-read on each sample when the starter's own cgroup path was known
+  `resources.memory` and the `memory.max` of the cgroup the starter
+  started in (re-read on each sample when that cgroup's path was known
   at start, falling back to its startup value only if the file cannot be
   read, or unset if it reads `max` or no cgroup path was known), or 0 if
   neither is set.
