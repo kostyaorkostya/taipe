@@ -835,9 +835,12 @@ The starter runs the server in restore mode when told to
 - The starter does not read the control database at start in restore
   mode. When `starter.metrics_max_topics` is above 0, it makes a
   zero-topic manifest and one-slot (`other`) per-topic metrics pages for
-  each running process that owns per-topic metrics, so restored topics
-  accumulate under `topic="other"`. When `starter.metrics_max_topics` is
-  0, it makes no topic manifest and no per-topic metrics pages.
+  each running process that owns per-topic metrics; restored topics'
+  storage bytes accumulate under `topic="other"`, while the ingest
+  worker's restore stores record no per-topic ingest metrics
+  ([operations.md](../operations.md#per-topic-metrics)). When
+  `starter.metrics_max_topics` is 0, it makes no topic manifest and no
+  per-topic metrics pages.
 
 ## The indexer
 
