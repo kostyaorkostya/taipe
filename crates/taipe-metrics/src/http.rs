@@ -1586,4 +1586,162 @@ mod tests {
             b""
         );
     }
+
+    #[test]
+    fn scrape_server_default_ignores_pushes_after_decision() {
+        let build = BuildInfo {
+            sha256: [0; 32],
+            version: "v1",
+            label: "",
+        };
+        let pages = MetricsPages {
+            build: &build,
+            table: &crate::table::TABLE,
+            pages: &[],
+            topics: None,
+        };
+        let mut server = ScrapeServer::default();
+        assert!(server.wants_input());
+        assert!(!server.is_finished());
+        server.push(b"GET /other ");
+        assert!(server.wants_input());
+        server.push(b"HTTP/1.1\r\n\r\n");
+        assert!(!server.wants_input());
+        server.push(b"extra");
+        let wire = drain_server(&mut server, &pages, usize::MAX);
+        assert_eq!(Some(wire.as_slice()), Asked::NotFound.fixed_response());
+        assert!(server.is_finished());
+        server.push(b"more");
+        assert_eq!(server.poll_output(&pages), []);
+        assert!(server.is_finished());
+    }
+
+    #[test]
+    fn decoder_rejects_split_push_head_exceeding_max_head() {
+        let mut head = b"HTTP/1.1 200 OK\r\nX: ".to_vec();
+        head.resize(4096 + 4500 - 4, b'a');
+        head.extend_from_slice(b"\r\n\r\n");
+        assert_eq!(head.len(), 4096 + 4500);
+
+        let mut decoder = ResponseDecoder::new(64 << 10);
+        assert_eq!(decoder.push(&head[..4096]), Ok(()));
+        assert_eq!(decoder.status(), None);
+        assert_eq!(
+            decoder.push(&head[4096..]),
+            Err(ResponseError::HeadTooLarge)
+        );
+    }
+
+    #[test]
+    fn response_error_display_formats_every_variant_distinctly() {
+        let cases = [
+            (
+                ResponseError::TooLarge { max_bytes: 512 },
+                "the answer is longer than 512 bytes".to_owned(),
+            ),
+            (
+                ResponseError::HeadTooLarge,
+                "the answer's head is too large".to_owned(),
+            ),
+            (
+                ResponseError::TruncatedHead,
+                "the answer's head is cut short".to_owned(),
+            ),
+            (
+                ResponseError::MalformedHead(httparse::Error::Status),
+                format!("the answer's head: {}", httparse::Error::Status),
+            ),
+            (
+                ResponseError::ConflictingFraming,
+                "the answer gives both Transfer-Encoding and Content-Length".to_owned(),
+            ),
+            (
+                ResponseError::ConflictingContentLength,
+                "the answer gives conflicting Content-Length headers".to_owned(),
+            ),
+            (
+                ResponseError::InvalidContentLength,
+                "the answer gives an invalid Content-Length".to_owned(),
+            ),
+            (
+                ResponseError::UnsupportedTransferEncoding,
+                "the answer gives an unsupported Transfer-Encoding".to_owned(),
+            ),
+            (
+                ResponseError::LineTooLong,
+                "a chunk header or trailer line is too long".to_owned(),
+            ),
+            (
+                ResponseError::InvalidChunkSize,
+                "the answer has an invalid chunk size".to_owned(),
+            ),
+            (
+                ResponseError::MalformedChunk,
+                "the answer has a malformed chunk".to_owned(),
+            ),
+            (
+                ResponseError::TooManyTrailers,
+                "the answer has too many trailers".to_owned(),
+            ),
+            (
+                ResponseError::MalformedTrailer,
+                "the answer has a malformed trailer".to_owned(),
+            ),
+            (
+                ResponseError::TruncatedBody,
+                "the answer's body is cut short".to_owned(),
+            ),
+            (
+                ResponseError::TrailingBytes,
+                "the answer has trailing bytes past its end".to_owned(),
+            ),
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for (error, expected) in cases {
+            let formatted = error.to_string();
+            assert_ne!(formatted, "");
+            assert_eq!(formatted, expected);
+            assert!(seen.insert(formatted), "duplicate display for {error:?}");
+        }
+    }
+
+    #[test]
+    fn decoder_handles_empty_push_trailing_ows_and_invalid_content_length() {
+        let mut decoder = ResponseDecoder::new(1024);
+        assert_eq!(decoder.push(&[]), Ok(()));
+        assert_eq!(decoder.status(), None);
+        assert!(!decoder.is_complete());
+
+        assert_eq!(
+            ResponseDecoder::decode_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked  \t \r\n\r\n0\r\n\r\n",
+                1024,
+            ),
+            Ok(DecodedResponse {
+                status: 200,
+                body: Vec::new(),
+            })
+        );
+        assert_eq!(
+            ResponseDecoder::decode_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 4 \t , 4  \t\r\n\r\nabcd",
+                1024,
+            ),
+            Ok(DecodedResponse {
+                status: 200,
+                body: b"abcd".to_vec(),
+            })
+        );
+        assert_eq!(
+            ResponseDecoder::decode_all(b"HTTP/1.1 200 OK\r\nContent-Length: \xff\r\n\r\n", 1024),
+            Err(ResponseError::InvalidContentLength)
+        );
+        assert_eq!(
+            ResponseDecoder::decode_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 99999999999999999999\r\n\r\n",
+                1024,
+            ),
+            Err(ResponseError::InvalidContentLength)
+        );
+    }
 }

@@ -2224,4 +2224,50 @@ mod tests {
         assert_eq!(page.gauge(TopicSlot::Other, STORAGE_TOPIC_LOG_BYTES), 1200);
         assert_eq!(ro.gauge(TopicSlot::Other, STORAGE_TOPIC_LOG_BYTES), 1200);
     }
+
+    #[test]
+    fn topic_info_emitter_resumes_across_tiny_buffers() {
+        let empty = TopicManifest::empty();
+        let mut expected_empty = Vec::new();
+        empty.render_info(&mut expected_empty);
+        let mut emitter = TopicInfoEmitter::default();
+        let mut streamed_empty = Vec::new();
+        let mut tiny = [0u8; 4];
+        loop {
+            let mut writer = SliceWriter::new(&mut tiny);
+            let done = emitter.fill(&empty, &mut writer);
+            let n = writer.pos();
+            assert!(n > 0 || done, "stalled on empty manifest");
+            streamed_empty.extend_from_slice(&tiny[..n]);
+            if done {
+                break;
+            }
+        }
+        assert_eq!(streamed_empty, expected_empty);
+
+        let manifest = TopicManifest::new(vec![
+            entry(0x01, &"a".repeat(62)),
+            entry(0x02, "é\\a\"b\nc"),
+        ])
+        .unwrap();
+        let mut expected = Vec::new();
+        manifest.render_info(&mut expected);
+
+        for cap in [64usize, 65, 67] {
+            let mut emitter = TopicInfoEmitter::default();
+            let mut streamed = Vec::new();
+            let mut buf = vec![0u8; cap];
+            loop {
+                let mut writer = SliceWriter::new(&mut buf);
+                let done = emitter.fill(&manifest, &mut writer);
+                let n = writer.pos();
+                assert!(n > 0 || done, "stalled at cap={cap}");
+                streamed.extend_from_slice(&buf[..n]);
+                if done {
+                    break;
+                }
+            }
+            assert_eq!(streamed, expected, "mismatch at cap={cap}");
+        }
+    }
 }

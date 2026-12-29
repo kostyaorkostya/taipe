@@ -750,4 +750,57 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn prometheus_encoder_handles_no_topics_and_post_done_calls() {
+        use crate::topic::{TopicInfoEmitter, TopicTableEmitter};
+        use crate::{BuildInfo, MetricsPages};
+
+        let build = BuildInfo {
+            sha256: [0x22; 32],
+            version: "v1",
+            label: "lab",
+        };
+        let pages: [(&str, &dyn MetricsRead); 1] = [("starter", &Full)];
+        let view = MetricsPages {
+            build: &build,
+            table: &crate::table::TABLE,
+            pages: &pages,
+            topics: None,
+        };
+
+        let mut expected = Vec::new();
+        build.render(&mut expected);
+        crate::table::TABLE.render(&pages, &mut expected);
+
+        let mut encoder = super::PrometheusEncoder::default();
+        let mut streamed = Vec::new();
+        let mut buf = [0u8; 256];
+        loop {
+            let mut writer = super::SliceWriter::new(&mut buf);
+            let done = encoder.fill(&view, &mut writer);
+            let n = writer.pos();
+            assert!(n > 0 || done);
+            streamed.extend_from_slice(&buf[..n]);
+            if done {
+                break;
+            }
+        }
+        assert_eq!(streamed, expected);
+        assert!(encoder.is_done());
+
+        let mut after_done = super::SliceWriter::new(&mut buf);
+        assert!(encoder.fill(&view, &mut after_done));
+        assert_eq!(after_done.pos(), 0);
+
+        for mut encoder in [
+            super::PrometheusEncoder::TopicInfo(TopicInfoEmitter::default()),
+            super::PrometheusEncoder::TopicTable(TopicTableEmitter::default()),
+        ] {
+            let mut writer = super::SliceWriter::new(&mut buf);
+            assert!(encoder.fill(&view, &mut writer));
+            assert_eq!(writer.pos(), 0);
+            assert!(encoder.is_done());
+        }
+    }
 }

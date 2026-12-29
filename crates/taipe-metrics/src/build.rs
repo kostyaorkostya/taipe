@@ -157,4 +157,39 @@ mod tests {
         let out = rendered([0; 32], "v1", "");
         assert!(out.ends_with(",version=\"v1\",label=\"\"} 1\n"), "{out}");
     }
+
+    #[test]
+    fn build_emitter_resumes_across_tiny_buffers() {
+        let mut sha256 = [0u8; 32];
+        for (i, byte) in sha256.iter_mut().enumerate() {
+            #[expect(clippy::cast_possible_truncation)]
+            {
+                *byte = i as u8;
+            }
+        }
+        let build = BuildInfo {
+            sha256,
+            version: "v1.0\\a\"b\nc",
+            label: "r1\\x\"y\nz",
+        };
+        let mut expected = Vec::new();
+        build.render(&mut expected);
+
+        for cap in [3usize, 4, 5] {
+            let mut emitter = BuildEmitter::default();
+            let mut streamed = Vec::new();
+            let mut buf = vec![0u8; cap];
+            loop {
+                let mut writer = SliceWriter::new(&mut buf);
+                let done = emitter.fill(&build, &mut writer);
+                let n = writer.pos();
+                assert!(n > 0 || done, "stalled at cap={cap}");
+                streamed.extend_from_slice(&buf[..n]);
+                if done {
+                    break;
+                }
+            }
+            assert_eq!(streamed, expected, "mismatch at cap={cap}");
+        }
+    }
 }
