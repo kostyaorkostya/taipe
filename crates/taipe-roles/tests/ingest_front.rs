@@ -3395,6 +3395,8 @@ async fn ingest_front_reports_connection_established_and_closed_reasons_at_info(
     second.client.finish();
     second.flush().await;
     assert_eq!(second.event().await, Some(Event::End(Reason::Done)));
+    assert_eq!(second.event().await, None);
+    serving(&front, 0).await;
 
     let (stream, served) = worker();
     let (expiring_front, _running) = front_lasting(CONFIG, BRIEF_TTL, stream, served).await;
@@ -3527,6 +3529,42 @@ async fn ingest_front_rate_limits_connection_reports_and_resets_suppressed() {
     assert!(cls.contains("reason=\"done\""), "{cls}");
     assert!(cls.contains("duration_ms=50"), "{cls}");
     assert!(!cls.contains("suppressed="), "{cls}");
+
+    let log = Log::start();
+    let mut collector = connect(&arrivals, WRITER).await;
+    clock.0.set(clock.0.get() + Duration::from_secs(1));
+    collector.client.finish();
+    collector.flush().await;
+    assert_eq!(collector.event().await, Some(Event::End(Reason::Done)));
+    assert_eq!(collector.event().await, None);
+    serving(&front, 0).await;
+    let close_after_suppress = log.take();
+    assert!(
+        !close_after_suppress.contains("connection established"),
+        "{close_after_suppress}"
+    );
+    let cls = close_after_suppress
+        .lines()
+        .find(|line| line.contains("INFO") && line.contains("connection closed"))
+        .unwrap_or_else(|| panic!("{close_after_suppress}"));
+    assert!(cls.contains("reason=\"done\""), "{cls}");
+    assert!(cls.contains("duration_ms=1000"), "{cls}");
+    assert!(cls.contains("suppressed=1"), "{cls}");
+
+    clock.0.set(clock.0.get() + Duration::from_secs(1));
+    let log = Log::start();
+    let mut collector = connect(&arrivals, WRITER).await;
+    let reset_est = log.take();
+    let est = reset_est
+        .lines()
+        .find(|line| line.contains("INFO") && line.contains("connection established"))
+        .unwrap_or_else(|| panic!("{reset_est}"));
+    assert!(!est.contains("suppressed="), "{est}");
+    collector.client.finish();
+    collector.flush().await;
+    assert_eq!(collector.event().await, Some(Event::End(Reason::Done)));
+    assert_eq!(collector.event().await, None);
+    serving(&front, 0).await;
 }
 
 #[compio::test]

@@ -2196,14 +2196,7 @@ fn assert_debug_lifecycle_pair(logged: &str, identity: IdentityId, source: &str,
 
 #[compio::test]
 async fn query_front_reports_connection_established_and_closed_at_debug() {
-    let front = front_with(
-        Config {
-            idle_timeout: Duration::from_millis(100),
-            ..config()
-        },
-        1,
-    )
-    .await;
+    let front = front_with(config(), 1).await;
 
     let log = Log::start();
     let mut cli = connect(&front, READER).await;
@@ -2219,12 +2212,20 @@ async fn query_front_reports_connection_established_and_closed_at_debug() {
     .await;
     assert_debug_lifecycle_pair(&log.take(), READER, "192.0.2.1", "done");
 
+    let idle_front = front_with(
+        Config {
+            idle_timeout: Duration::from_millis(100),
+            ..config()
+        },
+        1,
+    )
+    .await;
     let log = Log::start();
-    let mut cli = connect(&front, READER).await;
+    let mut cli = connect(&idle_front, READER).await;
     assert_eq!(cli.event().await, Some(Event::End(Reason::Idle)));
     assert_eq!(cli.event().await, None);
     within_limit(async {
-        while front.front.connections() != 0 {
+        while idle_front.front.connections() != 0 {
             compio::time::sleep(Duration::from_millis(1)).await;
         }
     })
@@ -2388,9 +2389,9 @@ async fn query_front_pre_established_connections_never_report_established_or_clo
     let log = Log::start();
     drop(front.arrivals.arrive(10));
     let held = front.arrivals.arrive(11);
-    compio::time::sleep(Duration::from_millis(20)).await;
-    let _capped = front.arrivals.arrive(11);
-    compio::time::sleep(Duration::from_millis(20)).await;
+    let mut capped = front.arrivals.arrive(11);
+    let BufResult(read, _) = within_limit(capped.read(Vec::with_capacity(16))).await;
+    assert_eq!(read.unwrap(), 0);
     drop(held);
     let mut busy = shake(front.arrivals.arrive(12), OTHER).await;
     assert!(matches!(
@@ -2403,5 +2404,9 @@ async fn query_front_pre_established_connections_never_report_established_or_clo
     assert!(!logged.contains("connection established"), "{logged}");
     assert!(!logged.contains("connection closed"), "{logged}");
     assert!(!logged.contains("INFO"), "{logged}");
+    assert!(
+        logged.contains("too many handshakes from one source"),
+        "{logged}"
+    );
     assert!(logged.contains("connection turned away"), "{logged}");
 }
