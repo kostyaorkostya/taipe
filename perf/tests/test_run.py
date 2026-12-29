@@ -112,13 +112,20 @@ def run(
         return done.returncode, said.read(OUTPUT).decode(errors="replace"), run_dir
 
 
-def reports(run_dir: Path) -> list[dict]:
+def reports(run_dir: Path, *, complete_only: bool = False) -> list[dict]:
     with open(run_dir / "server.jsonl", "rb") as file:
-        return [json.loads(line) for line in file.read(4 << 20).splitlines()]
+        data = file.read(4 << 20)
+    if complete_only:
+        data = data.rpartition(b"\n")[0]
+    return [json.loads(line) for line in data.splitlines()]
 
 
-def messages(run_dir: Path, message: str) -> list[dict]:
-    return [r for r in reports(run_dir) if r.get("fields", {}).get("message") == message]
+def messages(run_dir: Path, message: str, *, complete_only: bool = False) -> list[dict]:
+    return [
+        r
+        for r in reports(run_dir, complete_only=complete_only)
+        if r.get("fields", {}).get("message") == message
+    ]
 
 
 def test_a_run_starts_the_server_in_its_cgroup_and_stops_it_cleanly(
@@ -500,7 +507,7 @@ def reported(run_dir: Path, message: str, role: str | None = None) -> list[dict]
     while True:
         found = [
             report
-            for report in messages(run_dir, message)
+            for report in messages(run_dir, message, complete_only=True)
             if role is None or report["fields"].get("role") == role
         ]
         if found:
