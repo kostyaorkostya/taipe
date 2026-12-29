@@ -48,9 +48,9 @@ pub struct Indexed {
 
 #[derive(Debug, thiserror::Error)]
 pub enum IndexError {
-    #[error("the log disagrees with the index at {0:?}; recover again")]
+    #[error("the log disagrees with the index at LSN {0}; recover again")]
     Diverged(Lsn),
-    #[error("the log disagreed with the index at {0:?} and agreed again on recovery")]
+    #[error("the log disagreed with the index at LSN {0} and agreed again on recovery")]
     Damaged(Lsn),
     #[error(transparent)]
     Storage(#[from] StorageError),
@@ -896,5 +896,22 @@ mod tests {
             .collect();
         assert_eq!(held, [skipped(&entry).to_doc(TOPIC)]);
         assert!(!beats.0.into_inner().contains(&Some(Lsn(3))));
+    }
+
+    #[test]
+    fn index_error_formats_lsn_in_decimal() {
+        let diverged = IndexError::Diverged(Lsn(3)).to_string();
+        assert_eq!(
+            diverged,
+            "the log disagrees with the index at LSN 3; recover again"
+        );
+        assert!(!diverged.contains("Lsn("), "{diverged}");
+
+        let damaged = IndexError::Damaged(Lsn(42)).to_string();
+        assert_eq!(
+            damaged,
+            "the log disagreed with the index at LSN 42 and agreed again on recovery"
+        );
+        assert!(!damaged.contains("Lsn("), "{damaged}");
     }
 }
