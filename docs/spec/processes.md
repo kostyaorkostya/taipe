@@ -181,12 +181,13 @@ of a run is the starter's own build, with a fresh address space
   (`crates/taipe-server/src/control.rs`).
 
 A process starts in this order: it adopts its descriptors, reads its
-configuration, sets up its reporting, takes its metrics page, its topic
-manifest and per-topic metrics pages if any
-([Metrics pages](#metrics-pages)), and its heartbeat page
-([Heartbeat pages](#heartbeat-pages)), narrows itself, and then waits
-for its start signal. It reads nothing from a peer before it has
-narrowed itself.
+configuration, sets up its reporting, takes its metrics page
+([Metrics pages](#metrics-pages)), its heartbeat page
+([Heartbeat pages](#heartbeat-pages)), and its topic manifest and
+per-topic metrics pages if any
+([Per-topic metrics pages](#per-topic-metrics-pages)), narrows itself,
+and then waits for its start signal. It reads nothing from a peer before
+it has narrowed itself.
 
 ## Narrowing
 
