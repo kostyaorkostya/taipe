@@ -325,10 +325,20 @@ mod tests {
         assert!(sample.filesystem_total > 0);
         assert!(sample.filesystem_available <= sample.filesystem_total);
 
-        let missing =
-            StorageSample::collect(&dir.path().join("absent"), &dir.path().join("absent/tmp"));
+        let events = crate::testing::Events::at(tracing::Level::WARN);
+        let missing = tracing::subscriber::with_default(events.clone(), || {
+            StorageSample::collect(&dir.path().join("absent"), &dir.path().join("absent/tmp"))
+        });
         assert_eq!(missing.filesystem_total, 0);
         assert_eq!(missing.filesystem_available, 0);
         assert_eq!(missing.logs, 0);
+        assert!(
+            events
+                .said()
+                .iter()
+                .any(|line| line.contains("cannot read filesystem space")),
+            "{:?}",
+            events.said()
+        );
     }
 }

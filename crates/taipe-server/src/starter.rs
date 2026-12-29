@@ -2995,6 +2995,13 @@ mod tests {
             cfg
         };
 
+        let mut absent_cfg = ServerConfig::for_test("[starter]\nmetrics_max_topics = 4\n");
+        absent_cfg.data = dir.path().join("absent");
+        assert_eq!(
+            Starter::discover_topics(&absent_cfg, Mode::Serving),
+            Some(TopicManifest::empty())
+        );
+
         assert_eq!(
             Starter::discover_topics(&make_config(0), Mode::Serving),
             None

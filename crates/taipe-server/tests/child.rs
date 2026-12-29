@@ -519,3 +519,133 @@ fn a_process_without_its_descriptors_listed_stops() {
         "{reported}"
     );
 }
+
+fn max_bytes_manifest() -> (taipe_metrics::TopicManifest, Vec<u8>) {
+    let entries: Vec<taipe_metrics::TopicEntry> = (0..taipe_metrics::TopicManifest::MAX_TOPICS)
+        .map(|i| {
+            #[expect(clippy::cast_possible_truncation)]
+            let byte = i as u8;
+            let name = format!(
+                "{i:03}-{}",
+                "x".repeat(taipe_metrics::TopicManifest::MAX_NAME_BYTES - 4)
+            );
+            assert_eq!(name.len(), taipe_metrics::TopicManifest::MAX_NAME_BYTES);
+            taipe_metrics::TopicEntry {
+                id: [byte; 16],
+                name,
+            }
+        })
+        .collect();
+    let manifest = taipe_metrics::TopicManifest::new(entries).unwrap();
+    let encoded = manifest.encode();
+    assert_eq!(encoded.len(), taipe_metrics::TopicManifest::MAX_BYTES);
+    (manifest, encoded)
+}
+
+#[test]
+fn a_metrics_server_accepts_a_max_bytes_topic_manifest() {
+    use std::io::Read as _;
+    use std::time::Duration;
+
+    let (manifest, encoded) = max_bytes_manifest();
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    taipe_sqlite::Trees::of(&data).create().unwrap();
+    std::fs::create_dir_all(data.join("tmp").join(hex::encode([3; 32])).join("metrics")).unwrap();
+    let config = dir.path().join("server.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "data = \"{}\"\nkey = \"server.key\"\n[log]\nformat = \"json\"\n\
+             [starter]\nmetrics_max_topics = {}\n\
+             [ingest.worker]\nrules = []\n",
+            data.display(),
+            taipe_metrics::TopicManifest::MAX_TOPICS,
+        ),
+    )
+    .unwrap();
+    let socket_path = dir.path().join("metrics.sock");
+    let listener = UnixListener::bind(&socket_path).unwrap();
+    let starter_page = taipe_metrics::TopicMetricsPage::create(
+        &taipe_metrics::topic::TOPIC_TABLE,
+        "starter",
+        manifest.len(),
+    )
+    .unwrap();
+    let starter_page_ro = OwnedFd::from(
+        std::fs::File::open(format!("/proc/self/fd/{}", starter_page.as_raw_fd())).unwrap(),
+    );
+
+    let (control, theirs) = UnixStream::pair().unwrap();
+    let handed: Vec<(&str, OwnedFd)> = vec![
+        ("control", OwnedFd::from(theirs)),
+        (
+            "config",
+            OwnedFd::from(std::fs::File::open(&config).unwrap()),
+        ),
+        ("metrics", MetricsPage::create(&TABLE).unwrap()),
+        ("heartbeat", taipe_server::HeartbeatPage::create().unwrap()),
+        ("listener", OwnedFd::from(listener)),
+        ("topic-manifest", memfd(&encoded, ALL_SEALS)),
+        ("topic-metrics-starter", starter_page_ro),
+    ];
+
+    let mut command = Command::new(BIN);
+    command
+        .args(["process", "metrics"])
+        .env("TAIPE_STARTER", std::process::id().to_string())
+        .env("TAIPE_INCARNATION", hex::encode([3; 32]))
+        .env("TAIPE_BUILD_SHA256", hex::encode([4; 32]))
+        .env_remove("TAIPE_SERVER_KEY")
+        .env_remove("TAIPE_RESTORE")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    let spawning = SPAWNING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let listed: Vec<String> = handed
+        .iter()
+        .map(|(name, fd)| {
+            fcntl_setfd(fd, FdFlags::empty()).unwrap();
+            format!("{name}:{}", fd.as_raw_fd())
+        })
+        .collect();
+    let child = command.env("TAIPE_FDS", listed.join(",")).spawn().unwrap();
+    drop(handed);
+    (&control).write_all(&[START]).unwrap();
+
+    let mut client = UnixStream::connect(&socket_path).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    client
+        .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    let mut response = Vec::new();
+    client.read_to_end(&mut response).unwrap();
+    drop(client);
+    drop(control);
+    let ran = child.wait_with_output().unwrap();
+    drop(spawning);
+
+    assert!(
+        ran.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    let body = String::from_utf8(response).unwrap();
+    assert!(body.starts_with("HTTP/1.1 200 OK\r\n"), "{body}");
+    for entry in manifest.entries() {
+        let expected = format!(
+            "taipe_topic_info{{topic=\"{}\",name=\"{}\"}} 1",
+            hex::encode(entry.id),
+            entry.name
+        );
+        assert!(
+            body.lines().any(|line| line == expected),
+            "missing {expected}"
+        );
+    }
+}
