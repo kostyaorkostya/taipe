@@ -207,7 +207,8 @@ fn record_checkpoint(
 /// serving `channels` as [`ingest::Worker::serve`] does until a peer closes
 /// its channel, and reports which. It checks the front's requests with
 /// `keys` and measures time with `clock`, and the checkpointer with
-/// `checkpoints_clock`. Both record into `metrics`.
+/// `checkpoints_clock`. Both record into `metrics`, and the worker also
+/// records per-topic metrics into `topic_metrics`.
 ///
 /// # Errors
 ///
@@ -338,7 +339,7 @@ impl ingest::RestoreMarker for RestoringMarker {
 /// front closes them all, stopping the requests it marks in each channel's
 /// cancels table. It checks the front's requests with `keys`, seals and
 /// opens cursors with `seal`, tells searches' deadlines by `clock`, and
-/// records into `metrics`.
+/// records into `metrics` and `topic_metrics`.
 ///
 /// # Errors
 ///
@@ -606,7 +607,8 @@ pub async fn query_front(
 
 /// Runs the indexer on the logs and indexes under `config.data`, with the
 /// agents' parsers and a checkpointer beside it, telling the time by
-/// `clock` and recording into `metrics`, until `stop` returns true.
+/// `clock` and recording into `metrics` and `topic_metrics`, until `stop`
+/// returns true.
 ///
 /// # Errors
 ///

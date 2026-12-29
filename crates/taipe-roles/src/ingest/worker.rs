@@ -253,8 +253,8 @@ impl<'a> Worker<'a> {
     /// and `line_ceiling` does, sharing its time between them by its
     /// `backup_share`, and ticks after each request and whenever
     /// [`next_tick`](Self::next_tick) comes due, measuring with `clock` and
-    /// recording into `metrics`. Returns which channel's peer closed it,
-    /// which ends serving.
+    /// recording into `metrics` and `topic_metrics`. Returns which channel's
+    /// peer closed it, which ends serving.
     ///
     /// # Errors
     ///

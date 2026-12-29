@@ -121,9 +121,6 @@ impl From<Plain> for Answered {
 }
 
 impl Serving<'_, '_> {
-    /// Runs `run` on a topic-scoped request of `method`, and records how long
-    /// it ran into both aggregate and per-topic histograms if the request
-    /// passed the worker's checks.
     fn timed_topic(
         &mut self,
         method: QueryTopicMethod,
