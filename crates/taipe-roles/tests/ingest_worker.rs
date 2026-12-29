@@ -20,7 +20,10 @@ use taipe_core::clock::SystemClock;
 use taipe_core::index::Timestamp;
 use taipe_core::registry::{Change, MemoryRegistry, Operation, OperationId, RegistryWrite};
 use taipe_ipc::{Client, IncarnationId};
-use taipe_metrics::{MemoryMetrics, MetricsRead, Unit, table};
+use taipe_metrics::{
+    MemoryMetrics, MetricsRead, NoopTopicMetrics, TopicEntry, TopicManifest, TopicMetricsPage,
+    TopicMetricsRead as _, TopicSlot, Unit, table, topic,
+};
 use taipe_redact::Rule;
 use taipe_roles::Unchecked;
 use taipe_roles::ingest::Channels;
@@ -114,7 +117,13 @@ trait Checked<'a> {
 
 impl<'a> Checked<'a> for Worker<'a> {
     fn checked(&mut self) -> Serving<'_, 'a> {
-        self.serving(&KEYS, CEILING, &taipe_core::clock::SystemClock, &*METRICS)
+        self.serving(
+            &KEYS,
+            CEILING,
+            &taipe_core::clock::SystemClock,
+            &*METRICS,
+            &NoopTopicMetrics,
+        )
     }
 }
 
@@ -413,7 +422,7 @@ fn an_append_the_log_commits_moves_the_append_counters_by_what_it_added() {
     let sent = after(log::Head::empty(0), &["one TOKENABCDEFGH\n", "two\n"]);
     let mut serve = |sent: &log::Append| {
         worker
-            .serving(&KEYS, CEILING, &clock, &metrics)
+            .serving(&KEYS, CEILING, &clock, &metrics, &NoopTopicMetrics)
             .append(append(TOPIC, &stream, sent))
     };
     let head = committed(serve(&sent));
@@ -449,6 +458,104 @@ fn an_append_the_log_commits_moves_the_append_counters_by_what_it_added() {
 }
 
 #[test]
+fn per_topic_ingest_metrics_track_overflow_and_survive_restart() {
+    let other_topic = TopicId([0xee; 16]);
+    let manifest = TopicManifest::new(vec![TopicEntry {
+        id: TOPIC.0,
+        name: "tracked".to_owned(),
+    }])
+    .unwrap();
+    let page_fd =
+        TopicMetricsPage::create(&topic::TOPIC_TABLE, "ingest-worker", manifest.len()).unwrap();
+    let page =
+        TopicMetricsPage::start(&page_fd, &topic::TOPIC_TABLE, "ingest-worker", &manifest).unwrap();
+
+    let mut logs = memory(&[TOPIC, other_topic]);
+    let mut registry = MemoryRegistry::new().reader();
+    let mut worker = Worker::new(&mut logs, &mut registry, config()).unwrap();
+    let clock = Stepped::new();
+    let stream = stream("a.jsonl");
+
+    let sent_tracked = after(log::Head::empty(0), &["one TOKENABCDEFGH\n", "two\n"]);
+    let head_tracked = committed(
+        worker
+            .serving(&KEYS, CEILING, &clock, &*METRICS, &page)
+            .append(append(TOPIC, &stream, &sent_tracked)),
+    );
+    assert_eq!(
+        appended(
+            worker
+                .serving(&KEYS, CEILING, &clock, &*METRICS, &page)
+                .append(append(TOPIC, &stream, &sent_tracked))
+        ),
+        Said::Appended(Appended::Duplicate(head_tracked))
+    );
+    let mut conflict = after(head_tracked, &["three\n"]);
+    conflict.start += 1;
+    assert_eq!(
+        appended(
+            worker
+                .serving(&KEYS, CEILING, &clock, &*METRICS, &page)
+                .append(append(TOPIC, &stream, &conflict))
+        ),
+        Said::Appended(Appended::Conflict(head_tracked))
+    );
+    committed(
+        worker
+            .serving(&KEYS, CEILING, &clock, &*METRICS, &page)
+            .append(append(TOPIC, &stream, &after(head_tracked, &[]))),
+    );
+
+    let sent_other = after(log::Head::empty(0), &["untracked\n"]);
+    committed(
+        worker
+            .serving(&KEYS, CEILING, &clock, &*METRICS, &page)
+            .append(append(other_topic, &stream, &sent_other)),
+    );
+    drop(worker);
+
+    let assert_counts = |reader: &TopicMetricsPage| {
+        assert_eq!(
+            [
+                topic::INGEST_TOPIC_APPENDS,
+                topic::INGEST_TOPIC_ENTRIES,
+                topic::INGEST_TOPIC_LINE_BYTES,
+                topic::INGEST_TOPIC_STORED_BYTES,
+            ]
+            .map(|counter| reader.counter(TopicSlot::Tracked(0), counter)),
+            [2, 2, 18 + 4, 12 + 4]
+        );
+        let tracked_dur =
+            reader.histogram(TopicSlot::Tracked(0), topic::INGEST_TOPIC_COMMIT_DURATION);
+        assert_eq!(
+            tracked_dur.buckets.iter().sum::<u64>() + tracked_dur.above,
+            2
+        );
+        assert_eq!(tracked_dur.sum, 2 * Unit::micros(Stepped::STEP));
+
+        assert_eq!(
+            [
+                topic::INGEST_TOPIC_APPENDS,
+                topic::INGEST_TOPIC_ENTRIES,
+                topic::INGEST_TOPIC_LINE_BYTES,
+                topic::INGEST_TOPIC_STORED_BYTES,
+            ]
+            .map(|counter| reader.counter(TopicSlot::Other, counter)),
+            [1, 1, 10, 10]
+        );
+        let other_dur = reader.histogram(TopicSlot::Other, topic::INGEST_TOPIC_COMMIT_DURATION);
+        assert_eq!(other_dur.buckets.iter().sum::<u64>() + other_dur.above, 1);
+        assert_eq!(other_dur.sum, Unit::micros(Stepped::STEP));
+    };
+
+    assert_counts(&page);
+    drop(page);
+    let restarted =
+        TopicMetricsPage::start(&page_fd, &topic::TOPIC_TABLE, "ingest-worker", &manifest).unwrap();
+    assert_counts(&restarted);
+}
+
+#[test]
 fn an_append_stores_its_stream_at_the_wall_clocks_time() {
     let mut logs = memory(&[TOPIC]);
     let mut registry = MemoryRegistry::new().reader();
@@ -458,7 +565,7 @@ fn an_append_stores_its_stream_at_the_wall_clocks_time() {
 
     let first = committed(
         worker
-            .serving(&KEYS, CEILING, &wall, &*METRICS)
+            .serving(&KEYS, CEILING, &wall, &*METRICS, &NoopTopicMetrics)
             .append(append(
                 TOPIC,
                 &stream,
@@ -469,14 +576,14 @@ fn an_append_stores_its_stream_at_the_wall_clocks_time() {
     let sent = after(first, &["two\n"]);
     committed(
         worker
-            .serving(&KEYS, CEILING, &wall, &*METRICS)
+            .serving(&KEYS, CEILING, &wall, &*METRICS, &NoopTopicMetrics)
             .append(append(TOPIC, &stream, &sent)),
     );
     wall.set(Timestamp(1_900_000_000_000));
     assert_eq!(
         appended(
             worker
-                .serving(&KEYS, CEILING, &wall, &*METRICS)
+                .serving(&KEYS, CEILING, &wall, &*METRICS, &NoopTopicMetrics)
                 .append(append(TOPIC, &stream, &sent))
         ),
         Said::Appended(Appended::Duplicate(first.extended(&sent.lines)))
@@ -991,6 +1098,7 @@ fn start(topics: &'static [TopicId]) -> (UnixStream, Served) {
                 MAX_FRAME,
                 &SystemClock,
                 &*METRICS,
+                &NoopTopicMetrics,
                 &(),
                 Duration::MAX,
             )
@@ -1338,7 +1446,13 @@ fn a_worker_ticks_only_when_its_sync_is_due_while_an_unarchiving_is_in_progress(
     assert_eq!(worker.next_tick(later(1400)), Duration::ZERO);
     assert_eq!(
         taipe_ipc::Tick::next_tick(
-            &worker.serving(&KEYS, 1, &taipe_core::clock::SystemClock, &*METRICS),
+            &worker.serving(
+                &KEYS,
+                1,
+                &taipe_core::clock::SystemClock,
+                &*METRICS,
+                &NoopTopicMetrics,
+            ),
             later(400)
         ),
         Some(Duration::from_millis(600))
@@ -1367,6 +1481,7 @@ fn a_served_worker_fails_with_its_channel() {
                 max_frame,
                 &SystemClock,
                 &*METRICS,
+                &NoopTopicMetrics,
                 &(),
                 Duration::MAX,
             )
@@ -1429,6 +1544,7 @@ fn a_worker_serving_the_backup_server_names_its_channel_when_it_ends_or_fails() 
                     MAX_FRAME,
                     &SystemClock,
                     &*METRICS,
+                    &NoopTopicMetrics,
                     &(),
                     Duration::MAX,
                 );
@@ -1477,6 +1593,7 @@ async fn a_served_worker_syncs_while_no_request_arrives() {
                 MAX_FRAME,
                 &SystemClock,
                 &*METRICS,
+                &NoopTopicMetrics,
                 &(),
                 Duration::MAX,
             )
@@ -2094,7 +2211,13 @@ fn the_worker_refuses_an_append_past_its_own_line_ceiling() {
     );
     let log = Log::start();
     let appended = worker
-        .serving(&KEYS, 259, &taipe_core::clock::SystemClock, &*METRICS)
+        .serving(
+            &KEYS,
+            259,
+            &taipe_core::clock::SystemClock,
+            &*METRICS,
+            &NoopTopicMetrics,
+        )
         .append(request);
     let logged = log.take();
     assert_eq!(appended.said, Said::Unchecked(Unchecked::Rejected));
@@ -2365,6 +2488,7 @@ fn an_ingest_worker_serves_once_a_sync_read_the_registry_and_beats_while_it_wait
                 MAX_FRAME,
                 &still::Still,
                 &*METRICS,
+                &NoopTopicMetrics,
                 &heartbeat,
                 Duration::ZERO,
             );
@@ -2417,6 +2541,7 @@ fn an_ingest_worker_serves_only_once_a_sync_has_read_the_registry() {
                 MAX_FRAME,
                 &Stepping::default(),
                 &*METRICS,
+                &NoopTopicMetrics,
                 &heartbeat,
                 Duration::ZERO,
             );

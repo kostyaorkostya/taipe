@@ -133,6 +133,7 @@ fn ingest_on(
         &SystemClock,
         Arc::new(SystemClock),
         &unread_metrics(),
+        &taipe_metrics::NoopTopicMetrics,
         &unbeaten(),
         Duration::MAX,
     )
@@ -537,19 +538,19 @@ fn ingest_gives_the_backup_server_its_share_of_the_worker_while_both_wait() {
             readings: Cell::new(0),
             order: noted,
         };
-        let channels = Channels {
-            front: &mut front_theirs,
-            backup: Some((&mut backup_theirs, MAX_FRAME)),
-        };
         ingest(
             config,
-            channels,
+            Channels {
+                front: &mut front_theirs,
+                backup: Some((&mut backup_theirs, MAX_FRAME)),
+            },
             &worker_keys(),
             INCARNATION,
             MAX_FRAME,
             &clock,
             Arc::new(SystemClock),
             &unread_metrics(),
+            &taipe_metrics::NoopTopicMetrics,
             &unbeaten(),
             Duration::MAX,
         )

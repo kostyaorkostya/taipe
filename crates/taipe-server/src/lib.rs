@@ -41,7 +41,7 @@ use taipe_core::clock::Clock;
 use taipe_core::log::{Lsn, ReadLimit, StorageError, TopicId};
 use taipe_core::search::CursorSeal;
 use taipe_ipc::{Cancels, Client, IncarnationId, Server, Share, Stream};
-use taipe_metrics::{MetricsWrite, table};
+use taipe_metrics::{MetricsWrite, TopicMetricsWrite, table};
 use taipe_redact::RuleError;
 use taipe_roles::acl::Acl;
 use taipe_roles::heartbeat::{self, Lanes, ProcessHeartbeat};
@@ -226,6 +226,7 @@ pub fn ingest(
     clock: &dyn Clock,
     checkpoints_clock: Arc<dyn Clock + Send + Sync>,
     metrics: &Arc<dyn MetricsWrite + Send + Sync>,
+    topic_metrics: &dyn TopicMetricsWrite,
     heartbeat: &Arc<dyn ProcessHeartbeat + Send + Sync>,
     every: Duration,
 ) -> Result<(), RunError> {
@@ -248,6 +249,7 @@ pub fn ingest(
         max_frame,
         clock,
         &**metrics,
+        topic_metrics,
         &**heartbeat,
         every,
     )?;

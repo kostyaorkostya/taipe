@@ -26,8 +26,9 @@ use taipe_log::report_failure;
 use taipe_metrics::table::TABLE;
 use taipe_metrics::topic::TOPIC_TABLE;
 use taipe_metrics::{
-    BuildInfo, ManifestError, MetricsPage, MetricsRead, MetricsWrite, ReadOnlyPage,
-    ReadOnlyTopicPage, TopicManifest, TopicMetricsPage, TopicMetricsRead,
+    BuildInfo, ManifestError, MetricsPage, MetricsRead, MetricsWrite, NoopTopicMetrics,
+    ReadOnlyPage, ReadOnlyTopicPage, TopicManifest, TopicMetricsPage, TopicMetricsRead,
+    TopicMetricsWrite,
 };
 use taipe_redact::{Rule, RulesFile};
 use taipe_roles::Mode;
@@ -184,7 +185,7 @@ struct Child {
     pages: Vec<(String, ReadOnlyPage)>,
     topic_manifest: Option<TopicManifest>,
     topic_pages: Vec<(String, ReadOnlyTopicPage)>,
-    _topic_metrics: Option<TopicMetricsPage>,
+    topic_metrics: Option<TopicMetricsPage>,
     config: ServerConfig,
     incarnation: IncarnationId,
     control: UnixStream,
@@ -236,7 +237,7 @@ impl Child {
             pages,
             topic_manifest,
             topic_pages,
-            _topic_metrics: topic_metrics,
+            topic_metrics,
             config,
             incarnation,
             control,
@@ -518,6 +519,7 @@ impl Child {
                 .as_mut()
                 .map(|backup| (backup as &mut dyn Stream, self.config.backup_frame())),
         };
+        let topic_metrics = self.topic_metrics();
         let metrics: Arc<dyn MetricsWrite + Send + Sync> = Arc::new(self.metrics);
         let heartbeat: Arc<dyn ProcessHeartbeat + Send + Sync> = Arc::new(Beats(self.heartbeat));
         crate::ingest(
@@ -529,10 +531,18 @@ impl Child {
             &SystemClock,
             Arc::new(SystemClock),
             &metrics,
+            &*topic_metrics,
             &heartbeat,
             every,
         )?;
         Ok(())
+    }
+
+    fn topic_metrics(&mut self) -> Arc<dyn TopicMetricsWrite + Send + Sync> {
+        match self.topic_metrics.take() {
+            Some(page) => Arc::new(page),
+            None => Arc::new(NoopTopicMetrics),
+        }
     }
 
     fn run_backup(mut self) -> Result<(), ChildError> {

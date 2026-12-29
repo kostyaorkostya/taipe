@@ -14,7 +14,7 @@ use taipe_core::registry::{
     Operation, OperationId, Registry, RegistryRead, RestoreRecord, Topic, TopicState,
 };
 use taipe_ipc::{Handler, IncarnationId, Reply, Sent, Server, Share, Stream, Tick};
-use taipe_metrics::{MetricsWrite, table};
+use taipe_metrics::{MetricsWrite, TopicMetricsWrite, table, topic};
 use taipe_redact::{RedactionRules, Rule, RuleError};
 use taipe_wire::auth::{Authenticated, Authorized, Method, WorkerKeys};
 use taipe_wire::ingest::{self as wire, Answer};
@@ -274,6 +274,7 @@ impl<'a> Worker<'a> {
         max_frame: usize,
         clock: &dyn Clock,
         metrics: &dyn MetricsWrite,
+        topic_metrics: &dyn TopicMetricsWrite,
         heartbeat: &dyn ProcessHeartbeat,
         every: Duration,
     ) -> Result<Peer, ServeError> {
@@ -305,7 +306,7 @@ impl<'a> Worker<'a> {
         server
             .serve(
                 &mut self
-                    .serving(keys, line_ceiling, clock, metrics)
+                    .serving(keys, line_ceiling, clock, metrics, topic_metrics)
                     .beating(heartbeat, every),
             )
             .map(|ended| peer(ended.channel))
@@ -317,13 +318,14 @@ impl<'a> Worker<'a> {
     /// once it checked it with `keys`, as a request its client sent and its
     /// ACL server vouched for, and its lines against `line_ceiling`, telling
     /// the time by `clock` and recording each append it commits into
-    /// `metrics`.
+    /// `metrics` and `topic_metrics`.
     pub fn serving<'w>(
         &'w mut self,
         keys: &'w WorkerKeys,
         line_ceiling: u64,
         clock: &'w dyn Clock,
         metrics: &'w dyn MetricsWrite,
+        topic_metrics: &'w dyn TopicMetricsWrite,
     ) -> Serving<'w, 'a> {
         Serving {
             worker: self,
@@ -331,6 +333,7 @@ impl<'a> Worker<'a> {
             line_ceiling,
             clock,
             metrics,
+            topic_metrics,
             beating: WorkerBeat::default(),
         }
     }
@@ -660,6 +663,7 @@ pub struct Serving<'w, 'a> {
     line_ceiling: u64,
     clock: &'w dyn Clock,
     metrics: &'w dyn MetricsWrite,
+    topic_metrics: &'w dyn TopicMetricsWrite,
     beating: WorkerBeat<'w>,
 }
 
@@ -867,6 +871,7 @@ impl Service for Serving<'_, '_> {
             at,
             self.clock,
             self.metrics,
+            self.topic_metrics,
         );
         let (answer, trainable) = match appended {
             Ok((appended, trainable)) => (Ok(Answer::Appended(appended)), trainable),
@@ -924,8 +929,12 @@ impl Worker<'_> {
 
     /// Appends `append` to `stream` in the log of `topic` at `at`, and
     /// returns its outcome with the log's trainable bytes after it, `None` if
-    /// they cannot be read. Records into `metrics` an append the log
-    /// commits, timed by `clock`.
+    /// they cannot be read. Records into `metrics` and `topic_metrics` an
+    /// append the log commits, timed by `clock`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each is an input the append records or checks against"
+    )]
     fn append(
         &mut self,
         topic: TopicId,
@@ -934,6 +943,7 @@ impl Worker<'_> {
         at: Timestamp,
         clock: &dyn Clock,
         metrics: &dyn MetricsWrite,
+        topic_metrics: &dyn TopicMetricsWrite,
     ) -> Result<(Appended, Option<Trainable>), AppendError> {
         let stored = self
             .topics
@@ -943,14 +953,21 @@ impl Worker<'_> {
                 let started = clock.now();
                 let (appended, added) = log.append(stream, append, &self.rules, at)?;
                 if let Appended::Committed(_) = appended {
-                    metrics.time(
-                        table::INGEST_COMMIT_DURATION,
-                        clock.now().saturating_duration_since(started),
-                    );
+                    let took = clock.now().saturating_duration_since(started);
+                    metrics.time(table::INGEST_COMMIT_DURATION, took);
                     metrics.add(table::INGEST_APPENDS, 1);
                     metrics.add(table::INGEST_ENTRIES, added.entries);
                     metrics.add(table::INGEST_LINE_BYTES, added.line_bytes);
                     metrics.add(table::INGEST_STORED_BYTES, added.stored_bytes);
+                    topic_metrics.time(topic.0, topic::INGEST_TOPIC_COMMIT_DURATION, took);
+                    topic_metrics.add(topic.0, topic::INGEST_TOPIC_APPENDS, 1);
+                    topic_metrics.add(topic.0, topic::INGEST_TOPIC_ENTRIES, added.entries);
+                    topic_metrics.add(topic.0, topic::INGEST_TOPIC_LINE_BYTES, added.line_bytes);
+                    topic_metrics.add(
+                        topic.0,
+                        topic::INGEST_TOPIC_STORED_BYTES,
+                        added.stored_bytes,
+                    );
                 }
                 let trainable = log
                     .trainable()
