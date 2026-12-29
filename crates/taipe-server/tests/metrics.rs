@@ -91,6 +91,19 @@ fn has(body: &str, line: &str) -> bool {
     body.lines().any(|sample| sample == line)
 }
 
+fn expected_server_memory_max(configured: u64) -> u64 {
+    let own = std::fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("0::"))
+                .map(|rel| Path::new("/sys/fs/cgroup").join(rel.trim_start_matches('/')))
+        })
+        .and_then(|dir| std::fs::read_to_string(dir.join("memory.max")).ok())
+        .and_then(|text| text.trim().parse::<u64>().ok());
+    own.map_or(configured, |cap| configured.min(cap))
+}
+
 /// Waits until processes spawned as `role` reported themselves sandboxed
 /// `count` times.
 fn sandboxed(server: &Server, role: &str, count: usize) {
@@ -499,11 +512,15 @@ fn in_restore_mode_the_metrics_server_runs_with_its_socket() {
     );
     server.reported("starting", 1);
     let body = scrape(dir.path());
+    let server_memory_max = format!(
+        "taipe_starter_cgroup_memory_max_bytes{{process=\"starter\",cgroup=\"server\"}} {}",
+        expected_server_memory_max(4_294_967_296)
+    );
     for line in [
         "taipe_starter_process_running{process=\"metrics\"} 1",
         "taipe_starter_process_starts_total{process=\"ingest-front\"} 0",
         "taipe_starter_process_starts_total{process=\"query-acl\"} 0",
-        "taipe_starter_cgroup_memory_max_bytes{process=\"starter\",cgroup=\"server\"} 4294967296",
+        server_memory_max.as_str(),
         "taipe_starter_cgroup_memory_max_bytes{process=\"starter\",cgroup=\"indexer\"} 1073741824",
         "taipe_starter_cgroup_memory_max_bytes{process=\"starter\",cgroup=\"query-acl\"} 67108864",
         "taipe_starter_cgroup_cpu_usage_seconds_total{process=\"starter\",cgroup=\"server\"} 0.000000",
@@ -522,8 +539,12 @@ fn cgroup_metrics_and_status_scrape_work_together() {
          [resources.indexer]\nmemory = 1073741824\n",
     );
     let body = scrape(dir.path());
+    let server_memory_max = format!(
+        "taipe_starter_cgroup_memory_max_bytes{{process=\"starter\",cgroup=\"server\"}} {}",
+        expected_server_memory_max(4_294_967_296)
+    );
     for line in [
-        "taipe_starter_cgroup_memory_max_bytes{process=\"starter\",cgroup=\"server\"} 4294967296",
+        server_memory_max.as_str(),
         "taipe_starter_cgroup_memory_max_bytes{process=\"starter\",cgroup=\"indexer\"} 1073741824",
         "taipe_starter_cgroup_memory_current_bytes{process=\"starter\",cgroup=\"server\"} 0",
         "taipe_starter_cgroup_memory_peak_bytes{process=\"starter\",cgroup=\"indexer\"} 0",
