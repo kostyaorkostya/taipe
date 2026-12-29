@@ -85,6 +85,19 @@ impl<'a> SliceWriter<'a> {
         true
     }
 
+    pub(crate) fn write_hex(&mut self, bytes: &[u8]) -> Result<(), BufferFull> {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        if bytes.len() * 2 > self.remaining() {
+            return Err(BufferFull);
+        }
+        for &byte in bytes {
+            self.buf[self.pos] = HEX[usize::from(byte >> 4)];
+            self.buf[self.pos + 1] = HEX[usize::from(byte & 0x0f)];
+            self.pos += 2;
+        }
+        Ok(())
+    }
+
     pub(crate) fn atomic(
         &mut self,
         write: impl FnOnce(&mut Self) -> Result<(), BufferFull>,
@@ -103,19 +116,6 @@ impl fmt::Write for SliceWriter<'_> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         self.push_str(text).map_err(|BufferFull| fmt::Error)
     }
-}
-
-pub(crate) fn write_hex_bytes(bytes: &[u8], out: &mut SliceWriter<'_>) -> Result<(), BufferFull> {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    if bytes.len() * 2 > out.remaining() {
-        return Err(BufferFull);
-    }
-    for &byte in bytes {
-        out.buf[out.pos] = HEX[usize::from(byte >> 4)];
-        out.buf[out.pos + 1] = HEX[usize::from(byte & 0x0f)];
-        out.pos += 2;
-    }
-    Ok(())
 }
 
 pub(crate) fn label_value<'a>(

@@ -457,8 +457,8 @@ impl Scraped {
     }
 
     /// Sends the request on `stream` and returns the decoded response, refusing
-    /// one longer than `bytes` on the wire or not whole within the time `left`
-    /// gives.
+    /// one longer than `bytes` of raw answer bytes or not whole within the time
+    /// `left` gives.
     fn exchange(
         mut stream: UnixStream,
         bytes: usize,
@@ -1533,7 +1533,6 @@ mod tests {
             .unwrap()
             .body;
 
-        // Small chunks splitting lines across boundaries.
         let mut split_chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
         for piece in body.chunks(7) {
             split_chunked.extend_from_slice(format!("{:x}\r\n", piece.len()).as_bytes());
@@ -1542,11 +1541,9 @@ mod tests {
         }
         split_chunked.extend_from_slice(b"0\r\n\r\n");
 
-        // HTTP/1.0 close-delimited.
         let mut close_delimited = b"HTTP/1.0 200 OK\r\nConnection: close\r\n\r\n".to_vec();
         close_delimited.extend_from_slice(&body);
 
-        // Content-Length.
         let mut content_length =
             format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
         content_length.extend_from_slice(&body);

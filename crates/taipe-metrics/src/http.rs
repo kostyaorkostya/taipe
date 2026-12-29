@@ -69,38 +69,28 @@ impl Scrape {
 }
 
 impl Asked {
+    const NOT_FOUND: &'static [u8] =
+        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    const METHOD_NOT_ALLOWED: &'static [u8] =
+        b"HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    const MALFORMED: &'static [u8] =
+        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    const TOO_LARGE: &'static [u8] =
+        b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
     /// Returns the static response bytes for fixed error answers, or `None`
     /// for [`Asked::Metrics`], which streams through [`ScrapeServer`].
     #[must_use]
     pub const fn fixed_response(self) -> Option<&'static [u8]> {
         match self {
             Self::Metrics(_) => None,
-            Self::NotFound => Some(
-                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            ),
-            Self::MethodNotAllowed => Some(
-                b"HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            ),
-            Self::Malformed => Some(
-                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            ),
-            Self::TooLarge => Some(
-                b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            ),
+            Self::NotFound => Some(Self::NOT_FOUND),
+            Self::MethodNotAllowed => Some(Self::METHOD_NOT_ALLOWED),
+            Self::Malformed => Some(Self::MALFORMED),
+            Self::TooLarge => Some(Self::TOO_LARGE),
         }
     }
 }
-
-const HEAD_CHUNKED: &[u8] = b"HTTP/1.1 200 OK\r\n\
-Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n\
-Transfer-Encoding: chunked\r\n\
-Connection: close\r\n\r\n";
-
-const HEAD_CLOSE: &[u8] = b"HTTP/1.1 200 OK\r\n\
-Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n\
-Connection: close\r\n\r\n";
-
-const END_CHUNK: &[u8] = b"0\r\n\r\n";
 
 /// Sans-io streaming HTTP server state machine for one metrics scrape
 /// connection. Uses a single fixed-capacity output buffer per `200 OK`
@@ -138,6 +128,14 @@ struct StreamResponse {
 }
 
 impl StreamResponse {
+    const HEAD_CHUNKED: &'static [u8] = b"HTTP/1.1 200 OK\r\n\
+Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n\
+Transfer-Encoding: chunked\r\n\
+Connection: close\r\n\r\n";
+    const HEAD_CLOSE: &'static [u8] = b"HTTP/1.1 200 OK\r\n\
+Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n\
+Connection: close\r\n\r\n";
+    const END_CHUNK: &'static [u8] = b"0\r\n\r\n";
     // Max chunk payload is 16,376 (0x3ff8) = 4 hex digits + "\r\n" = 6 bytes.
     const CHUNK_PREFIX: usize = 6;
     const CHUNK_SUFFIX: usize = 2;
@@ -161,8 +159,8 @@ impl StreamResponse {
 
     fn head(&self) -> &'static [u8] {
         match self.version {
-            HttpVersion::Http11 => HEAD_CHUNKED,
-            HttpVersion::Http10 => HEAD_CLOSE,
+            HttpVersion::Http11 => Self::HEAD_CHUNKED,
+            HttpVersion::Http10 => Self::HEAD_CLOSE,
         }
     }
 
@@ -239,8 +237,20 @@ impl ScrapeServer {
         };
         self.state = match asked {
             Asked::Metrics(version) => ServerState::Streaming(StreamResponse::new(version)),
-            error => ServerState::Fixed {
-                bytes: error.fixed_response().unwrap_or(b""),
+            Asked::NotFound => ServerState::Fixed {
+                bytes: Asked::NOT_FOUND,
+                pos: 0,
+            },
+            Asked::MethodNotAllowed => ServerState::Fixed {
+                bytes: Asked::METHOD_NOT_ALLOWED,
+                pos: 0,
+            },
+            Asked::Malformed => ServerState::Fixed {
+                bytes: Asked::MALFORMED,
+                pos: 0,
+            },
+            Asked::TooLarge => ServerState::Fixed {
+                bytes: Asked::TOO_LARGE,
                 pos: 0,
             },
         };
@@ -271,7 +281,7 @@ impl ScrapeServer {
             ServerState::Streaming(resp) => match resp.phase {
                 StreamPhase::Head(pos) => &resp.head()[pos..],
                 StreamPhase::Body => &resp.buf[resp.read_pos..resp.write_pos],
-                StreamPhase::EndChunk(pos) => &END_CHUNK[pos..],
+                StreamPhase::EndChunk(pos) => &StreamResponse::END_CHUNK[pos..],
             },
         }
     }
@@ -326,11 +336,11 @@ impl ScrapeServer {
                     }
                     StreamPhase::EndChunk(pos) => {
                         assert!(
-                            n <= END_CHUNK.len() - *pos,
+                            n <= StreamResponse::END_CHUNK.len() - *pos,
                             "consume_output({n}) past end chunk"
                         );
                         *pos += n;
-                        if *pos == END_CHUNK.len() {
+                        if *pos == StreamResponse::END_CHUNK.len() {
                             self.state = ServerState::Done;
                         }
                     }
@@ -406,12 +416,16 @@ enum ChunkState {
     Trailers { count: usize },
 }
 
-enum DecodeState {
-    Head,
+enum BodyMode {
     CloseDelimited,
     ContentLength { remaining: usize },
     Chunked(ChunkState),
     Complete,
+}
+
+enum DecodeState {
+    Head,
+    Body { status: u16, mode: BodyMode },
 }
 
 /// Bounded sans-io RFC 9112 HTTP response decoder supporting
@@ -420,7 +434,6 @@ pub struct ResponseDecoder {
     max_bytes: usize,
     wire_bytes: usize,
     wire_consumed: usize,
-    status: Option<u16>,
     scratch: Vec<u8>,
     body: Vec<u8>,
     state: DecodeState,
@@ -438,7 +451,6 @@ impl ResponseDecoder {
             max_bytes,
             wire_bytes: 0,
             wire_consumed: 0,
-            status: None,
             scratch: Vec::new(),
             body: Vec::new(),
             state: DecodeState::Head,
@@ -448,7 +460,10 @@ impl ResponseDecoder {
     /// Returns the parsed HTTP status code once the response head is complete.
     #[must_use]
     pub fn status(&self) -> Option<u16> {
-        self.status
+        match self.state {
+            DecodeState::Head => None,
+            DecodeState::Body { status, .. } => Some(status),
+        }
     }
 
     /// True once a length-delimited (`Content-Length` or `chunked`) response
@@ -456,7 +471,13 @@ impl ResponseDecoder {
     /// for close-delimited responses (which end on [`Self::finish`]).
     #[must_use]
     pub fn is_complete(&self) -> bool {
-        matches!(self.state, DecodeState::Complete)
+        matches!(
+            self.state,
+            DecodeState::Body {
+                mode: BodyMode::Complete,
+                ..
+            }
+        )
     }
 
     /// Feeds newly read response bytes into the decoder, enforcing `max_bytes`
@@ -510,10 +531,9 @@ impl ResponseDecoder {
         let code = response
             .code
             .ok_or(ResponseError::MalformedHead(httparse::Error::Status))?;
-        let state = self.parse_framing(response.version, response.headers, head_len)?;
+        let mode = self.parse_framing(response.version, response.headers, head_len)?;
         self.wire_consumed = head_len;
-        self.status = Some(code);
-        self.state = state;
+        self.state = DecodeState::Body { status: code, mode };
 
         let tail = self.scratch.split_off(head_len);
         self.scratch.clear();
@@ -526,7 +546,7 @@ impl ResponseDecoder {
         version: Option<u8>,
         headers: &[httparse::Header<'_>],
         head_len: usize,
-    ) -> Result<DecodeState, ResponseError> {
+    ) -> Result<BodyMode, ResponseError> {
         let mut transfer_encoding = false;
         let mut content_length: Option<u64> = None;
 
@@ -563,7 +583,7 @@ impl ResponseDecoder {
         }
 
         if transfer_encoding {
-            Ok(DecodeState::Chunked(ChunkState::SizeLine))
+            Ok(BodyMode::Chunked(ChunkState::SizeLine))
         } else if let Some(len) = content_length {
             let Ok(len_usize) = usize::try_from(len) else {
                 return Err(ResponseError::TooLarge {
@@ -579,51 +599,53 @@ impl ResponseDecoder {
                 });
             }
             if len_usize == 0 {
-                Ok(DecodeState::Complete)
+                Ok(BodyMode::Complete)
             } else {
-                Ok(DecodeState::ContentLength {
+                Ok(BodyMode::ContentLength {
                     remaining: len_usize,
                 })
             }
         } else {
-            Ok(DecodeState::CloseDelimited)
+            Ok(BodyMode::CloseDelimited)
         }
     }
 
     fn push_body(&mut self, mut input: &[u8]) -> Result<(), ResponseError> {
         while !input.is_empty() {
-            match &mut self.state {
-                DecodeState::Head => unreachable!(),
-                DecodeState::CloseDelimited => {
+            let DecodeState::Body { mode, .. } = &mut self.state else {
+                unreachable!();
+            };
+            match mode {
+                BodyMode::CloseDelimited => {
                     self.body.extend_from_slice(input);
                     self.wire_consumed += input.len();
                     break;
                 }
-                DecodeState::ContentLength { remaining } => {
+                BodyMode::ContentLength { remaining } => {
                     let take = input.len().min(*remaining);
                     self.body.extend_from_slice(&input[..take]);
                     self.wire_consumed += take;
                     *remaining -= take;
                     input = &input[take..];
                     if *remaining == 0 {
-                        self.state = DecodeState::Complete;
+                        *mode = BodyMode::Complete;
                     }
                 }
-                DecodeState::Complete => return Err(ResponseError::TrailingBytes),
-                DecodeState::Chunked(ChunkState::SizeLine) => {
+                BodyMode::Complete => return Err(ResponseError::TrailingBytes),
+                BodyMode::Chunked(ChunkState::SizeLine) => {
                     input = self.push_chunk_size_line(input)?;
                 }
-                DecodeState::Chunked(ChunkState::Data { remaining }) => {
+                BodyMode::Chunked(ChunkState::Data { remaining }) => {
                     let take = input.len().min(*remaining);
                     self.body.extend_from_slice(&input[..take]);
                     self.wire_consumed += take;
                     *remaining -= take;
                     input = &input[take..];
                     if *remaining == 0 {
-                        self.state = DecodeState::Chunked(ChunkState::DataCrlf { saw_cr: false });
+                        *mode = BodyMode::Chunked(ChunkState::DataCrlf { saw_cr: false });
                     }
                 }
-                DecodeState::Chunked(ChunkState::DataCrlf { saw_cr }) => {
+                BodyMode::Chunked(ChunkState::DataCrlf { saw_cr }) => {
                     let byte = input[0];
                     input = &input[1..];
                     self.wire_consumed += 1;
@@ -631,7 +653,7 @@ impl ResponseDecoder {
                         if byte != b'\n' {
                             return Err(ResponseError::MalformedChunk);
                         }
-                        self.state = DecodeState::Chunked(ChunkState::SizeLine);
+                        *mode = BodyMode::Chunked(ChunkState::SizeLine);
                     } else {
                         if byte != b'\r' {
                             return Err(ResponseError::MalformedChunk);
@@ -639,7 +661,7 @@ impl ResponseDecoder {
                         *saw_cr = true;
                     }
                 }
-                DecodeState::Chunked(ChunkState::Trailers { .. }) => {
+                BodyMode::Chunked(ChunkState::Trailers { .. }) => {
                     input = self.push_trailer_line(input)?;
                 }
             }
@@ -661,9 +683,9 @@ impl ResponseDecoder {
         let take = nl + 1;
         self.scratch.extend_from_slice(&input[..take]);
         self.wire_consumed += take;
-        let size = parse_chunk_size_line(&self.scratch)?;
+        let size = Self::parse_chunk_size_line(&self.scratch)?;
         self.scratch.clear();
-        if size == 0 {
+        let next_mode = if size == 0 {
             if self
                 .wire_consumed
                 .checked_add(2)
@@ -673,7 +695,7 @@ impl ResponseDecoder {
                     max_bytes: self.max_bytes,
                 });
             }
-            self.state = DecodeState::Chunked(ChunkState::Trailers { count: 0 });
+            BodyMode::Chunked(ChunkState::Trailers { count: 0 })
         } else {
             let Ok(size_usize) = usize::try_from(size) else {
                 return Err(ResponseError::TooLarge {
@@ -689,10 +711,14 @@ impl ResponseDecoder {
                     max_bytes: self.max_bytes,
                 });
             }
-            self.state = DecodeState::Chunked(ChunkState::Data {
+            BodyMode::Chunked(ChunkState::Data {
                 remaining: size_usize,
-            });
-        }
+            })
+        };
+        let DecodeState::Body { mode, .. } = &mut self.state else {
+            unreachable!();
+        };
+        *mode = next_mode;
         Ok(&input[take..])
     }
 
@@ -712,15 +738,22 @@ impl ResponseDecoder {
         self.wire_consumed += take;
         if self.scratch == b"\r\n" {
             self.scratch.clear();
-            self.state = DecodeState::Complete;
+            let DecodeState::Body { mode, .. } = &mut self.state else {
+                unreachable!();
+            };
+            *mode = BodyMode::Complete;
         } else {
-            let DecodeState::Chunked(ChunkState::Trailers { count }) = &mut self.state else {
+            let DecodeState::Body {
+                mode: BodyMode::Chunked(ChunkState::Trailers { count }),
+                ..
+            } = &mut self.state
+            else {
                 unreachable!();
             };
             if *count >= Self::MAX_TRAILERS {
                 return Err(ResponseError::TooManyTrailers);
             }
-            validate_trailer_line(&self.scratch)?;
+            Self::validate_trailer_line(&self.scratch)?;
             self.scratch.clear();
             *count += 1;
             if self
@@ -745,13 +778,17 @@ impl ResponseDecoder {
     pub fn finish(self) -> Result<DecodedResponse, ResponseError> {
         match self.state {
             DecodeState::Head => Err(ResponseError::TruncatedHead),
-            DecodeState::CloseDelimited | DecodeState::Complete => Ok(DecodedResponse {
-                status: self.status.unwrap_or_default(),
+            DecodeState::Body {
+                status,
+                mode: BodyMode::CloseDelimited | BodyMode::Complete,
+            } => Ok(DecodedResponse {
+                status,
                 body: self.body,
             }),
-            DecodeState::ContentLength { .. } | DecodeState::Chunked(_) => {
-                Err(ResponseError::TruncatedBody)
-            }
+            DecodeState::Body {
+                mode: BodyMode::ContentLength { .. } | BodyMode::Chunked(_),
+                ..
+            } => Err(ResponseError::TruncatedBody),
         }
     }
 
@@ -764,6 +801,68 @@ impl ResponseDecoder {
         let mut decoder = Self::new(max_bytes);
         decoder.push(bytes)?;
         decoder.finish()
+    }
+
+    fn parse_chunk_size_line(line: &[u8]) -> Result<u64, ResponseError> {
+        let Some(content) = line.strip_suffix(b"\r\n") else {
+            return Err(ResponseError::InvalidChunkSize);
+        };
+        if content.contains(&b'\r') {
+            return Err(ResponseError::InvalidChunkSize);
+        }
+        let mut size: u64 = 0;
+        let mut pos = 0;
+        while pos < content.len() {
+            let digit = match content[pos] {
+                b'0'..=b'9' => u64::from(content[pos] - b'0'),
+                b'a'..=b'f' => u64::from(content[pos] - b'a' + 10),
+                b'A'..=b'F' => u64::from(content[pos] - b'A' + 10),
+                _ => break,
+            };
+            size = size
+                .checked_mul(16)
+                .and_then(|n| n.checked_add(digit))
+                .ok_or(ResponseError::InvalidChunkSize)?;
+            pos += 1;
+        }
+        if pos == 0 {
+            return Err(ResponseError::InvalidChunkSize);
+        }
+        let rest = &content[pos..];
+        if !rest.is_empty() {
+            let after_bws = trim_leading_ows(rest);
+            if !after_bws.starts_with(b";") {
+                return Err(ResponseError::InvalidChunkSize);
+            }
+            if after_bws[1..]
+                .iter()
+                .any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f)
+            {
+                return Err(ResponseError::InvalidChunkSize);
+            }
+        }
+        Ok(size)
+    }
+
+    fn validate_trailer_line(line: &[u8]) -> Result<(), ResponseError> {
+        let Some(content) = line.strip_suffix(b"\r\n") else {
+            return Err(ResponseError::MalformedTrailer);
+        };
+        if content.contains(&b'\r') {
+            return Err(ResponseError::MalformedTrailer);
+        }
+        let Some(colon) = content.iter().position(|&b| b == b':') else {
+            return Err(ResponseError::MalformedTrailer);
+        };
+        let name = &content[..colon];
+        let value = &content[colon + 1..];
+        if name.is_empty() || !name.iter().all(|&b| is_tchar(b)) {
+            return Err(ResponseError::MalformedTrailer);
+        }
+        if value.iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+            return Err(ResponseError::MalformedTrailer);
+        }
+        Ok(())
     }
 }
 
@@ -790,47 +889,6 @@ fn trim_ows(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
-fn parse_chunk_size_line(line: &[u8]) -> Result<u64, ResponseError> {
-    let Some(content) = line.strip_suffix(b"\r\n") else {
-        return Err(ResponseError::InvalidChunkSize);
-    };
-    if content.contains(&b'\r') {
-        return Err(ResponseError::InvalidChunkSize);
-    }
-    let mut size: u64 = 0;
-    let mut pos = 0;
-    while pos < content.len() {
-        let digit = match content[pos] {
-            b'0'..=b'9' => u64::from(content[pos] - b'0'),
-            b'a'..=b'f' => u64::from(content[pos] - b'a' + 10),
-            b'A'..=b'F' => u64::from(content[pos] - b'A' + 10),
-            _ => break,
-        };
-        size = size
-            .checked_mul(16)
-            .and_then(|n| n.checked_add(digit))
-            .ok_or(ResponseError::InvalidChunkSize)?;
-        pos += 1;
-    }
-    if pos == 0 {
-        return Err(ResponseError::InvalidChunkSize);
-    }
-    let rest = &content[pos..];
-    if !rest.is_empty() {
-        let after_bws = trim_leading_ows(rest);
-        if !after_bws.starts_with(b";") {
-            return Err(ResponseError::InvalidChunkSize);
-        }
-        if after_bws[1..]
-            .iter()
-            .any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f)
-        {
-            return Err(ResponseError::InvalidChunkSize);
-        }
-    }
-    Ok(size)
-}
-
 fn is_tchar(b: u8) -> bool {
     b.is_ascii_alphanumeric()
         || matches!(
@@ -852,32 +910,11 @@ fn is_tchar(b: u8) -> bool {
         )
 }
 
-fn validate_trailer_line(line: &[u8]) -> Result<(), ResponseError> {
-    let Some(content) = line.strip_suffix(b"\r\n") else {
-        return Err(ResponseError::MalformedTrailer);
-    };
-    if content.contains(&b'\r') {
-        return Err(ResponseError::MalformedTrailer);
-    }
-    let Some(colon) = content.iter().position(|&b| b == b':') else {
-        return Err(ResponseError::MalformedTrailer);
-    };
-    let name = &content[..colon];
-    let value = &content[colon + 1..];
-    if name.is_empty() || !name.iter().all(|&b| is_tchar(b)) {
-        return Err(ResponseError::MalformedTrailer);
-    }
-    if value.iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f) {
-        return Err(ResponseError::MalformedTrailer);
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        Asked, DecodedResponse, HEAD_CHUNKED, HEAD_CLOSE, HttpVersion, ResponseDecoder,
-        ResponseError, Scrape, ScrapeServer, ServerState, StreamResponse,
+        Asked, DecodedResponse, HttpVersion, ResponseDecoder, ResponseError, Scrape, ScrapeServer,
+        ServerState, StreamResponse,
     };
     use crate::render::{MetricsPages, PrometheusEncoder};
     use crate::{BuildInfo, MemoryMetrics, MetricsRead};
@@ -915,8 +952,8 @@ mod tests {
 
     #[test]
     fn static_head_and_error_lengths_match_spec() {
-        assert_eq!(HEAD_CHUNKED.len(), 122);
-        assert_eq!(HEAD_CLOSE.len(), 94);
+        assert_eq!(StreamResponse::HEAD_CHUNKED.len(), 122);
+        assert_eq!(StreamResponse::HEAD_CLOSE.len(), 94);
         assert_eq!(Asked::NotFound.fixed_response().unwrap().len(), 64);
         assert_eq!(Asked::MethodNotAllowed.fixed_response().unwrap().len(), 85);
         assert_eq!(Asked::Malformed.fixed_response().unwrap().len(), 66);
@@ -959,22 +996,22 @@ mod tests {
             let wire = drain_server(&mut server, &pages, step);
             assert!(server.is_finished());
             if expect_chunked {
-                assert!(wire.starts_with(HEAD_CHUNKED));
+                assert!(wire.starts_with(StreamResponse::HEAD_CHUNKED));
                 assert!(wire.ends_with(b"0\r\n\r\n"));
                 assert!(
-                    !wire[..HEAD_CHUNKED.len()]
+                    !wire[..StreamResponse::HEAD_CHUNKED.len()]
                         .windows(14)
                         .any(|w| w == b"Content-Length")
                 );
             } else {
-                assert!(wire.starts_with(HEAD_CLOSE));
+                assert!(wire.starts_with(StreamResponse::HEAD_CLOSE));
                 assert!(
-                    !wire[..HEAD_CLOSE.len()]
+                    !wire[..StreamResponse::HEAD_CLOSE.len()]
                         .windows(17)
                         .any(|w| w == b"Transfer-Encoding")
                 );
                 assert!(
-                    !wire[..HEAD_CLOSE.len()]
+                    !wire[..StreamResponse::HEAD_CLOSE.len()]
                         .windows(14)
                         .any(|w| w == b"Content-Length")
                 );
@@ -1007,7 +1044,7 @@ mod tests {
         };
         let wire11 = drain_server(&mut h11, &pages, usize::MAX);
         assert!(h11.is_finished());
-        let mut expected11 = HEAD_CHUNKED.to_vec();
+        let mut expected11 = StreamResponse::HEAD_CHUNKED.to_vec();
         expected11.extend_from_slice(b"0\r\n\r\n");
         assert_eq!(wire11, expected11);
         assert_eq!(
@@ -1026,7 +1063,7 @@ mod tests {
         };
         let wire10 = drain_server(&mut h10, &pages, usize::MAX);
         assert!(h10.is_finished());
-        assert_eq!(wire10, HEAD_CLOSE);
+        assert_eq!(wire10, StreamResponse::HEAD_CLOSE);
         assert_eq!(
             ResponseDecoder::decode_all(&wire10, 1024).unwrap(),
             DecodedResponse {

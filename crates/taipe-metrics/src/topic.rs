@@ -12,9 +12,7 @@ use std::time::Duration;
 
 use taipe_sys::{ReadOnlyTable, SharedTable};
 
-use crate::render::{
-    ActiveHistogram, BufferFull, HelpTypeEmitter, SliceWriter, label_value, write_hex_bytes,
-};
+use crate::render::{ActiveHistogram, BufferFull, HelpTypeEmitter, SliceWriter, label_value};
 use crate::{Buckets, CounterUnit, Kind, Label, Labels, Observed, Unit};
 
 /// Declares a [`TopicTable`] in a static, and one identifier constant per
@@ -383,7 +381,7 @@ impl TopicInfoEmitter {
                             TopicInfoPart::Prefix => {
                                 let written = out.atomic(|out| {
                                     out.push_str("taipe_topic_info{topic=\"")?;
-                                    write_hex_bytes(&entry.id, out)?;
+                                    out.write_hex(&entry.id)?;
                                     out.push_str("\",name=\"")
                                 });
                                 if written.is_err() {
@@ -494,7 +492,7 @@ impl TopicMetric {
         out.push_str(self.owner)?;
         out.push_str("\",topic=\"")?;
         match topic {
-            TopicLabel::Id(id) => write_hex_bytes(id, out)?,
+            TopicLabel::Id(id) => out.write_hex(id)?,
             TopicLabel::Other => out.push_str("other")?,
         }
         out.push_bytes(b"\"")?;
