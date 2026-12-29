@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read, Write as _};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -279,6 +279,57 @@ fn identity(
     })
 }
 
+fn dir_allocated_bytes(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![dir.to_owned()];
+    while let Some(next) = stack.pop() {
+        for entry in fs::read_dir(&next).unwrap() {
+            let entry = entry.unwrap();
+            let ft = entry.file_type().unwrap();
+            if ft.is_file() {
+                total += fs::symlink_metadata(entry.path()).unwrap().blocks() * 512;
+            } else if ft.is_dir() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    total
+}
+
+fn topic_dir_bytes(data: &Path, topic: TopicId) -> (u64, u64) {
+    (
+        dir_allocated_bytes(log_path(data, topic).parent().unwrap()),
+        dir_allocated_bytes(index_path(data, topic).parent().unwrap()),
+    )
+}
+
+fn check_storage(records: &[Value], data: &Path, logs: u64, indexes: u64) -> Value {
+    let storage = of(records, "storage").pop().unwrap();
+    assert_eq!(
+        storage["control_bytes"],
+        dir_allocated_bytes(&data.join("control"))
+    );
+    assert_eq!(storage["logs_bytes"], logs);
+    assert_eq!(storage["indexes_bytes"], indexes);
+    assert_eq!(storage["tmp_bytes"], 0);
+    let total = storage["filesystem_bytes"].as_u64().unwrap();
+    let avail = storage["filesystem_available_bytes"].as_u64().unwrap();
+    assert!(total > 0 && avail <= total);
+    storage
+}
+
+fn missing_storage() -> Value {
+    json!({
+        "kind": "storage",
+        "control_bytes": 0,
+        "logs_bytes": 0,
+        "indexes_bytes": 0,
+        "tmp_bytes": 0,
+        "filesystem_bytes": null,
+        "filesystem_available_bytes": null,
+    })
+}
+
 fn no_socket() -> Value {
     json!({
         "kind": "server",
@@ -314,6 +365,14 @@ fn a_topic_behind_its_log_is_told_from_one_indexed_whole() {
     let (code, records) = status(dir.path());
 
     assert_eq!(code, 0);
+    let (alpha_log_bytes, alpha_index_bytes) = topic_dir_bytes(&data, ALPHA);
+    let (beta_log_bytes, beta_index_bytes) = topic_dir_bytes(&data, BETA);
+    let storage = check_storage(
+        &records,
+        &data,
+        alpha_log_bytes + beta_log_bytes,
+        alpha_index_bytes + beta_index_bytes,
+    );
     assert_eq!(
         records,
         [
@@ -328,6 +387,8 @@ fn a_topic_behind_its_log_is_told_from_one_indexed_whole() {
                     "index_position": 4,
                     "entries_behind": 0,
                     "last_append": "2023-11-14T22:13:20.250Z",
+                    "log_bytes": alpha_log_bytes,
+                    "index_bytes": alpha_index_bytes,
                 })
             ),
             stream_record(BETA, &stream(7, "z"), "2023-11-14T22:13:22.500Z"),
@@ -341,6 +402,8 @@ fn a_topic_behind_its_log_is_told_from_one_indexed_whole() {
                     "index_position": 1,
                     "entries_behind": 5,
                     "last_append": "2023-11-14T22:13:22.500Z",
+                    "log_bytes": beta_log_bytes,
+                    "index_bytes": beta_index_bytes,
                 })
             ),
             json!({
@@ -353,6 +416,8 @@ fn a_topic_behind_its_log_is_told_from_one_indexed_whole() {
                 "index_position": null,
                 "entries_behind": null,
                 "last_append": null,
+                "log_bytes": null,
+                "index_bytes": null,
                 "log_error": null,
                 "index_error": null,
             }),
@@ -371,6 +436,7 @@ fn a_topic_behind_its_log_is_told_from_one_indexed_whole() {
                 &json!("2023-11-14T22:13:21.000Z")
             ),
             identity(9, "reader", None, &Value::Null, &Value::Null),
+            storage,
             no_socket(),
         ]
     );
@@ -389,6 +455,8 @@ fn a_topic_with_no_index_yet_is_behind_by_its_whole_log() {
     let (code, records) = status(dir.path());
 
     assert_eq!(code, 0);
+    let alpha_log_bytes = dir_allocated_bytes(log_path(&data, ALPHA).parent().unwrap());
+    let beta_index_bytes = dir_allocated_bytes(index_path(&data, BETA).parent().unwrap());
     let topics = of(&records, "topic");
     assert_eq!(
         topics[0],
@@ -401,6 +469,8 @@ fn a_topic_with_no_index_yet_is_behind_by_its_whole_log() {
                 "index_position": null,
                 "entries_behind": 2,
                 "last_append": PRINTED,
+                "log_bytes": alpha_log_bytes,
+                "index_bytes": null,
             })
         )
     );
@@ -415,6 +485,8 @@ fn a_topic_with_no_index_yet_is_behind_by_its_whole_log() {
                 "index_position": 0,
                 "entries_behind": null,
                 "last_append": null,
+                "log_bytes": null,
+                "index_bytes": beta_index_bytes,
             })
         )
     );
@@ -454,6 +526,9 @@ fn a_topic_whose_database_is_broken_is_reported_and_the_others_still_are() {
     let (code, records) = status(dir.path());
 
     assert_eq!(code, 1);
+    let alpha_log_bytes = dir_allocated_bytes(log_path(&data, ALPHA).parent().unwrap());
+    let alpha_index_bytes = dir_allocated_bytes(index_path(&data, ALPHA).parent().unwrap());
+    let beta_log_bytes = dir_allocated_bytes(log_path(&data, BETA).parent().unwrap());
     let topics = of(&records, "topic");
     assert_eq!(topics.len(), 4);
     assert_eq!(
@@ -467,12 +542,16 @@ fn a_topic_whose_database_is_broken_is_reported_and_the_others_still_are() {
                 "index_position": 1,
                 "entries_behind": 0,
                 "last_append": PRINTED,
+                "log_bytes": alpha_log_bytes,
+                "index_bytes": alpha_index_bytes,
             })
         )
     );
     assert_eq!(topics[1]["name"], "beta");
     assert!(topics[1]["log_error"].is_string(), "{}", topics[1]);
     assert_eq!(topics[1]["index_error"], Value::Null);
+    assert_eq!(topics[1]["log_bytes"], beta_log_bytes);
+    assert_eq!(topics[1]["index_bytes"], Value::Null);
     for field in [
         "log_end",
         "streams",
@@ -484,6 +563,8 @@ fn a_topic_whose_database_is_broken_is_reported_and_the_others_still_are() {
     }
     assert_eq!(topics[2]["name"], "gamma");
     assert_eq!(topics[2]["state"], "deleted");
+    assert_eq!(topics[2]["log_bytes"], Value::Null);
+    assert_eq!(topics[2]["index_bytes"], Value::Null);
     assert_eq!(topics[2]["log_error"], Value::Null);
     assert_eq!(topics[2]["index_error"], Value::Null);
     assert_eq!(
@@ -497,6 +578,8 @@ fn a_topic_whose_database_is_broken_is_reported_and_the_others_still_are() {
                 "index_position": null,
                 "entries_behind": null,
                 "last_append": null,
+                "log_bytes": null,
+                "index_bytes": null,
             })
         )
     );
@@ -714,7 +797,7 @@ fn a_data_directory_without_a_control_database_holds_nothing() {
     let (code, records) = status(dir.path());
 
     assert_eq!(code, 0);
-    assert_eq!(records, [no_socket()]);
+    assert_eq!(records, [missing_storage(), no_socket()]);
 }
 
 #[test]
@@ -771,10 +854,22 @@ fn a_server_is_read_with_its_processes_and_once_stopped_without() {
             let (code, records) = status(dir.path());
             assert_eq!(code, 0);
             running = records;
-            of(&running, "topic")[0] == topic(TOPIC, "topic", &indexed)
+            let got = &of(&running, "topic")[0];
+            got["log_end"] == 2
+                && got["streams"] == 1
+                && got["index_position"] == 2
+                && got["entries_behind"] == 0
+                && got["last_append"] == PRINTED
+                && got["log_bytes"].as_u64().is_some_and(|b| b > 0)
+                && got["index_bytes"].as_u64().is_some_and(|b| b > 0)
         },
         "status of the topic indexed",
     );
+    let storage = of(&running, "storage");
+    assert_eq!(storage.len(), 1);
+    assert!(storage[0]["filesystem_bytes"].as_u64().unwrap() > 0);
+    assert!(storage[0]["logs_bytes"].as_u64().unwrap() > 0);
+    assert!(storage[0]["indexes_bytes"].as_u64().unwrap() > 0);
     assert_eq!(
         of(&running, "server"),
         [json!({
@@ -815,7 +910,12 @@ fn a_server_is_read_with_its_processes_and_once_stopped_without() {
     let (code, stopped) = status(dir.path());
 
     assert_eq!(code, 0);
-    assert_eq!(of(&stopped, "topic"), [topic(TOPIC, "topic", &indexed)]);
+    let stopped_log_bytes = dir_allocated_bytes(log_path(&data, TOPIC).parent().unwrap());
+    let stopped_index_bytes = dir_allocated_bytes(index_path(&data, TOPIC).parent().unwrap());
+    let mut expected = indexed.clone();
+    expected["log_bytes"] = json!(stopped_log_bytes);
+    expected["index_bytes"] = json!(stopped_index_bytes);
+    assert_eq!(of(&stopped, "topic"), [topic(TOPIC, "topic", &expected)]);
     let server = &of(&stopped, "server")[0];
     assert_eq!(server["processes"], false);
     assert_eq!(server["reason"], "unreachable");
@@ -1037,6 +1137,8 @@ fn a_topic_whose_databases_cannot_be_reached_is_reported_and_read_no_further() {
     for field in READ_FIELDS {
         assert_eq!(alpha[field], Value::Null, "{field}");
     }
+    assert_eq!(alpha["log_bytes"], Value::Null);
+    assert_eq!(alpha["index_bytes"], Value::Null);
     assert_eq!(of(&records, "topic")[1]["log_error"], Value::Null);
 }
 
@@ -1152,14 +1254,66 @@ fn a_metrics_socket_path_too_long_for_an_address_is_unreachable() {
     assert_eq!(code, 0);
     assert_eq!(
         records,
-        [json!({
-            "kind": "server",
-            "processes": false,
-            "reason": "unreachable",
-            "error": io::Error::from_raw_os_error(Errno::NAMETOOLONG.raw_os_error()).to_string(),
-            "socket": socket.display().to_string(),
-        })]
+        [
+            missing_storage(),
+            json!({
+                "kind": "server",
+                "processes": false,
+                "reason": "unreachable",
+                "error": io::Error::from_raw_os_error(Errno::NAMETOOLONG.raw_os_error()).to_string(),
+                "socket": socket.display().to_string(),
+            })
+        ]
     );
+}
+
+#[test]
+fn storage_record_measures_custom_temp_and_reports_null_on_unreadable_tree() {
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    let custom_tmp = dir.path().join("custom-tmp");
+    fs::create_dir_all(&custom_tmp).unwrap();
+    fs::write(custom_tmp.join("spill.tmp"), vec![b't'; 8192]).unwrap();
+    registry(&data);
+    fs::create_dir_all(data.join("logs")).unwrap();
+    fs::create_dir_all(data.join("indexes")).unwrap();
+    fs::write(
+        dir.path().join("server.toml"),
+        format!(
+            "data = \"{}\"\nkey = \"server.key\"\n[temp]\npath = \"{}\"\n\
+             [ingest.worker]\nrules = []\n",
+            data.display(),
+            custom_tmp.display()
+        ),
+    )
+    .unwrap();
+
+    let expected_tmp = dir_allocated_bytes(&custom_tmp);
+    let (code, records) = status(dir.path());
+    assert_eq!(code, 0);
+    let kinds: Vec<&str> = records
+        .iter()
+        .map(|r| r["kind"].as_str().unwrap())
+        .collect();
+    let last_identity = kinds.iter().rposition(|&k| k == "identity").unwrap();
+    let storage_pos = kinds.iter().position(|&k| k == "storage").unwrap();
+    let server_pos = kinds.iter().position(|&k| k == "server").unwrap();
+    assert_eq!(storage_pos, last_identity + 1);
+    assert_eq!(server_pos, storage_pos + 1);
+    assert_eq!(records[storage_pos]["tmp_bytes"], expected_tmp);
+    assert!(records[storage_pos]["filesystem_bytes"].as_u64().unwrap() > 0);
+
+    // Non-ENOENT error on a tree root yields null for that field and still exits 0.
+    let privileged = rustix::process::geteuid().is_root();
+    if !privileged {
+        let _unreadable = Unsearchable::new(vec![custom_tmp.clone()]);
+        let (code, records) = status(dir.path());
+        assert_eq!(code, 0);
+        let storage = &of(&records, "storage")[0];
+        assert_eq!(storage["tmp_bytes"], Value::Null);
+        assert_eq!(storage["logs_bytes"], 0);
+        assert_eq!(storage["indexes_bytes"], 0);
+    }
 }
 
 /// Waits until `fd` is ready to read, failing past [`WITHIN`].

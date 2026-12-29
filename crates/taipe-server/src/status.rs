@@ -23,11 +23,14 @@ use taipe_metrics::table::{
     EXITS, ExitReason, INDEX_UNRECOGNISED_ENTRIES, LAST_EXIT_FAILED, NOT_SERVING, Process, RUNNING,
     START_TIMESTAMP, STARTS,
 };
-use taipe_sqlite::{SqliteIndexReader, SqliteReader, SqliteRegistryReader, index_path, log_path};
+use taipe_sqlite::{
+    SqliteIndexReader, SqliteReader, SqliteRegistryReader, Trees, index_path, log_path,
+};
 
 use crate::ServerConfig;
 use crate::admin_cli::topic_json;
 use crate::json;
+use crate::storage;
 
 /// Prints each topic's log end and index position, each stream's append
 /// time, each identity's streams, and the state of each process as the
@@ -105,6 +108,11 @@ impl StatusArgs {
             });
             writeln!(out, "{line}")?;
         }
+        writeln!(
+            out,
+            "{}",
+            StorageReading::read(&config.data, &config.temp()).json()
+        )?;
         let socket = self
             .metrics_socket
             .clone()
@@ -148,7 +156,8 @@ impl StatusArgs {
     }
 }
 
-/// What `status` read of a topic's databases; `None` where it read nothing.
+/// What `status` read of a topic's databases and directories; `None` where it
+/// read nothing.
 #[derive(Default)]
 struct TopicReading {
     index_position: Option<Lsn>,
@@ -156,6 +165,53 @@ struct TopicReading {
     log_end: Option<Lsn>,
     identities: Option<Vec<IdentityStreams>>,
     log_error: Option<StorageError>,
+    log_bytes: Option<u64>,
+    index_bytes: Option<u64>,
+}
+
+/// On-disk tree sizes and data-filesystem capacity read by `status`.
+struct StorageReading {
+    control: Option<u64>,
+    logs: Option<u64>,
+    indexes: Option<u64>,
+    tmp: Option<u64>,
+    filesystem_total: Option<u64>,
+    filesystem_available: Option<u64>,
+}
+
+impl StorageReading {
+    fn read(data: &Path, temp_dir: &Path) -> Self {
+        let tree_bytes = |path: &Path| match storage::dir_bytes(path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Some(0),
+            Err(_) => None,
+        };
+        let trees = Trees::of(data);
+        let (filesystem_total, filesystem_available) = match storage::filesystem_space(data) {
+            Ok((total, available)) => (Some(total), Some(available)),
+            Err(_) => (None, None),
+        };
+        Self {
+            control: tree_bytes(&trees.control),
+            logs: tree_bytes(&trees.logs),
+            indexes: tree_bytes(&trees.indexes),
+            tmp: tree_bytes(temp_dir),
+            filesystem_total,
+            filesystem_available,
+        }
+    }
+
+    fn json(&self) -> Value {
+        json!({
+            "kind": "storage",
+            "control_bytes": self.control,
+            "logs_bytes": self.logs,
+            "indexes_bytes": self.indexes,
+            "tmp_bytes": self.tmp,
+            "filesystem_bytes": self.filesystem_total,
+            "filesystem_available_bytes": self.filesystem_available,
+        })
+    }
 }
 
 /// Why `status` stopped reading a topic's log: the log failed, or printing
@@ -190,10 +246,16 @@ impl TopicReading {
         if !topic.is_live() {
             return Ok(reading);
         }
-        reading.index_error = reading
-            .read_index(&index_path(data, topic.id), topic.id, ceiling)
-            .err();
-        match reading.read_log(&log_path(data, topic.id), topic.id, out) {
+        let index_file = index_path(data, topic.id);
+        let log_file = log_path(data, topic.id);
+        reading.index_bytes = index_file
+            .parent()
+            .and_then(|dir| storage::dir_bytes(dir).ok());
+        reading.log_bytes = log_file
+            .parent()
+            .and_then(|dir| storage::dir_bytes(dir).ok());
+        reading.index_error = reading.read_index(&index_file, topic.id, ceiling).err();
+        match reading.read_log(&log_file, topic.id, out) {
             Ok(()) => {}
             Err(Unread::Log(error)) => reading.log_error = Some(error),
             Err(Unread::Out(error)) => return Err(error),
@@ -291,6 +353,8 @@ impl TopicReading {
                 .max()
                 .and_then(StatusArgs::printed_time)
         );
+        json["log_bytes"] = json!(self.log_bytes);
+        json["index_bytes"] = json!(self.index_bytes);
         json["log_error"] = json!(self.log_error.as_ref().map(ToString::to_string));
         json["index_error"] = json!(self.index_error.as_ref().map(ToString::to_string));
         json
@@ -689,9 +753,11 @@ mod tests {
         EXITS, ExitReason, INDEX_UNRECOGNISED_ENTRIES, LAST_EXIT_FAILED, NOT_SERVING, Process,
         RUNNING, START_TIMESTAMP, STARTS, TABLE,
     };
+    use taipe_metrics::topic::TOPIC_TABLE;
     use taipe_metrics::{
         Asked, BuildInfo, Counter, Gauge, Histogram, Label, MemoryMetrics, MetricsRead,
-        MetricsWrite, Observed,
+        MetricsWrite, Observed, TopicCounter, TopicEntry, TopicGauge, TopicHistogram,
+        TopicManifest, TopicMetricsRead, TopicSlot,
     };
     use tempfile::TempDir;
 
@@ -710,6 +776,28 @@ mod tests {
         }
 
         fn histogram(&self, histogram: Histogram) -> Observed {
+            Observed {
+                buckets: vec![u64::MAX; histogram.buckets().bounds()],
+                above: u64::MAX,
+                sum: u64::MAX,
+            }
+        }
+    }
+
+    impl TopicMetricsRead for Full {
+        fn tracked_len(&self) -> usize {
+            TopicManifest::MAX_TOPICS
+        }
+
+        fn counter(&self, _: TopicSlot, _: TopicCounter) -> u64 {
+            u64::MAX
+        }
+
+        fn gauge(&self, _: TopicSlot, _: TopicGauge) -> u64 {
+            u64::MAX
+        }
+
+        fn histogram(&self, _: TopicSlot, histogram: TopicHistogram) -> Observed {
             Observed {
                 buckets: vec![u64::MAX; histogram.buckets().bounds()],
                 above: u64::MAX,
@@ -774,6 +862,29 @@ mod tests {
             .iter()
             .map(|&process| (process, &Full as &dyn MetricsRead))
             .collect();
+
+        let entries: Vec<TopicEntry> = (0..TopicManifest::MAX_TOPICS)
+            .map(|i| {
+                #[expect(clippy::cast_possible_truncation)]
+                TopicEntry {
+                    id: [i as u8; 16],
+                    name: "\"".repeat(TopicManifest::MAX_NAME_BYTES),
+                }
+            })
+            .collect();
+        let manifest = TopicManifest::new(entries).unwrap();
+        let mut topic_owners: Vec<&str> = TOPIC_TABLE
+            .metrics()
+            .iter()
+            .map(|metric| metric.owner)
+            .collect();
+        topic_owners.sort_unstable();
+        topic_owners.dedup();
+        let topic_pages: Vec<(&str, &dyn TopicMetricsRead)> = topic_owners
+            .iter()
+            .map(|&owner| (owner, &Full as &dyn TopicMetricsRead))
+            .collect();
+
         let answer = Asked::Metrics.response(|out| {
             BuildInfo {
                 sha256: [0xff; 32],
@@ -782,8 +893,42 @@ mod tests {
             }
             .render(out);
             TABLE.render(&pages, out);
+            manifest.render_info(out);
+            TOPIC_TABLE.render(&manifest, &topic_pages, out);
         });
         assert!(answer.len() <= Limits::SCRAPE.bytes, "{}", answer.len());
+        assert!(ProcessState::parse(&answer).is_ok());
+    }
+
+    #[test]
+    fn process_state_parser_tolerates_topic_info_with_arbitrary_escaped_utf8() {
+        let manifest = TopicManifest::new(vec![
+            TopicEntry {
+                id: [0x01; 16],
+                name: "space {braces} \"quote\" \\slash\nline\r日本語".to_owned(),
+            },
+            TopicEntry {
+                id: [0x02; 16],
+                name: "taipe_starter_process_starts_total{process=\"admin\"} 99".to_owned(),
+            },
+        ])
+        .unwrap();
+        let starter = recorded();
+        let indexer = MemoryMetrics::new();
+        indexer.add(INDEX_UNRECOGNISED_ENTRIES, 3);
+        let response = Asked::Metrics.response(|out| {
+            BuildInfo {
+                sha256: [0xab; 32],
+                version: "v1",
+                label: "label",
+            }
+            .render(out);
+            TABLE.render(&[("starter", &starter), ("indexer", &indexer)], out);
+            manifest.render_info(out);
+        });
+        let parsed = ProcessState::parse(&response).unwrap();
+        let admin = parsed.iter().find(|p| p.name == "admin").unwrap();
+        assert_eq!(admin.starts, 1);
     }
 
     #[test]
