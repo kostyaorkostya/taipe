@@ -539,9 +539,10 @@ impl<L> Copy for TopicCounter<L> {}
 impl<L: Labels> TopicCounter<L> {
     /// # Panics
     ///
-    /// Panics if `metric.kind` is not [`Kind::Histogram`].
+    /// Panics if `metric.kind` is not [`Kind::Counter`].
     #[must_use]
     pub const fn row(metric: &TopicMetric) -> Self {
+        assert!(matches!(metric.kind, Kind::Counter(_)), "not a counter");
         Self {
             owner: metric.owner,
             first: metric.first,
@@ -600,9 +601,10 @@ impl<L> Copy for TopicGauge<L> {}
 impl<L: Labels> TopicGauge<L> {
     /// # Panics
     ///
-    /// Panics if `metric.kind` is not [`Kind::Histogram`].
+    /// Panics if `metric.kind` is not [`Kind::Gauge`].
     #[must_use]
     pub const fn row(metric: &TopicMetric) -> Self {
+        assert!(matches!(metric.kind, Kind::Gauge), "not a gauge");
         Self {
             owner: metric.owner,
             first: metric.first,
@@ -1411,58 +1413,40 @@ mod tests {
             Err(ManifestError::TrailingBytes)
         );
 
-        let mut out_of_order = Vec::new();
-        out_of_order.extend_from_slice(&2u32.to_le_bytes());
-        out_of_order.extend_from_slice(&id(2));
-        out_of_order.extend_from_slice(&1u16.to_le_bytes());
-        out_of_order.push(b'b');
-        out_of_order.extend_from_slice(&id(1));
-        out_of_order.extend_from_slice(&1u16.to_le_bytes());
-        out_of_order.push(b'a');
+        let raw = |entries: &[([u8; 16], u16, &[u8])]| {
+            let mut bytes = Vec::new();
+            #[expect(clippy::cast_possible_truncation)]
+            bytes.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+            for &(entry_id, len, name) in entries {
+                bytes.extend_from_slice(&entry_id);
+                bytes.extend_from_slice(&len.to_le_bytes());
+                bytes.extend_from_slice(name);
+            }
+            bytes
+        };
+
         assert_eq!(
-            TopicManifest::decode(&out_of_order),
+            TopicManifest::decode(&raw(&[(id(2), 1, b"b"), (id(1), 1, b"a")])),
             Err(ManifestError::OutOfOrderOrDuplicate)
         );
-
-        let mut duplicate = Vec::new();
-        duplicate.extend_from_slice(&2u32.to_le_bytes());
-        duplicate.extend_from_slice(&id(1));
-        duplicate.extend_from_slice(&1u16.to_le_bytes());
-        duplicate.push(b'a');
-        duplicate.extend_from_slice(&id(1));
-        duplicate.extend_from_slice(&1u16.to_le_bytes());
-        duplicate.push(b'b');
         assert_eq!(
-            TopicManifest::decode(&duplicate),
+            TopicManifest::decode(&raw(&[(id(1), 1, b"a"), (id(1), 1, b"b")])),
             Err(ManifestError::OutOfOrderOrDuplicate)
         );
-
-        let mut bad_utf8 = Vec::new();
-        bad_utf8.extend_from_slice(&1u32.to_le_bytes());
-        bad_utf8.extend_from_slice(&id(1));
-        bad_utf8.extend_from_slice(&2u16.to_le_bytes());
-        bad_utf8.extend_from_slice(&[0xff, 0xfe]);
         assert_eq!(
-            TopicManifest::decode(&bad_utf8),
+            TopicManifest::decode(&raw(&[(id(1), 2, &[0xff, 0xfe])])),
             Err(ManifestError::InvalidUtf8)
         );
-
-        let mut zero_len = Vec::new();
-        zero_len.extend_from_slice(&1u32.to_le_bytes());
-        zero_len.extend_from_slice(&id(1));
-        zero_len.extend_from_slice(&0u16.to_le_bytes());
         assert_eq!(
-            TopicManifest::decode(&zero_len),
+            TopicManifest::decode(&raw(&[(id(1), 0, b"")])),
             Err(ManifestError::InvalidNameLength { len: 0 })
         );
-
-        let mut short_name = Vec::new();
-        short_name.extend_from_slice(&1u32.to_le_bytes());
-        short_name.extend_from_slice(&id(1));
-        short_name.extend_from_slice(&4u16.to_le_bytes());
-        short_name.extend_from_slice(b"ab");
         assert_eq!(
-            TopicManifest::decode(&short_name),
+            TopicManifest::decode(&raw(&[(id(1), 129, &[b'a'; 129])])),
+            Err(ManifestError::InvalidNameLength { len: 129 })
+        );
+        assert_eq!(
+            TopicManifest::decode(&raw(&[(id(1), 4, b"ab")])),
             Err(ManifestError::Truncated)
         );
     }
@@ -1567,6 +1551,40 @@ mod tests {
             ingest_restarted.counter(TopicSlot::Other, fixture::APPENDS),
             7
         );
+
+        let query_fd =
+            TopicMetricsPage::create(&fixture::TABLE, "query-worker", manifest.len()).unwrap();
+        let query_page =
+            TopicMetricsPage::start(&query_fd, &fixture::TABLE, "query-worker", &manifest).unwrap();
+        let search = fixture::RUN_DURATION.at(FixtureMethod::Search);
+        query_page.observe(id(0x01), search, 1);
+        query_page.observe(id(0x99), search, 10);
+        let kept_tracked = query_page.histogram(TopicSlot::Tracked(0), search);
+        let kept_other = query_page.histogram(TopicSlot::Other, search);
+        drop(query_page);
+
+        let query_restarted =
+            TopicMetricsPage::start(&query_fd, &fixture::TABLE, "query-worker", &manifest).unwrap();
+        assert_eq!(
+            query_restarted.histogram(TopicSlot::Tracked(0), search),
+            kept_tracked
+        );
+        assert_eq!(
+            query_restarted.histogram(TopicSlot::Other, search),
+            kept_other
+        );
+    }
+
+    #[test]
+    #[should_panic = "not a counter"]
+    fn topic_counter_row_panics_on_non_counter() {
+        let _ = TopicCounter::<()>::row(&fixture::TABLE.metrics()[0]);
+    }
+
+    #[test]
+    #[should_panic = "not a gauge"]
+    fn topic_gauge_row_panics_on_non_gauge() {
+        let _ = TopicGauge::<()>::row(&fixture::TABLE.metrics()[2]);
     }
 
     #[test]
