@@ -1384,6 +1384,7 @@ mod tests {
         for args in [
             &["search"][..],
             &["search", "--since", "7d"],
+            &["search", "--since=7d"],
             &["search", "--until", "1h"],
             &["search", "--kind", "prompt"],
             &["search", "--tool", "Bash"],
@@ -1399,6 +1400,29 @@ mod tests {
         assert_eq!(
             request(&["search", "--json"]),
             Err(Usage(format!("{expected} --json")))
+        );
+        let attached_global = parse(
+            "taipe",
+            &["--config=c.toml", &format!("--topic={TOPIC}"), "search"],
+        )
+        .unwrap();
+        assert_eq!(attached_global.config, Some(PathBuf::from("c.toml")));
+        assert_eq!(attached_global.topic, Some(TOPIC.parse().unwrap()));
+        let attached_invocation = Invocation {
+            program: "taipe".to_owned(),
+            config: attached_global
+                .config
+                .as_ref()
+                .map(|config| config.display().to_string()),
+            topic: attached_global.topic,
+        };
+        assert_eq!(
+            attached_global.command.request(now(), &attached_invocation),
+            Err(Usage(format!(
+                "search requires at least one term (as a positional argument or after -e); use \
+                 `session` with a handle to browse one session, or list sessions with: taipe \
+                 --config c.toml --topic {TOPIC} sessions"
+            )))
         );
         let without_topic = parse("taipe", &["search"])
             .unwrap()
@@ -1617,13 +1641,28 @@ mod tests {
         };
         assert_eq!(show.before, Some(0));
 
-        for (args, expected) in [
-            (&["search", "error", "--since=bogus"][..], "--since"),
-            (&["search", "error", "--limit="], "--limit"),
+        for (args, expected, detail) in [
+            (
+                &["search", "error", "--since=bogus"][..],
+                "--since",
+                "neither a while ago",
+            ),
+            (
+                &["search", "error", "--since=-5m"],
+                "--since",
+                "neither a while ago",
+            ),
+            (
+                &["search", "error", "--until=-5m"],
+                "--until",
+                "neither a while ago",
+            ),
+            (&["search", "error", "--limit="], "--limit", ""),
         ] {
             let err = parsed(args).unwrap_err();
             assert!(err.status.is_err(), "{args:?}");
             assert!(err.output.contains(expected), "{args:?}: {}", err.output);
+            assert!(err.output.contains(detail), "{args:?}: {}", err.output);
             assert!(!err.output.contains("-e "), "{args:?}: {}", err.output);
         }
 

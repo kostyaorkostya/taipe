@@ -214,6 +214,7 @@ fn search_without_terms_exits_2_before_reading_any_configuration() {
     for words in [
         &["search"][..],
         &["search", "--since", "7d"],
+        &["search", "--since=7d"],
         &["search", "--kind", "prompt"],
         &["search", "--tool", "Bash"],
         &["search", "--not", "panic"],
@@ -234,6 +235,27 @@ fn search_without_terms_exits_2_before_reading_any_configuration() {
     assert_eq!(
         String::from_utf8_lossy(&json.stderr),
         format!("{} --json\n", expected.trim_end())
+    );
+    let mut attached_global = Command::new(BIN);
+    attached_global
+        .env_clear()
+        .env("XDG_CONFIG_HOME", xdg.path());
+    if let Some(profile) = env::var_os(PROFILE_VAR) {
+        attached_global.env(PROFILE_VAR, profile);
+    }
+    let attached_global = attached_global
+        .args(["--config=c.toml", &format!("--topic={TOPIC}"), "search"])
+        .output()
+        .unwrap();
+    assert_eq!(attached_global.status.code(), Some(2));
+    assert_eq!(String::from_utf8_lossy(&attached_global.stdout), "");
+    assert_eq!(
+        String::from_utf8_lossy(&attached_global.stderr),
+        format!(
+            "search requires at least one term (as a positional argument or after -e); use \
+             `session` with a handle to browse one session, or list sessions with: taipe \
+             --config c.toml --topic {TOPIC} sessions\n"
+        )
     );
 }
 
@@ -821,14 +843,26 @@ fn attached_option_values_work_through_the_binary() {
         taipe::skill::Skill::TEXT
     );
 
-    for (bad, expected) in [
-        (&["search", "foo", "--json=true"][..], "-e --json=true"),
-        (&["search", "foo", "--since=bogus"], "--since"),
+    let refused_switch = taipe(xdg.path(), &["search", "foo", "--json=true"]);
+    assert_eq!(refused_switch.status.code(), Some(2));
+    assert_eq!(String::from_utf8_lossy(&refused_switch.stdout), "");
+    assert!(
+        String::from_utf8_lossy(&refused_switch.stderr).contains("-e --json=true"),
+        "{}",
+        String::from_utf8_lossy(&refused_switch.stderr)
+    );
+
+    for (bad, flag) in [
+        (&["search", "foo", "--since=bogus"][..], "--since"),
+        (&["search", "foo", "--since=-5m"], "--since"),
+        (&["search", "foo", "--until=-5m"], "--until"),
     ] {
         let refused = taipe(xdg.path(), bad);
         assert_eq!(refused.status.code(), Some(2), "{bad:?}");
         assert_eq!(String::from_utf8_lossy(&refused.stdout), "", "{bad:?}");
         let stderr = String::from_utf8_lossy(&refused.stderr);
-        assert!(stderr.contains(expected), "{bad:?}: {stderr}");
+        assert!(stderr.contains(flag), "{bad:?}: {stderr}");
+        assert!(stderr.contains("neither a while ago"), "{bad:?}: {stderr}");
+        assert!(!stderr.contains("-e "), "{bad:?}: {stderr}");
     }
 }
