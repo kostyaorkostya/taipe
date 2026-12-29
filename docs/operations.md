@@ -202,6 +202,7 @@ nothing: once the path is free, run
 | `starter.heartbeat_timeout` | How long a process's heartbeat must stay still before the starter kills the process and restarts its group, for the indexer while its last beat names nothing. The kill comes between this and twice this after the last beat ([spec/processes.md](spec/processes.md#heartbeat-pages)). An idle process beats at least every quarter of it, the indexer every `indexer.poll`. At least twice `indexer.poll` and at least `starter.suspect_timeout`. | `10m` |
 | `starter.cgroups` | `auto`, `require` or `off`. See Resource limits. | `auto` |
 | `starter.build_label` | Text the operator names the running build by, such as a revision or a release; the server gives it no meaning. At most 4096 bytes, the longest label value VictoriaMetrics keeps by default; Prometheus keeps any by default. Reported beside the SHA-256 of the server's executable, and served beside it in `taipe_build_info` ([Metrics](#metrics)). | empty |
+| `starter.metrics_max_topics` | Live topics tracked individually for per-topic metrics in `/metrics`, frozen at server startup in ascending order of topic id, from 0 to 128. Topics past this cap or created after startup accumulate under `topic="other"`. `0` disables per-topic metrics and `taipe_topic_info` and skips reading the control database at startup ([Metrics](#metrics)). | 64 |
 | `verifier.enabled` | Whether the verifier checks every log and index while the server runs ([spec/processes.md](spec/processes.md)). | true |
 | `verifier.every` | Time from the start of one pass over every topic to the start of the next, above zero. | `1h` |
 | `resources.*` | See Resource limits. | unset |
@@ -582,10 +583,15 @@ per process, named as the process is: `ingest-front`, `ingest-worker`,
   fenced ones finishing what their ACL server answered before the fencing,
   but not the fenced ones it cuts short, which it holds for at most 200 ms
   each; its connections' buffers for the query front; a batch and a line
-  for the indexer and the verifier; 8 MiB a lane for the query worker; and
-  the backup server's below. The ingest worker, the ACL servers, the key
-  holders, the admin server and the metrics server count nothing but idle
-  and the margin.
+  for the indexer and the verifier; 8 MiB a lane for the query worker;
+  for the metrics server, when `starter.metrics_max_topics` is above 0,
+  `(starter.metrics_max_topics + 1) × 20 KiB × 6` for up to 4 concurrent
+  buffered scrape answers and transient rendering allocation (nothing
+  beyond idle and the margin when `starter.metrics_max_topics` is 0,
+  giving 32 MiB at 0, about 39.6 MiB at 64 and about 47.1 MiB at 128);
+  and the backup server's below. The ingest worker, the ACL servers, the
+  key holders and the admin server count nothing but idle and the
+  margin.
 - The indexer's estimate leaves out a training of an index's dictionary:
   the sample it reads and the memory the trainer works in.
 - The verifier's, the ACL servers' and the admin server's estimates leave
@@ -846,6 +852,14 @@ Events an operator acts on:
   the command; and, as an
   error, a read for a backup or an archiving of a stranded topic (`the
   unarchived topic has no log`), which fails the command;
+- from the starter, `cannot read the control database for per-topic
+  metrics, tracking no topics` or `cannot build topic metrics manifest
+  from control database, tracking no topics`, as a warning at startup
+  when reading the control database or validating a live topic's name
+  for the topic manifest fails (startup proceeds with zero tracked
+  topics), and `cannot read filesystem space`, as a warning when
+  `statvfs(2)` on `data` fails during a storage sample (both filesystem
+  capacity gauges are set to 0);
 - a system call outside a process's filter: the starter reports the kill,
   and the kernel records the call in its own log.
 
@@ -876,6 +890,15 @@ records in its metrics page
 - `taipe_build_info{sha256="…",version="…",label="…"} 1` names the
   build: the SHA-256 of the server's executable, which the starter also
   reports in `build`, the build's version and `starter.build_label`.
+- When `starter.metrics_max_topics` is above 0,
+  `taipe_topic_info{topic="<32-hex-id>",name="…"} 1` lists up to that
+  many live topics frozen at server startup in ascending order of topic
+  id, without a `process` label so it joins with per-topic series.
+  Topics created after startup or past the cap accumulate under
+  `topic="other"`; renamed topics keep their startup name in
+  `taipe_topic_info` and deleted topics remain listed until the server
+  restarts. Setting `starter.metrics_max_topics = 0` omits
+  `taipe_topic_info` and every per-topic metric.
 - Every series of the starter and of each process the server runs is
   there from the start, at zero; a process the server does not run has
   no series but those the starter's page holds about it. Counters and
@@ -887,18 +910,20 @@ records in its metrics page
 
 ### List of metrics
 
-Every metric of the metrics pages, with its type, the processes that
-record it, its labels and what it counts; `taipe_build_info`, above, is
-the one metric besides. Every series of a page's metric carries a
-`process` label: the process that recorded it, or, for a metric listed
-with the label `process`, the process the starter tells of. A metric
-listed with the label `cgroup` carries `server`, for the parent `server`
-cgroup, and each process's name, alongside `process="starter"`. Counters
-in seconds (`_seconds_total`) are rendered in decimal seconds to six
-decimal places. A histogram's buckets are powers of two of its unit,
-from the first bound named to the last, each bound inclusive. A gauge
-reads 0 from when its process takes its page at each start until the
-process sets it.
+Every metric of the aggregate metrics pages, with its type, the
+processes that record it, its labels and what it counts;
+`taipe_build_info` and `taipe_topic_info`, above, and
+[Per-topic metrics](#per-topic-metrics), below, are the metrics besides.
+Every series of a page's metric carries a `process` label: the process
+that recorded it, or, for a metric listed with the label `process`, the
+process the starter tells of. A metric listed with the label `cgroup`
+carries `server`, for the parent `server` cgroup, and each process's
+name, alongside `process="starter"`. Counters in seconds
+(`_seconds_total`) are rendered in decimal seconds to six decimal
+places. A histogram's buckets are powers of two of its unit, from the
+first bound named to the last, each bound inclusive. A gauge reads 0
+from when its process takes its page at each start until the process
+sets it.
 
 Byte counts say which bytes they count:
 
@@ -951,6 +976,9 @@ Byte counts say which bytes they count:
 | `taipe_index_entries_behind` | gauge | indexer |  | Entries of every topic's log past its index's position, as of the indexer's last reading of each log's end, counted as for `taipe_index_topics_behind`. |
 | `taipe_index_largest_topic_entries_behind` | gauge | indexer |  | Entries past its index's position of the topic furthest behind, as of the indexer's last reading of each log's end, counted as for `taipe_index_topics_behind`. |
 | `taipe_storage_checkpoint_duration_seconds` | histogram, `le` 0.000016 to 16.777216 | ingest-worker, indexer |  | From the checkpointer starting a database's checkpoint to its end: a passive one, then a truncation if the WAL is past `checkpoints.wal_limit`; failed ones left out. |
+| `taipe_storage_bytes` | gauge | starter | `tree`: `logs`, `indexes`, `control`, `tmp` | Allocated bytes on disk (`st_blocks * 512`) of regular files under the tree, as of the starter's last sample. |
+| `taipe_storage_filesystem_bytes` | gauge | starter |  | Total size of the filesystem holding `data`, in bytes (`f_blocks * f_frsize`, or `f_bsize` if `f_frsize` is 0), as of the starter's last sample; 0 if unavailable. |
+| `taipe_storage_filesystem_available_bytes` | gauge | starter |  | Bytes available to unprivileged processes on the filesystem holding `data` (`f_bavail * f_frsize`, or `f_bsize` if `f_frsize` is 0), as of the starter's last sample; 0 if unavailable. |
 | `taipe_query_requests_total` | counter | query-front | `method`: `search`, `show`, `list` | Searches, shows and lists the query front read from query CLIs, by method. |
 | `taipe_query_requests_failed_total` | counter | query-front | `method`: `search`, `show`, `list`; `reason`: `busy`, `deadline`, `denied`, `unavailable`, `unanswered` | Searches, shows and lists the query front read that got no answer of the query worker running them, by method and reason: `busy`, refused because the request's identity's or topic's queue was full or too little of its budget, `query.front.search_budget` for a search and `query.front.show_budget` for a show or a list, was left at its turn; `deadline`, run past that budget; `denied`, denied by the ACL server and answered by the query worker under the denial voucher, an `INVALID` answer included; `unavailable`, answered unavailable; or `unanswered`, left unanswered, those whose connection ended before their answer included. An answer of the query worker running the request counts as no failure, one refusing it as invalid, not indexed, stale or ambiguous included. A request counts by its own answer even if the query CLI never receives it. |
 | `taipe_query_wait_duration_seconds` | histogram, `le` 0.000016 to 16.777216 | query-front |  | From the query front queueing a request for the query worker to handing it to the worker, for each request handed over, denials included. |
@@ -958,6 +986,21 @@ Byte counts say which bytes they count:
 | `taipe_query_candidates_total` | counter | query-worker |  | Candidates the index proposed that the query worker's searches with terms took, those of searches that failed included. |
 | `taipe_query_docs_checked_total` | counter | query-worker |  | Docs whose text the query worker's searches read back and matched against their terms and excluded terms, those of searches that failed included. |
 | `taipe_query_hits_total` | counter | query-worker |  | Hits on the pages the query worker's searches returned. |
+
+### Per-topic metrics
+
+Every metric of the per-topic metrics pages, exported when
+`starter.metrics_max_topics` is above 0. Every series carries `process`
+(the owning process) and `topic` (the 32-lowercase-hex id of a topic in
+`taipe_topic_info`, or `other` for topics past
+`starter.metrics_max_topics` or created after startup). A gauge reads 0
+from when its process takes its page at each start until the process
+sets it.
+
+| Metric | Type | Processes | Labels | Counts |
+|---|---|---|---|---|
+| `taipe_storage_topic_log_bytes` | gauge | starter | `topic` | Allocated bytes on disk (`st_blocks * 512`) of regular files under the topic's log directory (`logs/<topic>/`), or summed across untracked topics for `other`, as of the starter's last sample. |
+| `taipe_storage_topic_index_bytes` | gauge | starter | `topic` | Allocated bytes on disk (`st_blocks * 512`) of regular files under the topic's index directory (`indexes/<topic>/`), or summed across untracked topics for `other`, as of the starter's last sample. |
 
 ## Status
 
@@ -984,31 +1027,39 @@ service, or fails after 60 s.
 For each topic the registry holds, deleted and archived ones included, it
 prints, for a live topic whose log it reads, a `stream` record for each
 stream of that log, then the topic's `topic` record. Then it prints an
-`identity` record for each identity, then one `server` record, then a
-`process` record for each process, if it could read their state. Ids are
-in lowercase hex, and times in UTC as RFC 3339 to the millisecond
-(`2026-11-29T09:00:00.000Z`).
+`identity` record for each identity, then one `storage` record, then one
+`server` record, then a `process` record for each process, if it could
+read their state. Ids are in lowercase hex, and times in UTC as RFC 3339
+to the millisecond (`2026-11-29T09:00:00.000Z`).
 
 | Record | Fields |
 |---|---|
-| `topic` | `id`, `name`, `state` (`live`, `archived` or `deleted`), and for an archived topic `end`, as `admin topic list` prints them. `log_end`: the LSN of the log's last entry, 0 for an empty log. `streams`: how many streams the log holds. `index_position`: the index's position, 0 for an index that has no header yet ([spec/index.md](spec/index.md#header-and-recovery)). It is read before the log end, so it is past the log end only after a power loss rolled the log back. `entries_behind`: `log_end` less `index_position`, counting a topic with no index yet as at 0, and 0 while the index is past the log end. `last_append`: the newest append time of the log's streams ([spec/log.md](spec/log.md#streams-and-generations)). `log_error`, `index_error`: why the log or the index could not be read, else null. |
+| `topic` | `id`, `name`, `state` (`live`, `archived` or `deleted`), and for an archived topic `end`, as `admin topic list` prints them. `log_end`: the LSN of the log's last entry, 0 for an empty log. `streams`: how many streams the log holds. `index_position`: the index's position, 0 for an index that has no header yet ([spec/index.md](spec/index.md#header-and-recovery)). It is read before the log end, so it is past the log end only after a power loss rolled the log back. `entries_behind`: `log_end` less `index_position`, counting a topic with no index yet as at 0, and 0 while the index is past the log end. `last_append`: the newest append time of the log's streams ([spec/log.md](spec/log.md#streams-and-generations)). `log_bytes`, `index_bytes`: allocated bytes on disk (`st_blocks * 512`) of regular files under `logs/<id>/` and `indexes/<id>/`. `log_error`, `index_error`: why the log or the index could not be read, else null. |
 | `stream` | `topic`, `identity`: their ids; `path`, and `last_append`: the stream's append time. A topic's `stream` records are in byte order of identity and then path. `path` is a string when it is UTF-8, and otherwise in base64 under `path_base64`, as `print` prints a path ([spec/backup.md](spec/backup.md#printing)). |
 | `identity` | `id`, `name`, `write_topic`, `streams`: how many streams of the identity its write topic's log holds, and `last_append`: the newest append time of those streams. |
+| `storage` | `control_bytes`, `logs_bytes`, `indexes_bytes`, `tmp_bytes`: allocated bytes on disk (`st_blocks * 512`) of regular files under `control/`, `logs/`, `indexes/` and the server's temporary directory (0 when a directory does not exist, null on another directory read error). `filesystem_bytes`, `filesystem_available_bytes`: total size (`f_blocks * unit`) and bytes available to unprivileged processes (`f_bavail * unit`, where `unit` is `f_frsize` if nonzero else `f_bsize`) on the filesystem holding `data`, via POSIX `statvfs(2)`, or null if `data` does not exist or `statvfs(2)` fails. |
 | `server` | `processes`: whether the `process` records follow. If not, `reason`: `no_socket` when neither `--metrics-socket` nor `listen.metrics` names one, `unreachable` when connecting to it failed, as on a stopped server that bound its own socket, or `failed` when the scrape failed, a connect that waits past the deadline included, or answered without one of the starter's metrics or without the indexer's `taipe_index_unrecognised_entries_total`; and `error`, what failed, for the last two. `socket`: the path it scraped, or null. |
 | `process` | `name`, as the starter's metrics label it. `running`: whether the starter has spawned it and not yet reaped it. `starts`: how many times the starter spawned it. `last_start`: when it last did, or null if never. `last_exit`: null if the starter has reaped no exit of it, `success`, or the reason the last one failed: `code`, `sandbox`, `oom` or `signal`. `not_serving`: whether it is a process of the server's incarnation that does not serve, as of the starter's last reading of the serving slots ([spec/processes.md](spec/processes.md#readiness)). `unrecognised_entries`, in the indexer's record alone: the value of `taipe_index_unrecognised_entries_total` ([List of metrics](#list-of-metrics)). |
 
-- A field it could not read is null. Every field read from a database is
-  null for a topic that is not live, whose databases it does not open,
+- A field it could not read is null. Every field read from a database or
+  topic directory is null for a topic that is not live, whose databases
+  and directories it does not read, `log_bytes`, `index_bytes`,
   `log_error` and `index_error` included. For a live topic: its `log_end`
   and `streams` when no log is in place (before the ingest worker's sync,
   or for a stranded topic) or its log could not be read;
   its `index_position` when it has no index yet or its index could not be
   read; its `entries_behind` when its `log_end` is null or its index could
   not be read; its `last_append` when its `log_end` is null or its log
-  holds no stream. A topic with no log in place has a null `log_error`. An
-  identity's `streams` is null when it has no write topic or that topic's
-  `log_end` is null, and its `last_append` when its `streams` is null
-  or 0.
+  holds no stream; its `log_bytes` or `index_bytes` when the respective
+  directory (`logs/<id>/` or `indexes/<id>/`) does not exist or cannot be
+  read (measured independently of SQLite, so a live topic whose database
+  is damaged still reports its directory bytes). A topic with no log in
+  place has a null `log_error`. An identity's `streams` is null when it
+  has no write topic or that topic's `log_end` is null, and its
+  `last_append` when its `streams` is null or 0. In the `storage` record,
+  `filesystem_bytes` and `filesystem_available_bytes` are null when
+  `data` does not exist or `statvfs(2)` fails (never falling back to a
+  parent directory).
 - A topic's `stream` records are read a batch at a time, after the other
   fields its log gives, so a stream's `last_append` can be newer than its
   topic's or its identity's, and on a running server a stream created
@@ -1036,14 +1087,17 @@ in lowercase hex, and times in UTC as RFC 3339 to the millisecond
 - It reads at most 4 MiB of the metrics server's answer, and has the whole
   answer within 60 s of beginning to connect. An answer longer than that,
   or later, is a `failed` scrape.
-- A data directory without a control database, as before the server
-  first ran with an admin socket, reads as an empty registry: no `topic`
-  and no `identity` record.
+- A missing data directory, or one without a control database (as before
+  the server first ran with an admin socket), reads as an empty
+  registry: no `topic` and no `identity` record, followed by the
+  `storage` record (with 0 for missing trees and null for
+  `filesystem_bytes` and `filesystem_available_bytes` when `data` does
+  not exist) and the `server` (and `process`) records.
 - It exits 1 when it cannot read the configuration, the file that its
   `ingest.worker.rules_file` names, or a control database that is there,
   printing nothing, and after printing every record when a topic's log or
-  index could not be read; else 0, whether or not the state of the
-  processes could be read.
+  index could not be read; else 0, whether or not `data` exists,
+  `storage` fields are null, or the state of the processes could be read.
 
 ### Terms of the output of status
 

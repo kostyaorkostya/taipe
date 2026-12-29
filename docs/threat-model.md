@@ -183,13 +183,19 @@ material those registers held at the crash.
 
 Whoever the metrics socket's file permissions admit
 ([operations.md](operations.md#metrics)). It learns counts and timings
-of the whole server: what each process records, the state of each process
+of the whole server: what each process records, aggregate storage tree
+sizes and data-filesystem capacity, the state of each process
 (its starts and when it last started, its exits and why each last one
 failed, whether it runs), the kills under memory pressure, each fault
 chaos injected, and the build's SHA-256, its version and
-`starter.build_label`. Every label value of a metric in a page is listed
-in the build's table, so no metric carries a topic, an identity, a path,
-an entry's text or a query's terms
+`starter.build_label`. When `starter.metrics_max_topics` is above 0
+(default 64, at most 128), it also learns up to that many live topic ids
+and their names at server startup (from `taipe_topic_info`) and their
+per-topic metrics, with overflow and topics created after startup
+aggregated under `topic="other"`; setting `starter.metrics_max_topics`
+to 0 omits `taipe_topic_info` and every per-topic metric. Every other
+label value of a metric in a page is listed in the build's table, so no
+metric carries an identity, a path, an entry's text or a query's terms
 ([ADR 0041](decisions/0041-metrics-are-pages-the-starter-keeps.md)).
 This bounds a reader of another user. One that runs as the server's user,
 or as root, is the server host, which is trusted, and reaches every page
@@ -210,9 +216,14 @@ anything, and a reader of the metrics socket takes nothing else from its
 page. So it can send what it holds, log text for the indexer and the
 workers, and every request it reads for a front, to every reader of the
 metrics socket and whatever store a scraper keeps: per scrape, at most 8
-bytes per slot of the metrics it owns. A process that owns no metric, as
-the verifier today, sends nothing through its page. Counters it forged
-outlive its restarts until the incarnation ends. Every process, the
+bytes per slot of the metrics it owns. When `starter.metrics_max_topics`
+is above 0, a process that owns per-topic metrics in the build's topic
+table also holds a per-topic metrics page, adding at most 8 bytes per
+slot of its per-topic metrics across the tracked topics and `other` per
+scrape; a process that owns no per-topic metric receives neither a
+per-topic metrics page nor the topic manifest. A process that owns no
+metric, as the verifier today, sends nothing through its page. Counters
+it forged outlive its restarts until the incarnation ends. Every process, the
 verifier included, also chooses when and how it exits, and how much
 memory it takes, and so what the starter's metrics say about it and
 about the processes its exits and its memory move: a few bits per
@@ -466,11 +477,15 @@ Accepted costs).
 
 Holds the metrics socket, its own metrics page and heartbeat page, and
 every other metrics page as a read-only mapping, with no descriptor for
-any page. Besides the pages
-it holds what every process is handed: the configuration, which names
-the server's paths and settings and holds no key, the incarnation id and
-the server's public key, and, handed to it alone, the SHA-256 of the
-server's executable
+any page. When `starter.metrics_max_topics` is above 0, it also reads
+the sealed `topic-manifest` (up to `starter.metrics_max_topics` live
+topic ids and startup names) and maps each running owning process's
+per-topic metrics page read-only, closing the manifest descriptor and
+every topic-page descriptor before narrowing itself. Besides the pages
+and any topic manifest it holds what every process is handed: the
+configuration, which names the server's paths and settings and holds no
+key, the incarnation id and the server's public key, and, handed to it
+alone, the SHA-256 of the server's executable
 ([spec/processes.md](spec/processes.md#starting-a-process)). It can
 serve any of these to every reader of the metrics socket, and anything
 as any process's metrics, the starter's included, and so make `status`
@@ -479,9 +494,10 @@ user or as root, reads a bounded answer within a deadline
 ([operations.md](operations.md#status)), so the metrics server cannot
 make it hold more than 4 MiB of its answer or wait more than 60 s. Its
 filter lets it open nothing and send or receive no descriptor, so it
-cannot reopen a page for writing, hand a page, its listener or any other
-descriptor to a peer of the metrics socket, nor reach a database, a log
-or a key, and it writes no page but its own; Landlock grants it no path
+cannot reopen a page for writing, hand a page, the manifest, its
+listener or any other descriptor to a peer of the metrics socket, nor
+reach a database, a log or a key, and it writes no page but its own;
+Landlock grants it no path
 but the journal's socket when it reports there, and it has no channel
 but its control channel, so it reaches no other process, except, before
 the server first reports ready, as every process can (see Accepted
@@ -621,9 +637,11 @@ collide with one whose streams the logs still hold
 - Where the kernel lacks Landlock, as the Raspberry Pi kernels do, a
   process is held by seccomp and the unit's sandbox alone, and reports so.
   A server process allowed to open files can then reopen another's memfd
-  through `/proc/<pid>/fd`, which exposes the group keys and lets it write
-  any metrics page, the starter's included, so that the metrics socket
-  serves whatever it chooses as any process's metrics and state, and,
+  through `/proc/<pid>/fd`, which exposes the group keys and the topic
+  manifest (which remains write-sealed) and lets it write any metrics
+  page or per-topic metrics page, the starter's included, so that the
+  metrics socket serves whatever it chooses as any process's metrics and
+  state, and,
   unless Yama's `ptrace_scope` is 1 or more, read and write another's
   memory through `/proc/<pid>/mem`, which gives it whatever that process
   holds, the backup server's channel to the ingest worker included

@@ -117,3 +117,52 @@ keeps, writes and reads a page.
 label. A change of version forks only that one series, as a change of
 the SHA-256 already does, so the option rejected above still stands: the
 other metrics carry no `version` label.
+
+## Update, 2026-12-29
+
+To give the operator per-topic visibility in `/metrics` without giving up
+lock-free recording, sealed pages or a narrowed metrics server, this
+record's rule that no page's metric names a topic is amended for
+startup-frozen, exact-capped per-topic metrics pages
+([spec/processes.md](../spec/processes.md#metrics-pages)).
+
+When `starter.metrics_max_topics` is above 0 (default 64, maximum 128),
+the starter reads the control database once at startup (outside restore
+mode), takes up to `starter.metrics_max_topics` live topics in ascending
+order of topic id, and writes their ids and names into a sealed,
+read-only memfd (`topic-manifest`, at most 18,692 bytes). In restore
+mode, or when the control database is missing or cannot be read, the
+manifest holds zero topics. Each running process that owns a per-topic
+metric in the build's topic table gets a sealed per-topic metrics page
+(`topic-metrics`) of 64-bit atomic slots sized to `(tracked + 1)` times
+its per-topic slot count, where the extra slot is `other` for topics
+beyond the cap or created after startup; processes that own no per-topic
+metric receive neither descriptor. The starter keeps each topic page
+across restarts of its owner, so per-topic counters and histograms
+outlive restarts while gauges start at zero, as on the aggregate page.
+The metrics server maps each running owner's topic page read-only from a
+descriptor the starter reopened read-only, closes every manifest and
+topic-page descriptor before narrowing itself, renders
+`taipe_topic_info{topic="<32-hex-id>",name="…"} 1` (without a `process`
+label) for each tracked topic, and renders each topic page's metrics
+with `process="<owner>"` and `topic="<32-hex-id>"` or `topic="other"`.
+
+Freezing the tracked set at startup avoids resizing pages or letting the
+metrics server open the control database after narrowing. Carrying the
+topic's hex id rather than its name on data series keeps series stable
+across renames and distinguishes topics that ever shared a name, while
+`taipe_topic_info` supplies the startup name for joins. Capping tracked
+topics at 128 keeps worst-case scrapes within `status`'s 4 MiB limit and
+bounds the metrics server's memory. Setting `starter.metrics_max_topics`
+to 0 skips reading the control database, creates no topic manifest or
+per-topic pages, and omits `taipe_topic_info` and all per-topic metrics
+from `/metrics`.
+
+Consequences: when `starter.metrics_max_topics` is above 0, a reader of
+the metrics socket learns up to `starter.metrics_max_topics` live topic
+ids, their startup names and their per-topic metrics
+([threat-model.md](../threat-model.md#reader-of-the-metrics-socket)),
+and a compromised process that owns per-topic metrics gains
+`(tracked + 1)` times its per-topic slot count of 8-byte slots per
+scrape through which it can signal to readers of the metrics socket.
+Identities, paths, entry text and query terms remain off every metric.

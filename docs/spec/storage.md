@@ -88,10 +88,20 @@ exactly one writing process
 |---|---|---|
 | `logs/` | ingest worker | indexer, query worker, verifier, backup server, `status` |
 | `indexes/` | indexer | query worker, `status` |
-| `control/` | admin server | ACL servers, ingest worker, backup server, `status` |
+| `control/` | admin server | ACL servers, ingest worker, backup server, starter (once at start), `status` |
 
 - Every other access is read-only. A reader needs no write access to the
   directory a database lives in.
+- Outside restore mode, when `starter.metrics_max_topics` is above 0,
+  the starter opens the control database read-only once after `format`
+  and the trees are in place, reads the live topics to build the
+  per-topic metrics manifest
+  ([spec/processes.md](processes.md#metrics-pages)), and closes its
+  connection before starting any process, so it holds no open database
+  or `-shm` mapping while processes run. A missing control database
+  yields zero tracked topics; any error reading it (including a torn WAL
+  index) reports a warning and tracks zero topics rather than stopping
+  the start.
 - `status` is no process of the server: the operator runs it, on a running
   or a stopped server
   ([ADR 0042](../decisions/0042-status-reads-the-databases-and-the-metrics-socket.md)).

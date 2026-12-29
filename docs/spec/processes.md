@@ -18,7 +18,7 @@ The server is a starter and the processes it runs. A service, `ingest` or
 
 | Process | Holds | Talks to |
 |---|---|---|
-| starter | the cgroups, every channel, every heartbeat page, every metrics page | each process, over its control channel |
+| starter | the cgroups, every channel, every heartbeat page, every metrics page, and when enabled the topic manifest and per-topic metrics pages | each process, over its control channel |
 | ingest front | the ingest listener, the server's public keys | collectors, the ingest worker, the ingest ACL server, the ingest key holder |
 | ingest worker | the logs read-write, the control database read-only, the ingest voucher key and connection-key root | the ingest front, the backup server |
 | ingest ACL server | the control database read-only, the ingest ticket key and voucher key | the ingest front |
@@ -31,7 +31,7 @@ The server is a starter and the processes it runs. A service, `ingest` or
 | backup server | the backup socket, the logs and the control database read-only | admin CLIs, the ingest worker |
 | indexer | the logs read-only, the indexes read-write | the starter alone |
 | verifier | the logs and the indexes, read-only | the starter alone |
-| metrics server | the metrics socket, every other metrics page read-only | scrapers |
+| metrics server | the metrics socket, every other metrics page read-only, and when enabled the topic manifest and every running owner's per-topic metrics page read-only | scrapers |
 
 Every process also holds its own metrics page and its own heartbeat page.
 
@@ -43,7 +43,11 @@ Processes are named `ingest-front`, `ingest-worker`, `ingest-acl`,
 
 - The starter makes every listener and channel, runs each process and
   restarts it when it exits. It parses its configuration and nothing a
-  peer sends, opens no database and accepts no connection.
+  peer sends, accepts no connection, and opens no database while
+  processes run; outside restore mode, when `starter.metrics_max_topics`
+  is above 0, it reads the control database once at start to build the
+  per-topic metrics manifest and closes it before starting any process
+  ([Metrics pages](#metrics-pages)).
 - A front speaks the wire protocol to clients and opens no database. A
   worker holds the databases and is not reachable from the network
   ([ADR 0023](../decisions/0023-front-worker-split.md)).
@@ -174,10 +178,12 @@ of a run is the starter's own build, with a fresh address space
   (`crates/taipe-server/src/control.rs`).
 
 A process starts in this order: it adopts its descriptors, reads its
-configuration, sets up its reporting, takes its metrics page and its
-heartbeat page ([Heartbeat pages](#heartbeat-pages)), narrows itself, and
-then waits for its start signal. It reads nothing from a peer before it
-has narrowed itself.
+configuration, sets up its reporting, takes its metrics page, its topic
+manifest and per-topic metrics pages if any
+([Metrics pages](#metrics-pages)), and its heartbeat page
+([Heartbeat pages](#heartbeat-pages)), narrows itself, and then waits
+for its start signal. It reads nothing from a peer before it has
+narrowed itself.
 
 ## Narrowing
 
@@ -823,6 +829,12 @@ The starter runs the server in restore mode when told to
   other operation or change.
 - The ingest worker stores a backup's sections, which it refuses outside
   restore mode.
+- The starter does not read the control database at start in restore
+  mode. When `starter.metrics_max_topics` is above 0, it makes a
+  zero-topic manifest and one-slot (`other`) per-topic metrics pages for
+  each running process that owns per-topic metrics, so restored topics
+  accumulate under `topic="other"`. When `starter.metrics_max_topics` is
+  0, it makes no topic manifest and no per-topic metrics pages.
 
 ## The indexer
 
@@ -1209,9 +1221,11 @@ metrics into a metrics page
   process allowed to open files can reopen any page writable through
   `/proc/<pid>/fd`, the starter's included
   ([threat-model.md](../threat-model.md#accepted-costs)).
-- Every label value of a page's metric is listed in the table, so no such
-  metric names a topic, an identity, a path, an entry's text or a query's
-  terms.
+- Every label value of an aggregate metrics page's metric is listed in
+  the table, so no aggregate metric names a topic, an identity, a path,
+  an entry's text or a query's terms. Per-topic metrics name only topics
+  frozen in the startup manifest (by hex id) or `other`, never an
+  identity, a path, an entry's text or a query's terms.
 
 The starter's page holds, for each process the starter can run, whether
 or not this incarnation runs it:
@@ -1281,14 +1295,119 @@ a controller or kernel file (`memory.peak`, `memory.pressure`,
 metrics stay at 0 without reporting warnings, while the memory limit is
 still recorded.
 
+### Storage sampling
+
+The starter's aggregate metrics page also holds storage size and
+filesystem capacity gauges: `taipe_storage_bytes` (labelled with `tree`:
+`logs`, `indexes`, `control`, `tmp`), `taipe_storage_filesystem_bytes`,
+and `taipe_storage_filesystem_available_bytes`
+([operations.md](../operations.md#list-of-metrics)). When
+`starter.metrics_max_topics` is above 0, its per-topic metrics page
+holds `taipe_storage_topic_log_bytes` and
+`taipe_storage_topic_index_bytes`
+([operations.md](../operations.md#per-topic-metrics)).
+
+The starter samples storage once at startup (after creating the trees
+and temporary directories, before entering its wait loop) and every 30 s
+thereafter while it is not stopping:
+
+- It walks `logs/`, `indexes/`, `control/` and the server's temporary
+  directory iteratively using POSIX `stat(2)` / `lstat(2)` without
+  following symbolic links inside the trees, summing `st_blocks * 512`
+  over regular files only and ignoring `ENOENT` or `ENOTDIR` on files
+  removed or replaced mid-walk.
+- Under `logs/` and `indexes/`, directories named as a 32-lowercase-hex
+  topic id contribute both to the tree's `taipe_storage_bytes` gauge and
+  to the topic's per-topic storage gauge (`taipe_storage_topic_log_bytes`
+  or `taipe_storage_topic_index_bytes`). Staging entries (names starting
+  with `.`) and other non-topic entries contribute only to
+  `taipe_storage_bytes`. On each sample, tracked topics whose directory
+  is absent drop to 0, and untracked topics sum into `topic="other"` (0
+  when none are present).
+- It calls POSIX `statvfs(2)` on `data`, recording `f_blocks * unit` in
+  `taipe_storage_filesystem_bytes` and `f_bavail * unit` in
+  `taipe_storage_filesystem_available_bytes`, where `unit` is `f_frsize`
+  if nonzero else `f_bsize`. If `statvfs(2)` fails, it reports a warning
+  and sets both gauges to 0.
+
+### Per-topic metrics pages
+
+Per-topic metrics are declared in the build's topic table (`TOPIC_TABLE`
+in `crates/taipe-metrics/src/topic.rs`), where each metric has one
+owning process. `starter.metrics_max_topics` (integer 0 to 128, default
+64) caps how many live topics are tracked individually for an
+incarnation.
+
+- When `starter.metrics_max_topics` is 0, the starter does not open the
+  control database, makes no topic manifest and no per-topic metrics
+  pages, passes no topic descriptors to any process, and `/metrics`
+  omits `taipe_topic_info` and all per-topic metrics (including
+  `topic="other"`). Aggregate storage metrics are still sampled and
+  exported.
+- When `starter.metrics_max_topics` is above 0:
+  - Outside restore mode, after the data directory format check and tree
+    creation ([storage.md](storage.md#layout)) and before starting any
+    process, the starter opens the control database read-only once,
+    collects live topics sorted in ascending order of topic id, takes at
+    most `starter.metrics_max_topics` (exact count, not rounded up), and
+    closes the reader before starting any process. A missing control
+    database yields 0 tracked topics. Any error reading the control
+    database (including a corrupt file, unreadable permissions, wrong
+    file type or torn WAL index) or a stored topic name that is empty or
+    exceeds 128 bytes reports a warning and falls back to 0 tracked
+    topics without failing the start. In restore mode the starter skips
+    reading the control database and builds a 0-topic manifest.
+  - The starter encodes the frozen topic list into a memfd
+    (`TopicManifest` in `crates/taipe-metrics/src/topic.rs`): a
+    little-endian `u32` count (`0..=128`), followed by `count` entries
+    strictly sorted by ascending 16-byte topic id, each holding the
+    16-byte id, a little-endian `u16` name length (`1..=128`), and that
+    many UTF-8 bytes, with no trailing bytes (at least 4 bytes and at
+    most 18,692 bytes). It seals the memfd with `F_SEAL_WRITE |
+    F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL`, reopens it read-only
+    through `/proc/self/fd/<fd>`, drops the writable descriptor, and
+    hands it as `topic-manifest` only to the metrics server and to
+    running processes that own at least one metric in `TOPIC_TABLE`.
+  - Every process that receives `topic-manifest` checks all four seals,
+    checks that the file size does not exceed 18,692 bytes before
+    allocating its read buffer, reads the bytes from offset 0 without
+    moving the file offset, closes the descriptor before narrowing
+    itself, and validates the framing, strict ascending unique topic
+    ids, valid UTF-8 names of 1 to 128 bytes, no trailing bytes, and
+    `count <= starter.metrics_max_topics`.
+  - For itself (if it owns per-topic metrics) and each running process
+    that owns at least one metric in `TOPIC_TABLE`, the starter makes a
+    memfd sealed with `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`
+    holding `(tracked + 1) * owner_slots` 64-bit atomic slots
+    (`TopicMetricsPage` in `crates/taipe-metrics/src/topic.rs`), where
+    slots `0..tracked` match the manifest in order and slot `tracked` is
+    `other`. Processes that own no metric in `TOPIC_TABLE` receive
+    neither `topic-manifest` nor `topic-metrics`.
+  - The starter keeps each per-topic metrics page for the incarnation
+    and hands it writable as `topic-metrics` to every start of its owner
+    alone. Each owner checks the seals and exact byte size
+    `(tracked + 1) * owner_slots * 8`, maps the page writable, zeroes
+    its gauge slots while keeping counters and histograms across
+    restarts, closes the descriptor before narrowing itself, and records
+    with lock-free, syscall-free `Relaxed` atomics.
+  - For the metrics server, the starter reopens each running owner's
+    per-topic metrics page read-only through `/proc/self/fd/<fd>` and
+    hands it as `topic-metrics-<process>` (`topic-metrics-starter` for
+    the starter's). The metrics server verifies that `<process>` owns
+    metrics in `TOPIC_TABLE`, checks seals and exact size, maps each
+    page read-only, and closes every `topic-metrics-*` descriptor before
+    narrowing itself.
+
 ## Scrapes
 
 The metrics server answers on the metrics socket over HTTP/1.0 or 1.1
 (`Scrape` in `crates/taipe-metrics/src/http.rs`):
 
 - `GET /metrics` is answered `200` with `taipe_build_info`, then every
-  metric of the table, each from the pages of its owners, in the
-  Prometheus text format, version 0.0.4, with the content type
+  metric of the aggregate table, and, when `starter.metrics_max_topics`
+  is above 0, `taipe_topic_info` followed by every metric of the topic
+  table, each from the pages of its owners, in the Prometheus text
+  format, version 0.0.4, with the content type
   `text/plain; version=0.0.4; charset=utf-8`.
 - Another method on `/metrics` is answered `405` with `Allow: GET`, and
   any other path `404`. A head that is not an HTTP/1.0 or 1.1 request
@@ -1305,10 +1424,27 @@ The metrics server answers on the metrics socket over HTTP/1.0 or 1.1
 - `taipe_build_info` is no page's metric: its label values are the
   SHA-256 the starter handed the metrics server, in lowercase hex, the
   build's version (`VERSION` in `crates/taipe-core/src/lib.rs`), and
-  `starter.build_label`, the one text a scrape carries that the build
-  does not fix. The version and `starter.build_label` are written with
-  `\`, `"` and a line feed escaped as `\\`, `\"` and `\n`, as the text
-  format requires.
+  `starter.build_label`. The version and `starter.build_label` are
+  written with `\`, `"` and a line feed escaped as `\\`, `\"` and `\n`,
+  as the text format requires.
+- When `starter.metrics_max_topics` is above 0, `taipe_topic_info` is
+  emitted with no `process` label: one sample
+  `taipe_topic_info{topic="<32-lowercase-hex-id>",name="<escaped-name>"} 1`
+  per topic in `topic-manifest` (never for `other`), escaping `\`, `"`
+  and a line feed in `name` as `\\`, `\"` and `\n`. When the manifest
+  holds zero topics, `# HELP` and `# TYPE` are emitted with no sample
+  lines.
+- Each metric of the topic table is rendered with `process="<owner>"`
+  and `topic="<32-lowercase-hex-id>"` for each tracked topic followed by
+  `topic="other"` (plus any static extra labels, and `le` for
+  histograms). When an owning process does not run in the incarnation,
+  `# HELP` and `# TYPE` are emitted with no sample lines.
+- The metrics server's memory floor scales with
+  `starter.metrics_max_topics` to hold up to 4 concurrent buffered
+  scrapes plus transient rendering allocation
+  ([operations.md](../operations.md#memory)), and worst-case scrape
+  output at `starter.metrics_max_topics = 128` stays within `status`'s
+  4 MiB scrape cap.
 
 ## Restarts
 

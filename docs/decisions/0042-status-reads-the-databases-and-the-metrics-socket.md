@@ -47,3 +47,24 @@ value, as it can make any metric it owns say anything
 ([ADR 0041](0041-metrics-are-pages-the-starter-keeps.md),
 [threat-model.md](../threat-model.md#reader-of-the-metrics-socket)).
 Every other field of a `process` record is still the starter's account.
+
+## Update, 2026-12-29
+
+Following
+[ADR 0041](0041-metrics-are-pages-the-starter-keeps.md#update-2026-12-29),
+`/metrics` now exports bounded, startup-frozen per-topic metrics (up to
+`starter.metrics_max_topics`, plus `other`) and `taipe_topic_info` when
+`starter.metrics_max_topics` is above 0. `status` remains the unbounded
+live view on disk, covering every topic in the registry regardless of
+`starter.metrics_max_topics`, topics created or renamed since startup,
+and stopped servers.
+
+`status` now also measures on-disk allocated bytes with POSIX `stat(2)`
+(`st_blocks * 512`) and filesystem space with POSIX `statvfs(2)`: each
+`topic` record carries `log_bytes` and `index_bytes`, and `status`
+prints one `storage` record (`control_bytes`, `logs_bytes`,
+`indexes_bytes`, `tmp_bytes`, `filesystem_bytes`,
+`filesystem_available_bytes`) after the `identity` records and before
+the `server` and `process` records
+([operations.md](../operations.md#status)). Keeping `storage` separate
+from `server` keeps `server` strictly about the metrics-socket scrape.
