@@ -182,7 +182,7 @@ pub(crate) enum SearchError {
     NotIndexed,
     #[error("the cursor does not open")]
     CursorUnopened,
-    #[error("cursor is from an index that no longer holds what it saw up to {0:?}")]
+    #[error("cursor is from an index that no longer holds what it saw up to LSN {0}")]
     StaleCursor(Lsn),
     #[error("no session starts with {0:?}")]
     UnknownSession(Input),
@@ -208,4 +208,17 @@ pub(crate) enum ShowError {
     Ambiguous(Ambiguous),
     #[error("invalid request: {0}")]
     Invalid(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_cursor_error_formats_lsn_in_decimal() {
+        assert_eq!(
+            SearchError::StaleCursor(Lsn(42)).to_string(),
+            "cursor is from an index that no longer holds what it saw up to LSN 42"
+        );
+    }
 }
