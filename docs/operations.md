@@ -891,10 +891,14 @@ Every metric of the metrics pages, with its type, the processes that
 record it, its labels and what it counts; `taipe_build_info`, above, is
 the one metric besides. Every series of a page's metric carries a
 `process` label: the process that recorded it, or, for a metric listed
-with the label `process`, the process the starter tells of. A histogram's
-buckets are powers of two of its unit, from the first bound named to the
-last, each bound inclusive. A gauge reads 0 from when its process takes
-its page at each start until the process sets it.
+with the label `process`, the process the starter tells of. A metric
+listed with the label `cgroup` carries `server`, for the parent `server`
+cgroup, and each process's name, alongside `process="starter"`. Counters
+in seconds (`_seconds_total`) are rendered in decimal seconds to six
+decimal places. A histogram's buckets are powers of two of its unit,
+from the first bound named to the last, each bound inclusive. A gauge
+reads 0 from when its process takes its page at each start until the
+process sets it.
 
 Byte counts say which bytes they count:
 
@@ -917,6 +921,15 @@ Byte counts say which bytes they count:
 | `taipe_starter_process_last_exit_failed` | gauge | starter | `process`; `reason`: `code`, `sandbox`, `oom`, `signal` | 1 for the reason the process's last reaped exit failed with; 0 for every reason if it succeeded or none was reaped. |
 | `taipe_starter_memory_pressure_kills_total` | counter | starter | `process` | Times the starter killed the process to relieve memory pressure. |
 | `taipe_starter_chaos_injections_total` | counter | starter | `process`; `fault`: `kill`, `stop`, `slow`, `squeeze` | Faults the starter injected into the process, by fault; not those chaos only reports when leashed. |
+| `taipe_starter_cgroup_memory_current_bytes` | gauge | starter | `cgroup` | Current memory usage of the cgroup, in bytes (`memory.current`), as of the starter's last sample; 0 without cgroups or the memory controller. |
+| `taipe_starter_cgroup_memory_peak_bytes` | gauge | starter | `cgroup` | Peak memory usage of the cgroup, in bytes (`memory.peak`, Linux 5.19+), as of the starter's last sample; 0 without cgroups, the memory controller or `memory.peak`. |
+| `taipe_starter_cgroup_memory_max_bytes` | gauge | starter | `cgroup` | Effective memory limit of the cgroup, in bytes (`memory.max`, or the starter's limit where the memory controller is absent; for `server`, the tighter of `resources.memory` and the supervisor's `memory.max`), as of the starter's last sample; 0 if unlimited. |
+| `taipe_starter_cgroup_oom_kills_total` | counter | starter | `cgroup` | Out-of-memory kills in the cgroup (`memory.events` `oom_kill`) since the incarnation started, as of the starter's last sample; 0 without cgroups or the memory controller. |
+| `taipe_starter_cgroup_cpu_usage_seconds_total` | counter | starter | `cgroup` | CPU time used by the cgroup (`cpu.stat` `usage_usec`) since the incarnation started, in seconds, as of the starter's last sample; 0 without cgroups or `cpu.stat`. |
+| `taipe_starter_cgroup_cpu_throttled_periods_total` | counter | starter | `cgroup` | Periods in which the cgroup was throttled by its CPU cap (`cpu.stat` `nr_throttled`) since the incarnation started, as of the starter's last sample; 0 without cgroups or the cpu controller. |
+| `taipe_starter_cgroup_cpu_throttled_seconds_total` | counter | starter | `cgroup` | Time the cgroup spent throttled by its CPU cap (`cpu.stat` `throttled_usec`) since the incarnation started, in seconds, as of the starter's last sample; 0 without cgroups or the cpu controller. |
+| `taipe_starter_cgroup_memory_pressure_seconds_total` | counter | starter | `cgroup`; `kind`: `some`, `full` | Time tasks in the cgroup spent stalled on memory (`memory.pressure` `some` and `full` `total`) since the incarnation started, in seconds, as of the starter's last sample; 0 without cgroups or pressure stall information. |
+| `taipe_starter_cgroup_io_pressure_seconds_total` | counter | starter | `cgroup`; `kind`: `some`, `full` | Time tasks in the cgroup spent stalled on I/O (`io.pressure` `some` and `full` `total`) since the incarnation started, in seconds, as of the starter's last sample; 0 without cgroups or pressure stall information. |
 | `taipe_ingest_requests_total` | counter | ingest-front |  | Heads and appends the ingest front read from collectors, those it refused as busy included. |
 | `taipe_ingest_requests_failed_total` | counter | ingest-front | `reason`: `busy`, `denied`, `unavailable`, `unanswered` | Requests the ingest front read and gave no outcome of the log, by reason: refused as busy, denied, answered unavailable, or left unanswered, those whose connection ended before their answer included. A request counts by its own answer even if the collector never receives it; one answered successfully after an earlier request of its connection was denied or rejected counts as no failure, though the collector never receives its answer. |
 | `taipe_ingest_connections` | gauge | ingest-front |  | Connections the ingest front serves past their handshake, fenced ones still draining included. |

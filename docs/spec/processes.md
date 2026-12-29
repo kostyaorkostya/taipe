@@ -1165,6 +1165,9 @@ metrics into a metrics page
   resizing as a heartbeat page is. It holds numbers alone: which metric
   each slot is, and which processes own it, is fixed by the table the
   build holds, and every page of an incarnation has the same slots.
+- Counters in seconds (`_seconds_total`) are stored in their 64-bit
+  atomic slot as whole microseconds and rendered in decimal seconds to
+  six decimal places, as histogram bounds and sums in seconds are.
 - Before it starts any process, the starter makes a page for itself and
   one for each process this incarnation runs. It keeps each for as long
   as it runs, and hands the same page, named `metrics`, to every start of
@@ -1231,6 +1234,50 @@ or not this incarnation runs it:
 The starter reaps a process by waiting on its exit: once a process it
 runs exits, and once it has killed a process it spawned for a group start
 that failed. Each exit it reaps counts once.
+
+The starter's page also holds cgroup metrics for the parent `server`
+cgroup and for each process the starter can run, whether or not this
+incarnation runs it (including in restore mode), labelled with `cgroup`
+(`server` followed by each process's name in `Process` order, alongside
+`process="starter"`):
+
+- memory: current usage (`memory.current`), peak usage (`memory.peak`,
+  Linux 5.19+), and the effective memory cap (`memory.max`, or the
+  starter's limit where the memory controller is absent; 0 if unlimited);
+- out-of-memory kills (`memory.events` `oom_kill`);
+- CPU: usage time (`cpu.stat` `usage_usec`), throttled periods
+  (`nr_throttled`), and throttled time (`throttled_usec`);
+- memory pressure and I/O pressure stall time (`memory.pressure` and
+  `io.pressure`, `some` and `full` `total`), also labelled with `kind`
+  (`some` or `full`).
+
+For `taipe_starter_cgroup_memory_max_bytes`:
+
+- With cgroups and the memory controller, a process's cgroup reports the
+  numeric value of its `memory.max`, 0 if it reads `max`, or the
+  starter's chosen limit if the file cannot be read; `server` reports
+  the tighter of its `memory.max` (falling back to `resources.memory`
+  only if the file cannot be read) and the supervisor's `memory.max`, or
+  0 if neither is set.
+- Without cgroups or the memory controller, a process's cgroup reports
+  the starter's chosen limit capped by the starter's hard `RLIMIT_DATA`,
+  and `server` reports the tighter of `resources.memory` and the
+  supervisor's `memory.max`, or 0 if neither is set.
+
+Before it starts any process, the starter baselines the cumulative
+kernel counters (`memory.events`, `cpu.stat`, `memory.pressure`,
+`io.pressure`) of each cgroup and records the initial gauges, so reused
+cgroup directories still start every counter at 0 for the incarnation.
+It samples again once the initial processes are spawned, and every 5 s
+thereafter while it is not stopping. Each sample adds each counter's
+saturating difference from its previous reading and updates that
+baseline: a lower reading adds 0 and resets the baseline, a counter
+absent at start takes its first reading as its baseline, and an
+unreadable read leaves the baseline unchanged. Without cgroups, or where
+a controller or kernel file (`memory.peak`, `memory.pressure`,
+`io.pressure`) is absent, the unavailable usage, event, CPU and pressure
+metrics stay at 0 without reporting warnings, while the effective memory
+cap is still recorded.
 
 ## Scrapes
 
