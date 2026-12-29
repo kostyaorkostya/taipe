@@ -1436,13 +1436,25 @@ mod tests {
         let (server, _) = sampler.sample(Some(&cgroups), &config.resources, &limits, None);
         assert_eq!(server.memory_max, 3 * GIB);
 
-        fs::write(root.path().join("memory.max"), "max\n").unwrap();
+        fs::write(root.path().join("memory.max"), format!("{}\n", 6 * GIB)).unwrap();
         let (server, _) = sampler.sample(Some(&cgroups), &config.resources, &limits, None);
         assert_eq!(server.memory_max, 4 * GIB);
 
         fs::write(root.path().join("server/memory.max"), "max\n").unwrap();
         let (server, _) = sampler.sample(Some(&cgroups), &config.resources, &limits, None);
+        assert_eq!(server.memory_max, 6 * GIB);
+
+        fs::write(root.path().join("memory.max"), "max\n").unwrap();
+        let (server, _) = sampler.sample(Some(&cgroups), &config.resources, &limits, None);
         assert_eq!(server.memory_max, 0);
+
+        fs::write(
+            root.path().join("server/memory.max"),
+            format!("{}\n", 4 * GIB),
+        )
+        .unwrap();
+        let (server, _) = sampler.sample(Some(&cgroups), &config.resources, &limits, None);
+        assert_eq!(server.memory_max, 4 * GIB);
 
         fs::write(cgroups.leaf(Process::Indexer).join("memory.max"), "0\n").unwrap();
         let (_, processes) = sampler.sample(Some(&cgroups), &config.resources, &limits, None);

@@ -487,14 +487,19 @@ fn in_restore_mode_the_metrics_server_runs_with_its_socket() {
     let server = Server::start_restoring_listening(
         dir.path(),
         &listening,
-        "[starter]\ncgroups = \"off\"\n[resources]\nmemory = 4294967296\n",
+        "[starter]\ncgroups = \"off\"\n[resources]\nmemory = 4294967296\n\
+         [resources.indexer]\nmemory = 1073741824\n\
+         [resources.query-acl]\nmemory = 67108864\n",
     );
     server.reported("starting", 1);
     let body = scrape(dir.path());
     for line in [
         "taipe_starter_process_running{process=\"metrics\"} 1",
         "taipe_starter_process_starts_total{process=\"ingest-front\"} 0",
+        "taipe_starter_process_starts_total{process=\"query-acl\"} 0",
         "taipe_starter_cgroup_memory_max_bytes{process=\"starter\",cgroup=\"server\"} 4294967296",
+        "taipe_starter_cgroup_memory_max_bytes{process=\"starter\",cgroup=\"indexer\"} 1073741824",
+        "taipe_starter_cgroup_memory_max_bytes{process=\"starter\",cgroup=\"query-acl\"} 67108864",
         "taipe_starter_cgroup_cpu_usage_seconds_total{process=\"starter\",cgroup=\"server\"} 0.000000",
     ] {
         assert!(has(&body, line), "{line} in {body}");
