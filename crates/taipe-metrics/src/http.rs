@@ -1326,7 +1326,21 @@ mod tests {
 
     #[test]
     fn decoder_rejects_framing_conflicts_and_malformed_chunks() {
-        let cases: &[(&[u8], ResponseError)] = &[
+        let assert_rejected = |raw: &[u8], expected: ResponseError| {
+            assert_eq!(
+                ResponseDecoder::decode_all(raw, 4096),
+                Err(expected),
+                "{:?}",
+                String::from_utf8_lossy(raw)
+            );
+            assert_eq!(
+                decode_byte_by_byte(raw, 4096),
+                Err(expected),
+                "byte-by-byte {:?}",
+                String::from_utf8_lossy(raw)
+            );
+        };
+        let head_cases: &[(&[u8], ResponseError)] = &[
             (
                 b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n0\r\n\r\n",
                 ResponseError::ConflictingFraming,
@@ -1356,75 +1370,56 @@ mod tests {
                 ResponseError::UnsupportedTransferEncoding,
             ),
             (
-                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\r\n",
-                ResponseError::InvalidChunkSize,
-            ),
-            (
-                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n+1\r\na\r\n0\r\n\r\n",
-                ResponseError::InvalidChunkSize,
-            ),
-            (
-                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n 1\r\na\r\n0\r\n\r\n",
-                ResponseError::InvalidChunkSize,
-            ),
-            (
-                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1 \r\na\r\n0\r\n\r\n",
-                ResponseError::InvalidChunkSize,
-            ),
-            (
-                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n;ext\r\n",
-                ResponseError::InvalidChunkSize,
-            ),
-            (
-                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1;ext\x00\r\na\r\n0\r\n\r\n",
-                ResponseError::InvalidChunkSize,
-            ),
-            (
-                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nab0\r\n\r\n",
-                ResponseError::MalformedChunk,
-            ),
-            (
-                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\rx0\r\n\r\n",
-                ResponseError::MalformedChunk,
-            ),
-            (
-                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n",
-                ResponseError::TruncatedBody,
-            ),
-            (
                 b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nabc",
                 ResponseError::TruncatedBody,
-            ),
-            (
-                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nextra",
-                ResponseError::TrailingBytes,
             ),
             (
                 b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\nextra",
                 ResponseError::TrailingBytes,
             ),
+        ];
+        for &(raw, expected) in head_cases {
+            assert_rejected(raw, expected);
+        }
+
+        let chunked_head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let chunked_cases: &[(&[u8], ResponseError)] = &[
+            (b"\r\n", ResponseError::InvalidChunkSize),
+            (b"+1\r\na\r\n0\r\n\r\n", ResponseError::InvalidChunkSize),
+            (b" 1\r\na\r\n0\r\n\r\n", ResponseError::InvalidChunkSize),
+            (b"1 \r\na\r\n0\r\n\r\n", ResponseError::InvalidChunkSize),
+            (b";ext\r\n", ResponseError::InvalidChunkSize),
             (
-                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n bad: 1\r\n\r\n",
+                b"1;ext\x00\r\na\r\n0\r\n\r\n",
+                ResponseError::InvalidChunkSize,
+            ),
+            (b"1\na\r\n0\r\n\r\n", ResponseError::InvalidChunkSize),
+            (
+                b"1\r;ext\r\na\r\n0\r\n\r\n",
+                ResponseError::InvalidChunkSize,
+            ),
+            (b"1\r\nab0\r\n\r\n", ResponseError::MalformedChunk),
+            (b"1\r\na\rx0\r\n\r\n", ResponseError::MalformedChunk),
+            (b"1\r\na\r\n", ResponseError::TruncatedBody),
+            (b"0\r\n\r\nextra", ResponseError::TrailingBytes),
+            (b"0\r\n bad: 1\r\n\r\n", ResponseError::MalformedTrailer),
+            (b"0\r\nNoColon\r\n\r\n", ResponseError::MalformedTrailer),
+            (b"0\r\nX-Foo: 1\n\r\n", ResponseError::MalformedTrailer),
+            (b"0\r\nX-Foo: 1\r2\r\n\r\n", ResponseError::MalformedTrailer),
+            (b"0\r\n: 1\r\n\r\n", ResponseError::MalformedTrailer),
+            (
+                b"0\r\nX-Foo: a\x00b\r\n\r\n",
                 ResponseError::MalformedTrailer,
             ),
             (
-                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nNoColon\r\n\r\n",
+                b"0\r\nX-Foo: a\x7fb\r\n\r\n",
                 ResponseError::MalformedTrailer,
             ),
         ];
-        for &(raw, expected) in cases {
-            assert_eq!(
-                ResponseDecoder::decode_all(raw, 4096),
-                Err(expected),
-                "{:?}",
-                String::from_utf8_lossy(raw)
-            );
-            assert_eq!(
-                decode_byte_by_byte(raw, 4096),
-                Err(expected),
-                "byte-by-byte {:?}",
-                String::from_utf8_lossy(raw)
-            );
+        for &(body, expected) in chunked_cases {
+            let mut raw = chunked_head.to_vec();
+            raw.extend_from_slice(body);
+            assert_rejected(&raw, expected);
         }
     }
 
