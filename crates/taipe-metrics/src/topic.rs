@@ -315,16 +315,7 @@ impl TopicManifest {
     /// without a `process` label.
     pub fn render_info(&self, out: &mut Vec<u8>) {
         let mut emitter = TopicInfoEmitter::default();
-        let mut buf = [0u8; 4096];
-        loop {
-            let mut writer = SliceWriter::new(&mut buf);
-            let done = emitter.fill(self, &mut writer);
-            let written = writer.pos();
-            out.extend_from_slice(&buf[..written]);
-            if done {
-                break;
-            }
-        }
+        SliceWriter::drain_into(out, |writer| emitter.fill(self, writer));
     }
 }
 
@@ -753,16 +744,7 @@ impl TopicTable {
         out: &mut Vec<u8>,
     ) {
         let mut emitter = TopicTableEmitter::default();
-        let mut buf = [0u8; 4096];
-        loop {
-            let mut writer = SliceWriter::new(&mut buf);
-            let done = emitter.fill(self, manifest, pages, &mut writer);
-            let written = writer.pos();
-            out.extend_from_slice(&buf[..written]);
-            if done {
-                break;
-            }
-        }
+        SliceWriter::drain_into(out, |writer| emitter.fill(self, manifest, pages, writer));
     }
 }
 

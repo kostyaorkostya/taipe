@@ -669,7 +669,7 @@ impl ResponseDecoder {
         Ok(())
     }
 
-    fn push_chunk_size_line<'a>(&mut self, input: &'a [u8]) -> Result<&'a [u8], ResponseError> {
+    fn read_line<'a>(&mut self, input: &'a [u8]) -> Result<Option<&'a [u8]>, ResponseError> {
         let room = Self::MAX_LINE - self.scratch.len();
         let limit = input.len().min(room);
         let Some(nl) = input[..limit].iter().position(|&b| b == b'\n') else {
@@ -678,11 +678,18 @@ impl ResponseDecoder {
             if self.scratch.len() >= Self::MAX_LINE {
                 return Err(ResponseError::LineTooLong);
             }
-            return Ok(&[]);
+            return Ok(None);
         };
         let take = nl + 1;
         self.scratch.extend_from_slice(&input[..take]);
         self.wire_consumed += take;
+        Ok(Some(&input[take..]))
+    }
+
+    fn push_chunk_size_line<'a>(&mut self, input: &'a [u8]) -> Result<&'a [u8], ResponseError> {
+        let Some(rest) = self.read_line(input)? else {
+            return Ok(&[]);
+        };
         let size = Self::parse_chunk_size_line(&self.scratch)?;
         self.scratch.clear();
         let next_mode = if size == 0 {
@@ -719,23 +726,13 @@ impl ResponseDecoder {
             unreachable!();
         };
         *mode = next_mode;
-        Ok(&input[take..])
+        Ok(rest)
     }
 
     fn push_trailer_line<'a>(&mut self, input: &'a [u8]) -> Result<&'a [u8], ResponseError> {
-        let room = Self::MAX_LINE - self.scratch.len();
-        let limit = input.len().min(room);
-        let Some(nl) = input[..limit].iter().position(|&b| b == b'\n') else {
-            self.scratch.extend_from_slice(&input[..limit]);
-            self.wire_consumed += limit;
-            if self.scratch.len() >= Self::MAX_LINE {
-                return Err(ResponseError::LineTooLong);
-            }
+        let Some(rest) = self.read_line(input)? else {
             return Ok(&[]);
         };
-        let take = nl + 1;
-        self.scratch.extend_from_slice(&input[..take]);
-        self.wire_consumed += take;
         if self.scratch == b"\r\n" {
             self.scratch.clear();
             let DecodeState::Body { mode, .. } = &mut self.state else {
@@ -766,7 +763,7 @@ impl ResponseDecoder {
                 });
             }
         }
-        Ok(&input[take..])
+        Ok(rest)
     }
 
     /// Signals EOF and returns the decoded response if complete.
@@ -810,25 +807,15 @@ impl ResponseDecoder {
         if content.contains(&b'\r') {
             return Err(ResponseError::InvalidChunkSize);
         }
-        let mut size: u64 = 0;
-        let mut pos = 0;
-        while pos < content.len() {
-            let digit = match content[pos] {
-                b'0'..=b'9' => u64::from(content[pos] - b'0'),
-                b'a'..=b'f' => u64::from(content[pos] - b'a' + 10),
-                b'A'..=b'F' => u64::from(content[pos] - b'A' + 10),
-                _ => break,
-            };
-            size = size
-                .checked_mul(16)
-                .and_then(|n| n.checked_add(digit))
-                .ok_or(ResponseError::InvalidChunkSize)?;
-            pos += 1;
-        }
-        if pos == 0 {
-            return Err(ResponseError::InvalidChunkSize);
-        }
-        let rest = &content[pos..];
+        let pos = content
+            .iter()
+            .position(|b| !b.is_ascii_hexdigit())
+            .unwrap_or(content.len());
+        let (hex, rest) = content.split_at(pos);
+        let size = std::str::from_utf8(hex)
+            .ok()
+            .and_then(|s| u64::from_str_radix(s, 16).ok())
+            .ok_or(ResponseError::InvalidChunkSize)?;
         if !rest.is_empty() {
             let after_bws = trim_leading_ows(rest);
             if !after_bws.starts_with(b";") {
@@ -1370,6 +1357,10 @@ mod tests {
             ),
             (
                 b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\r\n",
+                ResponseError::InvalidChunkSize,
+            ),
+            (
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n+1\r\na\r\n0\r\n\r\n",
                 ResponseError::InvalidChunkSize,
             ),
             (

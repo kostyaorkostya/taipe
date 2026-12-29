@@ -15,16 +15,7 @@ impl BuildInfo<'_> {
     /// 0.0.4, with the version and the label escaped as the format requires.
     pub fn render(&self, out: &mut Vec<u8>) {
         let mut emitter = BuildEmitter::default();
-        let mut buf = [0u8; 4096];
-        loop {
-            let mut writer = SliceWriter::new(&mut buf);
-            let done = emitter.fill(self, &mut writer);
-            let written = writer.pos();
-            out.extend_from_slice(&buf[..written]);
-            if done {
-                break;
-            }
-        }
+        SliceWriter::drain_into(out, |writer| emitter.fill(self, writer));
     }
 }
 
@@ -61,7 +52,6 @@ impl BuildEmitter {
     const SUFFIX: &str = "\"} 1\n";
 
     pub(crate) fn fill(&mut self, build: &BuildInfo<'_>, out: &mut SliceWriter<'_>) -> bool {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
         loop {
             match &mut self.stage {
                 BuildStage::Prefix(offset) => {
@@ -72,9 +62,7 @@ impl BuildEmitter {
                 }
                 BuildStage::Sha256(index) => {
                     while *index < build.sha256.len() {
-                        let byte = build.sha256[*index];
-                        let pair = [HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 0x0f)]];
-                        if let Err(BufferFull) = out.push_bytes(&pair) {
+                        if let Err(BufferFull) = out.write_hex(&build.sha256[*index..=*index]) {
                             return false;
                         }
                         *index += 1;

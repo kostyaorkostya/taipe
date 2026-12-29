@@ -112,6 +112,24 @@ impl<'a> SliceWriter<'a> {
     }
 }
 
+impl SliceWriter<'_> {
+    pub(crate) fn drain_into(
+        out: &mut Vec<u8>,
+        mut fill: impl FnMut(&mut SliceWriter<'_>) -> bool,
+    ) {
+        let mut buf = [0u8; 4096];
+        loop {
+            let mut writer = SliceWriter::new(&mut buf);
+            let done = fill(&mut writer);
+            let written = writer.pos();
+            out.extend_from_slice(&buf[..written]);
+            if done {
+                break;
+            }
+        }
+    }
+}
+
 impl fmt::Write for SliceWriter<'_> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         self.push_str(text).map_err(|BufferFull| fmt::Error)
@@ -460,16 +478,7 @@ impl Table {
     /// where it has that label.
     pub fn render(&self, pages: &[(&str, &dyn MetricsRead)], out: &mut Vec<u8>) {
         let mut emitter = TableEmitter::default();
-        let mut buf = [0u8; 4096];
-        loop {
-            let mut writer = SliceWriter::new(&mut buf);
-            let done = emitter.fill(self, pages, &mut writer);
-            let written = writer.pos();
-            out.extend_from_slice(&buf[..written]);
-            if done {
-                break;
-            }
-        }
+        SliceWriter::drain_into(out, |writer| emitter.fill(self, pages, writer));
     }
 }
 
