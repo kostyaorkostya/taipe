@@ -1532,6 +1532,9 @@ mod tests {
         assert_eq!(process_delta(&processes, Process::Indexer).memory_max, 0);
 
         fs::remove_file(root.path().join("server/memory.max")).unwrap();
+        let (server, _) = sampler.sample(Some(&cgroups), &config.resources, &limits, None);
+        assert_eq!(server.memory_max, 4 * GIB);
+
         fs::remove_file(root.path().join("memory.max")).unwrap();
         fs::remove_file(cgroups.leaf(Process::Indexer).join("memory.max")).unwrap();
         let (server, processes) = sampler.sample(Some(&cgroups), &config.resources, &limits, None);

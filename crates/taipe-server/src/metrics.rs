@@ -426,6 +426,13 @@ mod tests {
         let disabled = Pages::create([Process::Metrics], None).unwrap();
         assert!(disabled.topic_read_only().is_empty());
         assert!(disabled.topic_starter().is_none());
+
+        assert!(
+            Pages::create([Process::Indexer], Some(&manifest))
+                .unwrap()
+                .topic_read_only()
+                .is_empty()
+        );
     }
 
     #[test]

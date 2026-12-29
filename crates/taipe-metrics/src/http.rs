@@ -1505,6 +1505,19 @@ mod tests {
 
     #[test]
     fn decoder_rejects_finite_declared_sizes_past_max_bytes_immediately() {
+        let assert_too_large_byte_by_byte = |bytes: &[u8], max_bytes: usize| {
+            let mut decoder = ResponseDecoder::new(max_bytes);
+            let (&last, prefix) = bytes.split_last().unwrap();
+            assert_eq!(last, b'\n');
+            for &byte in prefix {
+                decoder.push(&[byte]).unwrap();
+            }
+            assert_eq!(
+                decoder.push(&[last]),
+                Err(ResponseError::TooLarge { max_bytes })
+            );
+        };
+
         let cl_head = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n";
         let max_cl = cl_head.len() + 9;
         let mut cl_decoder = ResponseDecoder::new(max_cl);
@@ -1530,6 +1543,7 @@ mod tests {
                 max_bytes: max_chunk
             })
         );
+        assert_too_large_byte_by_byte(chunk_head, max_chunk);
         let mut chunk_fits = chunk_head.to_vec();
         chunk_fits.extend_from_slice(b"0123456789\r\n0\r\n\r\n");
         assert_eq!(
@@ -1548,6 +1562,7 @@ mod tests {
                 max_bytes: max_zero
             })
         );
+        assert_too_large_byte_by_byte(zero_head, max_zero);
         let mut zero_fits = zero_head.to_vec();
         zero_fits.extend_from_slice(b"\r\n");
         assert_eq!(
@@ -1566,6 +1581,7 @@ mod tests {
                 max_bytes: max_trailer
             })
         );
+        assert_too_large_byte_by_byte(trailer_head, max_trailer);
         let mut trailer_fits = trailer_head.to_vec();
         trailer_fits.extend_from_slice(b"\r\n");
         assert_eq!(
