@@ -112,8 +112,15 @@ impl MetricsRead for ReadOnlyPage {
 impl Observed {
     /// Reads `histogram` through `load`, which returns the slot at an index.
     fn load(histogram: Histogram, load: impl Fn(usize) -> u64) -> Self {
-        let first = histogram.first();
-        let bounds = histogram.buckets().bounds();
+        Self::load_slots(histogram.first(), histogram.buckets(), load)
+    }
+
+    pub(crate) fn load_slots(
+        first: usize,
+        buckets: crate::Buckets,
+        load: impl Fn(usize) -> u64,
+    ) -> Self {
+        let bounds = buckets.bounds();
         Self {
             buckets: (first..first + bounds).map(&load).collect(),
             above: load(first + bounds),

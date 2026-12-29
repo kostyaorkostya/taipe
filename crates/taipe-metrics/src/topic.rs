@@ -1,0 +1,1756 @@
+//! Startup-frozen per-topic metrics: the sealed topic manifest, the static
+//! topic table, per-owner topic metrics pages and Prometheus rendering.
+
+use std::collections::HashMap;
+use std::fmt::{self, Write as _};
+use std::io::{self, Write as _};
+use std::marker::PhantomData;
+use std::os::fd::{AsFd, OwnedFd};
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
+
+use taipe_sys::{ReadOnlyTable, SharedTable};
+
+use crate::render::escape_label_value;
+use crate::{Buckets, CounterUnit, Kind, Labels, Observed, Unit};
+
+/// Declares a [`TopicTable`] in a static, and one identifier constant per
+/// per-topic metric.
+///
+/// Each row is `NAME: kind<Labels>(spec) "name" "owner" "help";`, where
+/// `kind` is `counter`, `gauge` or `histogram`, `<Labels>` is optional extra
+/// static labels besides `process` and `topic`, a counter may take `(unit)`,
+/// and only a histogram takes `(buckets)`. Slot offsets are laid out
+/// independently per `owner`. The macro declares private items `TopicRow` and
+/// `TOPIC_ROWS`, so a module holds at most one topic table.
+#[macro_export]
+macro_rules! topic_table {
+    (
+        $vis:vis static $table:ident;
+        $(
+            $row_vis:vis $id:ident: $kind:ident $(<$labels:ty>)? $(($spec:expr))?
+                $name:literal $owner:literal $help:literal;
+        )*
+    ) => {
+        #[allow(dead_code, non_camel_case_types, clippy::upper_case_acronyms)]
+        enum TopicRow {
+            $($id,)*
+        }
+
+        const TOPIC_ROWS: [$crate::TopicMetric; 0 $(+ $crate::topic_table!(@one $id))*] =
+            $crate::TopicTable::lay_out([$(
+                $crate::TopicMetric::new(
+                    $name,
+                    $help,
+                    $crate::topic_table!(@kind $kind $(($spec))?),
+                    $owner,
+                    <$crate::topic_table!(@labels $($labels)?) as $crate::Labels>::LABELS,
+                ),
+            )*]);
+
+        $vis static $table: $crate::TopicTable = $crate::TopicTable::new(&TOPIC_ROWS);
+
+        $(
+            $row_vis const $id: $crate::topic_table!(@type $kind $($labels)?) =
+                <$crate::topic_table!(@type $kind $($labels)?)>::row(&TOPIC_ROWS[TopicRow::$id as usize]);
+        )*
+    };
+    (@one $id:ident) => { 1 };
+    (@kind counter) => { $crate::Kind::Counter($crate::CounterUnit::Count) };
+    (@kind counter ($unit:expr)) => { $crate::Kind::Counter($unit) };
+    (@kind gauge) => { $crate::Kind::Gauge };
+    (@kind histogram ($buckets:expr)) => { $crate::Kind::Histogram($buckets) };
+    (@labels) => { () };
+    (@labels $labels:ty) => { $labels };
+    (@type counter $($labels:ty)?) => { $crate::TopicCounter<$crate::topic_table!(@labels $($labels)?)> };
+    (@type gauge $($labels:ty)?) => { $crate::TopicGauge<$crate::topic_table!(@labels $($labels)?)> };
+    (@type histogram $($labels:ty)?) => { $crate::TopicHistogram<$crate::topic_table!(@labels $($labels)?)> };
+}
+
+topic_table! {
+    pub static TOPIC_TABLE;
+    pub STORAGE_TOPIC_LOG_BYTES: gauge "taipe_storage_topic_log_bytes" "starter"
+        "Allocated bytes on disk (`st_blocks * 512`) of regular files under the topic's log directory (`logs/<topic>/`), or summed across untracked topics for `other`, as of the starter's last sample.";
+    pub STORAGE_TOPIC_INDEX_BYTES: gauge "taipe_storage_topic_index_bytes" "starter"
+        "Allocated bytes on disk (`st_blocks * 512`) of regular files under the topic's index directory (`indexes/<topic>/`), or summed across untracked topics for `other`, as of the starter's last sample.";
+}
+
+/// One live topic frozen in the startup topic manifest.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct TopicEntry {
+    pub id: [u8; 16],
+    pub name: String,
+}
+
+/// Why a [`TopicManifest`] could not be constructed or decoded.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ManifestError {
+    TooManyTopics { count: usize },
+    InvalidNameLength { len: usize },
+    DuplicateId,
+    InvalidLength { len: usize },
+    Truncated,
+    OutOfOrderOrDuplicate,
+    InvalidUtf8,
+    TrailingBytes,
+}
+
+impl fmt::Display for ManifestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::TooManyTopics { count } => write!(
+                f,
+                "topic manifest lists {count} topics, above the maximum of {}",
+                TopicManifest::MAX_TOPICS
+            ),
+            Self::InvalidNameLength { len } => write!(
+                f,
+                "topic name length {len} is outside 1..={}",
+                TopicManifest::MAX_NAME_BYTES
+            ),
+            Self::DuplicateId => f.write_str("topic manifest holds duplicate topic ids"),
+            Self::InvalidLength { len } => write!(
+                f,
+                "topic manifest length {len} is outside 4..={}",
+                TopicManifest::MAX_BYTES
+            ),
+            Self::Truncated => f.write_str("topic manifest is truncated"),
+            Self::OutOfOrderOrDuplicate => {
+                f.write_str("topic manifest ids are not strictly ascending")
+            }
+            Self::InvalidUtf8 => f.write_str("topic manifest name is not valid UTF-8"),
+            Self::TrailingBytes => f.write_str("topic manifest holds trailing bytes"),
+        }
+    }
+}
+
+impl std::error::Error for ManifestError {}
+
+/// Startup-frozen list of live topics tracked individually for per-topic
+/// metrics, strictly sorted by ascending 16-byte topic id.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct TopicManifest {
+    entries: Vec<TopicEntry>,
+}
+
+impl TopicManifest {
+    pub const MAX_TOPICS: usize = 128;
+    pub const MAX_NAME_BYTES: usize = 128;
+    pub const MAX_BYTES: usize = 4 + Self::MAX_TOPICS * (16 + 2 + Self::MAX_NAME_BYTES);
+
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    /// Validates `entries`, sorts them by ascending topic id, and rejects
+    /// duplicates or out-of-range counts and name lengths.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManifestError`] when `entries` exceeds [`Self::MAX_TOPICS`],
+    /// contains a name outside `1..=Self::MAX_NAME_BYTES`, or holds duplicate
+    /// topic ids.
+    pub fn new(mut entries: Vec<TopicEntry>) -> Result<Self, ManifestError> {
+        if entries.len() > Self::MAX_TOPICS {
+            return Err(ManifestError::TooManyTopics {
+                count: entries.len(),
+            });
+        }
+        for entry in &entries {
+            let len = entry.name.len();
+            if len == 0 || len > Self::MAX_NAME_BYTES {
+                return Err(ManifestError::InvalidNameLength { len });
+            }
+        }
+        entries.sort_unstable_by_key(|entry| entry.id);
+        if entries.windows(2).any(|pair| pair[0].id == pair[1].id) {
+            return Err(ManifestError::DuplicateId);
+        }
+        Ok(Self { entries })
+    }
+
+    #[must_use]
+    pub fn entries(&self) -> &[TopicEntry] {
+        &self.entries
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Returns the slot of `id` in this manifest, or [`TopicSlot::Other`].
+    #[must_use]
+    pub fn slot_of(&self, id: [u8; 16]) -> TopicSlot {
+        self.entries
+            .binary_search_by_key(&id, |entry| entry.id)
+            .map_or(TopicSlot::Other, TopicSlot::Tracked)
+    }
+
+    /// Encodes the manifest in its compact little-endian binary layout.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let cap = 4 + self
+            .entries
+            .iter()
+            .map(|entry| 18 + entry.name.len())
+            .sum::<usize>();
+        let mut out = Vec::with_capacity(cap);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "entries.len() <= MAX_TOPICS (128)"
+        )]
+        out.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
+        for entry in &self.entries {
+            out.extend_from_slice(&entry.id);
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "entry.name.len() <= MAX_NAME_BYTES (128)"
+            )]
+            out.extend_from_slice(&(entry.name.len() as u16).to_le_bytes());
+            out.extend_from_slice(entry.name.as_bytes());
+        }
+        out
+    }
+
+    /// Decodes and validates a manifest from its binary layout.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManifestError`] on invalid length, count, truncation,
+    /// non-ascending or duplicate ids, invalid name length, invalid UTF-8, or
+    /// trailing bytes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, ManifestError> {
+        if bytes.len() < 4 || bytes.len() > Self::MAX_BYTES {
+            return Err(ManifestError::InvalidLength { len: bytes.len() });
+        }
+        let (&count_bytes, mut rest) = bytes
+            .split_first_chunk::<4>()
+            .ok_or(ManifestError::InvalidLength { len: bytes.len() })?;
+        let count = u32::from_le_bytes(count_bytes) as usize;
+        if count > Self::MAX_TOPICS {
+            return Err(ManifestError::TooManyTopics { count });
+        }
+        let mut entries = Vec::with_capacity(count);
+        let mut prev: Option<[u8; 16]> = None;
+        for _ in 0..count {
+            let (&id, after_id) = rest
+                .split_first_chunk::<16>()
+                .ok_or(ManifestError::Truncated)?;
+            if prev.is_some_and(|previous| id <= previous) {
+                return Err(ManifestError::OutOfOrderOrDuplicate);
+            }
+            prev = Some(id);
+            let (&len_bytes, after_len) = after_id
+                .split_first_chunk::<2>()
+                .ok_or(ManifestError::Truncated)?;
+            let name_len = usize::from(u16::from_le_bytes(len_bytes));
+            if name_len == 0 || name_len > Self::MAX_NAME_BYTES {
+                return Err(ManifestError::InvalidNameLength { len: name_len });
+            }
+            let (name_bytes, after_name) = after_len
+                .split_at_checked(name_len)
+                .ok_or(ManifestError::Truncated)?;
+            let name = std::str::from_utf8(name_bytes)
+                .map_err(|_| ManifestError::InvalidUtf8)?
+                .to_owned();
+            rest = after_name;
+            entries.push(TopicEntry { id, name });
+        }
+        if !rest.is_empty() {
+            return Err(ManifestError::TrailingBytes);
+        }
+        Ok(Self { entries })
+    }
+
+    /// Appends `taipe_topic_info` to `out` in Prometheus text format 0.0.4,
+    /// without a `process` label.
+    pub fn render_info(&self, out: &mut Vec<u8>) {
+        let mut text = String::from(
+            "# HELP taipe_topic_info Live topics tracked for per-topic metrics at server startup, \
+             mapping each topic id to its name at startup.\n\
+             # TYPE taipe_topic_info gauge\n",
+        );
+        for entry in &self.entries {
+            text.push_str("taipe_topic_info{topic=\"");
+            write_hex(&entry.id, &mut text);
+            text.push_str("\",name=\"");
+            escape_label_value(&entry.name, &mut text);
+            text.push_str("\"} 1\n");
+        }
+        out.extend_from_slice(text.as_bytes());
+    }
+}
+
+fn write_hex(id: &[u8; 16], text: &mut String) {
+    for byte in id {
+        let _ = write!(text, "{byte:02x}");
+    }
+}
+
+/// Which slot of a per-topic metrics page a topic maps to.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum TopicSlot {
+    Tracked(usize),
+    Other,
+}
+
+impl TopicSlot {
+    fn index(self, tracked: usize) -> usize {
+        match self {
+            Self::Tracked(index) => {
+                assert!(index < tracked, "topic slot {index} past {tracked}");
+                index
+            }
+            Self::Other => tracked,
+        }
+    }
+}
+
+/// One row of a [`TopicTable`].
+#[derive(Clone, Copy, Debug)]
+pub struct TopicMetric {
+    pub name: &'static str,
+    pub help: &'static str,
+    pub kind: Kind,
+    pub owner: &'static str,
+    pub labels: &'static [(&'static str, &'static [&'static str])],
+    first: usize,
+}
+
+impl TopicMetric {
+    #[must_use]
+    pub const fn new(
+        name: &'static str,
+        help: &'static str,
+        kind: Kind,
+        owner: &'static str,
+        labels: &'static [(&'static str, &'static [&'static str])],
+    ) -> Self {
+        Self {
+            name,
+            help,
+            kind,
+            owner,
+            labels,
+            first: 0,
+        }
+    }
+
+    #[must_use]
+    pub const fn first(&self) -> usize {
+        self.first
+    }
+
+    #[must_use]
+    pub const fn series(&self) -> usize {
+        let mut n = 1;
+        let mut i = 0;
+        while i < self.labels.len() {
+            n *= self.labels[i].1.len();
+            i += 1;
+        }
+        n
+    }
+
+    #[must_use]
+    pub const fn width(&self) -> usize {
+        self.series() * self.kind.width()
+    }
+
+    fn labelled(&self, topic: &str, series: usize) -> String {
+        let mut values = Vec::with_capacity(self.labels.len());
+        let mut rest = series;
+        for &(name, names) in self.labels.iter().rev() {
+            values.push((name, names[rest % names.len()]));
+            rest /= names.len();
+        }
+        values.reverse();
+        let mut labels = format!("process=\"{}\",topic=\"{topic}\"", self.owner);
+        for (name, value) in values {
+            let _ = write!(labels, ",{name}=\"{value}\"");
+        }
+        labels
+    }
+
+    fn render(&self, slot: TopicSlot, topic: &str, page: &dyn TopicMetricsRead, out: &mut Vec<u8>) {
+        let name = self.name;
+        for series in 0..self.series() {
+            let labels = self.labelled(topic, series);
+            let first = self.first + series * self.kind.width();
+            match self.kind {
+                Kind::Counter(CounterUnit::Count) => {
+                    let value = page.counter(slot, TopicCounter::slot(self.owner, first, name));
+                    let _ = writeln!(out, "{name}{{{labels}}} {value}");
+                }
+                Kind::Counter(CounterUnit::Micros) => {
+                    let value = Unit::Micros
+                        .format(page.counter(slot, TopicCounter::slot(self.owner, first, name)));
+                    let _ = writeln!(out, "{name}{{{labels}}} {value}");
+                }
+                Kind::Gauge => {
+                    let value = page.gauge(slot, TopicGauge::slot(self.owner, first, name));
+                    let _ = writeln!(out, "{name}{{{labels}}} {value}");
+                }
+                Kind::Histogram(buckets) => {
+                    let observed = page
+                        .histogram(slot, TopicHistogram::slot(self.owner, first, name, buckets));
+                    let unit = buckets.unit();
+                    let mut count = 0u64;
+                    for (i, n) in observed.buckets.iter().enumerate() {
+                        count = count.saturating_add(*n);
+                        let le = unit.format(buckets.bound(i));
+                        let _ = writeln!(out, "{name}_bucket{{{labels},le=\"{le}\"}} {count}");
+                    }
+                    count = count.saturating_add(observed.above);
+                    let sum = unit.format(observed.sum);
+                    let _ = writeln!(out, "{name}_bucket{{{labels},le=\"+Inf\"}} {count}");
+                    let _ = writeln!(out, "{name}_sum{{{labels}}} {sum}");
+                    let _ = writeln!(out, "{name}_count{{{labels}}} {count}");
+                }
+            }
+        }
+    }
+}
+
+const fn str_eq(a: &str, b: &str) -> bool {
+    let a = a.as_bytes();
+    let b = b.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The static table of per-topic metrics, laid out per owning process.
+pub struct TopicTable {
+    metrics: &'static [TopicMetric],
+}
+
+impl TopicTable {
+    #[must_use]
+    pub const fn new(metrics: &'static [TopicMetric]) -> Self {
+        Self { metrics }
+    }
+
+    #[must_use]
+    pub const fn lay_out<const N: usize>(mut metrics: [TopicMetric; N]) -> [TopicMetric; N] {
+        let mut i = 0;
+        while i < N {
+            let mut offset = 0;
+            let mut j = 0;
+            while j < i {
+                if str_eq(metrics[j].owner, metrics[i].owner) {
+                    offset += metrics[j].width();
+                }
+                j += 1;
+            }
+            metrics[i].first = offset;
+            i += 1;
+        }
+        metrics
+    }
+
+    #[must_use]
+    pub const fn metrics(&self) -> &'static [TopicMetric] {
+        self.metrics
+    }
+
+    /// Returns the number of 64-bit slots per topic for `owner`.
+    #[must_use]
+    pub fn slots_for(&self, owner: &str) -> usize {
+        self.metrics
+            .iter()
+            .filter(|metric| metric.owner == owner)
+            .map(TopicMetric::width)
+            .sum()
+    }
+
+    /// Returns whether `owner` owns at least one metric in this table.
+    #[must_use]
+    pub fn has_owner(&self, owner: &str) -> bool {
+        self.slots_for(owner) > 0
+    }
+
+    /// Appends every metric in this table to `out` in Prometheus text format
+    /// 0.0.4, reading each metric only from its owner's page in `pages`.
+    pub fn render(
+        &self,
+        manifest: &TopicManifest,
+        pages: &[(&str, &dyn TopicMetricsRead)],
+        out: &mut Vec<u8>,
+    ) {
+        let hex_ids: Vec<String> = manifest
+            .entries()
+            .iter()
+            .map(|entry| {
+                let mut s = String::with_capacity(32);
+                write_hex(&entry.id, &mut s);
+                s
+            })
+            .collect();
+        for metric in self.metrics {
+            let _ = writeln!(out, "# HELP {} {}", metric.name, metric.help);
+            let _ = writeln!(out, "# TYPE {} {}", metric.name, metric.kind.name());
+            for &(owner, page) in pages {
+                if owner == metric.owner {
+                    for (i, topic) in hex_ids.iter().enumerate() {
+                        metric.render(TopicSlot::Tracked(i), topic, page, out);
+                    }
+                    metric.render(TopicSlot::Other, "other", page, out);
+                }
+            }
+        }
+    }
+}
+
+/// Identifies a per-topic counter in a [`TopicTable`].
+pub struct TopicCounter<L = ()> {
+    owner: &'static str,
+    first: usize,
+    name: &'static str,
+    labels: PhantomData<L>,
+}
+
+impl<L> Clone for TopicCounter<L> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<L> Copy for TopicCounter<L> {}
+
+impl<L: Labels> TopicCounter<L> {
+    /// # Panics
+    ///
+    /// Panics if `metric.kind` is not [`Kind::Histogram`].
+    #[must_use]
+    pub const fn row(metric: &TopicMetric) -> Self {
+        Self {
+            owner: metric.owner,
+            first: metric.first,
+            name: metric.name,
+            labels: PhantomData,
+        }
+    }
+
+    #[must_use]
+    pub fn at(self, labels: L) -> TopicCounter {
+        TopicCounter::slot(self.owner, self.first + labels.series(), self.name)
+    }
+}
+
+impl<L> TopicCounter<L> {
+    pub(crate) const fn slot(owner: &'static str, first: usize, name: &'static str) -> Self {
+        Self {
+            owner,
+            first,
+            name,
+            labels: PhantomData,
+        }
+    }
+
+    pub(crate) fn first(self) -> usize {
+        self.first
+    }
+
+    #[must_use]
+    pub fn owner(self) -> &'static str {
+        self.owner
+    }
+
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        self.name
+    }
+}
+
+/// Identifies a per-topic gauge in a [`TopicTable`].
+pub struct TopicGauge<L = ()> {
+    owner: &'static str,
+    first: usize,
+    name: &'static str,
+    labels: PhantomData<L>,
+}
+
+impl<L> Clone for TopicGauge<L> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<L> Copy for TopicGauge<L> {}
+
+impl<L: Labels> TopicGauge<L> {
+    /// # Panics
+    ///
+    /// Panics if `metric.kind` is not [`Kind::Histogram`].
+    #[must_use]
+    pub const fn row(metric: &TopicMetric) -> Self {
+        Self {
+            owner: metric.owner,
+            first: metric.first,
+            name: metric.name,
+            labels: PhantomData,
+        }
+    }
+
+    #[must_use]
+    pub fn at(self, labels: L) -> TopicGauge {
+        TopicGauge::slot(self.owner, self.first + labels.series(), self.name)
+    }
+}
+
+impl<L> TopicGauge<L> {
+    pub(crate) const fn slot(owner: &'static str, first: usize, name: &'static str) -> Self {
+        Self {
+            owner,
+            first,
+            name,
+            labels: PhantomData,
+        }
+    }
+
+    pub(crate) fn first(self) -> usize {
+        self.first
+    }
+
+    #[must_use]
+    pub fn owner(self) -> &'static str {
+        self.owner
+    }
+
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        self.name
+    }
+}
+
+impl TopicGauge {
+    /// Sets every slot of this gauge from a complete point-in-time snapshot:
+    /// absent tracked topics drop to 0 and all untracked topics sum into
+    /// [`TopicSlot::Other`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `metrics.tracked_len()` exceeds [`TopicManifest::MAX_TOPICS`].
+    pub fn set_snapshot(
+        self,
+        metrics: &dyn TopicMetricsWrite,
+        values: impl IntoIterator<Item = ([u8; 16], u64)>,
+    ) {
+        let tracked = metrics.tracked_len();
+        assert!(tracked <= TopicManifest::MAX_TOPICS);
+        let mut totals = [0u64; TopicManifest::MAX_TOPICS + 1];
+        for (topic, value) in values {
+            let idx = metrics.slot_of(topic).index(tracked);
+            totals[idx] = totals[idx].saturating_add(value);
+        }
+        for (i, &total) in totals[..tracked].iter().enumerate() {
+            metrics.set(TopicSlot::Tracked(i), self, total);
+        }
+        metrics.set(TopicSlot::Other, self, totals[tracked]);
+    }
+}
+
+/// Identifies a per-topic histogram in a [`TopicTable`].
+pub struct TopicHistogram<L = ()> {
+    owner: &'static str,
+    first: usize,
+    name: &'static str,
+    buckets: Buckets,
+    labels: PhantomData<L>,
+}
+
+impl<L> Clone for TopicHistogram<L> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<L> Copy for TopicHistogram<L> {}
+
+impl<L: Labels> TopicHistogram<L> {
+    /// # Panics
+    ///
+    /// Panics if `metric.kind` is not [`Kind::Histogram`].
+    #[must_use]
+    pub const fn row(metric: &TopicMetric) -> Self {
+        let Kind::Histogram(buckets) = metric.kind else {
+            panic!("not a histogram");
+        };
+        Self {
+            owner: metric.owner,
+            first: metric.first,
+            name: metric.name,
+            buckets,
+            labels: PhantomData,
+        }
+    }
+
+    #[must_use]
+    pub fn at(self, labels: L) -> TopicHistogram {
+        TopicHistogram::slot(
+            self.owner,
+            self.first + labels.series() * Kind::Histogram(self.buckets).width(),
+            self.name,
+            self.buckets,
+        )
+    }
+}
+
+impl<L> TopicHistogram<L> {
+    pub(crate) const fn slot(
+        owner: &'static str,
+        first: usize,
+        name: &'static str,
+        buckets: Buckets,
+    ) -> Self {
+        Self {
+            owner,
+            first,
+            name,
+            buckets,
+            labels: PhantomData,
+        }
+    }
+
+    pub(crate) fn first(self) -> usize {
+        self.first
+    }
+
+    #[must_use]
+    pub fn owner(self) -> &'static str {
+        self.owner
+    }
+
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        self.name
+    }
+
+    #[must_use]
+    pub fn buckets(self) -> Buckets {
+        self.buckets
+    }
+}
+
+/// Records per-topic metrics, mapping untracked topics into [`TopicSlot::Other`].
+pub trait TopicMetricsWrite {
+    fn tracked_len(&self) -> usize;
+
+    fn slot_of(&self, topic: [u8; 16]) -> TopicSlot;
+
+    fn add(&self, topic: [u8; 16], counter: TopicCounter, n: u64);
+
+    fn set(&self, slot: TopicSlot, gauge: TopicGauge, value: u64);
+
+    fn observe(&self, topic: [u8; 16], histogram: TopicHistogram, value: u64);
+
+    fn time(&self, topic: [u8; 16], histogram: TopicHistogram, duration: Duration) {
+        self.observe(topic, histogram, Unit::micros(duration));
+    }
+}
+
+/// Reads back what [`TopicMetricsWrite`] recorded.
+pub trait TopicMetricsRead {
+    fn tracked_len(&self) -> usize;
+
+    fn counter(&self, slot: TopicSlot, counter: TopicCounter) -> u64;
+
+    fn gauge(&self, slot: TopicSlot, gauge: TopicGauge) -> u64;
+
+    fn histogram(&self, slot: TopicSlot, histogram: TopicHistogram) -> Observed;
+}
+
+/// An owning process's per-topic metrics page, backed by a sealed memfd.
+/// Retains only the id-to-slot index (not topic names) after mapping.
+pub struct TopicMetricsPage {
+    table: SharedTable,
+    owner: &'static str,
+    stride: usize,
+    tracked: usize,
+    index: HashMap<[u8; 16], usize>,
+}
+
+impl TopicMetricsPage {
+    /// Creates a zero-filled per-topic metrics page for `owner` and `tracked`
+    /// topics plus the `other` slot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidData`] if `owner` owns no metrics or
+    /// `tracked` exceeds [`TopicManifest::MAX_TOPICS`], or what
+    /// [`SharedTable::create`] returns.
+    pub fn create(table: &TopicTable, owner: &'static str, tracked: usize) -> io::Result<OwnedFd> {
+        let stride = table.slots_for(owner);
+        if stride == 0 || tracked > TopicManifest::MAX_TOPICS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid per-topic metrics page dimensions",
+            ));
+        }
+        SharedTable::create((tracked + 1) * stride)
+    }
+
+    /// Maps `fd` for `owner`, setting every gauge slot across all topics and
+    /// `other` to zero while preserving counters and histograms.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidData`] if `owner` owns no metrics or
+    /// `fd` has the wrong seals or size, or what [`SharedTable::map`] returns.
+    pub fn start(
+        fd: impl AsFd,
+        table: &TopicTable,
+        owner: &'static str,
+        manifest: &TopicManifest,
+    ) -> io::Result<Self> {
+        let page = Self::map(fd, table, owner, manifest)?;
+        for slot in 0..=page.tracked {
+            let base = slot * page.stride;
+            for metric in table.metrics() {
+                if metric.owner == owner && metric.kind == Kind::Gauge {
+                    let start = base + metric.first();
+                    for cell in &page.table[start..start + metric.width()] {
+                        cell.store(0, Relaxed);
+                    }
+                }
+            }
+        }
+        Ok(page)
+    }
+
+    /// Maps `fd` for `owner` without zeroing gauges.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidData`] if `owner` owns no metrics or
+    /// `fd` has the wrong seals or size, or what [`SharedTable::map`] returns.
+    pub fn map(
+        fd: impl AsFd,
+        table: &TopicTable,
+        owner: &'static str,
+        manifest: &TopicManifest,
+    ) -> io::Result<Self> {
+        let stride = table.slots_for(owner);
+        let tracked = manifest.len();
+        if stride == 0 || tracked > TopicManifest::MAX_TOPICS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid per-topic metrics page dimensions",
+            ));
+        }
+        let shared = SharedTable::map(fd, (tracked + 1) * stride)?;
+        let index = manifest
+            .entries()
+            .iter()
+            .enumerate()
+            .map(|(i, entry)| (entry.id, i))
+            .collect();
+        Ok(Self {
+            table: shared,
+            owner,
+            stride,
+            tracked,
+            index,
+        })
+    }
+
+    fn offset(&self, slot: TopicSlot, first: usize, owner: &'static str) -> usize {
+        debug_assert_eq!(self.owner, owner);
+        slot.index(self.tracked) * self.stride + first
+    }
+}
+
+impl TopicMetricsWrite for TopicMetricsPage {
+    fn tracked_len(&self) -> usize {
+        self.tracked
+    }
+
+    fn slot_of(&self, topic: [u8; 16]) -> TopicSlot {
+        self.index
+            .get(&topic)
+            .copied()
+            .map_or(TopicSlot::Other, TopicSlot::Tracked)
+    }
+
+    fn add(&self, topic: [u8; 16], counter: TopicCounter, n: u64) {
+        let at = self.offset(self.slot_of(topic), counter.first(), counter.owner());
+        self.table[at].fetch_add(n, Relaxed);
+    }
+
+    fn set(&self, slot: TopicSlot, gauge: TopicGauge, value: u64) {
+        let at = self.offset(slot, gauge.first(), gauge.owner());
+        self.table[at].store(value, Relaxed);
+    }
+
+    fn observe(&self, topic: [u8; 16], histogram: TopicHistogram, value: u64) {
+        let first = self.offset(self.slot_of(topic), histogram.first(), histogram.owner());
+        let buckets = histogram.buckets();
+        self.table[first + buckets.bucket(value)].fetch_add(1, Relaxed);
+        self.table[first + buckets.bounds() + 1].fetch_add(value, Relaxed);
+    }
+}
+
+impl TopicMetricsRead for TopicMetricsPage {
+    fn tracked_len(&self) -> usize {
+        self.tracked
+    }
+
+    fn counter(&self, slot: TopicSlot, counter: TopicCounter) -> u64 {
+        let at = self.offset(slot, counter.first(), counter.owner());
+        self.table[at].load(Relaxed)
+    }
+
+    fn gauge(&self, slot: TopicSlot, gauge: TopicGauge) -> u64 {
+        let at = self.offset(slot, gauge.first(), gauge.owner());
+        self.table[at].load(Relaxed)
+    }
+
+    fn histogram(&self, slot: TopicSlot, histogram: TopicHistogram) -> Observed {
+        let first = self.offset(slot, histogram.first(), histogram.owner());
+        Observed::load_slots(first, histogram.buckets(), |at| {
+            self.table[at].load(Relaxed)
+        })
+    }
+}
+
+/// A per-topic metrics page mapped read-only, for the metrics server.
+pub struct ReadOnlyTopicPage {
+    table: ReadOnlyTable,
+    owner: &'static str,
+    stride: usize,
+    tracked: usize,
+}
+
+impl ReadOnlyTopicPage {
+    /// Maps `fd` read-only for `owner` and `tracked` topics plus `other`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidData`] if `owner` owns no metrics,
+    /// `tracked` exceeds [`TopicManifest::MAX_TOPICS`], or `fd` has the wrong
+    /// seals or size, or what [`ReadOnlyTable::map`] returns.
+    pub fn map(
+        fd: impl AsFd,
+        table: &TopicTable,
+        owner: &'static str,
+        tracked: usize,
+    ) -> io::Result<Self> {
+        let stride = table.slots_for(owner);
+        if stride == 0 || tracked > TopicManifest::MAX_TOPICS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid per-topic metrics page dimensions",
+            ));
+        }
+        let shared = ReadOnlyTable::map(fd, (tracked + 1) * stride)?;
+        Ok(Self {
+            table: shared,
+            owner,
+            stride,
+            tracked,
+        })
+    }
+
+    fn offset(&self, slot: TopicSlot, first: usize, owner: &'static str) -> usize {
+        debug_assert_eq!(self.owner, owner);
+        slot.index(self.tracked) * self.stride + first
+    }
+}
+
+impl TopicMetricsRead for ReadOnlyTopicPage {
+    fn tracked_len(&self) -> usize {
+        self.tracked
+    }
+
+    fn counter(&self, slot: TopicSlot, counter: TopicCounter) -> u64 {
+        let at = self.offset(slot, counter.first(), counter.owner());
+        self.table.load(at)
+    }
+
+    fn gauge(&self, slot: TopicSlot, gauge: TopicGauge) -> u64 {
+        let at = self.offset(slot, gauge.first(), gauge.owner());
+        self.table.load(at)
+    }
+
+    fn histogram(&self, slot: TopicSlot, histogram: TopicHistogram) -> Observed {
+        let first = self.offset(slot, histogram.first(), histogram.owner());
+        Observed::load_slots(first, histogram.buckets(), |at| self.table.load(at))
+    }
+}
+
+/// Reference in-memory implementation of [`TopicMetricsWrite`] and
+/// [`TopicMetricsRead`].
+#[derive(Debug)]
+pub struct MemoryTopicMetrics {
+    tracked: usize,
+    index: HashMap<[u8; 16], usize>,
+    values: Mutex<HashMap<(TopicSlot, usize), u64>>,
+    histograms: Mutex<HashMap<(TopicSlot, usize), Observed>>,
+}
+
+impl MemoryTopicMetrics {
+    #[must_use]
+    pub fn new(manifest: &TopicManifest) -> Self {
+        let index = manifest
+            .entries()
+            .iter()
+            .enumerate()
+            .map(|(i, entry)| (entry.id, i))
+            .collect();
+        Self {
+            tracked: manifest.len(),
+            index,
+            values: Mutex::new(HashMap::new()),
+            histograms: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn values(&self) -> std::sync::MutexGuard<'_, HashMap<(TopicSlot, usize), u64>> {
+        self.values.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn histograms(&self) -> std::sync::MutexGuard<'_, HashMap<(TopicSlot, usize), Observed>> {
+        self.histograms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl TopicMetricsWrite for MemoryTopicMetrics {
+    fn tracked_len(&self) -> usize {
+        self.tracked
+    }
+
+    fn slot_of(&self, topic: [u8; 16]) -> TopicSlot {
+        self.index
+            .get(&topic)
+            .copied()
+            .map_or(TopicSlot::Other, TopicSlot::Tracked)
+    }
+
+    fn add(&self, topic: [u8; 16], counter: TopicCounter, n: u64) {
+        let slot = self.slot_of(topic);
+        let mut values = self.values();
+        let value = values.entry((slot, counter.first())).or_default();
+        *value = value.wrapping_add(n);
+    }
+
+    fn set(&self, slot: TopicSlot, gauge: TopicGauge, value: u64) {
+        let _ = slot.index(self.tracked);
+        self.values().insert((slot, gauge.first()), value);
+    }
+
+    fn observe(&self, topic: [u8; 16], histogram: TopicHistogram, value: u64) {
+        let slot = self.slot_of(topic);
+        let buckets = histogram.buckets();
+        let mut histograms = self.histograms();
+        let observed = histograms
+            .entry((slot, histogram.first()))
+            .or_insert_with(|| Observed::empty(buckets));
+        match (0..buckets.bounds()).find(|&i| value <= buckets.bound(i)) {
+            Some(i) => observed.buckets[i] += 1,
+            None => observed.above += 1,
+        }
+        observed.sum = observed.sum.wrapping_add(value);
+    }
+}
+
+impl TopicMetricsRead for MemoryTopicMetrics {
+    fn tracked_len(&self) -> usize {
+        self.tracked
+    }
+
+    fn counter(&self, slot: TopicSlot, counter: TopicCounter) -> u64 {
+        let _ = slot.index(self.tracked);
+        self.values()
+            .get(&(slot, counter.first()))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn gauge(&self, slot: TopicSlot, gauge: TopicGauge) -> u64 {
+        let _ = slot.index(self.tracked);
+        self.values()
+            .get(&(slot, gauge.first()))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn histogram(&self, slot: TopicSlot, histogram: TopicHistogram) -> Observed {
+        let _ = slot.index(self.tracked);
+        self.histograms()
+            .get(&(slot, histogram.first()))
+            .cloned()
+            .unwrap_or_else(|| Observed::empty(histogram.buckets()))
+    }
+}
+
+/// No-op [`TopicMetricsWrite`] for processes running with
+/// `starter.metrics_max_topics = 0`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoopTopicMetrics;
+
+impl TopicMetricsWrite for NoopTopicMetrics {
+    fn tracked_len(&self) -> usize {
+        0
+    }
+
+    fn slot_of(&self, _: [u8; 16]) -> TopicSlot {
+        TopicSlot::Other
+    }
+
+    fn add(&self, _: [u8; 16], _: TopicCounter, _: u64) {}
+
+    fn set(&self, _: TopicSlot, _: TopicGauge, _: u64) {}
+
+    fn observe(&self, _: [u8; 16], _: TopicHistogram, _: u64) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::io;
+    use std::os::fd::{AsRawFd, OwnedFd};
+    use std::time::Duration;
+
+    use taipe_sys::SharedTable;
+
+    use super::*;
+    use crate::table::{Process, TABLE};
+    use crate::{Buckets, CounterUnit, Kind, Label};
+
+    #[derive(Clone, Copy)]
+    enum FixtureMethod {
+        Search,
+        Show,
+    }
+
+    impl Label for FixtureMethod {
+        const NAME: &'static str = "method";
+        const VALUES: &'static [&'static str] = &["search", "show"];
+
+        fn index(self) -> usize {
+            self as usize
+        }
+    }
+
+    mod fixture {
+        use super::*;
+
+        crate::topic_table! {
+            pub static TABLE;
+            pub LOG_BYTES: gauge "taipe_storage_topic_log_bytes" "starter"
+                "Log bytes.";
+            pub INDEX_BYTES: gauge "taipe_storage_topic_index_bytes" "starter"
+                "Index bytes.";
+            pub APPENDS: counter "taipe_ingest_topic_appends_total" "ingest-worker"
+                "Appends.";
+            pub CPU: counter(CounterUnit::Micros) "taipe_ingest_topic_cpu_seconds_total" "ingest-worker"
+                "CPU time.";
+            pub RUN_DURATION: histogram<FixtureMethod>(Buckets::micros(0, 1))
+                "taipe_query_topic_run_duration_seconds" "query-worker"
+                "Run duration.";
+        }
+    }
+
+    const SUBSYSTEMS: [&str; 5] = ["ingest", "index", "query", "storage", "starter"];
+
+    fn is_word(text: &str, extra: &str) -> bool {
+        !text.is_empty()
+            && text
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || extra.contains(c))
+    }
+
+    fn id(byte: u8) -> [u8; 16] {
+        [byte; 16]
+    }
+
+    fn entry(byte: u8, name: &str) -> TopicEntry {
+        TopicEntry {
+            id: id(byte),
+            name: name.to_owned(),
+        }
+    }
+
+    fn reopened_read_only(fd: &OwnedFd) -> OwnedFd {
+        let path = format!("/proc/self/fd/{}", fd.as_raw_fd());
+        OwnedFd::from(std::fs::File::open(path).unwrap())
+    }
+
+    fn check_topic_table(table: &TopicTable) {
+        let mut names: HashSet<&str> = ["taipe_build_info", "taipe_topic_info"]
+            .into_iter()
+            .collect();
+        for metric in TABLE.metrics() {
+            names.insert(metric.name);
+        }
+        let mut samples = Vec::new();
+        let mut next_by_owner: HashMap<&str, usize> = HashMap::new();
+        let valid_owners: HashSet<&str> = std::iter::once("starter")
+            .chain(Process::VALUES.iter().copied())
+            .collect();
+
+        for metric in table.metrics() {
+            let name = metric.name;
+            assert!(names.insert(name), "{name} collides");
+            let subsystem = name.strip_prefix("taipe_").and_then(|rest| {
+                SUBSYSTEMS
+                    .into_iter()
+                    .find(|subsystem| rest.starts_with(&format!("{subsystem}_")))
+            });
+            assert!(subsystem.is_some(), "{name} has no subsystem");
+            assert!(is_word(name, "_"), "{name}");
+            assert!(!name.contains("__") && !name.ends_with('_'), "{name}");
+            assert_eq!(
+                name.ends_with("_total"),
+                matches!(metric.kind, Kind::Counter(_)),
+                "{name}"
+            );
+            assert_eq!(
+                name.ends_with("_seconds_total"),
+                metric.kind == Kind::Counter(CounterUnit::Micros),
+                "{name}"
+            );
+            if let Kind::Histogram(buckets) = metric.kind {
+                let suffix = match buckets.unit() {
+                    Unit::Micros => "_seconds",
+                    Unit::Bytes => "_bytes",
+                };
+                assert!(name.ends_with(suffix), "{name}");
+                samples.extend(["_bucket", "_sum", "_count"].map(|part| format!("{name}{part}")));
+            }
+            assert!(!metric.help.is_empty(), "{name}");
+            assert!(!metric.help.contains(['\\', '\n']), "{name}");
+            assert!(
+                valid_owners.contains(metric.owner),
+                "{name}: invalid owner {}",
+                metric.owner
+            );
+
+            let mut labels = HashSet::new();
+            for &(label, values) in metric.labels {
+                assert!(
+                    is_word(label, "_") && !matches!(label, "le" | "process" | "topic"),
+                    "{name}: {label}"
+                );
+                assert!(
+                    label.starts_with(|c: char| c.is_ascii_lowercase()),
+                    "{name}: {label}"
+                );
+                assert!(labels.insert(label), "{name}: {label} twice");
+                assert!(!values.is_empty(), "{name}: {label}");
+                for value in values {
+                    assert!(is_word(value, "_-"), "{name}: {label}={value}");
+                }
+            }
+
+            let next = next_by_owner.entry(metric.owner).or_insert(0);
+            assert_eq!(metric.first(), *next, "{name}");
+            *next += metric.width();
+        }
+        for (owner, total) in next_by_owner {
+            assert_eq!(table.slots_for(owner), total, "{owner}");
+        }
+        for sample in samples {
+            assert!(
+                !names.contains(sample.as_str()),
+                "{sample} is a histogram's"
+            );
+        }
+    }
+
+    fn documented_topic(metric: &TopicMetric) -> String {
+        let kind = match metric.kind {
+            Kind::Histogram(buckets) => {
+                let unit = buckets.unit();
+                let first = unit.format(buckets.bound(0));
+                let last = unit.format(buckets.bound(buckets.bounds() - 1));
+                format!("histogram, `le` {first} to {last}")
+            }
+            kind => kind.name().to_owned(),
+        };
+        let mut labels = vec!["`topic`".to_owned()];
+        for &(name, values) in metric.labels {
+            let values: Vec<String> = values.iter().map(|value| format!("`{value}`")).collect();
+            labels.push(format!("`{name}`: {}", values.join(", ")));
+        }
+        format!(
+            "| `{}` | {kind} | {} | {} | {} |",
+            metric.name,
+            metric.owner,
+            labels.join("; "),
+            metric.help
+        )
+    }
+
+    #[test]
+    fn the_server_topic_table_holds() {
+        check_topic_table(&TOPIC_TABLE);
+        assert_eq!(TOPIC_TABLE.slots_for("starter"), 2);
+        assert!(TOPIC_TABLE.has_owner("starter"));
+        assert!(!TOPIC_TABLE.has_owner("verifier"));
+        assert!(!TOPIC_TABLE.has_owner("metrics"));
+    }
+
+    #[test]
+    fn the_list_of_topic_metrics_in_operations_md_is_the_topic_table() {
+        let operations = include_str!("../../../docs/operations.md");
+        let (_, list) = operations
+            .split_once("\n### Per-topic metrics\n")
+            .expect("operations.md lists the per-topic metrics");
+        let listed: Vec<&str> = list
+            .lines()
+            .take_while(|line| !line.starts_with('#'))
+            .filter(|line| line.starts_with("| `"))
+            .collect();
+        let expected: Vec<String> = TOPIC_TABLE.metrics().iter().map(documented_topic).collect();
+        assert!(
+            listed == expected,
+            "the list should read:\n{}",
+            expected.join("\n")
+        );
+    }
+
+    #[test]
+    fn manifest_round_trips_sorts_and_validates() {
+        let empty = TopicManifest::empty();
+        assert_eq!(empty.encode(), [0, 0, 0, 0]);
+        assert_eq!(TopicManifest::decode(&[0, 0, 0, 0]), Ok(empty));
+
+        let manifest = TopicManifest::new(vec![entry(0x02, "beta"), entry(0x01, "alpha")]).unwrap();
+        assert_eq!(manifest.len(), 2);
+        assert_eq!(manifest.entries()[0].id, id(0x01));
+        assert_eq!(manifest.entries()[1].id, id(0x02));
+        assert_eq!(manifest.slot_of(id(0x01)), TopicSlot::Tracked(0));
+        assert_eq!(manifest.slot_of(id(0x02)), TopicSlot::Tracked(1));
+        assert_eq!(manifest.slot_of(id(0x03)), TopicSlot::Other);
+
+        let encoded = manifest.encode();
+        assert_eq!(TopicManifest::decode(&encoded), Ok(manifest));
+
+        let max_entries: Vec<TopicEntry> = (0..TopicManifest::MAX_TOPICS)
+            .map(|i| {
+                #[expect(clippy::cast_possible_truncation)]
+                entry(i as u8, &"x".repeat(TopicManifest::MAX_NAME_BYTES))
+            })
+            .collect();
+        let full = TopicManifest::new(max_entries).unwrap();
+        let full_bytes = full.encode();
+        assert_eq!(full_bytes.len(), TopicManifest::MAX_BYTES);
+        assert_eq!(TopicManifest::decode(&full_bytes), Ok(full));
+    }
+
+    #[test]
+    fn manifest_rejects_malformed_and_out_of_bounds_inputs() {
+        let too_many: Vec<TopicEntry> = (0..=TopicManifest::MAX_TOPICS)
+            .map(|i| {
+                #[expect(clippy::cast_possible_truncation)]
+                entry(i as u8, "a")
+            })
+            .collect();
+        assert_eq!(
+            TopicManifest::new(too_many),
+            Err(ManifestError::TooManyTopics { count: 129 })
+        );
+        assert_eq!(
+            TopicManifest::new(vec![entry(1, "")]),
+            Err(ManifestError::InvalidNameLength { len: 0 })
+        );
+        assert_eq!(
+            TopicManifest::new(vec![entry(1, &"a".repeat(129))]),
+            Err(ManifestError::InvalidNameLength { len: 129 })
+        );
+        assert_eq!(
+            TopicManifest::new(vec![entry(1, "a"), entry(1, "b")]),
+            Err(ManifestError::DuplicateId)
+        );
+
+        assert_eq!(
+            TopicManifest::decode(&[0, 0, 0]),
+            Err(ManifestError::InvalidLength { len: 3 })
+        );
+        assert_eq!(
+            TopicManifest::decode(&vec![0; TopicManifest::MAX_BYTES + 1]),
+            Err(ManifestError::InvalidLength {
+                len: TopicManifest::MAX_BYTES + 1
+            })
+        );
+        assert_eq!(
+            TopicManifest::decode(&129u32.to_le_bytes()),
+            Err(ManifestError::TooManyTopics { count: 129 })
+        );
+        assert_eq!(
+            TopicManifest::decode(&1u32.to_le_bytes()),
+            Err(ManifestError::Truncated)
+        );
+
+        let mut trailing = TopicManifest::empty().encode();
+        trailing.push(0);
+        assert_eq!(
+            TopicManifest::decode(&trailing),
+            Err(ManifestError::TrailingBytes)
+        );
+
+        let mut out_of_order = Vec::new();
+        out_of_order.extend_from_slice(&2u32.to_le_bytes());
+        out_of_order.extend_from_slice(&id(2));
+        out_of_order.extend_from_slice(&1u16.to_le_bytes());
+        out_of_order.push(b'b');
+        out_of_order.extend_from_slice(&id(1));
+        out_of_order.extend_from_slice(&1u16.to_le_bytes());
+        out_of_order.push(b'a');
+        assert_eq!(
+            TopicManifest::decode(&out_of_order),
+            Err(ManifestError::OutOfOrderOrDuplicate)
+        );
+
+        let mut duplicate = Vec::new();
+        duplicate.extend_from_slice(&2u32.to_le_bytes());
+        duplicate.extend_from_slice(&id(1));
+        duplicate.extend_from_slice(&1u16.to_le_bytes());
+        duplicate.push(b'a');
+        duplicate.extend_from_slice(&id(1));
+        duplicate.extend_from_slice(&1u16.to_le_bytes());
+        duplicate.push(b'b');
+        assert_eq!(
+            TopicManifest::decode(&duplicate),
+            Err(ManifestError::OutOfOrderOrDuplicate)
+        );
+
+        let mut bad_utf8 = Vec::new();
+        bad_utf8.extend_from_slice(&1u32.to_le_bytes());
+        bad_utf8.extend_from_slice(&id(1));
+        bad_utf8.extend_from_slice(&2u16.to_le_bytes());
+        bad_utf8.extend_from_slice(&[0xff, 0xfe]);
+        assert_eq!(
+            TopicManifest::decode(&bad_utf8),
+            Err(ManifestError::InvalidUtf8)
+        );
+
+        let mut zero_len = Vec::new();
+        zero_len.extend_from_slice(&1u32.to_le_bytes());
+        zero_len.extend_from_slice(&id(1));
+        zero_len.extend_from_slice(&0u16.to_le_bytes());
+        assert_eq!(
+            TopicManifest::decode(&zero_len),
+            Err(ManifestError::InvalidNameLength { len: 0 })
+        );
+
+        let mut short_name = Vec::new();
+        short_name.extend_from_slice(&1u32.to_le_bytes());
+        short_name.extend_from_slice(&id(1));
+        short_name.extend_from_slice(&4u16.to_le_bytes());
+        short_name.extend_from_slice(b"ab");
+        assert_eq!(
+            TopicManifest::decode(&short_name),
+            Err(ManifestError::Truncated)
+        );
+    }
+
+    #[test]
+    fn topic_info_renders_escaped_utf8_and_no_process_label() {
+        let mut empty_out = Vec::new();
+        TopicManifest::empty().render_info(&mut empty_out);
+        let empty_text = String::from_utf8(empty_out).unwrap();
+        assert_eq!(empty_text.lines().count(), 2);
+        assert!(empty_text.lines().all(|line| line.starts_with("# ")));
+
+        let manifest = TopicManifest::new(vec![entry(0x0a, "é\\a\"b\nc\r{x}")]).unwrap();
+        let mut out = Vec::new();
+        manifest.render_info(&mut out);
+        let text = String::from_utf8(out).unwrap();
+        let sample = text.lines().last().unwrap();
+        assert!(!sample.contains("process="));
+        assert_eq!(
+            sample,
+            format!(
+                "taipe_topic_info{{topic=\"{}\",name=\"é\\\\a\\\"b\\nc\r{{x}}\"}} 1",
+                "0a".repeat(16)
+            )
+        );
+    }
+
+    #[test]
+    fn topic_page_records_snapshots_and_restarts() {
+        let manifest = TopicManifest::new(vec![entry(0x01, "alpha"), entry(0x02, "beta")]).unwrap();
+
+        let starter_fd =
+            TopicMetricsPage::create(&fixture::TABLE, "starter", manifest.len()).unwrap();
+        let starter_page =
+            TopicMetricsPage::start(&starter_fd, &fixture::TABLE, "starter", &manifest).unwrap();
+        let starter_ro = ReadOnlyTopicPage::map(
+            reopened_read_only(&starter_fd),
+            &fixture::TABLE,
+            "starter",
+            manifest.len(),
+        )
+        .unwrap();
+
+        fixture::LOG_BYTES.set_snapshot(
+            &starter_page,
+            [(id(0x01), 4096), (id(0x09), 1024), (id(0x0a), 2048)],
+        );
+        fixture::INDEX_BYTES.set_snapshot(&starter_page, [(id(0x01), 8192)]);
+        assert_eq!(
+            starter_ro.gauge(TopicSlot::Tracked(0), fixture::LOG_BYTES),
+            4096
+        );
+        assert_eq!(
+            starter_ro.gauge(TopicSlot::Tracked(0), fixture::INDEX_BYTES),
+            8192
+        );
+        assert_eq!(
+            starter_ro.gauge(TopicSlot::Tracked(1), fixture::LOG_BYTES),
+            0
+        );
+        assert_eq!(starter_ro.gauge(TopicSlot::Other, fixture::LOG_BYTES), 3072);
+
+        fixture::LOG_BYTES.set_snapshot(&starter_page, [(id(0x02), 512)]);
+        assert_eq!(
+            starter_ro.gauge(TopicSlot::Tracked(0), fixture::LOG_BYTES),
+            0
+        );
+        assert_eq!(
+            starter_ro.gauge(TopicSlot::Tracked(1), fixture::LOG_BYTES),
+            512
+        );
+        assert_eq!(starter_ro.gauge(TopicSlot::Other, fixture::LOG_BYTES), 0);
+
+        let ingest_fd =
+            TopicMetricsPage::create(&fixture::TABLE, "ingest-worker", manifest.len()).unwrap();
+        let ingest_page =
+            TopicMetricsPage::start(&ingest_fd, &fixture::TABLE, "ingest-worker", &manifest)
+                .unwrap();
+        ingest_page.add(id(0x01), fixture::APPENDS, 3);
+        ingest_page.add(id(0x99), fixture::APPENDS, 7);
+        ingest_page.add(id(0x01), fixture::CPU, 1_500_000);
+        drop(ingest_page);
+
+        let starter_restarted =
+            TopicMetricsPage::start(&starter_fd, &fixture::TABLE, "starter", &manifest).unwrap();
+        assert_eq!(
+            starter_restarted.gauge(TopicSlot::Tracked(1), fixture::LOG_BYTES),
+            0
+        );
+        assert_eq!(
+            starter_restarted.gauge(TopicSlot::Tracked(0), fixture::INDEX_BYTES),
+            0
+        );
+        let ingest_restarted =
+            TopicMetricsPage::start(&ingest_fd, &fixture::TABLE, "ingest-worker", &manifest)
+                .unwrap();
+        assert_eq!(
+            ingest_restarted.counter(TopicSlot::Tracked(0), fixture::APPENDS),
+            3
+        );
+        assert_eq!(
+            ingest_restarted.counter(TopicSlot::Other, fixture::APPENDS),
+            7
+        );
+    }
+
+    #[test]
+    fn topic_table_renders_across_owners_and_omits_non_running_samples() {
+        let manifest = TopicManifest::new(vec![entry(0x01, "alpha"), entry(0x02, "beta")]).unwrap();
+        let starter_fd =
+            TopicMetricsPage::create(&fixture::TABLE, "starter", manifest.len()).unwrap();
+        let starter_ro = ReadOnlyTopicPage::map(
+            reopened_read_only(&starter_fd),
+            &fixture::TABLE,
+            "starter",
+            manifest.len(),
+        )
+        .unwrap();
+
+        let ingest_fd =
+            TopicMetricsPage::create(&fixture::TABLE, "ingest-worker", manifest.len()).unwrap();
+        let ingest_page =
+            TopicMetricsPage::start(&ingest_fd, &fixture::TABLE, "ingest-worker", &manifest)
+                .unwrap();
+        ingest_page.add(id(0x01), fixture::APPENDS, 3);
+        ingest_page.add(id(0x99), fixture::APPENDS, 7);
+        ingest_page.add(id(0x01), fixture::CPU, 1_500_000);
+
+        let query_fd =
+            TopicMetricsPage::create(&fixture::TABLE, "query-worker", manifest.len()).unwrap();
+        let query_page =
+            TopicMetricsPage::start(&query_fd, &fixture::TABLE, "query-worker", &manifest).unwrap();
+        query_page.time(
+            id(0x02),
+            fixture::RUN_DURATION.at(FixtureMethod::Show),
+            Duration::from_micros(2),
+        );
+        query_page.observe(
+            id(0x88),
+            fixture::RUN_DURATION.at(FixtureMethod::Search),
+            10,
+        );
+
+        let mut out = Vec::new();
+        fixture::TABLE.render(
+            &manifest,
+            &[
+                ("starter", &starter_ro),
+                ("ingest-worker", &ingest_page),
+                ("query-worker", &query_page),
+            ],
+            &mut out,
+        );
+        let text = String::from_utf8(out).unwrap();
+        let id1 = "01".repeat(16);
+        let id2 = "02".repeat(16);
+        for expected in [
+            format!("taipe_storage_topic_log_bytes{{process=\"starter\",topic=\"{id1}\"}} 0"),
+            "taipe_storage_topic_log_bytes{process=\"starter\",topic=\"other\"} 0".to_owned(),
+            format!(
+                "taipe_ingest_topic_appends_total{{process=\"ingest-worker\",topic=\"{id1}\"}} 3"
+            ),
+            "taipe_ingest_topic_appends_total{process=\"ingest-worker\",topic=\"other\"} 7"
+                .to_owned(),
+            format!(
+                "taipe_ingest_topic_cpu_seconds_total{{process=\"ingest-worker\",topic=\"{id1}\"}} 1.500000"
+            ),
+            format!(
+                "taipe_query_topic_run_duration_seconds_bucket{{process=\"query-worker\",topic=\"{id2}\",method=\"show\",le=\"0.000002\"}} 1"
+            ),
+            "taipe_query_topic_run_duration_seconds_bucket{process=\"query-worker\",topic=\"other\",method=\"search\",le=\"+Inf\"} 1".to_owned(),
+            "taipe_query_topic_run_duration_seconds_sum{process=\"query-worker\",topic=\"other\",method=\"search\"} 0.000010".to_owned(),
+            "taipe_query_topic_run_duration_seconds_count{process=\"query-worker\",topic=\"other\",method=\"search\"} 1".to_owned(),
+        ] {
+            assert!(
+                text.lines().any(|line| line == expected),
+                "missing line:\n{expected}\nin:\n{text}"
+            );
+        }
+
+        let mut without_query = Vec::new();
+        fixture::TABLE.render(&manifest, &[("starter", &starter_ro)], &mut without_query);
+        let without_query = String::from_utf8(without_query).unwrap();
+        assert!(without_query.contains("# TYPE taipe_query_topic_run_duration_seconds histogram"));
+        assert!(!without_query.contains("taipe_query_topic_run_duration_seconds_bucket"));
+    }
+
+    #[test]
+    fn topic_page_rejects_wrong_size_or_non_owner() {
+        let manifest = TopicManifest::new(vec![entry(1, "a")]).unwrap();
+        assert_eq!(
+            TopicMetricsPage::create(&fixture::TABLE, "verifier", 1)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            TopicMetricsPage::create(&fixture::TABLE, "starter", TopicManifest::MAX_TOPICS + 1)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let wrong_size = SharedTable::create(1).unwrap();
+        assert_eq!(
+            TopicMetricsPage::start(&wrong_size, &fixture::TABLE, "starter", &manifest)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            ReadOnlyTopicPage::map(&wrong_size, &fixture::TABLE, "starter", manifest.len())
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            ReadOnlyTopicPage::map(&wrong_size, &fixture::TABLE, "verifier", manifest.len())
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn memory_and_noop_topic_metrics_match_contract() {
+        let manifest = TopicManifest::new(vec![entry(1, "a")]).unwrap();
+        let mem = MemoryTopicMetrics::new(&manifest);
+        mem.add(id(1), fixture::APPENDS, 4);
+        mem.add(id(2), fixture::APPENDS, 9);
+        assert_eq!(mem.counter(TopicSlot::Tracked(0), fixture::APPENDS), 4);
+        assert_eq!(mem.counter(TopicSlot::Other, fixture::APPENDS), 9);
+
+        fixture::LOG_BYTES.set_snapshot(&mem, [(id(1), 100), (id(2), 200), (id(3), 50)]);
+        assert_eq!(mem.gauge(TopicSlot::Tracked(0), fixture::LOG_BYTES), 100);
+        assert_eq!(mem.gauge(TopicSlot::Other, fixture::LOG_BYTES), 250);
+
+        mem.observe(id(1), fixture::RUN_DURATION.at(FixtureMethod::Search), 1);
+        mem.observe(id(2), fixture::RUN_DURATION.at(FixtureMethod::Show), 5);
+        assert_eq!(
+            mem.histogram(
+                TopicSlot::Tracked(0),
+                fixture::RUN_DURATION.at(FixtureMethod::Search)
+            ),
+            Observed {
+                buckets: vec![1, 0],
+                above: 0,
+                sum: 1
+            }
+        );
+        assert_eq!(
+            mem.histogram(
+                TopicSlot::Other,
+                fixture::RUN_DURATION.at(FixtureMethod::Show)
+            ),
+            Observed {
+                buckets: vec![0, 0],
+                above: 1,
+                sum: 5
+            }
+        );
+
+        let noop = NoopTopicMetrics;
+        assert_eq!(noop.tracked_len(), 0);
+        assert_eq!(noop.slot_of(id(1)), TopicSlot::Other);
+        noop.add(id(1), fixture::APPENDS, 1);
+        fixture::LOG_BYTES.set_snapshot(&noop, [(id(1), 10)]);
+        noop.observe(id(1), fixture::RUN_DURATION.at(FixtureMethod::Search), 1);
+    }
+
+    #[test]
+    fn empty_manifest_routes_all_topics_to_other_and_saturates_gauge_snapshots() {
+        let empty = TopicManifest::empty();
+        let fd = TopicMetricsPage::create(&fixture::TABLE, "starter", 0).unwrap();
+        let page = TopicMetricsPage::start(&fd, &fixture::TABLE, "starter", &empty).unwrap();
+        fixture::LOG_BYTES.set_snapshot(&page, [(id(1), u64::MAX), (id(2), 10)]);
+        assert_eq!(page.gauge(TopicSlot::Other, fixture::LOG_BYTES), u64::MAX);
+
+        let mut out = Vec::new();
+        fixture::TABLE.render(&empty, &[("starter", &page)], &mut out);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.lines().any(|line| {
+            line == "taipe_storage_topic_log_bytes{process=\"starter\",topic=\"other\"} 18446744073709551615"
+        }));
+    }
+}

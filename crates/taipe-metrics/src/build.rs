@@ -1,5 +1,7 @@
 use std::fmt::Write as _;
 
+use crate::render::escape_label_value;
+
 /// `taipe_build_info`, which says which build of the server runs. It is no
 /// page's metric: its label values are the SHA-256 of the server's
 /// executable, the build's version and the label the operator's
@@ -24,22 +26,11 @@ impl BuildInfo<'_> {
             let _ = write!(text, "{byte:02x}");
         }
         text.push_str("\",version=\"");
-        Self::escape(self.version, &mut text);
+        escape_label_value(self.version, &mut text);
         text.push_str("\",label=\"");
-        Self::escape(self.label, &mut text);
+        escape_label_value(self.label, &mut text);
         text.push_str("\"} 1\n");
         out.extend_from_slice(text.as_bytes());
-    }
-
-    fn escape(value: &str, text: &mut String) {
-        for c in value.chars() {
-            match c {
-                '\\' => text.push_str("\\\\"),
-                '"' => text.push_str("\\\""),
-                '\n' => text.push_str("\\n"),
-                c => text.push(c),
-            }
-        }
     }
 }
 

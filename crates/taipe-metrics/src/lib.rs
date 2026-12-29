@@ -11,6 +11,7 @@ mod memory;
 mod page;
 mod render;
 pub mod table;
+pub mod topic;
 
 use std::time::Duration;
 
@@ -20,6 +21,11 @@ pub use memory::MemoryMetrics;
 pub use page::{MetricsPage, ReadOnlyPage};
 pub use table::{
     Buckets, Counter, CounterUnit, Gauge, Histogram, Kind, Label, Labels, Metric, Table, Unit,
+};
+pub use topic::{
+    ManifestError, MemoryTopicMetrics, NoopTopicMetrics, ReadOnlyTopicPage, TopicCounter,
+    TopicEntry, TopicGauge, TopicHistogram, TopicManifest, TopicMetric, TopicMetricsPage,
+    TopicMetricsRead, TopicMetricsWrite, TopicSlot, TopicTable,
 };
 
 /// Records metrics, each through the identifier its table gives it.

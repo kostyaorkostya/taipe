@@ -93,6 +93,17 @@ impl Unit {
     }
 }
 
+pub(crate) fn escape_label_value(value: &str, text: &mut String) {
+    for c in value.chars() {
+        match c {
+            '\\' => text.push_str("\\\\"),
+            '"' => text.push_str("\\\""),
+            '\n' => text.push_str("\\n"),
+            c => text.push(c),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::conformance::{CHECKPOINT_SIZE, TABLE, samples};

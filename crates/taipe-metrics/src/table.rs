@@ -148,6 +148,12 @@ table! {
     pub STORAGE_CHECKPOINT_DURATION: histogram(Buckets::micros(4, 24))
         "taipe_storage_checkpoint_duration_seconds" ["ingest-worker", "indexer"]
         "From the checkpointer starting a database's checkpoint to its end: a passive one, then a truncation if the WAL is past `checkpoints.wal_limit`; failed ones left out.";
+    pub STORAGE_BYTES: gauge<StorageTree> "taipe_storage_bytes" ["starter"]
+        "Allocated bytes on disk (`st_blocks * 512`) of regular files under the tree, as of the starter's last sample.";
+    pub STORAGE_FILESYSTEM_BYTES: gauge "taipe_storage_filesystem_bytes" ["starter"]
+        "Total size of the filesystem holding `data`, in bytes (`f_blocks * f_frsize`, or `f_bsize` if `f_frsize` is 0), as of the starter's last sample; 0 if unavailable.";
+    pub STORAGE_FILESYSTEM_AVAILABLE_BYTES: gauge "taipe_storage_filesystem_available_bytes" ["starter"]
+        "Bytes available to unprivileged processes on the filesystem holding `data` (`f_bavail * f_frsize`, or `f_bsize` if `f_frsize` is 0), as of the starter's last sample; 0 if unavailable.";
     pub QUERY_REQUESTS: counter<QueryMethod> "taipe_query_requests_total" ["query-front"]
         "Searches, shows and lists the query front read from query CLIs, by method.";
     pub QUERY_REQUESTS_FAILED: counter<(QueryMethod, QueryFailure)>
@@ -165,6 +171,24 @@ table! {
         "Docs whose text the query worker's searches read back and matched against their terms and excluded terms, those of searches that failed included.";
     pub QUERY_HITS: counter "taipe_query_hits_total" ["query-worker"]
         "Hits on the pages the query worker's searches returned.";
+}
+
+/// A storage tree whose allocated bytes the starter samples.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StorageTree {
+    Logs,
+    Indexes,
+    Control,
+    Tmp,
+}
+
+impl Label for StorageTree {
+    const NAME: &'static str = "tree";
+    const VALUES: &'static [&'static str] = &["logs", "indexes", "control", "tmp"];
+
+    fn index(self) -> usize {
+        self as usize
+    }
 }
 
 /// A query CLI's method, as the query metrics label it.
@@ -887,12 +911,21 @@ mod tests {
         let out = String::from_utf8(out).unwrap();
         let samples: Vec<&str> = out
             .lines()
-            .filter(|line| line.starts_with("taipe_starter_"))
+            .filter(|line| {
+                line.starts_with("taipe_starter_")
+                    || line.starts_with("taipe_storage_bytes{")
+                    || line.starts_with("taipe_storage_filesystem_")
+            })
             .collect();
-        assert_eq!(samples.len(), 13 * (6 + 4 + 4 + 4) + 14 * (7 + 2 + 2));
+        assert_eq!(samples.len(), 13 * (6 + 4 + 4 + 4) + 14 * (7 + 2 + 2) + 6);
         assert!(
             out.lines()
-                .filter(|line| !line.starts_with('#') && !line.starts_with("taipe_starter_"))
+                .filter(|line| {
+                    !line.starts_with('#')
+                        && !line.starts_with("taipe_starter_")
+                        && !line.starts_with("taipe_storage_bytes{")
+                        && !line.starts_with("taipe_storage_filesystem_")
+                })
                 .all(|line| line.contains("{process=\"indexer\""))
         );
         for line in &samples {
@@ -927,6 +960,12 @@ mod tests {
             "taipe_starter_cgroup_memory_pressure_seconds_total{process=\"starter\",cgroup=\"indexer\",kind=\"full\"} 0.000000",
             "taipe_starter_cgroup_io_pressure_seconds_total{process=\"starter\",cgroup=\"server\",kind=\"some\"} 0.000000",
             "taipe_starter_cgroup_io_pressure_seconds_total{process=\"starter\",cgroup=\"backup\",kind=\"full\"} 0.000000",
+            "taipe_storage_bytes{process=\"starter\",tree=\"logs\"} 0",
+            "taipe_storage_bytes{process=\"starter\",tree=\"indexes\"} 0",
+            "taipe_storage_bytes{process=\"starter\",tree=\"control\"} 0",
+            "taipe_storage_bytes{process=\"starter\",tree=\"tmp\"} 0",
+            "taipe_storage_filesystem_bytes{process=\"starter\"} 0",
+            "taipe_storage_filesystem_available_bytes{process=\"starter\"} 0",
         ] {
             assert!(samples.contains(&line), "{line}");
         }
