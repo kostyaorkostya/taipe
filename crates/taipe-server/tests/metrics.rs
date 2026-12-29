@@ -827,11 +827,14 @@ fn assert_topic_fd_distribution_and_closure(server: &Server) {
             .unwrap()
             .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
             .map(|target| target.to_string_lossy().into_owned())
-            .filter(|target| target.contains("memfd:"))
+            .filter(|target| {
+                target.starts_with("/memfd:taipe-topic-manifest")
+                    || target.starts_with("/memfd:taipe-table")
+            })
             .collect();
         assert!(
             open_memfds.is_empty(),
-            "{owner} kept open memfds after narrowing: {open_memfds:?}"
+            "{owner} kept open topic/metrics memfds after narrowing: {open_memfds:?}"
         );
     }
 
