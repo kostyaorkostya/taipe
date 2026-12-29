@@ -1238,12 +1238,13 @@ that failed. Each exit it reaps counts once.
 The starter's page also holds cgroup metrics for the parent `server`
 cgroup and for each process the starter can run, whether or not this
 incarnation runs it (including in restore mode), labelled with `cgroup`
-(`server` followed by each process's name in `Process` order, alongside
-`process="starter"`):
+(`server` followed by each process's name in the order of `Process` in
+`crates/taipe-metrics/src/table.rs`, alongside `process="starter"`):
 
 - memory: current usage (`memory.current`), peak usage (`memory.peak`,
-  Linux 5.19+), and the effective memory cap (`memory.max`, or the
-  starter's limit where the memory controller is absent; 0 if unlimited);
+  Linux 5.19+), and the memory limit (`memory.max`, or the starter's
+  limit capped by its hard `RLIMIT_DATA` where the memory controller is
+  absent; 0 if unlimited or 0);
 - out-of-memory kills (`memory.events` `oom_kill`);
 - CPU: usage time (`cpu.stat` `usage_usec`), throttled periods
   (`nr_throttled`), and throttled time (`throttled_usec`);
@@ -1253,16 +1254,17 @@ incarnation runs it (including in restore mode), labelled with `cgroup`
 
 For `taipe_starter_cgroup_memory_max_bytes`:
 
-- With cgroups and the memory controller, a process's cgroup reports the
+- With cgroups and the memory controller, a process's cgroup records the
   numeric value of its `memory.max`, 0 if it reads `max`, or the
-  starter's chosen limit if the file cannot be read; `server` reports
-  the tighter of its `memory.max` (falling back to `resources.memory`
-  only if the file cannot be read) and the supervisor's `memory.max`, or
+  starter's chosen limit if the file cannot be read; `server` records
+  the tighter of `server/memory.max` (falling back to `resources.memory`
+  only if the file cannot be read) and the delegated cgroup's
+  `memory.max` (re-read on each sample, falling back to its startup
+  value only if the file cannot be read, or unset if it reads `max`), or
   0 if neither is set.
-- Without cgroups or the memory controller, a process's cgroup reports
+- Without cgroups or the memory controller, a process's cgroup records
   the starter's chosen limit capped by the starter's hard `RLIMIT_DATA`,
-  and `server` reports the tighter of `resources.memory` and the
-  supervisor's `memory.max`, or 0 if neither is set.
+  and `server` records `resources.memory`, or 0 if unset.
 
 Before it starts any process, the starter baselines the cumulative
 kernel counters (`memory.events`, `cpu.stat`, `memory.pressure`,
@@ -1276,8 +1278,8 @@ absent at start takes its first reading as its baseline, and an
 unreadable read leaves the baseline unchanged. Without cgroups, or where
 a controller or kernel file (`memory.peak`, `memory.pressure`,
 `io.pressure`) is absent, the unavailable usage, event, CPU and pressure
-metrics stay at 0 without reporting warnings, while the effective memory
-cap is still recorded.
+metrics stay at 0 without reporting warnings, while the memory limit is
+still recorded.
 
 ## Scrapes
 
