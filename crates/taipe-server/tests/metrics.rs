@@ -757,5 +757,293 @@ fn restore_mode_exports_empty_topic_info_and_other_bucket() {
         ),
         "{body}"
     );
+    assert!(
+        has(
+            &body,
+            "taipe_ingest_topic_appends_total{process=\"ingest-worker\",topic=\"other\"} 0"
+        ),
+        "{body}"
+    );
+    assert!(
+        has(
+            &body,
+            "taipe_index_topic_entries_total{process=\"indexer\",topic=\"other\"} 0"
+        ),
+        "{body}"
+    );
+    assert!(
+        body.contains("# TYPE taipe_query_topic_run_duration_seconds histogram"),
+        "{body}"
+    );
+    assert!(
+        !body.contains("taipe_query_topic_run_duration_seconds_bucket"),
+        "{body}"
+    );
+    stop_and_wait(server);
+}
+
+fn inherited_fds(pid: i32) -> Vec<(String, String)> {
+    let environ = std::fs::read(format!("/proc/{pid}/environ")).unwrap();
+    let fds = environ
+        .split(|&byte| byte == 0)
+        .map(|var| String::from_utf8_lossy(var).into_owned())
+        .find_map(|var| var.strip_prefix("TAIPE_FDS=").map(str::to_owned))
+        .unwrap();
+    fds.split(',')
+        .map(|named| {
+            let (name, number) = named.split_once(':').unwrap();
+            (name.to_owned(), number.to_owned())
+        })
+        .collect()
+}
+
+fn assert_topic_fd_distribution_and_closure(server: &Server) {
+    let starter = server.starter.id();
+    for owner in ["ingest-worker", "indexer", "query-worker"] {
+        sandboxed(server, owner, 1);
+        let pid = server.pid_of(owner);
+        let fds = inherited_fds(pid);
+        let manifest_fd = fds
+            .iter()
+            .find(|(name, _)| name == "topic-manifest")
+            .unwrap_or_else(|| panic!("{owner} missing topic-manifest: {fds:?}"));
+        let page_fd = fds
+            .iter()
+            .find(|(name, _)| name == "topic-metrics")
+            .unwrap_or_else(|| panic!("{owner} missing topic-metrics: {fds:?}"));
+        for (label, number, expected_access) in [
+            ("topic-manifest", &manifest_fd.1, 0o0),
+            ("topic-metrics", &page_fd.1, 0o2),
+        ] {
+            let info = std::fs::read_to_string(format!("/proc/{starter}/fdinfo/{number}")).unwrap();
+            let flags = info
+                .lines()
+                .find_map(|line| line.strip_prefix("flags:"))
+                .unwrap();
+            let access = u32::from_str_radix(flags.trim(), 8).unwrap() & 0o3;
+            assert_eq!(access, expected_access, "{owner} {label}");
+        }
+        let open_memfds: Vec<String> = std::fs::read_dir(format!("/proc/{pid}/fd"))
+            .unwrap()
+            .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+            .map(|target| target.to_string_lossy().into_owned())
+            .filter(|target| target.contains("memfd:"))
+            .collect();
+        assert!(
+            open_memfds.is_empty(),
+            "{owner} kept open memfds after narrowing: {open_memfds:?}"
+        );
+    }
+
+    for non_owner in [
+        "ingest-front",
+        "ingest-acl",
+        "ingest-key-holder",
+        "query-front",
+        "query-acl",
+        "query-key-holder",
+        "admin",
+        "verifier",
+    ] {
+        sandboxed(server, non_owner, 1);
+        let fds = inherited_fds(server.pid_of(non_owner));
+        assert!(
+            fds.iter().all(|(name, _)| !name.starts_with("topic-")),
+            "{non_owner} unexpectedly received topic fds: {fds:?}"
+        );
+    }
+}
+
+fn search_until_hit(dial: &mut support::Polling, topic_hex: &str, term: &str) -> (u64, String) {
+    let deadline = SystemClock.now() + WITHIN;
+    let mut attempts = 0u64;
+    loop {
+        attempts += 1;
+        let (ok, out, err) = support::query_cli(dial, &["--topic", topic_hex, "search", term]);
+        if ok && out.contains(term) {
+            let first = out.lines().next().unwrap();
+            let entry_ref = first.strip_prefix("1. ").unwrap_or(first).to_owned();
+            return (attempts, entry_ref);
+        }
+        assert!(
+            SystemClock.now() < deadline,
+            "never found {term}: {out}{err}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+fn run_topics_list(dial: &mut support::Polling) {
+    let parsed = taipe::args::parse("taipe", &["topics"]).unwrap();
+    let invocation = taipe::Invocation {
+        program: "taipe".to_owned(),
+        config: None,
+        topic: None,
+    };
+    let request = parsed
+        .command
+        .request(jiff::Timestamp::now(), &invocation)
+        .unwrap();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = taipe::execute(request, &invocation, dial, &mut out, &mut err);
+    assert_eq!(
+        code,
+        std::process::ExitCode::SUCCESS,
+        "list failed: {}",
+        String::from_utf8_lossy(&err)
+    );
+}
+
+#[compio::test]
+async fn per_topic_worker_and_indexer_metrics_appear_on_scrape_and_survive_restart() {
+    let dir = TempDir::new().unwrap();
+    data(&dir);
+    support::register(dir.path());
+    let server = started(dir.path(), "[starter]\ncgroups = \"off\"\n");
+    assert_topic_fd_distribution_and_closure(&server);
+
+    let created = support::ran(support::admin(dir.path()).args(["topic", "create", "later"]));
+    support::succeeded(&created);
+    let later_hex = serde_json::from_slice::<serde_json::Value>(&created.stdout).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let writer_out = support::ran(support::admin(dir.path()).args([
+        "identity",
+        "issue",
+        "later-writer",
+        "--write",
+        "later",
+    ]));
+    support::succeeded(&writer_out);
+    let later_key_hex =
+        serde_json::from_slice::<serde_json::Value>(&writer_out.stdout).unwrap()["private_key"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    let later_key: [u8; 32] = hex::decode(later_key_hex).unwrap().try_into().unwrap();
+    let reader_out = support::ran(support::admin(dir.path()).args([
+        "identity",
+        "issue",
+        "reader",
+        "--allow",
+        "topic=read,search",
+        "--allow",
+        "later=read,search",
+        "--list",
+    ]));
+    support::succeeded(&reader_out);
+    let credential = dir.path().join("reader.json");
+    std::fs::write(&credential, &reader_out.stdout).unwrap();
+
+    let line1 = support::prompt("u-1", "2026-01-01T00:00:00Z", "tracked needle");
+    let mut c1 = support::Collector::connect(&server).await;
+    c1.append(taipe_core::log::Head::empty(0), &line1).await;
+    c1.finish().await;
+
+    let line2 = support::prompt("u-2", "2026-01-01T00:00:01Z", "other needle");
+    let mut c2 = support::Collector::connect_as(&server, &later_key).await;
+    c2.append(taipe_core::log::Head::empty(0), &line2).await;
+    c2.finish().await;
+
+    let tracked_hex = hex::encode(support::TOPIC.0);
+    let address = server.address("query");
+    let mut dial = support::Polling::new(
+        taipe::TcpDial {
+            server: address.to_string(),
+            addresses: vec![address],
+            credential: taipe_client::Credential::load(&credential).unwrap(),
+            random: Arc::new(taipe_wire::OsRandom),
+            clock: std::rc::Rc::new(SystemClock),
+        },
+        &credential,
+    );
+    let (n1, ref1) = search_until_hit(&mut dial, &tracked_hex, "tracked");
+    let (n2, ref2) = search_until_hit(&mut dial, &later_hex, "other");
+    assert!(support::query_cli(&mut dial, &["--topic", &tracked_hex, "show", &ref1]).0);
+    assert!(support::query_cli(&mut dial, &["--topic", &later_hex, "show", &ref2]).0);
+    run_topics_list(&mut dial);
+
+    let assert_scrape = |body: &str| {
+        for (slot, line_len, searches) in [
+            (tracked_hex.as_str(), line1.len(), n1),
+            ("other", line2.len(), n2),
+        ] {
+            for expected in [
+                format!(
+                    "taipe_ingest_topic_appends_total{{process=\"ingest-worker\",topic=\"{slot}\"}} 1"
+                ),
+                format!(
+                    "taipe_ingest_topic_entries_total{{process=\"ingest-worker\",topic=\"{slot}\"}} 1"
+                ),
+                format!(
+                    "taipe_ingest_topic_line_bytes_total{{process=\"ingest-worker\",topic=\"{slot}\"}} {line_len}"
+                ),
+                format!(
+                    "taipe_ingest_topic_commit_duration_seconds_count{{process=\"ingest-worker\",topic=\"{slot}\"}} 1"
+                ),
+                format!(
+                    "taipe_index_topic_entries_total{{process=\"indexer\",topic=\"{slot}\"}} 1"
+                ),
+                format!(
+                    "taipe_index_topic_entries_behind{{process=\"indexer\",topic=\"{slot}\"}} 0"
+                ),
+                format!(
+                    "taipe_index_topic_batch_duration_seconds_count{{process=\"indexer\",topic=\"{slot}\"}} 1"
+                ),
+                format!(
+                    "taipe_query_topic_run_duration_seconds_count{{process=\"query-worker\",topic=\"{slot}\",method=\"search\"}} {searches}"
+                ),
+                format!(
+                    "taipe_query_topic_run_duration_seconds_count{{process=\"query-worker\",topic=\"{slot}\",method=\"show\"}} 1"
+                ),
+                format!(
+                    "taipe_query_topic_hits_total{{process=\"query-worker\",topic=\"{slot}\"}} 1"
+                ),
+            ] {
+                assert!(has(body, &expected), "missing {expected} in:\n{body}");
+            }
+            let stored_prefix = format!(
+                "taipe_ingest_topic_stored_bytes_total{{process=\"ingest-worker\",topic=\"{slot}\"}} "
+            );
+            let stored = body
+                .lines()
+                .find_map(|line| line.strip_prefix(&stored_prefix)?.parse::<u64>().ok())
+                .unwrap_or_else(|| panic!("missing {stored_prefix} in:\n{body}"));
+            assert!(stored > 0, "expected non-zero stored bytes for {slot}");
+        }
+        assert!(
+            !body.contains("taipe_query_topic_run_duration_seconds_count{process=\"query-worker\",topic=\"other\",method=\"list\"}"),
+            "{body}"
+        );
+    };
+
+    let body = scrape(dir.path());
+    assert_scrape(&body);
+    assert!(
+        has(
+            &body,
+            "taipe_query_run_duration_seconds_count{process=\"query-worker\",method=\"list\"} 1"
+        ),
+        "{body}"
+    );
+    run_topics_list(&mut dial);
+    let after_second_list = scrape(dir.path());
+    assert_scrape(&after_second_list);
+    assert!(
+        has(
+            &after_second_list,
+            "taipe_query_run_duration_seconds_count{process=\"query-worker\",method=\"list\"} 2"
+        ),
+        "{after_second_list}"
+    );
+
+    for role in ["ingest-worker", "indexer", "query-worker"] {
+        let pid = server.pid_of(role);
+        kill_process(Pid::from_raw(pid).unwrap(), Signal::KILL).unwrap();
+        sandboxed(&server, role, 2);
+    }
+    let after_restarts = scrape(dir.path());
+    assert_scrape(&after_restarts);
     stop_and_wait(server);
 }

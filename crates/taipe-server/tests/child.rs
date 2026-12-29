@@ -420,6 +420,87 @@ fn a_metrics_server_handed_bad_topic_manifest_or_topic_page_stops() {
 }
 
 #[test]
+fn a_topic_metrics_owner_handed_bad_topic_manifest_or_topic_page_stops() {
+    let empty = taipe_metrics::TopicManifest::empty().encode();
+    let too_many_entries: Vec<taipe_metrics::TopicEntry> = (0..65u8)
+        .map(|i| taipe_metrics::TopicEntry {
+            id: [i; 16],
+            name: format!("t{i}"),
+        })
+        .collect();
+    let too_many = taipe_metrics::TopicManifest::new(too_many_entries)
+        .unwrap()
+        .encode();
+
+    for role in ["ingest-worker", "indexer", "query-worker"] {
+        for partial in partial_seals() {
+            let reported = run_child(role, vec![("topic-manifest", memfd(&empty, partial))], true);
+            assert!(
+                reported.contains("`topic-manifest` is not sealed as the starter seals it"),
+                "{role} {partial:?}: {reported}"
+            );
+        }
+
+        let oversized = memfd(
+            &vec![0; taipe_metrics::TopicManifest::MAX_BYTES + 1],
+            ALL_SEALS,
+        );
+        let reported = run_child(role, vec![("topic-manifest", oversized)], true);
+        assert!(
+            reported.contains("`topic-manifest` is not of a size the starter makes it"),
+            "{role}: {reported}"
+        );
+
+        let corrupt = memfd(&[1, 0, 0, 0], ALL_SEALS);
+        let reported = run_child(role, vec![("topic-manifest", corrupt)], true);
+        assert!(
+            reported.contains("cannot read the topic manifest"),
+            "{role}: {reported}"
+        );
+
+        let reported = run_child(
+            role,
+            vec![("topic-manifest", memfd(&too_many, ALL_SEALS))],
+            true,
+        );
+        assert!(
+            reported.contains("`topic-manifest` is not of a size the starter makes it"),
+            "{role}: {reported}"
+        );
+
+        let unsealed_slots = taipe_metrics::topic::TOPIC_TABLE.slots_for(role) * 8;
+        let reported = run_child(
+            role,
+            vec![
+                ("topic-manifest", memfd(&empty, ALL_SEALS)),
+                (
+                    "topic-metrics",
+                    memfd(&vec![0; unsealed_slots], SealFlags::empty()),
+                ),
+            ],
+            true,
+        );
+        assert!(
+            reported.contains("the table is not sealed against resizing"),
+            "{role}: {reported}"
+        );
+
+        let reported = run_child(
+            role,
+            vec![
+                ("topic-manifest", memfd(&empty, ALL_SEALS)),
+                ("topic-metrics", memfd(&[0; 8], ALL_SEALS)),
+            ],
+            true,
+        );
+        assert!(
+            reported.contains("the table does not hold the slots asked for"),
+            "{role}: {reported}"
+        );
+    }
+}
+
+#[test]
 fn a_process_without_its_descriptors_listed_stops() {
     let spawning = SPAWNING
         .lock()

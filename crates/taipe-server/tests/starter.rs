@@ -2178,7 +2178,14 @@ fn names<const N: usize>(names: [&str; N]) -> BTreeSet<String> {
 const HANDED: [(&str, &[&str]); 12] = [
     (
         "ingest-worker",
-        &["front", "voucher-key", "connection-key-root", "backup"],
+        &[
+            "front",
+            "voucher-key",
+            "connection-key-root",
+            "backup",
+            "topic-manifest",
+            "topic-metrics",
+        ],
     ),
     ("backup", &["listener", "worker"]),
     ("ingest-acl", &["front", "ticket-key", "voucher-key"]),
@@ -2199,6 +2206,8 @@ const HANDED: [(&str, &[&str]); 12] = [
             "cancels-1",
             "voucher-key",
             "connection-key-root",
+            "topic-manifest",
+            "topic-metrics",
         ],
     ),
     ("query-acl", &["front", "ticket-key", "voucher-key"]),
@@ -2219,7 +2228,7 @@ const HANDED: [(&str, &[&str]); 12] = [
             "key-holder",
         ],
     ),
-    ("indexer", &[]),
+    ("indexer", &["topic-manifest", "topic-metrics"]),
     ("verifier", &[]),
     ("admin", &["listener"]),
 ];
@@ -2387,7 +2396,13 @@ fn without_a_backup_socket_the_ingest_worker_has_no_backup_channel() {
         .into_iter()
         .filter(|&(role, _)| role != "backup")
         .collect();
-    expected[0].1 = &["front", "voucher-key", "connection-key-root"];
+    expected[0].1 = &[
+        "front",
+        "voucher-key",
+        "connection-key-root",
+        "topic-manifest",
+        "topic-metrics",
+    ];
     each_was_handed(&server, &expected);
 }
 
@@ -2398,9 +2413,12 @@ fn in_restore_mode_each_process_is_handed_exactly_its_named_descriptors() {
     each_was_handed(
         &server,
         &[
-            ("ingest-worker", &["backup"]),
+            (
+                "ingest-worker",
+                &["backup", "topic-manifest", "topic-metrics"],
+            ),
             ("backup", &["listener", "worker"]),
-            ("indexer", &[]),
+            ("indexer", &["topic-manifest", "topic-metrics"]),
             ("verifier", &[]),
             ("admin", &["listener"]),
         ],
@@ -2432,6 +2450,8 @@ fn only_the_ingest_worker_is_handed_the_rules_file() {
         "connection-key-root",
         "backup",
         "rules",
+        "topic-manifest",
+        "topic-metrics",
     ];
     each_was_handed(&server, &expected);
     server.reported("serving", 2);
@@ -2445,9 +2465,12 @@ fn in_restore_mode_only_the_ingest_worker_is_handed_the_rules_file() {
     each_was_handed(
         &server,
         &[
-            ("ingest-worker", &["backup", "rules"]),
+            (
+                "ingest-worker",
+                &["backup", "rules", "topic-manifest", "topic-metrics"],
+            ),
             ("backup", &["listener", "worker"]),
-            ("indexer", &[]),
+            ("indexer", &["topic-manifest", "topic-metrics"]),
             ("verifier", &[]),
             ("admin", &["listener"]),
         ],
