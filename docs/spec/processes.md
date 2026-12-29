@@ -1176,7 +1176,8 @@ metrics into a metrics page
 - A page is a table of 64-bit atomic slots in a memfd, sealed against
   resizing as a heartbeat page is. It holds numbers alone: which metric
   each slot is, and which processes own it, is fixed by the table the
-  build holds, and every page of an incarnation has the same slots.
+  build holds, and every aggregate page of an incarnation has the same
+  slots.
 - Counters in seconds (`_seconds_total`) are stored in their 64-bit
   atomic slot as whole microseconds and rendered in decimal seconds to
   six decimal places, as histogram bounds and sums in seconds are.
@@ -1334,9 +1335,9 @@ thereafter while it is not stopping:
 
 Per-topic metrics are declared in the build's topic table (`TOPIC_TABLE`
 in `crates/taipe-metrics/src/topic.rs`), where each metric has one
-owning process. `starter.metrics_max_topics` (integer 0 to 128, default
-64) caps how many live topics are tracked individually for an
-incarnation.
+owning process. `starter.metrics_max_topics` (integer 0 to 128; default
+in [operations.md](../operations.md#the-servers-configuration-file))
+caps how many live topics are tracked individually for an incarnation.
 
 - When `starter.metrics_max_topics` is 0, the starter does not open the
   control database, makes no topic manifest and no per-topic metrics
@@ -1359,13 +1360,13 @@ incarnation.
     reading the control database and builds a 0-topic manifest.
   - The starter encodes the frozen topic list into a memfd
     (`TopicManifest` in `crates/taipe-metrics/src/topic.rs`): a
-    little-endian `u32` count (`0..=128`), followed by `count` entries
+    little-endian `u32` count (0 to 128), followed by `count` entries
     strictly sorted by ascending 16-byte topic id, each holding the
-    16-byte id, a little-endian `u16` name length (`1..=128`), and that
+    16-byte id, a little-endian `u16` name length (1 to 128), and that
     many UTF-8 bytes, with no trailing bytes (at least 4 bytes and at
     most 18,692 bytes). It seals the memfd with `F_SEAL_WRITE |
     F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL`, reopens it read-only
-    through `/proc/self/fd/<fd>`, drops the writable descriptor, and
+    through `/proc/self/fd/<fd>`, closes the writable descriptor, and
     hands it as `topic-manifest` only to the metrics server and to
     running processes that own at least one metric in `TOPIC_TABLE`.
   - Every process that receives `topic-manifest` checks all four seals,
@@ -1380,16 +1381,18 @@ incarnation.
     memfd sealed with `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`
     holding `(tracked + 1) * owner_slots` 64-bit atomic slots
     (`TopicMetricsPage` in `crates/taipe-metrics/src/topic.rs`), where
-    slots `0..tracked` match the manifest in order and slot `tracked` is
-    `other`. Processes that own no metric in `TOPIC_TABLE` receive
-    neither `topic-manifest` nor `topic-metrics`.
+    slots 0 to `tracked - 1` match the manifest in order and slot
+    `tracked` is `other`. Processes other than the metrics server that
+    own no metric in `TOPIC_TABLE` receive neither `topic-manifest` nor
+    `topic-metrics`.
   - The starter keeps each per-topic metrics page for the incarnation
     and hands it writable as `topic-metrics` to every start of its owner
     alone. Each owner checks the seals and exact byte size
     `(tracked + 1) * owner_slots * 8`, maps the page writable, zeroes
     its gauge slots while keeping counters and histograms across
-    restarts, closes the descriptor before narrowing itself, and records
-    with lock-free, syscall-free `Relaxed` atomics.
+    restarts, retains only the id-to-slot mapping (not the topic names)
+    once mapped, closes the descriptor before narrowing itself, and
+    records with lock-free, syscall-free atomic operations.
   - For the metrics server, the starter reopens each running owner's
     per-topic metrics page read-only through `/proc/self/fd/<fd>` and
     hands it as `topic-metrics-<process>` (`topic-metrics-starter` for
@@ -1439,12 +1442,9 @@ The metrics server answers on the metrics socket over HTTP/1.0 or 1.1
   `topic="other"` (plus any static extra labels, and `le` for
   histograms). When an owning process does not run in the incarnation,
   `# HELP` and `# TYPE` are emitted with no sample lines.
-- The metrics server's memory floor scales with
-  `starter.metrics_max_topics` to hold up to 4 concurrent buffered
-  scrapes plus transient rendering allocation
-  ([operations.md](../operations.md#memory)), and worst-case scrape
-  output at `starter.metrics_max_topics = 128` stays within `status`'s
-  4 MiB scrape cap.
+- Worst-case scrape output at `starter.metrics_max_topics = 128` stays
+  within `status`'s 4 MiB scrape cap
+  ([operations.md](../operations.md#memory)).
 
 ## Restarts
 

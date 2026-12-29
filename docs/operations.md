@@ -896,8 +896,8 @@ records in its metrics page
   id, without a `process` label so it joins with per-topic series.
   Topics created after startup or past the cap accumulate under
   `topic="other"`; renamed topics keep their startup name in
-  `taipe_topic_info` and deleted topics remain listed until the server
-  restarts. Setting `starter.metrics_max_topics = 0` omits
+  `taipe_topic_info` and deleted or archived topics remain listed until
+  the server restarts. Setting `starter.metrics_max_topics = 0` omits
   `taipe_topic_info` and every per-topic metric.
 - Every series of the starter and of each process the server runs is
   there from the start, at zero; a process the server does not run has

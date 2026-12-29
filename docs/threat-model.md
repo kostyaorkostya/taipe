@@ -188,14 +188,14 @@ sizes and data-filesystem capacity, the state of each process
 (its starts and when it last started, its exits and why each last one
 failed, whether it runs), the kills under memory pressure, each fault
 chaos injected, and the build's SHA-256, its version and
-`starter.build_label`. When `starter.metrics_max_topics` is above 0
-(default 64, at most 128), it also learns up to that many live topic ids
-and their names at server startup (from `taipe_topic_info`) and their
-per-topic metrics, with overflow and topics created after startup
-aggregated under `topic="other"`; setting `starter.metrics_max_topics`
-to 0 omits `taipe_topic_info` and every per-topic metric. Every other
-label value of a metric in a page is listed in the build's table, so no
-metric carries an identity, a path, an entry's text or a query's terms
+`starter.build_label`. When `starter.metrics_max_topics` is above 0, it
+also learns up to that many live topic ids and their names at server
+startup (from `taipe_topic_info`) and their per-topic metrics, with
+overflow and topics created after startup aggregated under
+`topic="other"`; setting `starter.metrics_max_topics` to 0 omits
+`taipe_topic_info` and every per-topic metric. Every other label value
+of a metric in a page is listed in the build's table, so no metric
+carries an identity, a path, an entry's text or a query's terms
 ([ADR 0041](decisions/0041-metrics-are-pages-the-starter-keeps.md)).
 This bounds a reader of another user. One that runs as the server's user,
 or as root, is the server host, which is trusted, and reaches every page
@@ -220,18 +220,25 @@ bytes per slot of the metrics it owns. When `starter.metrics_max_topics`
 is above 0, a process that owns per-topic metrics in the build's topic
 table also holds a per-topic metrics page, adding at most 8 bytes per
 slot of its per-topic metrics across the tracked topics and `other` per
-scrape; a process that owns no per-topic metric receives neither a
-per-topic metrics page nor the topic manifest. A process that owns no
-metric, as the verifier today, sends nothing through its page. Counters
-it forged outlive its restarts until the incarnation ends. Every process, the
-verifier included, also chooses when and how it exits, and how much
-memory it takes, and so what the starter's metrics say about it and
-about the processes its exits and its memory move: a few bits per
-restart of its group, at the pace the restart backoff allows, per kill
-under memory pressure, at the pace the starter's relief allows, and per
-kill by the kernel's out-of-memory killer, at the pace of the killed
-process's restarts
-([ADR 0041](decisions/0041-metrics-are-pages-the-starter-keeps.md)).
+scrape; processes other than the metrics server that own no per-topic
+metric receive neither a per-topic metrics page nor the topic manifest.
+A process that owns no metric, as the verifier today, sends nothing
+through its page. Counters it forged outlive its restarts until the
+incarnation ends. Every process, the verifier included, also chooses
+when and how it exits, and how much memory it takes, and so what the
+starter's metrics say about it and about the processes its exits and its
+memory move: a few bits per restart of its group, at the pace the
+restart backoff allows, per kill under memory pressure, at the pace the
+starter's relief allows, and per kill by the kernel's out-of-memory
+killer, at the pace of the killed process's restarts
+([ADR 0041](decisions/0041-metrics-are-pages-the-starter-keeps.md)). In
+addition, any process with a writable temporary directory or tree —
+including the verifier, the workers, the indexer, the ACL servers, the
+admin server and the backup server — can move the starter's storage
+size, filesystem-available and (for writers of `logs/` and `indexes/`)
+per-topic storage gauges by allocating or freeing disk blocks, at the
+30 s cadence of the starter's storage samples
+([spec/processes.md](spec/processes.md#storage-sampling)).
 
 ### Hostile or misconfigured tree on the agent host
 
@@ -456,10 +463,17 @@ a process that reads it bounds what it decodes of a doc's text, by its
 own line ceiling, and each dictionary it loads, by the largest a
 training makes ([spec/storage.md](spec/storage.md#index-database));
 nothing else it reads from an index is bounded. The verifier parses the
-same input again and writes nothing. A worker holds its group's voucher
-key and connection-key root, and the query worker its cursor key, which
-give it no request it does not already run, no answer it does not
-already make and no cursor it does not already seal.
+same input again and writes nothing. A worker holds its group's voucher key and connection-key root, and the
+query worker its cursor key, which give it no request it does not
+already run, no answer it does not already make and no cursor it does
+not already seal. When `starter.metrics_max_topics` is above 0, any of
+these processes that owns per-topic metrics in the build's topic table
+reads the sealed `topic-manifest` (up to `starter.metrics_max_topics`
+live topic ids and startup names) and maps its own `topic-metrics` page
+at startup, retaining only the id-to-slot mapping and closing both
+descriptors before narrowing itself
+([spec/processes.md](spec/processes.md#per-topic-metrics-pages)); one
+that owns no per-topic metric receives neither descriptor.
 
 Like every process, each holds its own heartbeat page, and where Landlock
 holds it no other. What it writes there can get it killed and its group

@@ -96,7 +96,7 @@ exactly one writing process
   the starter opens the control database read-only once after `format`
   and the trees are in place, reads the live topics to build the
   per-topic metrics manifest
-  ([spec/processes.md](processes.md#metrics-pages)), and closes its
+  ([processes.md](processes.md#per-topic-metrics-pages)), and closes its
   connection before starting any process, so it holds no open database
   or `-shm` mapping while processes run. A missing control database
   yields zero tracked topics; any error reading it (including a torn WAL

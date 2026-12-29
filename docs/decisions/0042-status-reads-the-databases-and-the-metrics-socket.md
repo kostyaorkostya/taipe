@@ -60,11 +60,8 @@ live view on disk, covering every topic in the registry regardless of
 and stopped servers.
 
 `status` now also measures on-disk allocated bytes with POSIX `stat(2)`
-(`st_blocks * 512`) and filesystem space with POSIX `statvfs(2)`: each
-`topic` record carries `log_bytes` and `index_bytes`, and `status`
-prints one `storage` record (`control_bytes`, `logs_bytes`,
-`indexes_bytes`, `tmp_bytes`, `filesystem_bytes`,
-`filesystem_available_bytes`) after the `identity` records and before
-the `server` and `process` records
+and data-filesystem capacity with POSIX `statvfs(2)`, adding per-topic
+byte fields to each `topic` record and emitting a separate `storage`
+record for per-tree sizes and filesystem space
 ([operations.md](../operations.md#status)). Keeping `storage` separate
 from `server` keeps `server` strictly about the metrics-socket scrape.
