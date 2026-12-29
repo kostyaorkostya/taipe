@@ -33,15 +33,6 @@ pub enum ConnectError {
     Io(io::Error),
 }
 
-impl From<Wait> for ConnectError {
-    fn from(wait: Wait) -> Self {
-        match wait {
-            Wait::Expired => Self::Unanswered,
-            Wait::Io(error) => Self::Io(error),
-        }
-    }
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("the server did not answer in time")]
@@ -218,7 +209,8 @@ impl<S: Stream> Connection<S> {
             clock.wall(),
             random,
         )?;
-        write_by(&mut stream, &hello, deadline, &*clock)?;
+        write_by(&mut stream, &hello, deadline, &*clock)
+            .map_err(|wait| wait.into_connect_error(false))?;
         let mut chunk = vec![0; READ_CHUNK];
         let mut received_any = false;
         let Established {
@@ -228,11 +220,8 @@ impl<S: Stream> Connection<S> {
             lifetime,
             ..
         } = loop {
-            let read = match read_by(&mut stream, &mut chunk, deadline, &*clock) {
-                Ok(read) => read,
-                Err(Wait::Expired) if received_any => return Err(ConnectError::Truncated),
-                Err(wait) => return Err(wait.into()),
-            };
+            let read = read_by(&mut stream, &mut chunk, deadline, &*clock)
+                .map_err(|wait| wait.into_connect_error(received_any))?;
             if read == 0 {
                 return Err(if received_any {
                     ConnectError::Truncated
@@ -336,6 +325,25 @@ impl<S: Stream> Connection<S> {
 enum Wait {
     Expired,
     Io(io::Error),
+}
+
+impl Wait {
+    fn into_connect_error(self, received_any: bool) -> ConnectError {
+        match self {
+            Self::Expired if received_any => ConnectError::Truncated,
+            Self::Expired => ConnectError::Unanswered,
+            Self::Io(error)
+                if !received_any
+                    && matches!(
+                        error.kind(),
+                        io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
+                    ) =>
+            {
+                ConnectError::Closed
+            }
+            Self::Io(error) => ConnectError::Io(error),
+        }
+    }
 }
 
 /// Returns the time left until `deadline` by `clock`, `None` once it has

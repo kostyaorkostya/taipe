@@ -382,6 +382,141 @@ fn a_connection_timing_out_after_partial_reply_bytes_is_truncated() {
     assert_eq!(now.get(), deadline);
 }
 
+struct FaultStream {
+    write_error: Option<io::ErrorKind>,
+    partial_reply: &'static [u8],
+    read_error: Option<io::ErrorKind>,
+}
+
+impl Read for FaultStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if !self.partial_reply.is_empty() {
+            let take = buf.len().min(self.partial_reply.len());
+            buf[..take].copy_from_slice(&self.partial_reply[..take]);
+            self.partial_reply = &self.partial_reply[take..];
+            return Ok(take);
+        }
+        match self.read_error {
+            Some(kind) => Err(kind.into()),
+            None => Ok(0),
+        }
+    }
+}
+
+impl Write for FaultStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self.write_error {
+            Some(kind) => Err(kind.into()),
+            None => Ok(buf.len()),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Stream for FaultStream {
+    fn set_read_timeout(&self, _: Option<Duration>) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn set_write_timeout(&self, _: Option<Duration>) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn handshake_fault(stream: FaultStream) -> ConnectError {
+    Connection::handshake(
+        stream,
+        &credential(PublicKey::of(&SERVER).0),
+        SystemClock.now() + ANSWERED,
+        Arc::new(taipe_wire::OsRandom),
+        Rc::new(SystemClock),
+    )
+    .err()
+    .unwrap()
+}
+
+#[test]
+fn a_reset_or_broken_pipe_before_any_reply_byte_is_closed() {
+    for (label, write_error, read_error) in [
+        ("read reset", None, Some(io::ErrorKind::ConnectionReset)),
+        ("read broken pipe", None, Some(io::ErrorKind::BrokenPipe)),
+        ("write broken pipe", Some(io::ErrorKind::BrokenPipe), None),
+        ("write reset", Some(io::ErrorKind::ConnectionReset), None),
+    ] {
+        let error = handshake_fault(FaultStream {
+            write_error,
+            partial_reply: &[],
+            read_error,
+        });
+        assert!(matches!(error, ConnectError::Closed), "{label}: {error}");
+    }
+}
+
+#[test]
+fn a_reset_or_broken_pipe_after_partial_reply_bytes_is_io_error() {
+    for kind in [io::ErrorKind::ConnectionReset, io::ErrorKind::BrokenPipe] {
+        let error = handshake_fault(FaultStream {
+            write_error: None,
+            partial_reply: &[0x5a; 10],
+            read_error: Some(kind),
+        });
+        let ConnectError::Io(cause) = &error else {
+            panic!("{kind:?}: {error}");
+        };
+        assert_eq!(cause.kind(), kind, "{error}");
+    }
+}
+
+#[test]
+fn a_non_close_io_error_before_any_reply_byte_stays_io_error() {
+    for (label, write_error, read_error) in [
+        ("write timed out", Some(io::ErrorKind::TimedOut), None),
+        ("read timed out", None, Some(io::ErrorKind::TimedOut)),
+    ] {
+        let error = handshake_fault(FaultStream {
+            write_error,
+            partial_reply: &[],
+            read_error,
+        });
+        let ConnectError::Io(cause) = &error else {
+            panic!("{label}: {error}");
+        };
+        assert_eq!(cause.kind(), io::ErrorKind::TimedOut, "{label}: {error}");
+    }
+}
+
+#[test]
+fn a_peer_that_drops_an_unread_hello_is_closed() {
+    let address = listen(|stream| {
+        let mut byte = [0; 1];
+        let _ = stream.peek(&mut byte);
+    });
+    let error = Connection::connect(
+        &[address],
+        &credential(PublicKey::of(&SERVER).0),
+        SystemClock.now() + ANSWERED,
+        Arc::new(taipe_wire::OsRandom),
+        Rc::new(SystemClock),
+    )
+    .err()
+    .unwrap();
+    assert!(matches!(error, ConnectError::Closed), "tcp: {error}");
+
+    let error = shake(
+        pair(|stream| {
+            drop(stream);
+        }),
+        PublicKey::of(&SERVER).0,
+        SystemClock.now() + ANSWERED,
+    )
+    .err()
+    .unwrap();
+    assert!(matches!(error, ConnectError::Closed), "unix: {error}");
+}
+
 #[test]
 fn an_answer_that_does_not_come_expires_at_the_deadline() {
     let mut connection = connected(|mut stream| {

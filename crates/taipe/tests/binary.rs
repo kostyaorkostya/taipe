@@ -866,3 +866,32 @@ fn attached_option_values_work_through_the_binary() {
         assert!(!stderr.contains("-e "), "{bad:?}: {stderr}");
     }
 }
+
+#[test]
+fn a_server_resetting_an_unread_hello_prints_closed_guidance() {
+    let xdg = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut byte = [0; 1];
+        let _ = stream.peek(&mut byte);
+    });
+    configure(xdg.path(), &address.to_string(), PublicKey::of(&SERVER).0);
+    let output = taipe(xdg.path(), &["search", "refused"]);
+    server.join().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+    let err = String::from_utf8_lossy(&output.stderr);
+    for expected in [
+        address.to_string().as_str(),
+        "closed before any handshake byte",
+        "forwarder",
+        "per-source handshake cap",
+        "Try again",
+    ] {
+        assert!(err.contains(expected), "{expected}: {err}");
+    }
+    assert!(!err.contains("server_key"), "{err}");
+    assert!(!err.contains("cannot reach"), "{err}");
+}
