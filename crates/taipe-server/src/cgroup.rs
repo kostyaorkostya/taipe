@@ -675,6 +675,12 @@ mod tests {
     }
 
     impl Cgroups {
+        /// Creates a delegated cgroup directory with `controllers`, without
+        /// taking it over.
+        pub(crate) fn fake_delegated(controllers: &str) -> tempfile::TempDir {
+            delegated(controllers)
+        }
+
         /// Takes over a delegated cgroup with `controllers`, faked in the
         /// temporary directory it returns.
         pub(crate) fn fake(controllers: &str) -> (tempfile::TempDir, Self) {
@@ -1068,7 +1074,7 @@ mod tests {
     }
 
     #[test]
-    fn a_starter_without_cgroups_does_not_look_for_them() {
+    fn a_starter_with_cgroups_off_takes_over_none() {
         let (cgroups, _) = Cgroups::set_up(CgroupMode::Off).unwrap();
         assert!(cgroups.is_none());
     }

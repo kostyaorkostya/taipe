@@ -3222,6 +3222,28 @@ mod tests {
         let (_, _, limits, _) =
             Starter::finish_limits(&config, cgroups, startup, 16 * GIB).unwrap();
         assert_eq!(limits.of(Process::Indexer).memory, 16 * GIB * 2 / 5);
+
+        let auto_config = ServerConfig::for_test("[starter]\ncgroups = \"auto\"\n");
+        let delegated_root = Cgroups::fake_delegated("cpu memory pids\n");
+        fs::write(
+            delegated_root.path().join("memory.max"),
+            format!("{}\n", 5 * GIB),
+        )
+        .unwrap();
+        let (cgroups, startup) =
+            Cgroups::set_up_with(CgroupMode::Auto, Ok(delegated_root.path().to_owned())).unwrap();
+        assert!(cgroups.is_some());
+        assert_eq!(startup.memory_max(), Some(5 * GIB));
+        let (cgroups, startup, limits, data_cap) =
+            Starter::finish_limits(&auto_config, cgroups, startup, 16 * GIB).unwrap();
+        assert!(cgroups.is_some());
+        assert_eq!(startup.memory_max(), Some(5 * GIB));
+        assert!(data_cap.is_none());
+        assert_eq!(limits.of(Process::Indexer).memory, 5 * GIB * 2 / 5);
+        assert_eq!(
+            fs::read_to_string(delegated_root.path().join("server/indexer/memory.max")).unwrap(),
+            (5 * GIB * 2 / 5).to_string()
+        );
     }
 
     #[test]
@@ -3370,10 +3392,11 @@ mod tests {
 
         let mut child = Command::new("sleep").arg("600").spawn().unwrap();
         let confine_result = starter.confine(Process::QueryFront, &child);
-        let limits_text = fs::read_to_string(format!("/proc/{}/limits", child.id())).unwrap();
+        let limits_text = fs::read_to_string(format!("/proc/{}/limits", child.id()));
         let _ = child.kill();
         let _ = child.wait();
         confine_result.unwrap();
+        let limits_text = limits_text.unwrap();
 
         let data_line = limits_text
             .lines()
