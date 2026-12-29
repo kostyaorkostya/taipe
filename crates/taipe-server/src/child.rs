@@ -24,7 +24,11 @@ use taipe_core::{Beat, VERSION};
 use taipe_ipc::{CANCEL_SLOTS, Cancels, IncarnationId, PollClient, Stream};
 use taipe_log::report_failure;
 use taipe_metrics::table::TABLE;
-use taipe_metrics::{BuildInfo, MetricsPage, MetricsRead, MetricsWrite, ReadOnlyPage};
+use taipe_metrics::topic::TOPIC_TABLE;
+use taipe_metrics::{
+    BuildInfo, ManifestError, MetricsPage, MetricsRead, MetricsWrite, ReadOnlyPage,
+    ReadOnlyTopicPage, TopicManifest, TopicMetricsPage, TopicMetricsRead,
+};
 use taipe_redact::{Rule, RulesFile};
 use taipe_roles::Mode;
 use taipe_roles::heartbeat::ProcessHeartbeat;
@@ -75,6 +79,8 @@ pub(crate) mod fds {
     pub const CANCELS: &str = "cancels";
     pub const HEARTBEAT: &str = "heartbeat";
     pub const METRICS: &str = "metrics";
+    pub const TOPIC_MANIFEST: &str = "topic-manifest";
+    pub const TOPIC_METRICS: &str = "topic-metrics";
     pub const BACKUP: &str = "backup";
     pub const RULES: &str = "rules";
 
@@ -94,6 +100,18 @@ pub(crate) mod fds {
     /// [`page`] named it.
     pub fn page_of(name: &str) -> Option<&str> {
         name.strip_prefix(METRICS)?.strip_prefix('-')
+    }
+
+    /// Names the per-topic metrics page of `process` handed to the metrics
+    /// server read-only, such as `topic-metrics-starter`.
+    pub fn topic_page(process: &str) -> String {
+        format!("{TOPIC_METRICS}-{process}")
+    }
+
+    /// Returns the process whose per-topic metrics page a descriptor named
+    /// `name` holds, if [`topic_page`] named it.
+    pub fn topic_page_of(name: &str) -> Option<&str> {
+        name.strip_prefix(TOPIC_METRICS)?.strip_prefix('-')
     }
 }
 
@@ -119,6 +137,8 @@ pub enum ChildError {
     Size(&'static str),
     #[error("the descriptor `{0}` is not sealed as the starter seals it")]
     Unsealed(&'static str),
+    #[error("cannot read the topic manifest: {0}")]
+    Manifest(#[from] ManifestError),
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error(transparent)]
@@ -162,6 +182,9 @@ struct Child {
     /// The metrics server's other pages, each with the process it was made
     /// for.
     pages: Vec<(String, ReadOnlyPage)>,
+    topic_manifest: Option<TopicManifest>,
+    topic_pages: Vec<(String, ReadOnlyTopicPage)>,
+    _topic_metrics: Option<TopicMetricsPage>,
     config: ServerConfig,
     incarnation: IncarnationId,
     control: UnixStream,
@@ -199,6 +222,8 @@ impl Child {
         let metrics = MetricsPage::start(fds.take_file(fds::METRICS)?, &TABLE)?;
         let heartbeat = Page::map(fds.take_file(fds::HEARTBEAT)?)?;
         let pages = Self::map_pages(&mut fds)?;
+        let (topic_manifest, topic_pages, topic_metrics) =
+            Self::map_topic_metrics(process, &mut fds, config.starter.metrics_max_topics)?;
         let temp = TempDirs::of(config.temp(), incarnation).of_process(process);
         let landlock = process.sandbox(&config.data, &temp, sink).apply()?;
         tracing::info!(landlock = landlock.name(), "sandboxed");
@@ -209,6 +234,9 @@ impl Child {
             metrics,
             heartbeat,
             pages,
+            topic_manifest,
+            topic_pages,
+            _topic_metrics: topic_metrics,
             config,
             incarnation,
             control,
@@ -236,6 +264,81 @@ impl Child {
                 Ok((process, page))
             })
             .collect()
+    }
+
+    /// Reads and validates the sealed `topic-manifest` and maps any
+    /// per-topic metrics pages before narrowing, closing all topic
+    /// descriptors immediately.
+    #[allow(clippy::type_complexity)]
+    fn map_topic_metrics(
+        process: Process,
+        fds: &mut Inherited,
+        max_topics: usize,
+    ) -> Result<
+        (
+            Option<TopicManifest>,
+            Vec<(String, ReadOnlyTopicPage)>,
+            Option<TopicMetricsPage>,
+        ),
+        ChildError,
+    > {
+        if max_topics == 0 {
+            return Ok((None, Vec::new(), None));
+        }
+        if process == Process::Metrics {
+            let manifest = Self::take_topic_manifest(fds, max_topics)?;
+            let names: Vec<String> = fds
+                .names()
+                .filter_map(fds::topic_page_of)
+                .map(str::to_owned)
+                .collect();
+            let mut pages = Vec::with_capacity(names.len());
+            for owner in names {
+                let Some(owner_static) = TOPIC_TABLE
+                    .metrics()
+                    .iter()
+                    .find(|metric| metric.owner == owner)
+                    .map(|metric| metric.owner)
+                else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("unknown per-topic metrics owner `{owner}`"),
+                    )
+                    .into());
+                };
+                let fd = fds.take_file(&fds::topic_page(&owner))?;
+                let page = ReadOnlyTopicPage::map(fd, &TOPIC_TABLE, owner_static, manifest.len())?;
+                pages.push((owner, page));
+            }
+            return Ok((Some(manifest), pages, None));
+        }
+        if TOPIC_TABLE.has_owner(process.name()) {
+            let manifest = Self::take_topic_manifest(fds, max_topics)?;
+            let fd = fds.take_file(fds::TOPIC_METRICS)?;
+            let page = TopicMetricsPage::start(fd, &TOPIC_TABLE, process.name(), &manifest)?;
+            return Ok((None, Vec::new(), Some(page)));
+        }
+        Ok((None, Vec::new(), None))
+    }
+
+    fn take_topic_manifest(
+        fds: &mut Inherited,
+        max_topics: usize,
+    ) -> Result<TopicManifest, ChildError> {
+        let file = Self::take_sealed_fd(fds, fds::TOPIC_MANIFEST)?;
+        let len = file.metadata()?.len();
+        if len > TopicManifest::MAX_BYTES as u64 {
+            return Err(ChildError::Size(fds::TOPIC_MANIFEST));
+        }
+        let len = usize::try_from(len).map_err(|_| ChildError::Size(fds::TOPIC_MANIFEST))?;
+        let mut bytes = vec![0u8; len];
+        file.read_exact_at(&mut bytes, 0)?;
+        drop(file);
+        let manifest = TopicManifest::decode(&bytes)?;
+        if manifest.len() > max_topics {
+            return Err(ChildError::Size(fds::TOPIC_MANIFEST));
+        }
+        Ok(manifest)
     }
 
     /// Waits for the starter's start, then runs the role.
@@ -348,8 +451,20 @@ impl Child {
                 .iter()
                 .map(|(process, page)| (process.as_str(), page as &dyn MetricsRead)),
         );
+        let topics = self
+            .topic_manifest
+            .as_ref()
+            .map(|manifest| crate::ServedTopics {
+                manifest,
+                pages: self
+                    .topic_pages
+                    .iter()
+                    .map(|(process, page)| (process.as_str(), page as &dyn TopicMetricsRead))
+                    .collect(),
+            });
         let served = crate::Served {
             pages,
+            topics,
             build: BuildInfo {
                 sha256,
                 version: VERSION,
@@ -677,7 +792,11 @@ impl Child {
     /// every change, as the starter seals the memfds it hands over. A file
     /// that cannot be sealed, for which `F_GET_SEALS` fails, is not sealed.
     fn take_sealed(&mut self, name: &'static str) -> Result<File, ChildError> {
-        let file = self.fds.take_file(name)?;
+        Self::take_sealed_fd(&mut self.fds, name)
+    }
+
+    fn take_sealed_fd(fds: &mut Inherited, name: &'static str) -> Result<File, ChildError> {
+        let file = fds.take_file(name)?;
         let all = SealFlags::WRITE | SealFlags::GROW | SealFlags::SHRINK | SealFlags::SEAL;
         if !fcntl_get_seals(&file).is_ok_and(|seals| seals.contains(all)) {
             return Err(ChildError::Unsealed(name));

@@ -6,7 +6,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write as _};
 use std::iter;
 use std::net::TcpListener;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::{FileExt, FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -29,12 +29,17 @@ use strum::{IntoStaticStr, VariantArray};
 use taipe_core::VERSION;
 use taipe_core::clock::{Clock, Instant};
 use taipe_core::log::StorageError;
+use taipe_core::registry::RegistryRead as _;
 use taipe_ipc::{CANCEL_SLOTS, IncarnationId};
 use taipe_log::report_failure;
 use taipe_metrics::table::ExitReason;
+use taipe_metrics::{TopicEntry, TopicManifest};
 use taipe_roles::Mode;
 use taipe_roles::indexer::Suspect;
-use taipe_sqlite::{FORMAT, Trees, format_path, is_restoring, mark_restoring, staged_format_path};
+use taipe_sqlite::{
+    FORMAT, SqliteRegistryReader, Trees, format_path, is_restoring, mark_restoring,
+    staged_format_path,
+};
 use taipe_sys::{InheritError, Inherited, JoinCgroup, SharedTable, SignalFd};
 use taipe_wire::auth::{ConnectionKeyRoot, TicketKey, VoucherKey};
 use taipe_wire::noise::ServerKey;
@@ -50,6 +55,7 @@ use crate::metrics::Pages;
 use crate::pressure::Pressure;
 use crate::readiness::{Readiness, Reading, SdNotify};
 use crate::resources::{Limits, ResourcesError};
+use crate::storage::StorageSample;
 use crate::temp::TempDirs;
 use crate::watchdog::{HeartbeatPages, Page};
 use crate::{ConfigError, Process, Role, RulesFileError, ServerConfig};
@@ -226,6 +232,9 @@ struct Shared {
     /// A sealed memfd of the public keys of the server's keys, back to back
     /// in the order of `key`, for the fronts.
     public_keys: OwnedFd,
+    /// A write- and resize-sealed, read-only memfd of the startup-frozen
+    /// topic manifest when `starter.metrics_max_topics > 0`.
+    topic_manifest: Option<OwnedFd>,
     /// The network listeners, which restore mode has none of.
     ingest: Option<TcpListener>,
     query: Option<TcpListener>,
@@ -353,6 +362,7 @@ struct Starter {
     cgroups: Option<Cgroups>,
     cgroup_sampler: CgroupSampler,
     next_cgroup_sample: Instant,
+    next_storage_sample: Instant,
     pressure: Option<Pressure>,
     limits: Limits,
     /// The starter's own hard `RLIMIT_DATA`, which caps its processes' where
@@ -435,6 +445,11 @@ impl Starter {
         if restore {
             mark_restoring(&config.data)?;
         }
+        let topic_manifest_data = Self::discover_topics(&config, mode);
+        let topic_manifest = topic_manifest_data
+            .as_ref()
+            .map(|manifest| sealed_read_only("taipe-topic-manifest", &manifest.encode()))
+            .transpose()?;
         let config_fd = sealed_copy("taipe-config", text.as_bytes())?;
         let incarnation = IncarnationId(Self::draw(&*random)?);
         let temp = TempDirs::create(config.temp(), incarnation)?;
@@ -445,6 +460,7 @@ impl Starter {
             key,
             public_key: publics[0],
             public_keys: sealed_copy("taipe-public-keys", publics.as_flattened())?,
+            topic_manifest,
             ingest,
             query,
             admin,
@@ -456,13 +472,73 @@ impl Starter {
             mode,
         };
         Ok(Self::assemble(
-            shared, signals, cgroups, pressure, limits, data_cap, chaos, random, clock,
+            shared,
+            topic_manifest_data.as_ref(),
+            signals,
+            cgroups,
+            pressure,
+            limits,
+            data_cap,
+            chaos,
+            random,
+            clock,
         )?)
+    }
+
+    /// Reads the control database once at startup (outside restore mode, when
+    /// `starter.metrics_max_topics > 0`) to freeze up to `metrics_max_topics`
+    /// live topics in ascending topic-id order, dropping the SQLite reader
+    /// before returning. Any read or validation error logs a warning and
+    /// falls back to zero tracked topics without failing startup.
+    fn discover_topics(config: &ServerConfig, mode: Mode) -> Option<TopicManifest> {
+        let max = config.starter.metrics_max_topics;
+        if max == 0 {
+            return None;
+        }
+        if mode == Mode::Restore {
+            return Some(TopicManifest::empty());
+        }
+        let mut reader = SqliteRegistryReader::new(&config.data);
+        let refreshed = reader.refresh();
+        drop(reader);
+        match refreshed {
+            Ok(None) => Some(TopicManifest::empty()),
+            Ok(Some(registry)) => {
+                let mut entries: Vec<TopicEntry> = registry
+                    .topics()
+                    .filter(|topic| topic.is_live())
+                    .map(|topic| TopicEntry {
+                        id: topic.id.0,
+                        name: topic.name.clone(),
+                    })
+                    .collect();
+                entries.sort_unstable_by_key(|entry| entry.id);
+                entries.truncate(max);
+                match TopicManifest::new(entries) {
+                    Ok(manifest) => Some(manifest),
+                    Err(error) => {
+                        warn!(
+                            %error,
+                            "cannot build topic metrics manifest from control database, tracking no topics"
+                        );
+                        Some(TopicManifest::empty())
+                    }
+                }
+            }
+            Err(error) => {
+                warn!(
+                    %error,
+                    "cannot read the control database for per-topic metrics, tracking no topics"
+                );
+                Some(TopicManifest::empty())
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn assemble(
         shared: Shared,
+        topic_manifest: Option<&TopicManifest>,
         signals: SignalFd,
         cgroups: Option<Cgroups>,
         pressure: Option<Pressure>,
@@ -472,7 +548,7 @@ impl Starter {
         random: Box<dyn Random>,
         clock: Box<dyn Clock>,
     ) -> io::Result<Self> {
-        let pages = Pages::create(shared.processes())?;
+        let pages = Pages::create(shared.processes(), topic_manifest)?;
         let watch = HeartbeatPages::new(shared.processes(), clock.now())?;
         let readiness = Readiness::of_environment(
             env::var_os(SdNotify::SOCKET_VAR).as_deref(),
@@ -485,6 +561,7 @@ impl Starter {
             Group::new(kind, runs.then(|| clock.now()), clock.now())
         });
         let next_cgroup_sample = clock.now() + CgroupSampler::INTERVAL;
+        let next_storage_sample = clock.now() + StorageSample::INTERVAL;
         let mut starter = Self {
             shared,
             signals,
@@ -497,6 +574,7 @@ impl Starter {
             cgroups,
             cgroup_sampler: CgroupSampler::default(),
             next_cgroup_sample,
+            next_storage_sample,
             pressure,
             limits,
             data_cap,
@@ -869,6 +947,8 @@ impl Starter {
 
     fn supervise(&mut self) -> ExitCode {
         self.record_serving();
+        self.sample_storage();
+        self.next_storage_sample = self.clock.now() + StorageSample::INTERVAL;
         self.restart_due();
         self.sample_cgroups();
         self.next_cgroup_sample = self.clock.now() + CgroupSampler::INTERVAL;
@@ -914,6 +994,22 @@ impl Starter {
         }
     }
 
+    fn sample_storage(&self) {
+        let sample = StorageSample::collect(&self.shared.config.data, &self.shared.config.temp());
+        self.pages.storage(&sample);
+    }
+
+    fn storage_sample_deadline(&self) -> Option<Instant> {
+        (!self.stopping).then_some(self.next_storage_sample)
+    }
+
+    fn sample_storage_if_due(&mut self, now: Instant) {
+        if !self.stopping && now >= self.next_storage_sample {
+            self.sample_storage();
+            self.next_storage_sample = now + StorageSample::INTERVAL;
+        }
+    }
+
     /// Waits for a signal, a process's exit or the next deadline, and
     /// handles what happened.
     fn wait(&mut self) -> io::Result<()> {
@@ -929,6 +1025,7 @@ impl Starter {
             .chain(self.lasting.iter().map(|lasting| lasting.until))
             .chain(self.readiness.deadline())
             .chain(self.cgroup_sample_deadline())
+            .chain(self.storage_sample_deadline())
             .min();
         let timeout = deadline
             .and_then(|deadline| Timespec::try_from(deadline.saturating_duration_since(now)).ok());
@@ -980,6 +1077,7 @@ impl Starter {
         self.end_faults(|lasting| lasting.until <= now);
         self.inject_due(self.clock.now());
         self.sample_cgroups_if_due(self.clock.now());
+        self.sample_storage_if_due(self.clock.now());
         self.look(self.clock.now());
         Ok(())
     }
@@ -1361,8 +1459,13 @@ impl Starter {
                 Kind::Metrics => {
                     if let Some((metrics, _)) = &shared.metrics {
                         let pages = self.pages.read_only();
+                        let topic_pages = self.pages.topic_read_only();
                         let mut named = vec![(fds::LISTENER, metrics.as_fd())];
                         named.extend(pages.iter().map(|(name, fd)| (name.as_str(), *fd)));
+                        if let Some(manifest) = &shared.topic_manifest {
+                            named.push((fds::TOPIC_MANIFEST, manifest.as_fd()));
+                            named.extend(topic_pages.iter().map(|(name, fd)| (name.as_str(), *fd)));
+                        }
                         members.push(self.spawn(Process::Metrics, &named)?);
                     }
                 }
@@ -1542,6 +1645,13 @@ impl Starter {
                 .hand_over(role)
                 .map(|page| (fds::HEARTBEAT, page)),
         );
+        if role != Process::Metrics
+            && let Some(manifest) = &self.shared.topic_manifest
+            && let Some(topic_page) = self.pages.topic_of(role)
+        {
+            all.push((fds::TOPIC_MANIFEST, manifest.as_fd()));
+            all.push((fds::TOPIC_METRICS, topic_page));
+        }
         all.extend_from_slice(named);
         let listed = all
             .iter()
@@ -2102,6 +2212,14 @@ fn sealed_copy(name: &str, bytes: &[u8]) -> io::Result<OwnedFd> {
     Ok(fd)
 }
 
+/// Returns a write- and resize-sealed memfd reopened `O_RDONLY` through
+/// `/proc/self/fd`, dropping the writable descriptor.
+fn sealed_read_only(name: &str, bytes: &[u8]) -> io::Result<OwnedFd> {
+    let fd = sealed_copy(name, bytes)?;
+    let path = format!("/proc/self/fd/{}", fd.as_raw_fd());
+    Ok(OwnedFd::from(File::open(path)?))
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
@@ -2622,9 +2740,12 @@ mod tests {
         config: ServerConfig,
         limits: Limits,
         now: std::sync::Arc<std::sync::Mutex<Instant>>,
+        topic_manifest: Option<&TopicManifest>,
     ) -> Starter {
         let incarnation = IncarnationId([1; 32]);
         let temp = TempDirs::create(dir.join("tmp"), incarnation).unwrap();
+        let manifest_fd = topic_manifest
+            .map(|manifest| sealed_read_only("taipe-topic-manifest", &manifest.encode()).unwrap());
         let shared = Shared {
             config,
             config_fd: sealed_copy("taipe-config", b"").unwrap(),
@@ -2632,6 +2753,7 @@ mod tests {
             key: Vec::new(),
             public_key: [0; 32],
             public_keys: sealed_copy("taipe-public-keys", &[0; 32]).unwrap(),
+            topic_manifest: manifest_fd,
             ingest: None,
             query: None,
             admin: None,
@@ -2645,6 +2767,7 @@ mod tests {
         let signals = SignalFd::new(&[Signal::USR1.as_raw()]).unwrap();
         let mut starter = Starter::assemble(
             shared,
+            topic_manifest,
             signals,
             Some(cgroups),
             None,
@@ -2679,7 +2802,7 @@ mod tests {
         write_fake_leaf_stats(&indexer_dir, 10_000, 2, 5_000, (100, 20), (300, 40));
 
         let now = Arc::new(Mutex::new(SystemClock.now()));
-        let mut starter = fake_starter(dir.path(), cgroups, config, limits, Arc::clone(&now));
+        let mut starter = fake_starter(dir.path(), cgroups, config, limits, Arc::clone(&now), None);
         let indexer = Cgroup::Process(taipe_metrics::table::Process::Indexer);
         let page = || starter.pages.starter();
         assert_eq!(page().gauge(CGROUP_MEMORY_CURRENT.at(indexer)), 10_000);
@@ -2748,5 +2871,265 @@ mod tests {
             25_000
         );
         drop(cg_root);
+    }
+
+    #[test]
+    fn starter_wait_samples_storage_on_periodic_tick_until_stopping() {
+        use std::sync::{Arc, Mutex};
+        use taipe_metrics::table::{
+            STORAGE_BYTES, STORAGE_FILESYSTEM_AVAILABLE_BYTES, STORAGE_FILESYSTEM_BYTES,
+            StorageTree,
+        };
+        use taipe_metrics::topic::{STORAGE_TOPIC_INDEX_BYTES, STORAGE_TOPIC_LOG_BYTES};
+        use taipe_metrics::{MetricsRead as _, TopicMetricsRead as _, TopicSlot};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let data = dir.path().join("data");
+        Trees::of(&data).create().unwrap();
+        let mut config = ServerConfig::for_test(&format!("[resources]\nmemory = {}\n", 4u64 << 30));
+        config.data = data.clone();
+        let limits = Limits::new(&config, None, 16u64 << 30).unwrap();
+        let (cg_root, cgroups) = Cgroups::fake("cpu memory pids\n");
+        let tracked_id = [0x11; 16];
+        let untracked_id = [0x99; 16];
+        let manifest = TopicManifest::new(vec![TopicEntry {
+            id: tracked_id,
+            name: "alpha".to_owned(),
+        }])
+        .unwrap();
+
+        let tracked_log_dir = data.join("logs").join(hex::encode(tracked_id));
+        let tracked_idx_dir = data.join("indexes").join(hex::encode(tracked_id));
+        let untracked_log_dir = data.join("logs").join(hex::encode(untracked_id));
+        fs::create_dir_all(&tracked_log_dir).unwrap();
+        fs::create_dir_all(&tracked_idx_dir).unwrap();
+        fs::create_dir_all(&untracked_log_dir).unwrap();
+        fs::write(tracked_log_dir.join("log.db"), vec![b'a'; 8192]).unwrap();
+        fs::write(tracked_idx_dir.join("index.db"), vec![b'b'; 4096]).unwrap();
+        fs::write(untracked_log_dir.join("log.db"), vec![b'c'; 16384]).unwrap();
+
+        let now = Arc::new(Mutex::new(SystemClock.now()));
+        let mut starter = fake_starter(
+            &data,
+            cgroups,
+            config,
+            limits,
+            Arc::clone(&now),
+            Some(&manifest),
+        );
+
+        starter.sample_storage();
+        let page = starter.pages.starter();
+        let topic = starter.pages.topic_starter().unwrap();
+        let initial_log = topic.gauge(TopicSlot::Tracked(0), STORAGE_TOPIC_LOG_BYTES);
+        let initial_idx = topic.gauge(TopicSlot::Tracked(0), STORAGE_TOPIC_INDEX_BYTES);
+        let initial_other = topic.gauge(TopicSlot::Other, STORAGE_TOPIC_LOG_BYTES);
+        assert!(initial_log > 0 && initial_idx > 0 && initial_other > 0);
+        assert_eq!(
+            page.gauge(STORAGE_BYTES.at(StorageTree::Logs)),
+            initial_log + initial_other
+        );
+        assert!(page.gauge(STORAGE_FILESYSTEM_BYTES) > 0);
+        assert!(
+            page.gauge(STORAGE_FILESYSTEM_AVAILABLE_BYTES) <= page.gauge(STORAGE_FILESYSTEM_BYTES)
+        );
+
+        // Delete tracked topic log dir and grow untracked topic.
+        fs::remove_dir_all(&tracked_log_dir).unwrap();
+        fs::write(untracked_log_dir.join("extra.db"), vec![b'd'; 32768]).unwrap();
+
+        *now.lock().unwrap() += Duration::from_secs(29);
+        starter.sample_storage_if_due(starter.clock.now());
+        assert_eq!(
+            starter
+                .pages
+                .topic_starter()
+                .unwrap()
+                .gauge(TopicSlot::Tracked(0), STORAGE_TOPIC_LOG_BYTES),
+            initial_log
+        );
+
+        *now.lock().unwrap() += Duration::from_secs(1);
+        starter.wait().unwrap();
+        let topic = starter.pages.topic_starter().unwrap();
+        assert_eq!(
+            topic.gauge(TopicSlot::Tracked(0), STORAGE_TOPIC_LOG_BYTES),
+            0
+        );
+        assert!(topic.gauge(TopicSlot::Other, STORAGE_TOPIC_LOG_BYTES) > initial_other);
+        assert_eq!(
+            starter.storage_sample_deadline(),
+            Some(*now.lock().unwrap() + StorageSample::INTERVAL)
+        );
+
+        starter.stopping = true;
+        assert_eq!(starter.storage_sample_deadline(), None);
+        fs::remove_dir_all(&untracked_log_dir).unwrap();
+        *now.lock().unwrap() += StorageSample::INTERVAL;
+        starter.sample_storage_if_due(starter.clock.now());
+        assert!(
+            starter
+                .pages
+                .topic_starter()
+                .unwrap()
+                .gauge(TopicSlot::Other, STORAGE_TOPIC_LOG_BYTES)
+                > initial_other
+        );
+        drop(cg_root);
+    }
+
+    #[test]
+    fn discover_topics_sorts_caps_and_skips_restore_or_zero() {
+        use taipe_core::index::Timestamp;
+        use taipe_core::log::{End, TopicId};
+        use taipe_core::registry::{Change, RegistryWrite as _};
+        use taipe_sqlite::SqliteRegistry;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let data = dir.path().join("data");
+        Trees::of(&data).create().unwrap();
+
+        let make_config = |max: usize| {
+            let mut cfg =
+                ServerConfig::for_test(&format!("[starter]\nmetrics_max_topics = {max}\n"));
+            cfg.data = data.clone();
+            cfg
+        };
+
+        assert_eq!(
+            Starter::discover_topics(&make_config(0), Mode::Serving),
+            None
+        );
+        assert_eq!(
+            Starter::discover_topics(&make_config(4), Mode::Serving),
+            Some(TopicManifest::empty())
+        );
+
+        let mut reg = SqliteRegistry::open(&data).unwrap();
+        for (byte, name) in [
+            (0x30, "third"),
+            (0x10, "first"),
+            (0x20, "second"),
+            (0x05, "deleted-one"),
+            (0x08, "archived-one"),
+        ] {
+            reg.apply(
+                Change::CreateTopic {
+                    id: TopicId([byte; 16]),
+                    name: name.into(),
+                },
+                Timestamp(1),
+            )
+            .unwrap();
+        }
+        reg.apply(
+            Change::DeleteTopic {
+                id: TopicId([0x05; 16]),
+            },
+            Timestamp(2),
+        )
+        .unwrap();
+        reg.apply(
+            Change::ArchiveTopic {
+                id: TopicId([0x08; 16]),
+                end: End::start(TopicId([0x08; 16])),
+            },
+            Timestamp(3),
+        )
+        .unwrap();
+        drop(reg);
+
+        let manifest = Starter::discover_topics(&make_config(2), Mode::Serving).unwrap();
+        assert_eq!(
+            manifest.entries(),
+            [
+                TopicEntry {
+                    id: [0x10; 16],
+                    name: "first".to_owned(),
+                },
+                TopicEntry {
+                    id: [0x20; 16],
+                    name: "second".to_owned(),
+                },
+            ]
+        );
+        assert_eq!(
+            Starter::discover_topics(&make_config(4), Mode::Restore),
+            Some(TopicManifest::empty())
+        );
+        assert_eq!(
+            Starter::discover_topics(&make_config(0), Mode::Serving),
+            None
+        );
+    }
+
+    #[test]
+    fn discover_topics_warns_and_falls_back_on_degraded_control_db() {
+        use taipe_core::index::Timestamp;
+        use taipe_core::log::TopicId;
+        use taipe_core::registry::{Change, RegistryWrite as _};
+        use taipe_sqlite::SqliteRegistry;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let data = dir.path().join("data");
+        Trees::of(&data).create().unwrap();
+
+        let make_config = |max: usize| {
+            let mut cfg =
+                ServerConfig::for_test(&format!("[starter]\nmetrics_max_topics = {max}\n"));
+            cfg.data = data.clone();
+            cfg
+        };
+
+        let control_db = data.join("control/registry/control.db");
+        fs::create_dir_all(control_db.parent().unwrap()).unwrap();
+        fs::write(&control_db, b"not a sqlite database").unwrap();
+        let events = Events::at(tracing::Level::WARN);
+        let fallback = tracing::subscriber::with_default(events.clone(), || {
+            Starter::discover_topics(&make_config(4), Mode::Serving)
+        });
+        assert_eq!(fallback, Some(TopicManifest::empty()));
+        assert!(
+            events
+                .said()
+                .iter()
+                .any(|line| line.contains("cannot read the control database for per-topic metrics")),
+            "{:?}",
+            events.said()
+        );
+
+        fs::remove_file(&control_db).unwrap();
+        fs::create_dir(&control_db).unwrap();
+        assert_eq!(
+            Starter::discover_topics(&make_config(4), Mode::Serving),
+            Some(TopicManifest::empty())
+        );
+
+        fs::remove_dir_all(data.join("control/registry")).unwrap();
+        let mut reg = SqliteRegistry::open(&data).unwrap();
+        reg.apply(
+            Change::CreateTopic {
+                id: TopicId([0x40; 16]),
+                name: "ok".into(),
+            },
+            Timestamp(1),
+        )
+        .unwrap();
+        drop(reg);
+
+        // Missing -shm with uncheckpointed WAL fails readonly_shm=1 with SQLITE_READONLY_RECOVERY.
+        fs::remove_file(data.join("control/registry/control.db-shm")).unwrap();
+        let torn_events = Events::at(tracing::Level::WARN);
+        let torn = tracing::subscriber::with_default(torn_events.clone(), || {
+            Starter::discover_topics(&make_config(4), Mode::Serving)
+        });
+        assert_eq!(torn, Some(TopicManifest::empty()));
+        assert!(
+            torn_events.said().iter().any(|line| {
+                line.contains("cannot read the control database for per-topic metrics")
+            }),
+            "{:?}",
+            torn_events.said()
+        );
     }
 }

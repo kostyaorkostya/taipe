@@ -304,6 +304,8 @@ fn the_metrics_server_is_handed_the_socket_and_every_other_page_read_only() {
         .map(str::to_owned)
         .collect();
     expected.insert("metrics-starter".to_owned());
+    expected.insert("topic-manifest".to_owned());
+    expected.insert("topic-metrics-starter".to_owned());
     for process in Process::VARIANTS {
         if !matches!(process, Process::Metrics | Process::Backup) {
             expected.insert(format!("metrics-{}", process.name()));
@@ -313,7 +315,7 @@ fn the_metrics_server_is_handed_the_socket_and_every_other_page_read_only() {
     assert_eq!(handed, expected);
     let starter = server.starter.id();
     for (name, number) in fds.split(',').map(|named| named.split_once(':').unwrap()) {
-        if name.starts_with("metrics") {
+        if name.starts_with("metrics") || name.starts_with("topic-") {
             let info = std::fs::read_to_string(format!("/proc/{starter}/fdinfo/{number}")).unwrap();
             let flags = info
                 .lines()
@@ -581,4 +583,166 @@ fn a_process_that_cannot_serve_reads_as_not_serving_beside_those_that_serve() {
         },
         "the ingest ACL server read as not serving and the indexer as serving",
     );
+}
+
+#[test]
+fn per_topic_storage_metrics_respect_cap_and_close_memfds_before_narrowing() {
+    use taipe_core::index::Timestamp;
+    use taipe_core::log::TopicId;
+    use taipe_core::registry::{Change, RegistryWrite as _};
+    use taipe_sqlite::{SqliteRegistry, Trees};
+
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path().join("data");
+    support::write_format(&data_dir);
+    Trees::of(&data_dir).create().unwrap();
+
+    let t1 = TopicId([0x01; 16]);
+    let t2 = TopicId([0x02; 16]);
+    let t3 = TopicId([0x03; 16]);
+    let mut reg = SqliteRegistry::open(&data_dir).unwrap();
+    for (id, name) in [(t3, "gamma"), (t1, "alpha \"quoted\"\\x"), (t2, "beta")] {
+        reg.apply(
+            Change::CreateTopic {
+                id,
+                name: name.into(),
+            },
+            Timestamp(1),
+        )
+        .unwrap();
+    }
+    drop(reg);
+
+    for (id, size) in [(t1, 8192usize), (t2, 4096), (t3, 16384)] {
+        let log_dir = data_dir.join("logs").join(hex::encode(id.0));
+        let idx_dir = data_dir.join("indexes").join(hex::encode(id.0));
+        std::fs::create_dir_all(&log_dir).unwrap();
+        std::fs::create_dir_all(&idx_dir).unwrap();
+        std::fs::write(log_dir.join("log.db"), vec![b'a'; size]).unwrap();
+        std::fs::write(idx_dir.join("index.db"), vec![b'b'; size]).unwrap();
+    }
+
+    let server = started(
+        dir.path(),
+        "[starter]\ncgroups = \"off\"\nmetrics_max_topics = 2\n",
+    );
+    sandboxed(&server, "metrics", 1);
+
+    // Metrics server closed every memfd descriptor before narrowing.
+    let metrics_pid = server.pid_of("metrics");
+    let open_memfds: Vec<String> = std::fs::read_dir(format!("/proc/{metrics_pid}/fd"))
+        .unwrap()
+        .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+        .map(|target| target.to_string_lossy().into_owned())
+        .filter(|target| target.contains("memfd:"))
+        .collect();
+    assert!(open_memfds.is_empty(), "open memfds: {open_memfds:?}");
+
+    let body = scrape(dir.path());
+    let hex1 = hex::encode(t1.0);
+    let hex2 = hex::encode(t2.0);
+    let hex3 = hex::encode(t3.0);
+    assert!(
+        has(
+            &body,
+            &format!("taipe_topic_info{{topic=\"{hex1}\",name=\"alpha \\\"quoted\\\"\\\\x\"}} 1")
+        ),
+        "{body}"
+    );
+    assert!(
+        has(
+            &body,
+            &format!("taipe_topic_info{{topic=\"{hex2}\",name=\"beta\"}} 1")
+        ),
+        "{body}"
+    );
+    assert!(
+        !body.contains(&format!("taipe_topic_info{{topic=\"{hex3}\"")),
+        "t3 should overflow into other: {body}"
+    );
+
+    let metric_val = |prefix: &str| -> u64 {
+        body.lines()
+            .find_map(|line| line.strip_prefix(prefix)?.parse::<u64>().ok())
+            .unwrap_or_else(|| panic!("missing {prefix} in:\n{body}"))
+    };
+    let log_t1 = metric_val(&format!(
+        "taipe_storage_topic_log_bytes{{process=\"starter\",topic=\"{hex1}\"}} "
+    ));
+    let log_t2 = metric_val(&format!(
+        "taipe_storage_topic_log_bytes{{process=\"starter\",topic=\"{hex2}\"}} "
+    ));
+    let log_other =
+        metric_val("taipe_storage_topic_log_bytes{process=\"starter\",topic=\"other\"} ");
+    let tree_logs = metric_val("taipe_storage_bytes{process=\"starter\",tree=\"logs\"} ");
+    assert!(log_t1 > 0 && log_t2 > 0 && log_other > 0);
+    assert_eq!(log_t1 + log_t2 + log_other, tree_logs);
+    assert!(metric_val("taipe_storage_filesystem_bytes{process=\"starter\"} ") > 0);
+    assert!(
+        metric_val("taipe_storage_filesystem_available_bytes{process=\"starter\"} ")
+            <= metric_val("taipe_storage_filesystem_bytes{process=\"starter\"} ")
+    );
+
+    stop_and_wait(server);
+}
+
+#[test]
+fn metrics_max_topics_zero_omits_per_topic_metrics_and_keeps_aggregate_storage() {
+    let dir = TempDir::new().unwrap();
+    data(&dir);
+    let server = started(
+        dir.path(),
+        "[starter]\ncgroups = \"off\"\nmetrics_max_topics = 0\n",
+    );
+    sandboxed(&server, "metrics", 1);
+    let environ = std::fs::read(format!("/proc/{}/environ", server.pid_of("metrics"))).unwrap();
+    let fds = environ
+        .split(|&byte| byte == 0)
+        .map(|var| String::from_utf8_lossy(var).into_owned())
+        .find_map(|var| var.strip_prefix("TAIPE_FDS=").map(str::to_owned))
+        .unwrap();
+    assert!(
+        !fds.contains("topic-manifest") && !fds.contains("topic-metrics"),
+        "unexpected topic fds at max_topics = 0: {fds}"
+    );
+    let body = scrape(dir.path());
+    assert!(!body.contains("taipe_topic_info"), "{body}");
+    assert!(!body.contains("taipe_storage_topic_log_bytes"), "{body}");
+    assert!(!body.contains("taipe_storage_topic_index_bytes"), "{body}");
+    assert!(
+        body.contains("taipe_storage_bytes{process=\"starter\",tree=\"logs\"} "),
+        "{body}"
+    );
+    assert!(
+        body.contains("taipe_storage_filesystem_bytes{process=\"starter\"} "),
+        "{body}"
+    );
+    stop_and_wait(server);
+}
+
+#[test]
+fn restore_mode_exports_empty_topic_info_and_other_bucket() {
+    let dir = TempDir::new().unwrap();
+    let listening = format!(
+        "backup = \"{}\"\nmetrics = \"{}\"\n",
+        dir.path().join("backup.sock").display(),
+        socket(dir.path()).display()
+    );
+    let server = Server::start_restoring_listening(
+        dir.path(),
+        &listening,
+        "[starter]\ncgroups = \"off\"\nmetrics_max_topics = 8\n",
+    );
+    server.reported("starting", 1);
+    let body = scrape(dir.path());
+    assert!(body.contains("# TYPE taipe_topic_info gauge"), "{body}");
+    assert!(!body.contains("taipe_topic_info{"), "{body}");
+    assert!(
+        has(
+            &body,
+            "taipe_storage_topic_log_bytes{process=\"starter\",topic=\"other\"} 0"
+        ),
+        "{body}"
+    );
+    stop_and_wait(server);
 }

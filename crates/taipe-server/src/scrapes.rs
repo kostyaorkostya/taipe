@@ -10,22 +10,37 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use taipe_core::Beat as _;
 use taipe_core::clock::{Clock, Instant};
 use taipe_metrics::table::TABLE;
-use taipe_metrics::{BuildInfo, MetricsRead, Scrape};
+use taipe_metrics::topic::TOPIC_TABLE;
+use taipe_metrics::{BuildInfo, MetricsRead, Scrape, TopicManifest, TopicMetricsRead};
 use taipe_roles::heartbeat::{Beating, ProcessHeartbeat};
+
+/// Per-topic metrics served alongside the aggregate table when
+/// `starter.metrics_max_topics > 0`.
+pub struct ServedTopics<'a> {
+    pub manifest: &'a TopicManifest,
+    pub pages: Vec<(&'a str, &'a dyn TopicMetricsRead)>,
+}
 
 /// What a scrape is answered with: every page the metrics server maps, each
 /// named by the process it was made for, and the build.
 pub struct Served<'a> {
     pub pages: Vec<(&'a str, &'a dyn MetricsRead)>,
+    pub topics: Option<ServedTopics<'a>>,
     pub build: BuildInfo<'a>,
 }
 
 impl Served<'_> {
-    fn render(&self, out: &mut Vec<u8>) {
+    pub(crate) fn render(&self, out: &mut Vec<u8>) {
         self.build.render(out);
         TABLE.render(&self.pages, out);
+        if let Some(topics) = &self.topics {
+            topics.manifest.render_info(out);
+            TOPIC_TABLE.render(topics.manifest, &topics.pages, out);
+        }
     }
 }
+
+pub(crate) const MAX_CONNECTIONS: usize = 4;
 
 /// How many connections the metrics server serves at once, and how long
 /// after accepting one it closes it, answered or not.
@@ -37,7 +52,7 @@ struct Limits {
 
 impl Limits {
     const SERVED: Self = Self {
-        connections: 4,
+        connections: MAX_CONNECTIONS,
         timeout: Duration::from_secs(10),
     };
 
@@ -260,6 +275,7 @@ mod tests {
                 starter.add(STARTS.at(table::Process::Indexer), 3);
                 let served = Served {
                     pages: vec![("starter", &starter as &dyn MetricsRead); copies],
+                    topics: None,
                     build: BuildInfo {
                         sha256: [0xab; 32],
                         version: "v1",
@@ -576,6 +592,7 @@ mod tests {
             let starter = MemoryMetrics::new();
             let served = Served {
                 pages: vec![("starter", &starter as &dyn MetricsRead)],
+                topics: None,
                 build: BuildInfo {
                     sha256: [0xab; 32],
                     version: "v1",
@@ -609,6 +626,7 @@ mod tests {
             let starter = MemoryMetrics::new();
             let served = Served {
                 pages: vec![("starter", &starter as &dyn MetricsRead)],
+                topics: None,
                 build: BuildInfo {
                     sha256: [0xab; 32],
                     version: "v1",

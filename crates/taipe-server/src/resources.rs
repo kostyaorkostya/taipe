@@ -183,6 +183,13 @@ impl Process {
     /// What a store's batch takes decoded at most, in its encoded bytes:
     /// measured at 8 for entries of one byte, an empty path and harness.
     const BACKUP_BATCH_DECODED: u64 = 8;
+    /// Worst-case rendered bytes per topic slot across starter and all
+    /// worker per-topic metrics (including `taipe_topic_info` with max-length
+    /// escaped names and histograms at `u64::MAX`), rounded up from ~16.1 KiB.
+    const METRICS_BYTES_PER_TOPIC: u64 = 20 << 10;
+    /// Concurrent buffered scrape answers plus up to 2x transient `Vec`
+    /// growth while rendering the fourth response.
+    const METRICS_SCRAPE_BUFFERS: u64 = crate::scrapes::MAX_CONNECTIONS as u64 + 2;
     /// The most threads a front's runtime keeps in its pool, which grows on
     /// demand: compio runs there what its poll driver cannot wait on, such as
     /// closing a socket.
@@ -240,13 +247,22 @@ impl Process {
                     .saturating_add(record);
                 unanswered.saturating_add(read.max(store))
             }
+            Self::Metrics => {
+                let max = config.starter.metrics_max_topics as u64;
+                if max == 0 {
+                    0
+                } else {
+                    (max + 1)
+                        .saturating_mul(Self::METRICS_BYTES_PER_TOPIC)
+                        .saturating_mul(Self::METRICS_SCRAPE_BUFFERS)
+                }
+            }
             Self::IngestWorker
             | Self::IngestAcl
             | Self::QueryAcl
             | Self::IngestKeyHolder
             | Self::QueryKeyHolder
-            | Self::Admin
-            | Self::Metrics => 0,
+            | Self::Admin => 0,
         };
         let margin = (held / 10).max(Self::MIN_MARGIN);
         Self::IDLE_MEMORY
@@ -392,7 +408,15 @@ mod tests {
         assert_eq!(floor(Process::Indexer), floor_of(8 * MIB + MIB));
         assert_eq!(floor(Process::QueryWorker), floor_of(16 * MIB));
         assert_eq!(floor(Process::Admin), 32 * MIB);
-        assert_eq!(floor(Process::Metrics), 32 * MIB);
+        assert_eq!(floor(Process::Metrics), floor_of(65 * 20 * KIB * 6));
+        assert_eq!(
+            Process::Metrics.memory_floor(&self::config("[starter]\nmetrics_max_topics = 0\n")),
+            32 * MIB
+        );
+        assert_eq!(
+            Process::Metrics.memory_floor(&self::config("[starter]\nmetrics_max_topics = 128\n")),
+            floor_of(129 * 20 * KIB * 6)
+        );
         assert_eq!(floor(Process::IngestKeyHolder), 32 * MIB);
         assert_eq!(floor(Process::QueryKeyHolder), 32 * MIB);
         let small = self::config("[ingest.front]\nmemory_budget = 4194304\nmax_connections = 16\n");

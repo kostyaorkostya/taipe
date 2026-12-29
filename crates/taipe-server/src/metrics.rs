@@ -10,14 +10,17 @@ use taipe_metrics::table::{
     self, CGROUP_CPU_THROTTLED, CGROUP_CPU_THROTTLED_PERIODS, CGROUP_CPU_USAGE, CGROUP_IO_PRESSURE,
     CGROUP_MEMORY_CURRENT, CGROUP_MEMORY_MAX, CGROUP_MEMORY_PEAK, CGROUP_MEMORY_PRESSURE,
     CGROUP_OOM_KILLS, EXITS, EXITS_FAILED, INJECTIONS, LAST_EXIT_FAILED, NOT_SERVING,
-    PRESSURE_KILLS, PressureKind, RUNNING, START_TIMESTAMP, STARTS, TABLE,
+    PRESSURE_KILLS, PressureKind, RUNNING, START_TIMESTAMP, STARTS, STORAGE_BYTES,
+    STORAGE_FILESYSTEM_AVAILABLE_BYTES, STORAGE_FILESYSTEM_BYTES, StorageTree, TABLE,
 };
-use taipe_metrics::{MetricsPage, MetricsWrite};
+use taipe_metrics::topic::{STORAGE_TOPIC_INDEX_BYTES, STORAGE_TOPIC_LOG_BYTES, TOPIC_TABLE};
+use taipe_metrics::{MetricsPage, MetricsWrite, TopicManifest, TopicMetricsPage};
 
 use crate::cgroup::CgroupDelta;
 use crate::chaos::Fault;
 use crate::child::fds;
 use crate::starter::Exit;
+use crate::storage::StorageSample;
 use crate::{Process, Role};
 
 pub struct Pages {
@@ -26,19 +29,31 @@ pub struct Pages {
     /// when it runs.
     read_only: Vec<(Role, OwnedFd)>,
     starter: MetricsPage,
+    topic_held: HashMap<Role, OwnedFd>,
+    topic_read_only: Vec<(Role, OwnedFd)>,
+    topic_starter: Option<TopicMetricsPage>,
 }
 
 impl Pages {
     /// Makes the starter's page, which it maps, and one for each of
     /// `processes`, and when they include the metrics server, reopens every
-    /// other page read-only for it.
+    /// other page read-only for it. When `topic_manifest` is `Some`, also
+    /// makes per-topic metrics pages for every running role that owns rows in
+    /// [`TOPIC_TABLE`].
     ///
     /// # Errors
     ///
     /// Returns the error of making, reopening or mapping a page.
-    pub fn create(processes: impl IntoIterator<Item = Process>) -> io::Result<Self> {
-        let held: HashMap<Role, OwnedFd> = std::iter::once(Role::Starter)
+    pub fn create(
+        processes: impl IntoIterator<Item = Process>,
+        topic_manifest: Option<&TopicManifest>,
+    ) -> io::Result<Self> {
+        let roles: Vec<Role> = std::iter::once(Role::Starter)
             .chain(processes.into_iter().map(Role::Process))
+            .collect();
+        let held: HashMap<Role, OwnedFd> = roles
+            .iter()
+            .copied()
             .map(|role| Ok((role, MetricsPage::create(&TABLE)?)))
             .collect::<io::Result<_>>()?;
         let metrics = Role::Process(Process::Metrics);
@@ -53,10 +68,42 @@ impl Pages {
             read_only.sort_by_key(|&(role, _)| role.name());
         }
         let starter = MetricsPage::start(&held[&Role::Starter], &TABLE)?;
+
+        let mut topic_held = HashMap::new();
+        let mut topic_read_only = Vec::new();
+        let mut topic_starter = None;
+        if let Some(manifest) = topic_manifest {
+            for &role in &roles {
+                if TOPIC_TABLE.has_owner(role.name()) {
+                    let fd = TopicMetricsPage::create(&TOPIC_TABLE, role.name(), manifest.len())?;
+                    topic_held.insert(role, fd);
+                }
+            }
+            if let Some(fd) = topic_held.get(&Role::Starter) {
+                topic_starter = Some(TopicMetricsPage::start(
+                    fd,
+                    &TOPIC_TABLE,
+                    Role::Starter.name(),
+                    manifest,
+                )?);
+            }
+            if held.contains_key(&metrics) {
+                for (&role, fd) in &topic_held {
+                    if role != metrics {
+                        let path = format!("/proc/self/fd/{}", fd.as_raw_fd());
+                        topic_read_only.push((role, OwnedFd::from(File::open(path)?)));
+                    }
+                }
+                topic_read_only.sort_by_key(|&(role, _)| role.name());
+            }
+        }
         Ok(Self {
             held,
             read_only,
             starter,
+            topic_held,
+            topic_read_only,
+            topic_starter,
         })
     }
 
@@ -70,14 +117,36 @@ impl Pages {
             .collect()
     }
 
+    /// Returns the per-topic pages the metrics server is handed read-only,
+    /// named `topic-metrics-<process>`.
+    pub fn topic_read_only(&self) -> Vec<(String, BorrowedFd<'_>)> {
+        self.topic_read_only
+            .iter()
+            .map(|(role, fd)| (fds::topic_page(role.name()), fd.as_fd()))
+            .collect()
+    }
+
     /// Returns the page of `process`, one of those the pages were made for.
     pub fn of(&self, process: Process) -> BorrowedFd<'_> {
         self.held[&Role::Process(process)].as_fd()
     }
 
+    /// Returns the per-topic page of `process` if it owns any per-topic
+    /// metrics and per-topic metrics are enabled.
+    pub fn topic_of(&self, process: Process) -> Option<BorrowedFd<'_>> {
+        self.topic_held
+            .get(&Role::Process(process))
+            .map(AsFd::as_fd)
+    }
+
     #[cfg(test)]
     pub(crate) fn starter(&self) -> &MetricsPage {
         &self.starter
+    }
+
+    #[cfg(test)]
+    pub(crate) fn topic_starter(&self) -> Option<&TopicMetricsPage> {
+        self.topic_starter.as_ref()
     }
 
     /// Records that the starter spawned `process` at `at`.
@@ -156,6 +225,29 @@ impl Pages {
             sample.io_pressure_full_usec,
         );
     }
+
+    /// Records one storage sample on the starter's aggregate and per-topic
+    /// metrics pages.
+    pub fn storage(&self, sample: &StorageSample) {
+        self.starter
+            .set(STORAGE_BYTES.at(StorageTree::Logs), sample.logs);
+        self.starter
+            .set(STORAGE_BYTES.at(StorageTree::Indexes), sample.indexes);
+        self.starter
+            .set(STORAGE_BYTES.at(StorageTree::Control), sample.control);
+        self.starter
+            .set(STORAGE_BYTES.at(StorageTree::Tmp), sample.tmp);
+        self.starter
+            .set(STORAGE_FILESYSTEM_BYTES, sample.filesystem_total);
+        self.starter.set(
+            STORAGE_FILESYSTEM_AVAILABLE_BYTES,
+            sample.filesystem_available,
+        );
+        if let Some(topic) = &self.topic_starter {
+            STORAGE_TOPIC_LOG_BYTES.set_snapshot(topic, sample.topic_logs.iter().copied());
+            STORAGE_TOPIC_INDEX_BYTES.set_snapshot(topic, sample.topic_indexes.iter().copied());
+        }
+    }
 }
 
 impl From<Process> for table::Process {
@@ -213,7 +305,7 @@ mod tests {
 
     #[test]
     fn the_starter_records_whether_a_process_does_not_serve() {
-        let pages = Pages::create([Process::Indexer]).unwrap();
+        let pages = Pages::create([Process::Indexer], None).unwrap();
         let gauge = NOT_SERVING.at(table::Process::Indexer);
         pages.not_serving(Process::Indexer, true);
         assert_eq!(pages.starter.gauge(gauge), 1);
@@ -223,7 +315,7 @@ mod tests {
 
     #[test]
     fn each_process_has_a_page_of_its_own_that_outlives_its_maps() {
-        let pages = Pages::create([Process::Indexer, Process::Admin]).unwrap();
+        let pages = Pages::create([Process::Indexer, Process::Admin], None).unwrap();
         let counter = EXITS.at(table::Process::Indexer);
         let indexer = MetricsPage::start(pages.of(Process::Indexer), &TABLE).unwrap();
         indexer.add(counter, 3);
@@ -240,7 +332,7 @@ mod tests {
 
     #[test]
     fn the_metrics_server_is_handed_every_other_page_read_only() {
-        let pages = Pages::create([Process::Indexer, Process::Metrics]).unwrap();
+        let pages = Pages::create([Process::Indexer, Process::Metrics], None).unwrap();
         pages.spawned(Process::Indexer, jiff::Timestamp::UNIX_EPOCH);
         let indexer = MetricsPage::start(pages.of(Process::Indexer), &TABLE).unwrap();
         indexer.add(EXITS.at(table::Process::Verifier), 4);
@@ -254,11 +346,78 @@ mod tests {
         assert_eq!(read(0).counter(EXITS.at(table::Process::Verifier)), 4);
         assert_eq!(read(1).counter(STARTS.at(table::Process::Indexer)), 1);
         assert!(
-            Pages::create([Process::Indexer])
+            Pages::create([Process::Indexer], None)
                 .unwrap()
                 .read_only()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn topic_pages_are_created_for_owners_and_reopened_read_only_for_metrics() {
+        use taipe_metrics::{ReadOnlyTopicPage, TopicEntry, TopicMetricsRead, TopicSlot};
+
+        let manifest = TopicManifest::new(vec![TopicEntry {
+            id: [0x11; 16],
+            name: "alpha".to_owned(),
+        }])
+        .unwrap();
+        let pages = Pages::create([Process::Indexer, Process::Metrics], Some(&manifest)).unwrap();
+        assert!(pages.topic_of(Process::Indexer).is_none());
+        let handed = pages.topic_read_only();
+        let names: Vec<&str> = handed.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["topic-metrics-starter"]);
+        assert!(TopicMetricsPage::map(handed[0].1, &TOPIC_TABLE, "starter", &manifest).is_err());
+
+        let sample = StorageSample {
+            logs: 100,
+            indexes: 200,
+            control: 300,
+            tmp: 400,
+            filesystem_total: 5000,
+            filesystem_available: 2500,
+            topic_logs: vec![([0x11; 16], 80), ([0x22; 16], 20)],
+            topic_indexes: vec![([0x11; 16], 160), ([0x33; 16], 40)],
+        };
+        pages.storage(&sample);
+        assert_eq!(
+            pages.starter.gauge(STORAGE_BYTES.at(StorageTree::Logs)),
+            100
+        );
+        assert_eq!(
+            pages.starter.gauge(STORAGE_BYTES.at(StorageTree::Indexes)),
+            200
+        );
+        assert_eq!(
+            pages.starter.gauge(STORAGE_BYTES.at(StorageTree::Control)),
+            300
+        );
+        assert_eq!(pages.starter.gauge(STORAGE_BYTES.at(StorageTree::Tmp)), 400);
+        assert_eq!(pages.starter.gauge(STORAGE_FILESYSTEM_BYTES), 5000);
+        assert_eq!(
+            pages.starter.gauge(STORAGE_FILESYSTEM_AVAILABLE_BYTES),
+            2500
+        );
+
+        let reader =
+            ReadOnlyTopicPage::map(handed[0].1, &TOPIC_TABLE, "starter", manifest.len()).unwrap();
+        assert_eq!(
+            reader.gauge(TopicSlot::Tracked(0), STORAGE_TOPIC_LOG_BYTES),
+            80
+        );
+        assert_eq!(reader.gauge(TopicSlot::Other, STORAGE_TOPIC_LOG_BYTES), 20);
+        assert_eq!(
+            reader.gauge(TopicSlot::Tracked(0), STORAGE_TOPIC_INDEX_BYTES),
+            160
+        );
+        assert_eq!(
+            reader.gauge(TopicSlot::Other, STORAGE_TOPIC_INDEX_BYTES),
+            40
+        );
+
+        let disabled = Pages::create([Process::Metrics], None).unwrap();
+        assert!(disabled.topic_read_only().is_empty());
+        assert!(disabled.topic_starter().is_none());
     }
 
     #[test]
@@ -287,7 +446,7 @@ mod tests {
 
     #[test]
     fn a_spawn_counts_a_start_at_its_time_and_runs_until_reaped() {
-        let pages = Pages::create([]).unwrap();
+        let pages = Pages::create([], None).unwrap();
         let indexer = table::Process::Indexer;
         let at = jiff::Timestamp::from_second(1_765_000_000).unwrap();
         pages.spawned(Process::Indexer, at);
@@ -311,7 +470,7 @@ mod tests {
 
     #[test]
     fn a_reaped_exit_is_counted_and_shown_as_the_last_until_the_next() {
-        let pages = Pages::create([]).unwrap();
+        let pages = Pages::create([], None).unwrap();
         pages.spawned(Process::Verifier, jiff::Timestamp::UNIX_EPOCH);
         pages.reaped(Process::Verifier, Exit::Failed(ExitReason::Oom));
         assert_eq!(
@@ -335,7 +494,7 @@ mod tests {
 
     #[test]
     fn pressure_kills_and_injections_are_counted_by_process_and_fault() {
-        let pages = Pages::create([]).unwrap();
+        let pages = Pages::create([], None).unwrap();
         pages.pressed(Process::Indexer);
         pages.pressed(Process::Indexer);
         pages.injected(Process::QueryWorker, Fault::Stop);
@@ -349,7 +508,7 @@ mod tests {
 
     #[test]
     fn cgroup_samples_set_gauges_and_accumulate_counters() {
-        let pages = Pages::create([]).unwrap();
+        let pages = Pages::create([], None).unwrap();
         let indexer = table::Cgroup::Process(table::Process::Indexer);
         pages.cgroup(
             table::Cgroup::Server,

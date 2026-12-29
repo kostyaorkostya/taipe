@@ -122,6 +122,10 @@ pub struct StarterSection {
     /// server gives it no meaning.
     #[serde(default)]
     pub build_label: String,
+    /// Live topics tracked individually for per-topic metrics in `/metrics`,
+    /// frozen at startup; 0 disables per-topic metrics.
+    #[serde(default = "StarterSection::default_metrics_max_topics")]
+    pub metrics_max_topics: usize,
 }
 
 /// Whether the starter runs its processes in cgroups.
@@ -144,6 +148,8 @@ impl StarterSection {
     /// `lib/timeserieslimits`), so that every scraper in mind reads
     /// `taipe_build_info` alike.
     pub const MAX_BUILD_LABEL: usize = 4096;
+    pub const DEFAULT_METRICS_MAX_TOPICS: usize = 64;
+    pub const MAX_METRICS_TOPICS: usize = 128;
 
     /// How often a process beats while it waits for work: a quarter of
     /// `heartbeat_timeout`, which leaves three quarters for the longest step
@@ -159,6 +165,10 @@ impl StarterSection {
     fn default_heartbeat_timeout() -> Duration {
         Duration::from_mins(10)
     }
+
+    fn default_metrics_max_topics() -> usize {
+        Self::DEFAULT_METRICS_MAX_TOPICS
+    }
 }
 
 impl Default for StarterSection {
@@ -168,6 +178,7 @@ impl Default for StarterSection {
             heartbeat_timeout: Self::default_heartbeat_timeout(),
             cgroups: CgroupMode::default(),
             build_label: String::new(),
+            metrics_max_topics: Self::default_metrics_max_topics(),
         }
     }
 }
@@ -424,6 +435,11 @@ pub enum ConfigError {
         StarterSection::MAX_BUILD_LABEL
     )]
     LongBuildLabel,
+    #[error(
+        "starter.metrics_max_topics must be at most {}",
+        StarterSection::MAX_METRICS_TOPICS
+    )]
+    MetricsMaxTopics,
     #[error(transparent)]
     Resources(#[from] ResourcesError),
     #[error(transparent)]
@@ -548,6 +564,9 @@ impl ServerConfig {
         }
         if starter.build_label.len() > StarterSection::MAX_BUILD_LABEL {
             return Err(ConfigError::LongBuildLabel);
+        }
+        if starter.metrics_max_topics > StarterSection::MAX_METRICS_TOPICS {
+            return Err(ConfigError::MetricsMaxTopics);
         }
         let worker = &self.ingest.worker;
         if worker.rules.is_none() && worker.rules_file.is_none() {
@@ -1222,5 +1241,40 @@ mod tests {
                 assert!(taken <= frame, "{ceiling}: {taken} > {frame}");
             }
         }
+    }
+
+    #[test]
+    fn starter_metrics_max_topics_bounds_and_constants_match() {
+        assert_eq!(
+            StarterSection::MAX_METRICS_TOPICS,
+            taipe_metrics::TopicManifest::MAX_TOPICS
+        );
+        assert_eq!(
+            taipe_core::registry::MAX_NAME_BYTES,
+            taipe_metrics::TopicManifest::MAX_NAME_BYTES
+        );
+        let default = ServerConfig::for_test("");
+        assert_eq!(
+            default.starter.metrics_max_topics,
+            StarterSection::DEFAULT_METRICS_MAX_TOPICS
+        );
+        assert!(default.validate().is_ok());
+
+        for allowed in [0, 1, 64, 128] {
+            let cfg =
+                ServerConfig::for_test(&format!("[starter]\nmetrics_max_topics = {allowed}\n"));
+            assert_eq!(cfg.starter.metrics_max_topics, allowed);
+            assert!(cfg.validate().is_ok(), "{allowed}");
+        }
+
+        let too_high = ServerConfig::for_test("[starter]\nmetrics_max_topics = 129\n");
+        assert!(matches!(
+            too_high.validate(),
+            Err(ConfigError::MetricsMaxTopics)
+        ));
+
+        let negative = "data = \"/data\"\nkey = \"key\"\n[ingest.worker]\nrules = []\n\
+                        [starter]\nmetrics_max_topics = -1\n";
+        assert!(toml::from_str::<ServerConfig>(negative).is_err());
     }
 }

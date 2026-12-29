@@ -293,7 +293,8 @@ fn a_metrics_server_handed_a_page_that_is_not_a_file_stops() {
 
 #[test]
 fn a_metrics_server_without_its_listener_stops() {
-    let reported = run_child("metrics", Vec::new(), true);
+    let manifest = memfd(&taipe_metrics::TopicManifest::empty().encode(), ALL_SEALS);
+    let reported = run_child("metrics", vec![("topic-manifest", manifest)], true);
     assert!(
         reported.contains("no descriptor named listener was inherited"),
         "{reported}"
@@ -304,10 +305,96 @@ fn a_metrics_server_without_its_listener_stops() {
 fn a_metrics_server_without_the_builds_digest_stops() {
     let dir = TempDir::new().unwrap();
     let listener = UnixListener::bind(dir.path().join("metrics.sock")).unwrap();
-    let reported = run_child("metrics", vec![("listener", OwnedFd::from(listener))], true);
+    let manifest = memfd(&taipe_metrics::TopicManifest::empty().encode(), ALL_SEALS);
+    let reported = run_child(
+        "metrics",
+        vec![
+            ("topic-manifest", manifest),
+            ("listener", OwnedFd::from(listener)),
+        ],
+        true,
+    );
     assert!(
         reported.contains("TAIPE_BUILD_SHA256 is not set as the starter sets it"),
         "{reported}"
+    );
+}
+
+#[test]
+fn a_metrics_server_handed_bad_topic_manifest_or_topic_page_stops() {
+    let empty = taipe_metrics::TopicManifest::empty().encode();
+    for partial in partial_seals() {
+        let reported = run_child(
+            "metrics",
+            vec![("topic-manifest", memfd(&empty, partial))],
+            true,
+        );
+        assert!(
+            reported.contains("`topic-manifest` is not sealed as the starter seals it"),
+            "{partial:?}: {reported}"
+        );
+    }
+
+    let oversized = memfd(
+        &vec![0; taipe_metrics::TopicManifest::MAX_BYTES + 1],
+        ALL_SEALS,
+    );
+    let reported = run_child("metrics", vec![("topic-manifest", oversized)], true);
+    assert!(
+        reported.contains("`topic-manifest` is not of a size the starter makes it"),
+        "{reported}"
+    );
+
+    let corrupt = memfd(&[1, 0, 0, 0], ALL_SEALS);
+    let reported = run_child("metrics", vec![("topic-manifest", corrupt)], true);
+    assert!(
+        reported.contains("cannot read the topic manifest"),
+        "{reported}"
+    );
+
+    let too_many_entries: Vec<taipe_metrics::TopicEntry> = (0..65u8)
+        .map(|i| taipe_metrics::TopicEntry {
+            id: [i; 16],
+            name: format!("t{i}"),
+        })
+        .collect();
+    let too_many = taipe_metrics::TopicManifest::new(too_many_entries)
+        .unwrap()
+        .encode();
+    let reported = run_child(
+        "metrics",
+        vec![("topic-manifest", memfd(&too_many, ALL_SEALS))],
+        true,
+    );
+    assert!(
+        reported.contains("`topic-manifest` is not of a size the starter makes it"),
+        "{reported}"
+    );
+
+    let unknown_owner = run_child(
+        "metrics",
+        vec![
+            ("topic-manifest", memfd(&empty, ALL_SEALS)),
+            ("topic-metrics-verifier", memfd(&[0; 16], ALL_SEALS)),
+        ],
+        true,
+    );
+    assert!(
+        unknown_owner.contains("unknown per-topic metrics owner `verifier`"),
+        "{unknown_owner}"
+    );
+
+    let wrong_size_page = run_child(
+        "metrics",
+        vec![
+            ("topic-manifest", memfd(&empty, ALL_SEALS)),
+            ("topic-metrics-starter", memfd(&[0; 8], ALL_SEALS)),
+        ],
+        true,
+    );
+    assert!(
+        wrong_size_page.contains("the table does not hold the slots asked for"),
+        "{wrong_size_page}"
     );
 }
 

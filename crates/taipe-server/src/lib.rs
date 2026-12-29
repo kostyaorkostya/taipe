@@ -20,6 +20,7 @@ mod role;
 mod scrapes;
 pub mod starter;
 mod status;
+mod storage;
 mod temp;
 #[cfg(test)]
 mod testing;
@@ -67,7 +68,7 @@ pub use config::{
 };
 pub use print::PrintArgs;
 pub use role::{Process, Role};
-pub use scrapes::{Served, serve_metrics};
+pub use scrapes::{Served, ServedTopics, serve_metrics};
 pub use status::StatusArgs;
 pub use taipe_log::{LogConfig, LogError, LogFormat, LogLevel};
 pub use watchdog::Page as HeartbeatPage;
