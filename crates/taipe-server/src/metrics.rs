@@ -7,11 +7,14 @@ use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 
 use taipe_metrics::table::{
-    self, EXITS, EXITS_FAILED, INJECTIONS, LAST_EXIT_FAILED, NOT_SERVING, PRESSURE_KILLS, RUNNING,
-    START_TIMESTAMP, STARTS, TABLE,
+    self, CGROUP_CPU_THROTTLED, CGROUP_CPU_THROTTLED_PERIODS, CGROUP_CPU_USAGE, CGROUP_IO_PRESSURE,
+    CGROUP_MEMORY_CURRENT, CGROUP_MEMORY_MAX, CGROUP_MEMORY_PEAK, CGROUP_MEMORY_PRESSURE,
+    CGROUP_OOM_KILLS, EXITS, EXITS_FAILED, INJECTIONS, LAST_EXIT_FAILED, NOT_SERVING,
+    PRESSURE_KILLS, PressureKind, RUNNING, START_TIMESTAMP, STARTS, TABLE,
 };
 use taipe_metrics::{MetricsPage, MetricsWrite};
 
+use crate::cgroup::CgroupDelta;
 use crate::chaos::Fault;
 use crate::child::fds;
 use crate::starter::Exit;
@@ -72,6 +75,11 @@ impl Pages {
         self.held[&Role::Process(process)].as_fd()
     }
 
+    #[cfg(test)]
+    pub(crate) fn starter(&self) -> &MetricsPage {
+        &self.starter
+    }
+
     /// Records that the starter spawned `process` at `at`.
     pub fn spawned(&self, process: Process, at: jiff::Timestamp) {
         let process = process.into();
@@ -111,6 +119,42 @@ impl Pages {
     pub fn injected(&self, process: Process, fault: Fault) {
         self.starter
             .add(INJECTIONS.at((process.into(), fault.into())), 1);
+    }
+
+    /// Records one cgroup sample for `cgroup` on the starter's page.
+    pub fn cgroup(&self, cgroup: table::Cgroup, sample: CgroupDelta) {
+        self.starter
+            .set(CGROUP_MEMORY_CURRENT.at(cgroup), sample.memory_current);
+        self.starter
+            .set(CGROUP_MEMORY_PEAK.at(cgroup), sample.memory_peak);
+        self.starter
+            .set(CGROUP_MEMORY_MAX.at(cgroup), sample.memory_max);
+        self.starter
+            .add(CGROUP_OOM_KILLS.at(cgroup), sample.oom_kills);
+        self.starter
+            .add(CGROUP_CPU_USAGE.at(cgroup), sample.cpu_usage_usec);
+        self.starter.add(
+            CGROUP_CPU_THROTTLED_PERIODS.at(cgroup),
+            sample.cpu_throttled_periods,
+        );
+        self.starter
+            .add(CGROUP_CPU_THROTTLED.at(cgroup), sample.cpu_throttled_usec);
+        self.starter.add(
+            CGROUP_MEMORY_PRESSURE.at((cgroup, PressureKind::Some)),
+            sample.memory_pressure_some_usec,
+        );
+        self.starter.add(
+            CGROUP_MEMORY_PRESSURE.at((cgroup, PressureKind::Full)),
+            sample.memory_pressure_full_usec,
+        );
+        self.starter.add(
+            CGROUP_IO_PRESSURE.at((cgroup, PressureKind::Some)),
+            sample.io_pressure_some_usec,
+        );
+        self.starter.add(
+            CGROUP_IO_PRESSURE.at((cgroup, PressureKind::Full)),
+            sample.io_pressure_full_usec,
+        );
     }
 }
 
@@ -221,6 +265,8 @@ mod tests {
     fn the_metrics_name_each_process_and_fault_as_the_reports_do() {
         let names: Vec<&str> = Process::VARIANTS.iter().map(|p| p.name()).collect();
         assert_eq!(table::Process::VALUES, names);
+        assert_eq!(table::Cgroup::VALUES[0], "server");
+        assert_eq!(&table::Cgroup::VALUES[1..], names);
         for &process in Process::VARIANTS {
             let label = table::Process::from(process);
             assert_eq!(table::Process::VALUES[label.index()], process.name());
@@ -299,5 +345,84 @@ mod tests {
         let injected = |fault| page.counter(INJECTIONS.at((table::Process::QueryWorker, fault)));
         assert_eq!(injected(table::Fault::Stop), 1);
         assert_eq!(injected(table::Fault::Kill), 0);
+    }
+
+    #[test]
+    fn cgroup_samples_set_gauges_and_accumulate_counters() {
+        let pages = Pages::create([]).unwrap();
+        let indexer = table::Cgroup::Process(table::Process::Indexer);
+        pages.cgroup(
+            table::Cgroup::Server,
+            CgroupDelta {
+                memory_current: 400,
+                memory_peak: 500,
+                memory_max: 1000,
+                oom_kills: 1,
+                cpu_usage_usec: 120,
+                cpu_throttled_periods: 2,
+                cpu_throttled_usec: 30,
+                memory_pressure_some_usec: 40,
+                memory_pressure_full_usec: 50,
+                io_pressure_some_usec: 60,
+                io_pressure_full_usec: 70,
+            },
+        );
+        pages.cgroup(
+            table::Cgroup::Server,
+            CgroupDelta {
+                memory_current: 350,
+                memory_peak: 550,
+                memory_max: 900,
+                oom_kills: 2,
+                cpu_usage_usec: 80,
+                cpu_throttled_periods: 1,
+                cpu_throttled_usec: 15,
+                memory_pressure_some_usec: 10,
+                memory_pressure_full_usec: 5,
+                io_pressure_some_usec: 20,
+                io_pressure_full_usec: 10,
+            },
+        );
+        let page = &pages.starter;
+        assert_eq!(
+            page.gauge(CGROUP_MEMORY_CURRENT.at(table::Cgroup::Server)),
+            350
+        );
+        assert_eq!(
+            page.gauge(CGROUP_MEMORY_PEAK.at(table::Cgroup::Server)),
+            550
+        );
+        assert_eq!(page.gauge(CGROUP_MEMORY_MAX.at(table::Cgroup::Server)), 900);
+        assert_eq!(page.counter(CGROUP_OOM_KILLS.at(table::Cgroup::Server)), 3);
+        assert_eq!(
+            page.counter(CGROUP_CPU_USAGE.at(table::Cgroup::Server)),
+            200
+        );
+        assert_eq!(
+            page.counter(CGROUP_CPU_THROTTLED_PERIODS.at(table::Cgroup::Server)),
+            3
+        );
+        assert_eq!(
+            page.counter(CGROUP_CPU_THROTTLED.at(table::Cgroup::Server)),
+            45
+        );
+        assert_eq!(
+            page.counter(CGROUP_MEMORY_PRESSURE.at((table::Cgroup::Server, PressureKind::Some))),
+            50
+        );
+        assert_eq!(
+            page.counter(CGROUP_MEMORY_PRESSURE.at((table::Cgroup::Server, PressureKind::Full))),
+            55
+        );
+        assert_eq!(
+            page.counter(CGROUP_IO_PRESSURE.at((table::Cgroup::Server, PressureKind::Some))),
+            80
+        );
+        assert_eq!(
+            page.counter(CGROUP_IO_PRESSURE.at((table::Cgroup::Server, PressureKind::Full))),
+            80
+        );
+        assert_eq!(page.gauge(CGROUP_MEMORY_CURRENT.at(indexer)), 0);
+        assert_eq!(page.counter(CGROUP_CPU_USAGE.at(indexer)), 0);
     }
 }

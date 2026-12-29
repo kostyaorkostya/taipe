@@ -484,15 +484,76 @@ fn in_restore_mode_the_metrics_server_runs_with_its_socket() {
         dir.path().join("backup.sock").display(),
         socket(dir.path()).display()
     );
-    let server = Server::start_restoring_listening(dir.path(), &listening, "");
+    let server = Server::start_restoring_listening(
+        dir.path(),
+        &listening,
+        "[starter]\ncgroups = \"off\"\n[resources]\nmemory = 4294967296\n",
+    );
     server.reported("starting", 1);
     let body = scrape(dir.path());
     for line in [
         "taipe_starter_process_running{process=\"metrics\"} 1",
         "taipe_starter_process_starts_total{process=\"ingest-front\"} 0",
+        "taipe_starter_cgroup_memory_max_bytes{process=\"starter\",cgroup=\"server\"} 4294967296",
+        "taipe_starter_cgroup_cpu_usage_seconds_total{process=\"starter\",cgroup=\"server\"} 0.000000",
     ] {
         assert!(has(&body, line), "{line} in {body}");
     }
+}
+
+#[test]
+fn cgroup_metrics_and_status_scrape_work_together() {
+    let dir = TempDir::new().unwrap();
+    data(&dir);
+    let server = started(
+        dir.path(),
+        "[starter]\ncgroups = \"off\"\n[resources]\nmemory = 4294967296\n\
+         [resources.indexer]\nmemory = 1073741824\n",
+    );
+    let body = scrape(dir.path());
+    for line in [
+        "taipe_starter_cgroup_memory_max_bytes{process=\"starter\",cgroup=\"server\"} 4294967296",
+        "taipe_starter_cgroup_memory_max_bytes{process=\"starter\",cgroup=\"indexer\"} 1073741824",
+        "taipe_starter_cgroup_memory_current_bytes{process=\"starter\",cgroup=\"server\"} 0",
+        "taipe_starter_cgroup_memory_peak_bytes{process=\"starter\",cgroup=\"indexer\"} 0",
+        "taipe_starter_cgroup_oom_kills_total{process=\"starter\",cgroup=\"server\"} 0",
+        "taipe_starter_cgroup_cpu_usage_seconds_total{process=\"starter\",cgroup=\"server\"} 0.000000",
+        "taipe_starter_cgroup_cpu_throttled_periods_total{process=\"starter\",cgroup=\"indexer\"} 0",
+        "taipe_starter_cgroup_cpu_throttled_seconds_total{process=\"starter\",cgroup=\"indexer\"} 0.000000",
+        "taipe_starter_cgroup_memory_pressure_seconds_total{process=\"starter\",cgroup=\"server\",kind=\"some\"} 0.000000",
+        "taipe_starter_cgroup_io_pressure_seconds_total{process=\"starter\",cgroup=\"server\",kind=\"full\"} 0.000000",
+    ] {
+        assert!(has(&body, line), "{line} in {body}");
+    }
+
+    let output = std::process::Command::new(BIN)
+        .args(["status", "--config"])
+        .arg(dir.path().join("server.toml"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "status failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let records: Vec<serde_json::Value> = std::str::from_utf8(&output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let server_record = records
+        .iter()
+        .find(|record| record["kind"] == "server")
+        .unwrap();
+    assert_eq!(server_record["processes"], true, "{server_record}");
+    let processes: Vec<&str> = records
+        .iter()
+        .filter(|record| record["kind"] == "process")
+        .map(|record| record["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(processes.len(), Process::VARIANTS.len(), "{processes:?}");
+
+    stop_and_wait(server);
 }
 
 #[test]

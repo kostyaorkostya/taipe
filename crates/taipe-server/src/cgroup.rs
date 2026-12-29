@@ -1,7 +1,9 @@
 use std::fmt::Display;
 use std::fs;
 use std::io;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use rustix::process::getpid;
 use strum::VariantArray;
@@ -50,16 +52,21 @@ impl Cgroups {
     const CONTROLLERS: &str = "cgroup.controllers";
     const SUBTREE_CONTROL: &str = "cgroup.subtree_control";
     const KILL: &str = "cgroup.kill";
+    const MEMORY_CURRENT: &str = "memory.current";
+    /// Since Linux 5.19.
+    const MEMORY_PEAK: &str = "memory.peak";
     const MEMORY_MAX: &str = "memory.max";
     const MEMORY_LOW: &str = "memory.low";
     const MEMORY_HIGH: &str = "memory.high";
     const CPU_MAX: &str = "cpu.max";
     const CPU_WEIGHT: &str = "cpu.weight";
+    const CPU_STAT: &str = "cpu.stat";
     const PIDS_MAX: &str = "pids.max";
     /// Since Linux 5.15.
     const CPU_IDLE: &str = "cpu.idle";
     const MEMORY_EVENTS: &str = "memory.events";
     const MEMORY_PRESSURE: &str = "memory.pressure";
+    const IO_PRESSURE: &str = "io.pressure";
     /// Written to `cgroup.procs`, moves the writer.
     const SELF: u8 = 0;
     const MAX: &str = "max";
@@ -172,6 +179,10 @@ impl Cgroups {
         self.server.join(process.name())
     }
 
+    fn root(&self) -> &Path {
+        self.server.parent().expect("server lies below the root")
+    }
+
     pub fn memory_pressure(&self) -> PathBuf {
         self.server.join(Self::MEMORY_PRESSURE)
     }
@@ -185,13 +196,46 @@ impl Cgroups {
     pub fn oom_kills(&self, process: Process) -> u64 {
         fs::read_to_string(self.leaf(process).join(Self::MEMORY_EVENTS))
             .ok()
-            .and_then(|events| {
-                let kills = events
-                    .lines()
-                    .find_map(|line| line.strip_prefix("oom_kill "))?;
-                kills.trim().parse().ok()
-            })
+            .and_then(|events| Self::parse_key(&events, "oom_kill"))
             .unwrap_or(0)
+    }
+
+    fn parse_key(text: &str, key: &str) -> Option<u64> {
+        text.lines().find_map(|line| {
+            let value = line.strip_prefix(key)?.strip_prefix(' ')?;
+            value.trim().parse().ok()
+        })
+    }
+
+    fn parse_pressure(text: &str) -> (Option<u64>, Option<u64>) {
+        let total = |prefix: &str| {
+            text.lines()
+                .find_map(|line| line.strip_prefix(prefix))
+                .and_then(|rest| {
+                    rest.split_whitespace()
+                        .find_map(|token| token.strip_prefix("total="))
+                })
+                .and_then(|value| value.parse().ok())
+        };
+        (total("some "), total("full "))
+    }
+
+    fn read_u64(path: &Path) -> Option<u64> {
+        fs::read_to_string(path).ok()?.trim().parse().ok()
+    }
+
+    fn read_max(path: &Path) -> ReadMax {
+        let Ok(text) = fs::read_to_string(path) else {
+            return ReadMax::Unavailable;
+        };
+        let trimmed = text.trim();
+        if trimmed == Self::MAX {
+            ReadMax::Max
+        } else if let Ok(bytes) = trimmed.parse() {
+            ReadMax::Limit(bytes)
+        } else {
+            ReadMax::Unavailable
+        }
     }
 
     /// Sets the server's `resources` and its processes' `limits` with the
@@ -315,6 +359,219 @@ impl CgroupError {
         Self::Io {
             path: path.to_owned(),
             error,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ReadMax {
+    Limit(u64),
+    Max,
+    Unavailable,
+}
+
+/// Gauges and counter increments from one sample of a cgroup.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CgroupDelta {
+    pub memory_current: u64,
+    pub memory_peak: u64,
+    pub memory_max: u64,
+    pub oom_kills: u64,
+    pub cpu_usage_usec: u64,
+    pub cpu_throttled_periods: u64,
+    pub cpu_throttled_usec: u64,
+    pub memory_pressure_some_usec: u64,
+    pub memory_pressure_full_usec: u64,
+    pub io_pressure_some_usec: u64,
+    pub io_pressure_full_usec: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct CounterBaseline {
+    oom_kills: Option<u64>,
+    cpu_usage_usec: Option<u64>,
+    cpu_throttled_periods: Option<u64>,
+    cpu_throttled_usec: Option<u64>,
+    memory_pressure_some_usec: Option<u64>,
+    memory_pressure_full_usec: Option<u64>,
+    io_pressure_some_usec: Option<u64>,
+    io_pressure_full_usec: Option<u64>,
+}
+
+impl CounterBaseline {
+    fn advance(slot: &mut Option<u64>, current: Option<u64>) -> u64 {
+        let Some(current) = current else {
+            return 0;
+        };
+        let delta = match *slot {
+            Some(prev) => current.saturating_sub(prev),
+            None => 0,
+        };
+        *slot = Some(current);
+        delta
+    }
+}
+
+/// Tracks per-cgroup baselines of cumulative kernel counters across samples.
+#[derive(Debug, Default)]
+pub struct CgroupSampler {
+    server: CounterBaseline,
+    processes: [CounterBaseline; Process::VARIANTS.len()],
+}
+
+impl CgroupSampler {
+    pub const INTERVAL: Duration = Duration::from_secs(5);
+
+    /// Samples `server` and every process cgroup, updating counter baselines
+    /// and returning each cgroup's gauges and counter increments.
+    pub fn sample(
+        &mut self,
+        cgroups: Option<&Cgroups>,
+        resources: &Resources,
+        limits: &Limits,
+        data_cap: Option<u64>,
+    ) -> (
+        CgroupDelta,
+        [(Process, CgroupDelta); Process::VARIANTS.len()],
+    ) {
+        let server_max = Self::server_memory_max(cgroups, resources);
+        let server = match cgroups {
+            Some(cgroups) => {
+                Self::sample_dir(cgroups, &cgroups.server, server_max, &mut self.server)
+            }
+            None => CgroupDelta {
+                memory_max: server_max,
+                ..CgroupDelta::default()
+            },
+        };
+        let processes = std::array::from_fn(|at| {
+            let process = Process::VARIANTS[at];
+            let max = Self::process_memory_max(cgroups, limits, data_cap, process);
+            let delta = match cgroups {
+                Some(cgroups) => Self::sample_dir(
+                    cgroups,
+                    &cgroups.leaf(process),
+                    max,
+                    &mut self.processes[at],
+                ),
+                None => CgroupDelta {
+                    memory_max: max,
+                    ..CgroupDelta::default()
+                },
+            };
+            (process, delta)
+        });
+        (server, processes)
+    }
+
+    fn server_memory_max(cgroups: Option<&Cgroups>, resources: &Resources) -> u64 {
+        let configured = resources.memory.map(NonZeroU64::get);
+        let Some(cgroups) = cgroups.filter(|cgroups| cgroups.has(Controller::Memory)) else {
+            return configured.unwrap_or(0);
+        };
+        let server = match Cgroups::read_max(&cgroups.server.join(Cgroups::MEMORY_MAX)) {
+            ReadMax::Limit(bytes) => Some(bytes),
+            ReadMax::Max => None,
+            ReadMax::Unavailable => configured,
+        };
+        let delegated = match Cgroups::read_max(&cgroups.root().join(Cgroups::MEMORY_MAX)) {
+            ReadMax::Limit(bytes) => Some(bytes),
+            ReadMax::Max => None,
+            ReadMax::Unavailable => cgroups.supervised_memory,
+        };
+        match (server, delegated) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => 0,
+        }
+    }
+
+    fn process_memory_max(
+        cgroups: Option<&Cgroups>,
+        limits: &Limits,
+        data_cap: Option<u64>,
+        process: Process,
+    ) -> u64 {
+        let chosen = limits.of(process).memory;
+        let Some(cgroups) = cgroups.filter(|cgroups| cgroups.has(Controller::Memory)) else {
+            return chosen.min(data_cap.unwrap_or(u64::MAX));
+        };
+        match Cgroups::read_max(&cgroups.leaf(process).join(Cgroups::MEMORY_MAX)) {
+            ReadMax::Limit(bytes) => bytes,
+            ReadMax::Max => 0,
+            ReadMax::Unavailable => chosen,
+        }
+    }
+
+    fn sample_dir(
+        cgroups: &Cgroups,
+        dir: &Path,
+        memory_max: u64,
+        baseline: &mut CounterBaseline,
+    ) -> CgroupDelta {
+        let (memory_current, memory_peak, oom_kills) = if cgroups.has(Controller::Memory) {
+            let current = Cgroups::read_u64(&dir.join(Cgroups::MEMORY_CURRENT)).unwrap_or(0);
+            let peak = Cgroups::read_u64(&dir.join(Cgroups::MEMORY_PEAK)).unwrap_or(0);
+            let events = fs::read_to_string(dir.join(Cgroups::MEMORY_EVENTS)).ok();
+            let oom = events
+                .as_deref()
+                .and_then(|text| Cgroups::parse_key(text, "oom_kill"));
+            (current, peak, oom)
+        } else {
+            (0, 0, None)
+        };
+        let cpu_stat = fs::read_to_string(dir.join(Cgroups::CPU_STAT)).ok();
+        let cpu_usage = cpu_stat
+            .as_deref()
+            .and_then(|text| Cgroups::parse_key(text, "usage_usec"));
+        let (cpu_throttled_periods, cpu_throttled_usec) = if cgroups.has(Controller::Cpu) {
+            (
+                cpu_stat
+                    .as_deref()
+                    .and_then(|text| Cgroups::parse_key(text, "nr_throttled")),
+                cpu_stat
+                    .as_deref()
+                    .and_then(|text| Cgroups::parse_key(text, "throttled_usec")),
+            )
+        } else {
+            (None, None)
+        };
+        let (mem_some, mem_full) = fs::read_to_string(dir.join(Cgroups::MEMORY_PRESSURE))
+            .ok()
+            .map_or((None, None), |text| Cgroups::parse_pressure(&text));
+        let (io_some, io_full) = fs::read_to_string(dir.join(Cgroups::IO_PRESSURE))
+            .ok()
+            .map_or((None, None), |text| Cgroups::parse_pressure(&text));
+        CgroupDelta {
+            memory_current,
+            memory_peak,
+            memory_max,
+            oom_kills: CounterBaseline::advance(&mut baseline.oom_kills, oom_kills),
+            cpu_usage_usec: CounterBaseline::advance(&mut baseline.cpu_usage_usec, cpu_usage),
+            cpu_throttled_periods: CounterBaseline::advance(
+                &mut baseline.cpu_throttled_periods,
+                cpu_throttled_periods,
+            ),
+            cpu_throttled_usec: CounterBaseline::advance(
+                &mut baseline.cpu_throttled_usec,
+                cpu_throttled_usec,
+            ),
+            memory_pressure_some_usec: CounterBaseline::advance(
+                &mut baseline.memory_pressure_some_usec,
+                mem_some,
+            ),
+            memory_pressure_full_usec: CounterBaseline::advance(
+                &mut baseline.memory_pressure_full_usec,
+                mem_full,
+            ),
+            io_pressure_some_usec: CounterBaseline::advance(
+                &mut baseline.io_pressure_some_usec,
+                io_some,
+            ),
+            io_pressure_full_usec: CounterBaseline::advance(
+                &mut baseline.io_pressure_full_usec,
+                io_full,
+            ),
         }
     }
 }
@@ -815,5 +1072,387 @@ mod tests {
                 Ok(_) => assert!(privileged, "{file}: taken over"),
             }
         }
+    }
+
+    struct FakeStats<'a> {
+        mem_current: u64,
+        mem_peak: Option<u64>,
+        mem_max: &'a str,
+        oom_kill: u64,
+        cpu_usage: u64,
+        nr_throttled: u64,
+        throttled_usec: u64,
+        mem_psi: Option<(u64, Option<u64>)>,
+        io_psi: Option<(u64, Option<u64>)>,
+    }
+
+    impl FakeStats<'_> {
+        fn write(&self, dir: &Path) {
+            use std::fmt::Write as _;
+
+            fs::write(
+                dir.join("memory.current"),
+                format!("{}\n", self.mem_current),
+            )
+            .unwrap();
+            if let Some(peak) = self.mem_peak {
+                fs::write(dir.join("memory.peak"), format!("{peak}\n")).unwrap();
+            }
+            fs::write(dir.join("memory.max"), format!("{}\n", self.mem_max)).unwrap();
+            fs::write(
+                dir.join("memory.events"),
+                format!(
+                    "low 0\nhigh 0\nmax 1\noom 1\noom_kill {}\noom_group_kill 0\n",
+                    self.oom_kill
+                ),
+            )
+            .unwrap();
+            fs::write(
+                dir.join("cpu.stat"),
+                format!(
+                    "usage_usec {}\nuser_usec {}\nsystem_usec 0\n\
+                     nr_periods 10\nnr_throttled {}\nthrottled_usec {}\n",
+                    self.cpu_usage, self.cpu_usage, self.nr_throttled, self.throttled_usec
+                ),
+            )
+            .unwrap();
+            let format_psi = |some: u64, full: Option<u64>| {
+                let mut text = format!("some avg10=0.00 avg60=0.00 avg300=0.00 total={some}\n");
+                if let Some(full) = full {
+                    let _ = writeln!(text, "full avg10=0.00 avg60=0.00 avg300=0.00 total={full}");
+                }
+                text
+            };
+            if let Some((some, full)) = self.mem_psi {
+                fs::write(dir.join("memory.pressure"), format_psi(some, full)).unwrap();
+            }
+            if let Some((some, full)) = self.io_psi {
+                fs::write(dir.join("io.pressure"), format_psi(some, full)).unwrap();
+            }
+        }
+    }
+
+    fn process_delta(processes: &[(Process, CgroupDelta)], process: Process) -> CgroupDelta {
+        processes
+            .iter()
+            .find_map(|&(p, delta)| (p == process).then_some(delta))
+            .unwrap()
+    }
+
+    fn write_delta_as_raw(dir: &Path, raw: CgroupDelta) {
+        let max = raw.memory_max.to_string();
+        FakeStats {
+            mem_current: raw.memory_current,
+            mem_peak: Some(raw.memory_peak),
+            mem_max: &max,
+            oom_kill: raw.oom_kills,
+            cpu_usage: raw.cpu_usage_usec,
+            nr_throttled: raw.cpu_throttled_periods,
+            throttled_usec: raw.cpu_throttled_usec,
+            mem_psi: Some((
+                raw.memory_pressure_some_usec,
+                Some(raw.memory_pressure_full_usec),
+            )),
+            io_psi: Some((raw.io_pressure_some_usec, Some(raw.io_pressure_full_usec))),
+        }
+        .write(dir);
+    }
+
+    #[test]
+    fn sampler_baselines_and_reads_all_cgroup_files() {
+        let config = config();
+        let (root, cgroups) = Cgroups::fake("cpu memory pids\n");
+        let limits = Limits::new(&config, None, 16 * GIB).unwrap();
+        cgroups.limit(&config.resources, &limits).unwrap();
+
+        let server_dir = root.path().join("server");
+        let indexer_dir = cgroups.leaf(Process::Indexer);
+        let base = |mem, peak, max, oom, cpu| CgroupDelta {
+            memory_current: mem,
+            memory_peak: peak,
+            memory_max: max,
+            oom_kills: oom,
+            cpu_usage_usec: cpu,
+            cpu_throttled_periods: oom * 2,
+            cpu_throttled_usec: cpu / 5,
+            memory_pressure_some_usec: 10_000,
+            memory_pressure_full_usec: 2_000,
+            io_pressure_some_usec: 30_000,
+            io_pressure_full_usec: 5_000,
+        };
+        write_delta_as_raw(&server_dir, base(200_000, 300_000, 4 * GIB, 5, 1_000_000));
+        write_delta_as_raw(&indexer_dir, base(100_000, 150_000, GIB, 2, 400_000));
+
+        let mut sampler = CgroupSampler::default();
+        let (server, processes) = sampler.sample(Some(&cgroups), &config.resources, &limits, None);
+        assert_eq!(
+            server,
+            CgroupDelta {
+                memory_current: 200_000,
+                memory_peak: 300_000,
+                memory_max: 4 * GIB,
+                ..CgroupDelta::default()
+            }
+        );
+        assert_eq!(
+            process_delta(&processes, Process::Indexer),
+            CgroupDelta {
+                memory_current: 100_000,
+                memory_peak: 150_000,
+                memory_max: GIB,
+                ..CgroupDelta::default()
+            }
+        );
+
+        let mut server_next = base(250_000, 350_000, 4 * GIB, 6, 1_750_000);
+        server_next.memory_pressure_some_usec += 5_000;
+        server_next.memory_pressure_full_usec += 1_500;
+        server_next.io_pressure_some_usec += 15_000;
+        server_next.io_pressure_full_usec += 4_000;
+        write_delta_as_raw(&server_dir, server_next);
+        let mut indexer_next = base(120_000, 180_000, GIB, 3, 650_000);
+        indexer_next.memory_pressure_some_usec += 2_000;
+        indexer_next.memory_pressure_full_usec += 500;
+        indexer_next.io_pressure_some_usec += 6_000;
+        indexer_next.io_pressure_full_usec += 2_000;
+        write_delta_as_raw(&indexer_dir, indexer_next);
+
+        let (server, processes) = sampler.sample(Some(&cgroups), &config.resources, &limits, None);
+        assert_eq!(
+            server,
+            CgroupDelta {
+                memory_current: 250_000,
+                memory_peak: 350_000,
+                memory_max: 4 * GIB,
+                oom_kills: 1,
+                cpu_usage_usec: 750_000,
+                cpu_throttled_periods: 2,
+                cpu_throttled_usec: 150_000,
+                memory_pressure_some_usec: 5_000,
+                memory_pressure_full_usec: 1_500,
+                io_pressure_some_usec: 15_000,
+                io_pressure_full_usec: 4_000,
+            }
+        );
+        assert_eq!(
+            process_delta(&processes, Process::Indexer),
+            CgroupDelta {
+                memory_current: 120_000,
+                memory_peak: 180_000,
+                memory_max: GIB,
+                oom_kills: 1,
+                cpu_usage_usec: 250_000,
+                cpu_throttled_periods: 2,
+                cpu_throttled_usec: 50_000,
+                memory_pressure_some_usec: 2_000,
+                memory_pressure_full_usec: 500,
+                io_pressure_some_usec: 6_000,
+                io_pressure_full_usec: 2_000,
+            }
+        );
+    }
+
+    #[test]
+    fn sampler_handles_counter_reset_late_files_and_transient_unreadable_files() {
+        let config = config();
+        let (_root, cgroups) = Cgroups::fake("cpu memory pids\n");
+        let limits = Limits::new(&config, None, 16 * GIB).unwrap();
+        let dir = cgroups.leaf(Process::Indexer);
+        fs::write(dir.join("cpu.stat"), "usage_usec 1000\n").unwrap();
+
+        let mut sampler = CgroupSampler::default();
+        let (_, processes) = sampler.sample(Some(&cgroups), &config.resources, &limits, None);
+        assert_eq!(
+            process_delta(&processes, Process::Indexer).cpu_usage_usec,
+            0
+        );
+
+        fs::write(dir.join("cpu.stat"), "usage_usec 40\n").unwrap();
+        fs::write(
+            dir.join("memory.pressure"),
+            "some avg10=0.00 avg60=0.00 avg300=0.00 total=500\n",
+        )
+        .unwrap();
+        let (_, processes) = sampler.sample(Some(&cgroups), &config.resources, &limits, None);
+        let indexer = process_delta(&processes, Process::Indexer);
+        assert_eq!(indexer.cpu_usage_usec, 0);
+        assert_eq!(indexer.memory_pressure_some_usec, 0);
+        assert_eq!(indexer.memory_pressure_full_usec, 0);
+
+        fs::remove_file(dir.join("cpu.stat")).unwrap();
+        let (_, processes) = sampler.sample(Some(&cgroups), &config.resources, &limits, None);
+        assert_eq!(
+            process_delta(&processes, Process::Indexer).cpu_usage_usec,
+            0
+        );
+
+        fs::write(dir.join("cpu.stat"), "usage_usec 90\n").unwrap();
+        fs::write(
+            dir.join("memory.pressure"),
+            "some avg10=0.00 avg60=0.00 avg300=0.00 total=625\n\
+             full avg10=0.00 avg60=0.00 avg300=0.00 total=80\n",
+        )
+        .unwrap();
+        let (_, processes) = sampler.sample(Some(&cgroups), &config.resources, &limits, None);
+        let indexer = process_delta(&processes, Process::Indexer);
+        assert_eq!(indexer.cpu_usage_usec, 50);
+        assert_eq!(indexer.memory_pressure_some_usec, 125);
+        assert_eq!(indexer.memory_pressure_full_usec, 0);
+
+        fs::write(
+            dir.join("memory.pressure"),
+            "some avg10=0.00 avg60=0.00 avg300=0.00 total=625\n\
+             full avg10=0.00 avg60=0.00 avg300=0.00 total=100\n",
+        )
+        .unwrap();
+        let (_, processes) = sampler.sample(Some(&cgroups), &config.resources, &limits, None);
+        assert_eq!(
+            process_delta(&processes, Process::Indexer).memory_pressure_full_usec,
+            20
+        );
+    }
+
+    #[test]
+    fn sampler_degrades_gracefully_without_files_controllers_or_cgroups() {
+        let config = config();
+        let limits = Limits::new(&config, None, 16 * GIB).unwrap();
+
+        let mut sampler = CgroupSampler::default();
+        let cap = 256 << 20;
+        let (server, processes) = sampler.sample(None, &config.resources, &limits, Some(cap));
+        assert_eq!(
+            server,
+            CgroupDelta {
+                memory_max: 4 * GIB,
+                ..CgroupDelta::default()
+            }
+        );
+        assert_eq!(
+            process_delta(&processes, Process::Indexer),
+            CgroupDelta {
+                memory_max: cap,
+                ..CgroupDelta::default()
+            }
+        );
+        assert_eq!(
+            process_delta(&processes, Process::Admin),
+            CgroupDelta {
+                memory_max: limits.of(Process::Admin).memory,
+                ..CgroupDelta::default()
+            }
+        );
+
+        let unset = ServerConfig::for_test("");
+        let unset_limits = Limits::new(&unset, None, 16 * GIB).unwrap();
+        let (server, _) = sampler.sample(None, &unset.resources, &unset_limits, None);
+        assert_eq!(server.memory_max, 0);
+
+        let root = delegated("pids\n");
+        fs::write(root.path().join("memory.max"), format!("{}\n", 2 * GIB)).unwrap();
+        let cgroups = Cgroups::take_over(root.path()).unwrap();
+        let dir = cgroups.leaf(Process::Indexer);
+        FakeStats {
+            mem_current: 999,
+            mem_peak: Some(999),
+            mem_max: "999",
+            oom_kill: 5,
+            cpu_usage: 100,
+            nr_throttled: 2,
+            throttled_usec: 50,
+            mem_psi: Some((10, Some(5))),
+            io_psi: Some((20, Some(8))),
+        }
+        .write(&dir);
+        let mut sampler = CgroupSampler::default();
+        let (server, processes) =
+            sampler.sample(Some(&cgroups), &unset.resources, &unset_limits, Some(cap));
+        assert_eq!(server.memory_max, 0);
+        assert_eq!(
+            process_delta(&processes, Process::Indexer),
+            CgroupDelta {
+                memory_max: cap,
+                ..CgroupDelta::default()
+            }
+        );
+        FakeStats {
+            mem_current: 1_500,
+            mem_peak: Some(1_500),
+            mem_max: "999",
+            oom_kill: 9,
+            cpu_usage: 350,
+            nr_throttled: 7,
+            throttled_usec: 90,
+            mem_psi: Some((30, Some(15))),
+            io_psi: Some((50, Some(18))),
+        }
+        .write(&dir);
+        let (_, processes) =
+            sampler.sample(Some(&cgroups), &unset.resources, &unset_limits, Some(cap));
+        assert_eq!(
+            process_delta(&processes, Process::Indexer),
+            CgroupDelta {
+                memory_max: cap,
+                cpu_usage_usec: 250,
+                memory_pressure_some_usec: 20,
+                memory_pressure_full_usec: 10,
+                io_pressure_some_usec: 30,
+                io_pressure_full_usec: 10,
+                ..CgroupDelta::default()
+            }
+        );
+
+        let (_root, mem_only) = Cgroups::fake("memory\n");
+        let dir = mem_only.leaf(Process::Admin);
+        fs::write(dir.join("memory.current"), "4096\n").unwrap();
+        fs::write(dir.join("memory.max"), "max\n").unwrap();
+        let mut sampler = CgroupSampler::default();
+        let (_, processes) = sampler.sample(Some(&mem_only), &config.resources, &limits, None);
+        assert_eq!(
+            process_delta(&processes, Process::Admin),
+            CgroupDelta {
+                memory_current: 4096,
+                memory_peak: 0,
+                memory_max: 0,
+                ..CgroupDelta::default()
+            }
+        );
+    }
+
+    #[test]
+    fn memory_max_follows_kernel_files_runtime_updates_and_fallbacks() {
+        let config = config();
+        let root = delegated("memory\n");
+        fs::write(root.path().join("memory.max"), format!("{}\n", 2 * GIB)).unwrap();
+        let cgroups = Cgroups::take_over(root.path()).unwrap();
+        let limits = Limits::new(&config, cgroups.supervised_memory, 16 * GIB).unwrap();
+        cgroups.limit(&config.resources, &limits).unwrap();
+
+        let mut sampler = CgroupSampler::default();
+        let (server, processes) = sampler.sample(Some(&cgroups), &config.resources, &limits, None);
+        assert_eq!(server.memory_max, 2 * GIB);
+        assert_eq!(process_delta(&processes, Process::Indexer).memory_max, GIB);
+
+        fs::write(root.path().join("memory.max"), format!("{}\n", 3 * GIB)).unwrap();
+        let (server, _) = sampler.sample(Some(&cgroups), &config.resources, &limits, None);
+        assert_eq!(server.memory_max, 3 * GIB);
+
+        fs::write(root.path().join("memory.max"), "max\n").unwrap();
+        let (server, _) = sampler.sample(Some(&cgroups), &config.resources, &limits, None);
+        assert_eq!(server.memory_max, 4 * GIB);
+
+        fs::write(root.path().join("server/memory.max"), "max\n").unwrap();
+        let (server, _) = sampler.sample(Some(&cgroups), &config.resources, &limits, None);
+        assert_eq!(server.memory_max, 0);
+
+        fs::write(cgroups.leaf(Process::Indexer).join("memory.max"), "0\n").unwrap();
+        let (_, processes) = sampler.sample(Some(&cgroups), &config.resources, &limits, None);
+        assert_eq!(process_delta(&processes, Process::Indexer).memory_max, 0);
+
+        fs::remove_file(root.path().join("server/memory.max")).unwrap();
+        fs::remove_file(root.path().join("memory.max")).unwrap();
+        fs::remove_file(cgroups.leaf(Process::Indexer).join("memory.max")).unwrap();
+        let (server, processes) = sampler.sample(Some(&cgroups), &config.resources, &limits, None);
+        assert_eq!(server.memory_max, 2 * GIB);
+        assert_eq!(process_delta(&processes, Process::Indexer).memory_max, GIB);
     }
 }

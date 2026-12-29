@@ -42,7 +42,7 @@ use taipe_wire::{Backoff, Random};
 use tracing::{debug, error, info, warn};
 use zeroize::Zeroizing;
 
-use crate::cgroup::{CgroupError, Cgroups, Controller};
+use crate::cgroup::{CgroupError, CgroupSampler, Cgroups, Controller};
 use crate::chaos::{Chaos, ChaosMode, Fault, Injection};
 use crate::child::{BUILD_VAR, INCARNATION_VAR, RESTORE_VAR, SERVER_KEY_VAR, STARTER_VAR, fds};
 use crate::control::Control;
@@ -351,6 +351,8 @@ struct Starter {
     readiness: Readiness,
     pages: Pages,
     cgroups: Option<Cgroups>,
+    cgroup_sampler: CgroupSampler,
+    next_cgroup_sample: Instant,
     pressure: Option<Pressure>,
     limits: Limits,
     /// The starter's own hard `RLIMIT_DATA`, which caps its processes' where
@@ -453,6 +455,23 @@ impl Starter {
             temp,
             mode,
         };
+        Ok(Self::assemble(
+            shared, signals, cgroups, pressure, limits, data_cap, chaos, random, clock,
+        )?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn assemble(
+        shared: Shared,
+        signals: SignalFd,
+        cgroups: Option<Cgroups>,
+        pressure: Option<Pressure>,
+        limits: Limits,
+        data_cap: Option<u64>,
+        chaos: Option<Chaos>,
+        random: Box<dyn Random>,
+        clock: Box<dyn Clock>,
+    ) -> io::Result<Self> {
         let pages = Pages::create(shared.processes())?;
         let watch = HeartbeatPages::new(shared.processes(), clock.now())?;
         let readiness = Readiness::of_environment(
@@ -465,7 +484,8 @@ impl Starter {
             let runs = shared.processes().any(|process| Kind::of(process) == kind);
             Group::new(kind, runs.then(|| clock.now()), clock.now())
         });
-        Ok(Self {
+        let next_cgroup_sample = clock.now() + CgroupSampler::INTERVAL;
+        let mut starter = Self {
             shared,
             signals,
             groups,
@@ -475,6 +495,8 @@ impl Starter {
             readiness,
             pages,
             cgroups,
+            cgroup_sampler: CgroupSampler::default(),
+            next_cgroup_sample,
             pressure,
             limits,
             data_cap,
@@ -484,7 +506,9 @@ impl Starter {
             pressed_at: None,
             random,
             clock,
-        })
+        };
+        starter.sample_cgroups();
+        Ok(starter)
     }
 
     /// Opens the server's executable, naming it when its user cannot read it.
@@ -845,6 +869,9 @@ impl Starter {
 
     fn supervise(&mut self) -> ExitCode {
         self.record_serving();
+        self.restart_due();
+        self.sample_cgroups();
+        self.next_cgroup_sample = self.clock.now() + CgroupSampler::INTERVAL;
         loop {
             self.restart_due();
             if self.stopping && self.groups.iter().all(Group::is_down) {
@@ -856,6 +883,34 @@ impl Starter {
                 self.kill_all();
                 return ExitCode::FAILURE;
             }
+        }
+    }
+
+    fn sample_cgroups(&mut self) {
+        let (server, processes) = self.cgroup_sampler.sample(
+            self.cgroups.as_ref(),
+            &self.shared.config.resources,
+            &self.limits,
+            self.data_cap,
+        );
+        self.pages
+            .cgroup(taipe_metrics::table::Cgroup::Server, server);
+        for (process, sample) in processes {
+            self.pages.cgroup(
+                taipe_metrics::table::Cgroup::Process(process.into()),
+                sample,
+            );
+        }
+    }
+
+    fn cgroup_sample_deadline(&self) -> Option<Instant> {
+        (!self.stopping).then_some(self.next_cgroup_sample)
+    }
+
+    fn sample_cgroups_if_due(&mut self, now: Instant) {
+        if !self.stopping && now >= self.next_cgroup_sample {
+            self.sample_cgroups();
+            self.next_cgroup_sample = now + CgroupSampler::INTERVAL;
         }
     }
 
@@ -873,6 +928,7 @@ impl Starter {
             .chain(self.chaos.as_ref().and_then(Chaos::deadline))
             .chain(self.lasting.iter().map(|lasting| lasting.until))
             .chain(self.readiness.deadline())
+            .chain(self.cgroup_sample_deadline())
             .min();
         let timeout = deadline
             .and_then(|deadline| Timespec::try_from(deadline.saturating_duration_since(now)).ok());
@@ -923,6 +979,7 @@ impl Starter {
         let now = self.clock.now();
         self.end_faults(|lasting| lasting.until <= now);
         self.inject_due(self.clock.now());
+        self.sample_cgroups_if_due(self.clock.now());
         self.look(self.clock.now());
         Ok(())
     }
@@ -2514,5 +2571,182 @@ mod tests {
             KeyFile::Credential(dir.path().join("short")).open(),
             Err(StartError::Key(_))
         ));
+    }
+
+    struct FakeClock(std::sync::Arc<std::sync::Mutex<Instant>>);
+
+    impl Clock for FakeClock {
+        fn now(&self) -> Instant {
+            *self.0.lock().unwrap()
+        }
+
+        fn wall(&self) -> jiff::Timestamp {
+            jiff::Timestamp::UNIX_EPOCH
+        }
+    }
+
+    fn write_fake_leaf_stats(
+        dir: &Path,
+        mem: u64,
+        oom: u64,
+        cpu: u64,
+        mem_psi: (u64, u64),
+        io_psi: (u64, u64),
+    ) {
+        fs::write(dir.join("memory.current"), format!("{mem}\n")).unwrap();
+        fs::write(dir.join("memory.events"), format!("oom_kill {oom}\n")).unwrap();
+        fs::write(dir.join("cpu.stat"), format!("usage_usec {cpu}\n")).unwrap();
+        fs::write(
+            dir.join("memory.pressure"),
+            format!(
+                "some avg10=0.00 avg60=0.00 avg300=0.00 total={}\n\
+                 full avg10=0.00 avg60=0.00 avg300=0.00 total={}\n",
+                mem_psi.0, mem_psi.1
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("io.pressure"),
+            format!(
+                "some avg10=0.00 avg60=0.00 avg300=0.00 total={}\n\
+                 full avg10=0.00 avg60=0.00 avg300=0.00 total={}\n",
+                io_psi.0, io_psi.1
+            ),
+        )
+        .unwrap();
+    }
+
+    fn fake_starter(
+        dir: &Path,
+        cgroups: Cgroups,
+        config: ServerConfig,
+        limits: Limits,
+        now: std::sync::Arc<std::sync::Mutex<Instant>>,
+    ) -> Starter {
+        let incarnation = IncarnationId([1; 32]);
+        let temp = TempDirs::create(dir.join("tmp"), incarnation).unwrap();
+        let shared = Shared {
+            config,
+            config_fd: sealed_copy("taipe-config", b"").unwrap(),
+            rules: None,
+            key: Vec::new(),
+            public_key: [0; 32],
+            public_keys: sealed_copy("taipe-public-keys", &[0; 32]).unwrap(),
+            ingest: None,
+            query: None,
+            admin: None,
+            backup: None,
+            metrics: None,
+            sha256: [0; 32],
+            incarnation,
+            temp,
+            mode: Mode::Serving,
+        };
+        let signals = SignalFd::new(&[Signal::USR1.as_raw()]).unwrap();
+        let mut starter = Starter::assemble(
+            shared,
+            signals,
+            Some(cgroups),
+            None,
+            limits,
+            None,
+            None,
+            Box::new(taipe_wire::OsRandom),
+            Box::new(FakeClock(now)),
+        )
+        .unwrap();
+        for group in &mut starter.groups {
+            group.restart_at = None;
+        }
+        starter
+    }
+
+    #[test]
+    fn starter_wait_samples_cgroups_on_periodic_tick_until_stopping() {
+        use std::sync::{Arc, Mutex};
+        use taipe_metrics::MetricsRead as _;
+        use taipe_metrics::table::{
+            CGROUP_CPU_USAGE, CGROUP_IO_PRESSURE, CGROUP_MEMORY_CURRENT, CGROUP_MEMORY_MAX,
+            CGROUP_MEMORY_PRESSURE, CGROUP_OOM_KILLS, Cgroup, PressureKind,
+        };
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = ServerConfig::for_test(&format!("[resources]\nmemory = {}\n", 4u64 << 30));
+        let limits = Limits::new(&config, None, 16u64 << 30).unwrap();
+        let (cg_root, cgroups) = Cgroups::fake("cpu memory pids\n");
+        cgroups.limit(&config.resources, &limits).unwrap();
+        let indexer_dir = cgroups.leaf(Process::Indexer);
+        write_fake_leaf_stats(&indexer_dir, 10_000, 2, 5_000, (100, 20), (300, 40));
+
+        let now = Arc::new(Mutex::new(SystemClock.now()));
+        let mut starter = fake_starter(dir.path(), cgroups, config, limits, Arc::clone(&now));
+        let indexer = Cgroup::Process(taipe_metrics::table::Process::Indexer);
+        let page = || starter.pages.starter();
+        assert_eq!(page().gauge(CGROUP_MEMORY_CURRENT.at(indexer)), 10_000);
+        assert_eq!(
+            page().gauge(CGROUP_MEMORY_MAX.at(Cgroup::Server)),
+            4u64 << 30
+        );
+        assert_eq!(page().counter(CGROUP_CPU_USAGE.at(indexer)), 0);
+        assert_eq!(page().counter(CGROUP_OOM_KILLS.at(indexer)), 0);
+
+        write_fake_leaf_stats(&indexer_dir, 25_000, 3, 8_500, (250, 45), (390, 55));
+        *now.lock().unwrap() += Duration::from_secs(4);
+        starter.sample_cgroups_if_due(starter.clock.now());
+        assert_eq!(
+            starter
+                .pages
+                .starter()
+                .gauge(CGROUP_MEMORY_CURRENT.at(indexer)),
+            10_000
+        );
+        assert_eq!(
+            starter
+                .pages
+                .starter()
+                .counter(CGROUP_CPU_USAGE.at(indexer)),
+            0
+        );
+
+        *now.lock().unwrap() += Duration::from_secs(1);
+        starter.wait().unwrap();
+        let page = starter.pages.starter();
+        assert_eq!(page.gauge(CGROUP_MEMORY_CURRENT.at(indexer)), 25_000);
+        assert_eq!(page.counter(CGROUP_OOM_KILLS.at(indexer)), 1);
+        assert_eq!(page.counter(CGROUP_CPU_USAGE.at(indexer)), 3_500);
+        assert_eq!(
+            page.counter(CGROUP_MEMORY_PRESSURE.at((indexer, PressureKind::Some))),
+            150
+        );
+        assert_eq!(
+            page.counter(CGROUP_MEMORY_PRESSURE.at((indexer, PressureKind::Full))),
+            25
+        );
+        assert_eq!(
+            page.counter(CGROUP_IO_PRESSURE.at((indexer, PressureKind::Some))),
+            90
+        );
+        assert_eq!(
+            page.counter(CGROUP_IO_PRESSURE.at((indexer, PressureKind::Full))),
+            15
+        );
+        assert_eq!(
+            starter.cgroup_sample_deadline(),
+            Some(*now.lock().unwrap() + CgroupSampler::INTERVAL)
+        );
+
+        starter.stopping = true;
+        assert_eq!(starter.cgroup_sample_deadline(), None);
+        fs::write(indexer_dir.join("memory.current"), "99999\n").unwrap();
+        *now.lock().unwrap() += CgroupSampler::INTERVAL;
+        starter.sample_cgroups_if_due(starter.clock.now());
+        assert_eq!(
+            starter
+                .pages
+                .starter()
+                .gauge(CGROUP_MEMORY_CURRENT.at(indexer)),
+            25_000
+        );
+        drop(cg_root);
     }
 }
