@@ -32,7 +32,11 @@ use taipe_core::search::{
 };
 use taipe_ipc::{Cancels, Client, Error, IncarnationId, Unanswered};
 use taipe_metrics::table::{self, QueryMethod};
-use taipe_metrics::{MemoryMetrics, MetricsRead as _};
+use taipe_metrics::topic::{self, QueryTopicMethod};
+use taipe_metrics::{
+    MemoryMetrics, MetricsRead as _, NoopTopicMetrics, TopicEntry, TopicManifest, TopicMetricsPage,
+    TopicMetricsRead as _, TopicSlot,
+};
 use taipe_proto::query::v1::{self, QueryClientMessage, query_client_message, query_request};
 use taipe_roles::Unchecked;
 use taipe_roles::query::{
@@ -351,6 +355,7 @@ fn a_session_prefix_names_one_session_or_is_refused_with_its_input() {
         &PlainSeal,
         std::sync::Arc::new(taipe_core::clock::SystemClock),
         std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+        Arc::new(NoopTopicMetrics),
     );
     let filtered = |sessions: Vec<HandlePrefix>, exclude_sessions: Vec<HandlePrefix>| Searching {
         topic: TOPIC,
@@ -468,6 +473,7 @@ fn search_finds_what_the_index_holds() {
         &PlainSeal,
         std::sync::Arc::new(taipe_core::clock::SystemClock),
         std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+        Arc::new(NoopTopicMetrics),
     );
     let page = worker
         .search(search(&["alpha5"]), &Interrupt::NEVER)
@@ -484,6 +490,7 @@ fn a_search_or_show_of_a_topic_without_a_log_is_unavailable() {
         &PlainSeal,
         std::sync::Arc::new(taipe_core::clock::SystemClock),
         std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+        Arc::new(NoopTopicMetrics),
     );
     let mut unknown = search(&["alpha5"]);
     unknown.topic = OTHER;
@@ -511,6 +518,7 @@ fn a_topic_not_indexed_yet_refuses_search_and_show() {
         &PlainSeal,
         std::sync::Arc::new(taipe_core::clock::SystemClock),
         std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+        Arc::new(NoopTopicMetrics),
     );
     assert_eq!(
         worker.search(search(&["alpha5"]), &Interrupt::NEVER),
@@ -524,6 +532,7 @@ fn a_topic_not_indexed_yet_refuses_search_and_show() {
             &PlainSeal,
             std::sync::Arc::new(taipe_core::clock::SystemClock),
             std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+            Arc::new(NoopTopicMetrics),
         ),
         "alpha5",
     );
@@ -588,6 +597,7 @@ fn a_search_its_worker_cannot_run_as_asked_is_invalid_with_its_reason() {
         &PlainSeal,
         std::sync::Arc::new(taipe_core::clock::SystemClock),
         std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+        Arc::new(NoopTopicMetrics),
     )
     .serving(&KEYS)
     .search(unset, &Interrupt::NEVER) else {
@@ -620,6 +630,7 @@ fn a_search_whose_voucher_holds_runs_to_its_end() {
             &PlainSeal,
             std::sync::Arc::new(taipe_core::clock::SystemClock),
             std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+            Arc::new(NoopTopicMetrics),
         )
         .serving(&KEYS),
         expiring(&["alpha5"], Duration::from_secs(1)),
@@ -732,7 +743,8 @@ fn a_search_stops_once_its_voucher_expires() {
                 &mut stalling,
                 &PlainSeal,
                 std::sync::Arc::new(taipe_core::clock::SystemClock),
-                std::sync::Arc::new(taipe_metrics::MemoryMetrics::new())
+                std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+                Arc::new(NoopTopicMetrics)
             )
             .serving(&KEYS),
             expiring(&["alpha5"], Duration::from_millis(500)),
@@ -765,6 +777,7 @@ fn a_forwarded_request_that_fails_a_check_is_rejected_or_expired_and_reported_by
         &PlainSeal,
         std::sync::Arc::new(taipe_core::clock::SystemClock),
         std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+        Arc::new(NoopTopicMetrics),
     );
     let mut forged = Search::from(search(&["alpha5"]));
     forged.forwarded.voucher.authorized.topic = OTHER;
@@ -819,6 +832,7 @@ fn a_request_vouched_for_on_another_topic_than_it_names_is_rejected_and_reported
         &PlainSeal,
         std::sync::Arc::new(taipe_core::clock::SystemClock),
         std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+        Arc::new(NoopTopicMetrics),
     );
     let entry = hit(&mut worker, "alpha5");
     let args = SearchArgs {
@@ -864,6 +878,7 @@ fn show_refuses_a_value_that_is_no_entry_reference_as_invalid() {
         &PlainSeal,
         std::sync::Arc::new(taipe_core::clock::SystemClock),
         std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+        Arc::new(NoopTopicMetrics),
     );
     for value in ["", "0d54d8fc", "zyx.1", &"z".repeat(65)] {
         assert!(
@@ -886,6 +901,7 @@ fn a_show_whose_topic_field_is_neither_empty_nor_16_bytes_is_answered_invalid_un
         &PlainSeal,
         std::sync::Arc::new(taipe_core::clock::SystemClock),
         std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+        Arc::new(NoopTopicMetrics),
     );
     let body = query_request::Body::Show(v1::ShowRequest {
         entry: "zyxwvuts".to_owned(),
@@ -924,6 +940,7 @@ fn show_resolves_a_printed_reference_or_any_start_of_the_chain_and_marks_the_ent
         &PlainSeal,
         std::sync::Arc::new(taipe_core::clock::SystemClock),
         std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+        Arc::new(NoopTopicMetrics),
     );
     let printed = hit(&mut worker, "alpha5");
     assert_eq!(printed, full[..8]);
@@ -972,6 +989,7 @@ fn an_ambiguous_reference_is_refused_with_the_entries_it_could_name() {
         &PlainSeal,
         std::sync::Arc::new(taipe_core::clock::SystemClock),
         std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+        Arc::new(NoopTopicMetrics),
     )
     .show(show(&prefix, 0, 0));
     assert_eq!(
@@ -997,6 +1015,7 @@ fn a_reference_the_index_has_not_reached_is_not_indexed_and_one_nothing_starts_w
         &PlainSeal,
         std::sync::Arc::new(taipe_core::clock::SystemClock),
         std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+        Arc::new(NoopTopicMetrics),
     );
     assert_eq!(worker.show(show(&past, 0, 0)), Err(Failure::NotIndexed));
     assert_eq!(
@@ -1029,7 +1048,8 @@ fn past_the_entries_show_reads_beyond_the_position_a_reference_is_not_indexed() 
                 &mut readers,
                 &PlainSeal,
                 std::sync::Arc::new(taipe_core::clock::SystemClock),
-                std::sync::Arc::new(taipe_metrics::MemoryMetrics::new())
+                std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+                Arc::new(NoopTopicMetrics)
             )
             .show(show(&unknown, 0, 0)),
             Err(refused)
@@ -1121,7 +1141,8 @@ fn show_reads_one_entry_more_than_the_bound_past_the_position() {
             &mut recording,
             &PlainSeal,
             std::sync::Arc::new(taipe_core::clock::SystemClock),
-            std::sync::Arc::new(taipe_metrics::MemoryMetrics::new())
+            std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+            Arc::new(NoopTopicMetrics)
         )
         .show(show(&unknown, 0, 0)),
         Err(Failure::NotIndexed)
@@ -1200,7 +1221,8 @@ fn a_show_of_a_topic_without_an_index_reads_no_log() {
             &mut unreadable,
             &PlainSeal,
             std::sync::Arc::new(taipe_core::clock::SystemClock),
-            std::sync::Arc::new(taipe_metrics::MemoryMetrics::new())
+            std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+            Arc::new(NoopTopicMetrics)
         )
         .show(show(&entry, 0, 0)),
         Err(Failure::NotIndexed)
@@ -1215,6 +1237,7 @@ fn an_invalid_query_is_refused_with_its_reason() {
         &PlainSeal,
         std::sync::Arc::new(taipe_core::clock::SystemClock),
         std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+        Arc::new(NoopTopicMetrics),
     )
     .search(search(&[""]), &Interrupt::NEVER);
     assert!(
@@ -1231,6 +1254,7 @@ fn show_gives_the_entry_with_context_from_its_own_stream() {
         &PlainSeal,
         std::sync::Arc::new(taipe_core::clock::SystemClock),
         std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+        Arc::new(NoopTopicMetrics),
     );
 
     let a5 = hit(&mut worker, "alpha5");
@@ -1258,6 +1282,7 @@ fn show_refuses_a_reference_the_log_does_not_hold() {
         &PlainSeal,
         std::sync::Arc::new(taipe_core::clock::SystemClock),
         std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+        Arc::new(NoopTopicMetrics),
     );
     let a5 = hit(&mut worker, "alpha5");
 
@@ -1289,7 +1314,8 @@ fn show_context_skips_the_streams_in_between() {
                 &mut readers,
                 &PlainSeal,
                 std::sync::Arc::new(taipe_core::clock::SystemClock),
-                std::sync::Arc::new(taipe_metrics::MemoryMetrics::new())
+                std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+                Arc::new(NoopTopicMetrics)
             )
             .show(show(alpha2, 1, 1))
             .unwrap()
@@ -1322,7 +1348,8 @@ fn show_context_stays_within_its_generation() {
                 &mut readers,
                 &PlainSeal,
                 std::sync::Arc::new(taipe_core::clock::SystemClock),
-                std::sync::Arc::new(taipe_metrics::MemoryMetrics::new())
+                std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+                Arc::new(NoopTopicMetrics)
             )
             .show(show(alpha2, 5, 5))
             .unwrap()
@@ -1358,6 +1385,7 @@ fn show_marks_a_stub_s_doc_truncated_and_gives_only_what_it_keeps() {
         &PlainSeal,
         std::sync::Arc::new(taipe_core::clock::SystemClock),
         std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+        Arc::new(NoopTopicMetrics),
     )
     .show(show(entry, 0, 0))
     .unwrap();
@@ -1402,6 +1430,7 @@ fn show_marks_a_doc_truncated_by_the_doc_not_by_its_entry() {
         &PlainSeal,
         std::sync::Arc::new(taipe_core::clock::SystemClock),
         std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+        Arc::new(NoopTopicMetrics),
     );
     let shown = worker.show(show(whole, 0, 0)).unwrap();
     assert!(shown.entries[0].docs[0].truncated);
@@ -1430,6 +1459,7 @@ fn an_index_of_another_topic_refuses_search_and_show() {
         &PlainSeal,
         std::sync::Arc::new(taipe_core::clock::SystemClock),
         std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+        Arc::new(NoopTopicMetrics),
     );
     let log = Log::start();
     let searched = worker.search(search(&["alpha5"]), &Interrupt::NEVER);
@@ -1533,7 +1563,8 @@ fn show_refuses_an_entry_the_log_replaced_while_it_read() {
             &mut rolled_back,
             &PlainSeal,
             std::sync::Arc::new(taipe_core::clock::SystemClock),
-            std::sync::Arc::new(taipe_metrics::MemoryMetrics::new())
+            std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+            Arc::new(NoopTopicMetrics)
         )
         .show(show(x1, 1, 1)),
         Err(Failure::Stale(Some(Input::Entry)))
@@ -1645,7 +1676,8 @@ fn show_refuses_an_entry_the_log_and_the_index_rolled_back_after_it_resolved() {
             &mut reindexed,
             &PlainSeal,
             std::sync::Arc::new(taipe_core::clock::SystemClock),
-            std::sync::Arc::new(taipe_metrics::MemoryMetrics::new())
+            std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+            Arc::new(NoopTopicMetrics)
         )
         .show(show(x1, 1, 1)),
         Err(Failure::Stale(Some(Input::Entry)))
@@ -1740,7 +1772,8 @@ fn show_refuses_an_entry_the_index_dropped_while_it_read() {
             &mut rewinding,
             &PlainSeal,
             std::sync::Arc::new(taipe_core::clock::SystemClock),
-            std::sync::Arc::new(taipe_metrics::MemoryMetrics::new())
+            std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+            Arc::new(NoopTopicMetrics)
         )
         .show(show(alpha5, 1, 1)),
         Err(Failure::Stale(Some(Input::Entry)))
@@ -1758,7 +1791,8 @@ fn an_index_without_a_header_is_not_searched_yet() {
             &mut readers,
             &PlainSeal,
             std::sync::Arc::new(taipe_core::clock::SystemClock),
-            std::sync::Arc::new(taipe_metrics::MemoryMetrics::new())
+            std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+            Arc::new(NoopTopicMetrics)
         )
         .search(search(&["alpha5"]), &Interrupt::NEVER),
         Err(Failure::NotIndexed)
@@ -1773,6 +1807,7 @@ fn show_refuses_more_context_than_the_cap() {
         &PlainSeal,
         std::sync::Arc::new(taipe_core::clock::SystemClock),
         std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+        Arc::new(NoopTopicMetrics),
     );
     let a5 = hit(&mut worker, "alpha5");
     assert!(matches!(
@@ -1795,6 +1830,7 @@ async fn search_and_show_answer_over_the_channel() {
             &PlainSeal,
             std::sync::Arc::new(taipe_core::clock::SystemClock),
             std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+            Arc::new(NoopTopicMetrics),
         )
         .serve(
             &mut theirs,
@@ -1843,7 +1879,8 @@ fn an_interrupted_search_is_refused_as_interrupted() {
             &mut readers,
             &PlainSeal,
             std::sync::Arc::new(taipe_core::clock::SystemClock),
-            std::sync::Arc::new(taipe_metrics::MemoryMetrics::new())
+            std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+            Arc::new(NoopTopicMetrics)
         )
         .search(search(&["alpha5"]), &Interrupt::NEVER.or_when(|| true)),
         Err(Failure::Deadline)
@@ -1863,6 +1900,7 @@ async fn a_search_past_its_deadline_is_unanswered_and_the_next_answered() {
                 &PlainSeal,
                 std::sync::Arc::new(taipe_core::clock::SystemClock),
                 std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+                Arc::new(NoopTopicMetrics),
             )
             .serve(
                 &mut theirs,
@@ -1923,6 +1961,7 @@ fn entries_without_docs_are_passed_over_and_not_counted() {
         &PlainSeal,
         std::sync::Arc::new(taipe_core::clock::SystemClock),
         std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+        Arc::new(NoopTopicMetrics),
     );
     let a1 = hit(&mut worker, "alpha1");
     let shown = worker.show(show(a1, 1, 1)).unwrap();
@@ -1944,6 +1983,7 @@ fn context_stops_where_the_index_has_not_reached() {
         &PlainSeal,
         std::sync::Arc::new(taipe_core::clock::SystemClock),
         std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+        Arc::new(NoopTopicMetrics),
     );
     let a1 = hit(&mut worker, "alpha1");
     let shown = worker.show(show(a1, 3, 3)).unwrap();
@@ -1965,6 +2005,7 @@ fn paging_through_a_long_entry_reads_it_whole() {
         &PlainSeal,
         std::sync::Arc::new(taipe_core::clock::SystemClock),
         std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+        Arc::new(NoopTopicMetrics),
     );
 
     let mut read = String::new();
@@ -2008,6 +2049,7 @@ fn context_entries_are_cut_to_their_share() {
         &PlainSeal,
         std::sync::Arc::new(taipe_core::clock::SystemClock),
         std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+        Arc::new(NoopTopicMetrics),
     );
     let alpha = hit(&mut worker, "alpha");
     let shown = worker.show(show(alpha, 1, 1)).unwrap();
@@ -2037,6 +2079,7 @@ fn show_refuses_a_place_outside_the_entrys_text() {
         &PlainSeal,
         std::sync::Arc::new(taipe_core::clock::SystemClock),
         std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+        Arc::new(NoopTopicMetrics),
     );
     let named = hit(&mut worker, "héllo");
     for (doc, offset) in [(1, 0), (0, 2), (0, 6), (0, 7)] {
@@ -2105,6 +2148,7 @@ fn an_answer_counts_its_texts_and_names_against_its_sizes_and_nothing_else() {
         &PlainSeal,
         std::sync::Arc::new(taipe_core::clock::SystemClock),
         std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+        Arc::new(NoopTopicMetrics),
     );
     let counted_for_entry_and_doc = 128 + 128;
     let mut budget = SHOW_BYTES - 64 - ENTRY_BYTES;
@@ -2188,6 +2232,7 @@ fn the_largest_show_fits_one_message() {
         &PlainSeal,
         std::sync::Arc::new(taipe_core::clock::SystemClock),
         std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+        Arc::new(NoopTopicMetrics),
     )
     .show(show(named, MAX_CONTEXT, MAX_CONTEXT))
     .unwrap();
@@ -2202,6 +2247,7 @@ fn a_cursor_of_another_order_is_refused() {
         &PlainSeal,
         std::sync::Arc::new(taipe_core::clock::SystemClock),
         std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+        Arc::new(NoopTopicMetrics),
     );
     let newest = Query {
         order: taipe_core::search::Order::Newest,
@@ -2264,6 +2310,7 @@ fn a_search_its_acl_server_denied_is_answered_denied_under_its_connections_respo
         &PlainSeal,
         std::sync::Arc::new(taipe_core::clock::SystemClock),
         metrics.clone(),
+        Arc::new(NoopTopicMetrics),
     );
     let deny = denied_search(&["alpha5"]);
     let hash = deny.denied.voucher.hash;
@@ -2289,6 +2336,7 @@ fn a_denial_whose_request_or_voucher_was_altered_gets_no_answer() {
         &PlainSeal,
         std::sync::Arc::new(taipe_core::clock::SystemClock),
         std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+        Arc::new(NoopTopicMetrics),
     );
     let mut altered_bytes = denied_search(&["alpha5"]);
     let mut bytes = altered_bytes.denied.bytes.to_vec();
@@ -2318,6 +2366,7 @@ fn a_denial_for_another_topic_than_its_request_names_gets_no_answer_and_is_repor
         &PlainSeal,
         std::sync::Arc::new(taipe_core::clock::SystemClock),
         std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+        Arc::new(NoopTopicMetrics),
     );
     let entry = hit(&mut worker, "alpha5");
     let show = Show::from(show(entry, 0, 0)).forwarded;
@@ -2359,6 +2408,7 @@ fn a_request_whose_topic_field_is_not_16_bytes_is_answered_under_a_denial_naming
         &PlainSeal,
         std::sync::Arc::new(taipe_core::clock::SystemClock),
         std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+        Arc::new(NoopTopicMetrics),
     );
     for (len, method) in [
         (0, Method::Search),
@@ -2492,6 +2542,7 @@ fn an_answer_past_what_a_message_holds_is_unavailable_and_reported_as_an_error()
         &PlainSeal,
         std::sync::Arc::new(taipe_core::clock::SystemClock),
         std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+        Arc::new(NoopTopicMetrics),
     );
     let log = Log::start();
     let searched = worker
@@ -2588,6 +2639,7 @@ fn the_worker_seals_each_cursor_under_a_fresh_nonce_and_opens_its_own() {
         &seal,
         std::sync::Arc::new(taipe_core::clock::SystemClock),
         std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+        Arc::new(NoopTopicMetrics),
     );
     let first = worker.search(alphas(None), &Interrupt::NEVER).unwrap();
     let again = worker.search(alphas(None), &Interrupt::NEVER).unwrap();
@@ -2611,6 +2663,7 @@ fn an_edited_cursor_and_one_from_before_a_restart_are_stale() {
         &before,
         std::sync::Arc::new(taipe_core::clock::SystemClock),
         std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+        Arc::new(NoopTopicMetrics),
     )
     .search(alphas(None), &Interrupt::NEVER)
     .unwrap()
@@ -2622,6 +2675,7 @@ fn an_edited_cursor_and_one_from_before_a_restart_are_stale() {
         &seal,
         std::sync::Arc::new(taipe_core::clock::SystemClock),
         std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+        Arc::new(NoopTopicMetrics),
     );
     let next = worker
         .search(alphas(None), &Interrupt::NEVER)
@@ -2654,6 +2708,7 @@ fn a_cursor_sealed_for_one_topics_search_is_stale_on_another_by_its_associated_d
         &seal,
         std::sync::Arc::new(taipe_core::clock::SystemClock),
         std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+        Arc::new(NoopTopicMetrics),
     );
     let on_other = |after| Searching {
         topic: OTHER,
@@ -2693,6 +2748,7 @@ fn a_search_whose_cursor_cannot_be_sealed_is_unavailable() {
         &seal,
         std::sync::Arc::new(taipe_core::clock::SystemClock),
         std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+        Arc::new(NoopTopicMetrics),
     );
     assert_eq!(
         worker.search(alphas(None), &Interrupt::NEVER),
@@ -2717,6 +2773,7 @@ fn a_search_with_a_cursor_and_a_time_range_is_invalid() {
         &seal,
         std::sync::Arc::new(taipe_core::clock::SystemClock),
         std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+        Arc::new(NoopTopicMetrics),
     );
     let next = worker.search(alphas(None), &Interrupt::NEVER).unwrap().next;
     let mut both = alphas(next);
@@ -2766,6 +2823,7 @@ fn an_ambiguous_session_on_a_later_page_flags_the_cursors_session_under_the_work
         &seal,
         std::sync::Arc::new(taipe_core::clock::SystemClock),
         std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+        Arc::new(NoopTopicMetrics),
     )
     .search(
         Searching {
@@ -2791,6 +2849,7 @@ fn an_ambiguous_session_on_a_later_page_flags_the_cursors_session_under_the_work
         &seal,
         std::sync::Arc::new(taipe_core::clock::SystemClock),
         std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+        Arc::new(NoopTopicMetrics),
     )
     .search(later, &Interrupt::NEVER)
     else {
@@ -2857,6 +2916,7 @@ fn a_list_is_answered_with_its_list_vouchers_page_and_reads_no_topic() {
         &PlainSeal,
         std::sync::Arc::new(SystemClock),
         std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+        Arc::new(NoopTopicMetrics),
     );
     for page in [page_of(0, false), page_of(3, true), page_of(64, true)] {
         let list = listing(Some(TopicId([9; 16])), page.clone(), u64::MAX);
@@ -2872,6 +2932,7 @@ fn a_list_voucher_whose_page_or_fields_were_altered_is_rejected_and_reported_as_
         &PlainSeal,
         std::sync::Arc::new(SystemClock),
         std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+        Arc::new(NoopTopicMetrics),
     );
     let alterations: [fn(&mut taipe_wire::auth::ListVoucher); 10] = [
         |voucher| voucher.page.topics[0].name.push('x'),
@@ -2918,6 +2979,7 @@ fn a_list_voucher_for_another_list_than_its_client_sent_is_rejected() {
         &PlainSeal,
         std::sync::Arc::new(SystemClock),
         std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+        Arc::new(NoopTopicMetrics),
     );
     let client = listing(Some(TopicId([1; 16])), page_of(1, false), u64::MAX).listed;
     let other = listing(Some(TopicId([7; 16])), page_of(1, false), u64::MAX).listed;
@@ -2954,6 +3016,7 @@ fn a_list_voucher_and_a_voucher_do_not_stand_in_for_each_other() {
         &PlainSeal,
         std::sync::Arc::new(SystemClock),
         std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+        Arc::new(NoopTopicMetrics),
     );
     let search = Search::from(search(&["alpha5"])).forwarded;
     let list_of_search = List {
@@ -3006,6 +3069,7 @@ fn a_list_whose_voucher_expired_is_not_answered_and_may_be_sent_again() {
         &PlainSeal,
         std::sync::Arc::new(SystemClock),
         std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+        Arc::new(NoopTopicMetrics),
     );
     let list = listing(None, page_of(1, false), SystemClock.now().as_nanos());
     let log = Log::start();
@@ -3032,6 +3096,7 @@ fn a_list_its_acl_server_denied_is_answered_denied_or_invalid_by_its_own_bytes()
         &PlainSeal,
         std::sync::Arc::new(SystemClock),
         std::sync::Arc::new(taipe_metrics::MemoryMetrics::new()),
+        Arc::new(NoopTopicMetrics),
     );
     let list = |after: &[u8], topic: &[u8]| {
         let body = query_request::Body::List(v1::ListRequest {
@@ -3124,7 +3189,13 @@ fn each_search_moves_the_counters_by_what_it_took_checked_and_returned_and_each_
     let clock = Arc::new(Manual::default());
     let metrics = Arc::new(MemoryMetrics::new());
     let mut readers = readers(STREAMS, true);
-    let mut worker = Worker::new(&mut readers, &PlainSeal, clock.clone(), metrics.clone());
+    let mut worker = Worker::new(
+        &mut readers,
+        &PlainSeal,
+        clock.clone(),
+        metrics.clone(),
+        Arc::new(NoopTopicMetrics),
+    );
     let advanced = Arc::new(AtomicBool::new(false));
     let advancing = {
         let (clock, advanced) = (Arc::clone(&clock), Arc::clone(&advanced));
@@ -3180,6 +3251,125 @@ fn each_search_moves_the_counters_by_what_it_took_checked_and_returned_and_each_
     assert_eq!(counted(&metrics), [21, 21, 12]);
 }
 
+fn topic_query_snapshot(
+    reader: &TopicMetricsPage,
+    slot: TopicSlot,
+) -> ((u64, u64), (u64, u64), u64) {
+    let obs = |method| {
+        let h = reader.histogram(slot, topic::QUERY_TOPIC_RUN_DURATION.at(method));
+        (h.buckets.iter().sum::<u64>() + h.above, h.sum)
+    };
+    (
+        obs(QueryTopicMethod::Search),
+        obs(QueryTopicMethod::Show),
+        reader.counter(slot, topic::QUERY_TOPIC_HITS),
+    )
+}
+
+#[test]
+fn per_topic_query_metrics_track_search_show_other_ignore_list_and_survive_restart() {
+    let other_topic = TopicId([0xee; 16]);
+    let manifest = TopicManifest::new(vec![TopicEntry {
+        id: TOPIC.0,
+        name: "tracked".to_owned(),
+    }])
+    .unwrap();
+    let page_fd =
+        TopicMetricsPage::create(&topic::TOPIC_TABLE, "query-worker", manifest.len()).unwrap();
+    let page = Arc::new(
+        TopicMetricsPage::start(&page_fd, &topic::TOPIC_TABLE, "query-worker", &manifest).unwrap(),
+    );
+
+    let mut readers = readers(STREAMS, true);
+    let mut other_log = MemoryLog::new(other_topic);
+    fill(&mut other_log, &[("o.jsonl", &["beta one", "beta two"])]);
+    let other_index = index_of(&other_log, Lsn::MAX);
+    readers.insert(other_topic, other_log, Some(other_index));
+
+    let clock = Arc::new(Manual::default());
+    let metrics = Arc::new(MemoryMetrics::new());
+    let mut worker = Worker::new(
+        &mut readers,
+        &PlainSeal,
+        clock.clone(),
+        metrics.clone(),
+        Arc::clone(&page) as Arc<dyn taipe_metrics::TopicMetricsWrite + Send + Sync>,
+    );
+
+    let advanced = Arc::new(AtomicBool::new(false));
+    let advancing = {
+        let (clock, advanced) = (Arc::clone(&clock), Arc::clone(&advanced));
+        Interrupt::NEVER.or_when(move || {
+            if !advanced.swap(true, Ordering::Relaxed) {
+                clock.advance(Duration::from_millis(5));
+            }
+            false
+        })
+    };
+    let tracked_page = worker.search(search(&["alpha"]), &advancing).unwrap();
+    let tracked_ref = tracked_page.hits[0].reference.0.clone();
+    assert!(worker.show(show(tracked_ref, 0, 0)).is_ok());
+
+    let other_page = worker
+        .search(
+            Searching {
+                topic: other_topic,
+                ..search(&["beta"])
+            },
+            &Interrupt::NEVER,
+        )
+        .unwrap();
+    assert_eq!(other_page.hits.len(), 2);
+    assert!(
+        worker
+            .show(Showing {
+                topic: other_topic,
+                ..show(other_page.hits[0].reference.0.clone(), 0, 0)
+            })
+            .is_ok()
+    );
+
+    assert!(
+        listed(
+            worker.serving(&KEYS),
+            listing(None, page_of(1, false), u64::MAX)
+        )
+        .is_ok()
+    );
+    assert!(
+        worker
+            .serving(&KEYS)
+            .deny(denied_search(&["alpha"]))
+            .is_some()
+    );
+    let mut bad: Search = search(&["alpha"]).into();
+    bad.forwarded.voucher.authorized.id += 1;
+    let log = Log::start();
+    assert!(matches!(
+        worker.serving(&KEYS).search(bad, &Interrupt::NEVER),
+        Err(Unchecked::Rejected)
+    ));
+    log.take();
+
+    let assert_state = |reader: &TopicMetricsPage| {
+        assert_eq!(
+            topic_query_snapshot(reader, TopicSlot::Tracked(0)),
+            ((1, 5000), (1, 0), 10)
+        );
+        assert_eq!(
+            topic_query_snapshot(reader, TopicSlot::Other),
+            ((1, 0), (1, 0), 2)
+        );
+    };
+
+    assert_state(&page);
+    drop(worker);
+    drop(page);
+    let restarted =
+        TopicMetricsPage::start(&page_fd, &topic::TOPIC_TABLE, "query-worker", &manifest).unwrap();
+    assert_state(&restarted);
+}
+
 #[test]
 fn a_query_worker_lane_serves_from_its_first_tick_and_beats_while_it_waits() {
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
@@ -3191,6 +3381,7 @@ fn a_query_worker_lane_serves_from_its_first_tick_and_beats_while_it_waits() {
             &PlainSeal,
             Arc::new(still::Still),
             Arc::new(taipe_metrics::MemoryMetrics::new()),
+            Arc::new(NoopTopicMetrics),
         )
         .serve(
             &mut theirs,

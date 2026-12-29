@@ -364,6 +364,7 @@ impl Child {
                 OsRandom.fill(&mut *key)?;
                 let seal = WorkerSeal::new(CursorKey::new(key), Box::new(OsRandom));
                 let every = self.config.starter.beat_every();
+                let topic_metrics = self.topic_metrics();
                 crate::query(
                     &self.config.into_query_worker(),
                     lanes,
@@ -373,6 +374,7 @@ impl Child {
                     ServerConfig::CHANNEL_FRAME,
                     &(Arc::new(SystemClock) as Arc<dyn Clock + Send + Sync>),
                     &(Arc::new(self.metrics) as Arc<dyn MetricsWrite + Send + Sync>),
+                    &topic_metrics,
                     Arc::new(Beats(self.heartbeat)),
                     every,
                 )?;

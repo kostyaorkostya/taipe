@@ -865,6 +865,8 @@ async fn query_searches_and_shows_from_sqlite() {
             MAX_FRAME,
             &shared_clock(),
             &unread_metrics(),
+            &(Arc::new(taipe_metrics::NoopTopicMetrics)
+                as Arc<dyn taipe_metrics::TopicMetricsWrite + Send + Sync>),
             unbeaten(),
             std::time::Duration::MAX,
         )
@@ -2320,6 +2322,8 @@ async fn a_cli_searches_and_shows_through_the_assembled_query_server() {
             MAX_FRAME,
             &shared_clock(),
             &unread_metrics(),
+            &(Arc::new(taipe_metrics::NoopTopicMetrics)
+                as Arc<dyn taipe_metrics::TopicMetricsWrite + Send + Sync>),
             unbeaten(),
             std::time::Duration::MAX,
         )
@@ -2530,6 +2534,8 @@ async fn front_beside(
                 MAX_FRAME,
                 &shared_clock(),
                 &unread_metrics(),
+                &(Arc::new(taipe_metrics::NoopTopicMetrics)
+                    as Arc<dyn taipe_metrics::TopicMetricsWrite + Send + Sync>),
                 unbeaten(),
                 std::time::Duration::MAX,
             )
@@ -2721,6 +2727,8 @@ async fn the_query_worker_serves_once_every_lane_is_in_its_loop_and_beats_while_
             MAX_FRAME,
             &shared_clock(),
             &unread_metrics(),
+            &(Arc::new(taipe_metrics::NoopTopicMetrics)
+                as Arc<dyn taipe_metrics::TopicMetricsWrite + Send + Sync>),
             told,
             Duration::ZERO,
         )

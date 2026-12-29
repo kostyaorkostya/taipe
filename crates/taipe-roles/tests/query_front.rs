@@ -385,6 +385,7 @@ async fn workers(lanes: usize, searched: &Searched) -> Vec<Client<Queries>> {
                 &PlainSeal,
                 std::sync::Arc::new(taipe_core::clock::SystemClock),
                 Arc::new(MemoryMetrics::new()),
+                Arc::new(taipe_metrics::NoopTopicMetrics),
             )
             .serve(
                 &mut theirs,
@@ -1856,6 +1857,7 @@ async fn recording_worker(asks: &Asks, searched: &Searched) -> (Client<Queries>,
             &PlainSeal,
             std::sync::Arc::new(taipe_core::clock::SystemClock),
             Arc::new(MemoryMetrics::new()),
+            Arc::new(taipe_metrics::NoopTopicMetrics),
         );
         let keys = support::worker_keys();
         let mut serving = worker.serving(&keys);

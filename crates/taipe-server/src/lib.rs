@@ -356,6 +356,7 @@ pub fn query(
     max_frame: usize,
     clock: &Arc<dyn Clock + Send + Sync>,
     metrics: &Arc<dyn MetricsWrite + Send + Sync>,
+    topic_metrics: &Arc<dyn TopicMetricsWrite + Send + Sync>,
     heartbeat: Arc<dyn ProcessHeartbeat + Send + Sync>,
     every: Duration,
 ) -> Result<(), taipe_ipc::Error> {
@@ -371,7 +372,14 @@ pub fn query(
                     let _span = info_span!("query", lane = at).entered();
                     let mut readers = SqliteReaders::new(&config.data, config.line_ceiling)
                         .beating(Arc::new(lane.clone()));
-                    query::Worker::new(&mut readers, seal, clock, Arc::clone(metrics)).serve(
+                    query::Worker::new(
+                        &mut readers,
+                        seal,
+                        clock,
+                        Arc::clone(metrics),
+                        Arc::clone(topic_metrics),
+                    )
+                    .serve(
                         &mut stream,
                         Some(&cancels),
                         keys,

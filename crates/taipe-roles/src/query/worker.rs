@@ -9,8 +9,9 @@ use taipe_core::search::{
     Readers, Shown,
 };
 use taipe_ipc::{Cancels, IncarnationId, Stream, serve_ticking};
-use taipe_metrics::MetricsWrite;
 use taipe_metrics::table::{self, QueryMethod};
+use taipe_metrics::topic::{self, QueryTopicMethod};
+use taipe_metrics::{MetricsWrite, TopicMetricsWrite};
 use taipe_wire::auth::{Authenticated, ConnectionId, Method, WorkerKeys};
 use taipe_wire::noise::HASH_LEN;
 use taipe_wire::query::{self as wire, Answer, ShowArgs};
@@ -26,12 +27,13 @@ use crate::heartbeat::{Beating, ProcessHeartbeat};
 
 /// Searches and reads every topic in `readers`, one request at a time,
 /// sealing and opening cursors with `seal`, telling a search's deadline
-/// by `clock`, and recording into `metrics`.
+/// by `clock`, and recording into `metrics` and `topic_metrics`.
 pub struct Worker<'a> {
     readers: &'a mut dyn Readers,
     seal: &'a dyn CursorSeal,
     clock: Arc<dyn Clock + Send + Sync>,
     metrics: Arc<dyn MetricsWrite + Send + Sync>,
+    topic_metrics: Arc<dyn TopicMetricsWrite + Send + Sync>,
 }
 
 impl<'a> Worker<'a> {
@@ -40,12 +42,14 @@ impl<'a> Worker<'a> {
         seal: &'a dyn CursorSeal,
         clock: Arc<dyn Clock + Send + Sync>,
         metrics: Arc<dyn MetricsWrite + Send + Sync>,
+        topic_metrics: Arc<dyn TopicMetricsWrite + Send + Sync>,
     ) -> Self {
         Self {
             readers,
             seal,
             clock,
             metrics,
+            topic_metrics,
         }
     }
 
@@ -117,6 +121,36 @@ impl From<Plain> for Answered {
 }
 
 impl Serving<'_, '_> {
+    /// Runs `run` on a topic-scoped request of `method`, and records how long
+    /// it ran into both aggregate and per-topic histograms if the request
+    /// passed the worker's checks.
+    fn timed_topic(
+        &mut self,
+        method: QueryTopicMethod,
+        run: impl FnOnce(&mut Self) -> Result<(TopicId, Answered), Unchecked>,
+    ) -> Result<Answered, Unchecked> {
+        let taken = self.worker.clock.now();
+        match run(self) {
+            Ok((topic, answered)) => {
+                let took = self.worker.clock.now().saturating_duration_since(taken);
+                let aggregate = match method {
+                    QueryTopicMethod::Search => QueryMethod::Search,
+                    QueryTopicMethod::Show => QueryMethod::Show,
+                };
+                self.worker
+                    .metrics
+                    .time(table::QUERY_RUN_DURATION.at(aggregate), took);
+                self.worker.topic_metrics.time(
+                    topic.0,
+                    topic::QUERY_TOPIC_RUN_DURATION.at(method),
+                    took,
+                );
+                Ok(answered)
+            }
+            Err(unchecked) => Err(unchecked),
+        }
+    }
+
     /// Runs `run` on a request of `method`, and records how long it ran if
     /// the request passed the worker's checks.
     fn timed(
@@ -169,7 +203,7 @@ impl Service for Serving<'_, '_> {
         Search { forwarded }: Search,
         interrupt: &Interrupt,
     ) -> Result<Answered, Unchecked> {
-        self.timed(QueryMethod::Search, |serving| {
+        self.timed_topic(QueryTopicMethod::Search, |serving| {
             let search = wire::open_search(
                 serving.keys,
                 &forwarded,
@@ -199,16 +233,19 @@ impl Service for Serving<'_, '_> {
                 Err(SearchError::Invalid(_)) | Ok(_) => {}
                 Err(error) => debug!(%topic, %error, "search refused"),
             }
-            Ok(serving.answered(
-                (authorized.connection, authorized.id, &authorized.hash),
-                Some(topic),
-                page.map_or_else(SearchError::answer, |page| Ok(Answer::Search(page))),
+            Ok((
+                topic,
+                serving.answered(
+                    (authorized.connection, authorized.id, &authorized.hash),
+                    Some(topic),
+                    page.map_or_else(SearchError::answer, |page| Ok(Answer::Search(page))),
+                ),
             ))
         })
     }
 
     fn show(&mut self, Show { forwarded }: Show) -> Result<Answered, Unchecked> {
-        self.timed(QueryMethod::Show, |serving| {
+        self.timed_topic(QueryTopicMethod::Show, |serving| {
             let show = wire::open_show(
                 serving.keys,
                 &forwarded,
@@ -227,10 +264,13 @@ impl Service for Serving<'_, '_> {
                 Err(error) => debug!(%topic, %error, "show refused"),
                 Ok(_) => {}
             }
-            Ok(serving.answered(
-                (authorized.connection, authorized.id, &authorized.hash),
-                Some(topic),
-                shown.map_or_else(ShowError::answer, |shown| Ok(Answer::Show(shown))),
+            Ok((
+                topic,
+                serving.answered(
+                    (authorized.connection, authorized.id, &authorized.hash),
+                    Some(topic),
+                    shown.map_or_else(ShowError::answer, |shown| Ok(Answer::Show(shown))),
+                ),
             ))
         })
     }
@@ -319,7 +359,10 @@ impl Worker<'_> {
         self.metrics
             .add(table::QUERY_DOCS_CHECKED, counts.checked());
         if let Ok(page) = &page {
-            self.metrics.add(table::QUERY_HITS, page.hits.len() as u64);
+            let hits = page.hits.len() as u64;
+            self.metrics.add(table::QUERY_HITS, hits);
+            self.topic_metrics
+                .add(topic.0, topic::QUERY_TOPIC_HITS, hits);
         }
         Ok(page?)
     }
