@@ -407,7 +407,7 @@ impl Command {
                 Ok(Request::Topics { args, topics })
             }
             Self::Search(search) => {
-                if search.terms().is_empty() {
+                if search.terms.is_empty() && search.term.is_empty() {
                     let sessions = invocation.command_as(&["sessions"], search.json);
                     return Err(Usage(format!(
                         "search requires at least one term (as a positional argument or after \
