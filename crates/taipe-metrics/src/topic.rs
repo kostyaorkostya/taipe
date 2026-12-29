@@ -13,7 +13,7 @@ use std::time::Duration;
 use taipe_sys::{ReadOnlyTable, SharedTable};
 
 use crate::render::escape_label_value;
-use crate::{Buckets, CounterUnit, Kind, Labels, Observed, Unit};
+use crate::{Buckets, CounterUnit, Kind, Label, Labels, Observed, Unit};
 
 /// Declares a [`TopicTable`] in a static, and one identifier constant per
 /// per-topic metric.
@@ -74,6 +74,45 @@ topic_table! {
         "Allocated bytes on disk (`st_blocks * 512`) of regular files under the topic's log directory (`logs/<topic>/`), or summed across untracked topics for `other`, as of the starter's last sample.";
     pub STORAGE_TOPIC_INDEX_BYTES: gauge "taipe_storage_topic_index_bytes" "starter"
         "Allocated bytes on disk (`st_blocks * 512`) of regular files under the topic's index directory (`indexes/<topic>/`), or summed across untracked topics for `other`, as of the starter's last sample.";
+    pub INGEST_TOPIC_APPENDS: counter "taipe_ingest_topic_appends_total" "ingest-worker"
+        "Appends the ingest worker committed for the topic, empty ones included; not a duplicate or a conflict.";
+    pub INGEST_TOPIC_ENTRIES: counter "taipe_ingest_topic_entries_total" "ingest-worker"
+        "Entries the ingest worker's appends committed for the topic.";
+    pub INGEST_TOPIC_LINE_BYTES: counter "taipe_ingest_topic_line_bytes_total" "ingest-worker"
+        "Line bytes of the entries the ingest worker's appends committed for the topic.";
+    pub INGEST_TOPIC_STORED_BYTES: counter "taipe_ingest_topic_stored_bytes_total" "ingest-worker"
+        "Stored bytes of the entries the ingest worker's appends committed for the topic.";
+    pub INGEST_TOPIC_COMMIT_DURATION: histogram(Buckets::micros(4, 24))
+        "taipe_ingest_topic_commit_duration_seconds" "ingest-worker"
+        "From the ingest worker handing an append to the topic's log to the log's return, for each append the log committed: checks, redaction, compression and the transaction.";
+    pub INDEX_TOPIC_ENTRIES: counter "taipe_index_topic_entries_total" "indexer"
+        "Entries the indexer indexed for the topic.";
+    pub INDEX_TOPIC_ENTRIES_BEHIND: gauge "taipe_index_topic_entries_behind" "indexer"
+        "Entries of the topic's log past its index's position, or summed across untracked topics for `other`, as of the indexer's last reading of each log's end, counted as for `taipe_index_topics_behind`; tracked topics that catch up or whose logs are removed drop to 0.";
+    pub INDEX_TOPIC_BATCH_DURATION: histogram(Buckets::micros(6, 26))
+        "taipe_index_topic_batch_duration_seconds" "indexer"
+        "From the indexer reading a batch of the topic's entries from its log to the index holding them, for each batch that indexed an entry.";
+    pub QUERY_TOPIC_RUN_DURATION: histogram<QueryTopicMethod>(Buckets::micros(4, 24))
+        "taipe_query_topic_run_duration_seconds" "query-worker"
+        "From the query worker taking a search or show for the topic from the query front to its answer, by method, for each that passed the worker's checks, those it refused as invalid, not indexed, stale or ambiguous included; denials left out.";
+    pub QUERY_TOPIC_HITS: counter "taipe_query_topic_hits_total" "query-worker"
+        "Hits on the pages the query worker's searches returned for the topic.";
+}
+
+/// A topic-scoped query method, as per-topic query metrics label it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum QueryTopicMethod {
+    Search,
+    Show,
+}
+
+impl Label for QueryTopicMethod {
+    const NAME: &'static str = "method";
+    const VALUES: &'static [&'static str] = &["search", "show"];
+
+    fn index(self) -> usize {
+        self as usize
+    }
 }
 
 /// One live topic frozen in the startup topic manifest.
@@ -1308,10 +1347,28 @@ mod tests {
     #[test]
     fn the_server_topic_table_holds() {
         check_topic_table(&TOPIC_TABLE);
+        assert_eq!(TOPIC_TABLE.metrics().len(), 12);
         assert_eq!(TOPIC_TABLE.slots_for("starter"), 2);
-        assert!(TOPIC_TABLE.has_owner("starter"));
-        assert!(!TOPIC_TABLE.has_owner("verifier"));
-        assert!(!TOPIC_TABLE.has_owner("metrics"));
+        assert_eq!(TOPIC_TABLE.slots_for("ingest-worker"), 27);
+        assert_eq!(TOPIC_TABLE.slots_for("indexer"), 25);
+        assert_eq!(TOPIC_TABLE.slots_for("query-worker"), 47);
+        for owner in ["starter", "ingest-worker", "indexer", "query-worker"] {
+            assert!(TOPIC_TABLE.has_owner(owner), "{owner}");
+        }
+        for non_owner in [
+            "ingest-front",
+            "ingest-acl",
+            "ingest-key-holder",
+            "query-front",
+            "query-acl",
+            "query-key-holder",
+            "admin",
+            "backup",
+            "verifier",
+            "metrics",
+        ] {
+            assert!(!TOPIC_TABLE.has_owner(non_owner), "{non_owner}");
+        }
     }
 
     #[test]

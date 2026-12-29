@@ -137,20 +137,41 @@ fn partial_seals() -> Vec<SealFlags> {
 
 /// Returns the descriptors that `role` takes before its group key `name`,
 /// each as the starter makes it.
-fn before_group_key(role: &str, name: &str) -> Vec<(&'static str, OwnedFd)> {
+fn before_group_key(role: &'static str, name: &str) -> Vec<(&'static str, OwnedFd)> {
     let sealed = || memfd(&[5; 32], ALL_SEALS);
-    match (role, name) {
-        ("ingest-acl", "voucher-key") => vec![("ticket-key", sealed())],
-        ("ingest-key-holder", "ticket-key") => vec![("key", memfd(&[7; 32], SealFlags::empty()))],
-        ("ingest-key-holder", "connection-key-root") => vec![
-            ("key", memfd(&[7; 32], SealFlags::empty())),
-            ("ticket-key", sealed()),
+    let mut fds = match role {
+        "ingest-worker" | "query-worker" => vec![
+            (
+                "topic-manifest",
+                memfd(&taipe_metrics::TopicManifest::empty().encode(), ALL_SEALS),
+            ),
+            (
+                "topic-metrics",
+                taipe_metrics::TopicMetricsPage::create(
+                    &taipe_metrics::topic::TOPIC_TABLE,
+                    role,
+                    0,
+                )
+                .unwrap(),
+            ),
         ],
-        ("ingest-worker" | "query-worker", "connection-key-root") => {
-            vec![("voucher-key", sealed())]
-        }
         _ => Vec::new(),
+    };
+    match (role, name) {
+        ("ingest-acl", "voucher-key") => fds.push(("ticket-key", sealed())),
+        ("ingest-key-holder", "ticket-key") => {
+            fds.push(("key", memfd(&[7; 32], SealFlags::empty())));
+        }
+        ("ingest-key-holder", "connection-key-root") => {
+            fds.push(("key", memfd(&[7; 32], SealFlags::empty())));
+            fds.push(("ticket-key", sealed()));
+        }
+        ("ingest-worker" | "query-worker", "connection-key-root") => {
+            fds.push(("voucher-key", sealed()));
+        }
+        _ => {}
     }
+    fds
 }
 
 #[test]

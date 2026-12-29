@@ -362,12 +362,18 @@ mod tests {
             name: "alpha".to_owned(),
         }])
         .unwrap();
-        let pages = Pages::create([Process::Indexer, Process::Metrics], Some(&manifest)).unwrap();
-        assert!(pages.topic_of(Process::Indexer).is_none());
+        let pages = Pages::create(
+            [Process::Indexer, Process::Verifier, Process::Metrics],
+            Some(&manifest),
+        )
+        .unwrap();
+        assert!(pages.topic_of(Process::Indexer).is_some());
+        assert!(pages.topic_of(Process::Verifier).is_none());
         let handed = pages.topic_read_only();
         let names: Vec<&str> = handed.iter().map(|(name, _)| name.as_str()).collect();
-        assert_eq!(names, ["topic-metrics-starter"]);
-        assert!(TopicMetricsPage::map(handed[0].1, &TOPIC_TABLE, "starter", &manifest).is_err());
+        assert_eq!(names, ["topic-metrics-indexer", "topic-metrics-starter"]);
+        assert!(TopicMetricsPage::map(handed[0].1, &TOPIC_TABLE, "indexer", &manifest).is_err());
+        assert!(TopicMetricsPage::map(handed[1].1, &TOPIC_TABLE, "starter", &manifest).is_err());
 
         let sample = StorageSample {
             logs: 100,
@@ -400,7 +406,7 @@ mod tests {
         );
 
         let reader =
-            ReadOnlyTopicPage::map(handed[0].1, &TOPIC_TABLE, "starter", manifest.len()).unwrap();
+            ReadOnlyTopicPage::map(handed[1].1, &TOPIC_TABLE, "starter", manifest.len()).unwrap();
         assert_eq!(
             reader.gauge(TopicSlot::Tracked(0), STORAGE_TOPIC_LOG_BYTES),
             80

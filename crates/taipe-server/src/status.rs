@@ -880,6 +880,10 @@ mod tests {
             .collect();
         topic_owners.sort_unstable();
         topic_owners.dedup();
+        assert_eq!(
+            topic_owners,
+            ["indexer", "ingest-worker", "query-worker", "starter"]
+        );
         let topic_pages: Vec<(&str, &dyn TopicMetricsRead)> = topic_owners
             .iter()
             .map(|&owner| (owner, &Full as &dyn TopicMetricsRead))
@@ -897,6 +901,15 @@ mod tests {
             TOPIC_TABLE.render(&manifest, &topic_pages, out);
         });
         assert!(answer.len() <= Limits::SCRAPE.bytes, "{}", answer.len());
+        let max_config = crate::ServerConfig::for_test("[starter]\nmetrics_max_topics = 128\n");
+        let peak_scrape_buffers = (answer.len() as u64)
+            .checked_mul(crate::Served::MAX_CONNECTIONS as u64 + 2)
+            .unwrap();
+        let metrics_floor = crate::Process::Metrics.memory_floor(&max_config);
+        assert!(
+            metrics_floor > (16 << 20) + peak_scrape_buffers,
+            "floor {metrics_floor} does not cover 16 MiB idle + 6x worst-case scrape {peak_scrape_buffers}"
+        );
         assert!(ProcessState::parse(&answer).is_ok());
     }
 

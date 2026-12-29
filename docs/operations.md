@@ -972,7 +972,7 @@ Byte counts say which bytes they count:
 | `taipe_index_batch_duration_seconds` | histogram, `le` 0.000064 to 67.108864 | indexer |  | From the indexer reading a batch of a topic's entries from its log to the index holding them, for each batch that indexed an entry. |
 | `taipe_index_trainings_total` | counter | indexer |  | Dictionaries the indexer trained for an index. |
 | `taipe_index_training_duration_seconds` | histogram, `le` 0.001024 to 268.435456 | indexer |  | From the indexer starting the training of an index's dictionary to its end, whether or not it trained one. |
-| `taipe_index_topics_behind` | gauge | indexer |  | Topics whose log ended past their index's position, as of the indexer's last reading of each log's end: when it finds the topic, at the start of a round once `indexer.poll` has passed since the last reading, and raised by each batch it indexes past it; so this gauge and the other two `taipe_index_*_behind` gauges can lag the logs by up to `indexer.poll` plus a round. A topic whose index position the indexer does not know, because it has not read it since it started or a recovery of it failed, counts as at position 0. |
+| `taipe_index_topics_behind` | gauge | indexer |  | Topics whose log ended past their index's position, as of the indexer's last reading of each log's end: when it finds the topic, at the start of a round once `indexer.poll` has passed since the last reading, and raised by each batch it indexes past it; so this gauge and the other `taipe_index_*_behind` gauges can lag the logs by up to `indexer.poll` plus a round. A topic whose index position the indexer does not know, because it has not read it since it started or a recovery of it failed, counts as at position 0. |
 | `taipe_index_entries_behind` | gauge | indexer |  | Entries of every topic's log past its index's position, as of the indexer's last reading of each log's end, counted as for `taipe_index_topics_behind`. |
 | `taipe_index_largest_topic_entries_behind` | gauge | indexer |  | Entries past its index's position of the topic furthest behind, as of the indexer's last reading of each log's end, counted as for `taipe_index_topics_behind`. |
 | `taipe_storage_checkpoint_duration_seconds` | histogram, `le` 0.000016 to 16.777216 | ingest-worker, indexer |  | From the checkpointer starting a database's checkpoint to its end: a passive one, then a truncation if the WAL is past `checkpoints.wal_limit`; failed ones left out. |
@@ -997,8 +997,9 @@ Every metric of the per-topic metrics pages, exported when
 buckets are powers of two of its unit, from the first bound named to the
 last, each bound inclusive. Counters and histograms carry on across a
 process's restarts; a gauge reads 0 from when its process takes its page
-at each start until the process sets it. A list request has no topic and
-is recorded only in the aggregate query metrics.
+at each start until the process sets it. Restore and unarchive stores do
+not record into the ingest worker's per-topic metrics. A list request
+has no topic and is recorded only in the aggregate query metrics.
 
 | Metric | Type | Processes | Labels | Counts |
 |---|---|---|---|---|
@@ -1010,7 +1011,7 @@ is recorded only in the aggregate query metrics.
 | `taipe_ingest_topic_stored_bytes_total` | counter | ingest-worker | `topic` | Stored bytes of the entries the ingest worker's appends committed for the topic. |
 | `taipe_ingest_topic_commit_duration_seconds` | histogram, `le` 0.000016 to 16.777216 | ingest-worker | `topic` | From the ingest worker handing an append to the topic's log to the log's return, for each append the log committed: checks, redaction, compression and the transaction. |
 | `taipe_index_topic_entries_total` | counter | indexer | `topic` | Entries the indexer indexed for the topic. |
-| `taipe_index_topic_entries_behind` | gauge | indexer | `topic` | Entries of the topic's log past its index's position, or summed across untracked topics for `other`, as of the indexer's last reading of each log's end, counted as for `taipe_index_topics_behind`. |
+| `taipe_index_topic_entries_behind` | gauge | indexer | `topic` | Entries of the topic's log past its index's position, or summed across untracked topics for `other`, as of the indexer's last reading of each log's end, counted as for `taipe_index_topics_behind`; tracked topics that catch up or whose logs are removed drop to 0. |
 | `taipe_index_topic_batch_duration_seconds` | histogram, `le` 0.000064 to 67.108864 | indexer | `topic` | From the indexer reading a batch of the topic's entries from its log to the index holding them, for each batch that indexed an entry. |
 | `taipe_query_topic_run_duration_seconds` | histogram, `le` 0.000016 to 16.777216 | query-worker | `topic`; `method`: `search`, `show` | From the query worker taking a search or show for the topic from the query front to its answer, by method, for each that passed the worker's checks, those it refused as invalid, not indexed, stale or ambiguous included; denials left out. |
 | `taipe_query_topic_hits_total` | counter | query-worker | `topic` | Hits on the pages the query worker's searches returned for the topic. |

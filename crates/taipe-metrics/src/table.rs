@@ -140,7 +140,7 @@ table! {
         "taipe_index_training_duration_seconds" ["indexer"]
         "From the indexer starting the training of an index's dictionary to its end, whether or not it trained one.";
     pub INDEX_TOPICS_BEHIND: gauge "taipe_index_topics_behind" ["indexer"]
-        "Topics whose log ended past their index's position, as of the indexer's last reading of each log's end: when it finds the topic, at the start of a round once `indexer.poll` has passed since the last reading, and raised by each batch it indexes past it; so this gauge and the other two `taipe_index_*_behind` gauges can lag the logs by up to `indexer.poll` plus a round. A topic whose index position the indexer does not know, because it has not read it since it started or a recovery of it failed, counts as at position 0.";
+        "Topics whose log ended past their index's position, as of the indexer's last reading of each log's end: when it finds the topic, at the start of a round once `indexer.poll` has passed since the last reading, and raised by each batch it indexes past it; so this gauge and the other `taipe_index_*_behind` gauges can lag the logs by up to `indexer.poll` plus a round. A topic whose index position the indexer does not know, because it has not read it since it started or a recovery of it failed, counts as at position 0.";
     pub INDEX_ENTRIES_BEHIND: gauge "taipe_index_entries_behind" ["indexer"]
         "Entries of every topic's log past its index's position, as of the indexer's last reading of each log's end, counted as for `taipe_index_topics_behind`.";
     pub INDEX_LARGEST_TOPIC_ENTRIES_BEHIND: gauge "taipe_index_largest_topic_entries_behind" ["indexer"]

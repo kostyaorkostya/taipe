@@ -1405,23 +1405,8 @@ caps how many live topics are tracked individually for an incarnation.
     metrics in `TOPIC_TABLE`, checks seals and exact size, maps each
     page read-only, and closes every `topic-metrics-*` descriptor before
     narrowing itself.
-  - Each running owner records its per-topic metrics as
-    [operations.md](../operations.md#per-topic-metrics) lists:
-    - the starter records per-topic storage sizes as
-      [Storage sampling](#storage-sampling) states;
-    - the ingest worker records per-topic committed append counts, entry
-      counts, line bytes, stored bytes and commit durations for each
-      append it commits (restore and unarchive stores record none of
-      these);
-    - the indexer records per-topic indexed entry counts and batch
-      durations for each batch that indexes an entry, and updates its
-      per-topic entries-behind gauge on each lag update (summing
-      untracked topics into `other` and setting tracked topics that
-      catch up or whose logs are removed to 0);
-    - the query worker records per-topic run durations for searches and
-      shows that pass its checks (by `method`, `search` or `show`;
-      denials left out) and per-topic hits returned by searches; list
-      requests have no topic and touch no per-topic metric.
+  - What each owning process records in its per-topic metrics page is
+    listed in [operations.md](../operations.md#per-topic-metrics).
 
 ## Scrapes
 

@@ -305,7 +305,9 @@ fn the_metrics_server_is_handed_the_socket_and_every_other_page_read_only() {
         .collect();
     expected.insert("metrics-starter".to_owned());
     expected.insert("topic-manifest".to_owned());
-    expected.insert("topic-metrics-starter".to_owned());
+    for owner in ["starter", "ingest-worker", "indexer", "query-worker"] {
+        expected.insert(format!("topic-metrics-{owner}"));
+    }
     for process in Process::VARIANTS {
         if !matches!(process, Process::Metrics | Process::Backup) {
             expected.insert(format!("metrics-{}", process.name()));
