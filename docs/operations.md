@@ -593,10 +593,10 @@ per process, named as the process is: `ingest-front`, `ingest-worker`,
   each; its connections' buffers for the query front; a batch and a line
   for the indexer and the verifier; 8 MiB a lane for the query worker;
   and the backup server's below. The ingest worker, the ACL servers, the
-  key holders, the admin server and the metrics server — which streams
-  scrapes through a fixed per-connection buffer, giving a flat 32 MiB
-  floor regardless of `starter.metrics_max_topics` — count nothing but
-  idle and the margin.
+  key holders, the admin server and the metrics server count nothing but
+  idle and the margin. The metrics server streams scrapes through a fixed
+  per-connection buffer, giving it a flat 32 MiB floor regardless of
+  `starter.metrics_max_topics`.
 - The indexer's estimate leaves out a training of an index's dictionary:
   the sample it reads and the memory the trainer works in.
 - The verifier's, the ACL servers' and the admin server's estimates leave
@@ -1106,9 +1106,9 @@ to the millisecond (`2026-11-29T09:00:00.000Z`).
   `unrecognised_entries` from the indexer's page. They are read in one scrape
   after the databases, so they and the other records are of slightly
   different moments.
-- It reads at most 4 MiB of raw wire bytes from the metrics server's
-  answer (headers, chunk framing, trailers and body combined) within 60 s
-  of beginning to connect, decoding both chunked (`HTTP/1.1`) and
+- It reads at most 4 MiB of raw answer bytes from the metrics server
+  (head, chunk framing, trailers and body combined) within 60 s of
+  beginning to connect, decoding both chunked (HTTP/1.1) and
   non-chunked answers. An answer that exceeds that cap, takes longer, or
   carries malformed, conflicting or truncated framing is a `failed`
   scrape.
