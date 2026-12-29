@@ -552,7 +552,9 @@ no other process.
   starter is given and reports the rest, such as under a login session,
   whose cgroup is not delegated. `require` refuses to start without a
   delegated cgroup with the cpu, memory and pids controllers. `off`
-  leaves cgroups alone.
+  creates no cgroups and writes no cgroup files, while still reading the
+  starter's own cgroup's `memory.max` best-effort for memory limits and
+  metrics.
 
 Below its cgroup the starter makes `supervisor`, which holds the starter
 itself, and `server`, which holds the whole server's limits and a cgroup
@@ -563,9 +565,17 @@ per process, named as the process is: `ingest-front`, `ingest-worker`,
 
 ### Memory
 
-- `resources.memory` caps the server, in bytes. The unit's `MemoryMax=`
-  caps it too; the tighter applies. A server limit left unset is written
-  as `max`, so one dropped from the configuration goes at the next start.
+- `resources.memory` caps the server, in bytes (enforced as
+  `server/memory.max` with delegated cgroups and the memory controller;
+  always used to size `memory_share` and check floors). The starter's
+  own cgroup's `memory.max` (such as a unit's `MemoryMax=`) applies
+  too, read best-effort at start even without delegated cgroups
+  (including under `starter.cgroups = "off"`, an undelegated cgroup, or
+  a shared cgroup, without failing if unreadable); the tighter of the
+  two and the host's memory sizes `memory_share`, and floors past
+  either limit stop the starter. With delegated cgroups and the memory
+  controller, a server limit left unset is written as `max`, so one
+  dropped from the configuration goes at the next start.
 - `resources.<process>.memory` caps one process, in bytes.
   `resources.<process>.memory_share` gives it a part, above 0 and at most
   1, of the tightest of the server's limits and the host's memory. A
@@ -714,7 +724,7 @@ and reports what it lacks.
 | Feature | Used for | Without it |
 |---|---|---|
 | Delegated cgroup | A cgroup per process. | Under `auto`, no cgroups and a report; under `require`, no start. |
-| Memory controller | `memory.max` per process and for the server, `memory.low`, the out-of-memory report. | Each process's private writable memory is capped at the same limit with `RLIMIT_DATA`, or at the starter's own hard limit if lower. An allocation past it aborts the process or fails in SQLite, and the starter is not told why. An out-of-memory kill is reported as a kill by `SIGKILL`. |
+| Memory controller | `memory.max` per process and for the server, `memory.low`, the out-of-memory report. | Each process's private writable memory is capped at the same limit with `RLIMIT_DATA` (capped strictly below `RLIM_INFINITY`), or at the starter's own hard limit if lower. An allocation past it aborts the process or fails in SQLite, and the starter is not told why. An out-of-memory kill is reported as a kill by `SIGKILL`. |
 | CPU controller, CFS bandwidth | `cpu.weight`, `cpu.max`. | The limit goes unset and is reported under `auto`; under `require`, no start. |
 | PIDs controller | `pids.max` per process. | The limit goes unset and is reported under `auto`; under `require`, no start. |
 | Pressure stall information | Killing the most expendable process before the out-of-memory killer acts. | Reported; the kernel's killer decides. |
@@ -948,7 +958,7 @@ Byte counts say which bytes they count:
 | `taipe_starter_chaos_injections_total` | counter | starter | `process`; `fault`: `kill`, `stop`, `slow`, `squeeze` | Faults the starter injected into the process, by fault; not those chaos only reports when leashed. |
 | `taipe_starter_cgroup_memory_current_bytes` | gauge | starter | `cgroup` | Current memory usage of the cgroup, in bytes (`memory.current`), as of the starter's last sample; 0 without cgroups or the memory controller. |
 | `taipe_starter_cgroup_memory_peak_bytes` | gauge | starter | `cgroup` | Peak memory usage of the cgroup, in bytes (`memory.peak`, Linux 5.19+), as of the starter's last sample; 0 without cgroups, the memory controller or `memory.peak`. |
-| `taipe_starter_cgroup_memory_max_bytes` | gauge | starter | `cgroup` | Memory limit of the cgroup, in bytes (`memory.max`, or the starter's limit capped by its hard `RLIMIT_DATA` where the memory controller is absent; for `server`, the tighter of `server/memory.max` and the delegated cgroup's `memory.max` with the memory controller, or `resources.memory` without), as of the starter's last sample; 0 if unlimited or 0. |
+| `taipe_starter_cgroup_memory_max_bytes` | gauge | starter | `cgroup` | Memory limit of the cgroup, in bytes: `memory.max`, or the finite `RLIMIT_DATA` limit the starter applies where the memory controller is absent; for `server`, the tighter of `server/memory.max` (or `resources.memory` without the memory controller) and the starter's own cgroup's `memory.max`, as of the starter's last sample; 0 if unlimited or 0. |
 | `taipe_starter_cgroup_oom_kills_total` | counter | starter | `cgroup` | Out-of-memory kills in the cgroup (`memory.events` `oom_kill`) since the incarnation started, as of the starter's last sample; 0 without cgroups or the memory controller. |
 | `taipe_starter_cgroup_cpu_usage_seconds_total` | counter | starter | `cgroup` | CPU time used by the cgroup (`cpu.stat` `usage_usec`) since the incarnation started, in seconds, as of the starter's last sample; 0 without cgroups or `cpu.stat`. |
 | `taipe_starter_cgroup_cpu_throttled_periods_total` | counter | starter | `cgroup` | Periods in which the cgroup was throttled by its CPU cap (`cpu.stat` `nr_throttled`) since the incarnation started, as of the starter's last sample; 0 without cgroups or the cpu controller. |
