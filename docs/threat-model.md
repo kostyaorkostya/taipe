@@ -510,8 +510,11 @@ serve any of these to every reader of the metrics socket, and anything
 as any process's metrics, the starter's included, and so make `status`
 print any state of any process; `status`, which runs as the server's
 user or as root, reads a bounded answer within a deadline
-([operations.md](operations.md#status)), so the metrics server cannot
-make it hold more than 4 MiB of its answer or wait more than 60 s. Its
+([operations.md](operations.md#status)), capping total raw wire bytes
+across headers, chunk framing, trailers and body at 4 MiB and rejecting
+malformed, conflicting or truncated framing, so the metrics server
+cannot amplify memory, bypass the 4 MiB cap through chunk framing or
+make `status` wait more than 60 s. Its
 filter lets it open nothing and send or receive no descriptor, so it
 cannot reopen a page for writing, hand a page, the manifest, its
 listener or any other descriptor to a peer of the metrics socket, nor

@@ -1433,7 +1433,7 @@ caps how many live topics are tracked individually for an incarnation.
 ## Scrapes
 
 The metrics server answers on the metrics socket over HTTP/1.0 or 1.1
-(`Scrape` in `crates/taipe-metrics/src/http.rs`):
+(`Scrape` and `ScrapeServer` in `crates/taipe-metrics/src/http.rs`):
 
 - `GET /metrics` is answered `200` with `taipe_build_info`, then every
   metric of the aggregate table, and, when `starter.metrics_max_topics`
@@ -1446,13 +1446,21 @@ The metrics server answers on the metrics socket over HTTP/1.0 or 1.1
   head within its first 4096 bytes, as httparse reads it in `Scrape`, is
   answered `400`; one still incomplete at 4096 bytes, or with more than
   32 header fields, `431`. What the fields mean is not checked.
-- Every answer carries `Content-Length` and `Connection: close`, and the
-  connection ends with it. What follows the head is ignored.
+- Every answer carries `Connection: close`, and the connection ends with
+  it. Error answers (`400`, `404`, `405` and `431`) carry
+  `Content-Length: 0`. A `200` answer streams from a fixed 16 KiB buffer
+  per connection: to an HTTP/1.1 request it carries
+  `Transfer-Encoding: chunked` and no `Content-Length`, emits non-empty
+  chunks only, and ends with `0\r\n\r\n`; to an HTTP/1.0 request it
+  carries neither `Transfer-Encoding` nor `Content-Length` and is
+  delimited by closing the connection. What follows the head is ignored.
 - The metrics server serves 4 connections at once and accepts no other
   meanwhile, so another waits on the socket, as far as its listen backlog
   allows, until one ends; past the backlog a blocking connect waits on,
   and a non-blocking one fails with `EAGAIN`.
-- It closes a connection 10 s after it accepted it, answered or not.
+- It closes a connection 10 s after it accepted it, answered or not; an
+  HTTP/1.1 scrape closed before it finishes omits `0\r\n\r\n` so the
+  scraper observes a truncated answer.
 - `taipe_build_info` is no page's metric: its label values are the
   SHA-256 the starter handed the metrics server, in lowercase hex, the
   build's version (`VERSION` in `crates/taipe-core/src/lib.rs`), and
@@ -1471,9 +1479,9 @@ The metrics server answers on the metrics socket over HTTP/1.0 or 1.1
   `topic="other"` (plus any static extra labels, and `le` for
   histograms). When an owning process does not run in the incarnation,
   `# HELP` and `# TYPE` are emitted with no sample lines.
-- Worst-case scrape output at `starter.metrics_max_topics = 128` stays
-  within `status`'s 4 MiB scrape cap
-  ([operations.md](../operations.md#status)).
+- Worst-case HTTP/1.1 chunked scrape output at
+  `starter.metrics_max_topics = 128` stays within `status`'s 4 MiB
+  scrape cap ([operations.md](../operations.md#status)).
 
 ## Restarts
 

@@ -592,14 +592,11 @@ per process, named as the process is: `ingest-front`, `ingest-worker`,
   but not the fenced ones it cuts short, which it holds for at most 200 ms
   each; its connections' buffers for the query front; a batch and a line
   for the indexer and the verifier; 8 MiB a lane for the query worker;
-  for the metrics server, when `starter.metrics_max_topics` is above 0,
-  `(starter.metrics_max_topics + 1) × 20 KiB × 6` for up to 4 concurrent
-  buffered scrape answers and transient rendering allocation (nothing
-  beyond idle and the margin when `starter.metrics_max_topics` is 0,
-  giving 32 MiB at 0, about 39.6 MiB at 64 and about 47.1 MiB at 128);
   and the backup server's below. The ingest worker, the ACL servers, the
-  key holders and the admin server count nothing but idle and the
-  margin.
+  key holders, the admin server and the metrics server — which streams
+  scrapes through a fixed per-connection buffer, giving a flat 32 MiB
+  floor regardless of `starter.metrics_max_topics` — count nothing but
+  idle and the margin.
 - The indexer's estimate leaves out a training of an index's dictionary:
   the sample it reads and the memory the trainer works in.
 - The verifier's, the ACL servers' and the admin server's estimates leave
@@ -1109,9 +1106,12 @@ to the millisecond (`2026-11-29T09:00:00.000Z`).
   `unrecognised_entries` from the indexer's page. They are read in one scrape
   after the databases, so they and the other records are of slightly
   different moments.
-- It reads at most 4 MiB of the metrics server's answer, and has the whole
-  answer within 60 s of beginning to connect. An answer longer than that,
-  or later, is a `failed` scrape.
+- It reads at most 4 MiB of raw wire bytes from the metrics server's
+  answer (headers, chunk framing, trailers and body combined) within 60 s
+  of beginning to connect, decoding both chunked (`HTTP/1.1`) and
+  non-chunked answers. An answer that exceeds that cap, takes longer, or
+  carries malformed, conflicting or truncated framing is a `failed`
+  scrape.
 - A missing data directory, or one without a control database (as before
   the server first ran with an admin socket), reads as an empty
   registry: no `topic` and no `identity` record, followed by the
