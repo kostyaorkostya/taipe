@@ -184,10 +184,11 @@ material those registers held at the crash.
 Whoever the metrics socket's file permissions admit
 ([operations.md](operations.md#metrics)). It learns counts and timings
 of the whole server: what each process records, aggregate storage tree
-sizes and data-filesystem capacity, the state of each process
-(its starts and when it last started, its exits and why each last one
-failed, whether it runs), the kills under memory pressure, each fault
-chaos injected, and the build's SHA-256, its version and
+sizes and data-filesystem capacity, each cgroup's memory, CPU,
+out-of-memory kills and memory and I/O pressure, the state of each
+process (its starts and when it last started, its exits and why each
+last one failed, whether it runs), the kills under memory pressure,
+each fault chaos injected, and the build's SHA-256, its version and
 `starter.build_label`. When `starter.metrics_max_topics` is above 0, it
 also learns up to that many live topic ids and their names at server
 startup (from `taipe_topic_info`) and their per-topic metrics, with
@@ -231,7 +232,11 @@ memory move: a few bits per restart of its group, at the pace the
 restart backoff allows, per kill under memory pressure, at the pace the
 starter's relief allows, and per kill by the kernel's out-of-memory
 killer, at the pace of the killed process's restarts
-([ADR 0041](decisions/0041-metrics-are-pages-the-starter-keeps.md)). In
+([ADR 0041](decisions/0041-metrics-are-pages-the-starter-keeps.md)).
+Under delegated cgroups, every process — the key holders and the
+verifier included — can also move its own cgroup's memory, CPU and
+pressure metrics at the 5 s cadence of the starter's cgroup samples
+([spec/processes.md](spec/processes.md#metrics-pages)). In
 addition, any process with a writable temporary directory or tree —
 including the verifier, the workers, the indexer, the ACL servers, the
 admin server and the backup server — can move the starter's storage
