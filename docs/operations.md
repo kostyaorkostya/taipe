@@ -997,6 +997,9 @@ Byte counts say which bytes they count:
 | `taipe_query_docs_checked_total` | counter | query-worker |  | Docs whose text the query worker's searches read back and matched against their terms and excluded terms, those of searches that failed included. |
 | `taipe_query_hits_total` | counter | query-worker |  | Hits on the pages the query worker's searches returned. |
 
+When `temp.path` is on a separate mount or quota from `data`,
+`taipe_storage_filesystem_*` measures `data`'s filesystem only.
+
 ### Per-topic metrics
 
 Every metric of the per-topic metrics pages, exported when
