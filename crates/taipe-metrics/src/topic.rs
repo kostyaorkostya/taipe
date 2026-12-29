@@ -1759,6 +1759,22 @@ mod tests {
                 .kind(),
             io::ErrorKind::InvalidData
         );
+        let too_many_slots = SharedTable::create(
+            (TopicManifest::MAX_TOPICS + 2) * fixture::TABLE.slots_for("starter"),
+        )
+        .unwrap();
+        assert_eq!(
+            ReadOnlyTopicPage::map(
+                reopened_read_only(&too_many_slots),
+                &fixture::TABLE,
+                "starter",
+                TopicManifest::MAX_TOPICS + 1,
+            )
+            .err()
+            .unwrap()
+            .kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     #[test]
@@ -1821,5 +1837,202 @@ mod tests {
         assert!(text.lines().any(|line| {
             line == "taipe_storage_topic_log_bytes{process=\"starter\",topic=\"other\"} 18446744073709551615"
         }));
+    }
+
+    #[test]
+    fn topic_labels_names_manifest_errors_and_read_only_accessors() {
+        assert_eq!(QueryTopicMethod::Search.index(), 0);
+        assert_eq!(QueryTopicMethod::Show.index(), 1);
+        assert_eq!(QueryTopicMethod::Search.value(), "search");
+        assert_eq!(QueryTopicMethod::Show.value(), "show");
+
+        let empty = TopicManifest::empty();
+        assert!(empty.is_empty());
+        let manifest = TopicManifest::new(vec![entry(0x01, "alpha"), entry(0x02, "beta")]).unwrap();
+        assert!(!manifest.is_empty());
+
+        let errors = [
+            (
+                ManifestError::TooManyTopics { count: 129 },
+                "topic manifest lists 129 topics, above the maximum of 128",
+            ),
+            (
+                ManifestError::InvalidNameLength { len: 0 },
+                "topic name length 0 is outside 1..=128",
+            ),
+            (
+                ManifestError::DuplicateId,
+                "topic manifest holds duplicate topic ids",
+            ),
+            (
+                ManifestError::InvalidLength { len: 3 },
+                "topic manifest length 3 is outside 4..=18692",
+            ),
+            (ManifestError::Truncated, "topic manifest is truncated"),
+            (
+                ManifestError::OutOfOrderOrDuplicate,
+                "topic manifest ids are not strictly ascending",
+            ),
+            (
+                ManifestError::InvalidUtf8,
+                "topic manifest name is not valid UTF-8",
+            ),
+            (
+                ManifestError::TrailingBytes,
+                "topic manifest holds trailing bytes",
+            ),
+        ];
+        for (error, expected) in errors {
+            assert_eq!(error.to_string(), expected);
+        }
+
+        assert_eq!(
+            INGEST_TOPIC_APPENDS.name(),
+            "taipe_ingest_topic_appends_total"
+        );
+        assert_eq!(
+            STORAGE_TOPIC_LOG_BYTES.name(),
+            "taipe_storage_topic_log_bytes"
+        );
+        assert_eq!(
+            QUERY_TOPIC_RUN_DURATION.name(),
+            "taipe_query_topic_run_duration_seconds"
+        );
+        assert_eq!(
+            QUERY_TOPIC_RUN_DURATION.at(QueryTopicMethod::Show).name(),
+            "taipe_query_topic_run_duration_seconds"
+        );
+
+        let ingest_fd =
+            TopicMetricsPage::create(&TOPIC_TABLE, "ingest-worker", manifest.len()).unwrap();
+        let ingest_page =
+            TopicMetricsPage::start(&ingest_fd, &TOPIC_TABLE, "ingest-worker", &manifest).unwrap();
+        let ingest_ro = ReadOnlyTopicPage::map(
+            reopened_read_only(&ingest_fd),
+            &TOPIC_TABLE,
+            "ingest-worker",
+            manifest.len(),
+        )
+        .unwrap();
+        let mem = MemoryTopicMetrics::new(&manifest);
+
+        assert_eq!(TopicMetricsRead::tracked_len(&ingest_page), 2);
+        assert_eq!(TopicMetricsRead::tracked_len(&ingest_ro), 2);
+        assert_eq!(TopicMetricsRead::tracked_len(&mem), 2);
+        assert_eq!(TopicMetricsWrite::tracked_len(&ingest_page), 2);
+        assert_eq!(TopicMetricsWrite::tracked_len(&mem), 2);
+
+        ingest_page.add(id(0x01), INGEST_TOPIC_APPENDS, 5);
+        ingest_page.add(id(0x02), INGEST_TOPIC_APPENDS, 11);
+        ingest_page.add(id(0x99), INGEST_TOPIC_APPENDS, 17);
+        assert_eq!(
+            ingest_ro.counter(TopicSlot::Tracked(0), INGEST_TOPIC_APPENDS),
+            5
+        );
+        assert_eq!(
+            ingest_ro.counter(TopicSlot::Tracked(1), INGEST_TOPIC_APPENDS),
+            11
+        );
+        assert_eq!(
+            ingest_ro.counter(TopicSlot::Other, INGEST_TOPIC_APPENDS),
+            17
+        );
+    }
+
+    #[test]
+    fn topic_page_start_zeroes_all_gauges_across_multi_slot_stride() {
+        let manifest = TopicManifest::new(vec![entry(0x01, "alpha"), entry(0x02, "beta")]).unwrap();
+        assert_eq!(TOPIC_TABLE.slots_for("starter"), 2);
+
+        let fd = TopicMetricsPage::create(&TOPIC_TABLE, "starter", manifest.len()).unwrap();
+        let page = TopicMetricsPage::start(&fd, &TOPIC_TABLE, "starter", &manifest).unwrap();
+        STORAGE_TOPIC_LOG_BYTES
+            .set_snapshot(&page, [(id(0x01), 10), (id(0x02), 20), (id(0x99), 30)]);
+        STORAGE_TOPIC_INDEX_BYTES
+            .set_snapshot(&page, [(id(0x01), 40), (id(0x02), 50), (id(0x99), 60)]);
+        assert_eq!(
+            page.gauge(TopicSlot::Tracked(0), STORAGE_TOPIC_LOG_BYTES),
+            10
+        );
+        assert_eq!(
+            page.gauge(TopicSlot::Tracked(1), STORAGE_TOPIC_LOG_BYTES),
+            20
+        );
+        assert_eq!(page.gauge(TopicSlot::Other, STORAGE_TOPIC_LOG_BYTES), 30);
+        assert_eq!(
+            page.gauge(TopicSlot::Tracked(0), STORAGE_TOPIC_INDEX_BYTES),
+            40
+        );
+        assert_eq!(
+            page.gauge(TopicSlot::Tracked(1), STORAGE_TOPIC_INDEX_BYTES),
+            50
+        );
+        assert_eq!(page.gauge(TopicSlot::Other, STORAGE_TOPIC_INDEX_BYTES), 60);
+        drop(page);
+
+        let restarted = TopicMetricsPage::start(&fd, &TOPIC_TABLE, "starter", &manifest).unwrap();
+        for slot in [
+            TopicSlot::Tracked(0),
+            TopicSlot::Tracked(1),
+            TopicSlot::Other,
+        ] {
+            assert_eq!(
+                restarted.gauge(slot, STORAGE_TOPIC_LOG_BYTES),
+                0,
+                "{slot:?}"
+            );
+            assert_eq!(
+                restarted.gauge(slot, STORAGE_TOPIC_INDEX_BYTES),
+                0,
+                "{slot:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn topic_page_accepts_max_topics_and_snapshots_every_slot() {
+        let entries: Vec<TopicEntry> = (0..TopicManifest::MAX_TOPICS)
+            .map(|i| {
+                #[expect(clippy::cast_possible_truncation)]
+                entry(i as u8, &format!("topic-{i:03}"))
+            })
+            .collect();
+        let manifest = TopicManifest::new(entries).unwrap();
+        assert_eq!(manifest.len(), TopicManifest::MAX_TOPICS);
+
+        let fd =
+            TopicMetricsPage::create(&TOPIC_TABLE, "starter", TopicManifest::MAX_TOPICS).unwrap();
+        let page = TopicMetricsPage::start(&fd, &TOPIC_TABLE, "starter", &manifest).unwrap();
+        let ro = ReadOnlyTopicPage::map(
+            reopened_read_only(&fd),
+            &TOPIC_TABLE,
+            "starter",
+            TopicManifest::MAX_TOPICS,
+        )
+        .unwrap();
+
+        let mut values: Vec<([u8; 16], u64)> = (0..TopicManifest::MAX_TOPICS)
+            .map(|i| {
+                #[expect(clippy::cast_possible_truncation)]
+                (id(i as u8), (i as u64 + 1) * 100)
+            })
+            .collect();
+        values.push((id(0xfe), 500));
+        values.push((id(0xff), 700));
+        STORAGE_TOPIC_LOG_BYTES.set_snapshot(&page, values);
+
+        for i in 0..TopicManifest::MAX_TOPICS {
+            let expected = (i as u64 + 1) * 100;
+            assert_eq!(
+                page.gauge(TopicSlot::Tracked(i), STORAGE_TOPIC_LOG_BYTES),
+                expected
+            );
+            assert_eq!(
+                ro.gauge(TopicSlot::Tracked(i), STORAGE_TOPIC_LOG_BYTES),
+                expected
+            );
+        }
+        assert_eq!(page.gauge(TopicSlot::Other, STORAGE_TOPIC_LOG_BYTES), 1200);
+        assert_eq!(ro.gauge(TopicSlot::Other, STORAGE_TOPIC_LOG_BYTES), 1200);
     }
 }

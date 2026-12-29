@@ -810,7 +810,10 @@ mod tests {
     use std::collections::HashSet;
     use std::time::Duration;
 
-    use super::{Buckets, Cgroup, CounterUnit, Kind, Label, Metric, Process, TABLE, Table, Unit};
+    use super::{
+        Buckets, Cgroup, CounterUnit, Kind, Label, Metric, PressureKind, Process, StorageTree,
+        TABLE, Table, Unit,
+    };
     use crate::conformance::{
         self, APPENDS, BEHIND, COMMIT_DURATION, FAILED, Method, RUN_DURATION, Reason,
     };
@@ -968,6 +971,30 @@ mod tests {
             "taipe_storage_filesystem_available_bytes{process=\"starter\"} 0",
         ] {
             assert!(samples.contains(&line), "{line}");
+        }
+    }
+
+    #[test]
+    fn storage_tree_and_pressure_kind_label_indices_match_values() {
+        for (expected, (tree, value)) in [
+            (StorageTree::Logs, "logs"),
+            (StorageTree::Indexes, "indexes"),
+            (StorageTree::Control, "control"),
+            (StorageTree::Tmp, "tmp"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(tree.index(), expected);
+            assert_eq!(tree.value(), value);
+        }
+        for (expected, (kind, value)) in
+            [(PressureKind::Some, "some"), (PressureKind::Full, "full")]
+                .into_iter()
+                .enumerate()
+        {
+            assert_eq!(kind.index(), expected);
+            assert_eq!(kind.value(), value);
         }
     }
 
