@@ -426,16 +426,18 @@ impl Stream for FaultStream {
     }
 }
 
-fn handshake_fault(stream: FaultStream) -> ConnectError {
-    Connection::handshake(
-        stream,
-        &credential(PublicKey::of(&SERVER).0),
-        SystemClock.now() + ANSWERED,
-        Arc::new(taipe_wire::OsRandom),
-        Rc::new(SystemClock),
-    )
-    .err()
-    .unwrap()
+impl FaultStream {
+    fn handshake(self) -> ConnectError {
+        Connection::handshake(
+            self,
+            &credential(PublicKey::of(&SERVER).0),
+            SystemClock.now() + ANSWERED,
+            Arc::new(taipe_wire::OsRandom),
+            Rc::new(SystemClock),
+        )
+        .err()
+        .unwrap()
+    }
 }
 
 #[test]
@@ -446,11 +448,12 @@ fn a_reset_or_broken_pipe_before_any_reply_byte_is_closed() {
         ("write broken pipe", Some(io::ErrorKind::BrokenPipe), None),
         ("write reset", Some(io::ErrorKind::ConnectionReset), None),
     ] {
-        let error = handshake_fault(FaultStream {
+        let error = FaultStream {
             write_error,
             partial_reply: &[],
             read_error,
-        });
+        }
+        .handshake();
         assert!(matches!(error, ConnectError::Closed), "{label}: {error}");
     }
 }
@@ -458,11 +461,12 @@ fn a_reset_or_broken_pipe_before_any_reply_byte_is_closed() {
 #[test]
 fn a_reset_or_broken_pipe_after_partial_reply_bytes_is_io_error() {
     for kind in [io::ErrorKind::ConnectionReset, io::ErrorKind::BrokenPipe] {
-        let error = handshake_fault(FaultStream {
+        let error = FaultStream {
             write_error: None,
             partial_reply: &[0x5a; 10],
             read_error: Some(kind),
-        });
+        }
+        .handshake();
         let ConnectError::Io(cause) = &error else {
             panic!("{kind:?}: {error}");
         };
@@ -476,11 +480,12 @@ fn a_non_close_io_error_before_any_reply_byte_stays_io_error() {
         ("write timed out", Some(io::ErrorKind::TimedOut), None),
         ("read timed out", None, Some(io::ErrorKind::TimedOut)),
     ] {
-        let error = handshake_fault(FaultStream {
+        let error = FaultStream {
             write_error,
             partial_reply: &[],
             read_error,
-        });
+        }
+        .handshake();
         let ConnectError::Io(cause) = &error else {
             panic!("{label}: {error}");
         };
@@ -505,15 +510,11 @@ fn a_peer_that_drops_an_unread_hello_is_closed() {
     .unwrap();
     assert!(matches!(error, ConnectError::Closed), "tcp: {error}");
 
-    let error = shake(
-        pair(|stream| {
-            drop(stream);
-        }),
-        PublicKey::of(&SERVER).0,
-        SystemClock.now() + ANSWERED,
-    )
-    .err()
-    .unwrap();
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    drop(theirs);
+    let error = shake(ours, PublicKey::of(&SERVER).0, SystemClock.now() + ANSWERED)
+        .err()
+        .unwrap();
     assert!(matches!(error, ConnectError::Closed), "unix: {error}");
 }
 
