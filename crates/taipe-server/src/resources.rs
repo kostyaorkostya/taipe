@@ -183,8 +183,8 @@ impl Process {
     /// What a store's batch takes decoded at most, in its encoded bytes:
     /// measured at 8 for entries of one byte, an empty path and harness.
     const BACKUP_BATCH_DECODED: u64 = 8;
-    /// Worst-case rendered bytes per topic slot across starter and all
-    /// worker per-topic metrics (including `taipe_topic_info` with max-length
+    /// Worst-case rendered bytes per topic slot across all per-topic
+    /// metrics owners (including `taipe_topic_info` with max-length
     /// escaped names and histograms at `u64::MAX`), rounded up from ~16.1 KiB.
     const METRICS_BYTES_PER_TOPIC: u64 = 20 << 10;
     /// Concurrent buffered scrape answers plus up to 2x transient `Vec`
