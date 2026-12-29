@@ -13,7 +13,7 @@ use taipe_core::index::{
     Watch,
 };
 use taipe_core::log::{Lsn, ReadLimit, Sampling, TopicId};
-use taipe_metrics::{MetricsWrite, table};
+use taipe_metrics::{MetricsWrite, TopicMetricsWrite, table, topic};
 use tracing::{debug, info, warn};
 
 use crate::fair::{Fair, nanos};
@@ -119,7 +119,11 @@ impl Heartbeat for TopicBeat<'_> {
 /// trains the index's dictionaries, until `stop` returns true. Looks for
 /// new and removed topics before every round, so a deleted topic's backlog
 /// is not indexed to its end, and waits `config.poll` whenever no topic
-/// has work. Records what it does into `metrics`.
+/// has work. Records what it does into `metrics` and `topic_metrics`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each is a part its process hands the indexer"
+)]
 pub fn run(
     config: &Config,
     topics: &mut dyn Indexes,
@@ -128,6 +132,7 @@ pub fn run(
     stop: &dyn Fn() -> bool,
     clock: Box<dyn Clock>,
     metrics: &dyn MetricsWrite,
+    topic_metrics: &dyn TopicMetricsWrite,
 ) {
     let indexer = Indexer::new(
         parsers,
@@ -136,7 +141,7 @@ pub fn run(
             bytes: config.batch_bytes,
         },
     );
-    let mut scheduler = Scheduler::new(indexer, clock, config.poll, metrics);
+    let mut scheduler = Scheduler::new(indexer, clock, config.poll, metrics, topic_metrics);
     watchdog.serving();
     while !stop() {
         scheduler.discover(topics).report();
@@ -158,6 +163,7 @@ pub struct Scheduler<'m> {
     fair: Fair<TopicId, ()>,
     clock: Box<dyn Clock>,
     metrics: &'m dyn MetricsWrite,
+    topic_metrics: &'m dyn TopicMetricsWrite,
     /// The least time between two readings of every topic's log end.
     poll: Duration,
     /// When every topic's log end was last read.
@@ -212,13 +218,14 @@ impl<'m> Scheduler<'m> {
     const LAG: Duration = Duration::from_millis(250);
 
     /// Returns a scheduler that tells the time by `clock`, records what it
-    /// does into `metrics`, and reads every topic's log end at the start of
-    /// a round once `poll` has passed since it last did.
+    /// does into `metrics` and `topic_metrics`, and reads every topic's log
+    /// end at the start of a round once `poll` has passed since it last did.
     pub fn new(
         indexer: Indexer,
         clock: Box<dyn Clock>,
         poll: Duration,
         metrics: &'m dyn MetricsWrite,
+        topic_metrics: &'m dyn TopicMetricsWrite,
     ) -> Self {
         Self {
             indexer,
@@ -226,6 +233,7 @@ impl<'m> Scheduler<'m> {
             fair: Fair::new(nanos(Self::LAG)),
             clock,
             metrics,
+            topic_metrics,
             poll,
             polled: None,
         }
@@ -318,6 +326,7 @@ impl<'m> Scheduler<'m> {
                 watchdog,
                 &*self.clock,
                 self.metrics,
+                self.topic_metrics,
             );
             let cost = self.clock.now().saturating_duration_since(started);
             self.fair.settle(topic, 0, nanos(cost));
@@ -367,6 +376,12 @@ impl<'m> Scheduler<'m> {
         self.metrics.set(
             table::INDEX_LARGEST_TOPIC_ENTRIES_BEHIND,
             behind.max().unwrap_or(0),
+        );
+        topic::INDEX_TOPIC_ENTRIES_BEHIND.set_snapshot(
+            self.topic_metrics,
+            self.states
+                .iter()
+                .map(|(&topic, state)| (topic.0, state.lag())),
         );
     }
 }
@@ -471,6 +486,10 @@ impl State {
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each is a part of one topic's turn"
+)]
 fn turn(
     indexer: &Indexer,
     topic: TopicId,
@@ -479,6 +498,7 @@ fn turn(
     watchdog: &dyn Watchdog,
     clock: &dyn Clock,
     metrics: &dyn MetricsWrite,
+    topic_metrics: &dyn TopicMetricsWrite,
 ) -> Result<bool, IndexError> {
     let Indexing {
         log,
@@ -527,11 +547,11 @@ fn turn(
     let started = clock.now();
     match indexer.step(log, index, watch) {
         Ok(Step::Indexed(batch)) => {
-            metrics.time(
-                table::INDEX_BATCH_DURATION,
-                clock.now().saturating_duration_since(started),
-            );
+            let took = clock.now().saturating_duration_since(started);
+            metrics.time(table::INDEX_BATCH_DURATION, took);
+            topic_metrics.time(topic.0, topic::INDEX_TOPIC_BATCH_DURATION, took);
             metrics.add(table::INDEX_ENTRIES, batch.entries);
+            topic_metrics.add(topic.0, topic::INDEX_TOPIC_ENTRIES, batch.entries);
             metrics.add(table::INDEX_LINE_BYTES, batch.line_bytes);
             metrics.add(table::INDEX_DOCS, batch.docs);
             metrics.add(table::INDEX_DOC_TEXT_BYTES, batch.doc_text_bytes);

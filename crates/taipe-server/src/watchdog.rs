@@ -1111,8 +1111,13 @@ mod tests {
             ReadLimit::entries(1),
         );
         let metrics = taipe_metrics::MemoryMetrics::new();
-        let mut scheduler =
-            Scheduler::new(indexer, Box::new(SystemClock), Duration::ZERO, &metrics);
+        let mut scheduler = Scheduler::new(
+            indexer,
+            Box::new(SystemClock),
+            Duration::ZERO,
+            &metrics,
+            &taipe_metrics::NoopTopicMetrics,
+        );
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             scheduler.discover(topics);
             while scheduler.round(topics, &Crashing(&watched)).worked {}

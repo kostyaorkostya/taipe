@@ -609,6 +609,7 @@ pub fn indexer(
     stop: &dyn Fn() -> bool,
     clock: Arc<dyn Clock + Send + Sync>,
     metrics: &Arc<dyn MetricsWrite + Send + Sync>,
+    topic_metrics: &dyn TopicMetricsWrite,
 ) -> io::Result<()> {
     let mut topics = SqliteIndexes::new(&config.data, config.line_ceiling);
     let _checkpointer = topics.checkpointer(
@@ -626,6 +627,7 @@ pub fn indexer(
         stop,
         Box::new(clock),
         &**metrics,
+        topic_metrics,
     );
     Ok(())
 }

@@ -979,6 +979,7 @@ fn sqlite_indexes_are_built_and_follow_their_logs() {
         Box::new(taipe_core::clock::SystemClock),
         Duration::ZERO,
         &metrics,
+        &taipe_metrics::NoopTopicMetrics,
     );
 
     settle(&mut scheduler, &mut topics);
@@ -1005,6 +1006,7 @@ fn sqlite_indexes_go_once_their_logs_are_removed() {
         Box::new(taipe_core::clock::SystemClock),
         Duration::ZERO,
         &metrics,
+        &taipe_metrics::NoopTopicMetrics,
     );
     settle(&mut scheduler, &mut topics);
     assert!(index_path(data.path(), TOPIC).is_file());
@@ -1060,6 +1062,7 @@ fn an_index_removal_cut_short_is_finished_by_the_next_discovery() {
         Box::new(taipe_core::clock::SystemClock),
         Duration::ZERO,
         &metrics,
+        &taipe_metrics::NoopTopicMetrics,
     );
     settle(&mut scheduler, &mut topics);
     drop(topics);
@@ -1073,6 +1076,7 @@ fn an_index_removal_cut_short_is_finished_by_the_next_discovery() {
         Box::new(taipe_core::clock::SystemClock),
         Duration::ZERO,
         &metrics,
+        &taipe_metrics::NoopTopicMetrics,
     )
     .discover(&mut topics);
     assert_eq!(round.removed, [TOPIC]);
@@ -1120,6 +1124,7 @@ fn the_indexer_indexes_claude_code_transcripts_until_stopped() {
         },
         Arc::new(taipe_core::clock::SystemClock),
         &(Arc::clone(&metrics) as Arc<dyn taipe_metrics::MetricsWrite + Send + Sync>),
+        &taipe_metrics::NoopTopicMetrics,
     )
     .unwrap();
     assert!(checkpointed());

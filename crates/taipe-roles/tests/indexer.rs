@@ -20,7 +20,10 @@ use taipe_core::log::{
     Digest, End, Entry, EntryMeta, Harness, IdentityStreams, LogRead, Lsn, MemoryLog, ReadLimit,
     Stopped, StorageError, StreamId, TopicId, TrainError, Trainable, Trained,
 };
-use taipe_metrics::{MemoryMetrics, MetricsRead, MetricsWrite as _, table};
+use taipe_metrics::{
+    MemoryMetrics, MetricsRead, MetricsWrite as _, NoopTopicMetrics, TopicEntry, TopicManifest,
+    TopicMetricsPage, TopicMetricsRead as _, TopicSlot, table, topic,
+};
 use taipe_roles::indexer::{Config, Round, Scheduler, Suspect, Unwatched, Watchdog, run};
 
 const A: TopicId = TopicId([1; 16]);
@@ -51,6 +54,7 @@ fn scheduler(batch: usize) -> Scheduler<'static> {
         Box::new(taipe_core::clock::SystemClock),
         Duration::ZERO,
         &*METRICS,
+        &NoopTopicMetrics,
     )
 }
 
@@ -68,6 +72,7 @@ impl Clock {
             Box::new(self.clone()),
             Duration::ZERO,
             &*METRICS,
+            &NoopTopicMetrics,
         )
     }
 }
@@ -269,8 +274,13 @@ fn indexing_counts_entries_and_docs_and_the_lag_reads_zero_once_caught_up() {
     topics.insert(A, log_of(A, &["a1", "a2", "a3", "a4", "a5"]));
     topics.insert(B, log_of(B, &["b1", "b2", "b3"]));
     let metrics = MemoryMetrics::new();
-    let mut scheduler =
-        Scheduler::new(indexer(2), Box::new(Clock::new()), Duration::ZERO, &metrics);
+    let mut scheduler = Scheduler::new(
+        indexer(2),
+        Box::new(Clock::new()),
+        Duration::ZERO,
+        &metrics,
+        &NoopTopicMetrics,
+    );
     scheduler.discover(&mut topics);
 
     assert!(scheduler.round(&mut topics, &Unwatched).worked);
@@ -293,6 +303,97 @@ fn indexing_counts_entries_and_docs_and_the_lag_reads_zero_once_caught_up() {
     let [topics_behind, behind, largest] = lag(&metrics);
     assert_eq!(topics_behind, 1);
     assert!(behind > 0 && behind == largest, "{behind} {largest}");
+}
+
+#[test]
+fn per_topic_index_metrics_track_lag_overflow_removal_and_restart() {
+    let snapshot = |page: &TopicMetricsPage, slot: TopicSlot| {
+        let hist = page.histogram(slot, topic::INDEX_TOPIC_BATCH_DURATION);
+        (
+            page.counter(slot, topic::INDEX_TOPIC_ENTRIES),
+            page.gauge(slot, topic::INDEX_TOPIC_ENTRIES_BEHIND),
+            hist.buckets.iter().sum::<u64>() + hist.above,
+        )
+    };
+    let manifest = TopicManifest::new(vec![TopicEntry {
+        id: A.0,
+        name: "alpha".to_owned(),
+    }])
+    .unwrap();
+    let page_fd = TopicMetricsPage::create(&topic::TOPIC_TABLE, "indexer", manifest.len()).unwrap();
+    let page =
+        TopicMetricsPage::start(&page_fd, &topic::TOPIC_TABLE, "indexer", &manifest).unwrap();
+
+    let mut topics = MemoryIndexes::default();
+    topics.insert(A, log_of(A, &["a1", "a2", "a3", "a4", "a5"]));
+    topics.insert(B, log_of(B, &["b1", "b2", "b3"]));
+    topics.insert(C, log_of(C, &["c1", "c2"]));
+    let metrics = MemoryMetrics::new();
+    let mut scheduler = Scheduler::new(
+        indexer(2),
+        Box::new(Clock::new()),
+        Duration::ZERO,
+        &metrics,
+        &page,
+    );
+    scheduler.discover(&mut topics);
+
+    assert!(scheduler.round(&mut topics, &Unwatched).worked);
+    assert_eq!(snapshot(&page, TopicSlot::Tracked(0)), (2, 3, 1));
+    assert_eq!(snapshot(&page, TopicSlot::Other), (4, 1, 2));
+
+    assert!(settle(&mut scheduler, &mut topics, &Unwatched).is_empty());
+    assert_eq!(snapshot(&page, TopicSlot::Tracked(0)), (5, 0, 3));
+    assert_eq!(snapshot(&page, TopicSlot::Other), (5, 0, 3));
+
+    for (id, lines) in [
+        (A, &["a6\n", "a7\n", "a8\n", "a9\n"][..]),
+        (B, &["b4\n", "b5\n", "b6\n"][..]),
+        (C, &["c3\n", "c4\n", "c5\n", "c6\n"][..]),
+    ] {
+        push(topics.log_mut(id).unwrap(), &stream(1, "a"), "lines", lines);
+    }
+    assert!(scheduler.round(&mut topics, &Unwatched).worked);
+    assert_eq!(snapshot(&page, TopicSlot::Tracked(0)), (7, 2, 4));
+    assert_eq!(snapshot(&page, TopicSlot::Other), (9, 3, 5));
+
+    topics.remove_log(A);
+    scheduler.discover(&mut topics);
+    scheduler.round(&mut topics, &Unwatched);
+    assert_eq!(
+        page.gauge(TopicSlot::Tracked(0), topic::INDEX_TOPIC_ENTRIES_BEHIND),
+        0
+    );
+
+    push(
+        topics.log_mut(B).unwrap(),
+        &stream(1, "a"),
+        "lines",
+        &["b7\n", "b8\n", "b9\n"],
+    );
+    scheduler.round(&mut topics, &Unwatched);
+    assert_eq!(
+        page.gauge(TopicSlot::Other, topic::INDEX_TOPIC_ENTRIES_BEHIND),
+        1
+    );
+
+    let (a_before, other_before) = (
+        snapshot(&page, TopicSlot::Tracked(0)),
+        snapshot(&page, TopicSlot::Other),
+    );
+    drop(scheduler);
+    drop(page);
+
+    let restarted =
+        TopicMetricsPage::start(&page_fd, &topic::TOPIC_TABLE, "indexer", &manifest).unwrap();
+    assert_eq!(
+        snapshot(&restarted, TopicSlot::Tracked(0)),
+        (a_before.0, 0, a_before.2)
+    );
+    assert_eq!(
+        snapshot(&restarted, TopicSlot::Other),
+        (other_before.0, 0, other_before.2)
+    );
 }
 
 /// Returns a log of `topic` holding one entry of each of `harnesses`, in
@@ -344,7 +445,13 @@ fn an_entry_of_a_harness_with_no_parser_counts_once_each_time_an_index_folds_it(
         Parsers::new(2, 1 << 20).with(Harness::from("lines"), Box::new(Lines)),
         ReadLimit::entries(16),
     );
-    let mut rebuilt = Scheduler::new(rebuilding, Box::new(Clock::new()), Duration::ZERO, &metrics);
+    let mut rebuilt = Scheduler::new(
+        rebuilding,
+        Box::new(Clock::new()),
+        Duration::ZERO,
+        &metrics,
+        &NoopTopicMetrics,
+    );
     assert!(settle(&mut rebuilt, &mut topics, &Unwatched).is_empty());
     assert_eq!(unrecognised(), 6, "other parsers rebuild the index");
 }
@@ -373,7 +480,13 @@ fn polling<'m>(
     poll: Duration,
     metrics: &'m MemoryMetrics,
 ) -> Scheduler<'m> {
-    Scheduler::new(indexer(batch), Box::new(clock.clone()), poll, metrics)
+    Scheduler::new(
+        indexer(batch),
+        Box::new(clock.clone()),
+        poll,
+        metrics,
+        &NoopTopicMetrics,
+    )
 }
 
 #[test]
@@ -617,6 +730,7 @@ fn an_index_over_a_log_replaced_by_the_same_entries_keeps_their_first_stored_tim
             Box::new(Clock::new()),
             Duration::ZERO,
             &*METRICS,
+            &NoopTopicMetrics,
         )
     };
     let mut topics = MemoryIndexes::default();
@@ -1128,6 +1242,7 @@ fn a_training_is_charged_to_its_topic_like_a_batch() {
         Box::new(clock.clone()),
         Duration::ZERO,
         &metrics,
+        &NoopTopicMetrics,
     );
 
     let log = reported::Log::start();
@@ -1170,7 +1285,13 @@ fn a_failed_training_backs_off_and_indexing_goes_on() {
     topics.insert(A, long_lines(A, 0, 50));
     let log = reported::Log::start();
     let metrics = MemoryMetrics::new();
-    let mut scheduler = Scheduler::new(indexer(1), Box::new(SystemClock), Duration::ZERO, &metrics);
+    let mut scheduler = Scheduler::new(
+        indexer(1),
+        Box::new(SystemClock),
+        Duration::ZERO,
+        &metrics,
+        &NoopTopicMetrics,
+    );
     assert!(settle(&mut scheduler, &mut topics, &Unwatched).is_empty());
     assert_eq!(
         topics.trainer.trained(A),
@@ -1596,6 +1717,7 @@ fn a_reset_index_counts_its_whole_log_while_its_first_step_fails() {
         Box::new(Clock::new()),
         Duration::from_secs(1),
         &metrics,
+        &NoopTopicMetrics,
     );
 
     scheduler.discover(&mut topics);
@@ -1707,6 +1829,7 @@ fn the_indexer_reads_the_log_ends_again_once_its_poll_has_passed() {
         },
         Box::new(Ticking(Cell::new(SystemClock.now()))),
         &MemoryMetrics::new(),
+        &NoopTopicMetrics,
     );
     assert!(ends.get() >= 3, "{} readings", ends.get());
 }
@@ -1730,6 +1853,7 @@ fn a_running_indexer_serves_before_its_loop() {
         },
         Box::new(Clock(Rc::new(Cell::new(Instant::from_nanos(1))))),
         &*METRICS,
+        &NoopTopicMetrics,
     );
     assert_eq!(recorder.served.get(), Some(0));
     assert_eq!(*recorder.beats.borrow(), [None, None]);

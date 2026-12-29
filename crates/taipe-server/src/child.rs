@@ -380,6 +380,7 @@ impl Child {
             }
             Process::Indexer => {
                 let stopped = self.watch_stop(|| {})?;
+                let topic_metrics = self.topic_metrics();
                 let page = self.heartbeat;
                 let metrics: Arc<dyn MetricsWrite + Send + Sync> = Arc::new(self.metrics);
                 crate::indexer(
@@ -388,6 +389,7 @@ impl Child {
                     &|| stopped.load(Ordering::Relaxed),
                     Arc::new(SystemClock),
                     &metrics,
+                    &*topic_metrics,
                 )?;
                 Ok(())
             }
