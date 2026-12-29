@@ -365,8 +365,9 @@ struct Starter {
     next_storage_sample: Instant,
     pressure: Option<Pressure>,
     limits: Limits,
-    /// The starter's own hard `RLIMIT_DATA`, which caps its processes' where
-    /// no memory controller holds their memory.
+    /// The starter's own hard `RLIMIT_DATA` (clamped strictly below
+    /// `RLIM_INFINITY`), which caps its processes' where no memory controller
+    /// holds their memory.
     data_cap: Option<u64>,
     oom_score_adj: i32,
     chaos: Option<Chaos>,
@@ -823,7 +824,8 @@ impl Starter {
         let private = !cgroups
             .as_ref()
             .is_some_and(|cgroups| cgroups.has(Controller::Memory));
-        let data_cap = private.then(|| getrlimit(Resource::Data).maximum.unwrap_or(u64::MAX));
+        let data_cap = private
+            .then(|| CgroupSampler::finite_data_limit(u64::MAX, getrlimit(Resource::Data).maximum));
         Self::report_limits(cgroups.as_ref(), &limits);
         Ok((cgroups, startup, limits, data_cap))
     }
@@ -1756,14 +1758,18 @@ impl Starter {
         Some(Exit::of(status, oom_killed))
     }
 
+    fn data_rlimit(memory: u64, hard_limit: Option<u64>) -> Rlimit {
+        let limit = CgroupSampler::finite_data_limit(memory, hard_limit);
+        Rlimit {
+            current: Some(limit),
+            maximum: Some(limit),
+        }
+    }
+
     fn confine(&self, role: Process, child: &Child) -> io::Result<()> {
         let pid = Pid::from_child(child);
         if let Some(cap) = self.data_cap {
-            let limit = Some(self.limits.of(role).memory.min(cap));
-            let rlimit = Rlimit {
-                current: limit,
-                maximum: limit,
-            };
+            let rlimit = Self::data_rlimit(self.limits.of(role).memory, Some(cap));
             prlimit(Some(pid), Resource::Data, rlimit)?;
         }
         let ranked = fs::write(
@@ -3275,5 +3281,110 @@ mod tests {
             page.counter(CGROUP_IO_PRESSURE.at((Cgroup::Server, PressureKind::Full))),
             0
         );
+    }
+
+    #[test]
+    fn confine_data_rlimit_never_passes_rlim_infinity_and_matches_metric() {
+        use std::sync::{Arc, Mutex};
+        use taipe_metrics::MetricsRead as _;
+        use taipe_metrics::table::{CGROUP_MEMORY_MAX, Cgroup};
+
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+
+        let saturated = Starter::data_rlimit(u64::MAX, None);
+        assert_ne!(
+            saturated,
+            Rlimit {
+                current: Some(u64::MAX),
+                maximum: Some(u64::MAX),
+            }
+        );
+        assert_eq!(
+            saturated,
+            Rlimit {
+                current: Some(CgroupSampler::MAX_FINITE_DATA_LIMIT),
+                maximum: Some(CgroupSampler::MAX_FINITE_DATA_LIMIT),
+            }
+        );
+        assert_eq!(Starter::data_rlimit(u64::MAX, Some(u64::MAX)), saturated);
+        assert_eq!(
+            Starter::data_rlimit(GIB, None),
+            Rlimit {
+                current: Some(GIB),
+                maximum: Some(GIB),
+            }
+        );
+        assert_eq!(
+            Starter::data_rlimit(GIB, Some(256 * MIB)),
+            Rlimit {
+                current: Some(256 * MIB),
+                maximum: Some(256 * MIB),
+            }
+        );
+        assert_eq!(
+            Starter::data_rlimit(32 * MIB, Some(256 * MIB)),
+            Rlimit {
+                current: Some(32 * MIB),
+                maximum: Some(32 * MIB),
+            }
+        );
+        assert_eq!(
+            Starter::data_rlimit(CgroupSampler::MAX_FINITE_DATA_LIMIT, None),
+            saturated
+        );
+
+        let huge = ServerConfig::for_test(
+            "[starter]\ncgroups = \"off\"\n[query.front]\nmax_connections = 1125899906842624\n",
+        );
+        let (_, startup, limits, data_cap) =
+            Starter::finish_limits(&huge, None, StartupCgroup::default(), 16 * GIB).unwrap();
+        assert_eq!(limits.of(Process::QueryFront).memory, u64::MAX);
+        let expected_cap = data_cap.unwrap();
+        assert!(expected_cap < u64::MAX);
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let now = Arc::new(Mutex::new(SystemClock.now()));
+        let mut starter = fake_starter(
+            dir.path(),
+            None,
+            startup,
+            huge,
+            limits,
+            Arc::clone(&now),
+            None,
+        );
+        starter.data_cap = data_cap;
+        starter.sample_cgroups();
+        let metric_cap = starter.pages.starter().gauge(
+            CGROUP_MEMORY_MAX.at(Cgroup::Process(taipe_metrics::table::Process::QueryFront)),
+        );
+        assert_eq!(metric_cap, expected_cap);
+        assert_eq!(
+            Starter::data_rlimit(starter.limits.of(Process::QueryFront).memory, data_cap),
+            Rlimit {
+                current: Some(metric_cap),
+                maximum: Some(metric_cap),
+            }
+        );
+
+        let mut child = Command::new("sleep").arg("600").spawn().unwrap();
+        let confine_result = starter.confine(Process::QueryFront, &child);
+        let limits_text = fs::read_to_string(format!("/proc/{}/limits", child.id())).unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        confine_result.unwrap();
+
+        let data_line = limits_text
+            .lines()
+            .find(|line| line.starts_with("Max data size"))
+            .expect("Max data size line in /proc/<pid>/limits");
+        let values: Vec<&str> = data_line
+            .strip_prefix("Max data size")
+            .unwrap()
+            .split_whitespace()
+            .collect();
+        assert_eq!(values[0], expected_cap.to_string());
+        assert_eq!(values[1], expected_cap.to_string());
     }
 }

@@ -470,12 +470,21 @@ pub struct CgroupSampler {
 
 impl CgroupSampler {
     pub const INTERVAL: Duration = Duration::from_secs(5);
+    /// Largest finite `RLIMIT_DATA` on 64-bit Linux; `u64::MAX` encodes
+    /// `RLIM_INFINITY` in `prlimit64(2)` and leaves the limit unlimited.
+    pub(crate) const MAX_FINITE_DATA_LIMIT: u64 = u64::MAX - 1;
 
     pub fn new(startup: StartupCgroup) -> Self {
         Self {
             startup,
             ..Self::default()
         }
+    }
+
+    pub(crate) fn finite_data_limit(memory: u64, hard_limit: Option<u64>) -> u64 {
+        memory
+            .min(hard_limit.unwrap_or(u64::MAX))
+            .min(Self::MAX_FINITE_DATA_LIMIT)
     }
 
     /// Samples `server` and every process cgroup, updating counter baselines
@@ -553,7 +562,7 @@ impl CgroupSampler {
     ) -> u64 {
         let chosen = limits.of(process).memory;
         let Some(cgroups) = cgroups.filter(|cgroups| cgroups.has(Controller::Memory)) else {
-            return chosen.min(data_cap.unwrap_or(u64::MAX));
+            return Self::finite_data_limit(chosen, data_cap);
         };
         match Cgroups::read_max(&cgroups.leaf(process).join(Cgroups::MEMORY_MAX)) {
             ReadMax::Limit(bytes) => bytes,
@@ -1683,5 +1692,49 @@ mod tests {
         fs::remove_file(pids_only.path().join("memory.max")).unwrap();
         let (server, _) = sampler.sample(Some(&cgroups), &unset.resources, &limits, None);
         assert_eq!(server.memory_max, 2 * GIB);
+    }
+
+    #[test]
+    fn process_memory_max_guards_against_rlim_infinity_on_saturated_limit() {
+        let huge = ServerConfig::for_test("[query.front]\nmax_connections = 1125899906842624\n");
+        let limits = Limits::new(&huge, None, 16 * GIB).unwrap();
+        assert_eq!(limits.of(Process::QueryFront).memory, u64::MAX);
+        let admin_limit = limits.of(Process::Admin).memory;
+        assert!(admin_limit < u64::MAX);
+
+        let mut sampler = CgroupSampler::default();
+        let (_, processes) = sampler.sample(None, &huge.resources, &limits, None);
+        assert_eq!(
+            process_delta(&processes, Process::QueryFront).memory_max,
+            CgroupSampler::MAX_FINITE_DATA_LIMIT
+        );
+        assert_eq!(
+            process_delta(&processes, Process::Admin).memory_max,
+            admin_limit
+        );
+
+        let (_, processes) = sampler.sample(None, &huge.resources, &limits, Some(u64::MAX));
+        assert_eq!(
+            process_delta(&processes, Process::QueryFront).memory_max,
+            CgroupSampler::MAX_FINITE_DATA_LIMIT
+        );
+
+        let cap = 256 << 20;
+        let (_, processes) = sampler.sample(None, &huge.resources, &limits, Some(cap));
+        assert_eq!(
+            process_delta(&processes, Process::QueryFront).memory_max,
+            cap
+        );
+        assert_eq!(
+            process_delta(&processes, Process::Admin).memory_max,
+            admin_limit
+        );
+
+        let (_root, pids_only) = Cgroups::fake("pids\n");
+        let (_, processes) = sampler.sample(Some(&pids_only), &huge.resources, &limits, None);
+        assert_eq!(
+            process_delta(&processes, Process::QueryFront).memory_max,
+            CgroupSampler::MAX_FINITE_DATA_LIMIT
+        );
     }
 }
