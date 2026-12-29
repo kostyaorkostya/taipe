@@ -707,21 +707,27 @@ fn metrics_max_topics_zero_omits_per_topic_metrics_and_keeps_aggregate_storage()
         dir.path(),
         "[starter]\ncgroups = \"off\"\nmetrics_max_topics = 0\n",
     );
-    sandboxed(&server, "metrics", 1);
-    let environ = std::fs::read(format!("/proc/{}/environ", server.pid_of("metrics"))).unwrap();
-    let fds = environ
-        .split(|&byte| byte == 0)
-        .map(|var| String::from_utf8_lossy(var).into_owned())
-        .find_map(|var| var.strip_prefix("TAIPE_FDS=").map(str::to_owned))
-        .unwrap();
-    assert!(
-        !fds.contains("topic-manifest") && !fds.contains("topic-metrics"),
-        "unexpected topic fds at max_topics = 0: {fds}"
-    );
+    for process in ["metrics", "ingest-worker", "indexer", "query-worker"] {
+        sandboxed(&server, process, 1);
+        let fds = inherited_fds(server.pid_of(process));
+        assert!(
+            fds.iter().all(|(name, _)| !name.starts_with("topic-")),
+            "{process} unexpectedly received topic fds at max_topics = 0: {fds:?}"
+        );
+    }
     let body = scrape(dir.path());
-    assert!(!body.contains("taipe_topic_info"), "{body}");
-    assert!(!body.contains("taipe_storage_topic_log_bytes"), "{body}");
-    assert!(!body.contains("taipe_storage_topic_index_bytes"), "{body}");
+    for prefix in [
+        "taipe_topic_info",
+        "taipe_storage_topic_",
+        "taipe_ingest_topic_",
+        "taipe_index_topic_",
+        "taipe_query_topic_",
+    ] {
+        assert!(
+            !body.contains(prefix),
+            "unexpected {prefix} at max_topics = 0:\n{body}"
+        );
+    }
     assert!(
         body.contains("taipe_storage_bytes{process=\"starter\",tree=\"logs\"} "),
         "{body}"
