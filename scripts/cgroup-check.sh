@@ -11,7 +11,7 @@ usage() {
 
 [[ $# -eq 1 && -x $1 ]] || usage
 
-roles=(ingest-front ingest-worker ingest-acl ingest-key-holder query-front query-worker query-acl query-key-holder indexer verifier admin backup)
+roles=(ingest-front ingest-worker ingest-acl ingest-key-holder query-front query-worker query-acl query-key-holder indexer verifier admin backup metrics)
 unit=taipe-cgroup-check-$$
 failed=0
 
@@ -78,6 +78,7 @@ ingest = "127.0.0.1:0"
 query = "127.0.0.1:0"
 admin = "$sockets/admin.sock"
 backup = "$sockets/backup.sock"
+metrics = "$sockets/metrics.sock"
 [ingest.worker]
 rules = []
 [chaos]
@@ -179,6 +180,51 @@ set_below_max() {
   [[ -n $value && $value != max ]]
 }
 
+scrape_metrics() {
+  python3 - "$sockets/metrics.sock" <<'PY'
+import socket, sys
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+    s.settimeout(5)
+    s.connect(sys.argv[1])
+    s.sendall(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    chunks = []
+    while True:
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        chunks.append(chunk)
+raw = b"".join(chunks).decode("utf-8")
+head, body = raw.split("\r\n\r\n", 1)
+if not head.startswith("HTTP/1.1 200 "):
+    sys.exit(1)
+sys.stdout.write(body)
+PY
+}
+
+metric_value() {
+  local body
+  body=$(scrape_metrics 2>/dev/null) || return 1
+  awk -v s="$1" '$1 == s { print $2; found = 1; exit } END { exit !found }' <<<"$body"
+}
+
+metric_eq() {
+  local value
+  value=$(metric_value "$1") || return 1
+  [[ $value == "$2" ]]
+}
+
+metric_gt_zero() {
+  local value
+  value=$(metric_value "$1") || return 1
+  [[ $value =~ ^[0-9]+$ && $value -gt 0 ]]
+}
+
+metric_seconds_gt_zero() {
+  local value
+  value=$(metric_value "$1") || return 1
+  [[ $value =~ ^[0-9]+\.[0-9]{6}$ && $value != 0.000000 ]]
+}
+
 for _ in $(seq 100); do
   started=1
   for role in "${roles[@]}"; do
@@ -217,6 +263,10 @@ fi
 check "chaos slows the query ACL server's CPU" \
   eventually holds "$root/server/query-acl/cpu.max" "10000 100000"
 check "and lifts the cap after its duration" eventually holds "$root/server/query-acl/cpu.max" "max 100000"
+check "/metrics exports non-zero server cpu_usage_seconds_total" \
+  eventually metric_seconds_gt_zero 'taipe_starter_cgroup_cpu_usage_seconds_total{process="starter",cgroup="server"}'
+check "/metrics exports non-zero indexer cpu_usage_seconds_total" \
+  eventually metric_seconds_gt_zero 'taipe_starter_cgroup_cpu_usage_seconds_total{process="starter",cgroup="indexer"}'
 
 if grep -qw pids <<<"$controllers"; then
   check "pids is enabled for the processes" grep -qw pids "$root/server/cgroup.subtree_control"
@@ -254,6 +304,17 @@ check "memory is enabled for the processes" grep -qw memory "$root/server/cgroup
 check "the indexer has a memory.max" grep -qx '[0-9]*' "$root/server/indexer/memory.max"
 check "the ingest worker has a memory.low" \
   test "$(cat "$root/server/ingest-worker/memory.low" 2>/dev/null || echo 0)" -gt 0
+indexer_max=$(cat "$root/server/indexer/memory.max" 2>/dev/null || echo 0)
+server_max=$(cat "$root/memory.max" 2>/dev/null || echo max)
+[[ $server_max == max ]] && server_max=0
+check "/metrics exports non-zero server memory_current_bytes" \
+  eventually metric_gt_zero 'taipe_starter_cgroup_memory_current_bytes{process="starter",cgroup="server"}'
+check "/metrics exports non-zero indexer memory_current_bytes" \
+  eventually metric_gt_zero 'taipe_starter_cgroup_memory_current_bytes{process="starter",cgroup="indexer"}'
+check "/metrics exports matching indexer memory_max_bytes" \
+  eventually metric_eq 'taipe_starter_cgroup_memory_max_bytes{process="starter",cgroup="indexer"}' "$indexer_max"
+check "/metrics exports matching server memory_max_bytes" \
+  eventually metric_eq 'taipe_starter_cgroup_memory_max_bytes{process="starter",cgroup="server"}' "$server_max"
 check "chaos squeezes the admin server's memory" \
   eventually set_below_max "$root/server/admin/memory.high"
 check "and lifts the squeeze after its duration" eventually lifted "$root/server/admin/memory.high"
