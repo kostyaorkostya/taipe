@@ -612,14 +612,15 @@ What it promises beyond the help text:
   the capabilities the query listener serves
   ([registry.md](registry.md#authorization)), a clock off by more than the
   freshness window, or an address that is not the query listener. A
-  connection closed cleanly (EOF) before any byte of the reply arrives is
-  reported separately, naming both path or forwarder causes (a forwarder
-  or proxy on the path could not reach the server and closed the
-  connection) and server-side causes that close without replying (the
-  server restarting or stopping, the front's cap on handshakes from one
-  source, or the front's handshake deadline being shorter than 10 seconds
-  when the hello is not accepted), and telling the agent to try again or
-  check the path or forwarder.
+  connection closed before any byte of the reply arrives (by EOF,
+  connection reset or broken pipe, whether while sending the hello or
+  waiting for the reply) is reported separately, naming both path or
+  forwarder causes (a forwarder or proxy on the path could not reach the
+  server and closed the connection) and server-side causes that close
+  without replying (the server restarting or stopping, the front's cap on
+  handshakes from one source, or the front's handshake deadline being
+  shorter than 10 seconds when the hello is not accepted), and telling
+  the agent to try again or check the path or forwarder.
 - A request or connection refused as busy is sent again after the wait the
   server named, held to at least half a second, for up to 30 seconds in
   all; one refused as unavailable once, after up to a second. Every other
@@ -636,12 +637,13 @@ What it promises beyond the help text:
   CLI does not know, and a connection that fails or that the server ends
   without an answer, other than as busy, name no command. A connection
   that could not be made or failed during or after its handshake
-  (including one closed or timing out after part of the reply arrived), or
-  that the server ended as shutting down, idle or at the end of its
-  lifetime, is told to try again; every other is told to report it to the
-  operator. A handshake that receives no reply byte within 10 seconds of
-  starting to connect, or whose connection closes cleanly (EOF) before any
-  byte of the reply arrives, is reported as stated above.
+  (including one timing out or closed by EOF, connection reset or broken
+  pipe after part of the reply arrived), or that the server ended as
+  shutting down, idle or at the end of its lifetime, is told to try again;
+  every other is told to report it to the operator. A handshake that
+  receives no reply byte within 10 seconds of starting to connect, or
+  whose connection closes before any byte of the reply arrives (by EOF,
+  connection reset or broken pipe), is reported as stated above.
 - A first page that ran past its search budget is told to narrow it with
   flags its command takes, such as more or longer terms, `--since`,
   `--kind` or `--tool` under `search`, `--kind` under `session`, and
