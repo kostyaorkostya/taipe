@@ -1054,7 +1054,7 @@ fn a_connection_the_server_ends_before_answering_is_recorded_as_ended() {
     assert!(record["connected"].is_f64(), "{record}");
     assert!(record["answered"].is_f64(), "{record}");
     assert_eq!(
-        record["error"], "the server ended the connection: Shutdown",
+        record["error"], "the server ended the connection: shutting down",
         "{record}"
     );
 }
@@ -1364,7 +1364,7 @@ fn a_pooled_request_on_a_connection_ended_as_expired_is_not_sent_again() {
     assert_eq!(records[0]["outcome"], "answered", "{records:#?}");
     assert_eq!(records[1]["outcome"], "ended", "{records:#?}");
     assert_eq!(
-        records[1]["error"], "the server ended the connection: Expired",
+        records[1]["error"], "the server ended the connection: the connection lifetime ended",
         "{records:#?}"
     );
     assert_eq!(records[1]["connected"], Value::Null, "{records:#?}");

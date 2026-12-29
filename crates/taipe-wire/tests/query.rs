@@ -1558,3 +1558,23 @@ fn query_server_keeps_eof_close_reason_when_closed_after_eof() {
     server.abandon(answering.reply);
     assert_eq!(server.close_reason(), Some(CloseReason::Eof));
 }
+
+#[test]
+fn query_reason_displays_as_human_readable_text() {
+    for (reason, expected) in [
+        (Reason::Unspecified, "for a reason this build does not know"),
+        (Reason::Done, "done"),
+        (Reason::Shutdown, "shutting down"),
+        (Reason::Protocol, "the protocol was broken"),
+        (
+            Reason::Busy {
+                retry_after_ms: 250,
+            },
+            "busy; retry after 250ms",
+        ),
+        (Reason::Idle, "idle for too long"),
+        (Reason::Expired, "the connection lifetime ended"),
+    ] {
+        assert_eq!(reason.to_string(), expected, "{reason:?}");
+    }
+}

@@ -443,7 +443,7 @@ impl Driver {
             }
             Event::End(reason) => {
                 record.outcome = Outcome::Ended;
-                record.error = Some(format!("the server ended the connection: {reason:?}"));
+                record.error = Some(format!("the server ended the connection: {reason}"));
                 if matches!(reason, Reason::Idle | Reason::Shutdown) {
                     Searched::Replace
                 } else {

@@ -199,6 +199,22 @@ pub enum Reason {
     Expired,
 }
 
+impl std::fmt::Display for Reason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unspecified => f.write_str("for a reason this build does not know"),
+            Self::Done => f.write_str("done"),
+            Self::Shutdown => f.write_str("shutting down"),
+            Self::Protocol => f.write_str("the protocol was broken"),
+            Self::Busy { retry_after_ms } => {
+                write!(f, "busy; retry after {retry_after_ms}ms")
+            }
+            Self::Idle => f.write_str("idle for too long"),
+            Self::Expired => f.write_str("the connection lifetime ended"),
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
