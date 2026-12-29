@@ -16,9 +16,10 @@ pub mod topic;
 use std::time::Duration;
 
 pub use build::BuildInfo;
-pub use http::{Asked, Scrape};
+pub use http::{Asked, DecodedResponse, ResponseDecoder, ResponseError, Scrape};
 pub use memory::MemoryMetrics;
 pub use page::{MetricsPage, ReadOnlyPage};
+pub use render::{MetricsPages, TopicPages};
 pub use table::{
     Buckets, Counter, CounterUnit, Gauge, Histogram, Kind, Label, Labels, Metric, Table, Unit,
 };

@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::fmt::{self, Write as _};
-use std::io::{self, Write as _};
+use std::io;
 use std::marker::PhantomData;
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::atomic::Ordering::Relaxed;
@@ -12,7 +12,9 @@ use std::time::Duration;
 
 use taipe_sys::{ReadOnlyTable, SharedTable};
 
-use crate::render::escape_label_value;
+use crate::render::{
+    ActiveHistogram, BufferFull, HelpTypeEmitter, SliceWriter, label_value, write_hex_bytes,
+};
 use crate::{Buckets, CounterUnit, Kind, Label, Labels, Observed, Unit};
 
 /// Declares a [`TopicTable`] in a static, and one identifier constant per
@@ -314,25 +316,101 @@ impl TopicManifest {
     /// Appends `taipe_topic_info` to `out` in Prometheus text format 0.0.4,
     /// without a `process` label.
     pub fn render_info(&self, out: &mut Vec<u8>) {
-        let mut text = String::from(
-            "# HELP taipe_topic_info Live topics tracked for per-topic metrics at server startup, \
-             mapping each topic id to its name at startup.\n\
-             # TYPE taipe_topic_info gauge\n",
-        );
-        for entry in &self.entries {
-            text.push_str("taipe_topic_info{topic=\"");
-            write_hex(&entry.id, &mut text);
-            text.push_str("\",name=\"");
-            escape_label_value(&entry.name, &mut text);
-            text.push_str("\"} 1\n");
+        let mut emitter = TopicInfoEmitter::default();
+        let mut buf = [0u8; 4096];
+        loop {
+            let mut writer = SliceWriter::new(&mut buf);
+            let done = emitter.fill(self, &mut writer);
+            let written = writer.pos();
+            out.extend_from_slice(&buf[..written]);
+            if done {
+                break;
+            }
         }
-        out.extend_from_slice(text.as_bytes());
     }
 }
 
-fn write_hex(id: &[u8; 16], text: &mut String) {
-    for byte in id {
-        let _ = write!(text, "{byte:02x}");
+pub(crate) struct TopicInfoEmitter {
+    stage: TopicInfoStage,
+}
+
+impl Default for TopicInfoEmitter {
+    fn default() -> Self {
+        Self {
+            stage: TopicInfoStage::Header(0),
+        }
+    }
+}
+
+enum TopicInfoStage {
+    Header(usize),
+    Entry { idx: usize, part: TopicInfoPart },
+    Done,
+}
+
+enum TopicInfoPart {
+    Prefix,
+    Name(usize),
+    Suffix(usize),
+}
+
+impl TopicInfoEmitter {
+    const HEADER: &str = "# HELP taipe_topic_info Live topics tracked for per-topic metrics at server startup, \
+         mapping each topic id to its name at startup.\n\
+         # TYPE taipe_topic_info gauge\n";
+    const SUFFIX: &str = "\"} 1\n";
+
+    pub(crate) fn fill(&mut self, manifest: &TopicManifest, out: &mut SliceWriter<'_>) -> bool {
+        loop {
+            match &mut self.stage {
+                TopicInfoStage::Header(offset) => {
+                    if !out.write_str_partial(Self::HEADER, offset) {
+                        return false;
+                    }
+                    self.stage = if manifest.is_empty() {
+                        TopicInfoStage::Done
+                    } else {
+                        TopicInfoStage::Entry {
+                            idx: 0,
+                            part: TopicInfoPart::Prefix,
+                        }
+                    };
+                }
+                TopicInfoStage::Entry { idx, part } => {
+                    while *idx < manifest.len() {
+                        let entry = &manifest.entries()[*idx];
+                        match part {
+                            TopicInfoPart::Prefix => {
+                                let written = out.atomic(|out| {
+                                    out.push_str("taipe_topic_info{topic=\"")?;
+                                    write_hex_bytes(&entry.id, out)?;
+                                    out.push_str("\",name=\"")
+                                });
+                                if written.is_err() {
+                                    return false;
+                                }
+                                *part = TopicInfoPart::Name(0);
+                            }
+                            TopicInfoPart::Name(offset) => {
+                                if !out.write_escaped_partial(&entry.name, offset) {
+                                    return false;
+                                }
+                                *part = TopicInfoPart::Suffix(0);
+                            }
+                            TopicInfoPart::Suffix(offset) => {
+                                if !out.write_str_partial(Self::SUFFIX, offset) {
+                                    return false;
+                                }
+                                *idx += 1;
+                                *part = TopicInfoPart::Prefix;
+                            }
+                        }
+                    }
+                    self.stage = TopicInfoStage::Done;
+                }
+                TopicInfoStage::Done => return true,
+            }
+        }
     }
 }
 
@@ -406,56 +484,197 @@ impl TopicMetric {
         self.series() * self.kind.width()
     }
 
-    fn labelled(&self, topic: &str, series: usize) -> String {
-        let mut values = Vec::with_capacity(self.labels.len());
-        let mut rest = series;
-        for &(name, names) in self.labels.iter().rev() {
-            values.push((name, names[rest % names.len()]));
-            rest /= names.len();
+    fn write_labels(
+        &self,
+        topic: TopicLabel<'_>,
+        series: usize,
+        out: &mut SliceWriter<'_>,
+    ) -> Result<(), BufferFull> {
+        out.push_str("process=\"")?;
+        out.push_str(self.owner)?;
+        out.push_str("\",topic=\"")?;
+        match topic {
+            TopicLabel::Id(id) => write_hex_bytes(id, out)?,
+            TopicLabel::Other => out.push_str("other")?,
         }
-        values.reverse();
-        let mut labels = format!("process=\"{}\",topic=\"{topic}\"", self.owner);
-        for (name, value) in values {
-            let _ = write!(labels, ",{name}=\"{value}\"");
+        out.push_bytes(b"\"")?;
+        for (i, &(name, _)) in self.labels.iter().enumerate() {
+            out.push_bytes(b",")?;
+            out.push_str(name)?;
+            out.push_bytes(b"=\"")?;
+            out.push_str(label_value(self.labels, series, i))?;
+            out.push_bytes(b"\"")?;
         }
-        labels
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TopicLabel<'a> {
+    Id(&'a [u8; 16]),
+    Other,
+}
+
+pub(crate) struct TopicTableEmitter {
+    metric_idx: usize,
+    stage: TopicTableStage,
+}
+
+impl Default for TopicTableEmitter {
+    fn default() -> Self {
+        Self {
+            metric_idx: 0,
+            stage: TopicTableStage::Header(HelpTypeEmitter::default()),
+        }
+    }
+}
+
+enum TopicTableStage {
+    Header(HelpTypeEmitter),
+    Series {
+        page_idx: usize,
+        slot_idx: usize,
+        series_idx: usize,
+        histogram: Option<ActiveHistogram>,
+    },
+}
+
+impl TopicTableEmitter {
+    pub(crate) fn fill(
+        &mut self,
+        table: &TopicTable,
+        manifest: &TopicManifest,
+        pages: &[(&str, &dyn TopicMetricsRead)],
+        out: &mut SliceWriter<'_>,
+    ) -> bool {
+        let entries = manifest.entries();
+        let slot_count = entries.len() + 1;
+        while self.metric_idx < table.metrics().len() {
+            let metric = &table.metrics()[self.metric_idx];
+            match &mut self.stage {
+                TopicTableStage::Header(header) => {
+                    if !header.fill(metric.name, metric.help, metric.kind.name(), out) {
+                        return false;
+                    }
+                    self.stage = TopicTableStage::Series {
+                        page_idx: 0,
+                        slot_idx: 0,
+                        series_idx: 0,
+                        histogram: None,
+                    };
+                }
+                TopicTableStage::Series {
+                    page_idx,
+                    slot_idx,
+                    series_idx,
+                    histogram,
+                } => {
+                    while *page_idx < pages.len() {
+                        let (owner, page) = pages[*page_idx];
+                        if owner != metric.owner {
+                            *page_idx += 1;
+                            *slot_idx = 0;
+                            *series_idx = 0;
+                            continue;
+                        }
+                        while *slot_idx < slot_count {
+                            let (slot, topic) = if *slot_idx < entries.len() {
+                                (
+                                    TopicSlot::Tracked(*slot_idx),
+                                    TopicLabel::Id(&entries[*slot_idx].id),
+                                )
+                            } else {
+                                (TopicSlot::Other, TopicLabel::Other)
+                            };
+                            while *series_idx < metric.series() {
+                                if !Self::emit_series(
+                                    metric,
+                                    slot,
+                                    topic,
+                                    *series_idx,
+                                    page,
+                                    histogram,
+                                    out,
+                                ) {
+                                    return false;
+                                }
+                                *series_idx += 1;
+                            }
+                            *slot_idx += 1;
+                            *series_idx = 0;
+                        }
+                        *page_idx += 1;
+                        *slot_idx = 0;
+                        *series_idx = 0;
+                    }
+                    self.metric_idx += 1;
+                    self.stage = TopicTableStage::Header(HelpTypeEmitter::default());
+                }
+            }
+        }
+        true
     }
 
-    fn render(&self, slot: TopicSlot, topic: &str, page: &dyn TopicMetricsRead, out: &mut Vec<u8>) {
-        let name = self.name;
-        for series in 0..self.series() {
-            let labels = self.labelled(topic, series);
-            let first = self.first + series * self.kind.width();
-            match self.kind {
-                Kind::Counter(CounterUnit::Count) => {
-                    let value = page.counter(slot, TopicCounter::slot(self.owner, first, name));
-                    let _ = writeln!(out, "{name}{{{labels}}} {value}");
+    fn emit_series(
+        metric: &TopicMetric,
+        slot: TopicSlot,
+        topic: TopicLabel<'_>,
+        series_idx: usize,
+        page: &dyn TopicMetricsRead,
+        histogram: &mut Option<ActiveHistogram>,
+        out: &mut SliceWriter<'_>,
+    ) -> bool {
+        let first = metric.first + series_idx * metric.kind.width();
+        match metric.kind {
+            Kind::Counter(CounterUnit::Count) => out
+                .atomic(|out| {
+                    let value =
+                        page.counter(slot, TopicCounter::slot(metric.owner, first, metric.name));
+                    out.push_str(metric.name)?;
+                    out.push_bytes(b"{")?;
+                    metric.write_labels(topic, series_idx, out)?;
+                    writeln!(out, "}} {value}").map_err(|_| BufferFull)
+                })
+                .is_ok(),
+            Kind::Counter(CounterUnit::Micros) => out
+                .atomic(|out| {
+                    let value =
+                        page.counter(slot, TopicCounter::slot(metric.owner, first, metric.name));
+                    out.push_str(metric.name)?;
+                    out.push_bytes(b"{")?;
+                    metric.write_labels(topic, series_idx, out)?;
+                    out.push_str("} ")?;
+                    Unit::Micros.write_to(value, out)?;
+                    out.push_bytes(b"\n")
+                })
+                .is_ok(),
+            Kind::Gauge => out
+                .atomic(|out| {
+                    let value =
+                        page.gauge(slot, TopicGauge::slot(metric.owner, first, metric.name));
+                    out.push_str(metric.name)?;
+                    out.push_bytes(b"{")?;
+                    metric.write_labels(topic, series_idx, out)?;
+                    writeln!(out, "}} {value}").map_err(|_| BufferFull)
+                })
+                .is_ok(),
+            Kind::Histogram(buckets) => {
+                let active = histogram.get_or_insert_with(|| {
+                    ActiveHistogram::new(page.histogram(
+                        slot,
+                        TopicHistogram::slot(metric.owner, first, metric.name, buckets),
+                    ))
+                });
+                if !active.fill(
+                    metric.name,
+                    buckets,
+                    |out| metric.write_labels(topic, series_idx, out),
+                    out,
+                ) {
+                    return false;
                 }
-                Kind::Counter(CounterUnit::Micros) => {
-                    let value = Unit::Micros
-                        .format(page.counter(slot, TopicCounter::slot(self.owner, first, name)));
-                    let _ = writeln!(out, "{name}{{{labels}}} {value}");
-                }
-                Kind::Gauge => {
-                    let value = page.gauge(slot, TopicGauge::slot(self.owner, first, name));
-                    let _ = writeln!(out, "{name}{{{labels}}} {value}");
-                }
-                Kind::Histogram(buckets) => {
-                    let observed = page
-                        .histogram(slot, TopicHistogram::slot(self.owner, first, name, buckets));
-                    let unit = buckets.unit();
-                    let mut count = 0u64;
-                    for (i, n) in observed.buckets.iter().enumerate() {
-                        count = count.saturating_add(*n);
-                        let le = unit.format(buckets.bound(i));
-                        let _ = writeln!(out, "{name}_bucket{{{labels},le=\"{le}\"}} {count}");
-                    }
-                    count = count.saturating_add(observed.above);
-                    let sum = unit.format(observed.sum);
-                    let _ = writeln!(out, "{name}_bucket{{{labels},le=\"+Inf\"}} {count}");
-                    let _ = writeln!(out, "{name}_sum{{{labels}}} {sum}");
-                    let _ = writeln!(out, "{name}_count{{{labels}}} {count}");
-                }
+                *histogram = None;
+                true
             }
         }
     }
@@ -535,25 +754,15 @@ impl TopicTable {
         pages: &[(&str, &dyn TopicMetricsRead)],
         out: &mut Vec<u8>,
     ) {
-        let hex_ids: Vec<String> = manifest
-            .entries()
-            .iter()
-            .map(|entry| {
-                let mut s = String::with_capacity(32);
-                write_hex(&entry.id, &mut s);
-                s
-            })
-            .collect();
-        for metric in self.metrics {
-            let _ = writeln!(out, "# HELP {} {}", metric.name, metric.help);
-            let _ = writeln!(out, "# TYPE {} {}", metric.name, metric.kind.name());
-            for &(owner, page) in pages {
-                if owner == metric.owner {
-                    for (i, topic) in hex_ids.iter().enumerate() {
-                        metric.render(TopicSlot::Tracked(i), topic, page, out);
-                    }
-                    metric.render(TopicSlot::Other, "other", page, out);
-                }
+        let mut emitter = TopicTableEmitter::default();
+        let mut buf = [0u8; 4096];
+        loop {
+            let mut writer = SliceWriter::new(&mut buf);
+            let done = emitter.fill(self, manifest, pages, &mut writer);
+            let written = writer.pos();
+            out.extend_from_slice(&buf[..written]);
+            if done {
+                break;
             }
         }
     }

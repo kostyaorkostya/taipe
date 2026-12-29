@@ -1,7 +1,453 @@
-use std::fmt::Write as _;
-use std::io::Write as _;
+use std::fmt::{self, Write as _};
 
-use crate::{Counter, CounterUnit, Gauge, Histogram, Kind, Metric, MetricsRead, Table, Unit};
+use crate::build::BuildEmitter;
+use crate::topic::{TopicInfoEmitter, TopicTableEmitter};
+use crate::{
+    Buckets, BuildInfo, Counter, CounterUnit, Gauge, Histogram, Kind, Metric, MetricsRead,
+    Observed, Table, TopicManifest, TopicMetricsRead, TopicTable, Unit,
+};
+
+/// Borrowed view of per-topic metrics pages served alongside the aggregate
+/// table.
+pub struct TopicPages<'a> {
+    pub table: &'a TopicTable,
+    pub manifest: &'a TopicManifest,
+    pub pages: &'a [(&'a str, &'a dyn TopicMetricsRead)],
+}
+
+/// Borrowed view of every page and metadata rendered for one scrape.
+pub struct MetricsPages<'a> {
+    pub build: &'a BuildInfo<'a>,
+    pub table: &'a Table,
+    pub pages: &'a [(&'a str, &'a dyn MetricsRead)],
+    pub topics: Option<TopicPages<'a>>,
+}
+
+pub(crate) struct BufferFull;
+
+pub(crate) struct SliceWriter<'a> {
+    buf: &'a mut [u8],
+    pos: usize,
+}
+
+impl<'a> SliceWriter<'a> {
+    pub(crate) fn new(buf: &'a mut [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    pub(crate) fn pos(&self) -> usize {
+        self.pos
+    }
+
+    pub(crate) fn remaining(&self) -> usize {
+        self.buf.len() - self.pos
+    }
+
+    pub(crate) fn push_bytes(&mut self, bytes: &[u8]) -> Result<(), BufferFull> {
+        if bytes.len() > self.remaining() {
+            return Err(BufferFull);
+        }
+        self.buf[self.pos..self.pos + bytes.len()].copy_from_slice(bytes);
+        self.pos += bytes.len();
+        Ok(())
+    }
+
+    pub(crate) fn push_str(&mut self, text: &str) -> Result<(), BufferFull> {
+        self.push_bytes(text.as_bytes())
+    }
+
+    pub(crate) fn write_str_partial(&mut self, src: &str, offset: &mut usize) -> bool {
+        let rest = &src.as_bytes()[*offset..];
+        let take = rest.len().min(self.remaining());
+        self.buf[self.pos..self.pos + take].copy_from_slice(&rest[..take]);
+        self.pos += take;
+        *offset += take;
+        *offset == src.len()
+    }
+
+    pub(crate) fn write_escaped_partial(&mut self, src: &str, offset: &mut usize) -> bool {
+        for c in src[*offset..].chars() {
+            let ok = match c {
+                '\\' => self.push_bytes(b"\\\\").is_ok(),
+                '"' => self.push_bytes(b"\\\"").is_ok(),
+                '\n' => self.push_bytes(b"\\n").is_ok(),
+                c => {
+                    let mut encoded = [0u8; 4];
+                    let encoded = c.encode_utf8(&mut encoded);
+                    self.push_bytes(encoded.as_bytes()).is_ok()
+                }
+            };
+            if !ok {
+                return false;
+            }
+            *offset += c.len_utf8();
+        }
+        true
+    }
+
+    pub(crate) fn atomic(
+        &mut self,
+        write: impl FnOnce(&mut Self) -> Result<(), BufferFull>,
+    ) -> Result<(), BufferFull> {
+        let mark = self.pos;
+        if let Ok(()) = write(self) {
+            Ok(())
+        } else {
+            self.pos = mark;
+            Err(BufferFull)
+        }
+    }
+}
+
+impl fmt::Write for SliceWriter<'_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.push_str(text).map_err(|BufferFull| fmt::Error)
+    }
+}
+
+pub(crate) fn write_hex_bytes(bytes: &[u8], out: &mut SliceWriter<'_>) -> Result<(), BufferFull> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    if bytes.len() * 2 > out.remaining() {
+        return Err(BufferFull);
+    }
+    for &byte in bytes {
+        out.buf[out.pos] = HEX[usize::from(byte >> 4)];
+        out.buf[out.pos + 1] = HEX[usize::from(byte & 0x0f)];
+        out.pos += 2;
+    }
+    Ok(())
+}
+
+pub(crate) fn label_value<'a>(
+    labels: &'a [(&'a str, &'a [&'a str])],
+    series: usize,
+    index: usize,
+) -> &'a str {
+    let stride: usize = labels[index + 1..]
+        .iter()
+        .map(|(_, values)| values.len())
+        .product();
+    let values = labels[index].1;
+    values[(series / stride) % values.len()]
+}
+
+#[derive(Default)]
+pub(crate) struct HelpTypeEmitter {
+    step: u8,
+    offset: usize,
+}
+
+impl HelpTypeEmitter {
+    pub(crate) fn fill(
+        &mut self,
+        name: &str,
+        help: &str,
+        kind: &str,
+        out: &mut SliceWriter<'_>,
+    ) -> bool {
+        let parts = [
+            "# HELP ",
+            name,
+            " ",
+            help,
+            "\n# TYPE ",
+            name,
+            " ",
+            kind,
+            "\n",
+        ];
+        while usize::from(self.step) < parts.len() {
+            if !out.write_str_partial(parts[usize::from(self.step)], &mut self.offset) {
+                return false;
+            }
+            self.step += 1;
+            self.offset = 0;
+        }
+        true
+    }
+}
+
+pub(crate) struct ActiveHistogram {
+    observed: Observed,
+    next_line: usize,
+    cum_count: u64,
+}
+
+impl ActiveHistogram {
+    pub(crate) fn new(observed: Observed) -> Self {
+        Self {
+            observed,
+            next_line: 0,
+            cum_count: 0,
+        }
+    }
+
+    pub(crate) fn fill(
+        &mut self,
+        name: &str,
+        buckets: Buckets,
+        write_labels: impl Fn(&mut SliceWriter<'_>) -> Result<(), BufferFull>,
+        out: &mut SliceWriter<'_>,
+    ) -> bool {
+        let bounds = self.observed.buckets.len();
+        let unit = buckets.unit();
+        while self.next_line < bounds {
+            let next_count = self
+                .cum_count
+                .saturating_add(self.observed.buckets[self.next_line]);
+            let le = buckets.bound(self.next_line);
+            let written = out.atomic(|out| {
+                out.push_str(name)?;
+                out.push_str("_bucket{")?;
+                write_labels(out)?;
+                out.push_str(",le=\"")?;
+                unit.write_to(le, out)?;
+                writeln!(out, "\"}} {next_count}").map_err(|_| BufferFull)
+            });
+            if written.is_err() {
+                return false;
+            }
+            self.cum_count = next_count;
+            self.next_line += 1;
+        }
+        if self.next_line == bounds {
+            let next_count = self.cum_count.saturating_add(self.observed.above);
+            let written = out.atomic(|out| {
+                out.push_str(name)?;
+                out.push_str("_bucket{")?;
+                write_labels(out)?;
+                writeln!(out, ",le=\"+Inf\"}} {next_count}").map_err(|_| BufferFull)
+            });
+            if written.is_err() {
+                return false;
+            }
+            self.cum_count = next_count;
+            self.next_line += 1;
+        }
+        if self.next_line == bounds + 1 {
+            let sum = self.observed.sum;
+            let written = out.atomic(|out| {
+                out.push_str(name)?;
+                out.push_str("_sum{")?;
+                write_labels(out)?;
+                out.push_str("} ")?;
+                unit.write_to(sum, out)?;
+                out.push_bytes(b"\n")
+            });
+            if written.is_err() {
+                return false;
+            }
+            self.next_line += 1;
+        }
+        if self.next_line == bounds + 2 {
+            let count = self.cum_count;
+            let written = out.atomic(|out| {
+                out.push_str(name)?;
+                out.push_str("_count{")?;
+                write_labels(out)?;
+                writeln!(out, "}} {count}").map_err(|_| BufferFull)
+            });
+            if written.is_err() {
+                return false;
+            }
+            self.next_line += 1;
+        }
+        true
+    }
+}
+
+pub(crate) struct TableEmitter {
+    metric_idx: usize,
+    stage: TableStage,
+}
+
+impl Default for TableEmitter {
+    fn default() -> Self {
+        Self {
+            metric_idx: 0,
+            stage: TableStage::Header(HelpTypeEmitter::default()),
+        }
+    }
+}
+
+enum TableStage {
+    Header(HelpTypeEmitter),
+    Series {
+        page_idx: usize,
+        series_idx: usize,
+        histogram: Option<ActiveHistogram>,
+    },
+}
+
+impl TableEmitter {
+    pub(crate) fn fill(
+        &mut self,
+        table: &Table,
+        pages: &[(&str, &dyn MetricsRead)],
+        out: &mut SliceWriter<'_>,
+    ) -> bool {
+        while self.metric_idx < table.metrics().len() {
+            let metric = &table.metrics()[self.metric_idx];
+            match &mut self.stage {
+                TableStage::Header(header) => {
+                    if !header.fill(metric.name, metric.help, metric.kind.name(), out) {
+                        return false;
+                    }
+                    self.stage = TableStage::Series {
+                        page_idx: 0,
+                        series_idx: 0,
+                        histogram: None,
+                    };
+                }
+                TableStage::Series {
+                    page_idx,
+                    series_idx,
+                    histogram,
+                } => {
+                    while *page_idx < pages.len() {
+                        let (process, page) = pages[*page_idx];
+                        if !metric.processes.contains(&process) {
+                            *page_idx += 1;
+                            *series_idx = 0;
+                            continue;
+                        }
+                        while *series_idx < metric.series() {
+                            let first = metric.first() + *series_idx * metric.kind.width();
+                            match metric.kind {
+                                Kind::Counter(CounterUnit::Count) => {
+                                    let written = out.atomic(|out| {
+                                        let value = page.counter(Counter::slot(first, metric.name));
+                                        out.push_str(metric.name)?;
+                                        out.push_bytes(b"{")?;
+                                        metric.write_labels(process, *series_idx, out)?;
+                                        writeln!(out, "}} {value}").map_err(|_| BufferFull)
+                                    });
+                                    if written.is_err() {
+                                        return false;
+                                    }
+                                    *series_idx += 1;
+                                }
+                                Kind::Counter(CounterUnit::Micros) => {
+                                    let written = out.atomic(|out| {
+                                        let value = page.counter(Counter::slot(first, metric.name));
+                                        out.push_str(metric.name)?;
+                                        out.push_bytes(b"{")?;
+                                        metric.write_labels(process, *series_idx, out)?;
+                                        out.push_str("} ")?;
+                                        Unit::Micros.write_to(value, out)?;
+                                        out.push_bytes(b"\n")
+                                    });
+                                    if written.is_err() {
+                                        return false;
+                                    }
+                                    *series_idx += 1;
+                                }
+                                Kind::Gauge => {
+                                    let written = out.atomic(|out| {
+                                        let value = page.gauge(Gauge::slot(first, metric.name));
+                                        out.push_str(metric.name)?;
+                                        out.push_bytes(b"{")?;
+                                        metric.write_labels(process, *series_idx, out)?;
+                                        writeln!(out, "}} {value}").map_err(|_| BufferFull)
+                                    });
+                                    if written.is_err() {
+                                        return false;
+                                    }
+                                    *series_idx += 1;
+                                }
+                                Kind::Histogram(buckets) => {
+                                    let active = histogram.get_or_insert_with(|| {
+                                        ActiveHistogram::new(page.histogram(Histogram::slot(
+                                            first,
+                                            metric.name,
+                                            buckets,
+                                        )))
+                                    });
+                                    if !active.fill(
+                                        metric.name,
+                                        buckets,
+                                        |out| metric.write_labels(process, *series_idx, out),
+                                        out,
+                                    ) {
+                                        return false;
+                                    }
+                                    *histogram = None;
+                                    *series_idx += 1;
+                                }
+                            }
+                        }
+                        *page_idx += 1;
+                        *series_idx = 0;
+                    }
+                    self.metric_idx += 1;
+                    self.stage = TableStage::Header(HelpTypeEmitter::default());
+                }
+            }
+        }
+        true
+    }
+}
+
+pub(crate) enum PrometheusEncoder {
+    Build(BuildEmitter),
+    Table(TableEmitter),
+    TopicInfo(TopicInfoEmitter),
+    TopicTable(TopicTableEmitter),
+    Done,
+}
+
+impl Default for PrometheusEncoder {
+    fn default() -> Self {
+        Self::Build(BuildEmitter::default())
+    }
+}
+
+impl PrometheusEncoder {
+    #[allow(dead_code)]
+    pub(crate) fn fill(&mut self, pages: &MetricsPages<'_>, out: &mut SliceWriter<'_>) -> bool {
+        loop {
+            match self {
+                Self::Build(emitter) => {
+                    if !emitter.fill(pages.build, out) {
+                        return false;
+                    }
+                    *self = Self::Table(TableEmitter::default());
+                }
+                Self::Table(emitter) => {
+                    if !emitter.fill(pages.table, pages.pages, out) {
+                        return false;
+                    }
+                    *self = if pages.topics.is_some() {
+                        Self::TopicInfo(TopicInfoEmitter::default())
+                    } else {
+                        Self::Done
+                    };
+                }
+                Self::TopicInfo(emitter) => {
+                    let Some(topics) = &pages.topics else {
+                        *self = Self::Done;
+                        return true;
+                    };
+                    if !emitter.fill(topics.manifest, out) {
+                        return false;
+                    }
+                    *self = Self::TopicTable(TopicTableEmitter::default());
+                }
+                Self::TopicTable(emitter) => {
+                    let Some(topics) = &pages.topics else {
+                        *self = Self::Done;
+                        return true;
+                    };
+                    if !emitter.fill(topics.table, topics.manifest, topics.pages, out) {
+                        return false;
+                    }
+                    *self = Self::Done;
+                }
+                Self::Done => return true,
+            }
+        }
+    }
+}
 
 impl Table {
     /// Appends to `out` the table in the Prometheus text format, version
@@ -10,97 +456,66 @@ impl Table {
     /// with `process`: the process's name, or the metric's own `process` value
     /// where it has that label.
     pub fn render(&self, pages: &[(&str, &dyn MetricsRead)], out: &mut Vec<u8>) {
-        for metric in self.metrics() {
-            let _ = writeln!(out, "# HELP {} {}", metric.name, metric.help);
-            let _ = writeln!(out, "# TYPE {} {}", metric.name, metric.kind.name());
-            for &(process, page) in pages {
-                if metric.processes.contains(&process) {
-                    for series in 0..metric.series() {
-                        metric.render(&metric.labelled(process, series), series, page, out);
-                    }
-                }
+        let mut emitter = TableEmitter::default();
+        let mut buf = [0u8; 4096];
+        loop {
+            let mut writer = SliceWriter::new(&mut buf);
+            let done = emitter.fill(self, pages, &mut writer);
+            let written = writer.pos();
+            out.extend_from_slice(&buf[..written]);
+            if done {
+                break;
             }
         }
     }
 }
 
 impl Metric {
-    fn render(&self, labels: &str, series: usize, page: &dyn MetricsRead, out: &mut Vec<u8>) {
-        let name = self.name;
-        let first = self.first() + series * self.kind.width();
-        match self.kind {
-            Kind::Counter(CounterUnit::Count) => {
-                let value = page.counter(Counter::slot(first, name));
-                let _ = writeln!(out, "{name}{{{labels}}} {value}");
-            }
-            Kind::Counter(CounterUnit::Micros) => {
-                let value = Unit::Micros.format(page.counter(Counter::slot(first, name)));
-                let _ = writeln!(out, "{name}{{{labels}}} {value}");
-            }
-            Kind::Gauge => {
-                let value = page.gauge(Gauge::slot(first, name));
-                let _ = writeln!(out, "{name}{{{labels}}} {value}");
-            }
-            Kind::Histogram(buckets) => {
-                let observed = page.histogram(Histogram::slot(first, name, buckets));
-                let unit = buckets.unit();
-                let mut count = 0u64;
-                for (i, n) in observed.buckets.iter().enumerate() {
-                    count = count.saturating_add(*n);
-                    let le = unit.format(buckets.bound(i));
-                    let _ = writeln!(out, "{name}_bucket{{{labels},le=\"{le}\"}} {count}");
-                }
-                count = count.saturating_add(observed.above);
-                let sum = unit.format(observed.sum);
-                let _ = writeln!(out, "{name}_bucket{{{labels},le=\"+Inf\"}} {count}");
-                let _ = writeln!(out, "{name}_sum{{{labels}}} {sum}");
-                let _ = writeln!(out, "{name}_count{{{labels}}} {count}");
-            }
-        }
-    }
-
-    /// Returns the labels of `series`, led by `process`, or by the metric's
-    /// own `process` label if it has one.
-    fn labelled(&self, process: &str, series: usize) -> String {
-        let mut values = Vec::with_capacity(self.labels.len());
-        let mut rest = series;
-        for &(name, names) in self.labels.iter().rev() {
-            values.push((name, names[rest % names.len()]));
-            rest /= names.len();
-        }
-        values.reverse();
-        let process = values
+    fn write_labels(
+        &self,
+        process: &str,
+        series: usize,
+        out: &mut SliceWriter<'_>,
+    ) -> Result<(), BufferFull> {
+        let process = self
+            .labels
             .iter()
-            .find(|(name, _)| *name == "process")
-            .map_or(process, |&(_, value)| value);
-        let mut labels = format!("process=\"{process}\"");
-        for (name, value) in values {
+            .enumerate()
+            .find(|(_, (name, _))| *name == "process")
+            .map_or(process, |(i, _)| label_value(self.labels, series, i));
+        out.push_str("process=\"")?;
+        out.push_str(process)?;
+        out.push_bytes(b"\"")?;
+        for (i, &(name, _)) in self.labels.iter().enumerate() {
             if name != "process" {
-                let _ = write!(labels, ",{name}=\"{value}\"");
+                out.push_bytes(b",")?;
+                out.push_str(name)?;
+                out.push_bytes(b"=\"")?;
+                out.push_str(label_value(self.labels, series, i))?;
+                out.push_bytes(b"\"")?;
             }
         }
-        labels
+        Ok(())
     }
 }
 
 impl Unit {
-    /// Returns `value` in the base unit: seconds or bytes.
-    pub(crate) fn format(self, value: u64) -> String {
+    /// Writes `value` in the base unit (seconds or bytes) into `out`.
+    pub(crate) fn write_to(self, value: u64, out: &mut SliceWriter<'_>) -> Result<(), BufferFull> {
         match self {
-            Self::Micros => format!("{}.{:06}", value / 1_000_000, value % 1_000_000),
-            Self::Bytes => value.to_string(),
+            Self::Micros => write!(out, "{}.{:06}", value / 1_000_000, value % 1_000_000)
+                .map_err(|_| BufferFull),
+            Self::Bytes => write!(out, "{value}").map_err(|_| BufferFull),
         }
     }
-}
 
-pub(crate) fn escape_label_value(value: &str, text: &mut String) {
-    for c in value.chars() {
-        match c {
-            '\\' => text.push_str("\\\\"),
-            '"' => text.push_str("\\\""),
-            '\n' => text.push_str("\\n"),
-            c => text.push(c),
-        }
+    #[cfg(test)]
+    pub(crate) fn format(self, value: u64) -> String {
+        let mut buf = [0u8; 32];
+        let mut writer = SliceWriter::new(&mut buf);
+        let _ = self.write_to(value, &mut writer);
+        let n = writer.pos();
+        String::from_utf8(buf[..n].to_vec()).unwrap()
     }
 }
 
@@ -223,5 +638,74 @@ mod tests {
             samples(&Full, "starter", "taipe_starter_cpu_usage_seconds_total"),
             ["taipe_starter_cpu_usage_seconds_total{process=\"starter\"} 18446744073709.551615"]
         );
+    }
+
+    #[test]
+    fn streaming_encoder_matches_full_render_across_tiny_buffers() {
+        use crate::topic::{TOPIC_TABLE, TopicEntry, TopicManifest};
+        use crate::{BuildInfo, MemoryTopicMetrics, MetricsPages, TopicPages};
+
+        let label = format!("a\"b\\c\n{}", "\"".repeat(4096));
+        let build = BuildInfo {
+            sha256: [0x5a; 32],
+            version: "v1.0\\test\"x\ny",
+            label: &label,
+        };
+        let manifest = TopicManifest::new(vec![
+            TopicEntry {
+                id: [0x01; 16],
+                name: "a\"b\\c\n日本語".to_owned(),
+            },
+            TopicEntry {
+                id: [0x02; 16],
+                name: "\"".repeat(TopicManifest::MAX_NAME_BYTES),
+            },
+        ])
+        .unwrap();
+        let starter_topics = MemoryTopicMetrics::new(&manifest);
+        let worker_topics = MemoryTopicMetrics::new(&manifest);
+        let pages: [(&str, &dyn MetricsRead); 3] = [
+            ("starter", &Full),
+            ("ingest-worker", &Full),
+            ("indexer", &Full),
+        ];
+        let topic_pages: [(&str, &dyn crate::TopicMetricsRead); 2] = [
+            ("starter", &starter_topics),
+            ("ingest-worker", &worker_topics),
+        ];
+
+        let mut expected = Vec::new();
+        build.render(&mut expected);
+        TABLE.render(&pages, &mut expected);
+        manifest.render_info(&mut expected);
+        TOPIC_TABLE.render(&manifest, &topic_pages, &mut expected);
+
+        let view = MetricsPages {
+            build: &build,
+            table: &TABLE,
+            pages: &pages,
+            topics: Some(TopicPages {
+                table: &TOPIC_TABLE,
+                manifest: &manifest,
+                pages: &topic_pages,
+            }),
+        };
+
+        for cap in [256usize, 512, 4096, 16_376] {
+            let mut encoder = super::PrometheusEncoder::default();
+            let mut streamed = Vec::new();
+            let mut buf = vec![0u8; cap];
+            loop {
+                let mut writer = super::SliceWriter::new(&mut buf);
+                let done = encoder.fill(&view, &mut writer);
+                let n = writer.pos();
+                assert!(n > 0 || done, "stalled at cap={cap}");
+                streamed.extend_from_slice(&buf[..n]);
+                if done {
+                    break;
+                }
+            }
+            assert_eq!(streamed, expected, "mismatch at cap={cap}");
+        }
     }
 }
