@@ -788,7 +788,7 @@ Events an operator acts on:
   index ([spec/processes.md](spec/processes.md#the-watchdog) says what
   happens next);
 - from the indexer, `indexing failed` with `the log disagreed with the
-  index at <LSN> and agreed again on recovery`, and the topic, when a
+  index at LSN <LSN> and agreed again on recovery`, and the topic, when a
   step diverged at that LSN and the recovery that followed found the log
   in agreement with the index at its position
   ([spec/processes.md](spec/processes.md#the-indexer)). While that keeps
