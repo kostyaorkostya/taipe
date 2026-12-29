@@ -56,17 +56,12 @@ impl Pages {
             .copied()
             .map(|role| Ok((role, MetricsPage::create(&TABLE)?)))
             .collect::<io::Result<_>>()?;
-        let metrics = Role::Process(Process::Metrics);
-        let mut read_only = Vec::new();
-        if held.contains_key(&metrics) {
-            for (&role, fd) in &held {
-                if role != metrics {
-                    let path = format!("/proc/self/fd/{}", fd.as_raw_fd());
-                    read_only.push((role, OwnedFd::from(File::open(path)?)));
-                }
-            }
-            read_only.sort_by_key(|&(role, _)| role.name());
-        }
+        let has_metrics = held.contains_key(&Role::Process(Process::Metrics));
+        let read_only = if has_metrics {
+            Self::reopen_for_metrics(&held)?
+        } else {
+            Vec::new()
+        };
         let starter = MetricsPage::start(&held[&Role::Starter], &TABLE)?;
 
         let mut topic_held = HashMap::new();
@@ -87,14 +82,8 @@ impl Pages {
                     manifest,
                 )?);
             }
-            if held.contains_key(&metrics) {
-                for (&role, fd) in &topic_held {
-                    if role != metrics {
-                        let path = format!("/proc/self/fd/{}", fd.as_raw_fd());
-                        topic_read_only.push((role, OwnedFd::from(File::open(path)?)));
-                    }
-                }
-                topic_read_only.sort_by_key(|&(role, _)| role.name());
+            if has_metrics {
+                topic_read_only = Self::reopen_for_metrics(&topic_held)?;
             }
         }
         Ok(Self {
@@ -105,6 +94,19 @@ impl Pages {
             topic_read_only,
             topic_starter,
         })
+    }
+
+    fn reopen_for_metrics(pages: &HashMap<Role, OwnedFd>) -> io::Result<Vec<(Role, OwnedFd)>> {
+        let metrics = Role::Process(Process::Metrics);
+        let mut read_only = Vec::new();
+        for (&role, fd) in pages {
+            if role != metrics {
+                let path = format!("/proc/self/fd/{}", fd.as_raw_fd());
+                read_only.push((role, OwnedFd::from(File::open(path)?)));
+            }
+        }
+        read_only.sort_by_key(|&(role, _)| role.name());
+        Ok(read_only)
     }
 
     /// Returns the pages the metrics server is handed read-only, each under

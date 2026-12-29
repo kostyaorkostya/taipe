@@ -47,10 +47,7 @@ impl StartupCgroup {
     }
 
     fn read_initial_memory_max(path: &Path) -> Option<u64> {
-        match Cgroups::read_max(&path.join(Cgroups::MEMORY_MAX)) {
-            ReadMax::Limit(bytes) => Some(bytes),
-            ReadMax::Max | ReadMax::Unavailable => None,
-        }
+        Cgroups::read_max(&path.join(Cgroups::MEMORY_MAX)).resolve(None)
     }
 
     pub fn memory_max(&self) -> Option<u64> {
@@ -59,11 +56,7 @@ impl StartupCgroup {
 
     fn current_memory_max(&self) -> Option<u64> {
         let path = self.path.as_deref()?;
-        match Cgroups::read_max(&path.join(Cgroups::MEMORY_MAX)) {
-            ReadMax::Limit(bytes) => Some(bytes),
-            ReadMax::Max => None,
-            ReadMax::Unavailable => self.memory_max,
-        }
+        Cgroups::read_max(&path.join(Cgroups::MEMORY_MAX)).resolve(self.memory_max)
     }
 }
 
@@ -418,6 +411,16 @@ enum ReadMax {
     Unavailable,
 }
 
+impl ReadMax {
+    fn resolve(self, fallback: Option<u64>) -> Option<u64> {
+        match self {
+            Self::Limit(bytes) => Some(bytes),
+            Self::Max => None,
+            Self::Unavailable => fallback,
+        }
+    }
+}
+
 /// Gauges and counter increments from one sample of a cgroup.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CgroupDelta {
@@ -532,19 +535,14 @@ impl CgroupSampler {
     fn server_memory_max(&self, cgroups: Option<&Cgroups>, resources: &Resources) -> u64 {
         let configured = resources.memory.map(NonZeroU64::get);
         let server = match cgroups.filter(|cgroups| cgroups.has(Controller::Memory)) {
-            Some(cgroups) => match Cgroups::read_max(&cgroups.server.join(Cgroups::MEMORY_MAX)) {
-                ReadMax::Limit(bytes) => Some(bytes),
-                ReadMax::Max => None,
-                ReadMax::Unavailable => configured,
-            },
+            Some(cgroups) => {
+                Cgroups::read_max(&cgroups.server.join(Cgroups::MEMORY_MAX)).resolve(configured)
+            }
             None => configured,
         };
         let startup = match cgroups {
-            Some(cgroups) => match Cgroups::read_max(&cgroups.root().join(Cgroups::MEMORY_MAX)) {
-                ReadMax::Limit(bytes) => Some(bytes),
-                ReadMax::Max => None,
-                ReadMax::Unavailable => cgroups.supervised_memory,
-            },
+            Some(cgroups) => Cgroups::read_max(&cgroups.root().join(Cgroups::MEMORY_MAX))
+                .resolve(cgroups.supervised_memory),
             None => self.startup.current_memory_max(),
         };
         match (server, startup) {
@@ -564,11 +562,9 @@ impl CgroupSampler {
         let Some(cgroups) = cgroups.filter(|cgroups| cgroups.has(Controller::Memory)) else {
             return Self::finite_data_limit(chosen, data_cap);
         };
-        match Cgroups::read_max(&cgroups.leaf(process).join(Cgroups::MEMORY_MAX)) {
-            ReadMax::Limit(bytes) => bytes,
-            ReadMax::Max => 0,
-            ReadMax::Unavailable => chosen,
-        }
+        Cgroups::read_max(&cgroups.leaf(process).join(Cgroups::MEMORY_MAX))
+            .resolve(Some(chosen))
+            .unwrap_or(0)
     }
 
     fn sample_dir(

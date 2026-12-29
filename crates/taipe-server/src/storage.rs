@@ -48,7 +48,7 @@ fn collect_entries(entries: fs::ReadDir, total: &mut u64, stack: &mut Vec<PathBu
             continue;
         };
         if file_type.is_file() {
-            if let Ok(meta) = fs::symlink_metadata(entry.path())
+            if let Ok(meta) = entry.metadata()
                 && meta.is_file()
             {
                 *total = total.saturating_add(allocated_bytes(&meta));
@@ -146,7 +146,7 @@ impl StorageSample {
                 continue;
             };
             if file_type.is_file() {
-                if let Ok(meta) = fs::symlink_metadata(entry.path())
+                if let Ok(meta) = entry.metadata()
                     && meta.is_file()
                 {
                     total = total.saturating_add(allocated_bytes(&meta));
