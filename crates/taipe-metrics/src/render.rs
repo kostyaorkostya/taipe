@@ -645,8 +645,12 @@ mod tests {
 
     #[test]
     fn streaming_encoder_matches_full_render_across_tiny_buffers() {
-        use crate::topic::{TOPIC_TABLE, TopicEntry, TopicManifest};
-        use crate::{BuildInfo, MemoryTopicMetrics, MetricsPages, TopicPages};
+        use crate::topic::{
+            INGEST_TOPIC_COMMIT_DURATION, QUERY_TOPIC_HITS, QUERY_TOPIC_RUN_DURATION,
+            QueryTopicMethod, STORAGE_TOPIC_LOG_BYTES, TOPIC_TABLE, TopicEntry, TopicManifest,
+            TopicSlot,
+        };
+        use crate::{BuildInfo, MemoryTopicMetrics, MetricsPages, TopicMetricsWrite, TopicPages};
 
         let label = format!("a\"b\\c\n{}", "\"".repeat(4096));
         let build = BuildInfo {
@@ -654,7 +658,7 @@ mod tests {
             version: "v1.0\\test\"x\ny",
             label: &label,
         };
-        let manifest = TopicManifest::new(vec![
+        let populated = TopicManifest::new(vec![
             TopicEntry {
                 id: [0x01; 16],
                 name: "a\"b\\c\n日本語".to_owned(),
@@ -665,50 +669,76 @@ mod tests {
             },
         ])
         .unwrap();
-        let starter_topics = MemoryTopicMetrics::new(&manifest);
-        let worker_topics = MemoryTopicMetrics::new(&manifest);
-        let pages: [(&str, &dyn MetricsRead); 3] = [
+        let pages: [(&str, &dyn MetricsRead); 4] = [
             ("starter", &Full),
             ("ingest-worker", &Full),
             ("indexer", &Full),
-        ];
-        let topic_pages: [(&str, &dyn crate::TopicMetricsRead); 2] = [
-            ("starter", &starter_topics),
-            ("ingest-worker", &worker_topics),
+            ("query-worker", &Full),
         ];
 
-        let mut expected = Vec::new();
-        build.render(&mut expected);
-        TABLE.render(&pages, &mut expected);
-        manifest.render_info(&mut expected);
-        TOPIC_TABLE.render(&manifest, &topic_pages, &mut expected);
+        for manifest in [&populated, &TopicManifest::empty()] {
+            let starter_topics = MemoryTopicMetrics::new(manifest);
+            starter_topics.set(TopicSlot::Other, STORAGE_TOPIC_LOG_BYTES, 4096);
+            let worker_topics = MemoryTopicMetrics::new(manifest);
+            worker_topics.observe([0x01; 16], INGEST_TOPIC_COMMIT_DURATION, 128);
+            worker_topics.observe([0x99; 16], INGEST_TOPIC_COMMIT_DURATION, 2048);
+            let query_topics = MemoryTopicMetrics::new(manifest);
+            query_topics.observe(
+                [0x01; 16],
+                QUERY_TOPIC_RUN_DURATION.at(QueryTopicMethod::Search),
+                64,
+            );
+            query_topics.observe(
+                [0x99; 16],
+                QUERY_TOPIC_RUN_DURATION.at(QueryTopicMethod::Show),
+                512,
+            );
+            query_topics.add([0x01; 16], QUERY_TOPIC_HITS, 7);
 
-        let view = MetricsPages {
-            build: &build,
-            table: &TABLE,
-            pages: &pages,
-            topics: Some(TopicPages {
-                table: &TOPIC_TABLE,
-                manifest: &manifest,
-                pages: &topic_pages,
-            }),
-        };
+            let topic_pages: [(&str, &dyn crate::TopicMetricsRead); 3] = [
+                ("starter", &starter_topics),
+                ("ingest-worker", &worker_topics),
+                ("query-worker", &query_topics),
+            ];
 
-        for cap in [256usize, 512, 4096, 16_376] {
-            let mut encoder = super::PrometheusEncoder::default();
-            let mut streamed = Vec::new();
-            let mut buf = vec![0u8; cap];
-            loop {
-                let mut writer = super::SliceWriter::new(&mut buf);
-                let done = encoder.fill(&view, &mut writer);
-                let n = writer.pos();
-                assert!(n > 0 || done, "stalled at cap={cap}");
-                streamed.extend_from_slice(&buf[..n]);
-                if done {
-                    break;
+            let mut expected = Vec::new();
+            build.render(&mut expected);
+            crate::table::TABLE.render(&pages, &mut expected);
+            manifest.render_info(&mut expected);
+            TOPIC_TABLE.render(manifest, &topic_pages, &mut expected);
+
+            let view = MetricsPages {
+                build: &build,
+                table: &crate::table::TABLE,
+                pages: &pages,
+                topics: Some(TopicPages {
+                    table: &TOPIC_TABLE,
+                    manifest,
+                    pages: &topic_pages,
+                }),
+            };
+
+            for cap in [256usize, 512, 4096, 16_376] {
+                let mut encoder = super::PrometheusEncoder::default();
+                let mut streamed = Vec::new();
+                let mut buf = vec![0u8; cap];
+                loop {
+                    let mut writer = super::SliceWriter::new(&mut buf);
+                    let done = encoder.fill(&view, &mut writer);
+                    let n = writer.pos();
+                    assert!(n > 0 || done, "stalled at cap={cap}");
+                    streamed.extend_from_slice(&buf[..n]);
+                    if done {
+                        break;
+                    }
                 }
+                assert_eq!(
+                    streamed,
+                    expected,
+                    "mismatch at cap={cap}, topics={}",
+                    manifest.len()
+                );
             }
-            assert_eq!(streamed, expected, "mismatch at cap={cap}");
         }
     }
 }

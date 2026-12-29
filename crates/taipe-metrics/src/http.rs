@@ -932,6 +932,7 @@ mod tests {
             if chunk.is_empty() {
                 break;
             }
+            assert!(chunk.len() <= ScrapeServer::OUTPUT_CAPACITY);
             let take = chunk.len().min(step);
             out.extend_from_slice(&chunk[..take]);
             server.consume_output(take);
@@ -1019,6 +1020,49 @@ mod tests {
             let decoded = ResponseDecoder::decode_all(&wire, 4 << 20).unwrap();
             assert_eq!(decoded.status, 200);
             assert_eq!(decoded.body, expected_body);
+        }
+    }
+
+    #[test]
+    fn scrape_server_serves_fixed_error_responses() {
+        let build = BuildInfo {
+            sha256: [0; 32],
+            version: "v1",
+            label: "",
+        };
+        let pages = MetricsPages {
+            build: &build,
+            table: &crate::table::TABLE,
+            pages: &[],
+            topics: None,
+        };
+        let mut oversized = b"GET /metrics HTTP/1.1\r\nX: ".to_vec();
+        oversized.resize(Scrape::MAX_HEAD, b'a');
+        oversized.extend_from_slice(b"\r\n\r\n");
+
+        let cases: &[(&[u8], Asked, u16)] = &[
+            (b"GET /metrics HTTP/2.0\r\n\r\n", Asked::Malformed, 400),
+            (b"GET /other HTTP/1.1\r\n\r\n", Asked::NotFound, 404),
+            (
+                b"POST /metrics HTTP/1.1\r\n\r\n",
+                Asked::MethodNotAllowed,
+                405,
+            ),
+            (&oversized, Asked::TooLarge, 431),
+        ];
+
+        for &(request, expected, status) in cases {
+            for step in [1usize, usize::MAX] {
+                let mut server = ScrapeServer::new();
+                server.push(request);
+                assert!(!server.wants_input());
+                let wire = drain_server(&mut server, &pages, step);
+                assert!(server.is_finished());
+                assert_eq!(Some(wire.as_slice()), expected.fixed_response());
+                let decoded = ResponseDecoder::decode_all(&wire, 1024).unwrap();
+                assert_eq!(decoded.status, status);
+                assert_eq!(decoded.body, b"");
+            }
         }
     }
 
@@ -1419,6 +1463,125 @@ mod tests {
         assert_eq!(
             ResponseDecoder::decode_all(&long_line, 64 << 10),
             Err(ResponseError::LineTooLong)
+        );
+        assert_eq!(
+            decode_byte_by_byte(&long_line, 64 << 10),
+            Err(ResponseError::LineTooLong)
+        );
+
+        let mut long_trailer =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Long: ".to_vec();
+        long_trailer.resize(long_trailer.len() + ResponseDecoder::MAX_LINE, b'b');
+        long_trailer.extend_from_slice(b"\r\n\r\n");
+        assert_eq!(
+            ResponseDecoder::decode_all(&long_trailer, 64 << 10),
+            Err(ResponseError::LineTooLong)
+        );
+        assert_eq!(
+            decode_byte_by_byte(&long_trailer, 64 << 10),
+            Err(ResponseError::LineTooLong)
+        );
+    }
+
+    #[test]
+    fn decoder_rejects_oversized_head_and_too_many_headers() {
+        let mut long_head = b"HTTP/1.1 200 OK\r\nX: ".to_vec();
+        long_head.resize(ResponseDecoder::MAX_HEAD, b'a');
+        long_head.extend_from_slice(b"\r\n\r\n");
+        assert_eq!(
+            ResponseDecoder::decode_all(&long_head, 64 << 10),
+            Err(ResponseError::HeadTooLarge)
+        );
+        assert_eq!(
+            decode_byte_by_byte(&long_head, 64 << 10),
+            Err(ResponseError::HeadTooLarge)
+        );
+
+        let mut many_headers = b"HTTP/1.1 200 OK\r\n".to_vec();
+        for i in 0..=ResponseDecoder::MAX_HEADERS {
+            many_headers.extend_from_slice(format!("X-{i}: 1\r\n").as_bytes());
+        }
+        many_headers.extend_from_slice(b"\r\n");
+        assert_eq!(
+            ResponseDecoder::decode_all(&many_headers, 64 << 10),
+            Err(ResponseError::HeadTooLarge)
+        );
+        assert_eq!(
+            decode_byte_by_byte(&many_headers, 64 << 10),
+            Err(ResponseError::HeadTooLarge)
+        );
+    }
+
+    #[test]
+    fn decoder_rejects_finite_declared_sizes_past_max_bytes_immediately() {
+        let cl_head = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n";
+        let max_cl = cl_head.len() + 9;
+        let mut cl_decoder = ResponseDecoder::new(max_cl);
+        assert_eq!(
+            cl_decoder.push(cl_head),
+            Err(ResponseError::TooLarge { max_bytes: max_cl })
+        );
+        let mut cl_fits = cl_head.to_vec();
+        cl_fits.extend_from_slice(b"0123456789");
+        assert_eq!(
+            ResponseDecoder::decode_all(&cl_fits, cl_fits.len())
+                .unwrap()
+                .body,
+            b"0123456789"
+        );
+
+        let chunk_head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\na\r\n";
+        let max_chunk = chunk_head.len() + 10 + 7 - 1;
+        let mut chunk_decoder = ResponseDecoder::new(max_chunk);
+        assert_eq!(
+            chunk_decoder.push(chunk_head),
+            Err(ResponseError::TooLarge {
+                max_bytes: max_chunk
+            })
+        );
+        let mut chunk_fits = chunk_head.to_vec();
+        chunk_fits.extend_from_slice(b"0123456789\r\n0\r\n\r\n");
+        assert_eq!(
+            ResponseDecoder::decode_all(&chunk_fits, chunk_fits.len())
+                .unwrap()
+                .body,
+            b"0123456789"
+        );
+
+        let zero_head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n";
+        let max_zero = zero_head.len() + 1;
+        let mut zero_decoder = ResponseDecoder::new(max_zero);
+        assert_eq!(
+            zero_decoder.push(zero_head),
+            Err(ResponseError::TooLarge {
+                max_bytes: max_zero
+            })
+        );
+        let mut zero_fits = zero_head.to_vec();
+        zero_fits.extend_from_slice(b"\r\n");
+        assert_eq!(
+            ResponseDecoder::decode_all(&zero_fits, zero_fits.len())
+                .unwrap()
+                .body,
+            b""
+        );
+
+        let trailer_head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-A: 1\r\n";
+        let max_trailer = trailer_head.len() + 1;
+        let mut trailer_decoder = ResponseDecoder::new(max_trailer);
+        assert_eq!(
+            trailer_decoder.push(trailer_head),
+            Err(ResponseError::TooLarge {
+                max_bytes: max_trailer
+            })
+        );
+        let mut trailer_fits = trailer_head.to_vec();
+        trailer_fits.extend_from_slice(b"\r\n");
+        assert_eq!(
+            ResponseDecoder::decode_all(&trailer_fits, trailer_fits.len())
+                .unwrap()
+                .body,
+            b""
         );
     }
 }
