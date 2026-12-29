@@ -3266,6 +3266,17 @@ fn topic_query_snapshot(
     )
 }
 
+fn assert_topic_query_state(reader: &TopicMetricsPage) {
+    assert_eq!(
+        topic_query_snapshot(reader, TopicSlot::Tracked(0)),
+        ((2, 5000), (2, 0), 10)
+    );
+    assert_eq!(
+        topic_query_snapshot(reader, TopicSlot::Other),
+        ((1, 0), (1, 0), 2)
+    );
+}
+
 #[test]
 fn per_topic_query_metrics_track_search_show_other_ignore_list_and_survive_restart() {
     let other_topic = TopicId([0xee; 16]);
@@ -3286,13 +3297,12 @@ fn per_topic_query_metrics_track_search_show_other_ignore_list_and_survive_resta
     let other_index = index_of(&other_log, Lsn::MAX);
     readers.insert(other_topic, other_log, Some(other_index));
 
-    let clock = Arc::new(Manual::default());
-    let metrics = Arc::new(MemoryMetrics::new());
+    let (clock, metrics) = (Arc::new(Manual::default()), Arc::new(MemoryMetrics::new()));
     let mut worker = Worker::new(
         &mut readers,
         &PlainSeal,
         clock.clone(),
-        metrics.clone(),
+        metrics,
         Arc::clone(&page) as Arc<dyn taipe_metrics::TopicMetricsWrite + Send + Sync>,
     );
 
@@ -3307,8 +3317,20 @@ fn per_topic_query_metrics_track_search_show_other_ignore_list_and_survive_resta
         })
     };
     let tracked_page = worker.search(search(&["alpha"]), &advancing).unwrap();
-    let tracked_ref = tracked_page.hits[0].reference.0.clone();
-    assert!(worker.show(show(tracked_ref, 0, 0)).is_ok());
+    assert!(
+        worker
+            .show(show(&tracked_page.hits[0].reference.0, 0, 0))
+            .is_ok()
+    );
+    let (stopping, _) = interrupt_after(1);
+    assert_eq!(
+        worker.search(search(&["alpha"]), &stopping),
+        Err(Failure::Deadline)
+    );
+    assert_eq!(
+        worker.show(show("zzzzzzzz", 0, 0)),
+        Err(Failure::Stale(Some(Input::Entry)))
+    );
 
     let other_page = worker
         .search(
@@ -3351,23 +3373,12 @@ fn per_topic_query_metrics_track_search_show_other_ignore_list_and_survive_resta
     ));
     log.take();
 
-    let assert_state = |reader: &TopicMetricsPage| {
-        assert_eq!(
-            topic_query_snapshot(reader, TopicSlot::Tracked(0)),
-            ((1, 5000), (1, 0), 10)
-        );
-        assert_eq!(
-            topic_query_snapshot(reader, TopicSlot::Other),
-            ((1, 0), (1, 0), 2)
-        );
-    };
-
-    assert_state(&page);
+    assert_topic_query_state(&page);
     drop(worker);
     drop(page);
     let restarted =
         TopicMetricsPage::start(&page_fd, &topic::TOPIC_TABLE, "query-worker", &manifest).unwrap();
-    assert_state(&restarted);
+    assert_topic_query_state(&restarted);
 }
 
 #[test]
