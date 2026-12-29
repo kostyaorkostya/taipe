@@ -6,17 +6,18 @@ use std::time::Duration;
 
 /// Declares a [`Table`] in a static, and one identifier constant per metric.
 ///
-/// Each row is `NAME: kind<Labels>(buckets) "name" ["owner", ...] "help";`,
+/// Each row is `NAME: kind<Labels>(spec) "name" ["owner", ...] "help";`,
 /// where `kind` is `counter`, `gauge` or `histogram`, `<Labels>` is
-/// optional, and only a histogram takes `(buckets)`. A row's slots follow
-/// those of the rows above it. The macro declares private items `Row` and
-/// `ROWS`, so a module holds at most one table.
+/// optional, a counter may take `(unit)`, and only a histogram takes
+/// `(buckets)`. A row's slots follow those of the rows above it. The macro
+/// declares private items `Row` and `ROWS`, so a module holds at most one
+/// table.
 #[macro_export]
 macro_rules! table {
     (
         $vis:vis static $table:ident;
         $(
-            $row_vis:vis $id:ident: $kind:ident $(<$labels:ty>)? $(($buckets:expr))?
+            $row_vis:vis $id:ident: $kind:ident $(<$labels:ty>)? $(($spec:expr))?
                 $name:literal [$($process:literal),+ $(,)?] $help:literal;
         )*
     ) => {
@@ -30,7 +31,7 @@ macro_rules! table {
                 $crate::Metric::new(
                     $name,
                     $help,
-                    $crate::table!(@kind $kind $(($buckets))?),
+                    $crate::table!(@kind $kind $(($spec))?),
                     &[$($process),+],
                     <$crate::table!(@labels $($labels)?) as $crate::Labels>::LABELS,
                 ),
@@ -44,7 +45,8 @@ macro_rules! table {
         )*
     };
     (@one $id:ident) => { 1 };
-    (@kind counter) => { $crate::Kind::Counter };
+    (@kind counter) => { $crate::Kind::Counter($crate::CounterUnit::Count) };
+    (@kind counter ($unit:expr)) => { $crate::Kind::Counter($unit) };
     (@kind gauge) => { $crate::Kind::Gauge };
     (@kind histogram ($buckets:expr)) => { $crate::Kind::Histogram($buckets) };
     (@labels) => { () };
@@ -76,6 +78,29 @@ table! {
         "Times the starter killed the process to relieve memory pressure.";
     pub INJECTIONS: counter<(Process, Fault)> "taipe_starter_chaos_injections_total" ["starter"]
         "Faults the starter injected into the process, by fault; not those chaos only reports when leashed.";
+    pub CGROUP_MEMORY_CURRENT: gauge<Cgroup> "taipe_starter_cgroup_memory_current_bytes" ["starter"]
+        "Current memory usage of the cgroup, in bytes (`memory.current`), as of the starter's last sample; 0 without cgroups or the memory controller.";
+    pub CGROUP_MEMORY_PEAK: gauge<Cgroup> "taipe_starter_cgroup_memory_peak_bytes" ["starter"]
+        "Peak memory usage of the cgroup, in bytes (`memory.peak`, Linux 5.19+), as of the starter's last sample; 0 without cgroups, the memory controller or `memory.peak`.";
+    pub CGROUP_MEMORY_MAX: gauge<Cgroup> "taipe_starter_cgroup_memory_max_bytes" ["starter"]
+        "Memory limit of the cgroup, in bytes (`memory.max`, or the starter's limit capped by its hard `RLIMIT_DATA` where the memory controller is absent; for `server`, the tighter of `server/memory.max` and the delegated cgroup's `memory.max` with the memory controller, or `resources.memory` without), as of the starter's last sample; 0 if unlimited or 0.";
+    pub CGROUP_OOM_KILLS: counter<Cgroup> "taipe_starter_cgroup_oom_kills_total" ["starter"]
+        "Out-of-memory kills in the cgroup (`memory.events` `oom_kill`) since the incarnation started, as of the starter's last sample; 0 without cgroups or the memory controller.";
+    pub CGROUP_CPU_USAGE: counter<Cgroup>(CounterUnit::Micros)
+        "taipe_starter_cgroup_cpu_usage_seconds_total" ["starter"]
+        "CPU time used by the cgroup (`cpu.stat` `usage_usec`) since the incarnation started, in seconds, as of the starter's last sample; 0 without cgroups or `cpu.stat`.";
+    pub CGROUP_CPU_THROTTLED_PERIODS: counter<Cgroup>
+        "taipe_starter_cgroup_cpu_throttled_periods_total" ["starter"]
+        "Periods in which the cgroup was throttled by its CPU cap (`cpu.stat` `nr_throttled`) since the incarnation started, as of the starter's last sample; 0 without cgroups or the cpu controller.";
+    pub CGROUP_CPU_THROTTLED: counter<Cgroup>(CounterUnit::Micros)
+        "taipe_starter_cgroup_cpu_throttled_seconds_total" ["starter"]
+        "Time the cgroup spent throttled by its CPU cap (`cpu.stat` `throttled_usec`) since the incarnation started, in seconds, as of the starter's last sample; 0 without cgroups or the cpu controller.";
+    pub CGROUP_MEMORY_PRESSURE: counter<(Cgroup, PressureKind)>(CounterUnit::Micros)
+        "taipe_starter_cgroup_memory_pressure_seconds_total" ["starter"]
+        "Time tasks in the cgroup spent stalled on memory (`memory.pressure` `some` and `full` `total`) since the incarnation started, in seconds, as of the starter's last sample; 0 without cgroups or pressure stall information.";
+    pub CGROUP_IO_PRESSURE: counter<(Cgroup, PressureKind)>(CounterUnit::Micros)
+        "taipe_starter_cgroup_io_pressure_seconds_total" ["starter"]
+        "Time tasks in the cgroup spent stalled on I/O (`io.pressure` `some` and `full` `total`) since the incarnation started, in seconds, as of the starter's last sample; 0 without cgroups or pressure stall information.";
     pub INGEST_REQUESTS: counter "taipe_ingest_requests_total" ["ingest-front"]
         "Heads and appends the ingest front read from collectors, those it refused as busy included.";
     pub INGEST_REQUESTS_FAILED: counter<IngestFailure> "taipe_ingest_requests_failed_total"
@@ -291,6 +316,57 @@ impl Label for Fault {
     }
 }
 
+/// A cgroup the starter samples: the parent `server` cgroup, or a process's
+/// leaf cgroup.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Cgroup {
+    Server,
+    Process(Process),
+}
+
+impl Label for Cgroup {
+    const NAME: &'static str = "cgroup";
+    const VALUES: &'static [&'static str] = &[
+        "server",
+        "ingest-front",
+        "ingest-worker",
+        "ingest-acl",
+        "query-front",
+        "query-worker",
+        "query-acl",
+        "ingest-key-holder",
+        "query-key-holder",
+        "indexer",
+        "verifier",
+        "admin",
+        "backup",
+        "metrics",
+    ];
+
+    fn index(self) -> usize {
+        match self {
+            Self::Server => 0,
+            Self::Process(process) => 1 + process.index(),
+        }
+    }
+}
+
+/// Which stall line of a cgroup pressure file a counter reads.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PressureKind {
+    Some,
+    Full,
+}
+
+impl Label for PressureKind {
+    const NAME: &'static str = "kind";
+    const VALUES: &'static [&'static str] = &["some", "full"];
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
 /// Every metric of a build, each with the slots it takes in a metrics page.
 /// Declared with [`table!`].
 #[derive(Debug)]
@@ -388,8 +464,15 @@ impl Metric {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CounterUnit {
+    Count,
+    /// Whole microseconds, rendered in decimal seconds to six decimal places.
+    Micros,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
-    Counter,
+    Counter(CounterUnit),
     Gauge,
     Histogram(Buckets),
 }
@@ -397,7 +480,7 @@ pub enum Kind {
 impl Kind {
     pub(crate) fn name(self) -> &'static str {
         match self {
-            Self::Counter => "counter",
+            Self::Counter(_) => "counter",
             Self::Gauge => "gauge",
             Self::Histogram(_) => "histogram",
         }
@@ -407,7 +490,7 @@ impl Kind {
     /// one for the values above the last bound, and one for the sum.
     pub(crate) const fn width(self) -> usize {
         match self {
-            Self::Counter | Self::Gauge => 1,
+            Self::Counter(_) | Self::Gauge => 1,
             Self::Histogram(buckets) => buckets.bounds() + 2,
         }
     }
@@ -592,7 +675,7 @@ impl<L: Labels> Counter<L> {
     #[doc(hidden)]
     #[must_use]
     pub const fn row(metric: &Metric) -> Self {
-        assert!(matches!(metric.kind, Kind::Counter), "not a counter");
+        assert!(matches!(metric.kind, Kind::Counter(_)), "not a counter");
         Self::slot(metric.first, metric.name)
     }
 
@@ -703,7 +786,7 @@ mod tests {
     use std::collections::HashSet;
     use std::time::Duration;
 
-    use super::{Buckets, Kind, TABLE, Table, Unit};
+    use super::{Buckets, Cgroup, CounterUnit, Kind, Label, Metric, Process, TABLE, Table, Unit};
     use crate::conformance::{
         self, APPENDS, BEHIND, COMMIT_DURATION, FAILED, Method, RUN_DURATION, Reason,
     };
@@ -734,7 +817,12 @@ mod tests {
             assert!(!name.contains("__") && !name.ends_with('_'), "{name}");
             assert_eq!(
                 name.ends_with("_total"),
-                metric.kind == Kind::Counter,
+                matches!(metric.kind, Kind::Counter(_)),
+                "{name}"
+            );
+            assert_eq!(
+                name.ends_with("_seconds_total"),
+                metric.kind == Kind::Counter(CounterUnit::Micros),
                 "{name}"
             );
             if let Kind::Histogram(buckets) = metric.kind {
@@ -801,13 +889,22 @@ mod tests {
             .lines()
             .filter(|line| line.starts_with("taipe_starter_"))
             .collect();
-        assert_eq!(samples.len(), 13 * (6 + 4 + 4 + 4));
+        assert_eq!(samples.len(), 13 * (6 + 4 + 4 + 4) + 14 * (7 + 2 + 2));
         assert!(
             out.lines()
                 .filter(|line| !line.starts_with('#') && !line.starts_with("taipe_starter_"))
                 .all(|line| line.contains("{process=\"indexer\""))
         );
-        assert!(samples.iter().all(|line| line.ends_with(" 0")));
+        for line in &samples {
+            let (series, value) = line.rsplit_once(' ').unwrap();
+            let name = series.split_once('{').unwrap().0;
+            let expected = if name.ends_with("_seconds_total") {
+                "0.000000"
+            } else {
+                "0"
+            };
+            assert_eq!(value, expected, "{line}");
+        }
         for line in [
             "taipe_starter_process_starts_total{process=\"ingest-front\"} 0",
             "taipe_starter_process_start_timestamp_seconds{process=\"backup\"} 0",
@@ -819,9 +916,70 @@ mod tests {
             "taipe_starter_memory_pressure_kills_total{process=\"query-key-holder\"} 0",
             "taipe_starter_chaos_injections_total{process=\"ingest-acl\",fault=\"squeeze\"} 0",
             "taipe_starter_process_starts_total{process=\"metrics\"} 0",
+            "taipe_starter_cgroup_memory_current_bytes{process=\"starter\",cgroup=\"server\"} 0",
+            "taipe_starter_cgroup_memory_peak_bytes{process=\"starter\",cgroup=\"indexer\"} 0",
+            "taipe_starter_cgroup_memory_max_bytes{process=\"starter\",cgroup=\"metrics\"} 0",
+            "taipe_starter_cgroup_oom_kills_total{process=\"starter\",cgroup=\"server\"} 0",
+            "taipe_starter_cgroup_cpu_usage_seconds_total{process=\"starter\",cgroup=\"server\"} 0.000000",
+            "taipe_starter_cgroup_cpu_throttled_periods_total{process=\"starter\",cgroup=\"query-worker\"} 0",
+            "taipe_starter_cgroup_cpu_throttled_seconds_total{process=\"starter\",cgroup=\"query-worker\"} 0.000000",
+            "taipe_starter_cgroup_memory_pressure_seconds_total{process=\"starter\",cgroup=\"server\",kind=\"some\"} 0.000000",
+            "taipe_starter_cgroup_memory_pressure_seconds_total{process=\"starter\",cgroup=\"indexer\",kind=\"full\"} 0.000000",
+            "taipe_starter_cgroup_io_pressure_seconds_total{process=\"starter\",cgroup=\"server\",kind=\"some\"} 0.000000",
+            "taipe_starter_cgroup_io_pressure_seconds_total{process=\"starter\",cgroup=\"backup\",kind=\"full\"} 0.000000",
         ] {
             assert!(samples.contains(&line), "{line}");
         }
+    }
+
+    #[test]
+    fn cgroup_labels_lead_with_server_then_processes_in_order() {
+        assert_eq!(Cgroup::VALUES[0], "server");
+        assert_eq!(&Cgroup::VALUES[1..], Process::VALUES);
+        assert_eq!(Cgroup::Server.value(), "server");
+        for process in [
+            Process::IngestFront,
+            Process::IngestWorker,
+            Process::IngestAcl,
+            Process::QueryFront,
+            Process::QueryWorker,
+            Process::QueryAcl,
+            Process::IngestKeyHolder,
+            Process::QueryKeyHolder,
+            Process::Indexer,
+            Process::Verifier,
+            Process::Admin,
+            Process::Backup,
+            Process::Metrics,
+        ] {
+            assert_eq!(Cgroup::Process(process).value(), process.value());
+        }
+    }
+
+    #[test]
+    #[should_panic = "taipe_starter_cpu_usage_total"]
+    fn a_microsecond_counter_must_end_in_seconds_total() {
+        static ROWS: [Metric; 1] = Table::lay_out([Metric::new(
+            "taipe_starter_cpu_usage_total",
+            "CPU time.",
+            Kind::Counter(CounterUnit::Micros),
+            &["starter"],
+            &[],
+        )]);
+        check(&Table::new(&ROWS));
+    }
+
+    #[test]
+    #[should_panic = "taipe_starter_cpu_usage_seconds_total"]
+    fn a_count_counter_cannot_end_in_seconds_total() {
+        static ROWS: [Metric; 1] = Table::lay_out([Metric::new(
+            "taipe_starter_cpu_usage_seconds_total",
+            "CPU time.",
+            Kind::Counter(CounterUnit::Count),
+            &["starter"],
+            &[],
+        )]);
+        check(&Table::new(&ROWS));
     }
 
     /// Returns the row of the list of metrics in `docs/operations.md` that
@@ -840,7 +998,7 @@ mod tests {
             .labels
             .iter()
             .map(|&(name, values)| {
-                if name == "process" {
+                if matches!(name, "process" | "cgroup") {
                     format!("`{name}`")
                 } else {
                     let values: Vec<String> =
@@ -889,8 +1047,8 @@ mod tests {
             .iter()
             .map(super::Metric::width)
             .collect();
-        assert_eq!(widths, [1, 6, 1, 2, 5, 2 * 4, 5, 4, 2, 3]);
-        assert_eq!(conformance::TABLE.slots(), 37);
+        assert_eq!(widths, [1, 6, 1, 2, 5, 2 * 4, 5, 4, 2, 3, 1]);
+        assert_eq!(conformance::TABLE.slots(), 38);
     }
 
     #[test]

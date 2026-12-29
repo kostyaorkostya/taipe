@@ -18,7 +18,9 @@ pub use build::BuildInfo;
 pub use http::{Asked, Scrape};
 pub use memory::MemoryMetrics;
 pub use page::{MetricsPage, ReadOnlyPage};
-pub use table::{Buckets, Counter, Gauge, Histogram, Kind, Label, Labels, Metric, Table, Unit};
+pub use table::{
+    Buckets, Counter, CounterUnit, Gauge, Histogram, Kind, Label, Labels, Metric, Table, Unit,
+};
 
 /// Records metrics, each through the identifier its table gives it.
 pub trait MetricsWrite {

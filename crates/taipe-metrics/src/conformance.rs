@@ -9,7 +9,7 @@
 
 use std::time::Duration;
 
-use crate::{Buckets, Label, MetricsRead, MetricsWrite, Observed};
+use crate::{Buckets, CounterUnit, Label, MetricsRead, MetricsWrite, Observed};
 
 #[macro_export]
 macro_rules! metrics_conformance {
@@ -26,6 +26,7 @@ macro_rules! metrics_conformance {
             time_observes_whole_microseconds,
             labelled_series_are_apart,
             rendered_counters_carry_the_process_and_their_labels,
+            a_rendered_microsecond_counter_is_in_seconds,
             a_rendered_gauge_is_its_value,
             a_rendered_histogram_is_cumulative_in_seconds,
             a_rendered_size_histogram_is_in_bytes,
@@ -114,6 +115,8 @@ crate::table! {
         "Times the starter started each process.";
     pub BLOCK_SIZE: histogram(Buckets::bytes(5, 5)) "taipe_storage_block_bytes" ["indexer"]
         "The bytes of a block the indexer wrote.";
+    pub CPU_USAGE: counter(CounterUnit::Micros) "taipe_starter_cpu_usage_seconds_total" ["starter"]
+        "CPU time used, in seconds.";
 }
 
 fn observed(buckets: &[u64], above: u64, sum: u64) -> Observed {
@@ -300,6 +303,23 @@ pub fn rendered_counters_carry_the_process_and_their_labels(
     );
 }
 
+pub fn a_rendered_microsecond_counter_is_in_seconds(metrics: &(impl MetricsWrite + MetricsRead)) {
+    assert_eq!(
+        samples(metrics, "starter", "taipe_starter_cpu_usage_seconds_total"),
+        ["taipe_starter_cpu_usage_seconds_total{process=\"starter\"} 0.000000"]
+    );
+    metrics.add(CPU_USAGE, 42);
+    assert_eq!(
+        samples(metrics, "starter", "taipe_starter_cpu_usage_seconds_total"),
+        ["taipe_starter_cpu_usage_seconds_total{process=\"starter\"} 0.000042"]
+    );
+    metrics.add(CPU_USAGE, 1_500_000);
+    assert_eq!(
+        samples(metrics, "starter", "taipe_starter_cpu_usage_seconds_total"),
+        ["taipe_starter_cpu_usage_seconds_total{process=\"starter\"} 1.500042"]
+    );
+}
+
 pub fn a_rendered_gauge_is_its_value(metrics: &(impl MetricsWrite + MetricsRead)) {
     metrics.set(BEHIND, 41);
     metrics.set(BEHIND, 40);
@@ -409,6 +429,8 @@ taipe_storage_checkpoint_bytes_count{process=\"ingest-worker\"} 0
 # TYPE taipe_starter_process_starts_total counter
 # HELP taipe_storage_block_bytes The bytes of a block the indexer wrote.
 # TYPE taipe_storage_block_bytes histogram
+# HELP taipe_starter_cpu_usage_seconds_total CPU time used, in seconds.
+# TYPE taipe_starter_cpu_usage_seconds_total counter
 ";
     assert_eq!(rendered(metrics, "ingest-worker"), expected);
 }

@@ -1,7 +1,7 @@
 use std::fmt::Write as _;
 use std::io::Write as _;
 
-use crate::{Counter, Gauge, Histogram, Kind, Metric, MetricsRead, Table, Unit};
+use crate::{Counter, CounterUnit, Gauge, Histogram, Kind, Metric, MetricsRead, Table, Unit};
 
 impl Table {
     /// Appends to `out` the table in the Prometheus text format, version
@@ -29,8 +29,12 @@ impl Metric {
         let name = self.name;
         let first = self.first() + series * self.kind.width();
         match self.kind {
-            Kind::Counter => {
+            Kind::Counter(CounterUnit::Count) => {
                 let value = page.counter(Counter::slot(first, name));
+                let _ = writeln!(out, "{name}{{{labels}}} {value}");
+            }
+            Kind::Counter(CounterUnit::Micros) => {
+                let value = Unit::Micros.format(page.counter(Counter::slot(first, name)));
                 let _ = writeln!(out, "{name}{{{labels}}} {value}");
             }
             Kind::Gauge => {
@@ -203,6 +207,10 @@ mod tests {
         assert_eq!(
             samples(&Full, "indexer", "taipe_index_entries_behind"),
             ["taipe_index_entries_behind{process=\"indexer\"} 18446744073709551615"]
+        );
+        assert_eq!(
+            samples(&Full, "starter", "taipe_starter_cpu_usage_seconds_total"),
+            ["taipe_starter_cpu_usage_seconds_total{process=\"starter\"} 18446744073709.551615"]
         );
     }
 }
