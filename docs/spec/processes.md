@@ -34,6 +34,9 @@ The server is a starter and the processes it runs. A service, `ingest` or
 | metrics server | the metrics socket, every other metrics page read-only, and when enabled the topic manifest and every running owner's per-topic metrics page read-only | scrapers |
 
 Every process also holds its own metrics page and its own heartbeat page.
+When `starter.metrics_max_topics` is above 0, the ingest worker, the
+indexer and the query worker each also hold their own per-topic metrics
+page ([Per-topic metrics pages](#per-topic-metrics-pages)).
 
 Processes are named `ingest-front`, `ingest-worker`, `ingest-acl`,
 `ingest-key-holder`, `query-front`, `query-worker`, `query-acl`,
@@ -1335,16 +1338,18 @@ thereafter while it is not stopping:
 
 Per-topic metrics are declared in the build's topic table (`TOPIC_TABLE`
 in `crates/taipe-metrics/src/topic.rs`), where each metric has one
-owning process. `starter.metrics_max_topics` (integer 0 to 128; default
-in [operations.md](../operations.md#the-servers-configuration-file))
+owning process. The owning processes are the starter (`starter`), the
+ingest worker (`ingest-worker`), the indexer (`indexer`) and the query
+worker (`query-worker`). `starter.metrics_max_topics` (integer 0 to 128;
+default in [operations.md](../operations.md#the-servers-configuration-file))
 caps how many live topics are tracked individually for an incarnation.
 
 - When `starter.metrics_max_topics` is 0, the starter does not open the
   control database, makes no topic manifest and no per-topic metrics
   pages, passes no topic descriptors to any process, and `/metrics`
   omits `taipe_topic_info` and all per-topic metrics (including
-  `topic="other"`). Aggregate storage metrics are still sampled and
-  exported.
+  `topic="other"`). Every process still records its aggregate metrics,
+  and the starter still samples and exports aggregate storage metrics.
 - When `starter.metrics_max_topics` is above 0:
   - Outside restore mode, after the data directory format check and tree
     creation ([storage.md](storage.md#layout)) and before starting any
@@ -1400,6 +1405,23 @@ caps how many live topics are tracked individually for an incarnation.
     metrics in `TOPIC_TABLE`, checks seals and exact size, maps each
     page read-only, and closes every `topic-metrics-*` descriptor before
     narrowing itself.
+  - Each running owner records its per-topic metrics as
+    [operations.md](../operations.md#per-topic-metrics) lists:
+    - the starter records per-topic storage sizes as
+      [Storage sampling](#storage-sampling) states;
+    - the ingest worker records per-topic committed append counts, entry
+      counts, line bytes, stored bytes and commit durations for each
+      append it commits (restore and unarchive stores record none of
+      these);
+    - the indexer records per-topic indexed entry counts and batch
+      durations for each batch that indexes an entry, and updates its
+      per-topic entries-behind gauge on each lag update (summing
+      untracked topics into `other` and setting tracked topics that
+      catch up or whose logs are removed to 0);
+    - the query worker records per-topic run durations for searches and
+      shows that pass its checks (by `method`, `search` or `show`;
+      denials left out) and per-topic hits returned by searches; list
+      requests have no topic and touch no per-topic metric.
 
 ## Scrapes
 

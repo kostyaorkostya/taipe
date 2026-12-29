@@ -993,14 +993,27 @@ Every metric of the per-topic metrics pages, exported when
 `starter.metrics_max_topics` is above 0. Every series carries `process`
 (the owning process) and `topic` (the 32-lowercase-hex id of a topic in
 `taipe_topic_info`, or `other` for topics past
-`starter.metrics_max_topics` or created after startup). A gauge reads 0
-from when its process takes its page at each start until the process
-sets it.
+`starter.metrics_max_topics` or created after startup). A histogram's
+buckets are powers of two of its unit, from the first bound named to the
+last, each bound inclusive. Counters and histograms carry on across a
+process's restarts; a gauge reads 0 from when its process takes its page
+at each start until the process sets it. A list request has no topic and
+is recorded only in the aggregate query metrics.
 
 | Metric | Type | Processes | Labels | Counts |
 |---|---|---|---|---|
 | `taipe_storage_topic_log_bytes` | gauge | starter | `topic` | Allocated bytes on disk (`st_blocks * 512`) of regular files under the topic's log directory (`logs/<topic>/`), or summed across untracked topics for `other`, as of the starter's last sample. |
 | `taipe_storage_topic_index_bytes` | gauge | starter | `topic` | Allocated bytes on disk (`st_blocks * 512`) of regular files under the topic's index directory (`indexes/<topic>/`), or summed across untracked topics for `other`, as of the starter's last sample. |
+| `taipe_ingest_topic_appends_total` | counter | ingest-worker | `topic` | Appends the ingest worker committed for the topic, empty ones included; not a duplicate or a conflict. |
+| `taipe_ingest_topic_entries_total` | counter | ingest-worker | `topic` | Entries the ingest worker's appends committed for the topic. |
+| `taipe_ingest_topic_line_bytes_total` | counter | ingest-worker | `topic` | Line bytes of the entries the ingest worker's appends committed for the topic. |
+| `taipe_ingest_topic_stored_bytes_total` | counter | ingest-worker | `topic` | Stored bytes of the entries the ingest worker's appends committed for the topic. |
+| `taipe_ingest_topic_commit_duration_seconds` | histogram, `le` 0.000016 to 16.777216 | ingest-worker | `topic` | From the ingest worker handing an append to the topic's log to the log's return, for each append the log committed: checks, redaction, compression and the transaction. |
+| `taipe_index_topic_entries_total` | counter | indexer | `topic` | Entries the indexer indexed for the topic. |
+| `taipe_index_topic_entries_behind` | gauge | indexer | `topic` | Entries of the topic's log past its index's position, or summed across untracked topics for `other`, as of the indexer's last reading of each log's end, counted as for `taipe_index_topics_behind`. |
+| `taipe_index_topic_batch_duration_seconds` | histogram, `le` 0.000064 to 67.108864 | indexer | `topic` | From the indexer reading a batch of the topic's entries from its log to the index holding them, for each batch that indexed an entry. |
+| `taipe_query_topic_run_duration_seconds` | histogram, `le` 0.000016 to 16.777216 | query-worker | `topic`; `method`: `search`, `show` | From the query worker taking a search or show for the topic from the query front to its answer, by method, for each that passed the worker's checks, those it refused as invalid, not indexed, stale or ambiguous included; denials left out. |
+| `taipe_query_topic_hits_total` | counter | query-worker | `topic` | Hits on the pages the query worker's searches returned for the topic. |
 
 ## Status
 
