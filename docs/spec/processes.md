@@ -1444,7 +1444,7 @@ The metrics server answers on the metrics socket over HTTP/1.0 or 1.1
   `# HELP` and `# TYPE` are emitted with no sample lines.
 - Worst-case scrape output at `starter.metrics_max_topics = 128` stays
   within `status`'s 4 MiB scrape cap
-  ([operations.md](../operations.md#memory)).
+  ([operations.md](../operations.md#status)).
 
 ## Restarts
 

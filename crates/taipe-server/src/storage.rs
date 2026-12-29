@@ -1,5 +1,5 @@
 //! Filesystem-agnostic POSIX `stat(2)` / `lstat(2)` and `statvfs(2)` storage
-//! sampling shared by the starter and `status`.
+//! sampling.
 
 use std::fs;
 use std::io;
@@ -12,7 +12,7 @@ use tracing::warn;
 
 /// Allocated bytes on disk for `meta`: POSIX `st_blocks` is always in
 /// 512-byte units regardless of filesystem block size.
-pub(crate) fn allocated_bytes(meta: &fs::Metadata) -> u64 {
+fn allocated_bytes(meta: &fs::Metadata) -> u64 {
     meta.blocks().saturating_mul(512)
 }
 
@@ -23,7 +23,10 @@ pub(crate) fn allocated_bytes(meta: &fs::Metadata) -> u64 {
 /// `NotFound` from permission or type errors), while tolerating transient
 /// `ENOENT` / `ENOTDIR` and per-entry errors mid-walk.
 pub(crate) fn dir_bytes(root: &Path) -> io::Result<u64> {
-    let entries = fs::read_dir(root)?;
+    Ok(walk_dir_bytes(fs::read_dir(root)?))
+}
+
+fn walk_dir_bytes(entries: fs::ReadDir) -> u64 {
     let mut total = 0u64;
     let mut stack = Vec::new();
     collect_entries(entries, &mut total, &mut stack);
@@ -33,7 +36,7 @@ pub(crate) fn dir_bytes(root: &Path) -> io::Result<u64> {
         };
         collect_entries(entries, &mut total, &mut stack);
     }
-    Ok(total)
+    total
 }
 
 fn collect_entries(entries: fs::ReadDir, total: &mut u64, stack: &mut Vec<PathBuf>) {
@@ -54,46 +57,6 @@ fn collect_entries(entries: fs::ReadDir, total: &mut u64, stack: &mut Vec<PathBu
             stack.push(entry.path());
         }
     }
-}
-
-/// Walks a top-level topic tree (`logs/` or `indexes/`) in a single pass,
-/// returning the aggregate tree bytes (`Some(0)` if `tree_root` does not
-/// exist, `None` on another error opening `tree_root`) and per-topic bytes
-/// for every directory whose name is a canonical 32-lowercase-hex topic id.
-pub(crate) fn tree_and_topic_bytes(tree_root: &Path) -> (Option<u64>, Vec<([u8; 16], u64)>) {
-    let entries = match fs::read_dir(tree_root) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return (Some(0), Vec::new()),
-        Err(_) => return (None, Vec::new()),
-    };
-    let mut total = 0u64;
-    let mut per_topic = Vec::new();
-    for entry in entries {
-        let Ok(entry) = entry else {
-            continue;
-        };
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if file_type.is_file() {
-            if let Ok(meta) = fs::symlink_metadata(entry.path())
-                && meta.is_file()
-            {
-                total = total.saturating_add(allocated_bytes(&meta));
-            }
-        } else if file_type.is_dir() {
-            let Ok(bytes) = dir_bytes(&entry.path()) else {
-                continue;
-            };
-            total = total.saturating_add(bytes);
-            if let Some(name) = entry.file_name().to_str()
-                && let Some(id) = canonical_topic_id(name)
-            {
-                per_topic.push((id, bytes));
-            }
-        }
-    }
-    (Some(total), per_topic)
 }
 
 fn canonical_topic_id(name: &str) -> Option<[u8; 16]> {
@@ -144,8 +107,8 @@ impl StorageSample {
 
     pub(crate) fn collect(data: &Path, temp_dir: &Path) -> Self {
         let trees = Trees::of(data);
-        let (logs, topic_logs) = tree_and_topic_bytes(&trees.logs);
-        let (indexes, topic_indexes) = tree_and_topic_bytes(&trees.indexes);
+        let (logs, topic_logs) = Self::tree_and_topic_bytes(&trees.logs);
+        let (indexes, topic_indexes) = Self::tree_and_topic_bytes(&trees.indexes);
         let control = dir_bytes(&trees.control).unwrap_or(0);
         let tmp = dir_bytes(temp_dir).unwrap_or(0);
         let (filesystem_total, filesystem_available) = match filesystem_space(data) {
@@ -165,6 +128,42 @@ impl StorageSample {
             topic_logs,
             topic_indexes,
         }
+    }
+
+    fn tree_and_topic_bytes(tree_root: &Path) -> (Option<u64>, Vec<([u8; 16], u64)>) {
+        let entries = match fs::read_dir(tree_root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return (Some(0), Vec::new()),
+            Err(_) => return (None, Vec::new()),
+        };
+        let mut total = 0u64;
+        let mut per_topic = Vec::new();
+        for entry in entries {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_file() {
+                if let Ok(meta) = fs::symlink_metadata(entry.path())
+                    && meta.is_file()
+                {
+                    total = total.saturating_add(allocated_bytes(&meta));
+                }
+            } else if file_type.is_dir() {
+                let Ok(bytes) = dir_bytes(&entry.path()) else {
+                    continue;
+                };
+                total = total.saturating_add(bytes);
+                if let Some(name) = entry.file_name().to_str()
+                    && let Some(id) = canonical_topic_id(name)
+                {
+                    per_topic.push((id, bytes));
+                }
+            }
+        }
+        (Some(total), per_topic)
     }
 }
 
@@ -235,7 +234,7 @@ mod tests {
 
         let marker_bytes = write_allocated(&dir.path().join(".restoring"), 4096);
 
-        let (total, per_topic) = tree_and_topic_bytes(dir.path());
+        let (total, per_topic) = StorageSample::tree_and_topic_bytes(dir.path());
         assert_eq!(
             total,
             Some(topic_bytes + staging_bytes + upper_bytes + marker_bytes)
@@ -243,38 +242,48 @@ mod tests {
         assert_eq!(per_topic, vec![(topic_id, topic_bytes)]);
 
         assert_eq!(
-            tree_and_topic_bytes(&dir.path().join("missing")),
+            StorageSample::tree_and_topic_bytes(&dir.path().join("missing")),
             (Some(0), Vec::new())
         );
         let not_dir = dir.path().join("not-a-dir");
         fs::write(&not_dir, b"x").unwrap();
-        assert_eq!(tree_and_topic_bytes(&not_dir), (None, Vec::new()));
+        assert_eq!(
+            StorageSample::tree_and_topic_bytes(&not_dir),
+            (None, Vec::new())
+        );
     }
 
     #[test]
     fn dir_bytes_tolerates_vanishing_files_mid_walk() {
         let dir = TempDir::new().unwrap();
-        let kept = dir.path().join("kept");
-        let kept_bytes = write_allocated(&kept, 8192);
-        let entries = fs::read_dir(dir.path()).unwrap();
-        let vanished = dir.path().join("vanished");
-        fs::write(&vanished, vec![b'z'; 8192]).unwrap();
-        let sub = dir.path().join("sub");
-        fs::create_dir(&sub).unwrap();
-        let entries_with_vanished = fs::read_dir(dir.path()).unwrap();
-        drop(entries);
-        fs::remove_file(&vanished).unwrap();
-        fs::remove_dir(&sub).unwrap();
-
-        let mut total = 0;
-        let mut stack = Vec::new();
-        collect_entries(entries_with_vanished, &mut total, &mut stack);
-        while let Some(d) = stack.pop() {
-            if let Ok(inner) = fs::read_dir(&d) {
-                collect_entries(inner, &mut total, &mut stack);
-            }
+        let mut sizes = std::collections::HashMap::new();
+        for name in ["f1", "f2", "kept"] {
+            let b = write_allocated(&dir.path().join(name), 8192);
+            sizes.insert(name, b);
         }
-        assert_eq!(total, kept_bytes);
+        for name in ["d1", "d2"] {
+            let sub = dir.path().join(name);
+            fs::create_dir(&sub).unwrap();
+            let b = write_allocated(&sub.join("inner"), 4096);
+            sizes.insert(name, b);
+        }
+
+        let mut entries = fs::read_dir(dir.path()).unwrap();
+        let first = entries.next().unwrap().unwrap();
+        let first_name = first.file_name().into_string().unwrap();
+
+        let delete_file = if first_name == "f1" { "f2" } else { "f1" };
+        let delete_dir = if first_name == "d1" { "d2" } else { "d1" };
+        fs::remove_file(dir.path().join(delete_file)).unwrap();
+        fs::remove_dir_all(dir.path().join(delete_dir)).unwrap();
+
+        let expected: u64 = sizes
+            .iter()
+            .filter(|&(&name, _)| name != first_name && name != delete_file && name != delete_dir)
+            .map(|(_, &bytes)| bytes)
+            .sum();
+        assert!(expected > 0);
+        assert_eq!(walk_dir_bytes(entries), expected);
     }
 
     #[test]

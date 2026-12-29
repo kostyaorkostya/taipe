@@ -30,6 +30,8 @@ pub struct Served<'a> {
 }
 
 impl Served<'_> {
+    pub(crate) const MAX_CONNECTIONS: usize = 4;
+
     pub(crate) fn render(&self, out: &mut Vec<u8>) {
         self.build.render(out);
         TABLE.render(&self.pages, out);
@@ -39,8 +41,6 @@ impl Served<'_> {
         }
     }
 }
-
-pub(crate) const MAX_CONNECTIONS: usize = 4;
 
 /// How many connections the metrics server serves at once, and how long
 /// after accepting one it closes it, answered or not.
@@ -52,7 +52,7 @@ struct Limits {
 
 impl Limits {
     const SERVED: Self = Self {
-        connections: MAX_CONNECTIONS,
+        connections: Served::MAX_CONNECTIONS,
         timeout: Duration::from_secs(10),
     };
 

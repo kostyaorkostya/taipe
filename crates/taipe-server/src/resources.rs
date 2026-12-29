@@ -189,7 +189,7 @@ impl Process {
     const METRICS_BYTES_PER_TOPIC: u64 = 20 << 10;
     /// Concurrent buffered scrape answers plus up to 2x transient `Vec`
     /// growth while rendering the fourth response.
-    const METRICS_SCRAPE_BUFFERS: u64 = crate::scrapes::MAX_CONNECTIONS as u64 + 2;
+    const METRICS_SCRAPE_BUFFERS: u64 = crate::Served::MAX_CONNECTIONS as u64 + 2;
     /// The most threads a front's runtime keeps in its pool, which grows on
     /// demand: compio runs there what its poll driver cannot wait on, such as
     /// closing a socket.
@@ -252,7 +252,7 @@ impl Process {
                 if max == 0 {
                     0
                 } else {
-                    (max + 1)
+                    max.saturating_add(1)
                         .saturating_mul(Self::METRICS_BYTES_PER_TOPIC)
                         .saturating_mul(Self::METRICS_SCRAPE_BUFFERS)
                 }

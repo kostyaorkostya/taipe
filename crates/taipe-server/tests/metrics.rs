@@ -628,7 +628,6 @@ fn per_topic_storage_metrics_respect_cap_and_close_memfds_before_narrowing() {
     );
     sandboxed(&server, "metrics", 1);
 
-    // Metrics server closed every memfd descriptor before narrowing.
     let metrics_pid = server.pid_of("metrics");
     let open_memfds: Vec<String> = std::fs::read_dir(format!("/proc/{metrics_pid}/fd"))
         .unwrap()
@@ -677,6 +676,18 @@ fn per_topic_storage_metrics_respect_cap_and_close_memfds_before_narrowing() {
     let tree_logs = metric_val("taipe_storage_bytes{process=\"starter\",tree=\"logs\"} ");
     assert!(log_t1 > 0 && log_t2 > 0 && log_other > 0);
     assert_eq!(log_t1 + log_t2 + log_other, tree_logs);
+
+    let idx_t1 = metric_val(&format!(
+        "taipe_storage_topic_index_bytes{{process=\"starter\",topic=\"{hex1}\"}} "
+    ));
+    let idx_t2 = metric_val(&format!(
+        "taipe_storage_topic_index_bytes{{process=\"starter\",topic=\"{hex2}\"}} "
+    ));
+    let idx_other =
+        metric_val("taipe_storage_topic_index_bytes{process=\"starter\",topic=\"other\"} ");
+    let tree_indexes = metric_val("taipe_storage_bytes{process=\"starter\",tree=\"indexes\"} ");
+    assert!(idx_t1 > 0 && idx_t2 > 0 && idx_other > 0);
+    assert_eq!(idx_t1 + idx_t2 + idx_other, tree_indexes);
     assert!(metric_val("taipe_storage_filesystem_bytes{process=\"starter\"} ") > 0);
     assert!(
         metric_val("taipe_storage_filesystem_available_bytes{process=\"starter\"} ")

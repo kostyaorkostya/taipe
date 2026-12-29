@@ -1303,7 +1303,6 @@ fn storage_record_measures_custom_temp_and_reports_null_on_unreadable_tree() {
     assert_eq!(records[storage_pos]["tmp_bytes"], expected_tmp);
     assert!(records[storage_pos]["filesystem_bytes"].as_u64().unwrap() > 0);
 
-    // Non-ENOENT error on a tree root yields null for that field and still exits 0.
     let privileged = rustix::process::geteuid().is_root();
     if !privileged {
         let _unreadable = Unsearchable::new(vec![custom_tmp.clone()]);

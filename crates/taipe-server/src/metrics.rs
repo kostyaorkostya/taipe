@@ -38,8 +38,8 @@ impl Pages {
     /// Makes the starter's page, which it maps, and one for each of
     /// `processes`, and when they include the metrics server, reopens every
     /// other page read-only for it. When `topic_manifest` is `Some`, also
-    /// makes per-topic metrics pages for every running role that owns rows in
-    /// [`TOPIC_TABLE`].
+    /// makes per-topic metrics pages for the starter and each running process
+    /// that owns rows in [`TOPIC_TABLE`].
     ///
     /// # Errors
     ///

@@ -488,7 +488,7 @@ impl Starter {
     /// Reads the control database once at startup (outside restore mode, when
     /// `starter.metrics_max_topics > 0`) to freeze up to `metrics_max_topics`
     /// live topics in ascending topic-id order, dropping the SQLite reader
-    /// before returning. Any read or validation error logs a warning and
+    /// before returning. Any read or validation error reports a warning and
     /// falls back to zero tracked topics without failing startup.
     fn discover_topics(config: &ServerConfig, mode: Mode) -> Option<TopicManifest> {
         let max = config.starter.metrics_max_topics;
@@ -2934,7 +2934,6 @@ mod tests {
             page.gauge(STORAGE_FILESYSTEM_AVAILABLE_BYTES) <= page.gauge(STORAGE_FILESYSTEM_BYTES)
         );
 
-        // Delete tracked topic log dir and grow untracked topic.
         fs::remove_dir_all(&tracked_log_dir).unwrap();
         fs::write(untracked_log_dir.join("extra.db"), vec![b'd'; 32768]).unwrap();
 
@@ -3064,7 +3063,7 @@ mod tests {
     }
 
     #[test]
-    fn discover_topics_warns_and_falls_back_on_degraded_control_db() {
+    fn discover_topics_warns_and_falls_back_on_degraded_control_database() {
         use taipe_core::index::Timestamp;
         use taipe_core::log::TopicId;
         use taipe_core::registry::{Change, RegistryWrite as _};
@@ -3117,7 +3116,27 @@ mod tests {
         .unwrap();
         drop(reg);
 
-        // Missing -shm with uncheckpointed WAL fails readonly_shm=1 with SQLITE_READONLY_RECOVERY.
+        let conn = rusqlite::Connection::open(&control_db).unwrap();
+        conn.execute(
+            "UPDATE topics SET name = ?1",
+            [&"x".repeat(TopicManifest::MAX_NAME_BYTES + 1)],
+        )
+        .unwrap();
+        drop(conn);
+        drop(SqliteRegistry::open(&data).unwrap());
+        let bad_name_events = Events::at(tracing::Level::WARN);
+        let bad_name = tracing::subscriber::with_default(bad_name_events.clone(), || {
+            Starter::discover_topics(&make_config(4), Mode::Serving)
+        });
+        assert_eq!(bad_name, Some(TopicManifest::empty()));
+        assert!(
+            bad_name_events.said().iter().any(|line| {
+                line.contains("cannot build topic metrics manifest from control database")
+            }),
+            "{:?}",
+            bad_name_events.said()
+        );
+
         fs::remove_file(data.join("control/registry/control.db-shm")).unwrap();
         let torn_events = Events::at(tracing::Level::WARN);
         let torn = tracing::subscriber::with_default(torn_events.clone(), || {
