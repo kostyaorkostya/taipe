@@ -74,7 +74,7 @@ class MetricsPeer:
 
     @staticmethod
     def ok(body: bytes) -> bytes:
-        """Returns the answer the metrics server gives with `body`."""
+        """Returns a Content-Length-framed 200 OK answer carrying `body`."""
         return b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s" % (
             len(body),
             body,
