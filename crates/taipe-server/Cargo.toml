@@ -13,7 +13,6 @@ compio = { workspace = true, features = ["net", "time"] }
 fastrand.workspace = true
 futures-channel.workspace = true
 hex.workspace = true
-httparse.workspace = true
 jiff = { workspace = true, features = ["serde"] }
 mimalloc.workspace = true
 prost.workspace = true

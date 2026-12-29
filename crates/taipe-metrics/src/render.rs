@@ -403,7 +403,10 @@ impl Default for PrometheusEncoder {
 }
 
 impl PrometheusEncoder {
-    #[allow(dead_code)]
+    pub(crate) fn is_done(&self) -> bool {
+        matches!(self, Self::Done)
+    }
+
     pub(crate) fn fill(&mut self, pages: &MetricsPages<'_>, out: &mut SliceWriter<'_>) -> bool {
         loop {
             match self {

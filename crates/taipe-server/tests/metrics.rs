@@ -11,6 +11,7 @@ use rustix::process::{Pid, Signal, kill_process};
 use sha2::{Digest as _, Sha256};
 use strum::VariantArray;
 use taipe_core::clock::{Clock as _, SystemClock};
+use taipe_metrics::ResponseDecoder;
 use taipe_server::Process;
 use tempfile::TempDir;
 
@@ -62,27 +63,28 @@ fn read_answer(stream: &mut UnixStream) -> std::io::Result<String> {
     Ok(answer)
 }
 
-/// Scrapes the metrics socket under `dir` and returns the body of the
+/// Scrapes the metrics socket under `dir` and returns the decoded body of the
 /// answer, which must be a 200.
 fn scrape(dir: &Path) -> String {
     let mut stream = UnixStream::connect(socket(dir)).unwrap();
     stream.write_all(GET).unwrap();
     let answer = read_to_end(&mut stream);
-    let (head, body) = answer.split_once("\r\n\r\n").unwrap();
-    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
-    body.to_owned()
+    let decoded = ResponseDecoder::decode_all(answer.as_bytes(), MOST).unwrap();
+    assert_eq!(decoded.status, 200);
+    String::from_utf8(decoded.body).unwrap()
 }
 
 /// Scrapes the metrics socket under `dir` as [`scrape`] does, and returns
-/// the body, or `None` if the connection failed or the answer is not a
-/// 200, as when the metrics server was killed during the scrape.
+/// the decoded body, or `None` if the connection failed or the answer is not
+/// a complete 200, as when the metrics server was killed during the scrape.
 fn tried_scrape(dir: &Path) -> Option<String> {
     let mut stream = UnixStream::connect(socket(dir)).ok()?;
     stream.write_all(GET).ok()?;
     let answer = read_answer(&mut stream).ok()?;
-    let (head, body) = answer.split_once("\r\n\r\n")?;
-    head.starts_with("HTTP/1.1 200 OK\r\n")
-        .then(|| body.to_owned())
+    let decoded = ResponseDecoder::decode_all(answer.as_bytes(), MOST).ok()?;
+    (decoded.status == 200)
+        .then(|| String::from_utf8(decoded.body).ok())
+        .flatten()
 }
 
 fn has(body: &str, line: &str) -> bool {

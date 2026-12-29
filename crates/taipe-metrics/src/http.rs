@@ -1,4 +1,13 @@
-use std::fmt;
+use std::fmt::{self, Write as _};
+
+use crate::render::{MetricsPages, PrometheusEncoder, SliceWriter};
+
+/// The HTTP version a scrape request spoke.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HttpVersion {
+    Http10,
+    Http11,
+}
 
 /// The HTTP request of one scrape on the metrics socket, read as its bytes
 /// arrive, whose answer ends the connection.
@@ -12,7 +21,7 @@ pub struct Scrape {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Asked {
     /// `GET /metrics`.
-    Metrics,
+    Metrics(HttpVersion),
     /// A path other than `/metrics`.
     NotFound,
     /// A method other than `GET` on `/metrics`.
@@ -44,7 +53,11 @@ impl Scrape {
             } else if request.method != Some("GET") {
                 Asked::MethodNotAllowed
             } else {
-                Asked::Metrics
+                match request.version {
+                    Some(0) => Asked::Metrics(HttpVersion::Http10),
+                    Some(1) => Asked::Metrics(HttpVersion::Http11),
+                    _ => Asked::Malformed,
+                }
             }),
             Ok(httparse::Status::Partial) if self.head.len() < Self::MAX_HEAD => None,
             Ok(httparse::Status::Partial) | Err(httparse::Error::TooManyHeaders) => {
@@ -56,40 +69,274 @@ impl Scrape {
 }
 
 impl Asked {
-    /// Returns the whole response, whose body for [`Asked::Metrics`] is what
-    /// `render` appends: the metrics in the Prometheus text format. `render`
-    /// runs for no other answer.
+    /// Returns the static response bytes for fixed error answers, or `None`
+    /// for [`Asked::Metrics`], which streams through [`ScrapeServer`].
     #[must_use]
-    pub fn response(self, render: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
-        let fixed: &[u8] = match self {
-            Self::Metrics => {
-                let mut text = Vec::new();
-                render(&mut text);
-                let mut out = format!(
-                    "HTTP/1.1 200 OK\r\n\
-                     Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n\
-                     Content-Length: {}\r\n\
-                     Connection: close\r\n\r\n",
-                    text.len()
-                )
-                .into_bytes();
-                out.append(&mut text);
-                return out;
+    pub const fn fixed_response(self) -> Option<&'static [u8]> {
+        match self {
+            Self::Metrics(_) => None,
+            Self::NotFound => Some(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ),
+            Self::MethodNotAllowed => Some(
+                b"HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ),
+            Self::Malformed => Some(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ),
+            Self::TooLarge => Some(
+                b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ),
+        }
+    }
+}
+
+const HEAD_CHUNKED: &[u8] = b"HTTP/1.1 200 OK\r\n\
+Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n\
+Transfer-Encoding: chunked\r\n\
+Connection: close\r\n\r\n";
+
+const HEAD_CLOSE: &[u8] = b"HTTP/1.1 200 OK\r\n\
+Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n\
+Connection: close\r\n\r\n";
+
+const END_CHUNK: &[u8] = b"0\r\n\r\n";
+
+/// Sans-io streaming HTTP server state machine for one metrics scrape
+/// connection. Uses a single fixed-capacity output buffer per `200 OK`
+/// response and zero heap allocation for error responses.
+pub struct ScrapeServer {
+    state: ServerState,
+}
+
+impl Default for ScrapeServer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+enum ServerState {
+    Reading(Scrape),
+    Fixed { bytes: &'static [u8], pos: usize },
+    Streaming(StreamResponse),
+    Done,
+}
+
+enum StreamPhase {
+    Head(usize),
+    Body,
+    EndChunk(usize),
+}
+
+struct StreamResponse {
+    version: HttpVersion,
+    phase: StreamPhase,
+    encoder: PrometheusEncoder,
+    buf: Box<[u8; ScrapeServer::OUTPUT_CAPACITY]>,
+    read_pos: usize,
+    write_pos: usize,
+}
+
+impl StreamResponse {
+    // Max chunk payload is 16,376 (0x3ff8) = 4 hex digits + "\r\n" = 6 bytes.
+    const CHUNK_PREFIX: usize = 6;
+    const CHUNK_SUFFIX: usize = 2;
+    const CHUNK_PAYLOAD_MAX: usize =
+        ScrapeServer::OUTPUT_CAPACITY - Self::CHUNK_PREFIX - Self::CHUNK_SUFFIX;
+
+    fn new(version: HttpVersion) -> Self {
+        Self::with_encoder(version, PrometheusEncoder::default())
+    }
+
+    fn with_encoder(version: HttpVersion, encoder: PrometheusEncoder) -> Self {
+        Self {
+            version,
+            phase: StreamPhase::Head(0),
+            encoder,
+            buf: Box::new([0u8; ScrapeServer::OUTPUT_CAPACITY]),
+            read_pos: 0,
+            write_pos: 0,
+        }
+    }
+
+    fn head(&self) -> &'static [u8] {
+        match self.version {
+            HttpVersion::Http11 => HEAD_CHUNKED,
+            HttpVersion::Http10 => HEAD_CLOSE,
+        }
+    }
+
+    fn refill(&mut self, pages: &MetricsPages<'_>) -> bool {
+        let payload_len = match self.version {
+            HttpVersion::Http11 => {
+                let mut writer = SliceWriter::new(
+                    &mut self.buf[Self::CHUNK_PREFIX..Self::CHUNK_PREFIX + Self::CHUNK_PAYLOAD_MAX],
+                );
+                let _ = self.encoder.fill(pages, &mut writer);
+                writer.pos()
             }
-            Self::NotFound => {
-                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            }
-            Self::MethodNotAllowed => {
-                b"HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            }
-            Self::Malformed => {
-                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            }
-            Self::TooLarge => {
-                b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            HttpVersion::Http10 => {
+                let mut writer = SliceWriter::new(&mut self.buf[..]);
+                let _ = self.encoder.fill(pages, &mut writer);
+                writer.pos()
             }
         };
-        fixed.to_vec()
+        if payload_len == 0 {
+            return false;
+        }
+        match self.version {
+            HttpVersion::Http11 => {
+                let mut hdr = [0u8; Self::CHUNK_PREFIX];
+                let mut hw = SliceWriter::new(&mut hdr);
+                let _ = write!(hw, "{payload_len:x}\r\n");
+                let hdr_len = hw.pos();
+                self.buf[Self::CHUNK_PREFIX - hdr_len..Self::CHUNK_PREFIX]
+                    .copy_from_slice(&hdr[..hdr_len]);
+                let end = Self::CHUNK_PREFIX + payload_len;
+                self.buf[end..end + Self::CHUNK_SUFFIX].copy_from_slice(b"\r\n");
+                self.read_pos = Self::CHUNK_PREFIX - hdr_len;
+                self.write_pos = end + Self::CHUNK_SUFFIX;
+            }
+            HttpVersion::Http10 => {
+                self.read_pos = 0;
+                self.write_pos = payload_len;
+            }
+        }
+        true
+    }
+}
+
+impl ScrapeServer {
+    pub const OUTPUT_CAPACITY: usize = 16 << 10;
+
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            state: ServerState::Reading(Scrape::default()),
+        }
+    }
+
+    /// True while still reading the HTTP request head.
+    #[must_use]
+    pub fn wants_input(&self) -> bool {
+        matches!(self.state, ServerState::Reading(_))
+    }
+
+    /// True once every byte of the response has been consumed.
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        matches!(self.state, ServerState::Done)
+    }
+
+    /// Feeds newly read request bytes. Ignored once the request head has been
+    /// decided.
+    pub fn push(&mut self, bytes: &[u8]) {
+        let ServerState::Reading(scrape) = &mut self.state else {
+            return;
+        };
+        let Some(asked) = scrape.push(bytes) else {
+            return;
+        };
+        self.state = match asked {
+            Asked::Metrics(version) => ServerState::Streaming(StreamResponse::new(version)),
+            error => ServerState::Fixed {
+                bytes: error.fixed_response().unwrap_or(b""),
+                pos: 0,
+            },
+        };
+    }
+
+    /// Returns the next contiguous slice of response bytes to write, refilling
+    /// the fixed output buffer from `pages` only when the previous slice has
+    /// been completely consumed. Returns an empty slice when waiting for input
+    /// or finished.
+    #[must_use]
+    pub fn poll_output(&mut self, pages: &MetricsPages<'_>) -> &[u8] {
+        if let ServerState::Streaming(resp) = &mut self.state
+            && matches!(resp.phase, StreamPhase::Body)
+            && resp.read_pos == resp.write_pos
+            && !resp.refill(pages)
+        {
+            match resp.version {
+                HttpVersion::Http11 => resp.phase = StreamPhase::EndChunk(0),
+                HttpVersion::Http10 => {
+                    self.state = ServerState::Done;
+                    return &[];
+                }
+            }
+        }
+        match &self.state {
+            ServerState::Reading(_) | ServerState::Done => &[],
+            ServerState::Fixed { bytes, pos } => &bytes[*pos..],
+            ServerState::Streaming(resp) => match resp.phase {
+                StreamPhase::Head(pos) => &resp.head()[pos..],
+                StreamPhase::Body => &resp.buf[resp.read_pos..resp.write_pos],
+                StreamPhase::EndChunk(pos) => &END_CHUNK[pos..],
+            },
+        }
+    }
+
+    /// Advances past `n` bytes written to the peer (`n == 0` is a no-op).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `n` exceeds the slice currently available from
+    /// [`Self::poll_output`].
+    pub fn consume_output(&mut self, n: usize) {
+        if n == 0 {
+            return;
+        }
+        match &mut self.state {
+            ServerState::Reading(_) | ServerState::Done => {
+                panic!("consume_output({n}) with no available output");
+            }
+            ServerState::Fixed { bytes, pos } => {
+                assert!(n <= bytes.len() - *pos, "consume_output({n}) past end");
+                *pos += n;
+                if *pos == bytes.len() {
+                    self.state = ServerState::Done;
+                }
+            }
+            ServerState::Streaming(resp) => {
+                let head_len = resp.head().len();
+                match &mut resp.phase {
+                    StreamPhase::Head(pos) => {
+                        assert!(n <= head_len - *pos, "consume_output({n}) past head");
+                        *pos += n;
+                        if *pos == head_len {
+                            resp.phase = StreamPhase::Body;
+                        }
+                    }
+                    StreamPhase::Body => {
+                        assert!(
+                            n <= resp.write_pos - resp.read_pos,
+                            "consume_output({n}) past chunk"
+                        );
+                        resp.read_pos += n;
+                        if resp.read_pos == resp.write_pos {
+                            resp.read_pos = 0;
+                            resp.write_pos = 0;
+                            if resp.encoder.is_done() {
+                                match resp.version {
+                                    HttpVersion::Http11 => resp.phase = StreamPhase::EndChunk(0),
+                                    HttpVersion::Http10 => self.state = ServerState::Done,
+                                }
+                            }
+                        }
+                    }
+                    StreamPhase::EndChunk(pos) => {
+                        assert!(
+                            n <= END_CHUNK.len() - *pos,
+                            "consume_output({n}) past end chunk"
+                        );
+                        *pos += n;
+                        if *pos == END_CHUNK.len() {
+                            self.state = ServerState::Done;
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -628,36 +875,164 @@ fn validate_trailer_line(line: &[u8]) -> Result<(), ResponseError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Asked, Scrape};
+    use super::{
+        Asked, DecodedResponse, HEAD_CHUNKED, HEAD_CLOSE, HttpVersion, ResponseDecoder,
+        ResponseError, Scrape, ScrapeServer, ServerState, StreamResponse,
+    };
+    use crate::render::{MetricsPages, PrometheusEncoder};
+    use crate::{BuildInfo, MemoryMetrics, MetricsRead};
 
     const GOOD: &[u8] = b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nUser-Agent: vmagent\r\nAccept: text/plain;version=0.0.4\r\n\r\n";
-
-    fn fixed_response(asked: Asked) -> Vec<u8> {
-        asked.response(|_| panic!("only the metrics are rendered"))
-    }
 
     fn asked(request: &[u8]) -> Option<Asked> {
         Scrape::default().push(request)
     }
 
-    #[test]
-    fn a_good_request_asks_for_the_metrics() {
-        assert_eq!(asked(GOOD), Some(Asked::Metrics));
-        assert_eq!(
-            asked(b"GET /metrics HTTP/1.0\r\n\r\n"),
-            Some(Asked::Metrics)
-        );
+    fn drain_server(server: &mut ScrapeServer, pages: &MetricsPages<'_>, step: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let chunk = server.poll_output(pages);
+            if chunk.is_empty() {
+                break;
+            }
+            let take = chunk.len().min(step);
+            out.extend_from_slice(&chunk[..take]);
+            server.consume_output(take);
+        }
+        out
     }
 
     #[test]
-    fn the_metrics_answer_carries_the_text_whole() {
+    fn a_good_request_asks_for_the_metrics_with_its_http_version() {
+        assert_eq!(asked(GOOD), Some(Asked::Metrics(HttpVersion::Http11)));
         assert_eq!(
-            Asked::Metrics.response(|out| out.extend_from_slice(b"a 1\n")),
-            b"HTTP/1.1 200 OK\r\n\
-              Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n\
-              Content-Length: 4\r\n\
-              Connection: close\r\n\r\n\
-              a 1\n"
+            asked(b"GET /metrics HTTP/1.0\r\n\r\n"),
+            Some(Asked::Metrics(HttpVersion::Http10))
+        );
+        assert_eq!(Asked::Metrics(HttpVersion::Http11).fixed_response(), None);
+        assert_eq!(Asked::Metrics(HttpVersion::Http10).fixed_response(), None);
+    }
+
+    #[test]
+    fn static_head_and_error_lengths_match_spec() {
+        assert_eq!(HEAD_CHUNKED.len(), 122);
+        assert_eq!(HEAD_CLOSE.len(), 94);
+        assert_eq!(Asked::NotFound.fixed_response().unwrap().len(), 64);
+        assert_eq!(Asked::MethodNotAllowed.fixed_response().unwrap().len(), 85);
+        assert_eq!(Asked::Malformed.fixed_response().unwrap().len(), 66);
+        assert_eq!(Asked::TooLarge.fixed_response().unwrap().len(), 86);
+    }
+
+    #[test]
+    fn scrape_server_streams_chunked_http11_and_close_delimited_http10() {
+        let starter = MemoryMetrics::new();
+        let build = BuildInfo {
+            sha256: [0x11; 32],
+            version: "v1",
+            label: &"\"".repeat(4096),
+        };
+        let pages_list: [(&str, &dyn MetricsRead); 1] = [("starter", &starter)];
+        let pages = MetricsPages {
+            build: &build,
+            table: &crate::table::TABLE,
+            pages: &pages_list,
+            topics: None,
+        };
+        let mut expected_body = Vec::new();
+        build.render(&mut expected_body);
+        crate::table::TABLE.render(&pages_list, &mut expected_body);
+        assert!(expected_body.len() > ScrapeServer::OUTPUT_CAPACITY);
+
+        for (request, step, expect_chunked) in [
+            (GOOD, usize::MAX, true),
+            (GOOD, 1, true),
+            (b"GET /metrics HTTP/1.0\r\n\r\n", usize::MAX, false),
+            (b"GET /metrics HTTP/1.0\r\n\r\n", 1, false),
+        ] {
+            let mut server = ScrapeServer::new();
+            assert!(server.wants_input());
+            assert!(!server.is_finished());
+            assert_eq!(server.poll_output(&pages), []);
+            server.push(request);
+            assert!(!server.wants_input());
+            server.consume_output(0);
+            let wire = drain_server(&mut server, &pages, step);
+            assert!(server.is_finished());
+            if expect_chunked {
+                assert!(wire.starts_with(HEAD_CHUNKED));
+                assert!(wire.ends_with(b"0\r\n\r\n"));
+                assert!(
+                    !wire[..HEAD_CHUNKED.len()]
+                        .windows(14)
+                        .any(|w| w == b"Content-Length")
+                );
+            } else {
+                assert!(wire.starts_with(HEAD_CLOSE));
+                assert!(
+                    !wire[..HEAD_CLOSE.len()]
+                        .windows(17)
+                        .any(|w| w == b"Transfer-Encoding")
+                );
+                assert!(
+                    !wire[..HEAD_CLOSE.len()]
+                        .windows(14)
+                        .any(|w| w == b"Content-Length")
+                );
+            }
+            let decoded = ResponseDecoder::decode_all(&wire, 4 << 20).unwrap();
+            assert_eq!(decoded.status, 200);
+            assert_eq!(decoded.body, expected_body);
+        }
+    }
+
+    #[test]
+    fn empty_body_streams_only_terminator_for_http11_and_nothing_for_http10() {
+        let build = BuildInfo {
+            sha256: [0; 32],
+            version: "",
+            label: "",
+        };
+        let pages = MetricsPages {
+            build: &build,
+            table: &crate::table::TABLE,
+            pages: &[],
+            topics: None,
+        };
+
+        let mut h11 = ScrapeServer {
+            state: ServerState::Streaming(StreamResponse::with_encoder(
+                HttpVersion::Http11,
+                PrometheusEncoder::Done,
+            )),
+        };
+        let wire11 = drain_server(&mut h11, &pages, usize::MAX);
+        assert!(h11.is_finished());
+        let mut expected11 = HEAD_CHUNKED.to_vec();
+        expected11.extend_from_slice(b"0\r\n\r\n");
+        assert_eq!(wire11, expected11);
+        assert_eq!(
+            ResponseDecoder::decode_all(&wire11, 1024).unwrap(),
+            DecodedResponse {
+                status: 200,
+                body: Vec::new(),
+            }
+        );
+
+        let mut h10 = ScrapeServer {
+            state: ServerState::Streaming(StreamResponse::with_encoder(
+                HttpVersion::Http10,
+                PrometheusEncoder::Done,
+            )),
+        };
+        let wire10 = drain_server(&mut h10, &pages, usize::MAX);
+        assert!(h10.is_finished());
+        assert_eq!(wire10, HEAD_CLOSE);
+        assert_eq!(
+            ResponseDecoder::decode_all(&wire10, 1024).unwrap(),
+            DecodedResponse {
+                status: 200,
+                body: Vec::new(),
+            }
         );
     }
 
@@ -666,14 +1041,20 @@ mod tests {
         for split in 1..GOOD.len() {
             let mut scrape = Scrape::default();
             assert_eq!(scrape.push(&GOOD[..split]), None, "split at {split}");
-            assert_eq!(scrape.push(&GOOD[split..]), Some(Asked::Metrics));
+            assert_eq!(
+                scrape.push(&GOOD[split..]),
+                Some(Asked::Metrics(HttpVersion::Http11))
+            );
         }
         let mut scrape = Scrape::default();
         let (last, bytes) = GOOD.split_last().unwrap();
         for byte in bytes {
             assert_eq!(scrape.push(&[*byte]), None);
         }
-        assert_eq!(scrape.push(&[*last]), Some(Asked::Metrics));
+        assert_eq!(
+            scrape.push(&[*last]),
+            Some(Asked::Metrics(HttpVersion::Http11))
+        );
     }
 
     #[test]
@@ -681,8 +1062,14 @@ mod tests {
         let mut scrape = Scrape::default();
         let mut request = GOOD.to_vec();
         request.extend_from_slice(b"POST / HTTP/1.1\r\n\r\n");
-        assert_eq!(scrape.push(&request), Some(Asked::Metrics));
-        assert_eq!(scrape.push(b"garbage"), Some(Asked::Metrics));
+        assert_eq!(
+            scrape.push(&request),
+            Some(Asked::Metrics(HttpVersion::Http11))
+        );
+        assert_eq!(
+            scrape.push(b"garbage"),
+            Some(Asked::Metrics(HttpVersion::Http11))
+        );
     }
 
     #[test]
@@ -696,8 +1083,8 @@ mod tests {
             );
         }
         assert_eq!(
-            fixed_response(Asked::MethodNotAllowed),
-            b"HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            Asked::MethodNotAllowed.fixed_response(),
+            Some(&b"HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"[..])
         );
     }
 
@@ -717,8 +1104,8 @@ mod tests {
             );
         }
         assert_eq!(
-            fixed_response(Asked::NotFound),
-            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            Asked::NotFound.fixed_response(),
+            Some(&b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"[..])
         );
     }
 
@@ -734,8 +1121,10 @@ mod tests {
             assert_eq!(asked(request), Some(Asked::Malformed), "{request:?}");
         }
         assert_eq!(
-            fixed_response(Asked::Malformed),
-            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            Asked::Malformed.fixed_response(),
+            Some(
+                &b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"[..]
+            )
         );
     }
 
@@ -746,7 +1135,7 @@ mod tests {
         fits.resize(Scrape::MAX_HEAD - 4, b'a');
         fits.extend_from_slice(b"\r\n\r\n");
         assert_eq!(fits.len(), Scrape::MAX_HEAD);
-        assert_eq!(asked(&fits), Some(Asked::Metrics));
+        assert_eq!(asked(&fits), Some(Asked::Metrics(HttpVersion::Http11)));
 
         let mut scrape = Scrape::default();
         let mut long = line.to_vec();
@@ -755,8 +1144,8 @@ mod tests {
         assert_eq!(scrape.push(b"a\r\n\r\n"), Some(Asked::TooLarge));
         assert_eq!(scrape.head.len(), Scrape::MAX_HEAD);
         assert_eq!(
-            fixed_response(Asked::TooLarge),
-            b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            Asked::TooLarge.fixed_response(),
+            Some(&b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"[..])
         );
     }
 
@@ -770,11 +1159,12 @@ mod tests {
             request.extend_from_slice(b"\r\n");
             asked(&request)
         };
-        assert_eq!(fields(Scrape::MAX_HEADERS), Some(Asked::Metrics));
+        assert_eq!(
+            fields(Scrape::MAX_HEADERS),
+            Some(Asked::Metrics(HttpVersion::Http11))
+        );
         assert_eq!(fields(Scrape::MAX_HEADERS + 1), Some(Asked::TooLarge));
     }
-
-    use super::{DecodedResponse, ResponseDecoder, ResponseError};
 
     fn decode_byte_by_byte(raw: &[u8], max_bytes: usize) -> Result<DecodedResponse, ResponseError> {
         let mut decoder = ResponseDecoder::new(max_bytes);

@@ -24,7 +24,7 @@ use taipe_core::log::conformance::{APPENDED, push_at};
 use taipe_core::log::{Harness, IdentityId, ReadLimit, StreamId, TopicId};
 use taipe_core::registry::{Change, PublicKey, RegistryWrite};
 use taipe_metrics::table::TABLE;
-use taipe_metrics::{Asked, MemoryMetrics, MetricsRead};
+use taipe_metrics::{BuildInfo, MemoryMetrics, MetricsPages, MetricsRead, ScrapeServer};
 use taipe_sqlite::{SqliteLogs, SqliteReader, SqliteRegistry, create_index, index_path, log_path};
 use tempfile::TempDir;
 
@@ -1388,7 +1388,28 @@ fn a_read_of_the_answer_interrupted_by_a_stop_goes_on_once_continued() {
     kill_process(pid, Signal::CONT).unwrap();
     let page = MemoryMetrics::new();
     let pages: [(&str, &dyn MetricsRead); 2] = [("starter", &page), ("indexer", &page)];
-    let _ = stream.write_all(&Asked::Metrics.response(|out| TABLE.render(&pages, out)));
+    let build = BuildInfo {
+        sha256: [0; 32],
+        version: "v1",
+        label: "",
+    };
+    let view = MetricsPages {
+        build: &build,
+        table: &TABLE,
+        pages: &pages,
+        topics: None,
+    };
+    let mut server = ScrapeServer::new();
+    server.push(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    loop {
+        let chunk = server.poll_output(&view);
+        if chunk.is_empty() {
+            break;
+        }
+        let _ = stream.write_all(chunk);
+        let n = chunk.len();
+        server.consume_output(n);
+    }
     drop(stream);
 
     let (code, records) = records(&running.output());

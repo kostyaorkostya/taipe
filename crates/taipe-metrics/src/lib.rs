@@ -16,7 +16,9 @@ pub mod topic;
 use std::time::Duration;
 
 pub use build::BuildInfo;
-pub use http::{Asked, DecodedResponse, ResponseDecoder, ResponseError, Scrape};
+pub use http::{
+    Asked, DecodedResponse, HttpVersion, ResponseDecoder, ResponseError, Scrape, ScrapeServer,
+};
 pub use memory::MemoryMetrics;
 pub use page::{MetricsPage, ReadOnlyPage};
 pub use render::{MetricsPages, TopicPages};

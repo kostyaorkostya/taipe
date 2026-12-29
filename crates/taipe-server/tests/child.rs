@@ -635,8 +635,9 @@ fn a_metrics_server_accepts_a_max_bytes_topic_manifest() {
         "{}",
         String::from_utf8_lossy(&ran.stderr)
     );
-    let body = String::from_utf8(response).unwrap();
-    assert!(body.starts_with("HTTP/1.1 200 OK\r\n"), "{body}");
+    let decoded = taipe_metrics::ResponseDecoder::decode_all(&response, 4 << 20).unwrap();
+    assert_eq!(decoded.status, 200);
+    let body = String::from_utf8(decoded.body).unwrap();
     for entry in manifest.entries() {
         let expected = format!(
             "taipe_topic_info{{topic=\"{}\",name=\"{}\"}} 1",

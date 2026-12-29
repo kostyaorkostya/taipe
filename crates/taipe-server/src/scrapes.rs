@@ -11,7 +11,10 @@ use taipe_core::Beat as _;
 use taipe_core::clock::{Clock, Instant};
 use taipe_metrics::table::TABLE;
 use taipe_metrics::topic::TOPIC_TABLE;
-use taipe_metrics::{BuildInfo, MetricsRead, Scrape, TopicManifest, TopicMetricsRead};
+use taipe_metrics::{
+    BuildInfo, MetricsPages, MetricsRead, Scrape, ScrapeServer, TopicManifest, TopicMetricsRead,
+    TopicPages,
+};
 use taipe_roles::heartbeat::{Beating, ProcessHeartbeat};
 
 /// Per-topic metrics served alongside the aggregate table when
@@ -32,12 +35,16 @@ pub struct Served<'a> {
 impl Served<'_> {
     pub(crate) const MAX_CONNECTIONS: usize = 4;
 
-    pub(crate) fn render(&self, out: &mut Vec<u8>) {
-        self.build.render(out);
-        TABLE.render(&self.pages, out);
-        if let Some(topics) = &self.topics {
-            topics.manifest.render_info(out);
-            TOPIC_TABLE.render(topics.manifest, &topics.pages, out);
+    pub(crate) fn as_pages(&self) -> MetricsPages<'_> {
+        MetricsPages {
+            build: &self.build,
+            table: &TABLE,
+            pages: &self.pages,
+            topics: self.topics.as_ref().map(|topics| TopicPages {
+                table: &TOPIC_TABLE,
+                manifest: topics.manifest,
+                pages: &topics.pages,
+            }),
         }
     }
 }
@@ -169,12 +176,10 @@ enum Turn {
 }
 
 /// One scrape's connection: its request read as it arrives, then its answer
-/// written as the peer takes it.
+/// streamed as the peer takes it.
 struct Connection {
     stream: UnixStream,
-    scrape: Scrape,
-    /// The answer and how much of it is written, once the request is read.
-    answer: Option<(Vec<u8>, usize)>,
+    server: ScrapeServer,
     closes_at: Instant,
 }
 
@@ -182,24 +187,22 @@ impl Connection {
     fn new(stream: UnixStream, closes_at: Instant) -> Self {
         Self {
             stream,
-            scrape: Scrape::default(),
-            answer: None,
+            server: ScrapeServer::new(),
             closes_at,
         }
     }
 
     fn waits_for(&self) -> PollFlags {
-        if self.answer.is_none() {
+        if self.server.wants_input() {
             PollFlags::IN
         } else {
             PollFlags::OUT
         }
     }
 
-    /// Reads what the peer sent, answering once the request is read, or
-    /// writes what the peer takes of the answer.
+    /// Reads what the peer sent, or streams the answer as the peer takes it.
     fn advance(&mut self, served: &Served<'_>) -> Turn {
-        if self.answer.is_none() {
+        if self.server.wants_input() {
             let mut bytes = [0; Scrape::MAX_HEAD];
             let read = match (&self.stream).read(&mut bytes) {
                 Ok(0) => return Turn::Closed,
@@ -207,23 +210,25 @@ impl Connection {
                 Err(error) if Self::passes(&error) => return Turn::Open,
                 Err(_) => return Turn::Closed,
             };
-            let Some(asked) = self.scrape.push(&bytes[..read]) else {
+            self.server.push(&bytes[..read]);
+            if self.server.wants_input() {
                 return Turn::Open;
-            };
-            self.answer = Some((asked.response(|out| served.render(out)), 0));
+            }
         }
-        let Some((answer, written)) = &mut self.answer else {
-            return Turn::Open;
-        };
-        while *written < answer.len() {
-            match (&self.stream).write(&answer[*written..]) {
-                Ok(wrote) => *written += wrote,
+        let pages = served.as_pages();
+        loop {
+            let out = self.server.poll_output(&pages);
+            if out.is_empty() {
+                return Turn::Closed;
+            }
+            match (&self.stream).write(out) {
+                Ok(0) => return Turn::Closed,
+                Ok(wrote) => self.server.consume_output(wrote),
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Turn::Open,
                 Err(_) => return Turn::Closed,
             }
         }
-        Turn::Closed
     }
 
     fn passes(error: &io::Error) -> bool {
@@ -242,7 +247,7 @@ mod tests {
 
     use taipe_core::clock::SystemClock;
     use taipe_metrics::table::{self, STARTS};
-    use taipe_metrics::{MemoryMetrics, MetricsWrite};
+    use taipe_metrics::{MemoryMetrics, MetricsWrite, ResponseDecoder, ResponseError};
     use tempfile::TempDir;
 
     use super::*;
@@ -375,36 +380,17 @@ mod tests {
         timeout: Duration::from_secs(60),
     };
 
-    fn header(answer: &str, name: &str) -> usize {
-        answer
-            .split_once("\r\n\r\n")
-            .unwrap()
-            .0
-            .lines()
-            .find_map(|line| line.strip_prefix(name))
-            .unwrap()
-            .parse()
-            .unwrap()
-    }
-
-    /// Whether `stream` is still open with nothing yet to read.
-    fn waits(stream: &mut UnixStream) -> bool {
-        stream.set_nonblocking(true).unwrap();
-        let mut byte = [0];
-        let waits = match stream.read(&mut byte) {
-            Err(error) => error.kind() == io::ErrorKind::WouldBlock,
-            Ok(_) => false,
-        };
-        stream.set_nonblocking(false).unwrap();
-        waits
-    }
-
     #[test]
     fn a_scrape_is_answered_with_the_build_and_every_pages_metrics() {
         let running = Running::start(LONG, 1);
         let answer = asked(&running, GET);
-        assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
-        let body = answer.split_once("\r\n\r\n").unwrap().1;
+        let (head, _) = answer.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+        assert!(head.contains("\r\nTransfer-Encoding: chunked"), "{head}");
+        assert!(!head.contains("Content-Length:"), "{head}");
+        let decoded = ResponseDecoder::decode_all(answer.as_bytes(), MOST).unwrap();
+        assert_eq!(decoded.status, 200);
+        let body = String::from_utf8(decoded.body).unwrap();
         let lines: Vec<&str> = body.lines().collect();
         assert_eq!(
             lines[0],
@@ -494,6 +480,18 @@ mod tests {
         running.stop();
     }
 
+    /// Whether `stream` is still open with nothing yet to read.
+    fn waits(stream: &mut UnixStream) -> bool {
+        stream.set_nonblocking(true).unwrap();
+        let mut byte = [0];
+        let waits = match stream.read(&mut byte) {
+            Err(error) => error.kind() == io::ErrorKind::WouldBlock,
+            Ok(_) => false,
+        };
+        stream.set_nonblocking(false).unwrap();
+        waits
+    }
+
     #[test]
     fn an_answer_past_the_send_buffer_is_written_whole_as_the_peer_takes_it() {
         let running = Running::start(LONG, COPIES);
@@ -503,8 +501,40 @@ mod tests {
         let answer = read_to_end(&mut unread);
         assert!(answer.len() > 1 << 20, "{}", answer.len());
         assert_eq!(answer, other);
-        let body = answer.split_once("\r\n\r\n").unwrap().1;
-        assert_eq!(body.len(), header(&answer, "Content-Length: "));
+        let (head, _) = answer.split_once("\r\n\r\n").unwrap();
+        assert!(head.contains("\r\nTransfer-Encoding: chunked"), "{head}");
+        assert!(!head.contains("Content-Length:"), "{head}");
+        let decoded11 = ResponseDecoder::decode_all(answer.as_bytes(), MOST).unwrap();
+        assert_eq!(decoded11.status, 200);
+
+        let http10 = asked(&running, b"GET /metrics HTTP/1.0\r\n\r\n");
+        let (head10, _) = http10.split_once("\r\n\r\n").unwrap();
+        assert!(head10.starts_with("HTTP/1.1 200 OK\r\n"), "{head10}");
+        assert!(!head10.contains("Transfer-Encoding:"), "{head10}");
+        assert!(!head10.contains("Content-Length:"), "{head10}");
+        let decoded10 = ResponseDecoder::decode_all(http10.as_bytes(), MOST).unwrap();
+        assert_eq!(decoded10.status, 200);
+        assert_eq!(decoded10.body, decoded11.body);
+        running.stop();
+    }
+
+    #[test]
+    fn a_timed_out_http11_scrape_closes_truncated_without_end_chunk() {
+        let start = Instant::from_nanos(1 << 40);
+        let clock = Stepped::at(start);
+        let running = Running::start_on(LONG, COPIES, clock.clone());
+        let mut slow = running.connect();
+        slow.write_all(GET).unwrap();
+        let mut first = [0u8; 64];
+        slow.read_exact(&mut first).unwrap();
+        clock.set(start + LONG.timeout);
+        assert!(asked(&running, GET).starts_with("HTTP/1.1 200 OK\r\n"));
+        let mut rest = Vec::from(first);
+        slow.read_to_end(&mut rest).unwrap();
+        assert_eq!(
+            ResponseDecoder::decode_all(&rest, MOST),
+            Err(ResponseError::TruncatedBody)
+        );
         running.stop();
     }
 

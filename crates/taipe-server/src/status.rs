@@ -18,11 +18,11 @@ use taipe_core::index::{IndexRead, Timestamp};
 use taipe_core::log::{IdentityStreams, LogRead, Lsn, StorageError, StreamId, TopicId};
 use taipe_core::registry::{RegistryRead, Topic};
 use taipe_core::search::started;
-use taipe_metrics::Label;
 use taipe_metrics::table::{
     EXITS, ExitReason, INDEX_UNRECOGNISED_ENTRIES, LAST_EXIT_FAILED, NOT_SERVING, Process, RUNNING,
     START_TIMESTAMP, STARTS,
 };
+use taipe_metrics::{DecodedResponse, Label, ResponseDecoder};
 use taipe_sqlite::{
     SqliteIndexReader, SqliteReader, SqliteRegistryReader, Trees, index_path, log_path,
 };
@@ -434,7 +434,7 @@ impl Scraped {
             Ok(answer) => answer,
             Err(error) => return failed(error.to_string()),
         };
-        match ProcessState::parse(&answer) {
+        match ProcessState::parse_body(&answer.body) {
             Ok(processes) => Self::Processes {
                 socket: socket.to_owned(),
                 processes,
@@ -456,21 +456,22 @@ impl Scraped {
         Ok(UnixStream::from(fd))
     }
 
-    /// Sends the request on `stream` and returns the whole answer, refusing
-    /// one longer than `bytes` or not whole within the time `left` gives.
+    /// Sends the request on `stream` and returns the decoded response, refusing
+    /// one longer than `bytes` on the wire or not whole within the time `left`
+    /// gives.
     fn exchange(
         mut stream: UnixStream,
         bytes: usize,
         left: impl Fn() -> io::Result<Duration>,
-    ) -> io::Result<Vec<u8>> {
+    ) -> io::Result<DecodedResponse> {
         stream.set_write_timeout(Some(left()?))?;
         stream.write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")?;
-        let mut answer = Vec::new();
+        let mut decoder = ResponseDecoder::new(bytes);
         let mut chunk = [0; 16 << 10];
         loop {
             stream.set_read_timeout(Some(left()?))?;
             let read = match stream.read(&mut chunk) {
-                Ok(0) => return Ok(answer),
+                Ok(0) => return decoder.finish().map_err(io::Error::other),
                 Ok(read) => read,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -481,12 +482,17 @@ impl Scraped {
                 }
                 Err(error) => return Err(error),
             };
-            if answer.len() + read > bytes {
+            decoder.push(&chunk[..read]).map_err(io::Error::other)?;
+            if let Some(code) = decoder.status()
+                && code != 200
+            {
                 return Err(io::Error::other(format!(
-                    "the answer is longer than {bytes} bytes"
+                    "the metrics server answered {code}"
                 )));
             }
-            answer.extend_from_slice(&chunk[..read]);
+            if decoder.is_complete() {
+                return decoder.finish().map_err(io::Error::other);
+            }
         }
     }
 
@@ -553,21 +559,18 @@ impl ProcessState {
     /// Returns why the answer is not an HTTP 200 holding every metric of
     /// the starter for every process it names and the indexer's count of
     /// entries whose harness has no parser.
+    #[cfg(test)]
     fn parse(answer: &[u8]) -> Result<Vec<Self>, String> {
-        let mut fields = [httparse::EMPTY_HEADER; 16];
-        let mut response = httparse::Response::new(&mut fields);
-        let head = match response.parse(answer) {
-            Ok(httparse::Status::Complete(head)) => head,
-            Ok(httparse::Status::Partial) => return Err("the answer's head is cut short".into()),
-            Err(error) => return Err(format!("the answer's head: {error}")),
-        };
-        if response.code != Some(200) {
-            return Err(format!(
-                "the metrics server answered {}",
-                response.code.unwrap_or_default()
-            ));
+        let decoded = ResponseDecoder::decode_all(answer, Limits::SCRAPE.bytes)
+            .map_err(|error| error.to_string())?;
+        if decoded.status != 200 {
+            return Err(format!("the metrics server answered {}", decoded.status));
         }
-        let body = std::str::from_utf8(&answer[head..])
+        Self::parse_body(&decoded.body)
+    }
+
+    fn parse_body(body: &[u8]) -> Result<Vec<Self>, String> {
+        let body = std::str::from_utf8(body)
             .map_err(|error| format!("the answer is not UTF-8: {error}"))?;
         let processes = Process::VALUES;
         let mut by_process: Vec<ProcessSamples> = processes
@@ -755,9 +758,10 @@ mod tests {
     };
     use taipe_metrics::topic::TOPIC_TABLE;
     use taipe_metrics::{
-        Asked, BuildInfo, Counter, Gauge, Histogram, Label, MemoryMetrics, MetricsRead,
-        MetricsWrite, Observed, TopicCounter, TopicEntry, TopicGauge, TopicHistogram,
-        TopicManifest, TopicMetricsRead, TopicSlot,
+        Asked, BuildInfo, Counter, Gauge, Histogram, Label, MemoryMetrics, MetricsPages,
+        MetricsRead, MetricsWrite, Observed, ResponseDecoder, ScrapeServer, TopicCounter,
+        TopicEntry, TopicGauge, TopicHistogram, TopicManifest, TopicMetricsRead, TopicPages,
+        TopicSlot,
     };
     use tempfile::TempDir;
 
@@ -806,21 +810,67 @@ mod tests {
         }
     }
 
-    /// Returns the metrics server's answer, `starter` read as the starter's
-    /// page, an indexer's page that counted 3 entries whose harness has no
-    /// parser, and `label` as the build label.
+    fn stream_response(pages: &MetricsPages<'_>, request: &[u8]) -> Vec<u8> {
+        let mut server = ScrapeServer::new();
+        server.push(request);
+        let mut out = Vec::new();
+        loop {
+            let chunk = server.poll_output(pages);
+            if chunk.is_empty() {
+                break;
+            }
+            out.extend_from_slice(chunk);
+            let n = chunk.len();
+            server.consume_output(n);
+        }
+        assert!(server.is_finished());
+        out
+    }
+
+    fn chunked_response(body: &[u8]) -> Vec<u8> {
+        let mut out = b"HTTP/1.1 200 OK\r\n\
+            Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n\
+            Transfer-Encoding: chunked\r\n\
+            Connection: close\r\n\r\n"
+            .to_vec();
+        if !body.is_empty() {
+            out.extend_from_slice(format!("{:x}\r\n", body.len()).as_bytes());
+            out.extend_from_slice(body);
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(b"0\r\n\r\n");
+        out
+    }
+
+    /// Returns the metrics server's HTTP/1.1 chunked answer, `starter` read as
+    /// the starter's page, an indexer's page that counted 3 entries whose
+    /// harness has no parser, and `label` as the build label.
     fn answer(starter: &dyn MetricsRead, label: &str) -> Vec<u8> {
         let indexer = MemoryMetrics::new();
         indexer.add(INDEX_UNRECOGNISED_ENTRIES, 3);
-        Asked::Metrics.response(|out| {
-            BuildInfo {
-                sha256: [0xab; 32],
-                version: "v1",
-                label,
-            }
-            .render(out);
-            TABLE.render(&[("starter", starter), ("indexer", &indexer)], out);
-        })
+        let build = BuildInfo {
+            sha256: [0xab; 32],
+            version: "v1",
+            label,
+        };
+        let pages: [(&str, &dyn MetricsRead); 2] = [("starter", starter), ("indexer", &indexer)];
+        stream_response(
+            &MetricsPages {
+                build: &build,
+                table: &TABLE,
+                pages: &pages,
+                topics: None,
+            },
+            b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+    }
+
+    fn answer_with_extra(starter: &dyn MetricsRead, extra: &str) -> Vec<u8> {
+        let decoded =
+            ResponseDecoder::decode_all(&answer(starter, ""), Limits::SCRAPE.bytes).unwrap();
+        let mut body = decoded.body;
+        body.extend_from_slice(extra.as_bytes());
+        chunked_response(&body)
     }
 
     /// The starter's page after the indexer started twice, last at
@@ -889,26 +939,35 @@ mod tests {
             .map(|&owner| (owner, &Full as &dyn TopicMetricsRead))
             .collect();
 
-        let answer = Asked::Metrics.response(|out| {
-            BuildInfo {
-                sha256: [0xff; 32],
-                version: taipe_core::VERSION,
-                label: &"\"".repeat(4096),
-            }
-            .render(out);
-            TABLE.render(&pages, out);
-            manifest.render_info(out);
-            TOPIC_TABLE.render(&manifest, &topic_pages, out);
-        });
+        let build_label = "\"".repeat(4096);
+        let build = BuildInfo {
+            sha256: [0xff; 32],
+            version: taipe_core::VERSION,
+            label: &build_label,
+        };
+        let answer = stream_response(
+            &MetricsPages {
+                build: &build,
+                table: &TABLE,
+                pages: &pages,
+                topics: Some(TopicPages {
+                    table: &TOPIC_TABLE,
+                    manifest: &manifest,
+                    pages: &topic_pages,
+                }),
+            },
+            b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
         assert!(answer.len() <= Limits::SCRAPE.bytes, "{}", answer.len());
         let max_config = crate::ServerConfig::for_test("[starter]\nmetrics_max_topics = 128\n");
-        let peak_scrape_buffers = (answer.len() as u64)
-            .checked_mul(crate::Served::MAX_CONNECTIONS as u64 + 2)
+        let peak_stream_buffers = (ScrapeServer::OUTPUT_CAPACITY as u64)
+            .checked_mul(crate::Served::MAX_CONNECTIONS as u64)
             .unwrap();
         let metrics_floor = crate::Process::Metrics.memory_floor(&max_config);
+        assert_eq!(metrics_floor, 32 << 20);
         assert!(
-            metrics_floor > (16 << 20) + peak_scrape_buffers,
-            "floor {metrics_floor} does not cover 16 MiB idle + 6x worst-case scrape {peak_scrape_buffers}"
+            metrics_floor > (16 << 20) + peak_stream_buffers,
+            "floor {metrics_floor} does not cover 16 MiB idle + streaming buffers {peak_stream_buffers}"
         );
         assert!(ProcessState::parse(&answer).is_ok());
     }
@@ -929,16 +988,25 @@ mod tests {
         let starter = recorded();
         let indexer = MemoryMetrics::new();
         indexer.add(INDEX_UNRECOGNISED_ENTRIES, 3);
-        let response = Asked::Metrics.response(|out| {
-            BuildInfo {
-                sha256: [0xab; 32],
-                version: "v1",
-                label: "label",
-            }
-            .render(out);
-            TABLE.render(&[("starter", &starter), ("indexer", &indexer)], out);
-            manifest.render_info(out);
-        });
+        let build = BuildInfo {
+            sha256: [0xab; 32],
+            version: "v1",
+            label: "label",
+        };
+        let pages: [(&str, &dyn MetricsRead); 2] = [("starter", &starter), ("indexer", &indexer)];
+        let response = stream_response(
+            &MetricsPages {
+                build: &build,
+                table: &TABLE,
+                pages: &pages,
+                topics: Some(TopicPages {
+                    table: &TOPIC_TABLE,
+                    manifest: &manifest,
+                    pages: &[],
+                }),
+            },
+            b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
         let parsed = ProcessState::parse(&response).unwrap();
         let admin = parsed.iter().find(|p| p.name == "admin").unwrap();
         assert_eq!(admin.starts, 1);
@@ -1006,7 +1074,7 @@ mod tests {
 
     #[test]
     fn an_answer_other_than_a_200_is_refused() {
-        let error = ProcessState::parse(&Asked::NotFound.response(|_| {})).unwrap_err();
+        let error = ProcessState::parse(Asked::NotFound.fixed_response().unwrap()).unwrap_err();
         assert_eq!(error, "the metrics server answered 404");
     }
 
@@ -1026,14 +1094,14 @@ mod tests {
 
     /// Returns `answer` without its lines that hold `needle`.
     fn without(answer: &[u8], needle: &str) -> Vec<u8> {
-        let text = String::from_utf8(answer.to_vec()).unwrap();
-        let (head, body) = text.split_once("\r\n\r\n").unwrap();
-        let mut kept = format!("{head}\r\n\r\n");
+        let decoded = ResponseDecoder::decode_all(answer, Limits::SCRAPE.bytes).unwrap();
+        let body = String::from_utf8(decoded.body).unwrap();
+        let mut kept = String::new();
         for line in body.lines().filter(|line| !line.contains(needle)) {
             kept.push_str(line);
             kept.push('\n');
         }
-        kept.into_bytes()
+        chunked_response(kept.as_bytes())
     }
 
     #[test]
@@ -1066,7 +1134,7 @@ mod tests {
 
     #[test]
     fn an_answer_without_the_starters_metrics_is_refused() {
-        let empty = Asked::Metrics.response(|_| {});
+        let empty = chunked_response(b"");
         assert_eq!(
             ProcessState::parse(&empty).unwrap_err(),
             "the starter's metrics of ingest-front are not all there"
@@ -1089,8 +1157,7 @@ mod tests {
                 "reason",
             ),
         ] {
-            let mut bad = answer(&recorded(), "");
-            bad.extend_from_slice(format!("{metric}{labels} 1\n").as_bytes());
+            let bad = answer_with_extra(&recorded(), &format!("{metric}{labels} 1\n"));
             assert_eq!(
                 ProcessState::parse(&bad).unwrap_err(),
                 format!("a sample of {metric} of another {other}: {labels} 1")
@@ -1109,8 +1176,7 @@ mod tests {
             format!("{name}{{process=\"admin\",fault=\"kill\"}} 1"),
             format!("{name}{{process=\"a\",process=\"a\"}} 1"),
         ] {
-            let mut bad = answer(&recorded(), "");
-            bad.extend_from_slice(format!("{sample}\n").as_bytes());
+            let bad = answer_with_extra(&recorded(), &format!("{sample}\n"));
             assert_eq!(
                 ProcessState::parse(&bad).unwrap_err(),
                 format!("a malformed sample of {name}: {}", &sample[name.len()..])
@@ -1121,8 +1187,7 @@ mod tests {
             (name, "{}", "process"),
             (LAST_EXIT_FAILED.name(), "{process=\"admin\"}", "reason"),
         ] {
-            let mut bad = answer(&recorded(), "");
-            bad.extend_from_slice(format!("{metric}{labels} 1\n").as_bytes());
+            let bad = answer_with_extra(&recorded(), &format!("{metric}{labels} 1\n"));
             assert_eq!(
                 ProcessState::parse(&bad).unwrap_err(),
                 format!("a sample of {metric} without its {missing}: {labels} 1")
@@ -1133,9 +1198,8 @@ mod tests {
     #[test]
     fn an_error_quotes_no_more_than_the_start_of_a_sample() {
         let name = STARTS.name();
-        let mut bad = answer(&recorded(), "");
         let sample = format!("{{process=\"x{}\"}} x", "é".repeat(4096));
-        bad.extend_from_slice(format!("{name}{sample}\n").as_bytes());
+        let bad = answer_with_extra(&recorded(), &format!("{name}{sample}\n"));
         assert_eq!(
             ProcessState::parse(&bad).unwrap_err(),
             format!("a malformed sample of {name}: {}...", &sample[..31])
@@ -1344,7 +1408,11 @@ mod tests {
     fn an_answer_that_is_not_the_metrics_is_a_failed_scrape() {
         let dir = TempDir::new().unwrap();
         let socket = dir.path().join("metrics.sock");
-        let serving = peer(&dir, Asked::NotFound.response(|_| {}), false);
+        let serving = peer(
+            &dir,
+            Asked::NotFound.fixed_response().unwrap().to_vec(),
+            false,
+        );
         let scraped = Scraped::of(Some(&socket), Limits::SCRAPE, &SystemClock);
         served(&serving);
         assert_eq!(
@@ -1429,8 +1497,7 @@ mod tests {
 
     #[test]
     fn a_line_without_a_value_is_skipped_and_a_label_value_not_quoted_refused() {
-        let mut skipped = answer(&recorded(), "");
-        skipped.extend_from_slice(format!("{}\n", STARTS.name()).as_bytes());
+        let skipped = answer_with_extra(&recorded(), &format!("{}\n", STARTS.name()));
         let dir = TempDir::new().unwrap();
         let socket = dir.path().join("metrics.sock");
         let serving = peer(&dir, skipped, false);
@@ -1444,8 +1511,7 @@ mod tests {
         served(&serving);
 
         let name = STARTS.name();
-        let mut refused = answer(&recorded(), "");
-        refused.extend_from_slice(format!("{name}{{process=\"admin}} 1\n").as_bytes());
+        let refused = answer_with_extra(&recorded(), &format!("{name}{{process=\"admin}} 1\n"));
         let dir = TempDir::new().unwrap();
         let socket = dir.path().join("metrics.sock");
         let serving = peer(&dir, refused, false);
@@ -1457,6 +1523,99 @@ mod tests {
             }
         );
         served(&serving);
+    }
+
+    #[test]
+    fn status_decodes_multi_chunk_close_delimited_and_content_length_answers() {
+        let starter = recorded();
+        let expected = ProcessState::parse(&answer(&starter, "")).unwrap();
+        let body = ResponseDecoder::decode_all(&answer(&starter, ""), Limits::SCRAPE.bytes)
+            .unwrap()
+            .body;
+
+        // Small chunks splitting lines across boundaries.
+        let mut split_chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        for piece in body.chunks(7) {
+            split_chunked.extend_from_slice(format!("{:x}\r\n", piece.len()).as_bytes());
+            split_chunked.extend_from_slice(piece);
+            split_chunked.extend_from_slice(b"\r\n");
+        }
+        split_chunked.extend_from_slice(b"0\r\n\r\n");
+
+        // HTTP/1.0 close-delimited.
+        let mut close_delimited = b"HTTP/1.0 200 OK\r\nConnection: close\r\n\r\n".to_vec();
+        close_delimited.extend_from_slice(&body);
+
+        // Content-Length.
+        let mut content_length =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+        content_length.extend_from_slice(&body);
+
+        for (raw, hold) in [
+            (split_chunked, true),
+            (close_delimited, false),
+            (content_length, true),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let socket = dir.path().join("metrics.sock");
+            let serving = peer(&dir, raw, hold);
+            assert_eq!(
+                Scraped::of(Some(&socket), Limits::SCRAPE, &SystemClock),
+                Scraped::Processes {
+                    socket,
+                    processes: ProcessState::parse(&answer(&starter, "")).unwrap(),
+                }
+            );
+            served(&serving);
+        }
+        assert_eq!(expected.len(), Process::VALUES.len());
+    }
+
+    #[test]
+    fn status_rejects_malformed_overflow_conflicting_and_truncated_chunked_answers() {
+        let cases: &[(&[u8], bool, &str)] = &[
+            (
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
+                false,
+                "invalid chunk size",
+            ),
+            (
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\nffffffffffffffff\r\n",
+                true,
+                "longer than",
+            ),
+            (
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",
+                false,
+                "cut short",
+            ),
+            (
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n0\r\n\r\n",
+                false,
+                "both Transfer-Encoding and Content-Length",
+            ),
+            (
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n0\r\n\r\n",
+                false,
+                "unsupported Transfer-Encoding",
+            ),
+            (
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 100\r\n\r\n",
+                true,
+                "answered 503",
+            ),
+        ];
+        for &(raw, hold, needle) in cases {
+            let dir = TempDir::new().unwrap();
+            let socket = dir.path().join("metrics.sock");
+            let serving = peer(&dir, raw.to_vec(), hold);
+            let scraped = Scraped::of(Some(&socket), Limits::SCRAPE, &SystemClock);
+            let Scraped::Failed { error, .. } = scraped else {
+                panic!("expected Failed for {needle}, got {scraped:?}");
+            };
+            assert!(error.contains(needle), "expected {needle:?} in {error:?}");
+            served(&serving);
+        }
     }
 
     #[test]
