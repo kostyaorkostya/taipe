@@ -576,9 +576,7 @@ impl<L> Clone for TopicCounter<L> {
 impl<L> Copy for TopicCounter<L> {}
 
 impl<L: Labels> TopicCounter<L> {
-    /// # Panics
-    ///
-    /// Panics if `metric.kind` is not [`Kind::Counter`].
+    #[doc(hidden)]
     #[must_use]
     pub const fn row(metric: &TopicMetric) -> Self {
         assert!(matches!(metric.kind, Kind::Counter(_)), "not a counter");
@@ -638,9 +636,7 @@ impl<L> Clone for TopicGauge<L> {
 impl<L> Copy for TopicGauge<L> {}
 
 impl<L: Labels> TopicGauge<L> {
-    /// # Panics
-    ///
-    /// Panics if `metric.kind` is not [`Kind::Gauge`].
+    #[doc(hidden)]
     #[must_use]
     pub const fn row(metric: &TopicMetric) -> Self {
         assert!(matches!(metric.kind, Kind::Gauge), "not a gauge");
@@ -728,9 +724,7 @@ impl<L> Clone for TopicHistogram<L> {
 impl<L> Copy for TopicHistogram<L> {}
 
 impl<L: Labels> TopicHistogram<L> {
-    /// # Panics
-    ///
-    /// Panics if `metric.kind` is not [`Kind::Histogram`].
+    #[doc(hidden)]
     #[must_use]
     pub const fn row(metric: &TopicMetric) -> Self {
         let Kind::Histogram(buckets) = metric.kind else {
