@@ -182,22 +182,19 @@ set_below_max() {
 
 scrape_metrics() {
   python3 - "$sockets/metrics.sock" <<'PY'
-import socket, sys
+import http.client, socket, sys
 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
     s.settimeout(5)
     s.connect(sys.argv[1])
-    s.sendall(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
-    chunks = []
-    while True:
-        chunk = s.recv(65536)
-        if not chunk:
-            break
-        chunks.append(chunk)
-raw = b"".join(chunks).decode("utf-8")
-head, body = raw.split("\r\n\r\n", 1)
-if not head.startswith("HTTP/1.1 200 "):
-    sys.exit(1)
-sys.stdout.write(body)
+    s.sendall(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    resp = http.client.HTTPResponse(s)
+    try:
+        resp.begin()
+        if resp.status != 200:
+            sys.exit(1)
+        sys.stdout.buffer.write(resp.read())
+    finally:
+        resp.close()
 PY
 }
 

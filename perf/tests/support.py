@@ -80,6 +80,23 @@ class MetricsPeer:
             body,
         )
 
+    @staticmethod
+    def chunked(body: bytes, chunk_size: int = 16376) -> bytes:
+        """Returns an HTTP/1.1 Transfer-Encoding: chunked answer carrying `body`."""
+        parts = [
+            (
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n"
+                b"Transfer-Encoding: chunked\r\n"
+                b"Connection: close\r\n\r\n"
+            )
+        ]
+        for start in range(0, len(body), chunk_size):
+            piece = body[start : start + chunk_size]
+            parts.append(b"%x\r\n%s\r\n" % (len(piece), piece))
+        parts.append(b"0\r\n\r\n")
+        return b"".join(parts)
+
     def close(self) -> None:
         """Waits for every answer it was told to give, then stops listening."""
         for thread in self.answering:

@@ -55,6 +55,29 @@ def test_a_scrape_fetches_the_body_of_the_answer_to_get_metrics(metrics_peer: Me
 
 
 @pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        (MetricsPeer.chunked(EXPOSITION.encode()), EXPOSITION),
+        (MetricsPeer.chunked(EXPOSITION.encode(), chunk_size=7), EXPOSITION),
+        (MetricsPeer.chunked(b""), ""),
+        (
+            (
+                b"HTTP/1.1 200 OK\r\ntransfer-encoding: \tChunked \r\nConnection: close\r\n\r\n"
+                b"5;ext=1\r\nhello\r\n6 ;k=v\r\n world\r\n0;last=1\r\nX-Trailer: ok\r\n\r\n"
+            ),
+            "hello world",
+        ),
+    ],
+)
+def test_a_scrape_decodes_chunked_answers(
+    metrics_peer: MetricsPeer, answer: bytes, expected: str
+) -> None:
+    metrics_peer.answer(answer)
+    assert Scrape.fetch(metrics_peer.path) == expected
+    metrics_peer.close()
+
+
+@pytest.mark.parametrize(
     ("answer", "error"),
     [
         (b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n", "the answer was"),
@@ -62,9 +85,44 @@ def test_a_scrape_fetches_the_body_of_the_answer_to_get_metrics(metrics_peer: Me
         (b"", "the answer was"),
         (OK % b"40" + LINE, "the answer holds 55 bytes of the 40 it gives"),
         (OK % b"4096" + LINE, "the answer holds 55 bytes of the 4096 it gives"),
-        (b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nx\n", "the answer gives no Content-Length"),
+        (
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nx\n",
+            "the answer gives no Content-Length or Transfer-Encoding",
+        ),
         (
             b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n" + b"x" * Scrape.BYTES,
+            f"the answer passed {Scrape.BYTES} bytes",
+        ),
+        (
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n0\r\n\r\n",
+            "the answer gives both Transfer-Encoding and Content-Length",
+        ),
+        (
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n0\r\n\r\n",
+            "the answer gives an unsupported Transfer-Encoding",
+        ),
+        (
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
+            "the answer has an invalid chunk size",
+        ),
+        (
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1 \r\na\r\n0\r\n\r\n",
+            "the answer has an invalid chunk size",
+        ),
+        (
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",
+            "the answer's chunked body is cut short",
+        ),
+        (
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nab0\r\n\r\n",
+            "the answer has a malformed chunk",
+        ),
+        (
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nextra",
+            "the answer has trailing bytes past its end",
+        ),
+        (
+            MetricsPeer.chunked(b"x" * Scrape.BYTES),
             f"the answer passed {Scrape.BYTES} bytes",
         ),
     ],
