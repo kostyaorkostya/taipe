@@ -230,14 +230,20 @@ impl Service for Serving<'_, '_> {
                 Err(SearchError::Invalid(_)) | Ok(_) => {}
                 Err(error) => debug!(%topic, %error, "search refused"),
             }
-            Ok((
-                topic,
-                serving.answered(
-                    (authorized.connection, authorized.id, &authorized.hash),
-                    Some(topic),
-                    page.map_or_else(SearchError::answer, |page| Ok(Answer::Search(page))),
-                ),
-            ))
+            let hits = page.as_ref().ok().map(|page| page.hits.len() as u64);
+            let answered = serving.answered(
+                (authorized.connection, authorized.id, &authorized.hash),
+                Some(topic),
+                page.map_or_else(SearchError::answer, |page| Ok(Answer::Search(page))),
+            );
+            if let (Some(hits), Answered::Authenticated(_)) = (hits, &answered) {
+                serving.worker.metrics.add(table::QUERY_HITS, hits);
+                serving
+                    .worker
+                    .topic_metrics
+                    .add(topic.0, topic::QUERY_TOPIC_HITS, hits);
+            }
+            Ok((topic, answered))
         })
     }
 
@@ -355,12 +361,6 @@ impl Worker<'_> {
             .add(table::QUERY_CANDIDATES, counts.candidates());
         self.metrics
             .add(table::QUERY_DOCS_CHECKED, counts.checked());
-        if let Ok(page) = &page {
-            let hits = page.hits.len() as u64;
-            self.metrics.add(table::QUERY_HITS, hits);
-            self.topic_metrics
-                .add(topic.0, topic::QUERY_TOPIC_HITS, hits);
-        }
         Ok(page?)
     }
 

@@ -3382,6 +3382,84 @@ fn per_topic_query_metrics_track_search_show_other_ignore_list_and_survive_resta
 }
 
 #[test]
+fn oversized_search_answer_leaves_hit_counters_at_zero_and_keeps_work_metrics() {
+    let manifest = TopicManifest::new(vec![TopicEntry {
+        id: TOPIC.0,
+        name: "tracked".to_owned(),
+    }])
+    .unwrap();
+    let page_fd =
+        TopicMetricsPage::create(&topic::TOPIC_TABLE, "query-worker", manifest.len()).unwrap();
+    let topic_page = Arc::new(
+        TopicMetricsPage::start(&page_fd, &topic::TOPIC_TABLE, "query-worker", &manifest).unwrap(),
+    );
+    let clock = Arc::new(Manual::default());
+    let metrics = Arc::new(MemoryMetrics::new());
+
+    let mut log = MemoryLog::new(TOPIC);
+    fill(&mut log, STREAMS);
+    let index = GrepSearch::new(index_of(&log, Lsn::MAX));
+    let mut swollen = Swollen { log, index };
+    let mut worker = Worker::new(
+        &mut swollen,
+        &PlainSeal,
+        Arc::clone(&clock) as Arc<dyn taipe_core::clock::Clock + Send + Sync>,
+        Arc::clone(&metrics) as Arc<dyn taipe_metrics::MetricsWrite + Send + Sync>,
+        Arc::clone(&topic_page) as Arc<dyn taipe_metrics::TopicMetricsWrite + Send + Sync>,
+    );
+    let advanced = Arc::new(AtomicBool::new(false));
+    let advancing = {
+        let (clock, advanced) = (Arc::clone(&clock), Arc::clone(&advanced));
+        Interrupt::NEVER.or_when(move || {
+            if !advanced.swap(true, Ordering::Relaxed) {
+                clock.advance(Duration::from_millis(3));
+            }
+            false
+        })
+    };
+    let captured = Log::start();
+    let searched = worker
+        .serving(&KEYS)
+        .search(search(&["alpha5"]).into(), &advancing);
+    captured.take();
+    assert!(matches!(searched, Ok(Answered::Unavailable)));
+
+    let [candidates, checked, hits] = counted(&metrics);
+    assert_eq!((candidates, checked), (13, 13));
+    assert_eq!(hits, 0);
+    assert_eq!(
+        observed(&metrics, table::QUERY_RUN_DURATION.at(QueryMethod::Search)),
+        (1, 3000)
+    );
+    assert_eq!(
+        topic_query_snapshot(&topic_page, TopicSlot::Tracked(0)),
+        ((1, 3000), (0, 0), 0)
+    );
+
+    let mut normal_readers = readers(STREAMS, true);
+    let mut normal_worker = Worker::new(
+        &mut normal_readers,
+        &PlainSeal,
+        clock,
+        Arc::clone(&metrics) as Arc<dyn taipe_metrics::MetricsWrite + Send + Sync>,
+        Arc::clone(&topic_page) as Arc<dyn taipe_metrics::TopicMetricsWrite + Send + Sync>,
+    );
+    let answered = normal_worker
+        .search(search(&["alpha5"]), &Interrupt::NEVER)
+        .unwrap();
+    assert_eq!(answered.hits.len(), 1);
+    assert_eq!(counted(&metrics), [26, 26, 1]);
+    assert_eq!(
+        observed(&metrics, table::QUERY_RUN_DURATION.at(QueryMethod::Search)),
+        (2, 3000)
+    );
+    assert_eq!(
+        topic_query_snapshot(&topic_page, TopicSlot::Tracked(0)),
+        ((2, 3000), (0, 0), 1)
+    );
+}
+
+#[test]
 fn a_query_worker_lane_serves_from_its_first_tick_and_beats_while_it_waits() {
     let (ours, mut theirs) = net::UnixStream::pair().unwrap();
     let (heartbeat, telling) = relay::Relay::new();
