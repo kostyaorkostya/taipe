@@ -3,6 +3,7 @@
 
 pub mod assets;
 pub mod http;
+pub mod mux;
 pub mod sha1;
 pub mod ws;
 
@@ -11,4 +12,5 @@ pub use http::{
     ContentEncoding, HostError, HttpConfig, HttpEvent, HttpServer, Origin, OriginError, ParsedHost,
     Scheme,
 };
+pub use mux::{CloseReason, Mux, MuxConfig, MuxConfigError, MuxError, MuxEvent, MuxRole};
 pub use ws::{WsConfig, WsConn, WsError, WsInputEvent, WsTxChunk};
