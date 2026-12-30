@@ -370,10 +370,10 @@ mod tests {
             Ok(words(&["\x07\x08\x1b\x1b\x0c\n\r\t\x0b\\'\"?"]))
         );
         assert_eq!(
-            tokenize(r"$'\u0041b\u2603\U0001F600'"),
-            Ok(words(&["Ab\u{2603}\u{1f600}"]))
+            tokenize(r"$'\u0041b\u2603\U0001F600a'"),
+            Ok(words(&["Ab\u{2603}\u{1f600}a"]))
         );
-        assert_eq!(tokenize(r"$'\1012\012\0'"), Ok(words(&["A2\n\0"])));
+        assert_eq!(tokenize(r"$'\1012\012\0\78'"), Ok(words(&["A2\n\0\x078"])));
         assert_eq!(tokenize(r"$'\xe2'$'\x80\xae'"), Ok(words(&["\u{202e}"])));
     }
 
@@ -411,6 +411,10 @@ mod tests {
         assert_eq!(
             tokenize(r"$'\u'"),
             Err(TokenizeError::InvalidEscape(r"\u".to_owned()))
+        );
+        assert_eq!(
+            tokenize(r"$'\U'"),
+            Err(TokenizeError::InvalidEscape(r"\U".to_owned()))
         );
         assert_eq!(
             tokenize(r"$'\uD800'"),

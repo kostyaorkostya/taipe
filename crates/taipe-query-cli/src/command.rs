@@ -718,6 +718,76 @@ mod tests {
     }
 
     #[test]
+    fn format_cli_emits_canonical_forms_omits_defaults_and_terminates_dash_positionals() {
+        assert_eq!(
+            QueryCommand::Topics(TopicsCommand::default()).format_cli(),
+            "taipe topics"
+        );
+        assert_eq!(
+            QueryCommand::Topics(TopicsCommand {
+                after: Some(topic()),
+            })
+            .format_cli(),
+            format!("taipe topics --after {TOPIC}")
+        );
+        assert_eq!(
+            QueryCommand::Search(SearchCommand {
+                topic: Some(topic()),
+                terms: vec!["connection refused".to_owned(), "zigbuild".to_owned()],
+                not: vec!["panic".to_owned()],
+                ..SearchCommand::default()
+            })
+            .format_cli(),
+            format!("taipe --topic {TOPIC} search 'connection refused' zigbuild --not panic")
+        );
+        assert_eq!(
+            QueryCommand::Search(SearchCommand {
+                terms: vec!["plain".to_owned(), "-rf".to_owned()],
+                not: vec!["panic".to_owned()],
+                order: Order::Newest,
+                limit: 10,
+                ..SearchCommand::default()
+            })
+            .format_cli(),
+            "taipe search --not panic --order newest --limit 10 -- plain -rf"
+        );
+        assert_eq!(
+            QueryCommand::Sessions(SessionsCommand::default()).format_cli(),
+            "taipe sessions"
+        );
+        assert_eq!(
+            QueryCommand::Session(SessionCommand::new("0d54")).format_cli(),
+            "taipe session 0d54"
+        );
+        assert_eq!(
+            QueryCommand::Session(SessionCommand {
+                kind: vec![Kind::Prompt],
+                limit: 5,
+                ..SessionCommand::new("-weird")
+            })
+            .format_cli(),
+            "taipe session --kind prompt --limit 5 -- -weird"
+        );
+        assert_eq!(
+            QueryCommand::Show(ShowCommand {
+                before: Some(1),
+                after: Some(2),
+                ..ShowCommand::new("zyxwvuts")
+            })
+            .format_cli(),
+            "taipe show zyxwvuts -B 1 -A 2"
+        );
+        assert_eq!(
+            QueryCommand::Show(ShowCommand {
+                before: Some(0),
+                ..ShowCommand::new("--weird")
+            })
+            .format_cli(),
+            "taipe show -B 0 -- --weird"
+        );
+    }
+
+    #[test]
     fn helpers_report_effective_context_and_sorted_kinds() {
         assert_eq!(ShowCommand::new("zyx").effective_context(), (3, 3));
         assert_eq!(
@@ -728,6 +798,16 @@ mod tests {
             }
             .effective_context(),
             (5, 1)
+        );
+        assert_eq!(
+            ShowCommand {
+                before: Some(2),
+                context: Some(5),
+                after: None,
+                ..ShowCommand::new("zyx")
+            }
+            .effective_context(),
+            (2, 5)
         );
         let search = SearchCommand {
             kind: vec![Kind::ToolOutput, Kind::Prompt, Kind::ToolOutput],
