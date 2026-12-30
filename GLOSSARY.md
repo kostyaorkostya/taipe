@@ -35,6 +35,12 @@ _Avoid_: server for one process or one service
 The agent's tool for searching and reading the topics its identity is
 allowed.
 
+**Web UI**:
+The browser client compiled to WebAssembly that lists, searches and reads
+the topics its identity is allowed over a WebSocket through the web
+server.
+_Avoid_: frontend, web app, browser CLI
+
 **Admin CLI**:
 The operator's tool for topics and identities, used on the server host.
 
@@ -505,12 +511,13 @@ draws it at random once as it starts; on the query listener it is zero.
 _Avoid_: incarnation id (the starter's, another value), epoch, boot id
 
 **Source**:
-Where a connection comes from: an IPv4 address or an IPv6 /64.
+Where a connection comes from: an IPv4 address, an IPv6 /64 or the web
+server.
 _Avoid_: source for a file or a harness
 
 **Listener**:
 A socket the server accepts connections on: `ingest`, `query`, the admin
-socket, the backup socket or the metrics socket.
+socket, the backup socket, the metrics socket or the web socket.
 _Avoid_: service, front
 
 **Admin socket**:
@@ -525,6 +532,10 @@ archiving and unarchiving.
 **Metrics socket**:
 The Unix socket on the server host through which a scraper reads the
 server's metrics.
+
+**Web socket**:
+The Unix socket on the server host through which a reverse proxy reaches
+the web server.
 
 **Fencing**:
 An ingest connection of an identity ending the identity's connections
@@ -576,7 +587,8 @@ metric each number is, is fixed by the build.
 
 **Service**:
 `ingest` or `query`: a front, a worker, an ACL server and a key holder
-that together answer one listener.
+that together answer one listener, or for `query` the web server's
+channel as well or instead.
 _Avoid_: ingest server, query server, listener, service for the systemd
 unit
 
@@ -623,13 +635,19 @@ ingest worker over its channel.
 The process, `metrics`, that serves the metrics of every process on the
 metrics socket.
 
+**Web server**:
+The process, `web`, that serves the web UI's static assets and bridges
+WebSocket byte streams to the query front on the web socket.
+_Avoid_: web front, web proxy, HTTP server
+
 **Indexer**:
 The process that folds each topic's log into its index.
 _Avoid_: parser
 
 **Channel**:
 A link between two of the server's processes, made by the starter, on
-which one calls and the other answers.
+which one calls and the other answers or, between the web server and the
+query front, both sides multiplex byte streams.
 _Avoid_: connection, socket, pipe, lane
 
 **Channel hello**:
@@ -648,9 +666,10 @@ _Avoid_: cancel map, cancellation token
 
 **Group**:
 The processes joined by channels, which restart together: a front with its
-worker, its ACL server and its key holder, and in the ingest group the
-backup server too. In restore mode the ingest group is the ingest worker
-and the backup server.
+worker, its ACL server and its key holder, in the ingest group the backup
+server too, and in the query group the web server too when a web socket is
+configured. In restore mode the ingest group is the ingest worker and the
+backup server.
 _Avoid_: service
 
 **Narrow**:
@@ -762,10 +781,13 @@ The intervals between markers are what a run's numbers are compared over.
 - The **Server** is a **Starter** and the **Processes** it runs. A
   **Service** is one **Front**, one **Worker**, one **ACL server** and
   one **Key holder**, which form a **Group**; the ingest group also holds
-  the **Backup server**.
-- A **Front** answers one **Listener**; the **Admin server** answers the
-  **Admin socket**, the **Backup server** the **Backup socket**, and the
-  **Metrics server** the **Metrics socket**.
+  the **Backup server**, and the query group also holds the **Web server**
+  when a web socket is configured.
+- A **Front** answers its **Listener** (and for the query front, the
+  **Web server**'s channel as well or instead); the **Admin server**
+  answers the **Admin socket**, the **Backup server** the **Backup
+  socket**, the **Metrics server** the **Metrics socket**, and the
+  **Web server** the **Web socket**.
 - An **Operation** begins and ends on the **Admin socket**; the **Backup
   socket** serves only requests of the operation in progress.
 - A **Backup** holds the **Registry** and the **Log** of every **Live

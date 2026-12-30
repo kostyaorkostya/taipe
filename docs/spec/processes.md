@@ -23,7 +23,7 @@ The server is a starter and the processes it runs. A service, `ingest` or
 | ingest worker | the logs read-write, the control database read-only, the ingest voucher key and connection-key root | the ingest front, the backup server |
 | ingest ACL server | the control database read-only, the ingest ticket key and voucher key | the ingest front |
 | ingest key holder | the server's private keys, the ingest ticket key and connection-key root | the ingest front |
-| query front | the query listener, the server's public keys | query CLIs, the query worker, the query ACL server, the query key holder |
+| query front | the query listener (when configured), the server's public keys | query CLIs, the web server (when configured), the query worker, the query ACL server, the query key holder |
 | query worker | the logs and the indexes, read-only, the query voucher key and connection-key root, the cursor key | the query front |
 | query ACL server | the control database read-only, the query ticket key and voucher key | the query front |
 | query key holder | the server's private keys, the query ticket key and connection-key root | the query front |
@@ -32,6 +32,7 @@ The server is a starter and the processes it runs. A service, `ingest` or
 | indexer | the logs read-only, the indexes read-write | the starter alone |
 | verifier | the logs and the indexes, read-only | the starter alone |
 | metrics server | the metrics socket, every other metrics page read-only, and when enabled the topic manifest and every running owner's per-topic metrics page read-only | scrapers |
+| web server | the web socket, the embedded web UI assets | reverse proxies on the web socket, the query front |
 
 Every process also holds its own metrics page and its own heartbeat page.
 When `starter.metrics_max_topics` is above 0, the ingest worker, the
@@ -40,8 +41,8 @@ page ([Per-topic metrics pages](#per-topic-metrics-pages)).
 
 Processes are named `ingest-front`, `ingest-worker`, `ingest-acl`,
 `ingest-key-holder`, `query-front`, `query-worker`, `query-acl`,
-`query-key-holder`, `indexer`, `verifier`, `admin`, `backup` and
-`metrics` on the command line, in the `resources` section and in reports
+`query-key-holder`, `indexer`, `verifier`, `admin`, `backup`, `metrics`
+and `web` on the command line, in the `resources` section and in reports
 (`Process` in `crates/taipe-server/src/role.rs`).
 
 - The starter makes every listener and channel, runs each process and
@@ -74,6 +75,16 @@ Processes are named `ingest-front`, `ingest-worker`, `ingest-acl`,
   channel, opens no file, and sends and receives no descriptor over a
   socket. Without a metrics socket, no metrics server runs, and the pages
   are still made and written.
+- The web server serves the web socket ([web.md](web.md)). It has no
+  channel but its control channel and its stream-multiplexing channel to
+  the query front, opens no file, makes no socket, and sends and receives
+  no descriptor over a socket. Without a web socket, no web server runs.
+  The query group runs whenever a query listener, a web socket, or both
+  are configured, so a server may serve query clients through the web
+  server alone without a TCP query listener; outside restore mode, the
+  starter refuses to start when neither a query listener nor a web socket
+  is configured or handed over
+  ([ADR 0045](../decisions/0045-web-ui-over-websocket-through-a-unix-socket-web-server.md)).
 - One indexer serves every topic. It has no network and no channel to any
   process but its control channel.
 - The query worker has one or more lanes, each a thread with a channel, a
@@ -99,10 +110,11 @@ the files.
 | backup server | read | none | read |
 | fronts | none | none | none |
 | metrics server | none | none | none |
+| web server | none | none | none |
 
 - The starter makes the three trees before it starts any process.
-- Every process but the fronts, the key holders and the metrics server has
-  a temporary directory of its own, `<incarnation id>/<process>` under the
+- Every process but the fronts, the key holders, the metrics server and
+  the web server has a temporary directory of its own, `<incarnation id>/<process>` under the
   server's temporary directory ([operations.md](../operations.md)), where
   SQLite puts what it spills. It reads, writes, creates and removes there,
   and `SQLITE_TMPDIR` names it. The starter makes an incarnation's
@@ -186,6 +198,12 @@ of a run is the starter's own build, with a fresh address space
   hands neither end a key for it: holding the other end is what lets the
   backup server call on it
   ([ADR 0035](../decisions/0035-the-backup-servers-channel-carries-no-key.md)).
+- Each time the query group starts with a web server, the starter makes
+  the stream-multiplexing channel between the web server and the query
+  front. It hands neither end a key for it: holding the other end is what
+  lets the web server bridge streams to the query front, and the query
+  front treats every stream arriving on it as untrusted wire input
+  ([ADR 0045](../decisions/0045-web-ui-over-websocket-through-a-unix-socket-web-server.md)).
 - Every process has a control channel to the starter. It carries the start
   signal and the request to stop, one byte each
   (`crates/taipe-server/src/control.rs`).
@@ -215,8 +233,8 @@ Each process narrows itself with Landlock and seccomp
   grants each process the trees in the table above and its temporary
   directory, and nothing else of the file system, plus the journal's
   socket to a process that reports there. Rules attach to the trees, so
-  they cover topics created later. A front, a key holder and the metrics
-  server are granted no path.
+  they cover topics created later. A front, a key holder, the metrics
+  server and the web server are granted no path.
 - Rights the running kernel lacks go unenforced and do not fail the start.
   A process reports `sandboxed` with how fully the kernel enforces its
   Landlock ruleset.
@@ -224,11 +242,12 @@ Each process narrows itself with Landlock and seccomp
   signals, clocks, and reading and writing what it holds) and, by process:
   opening and changing files for the workers, the ACL servers, the
   indexer, the verifier, the admin server and the backup server; accepting
-  connections for the fronts, the admin server, the backup server and the
-  metrics server; waiting on many descriptors for the fronts; and sending
-  and receiving messages that can carry descriptors (`sendmsg`,
-  `recvmsg`) for every process but the metrics server, whose socket's
-  peer is outside the server and not trusted.
+  connections for the fronts, the admin server, the backup server, the
+  metrics server and the web server; waiting on many descriptors for the
+  fronts and the web server; and sending and receiving messages that can
+  carry descriptors (`sendmsg`, `recvmsg`) for every process but the
+  metrics server and the web server, each of whose socket's peer is
+  outside the server and not trusted.
 - A system call outside the filter kills the process. The starter reports
   the kill.
 - `clone` is allowed only to make a thread, and no process of the server
@@ -237,7 +256,8 @@ Each process narrows itself with Landlock and seccomp
   journal's socket is made before the filter.
 - A filter cannot see the operations an io_uring ring carries, so
   `io_uring_setup` fails with `ENOSYS` in the fronts, which run compio's
-  poll driver.
+  poll driver. The web server polls its descriptors directly with
+  `poll(2)` rather than compio or io_uring.
 - The collector and the query CLI narrow themselves the same way when
   they run. [collector.md](collector.md) and [search.md](search.md) state
   what each keeps. Their `keygen` commands and the query CLI's `skill` do
@@ -259,11 +279,13 @@ message types are in `crates/taipe-roles`.
   Every process runs from one build, so messages between processes follow
   no evolution rules, and descriptors handed to the wrong process, or to a
   process of another incarnation, fail on the first exchange.
-- Every channel but a control channel has one shape. One end, the client,
-  sends requests, each with an id. The other, the server, answers them one
-  at a time in the order they arrive. Every request gets exactly one
-  response, so responses are in the order of their requests and carry no
-  tag: each is decoded as the response its request's method names.
+- Every channel but a control channel and the web server's channel to the
+  query front is a request-response channel. On a request-response
+  channel, one end, the client, sends requests, each with an id. The
+  other, the server, answers them one at a time in the order they arrive.
+  Every request gets exactly one response, so responses are in the order
+  of their requests and carry no tag: each is decoded as the response its
+  request's method names.
 - A client queues a request when it is called, not when its answer is
   awaited, so calls reach the server in the order they were made.
 - A call may carry a deadline, an absolute time in nanoseconds of
@@ -360,7 +382,24 @@ sequence whose elements take no bytes. So the types of messages between
 processes are never recursive and never hold a sequence of zero-sized
 values. Workers, ACL servers and key holders decode what a front sends,
 and a front is the process an attacker reaches first. The ingest worker
-and the backup server each decode what the other sends.
+and the backup server each decode what the other sends, and the query
+front and the web server each decode what the other sends on their
+stream-multiplexing channel.
+
+### Stream-multiplexing channel
+
+The channel between the web server and the query front is a `SOCK_STREAM`
+socketpair the starter made, carrying the same channel hello with the
+incarnation id and protocol name `"web-bridge"`, and no cancels table.
+Unlike a request-response channel, both ends send fixed-header,
+non-recursive, length-prefixed frames asynchronously to multiplex logical
+bidirectional byte streams (`Open`, `Data`, `Window` and `Close`), with
+per-stream flow-control credits so one stalled WebSocket cannot
+head-of-line block other streams on the channel. The query front bounds
+its pending outbound bytes to the web server and fails the channel if the
+web server stalls rather than blocking its reactor or starving TCP query
+clients. [web.md](web.md#mux-channel) states the frame kinds, caps and
+stream rules.
 
 ## The handshake
 
@@ -381,10 +420,16 @@ handshake ([ADR 0034](../decisions/0034-a-key-holder-per-group.md));
   `<service>.connection_ttl` if that is longer, goes ahead of every waiting
   call queued otherwise; a busy or refused hello does not count. Among the
   calls that go ahead, and among the others, the front shares the key holder
-  between the prefixes of the calls' sources, the /24 of an IPv4 source and
-  the /48 of an IPv6 one, then within a prefix between sources, charging
-  each call the number of keys it lists; a source's calls go in the order
-  they were queued. A call still waiting when its connection's handshake
+  between the prefixes of the calls' sources, the /24 of an IPv4 source,
+  the /48 of an IPv6 one and a prefix of its own for the web server's
+  source, then within a prefix between sources, charging each call the
+  number of keys it lists; a source's calls go in the order they were
+  queued. A connection bridged from the web server maps to its own source
+  (`Source::Web`), distinct from every IPv4 and IPv6 source, so web
+  traffic never collides with local `127.0.0.1` TCP clients. The query
+  front accepts TCP connections (when a query listener is configured) and
+  web-bridged streams (when a web server runs) under one shared cap on
+  handshakes in progress. A call still waiting when its connection's handshake
   ends, or when the front has discarded its hello, leaves the queue unmade.
   A call whose deadline passes counts as an answer that no key decrypts the
   hello.
@@ -831,9 +876,9 @@ The starter runs the server in restore mode when told to
 - It refuses to start without an admin socket and a backup socket.
 - It runs the admin server, the backup server, the ingest worker, the
   indexer, the verifier, and the metrics server when it has a metrics
-  socket. It runs no query service, and none of the ingest front, its ACL
-  server and its key holder, so no collector writes while the logs are
-  restored.
+  socket. It runs no query service, no web server, and none of the ingest
+  front, its ACL server and its key holder, so no collector writes while
+  the logs are restored.
 - The ingest group is the ingest worker and the backup server. The
   worker has neither a voucher key nor a connection-key root, serves the
   backup server's channel alone, and between requests reads the registry
@@ -943,10 +988,12 @@ The starter watches every process it runs through a heartbeat page
   servers, the backup server and the ingest worker once a read of the
   registry succeeded, which they try again until one does; the admin
   server once it opened the control database; a front once it exchanged
-  channel hellos with its worker, its ACL server and its key holder; the
-  query worker once each of its lanes is in its loop; the indexer, the
-  verifier, the key holders and the metrics server as they enter their
-  loops. A topic's database is not one of them: failing to open one is
+  channel hellos with its worker, its ACL server, its key holder and, for
+  the query front when a web server runs, the web server; the web server
+  once it exchanged its channel hello with the query front and entered its
+  loop; the query worker once each of its lanes is in its loop; the
+  indexer, the verifier, the key holders and the metrics server as they
+  enter their loops. A topic's database is not one of them: failing to open one is
   the failure of the request that opens it, or, for a log the ingest
   worker opens as it syncs with the registry, that topic's.
 - The starter takes a process to serve while it runs, the starter is not
@@ -1483,17 +1530,34 @@ The metrics server answers on the metrics socket over HTTP/1.0 or 1.1
   `starter.metrics_max_topics = 128` stays within `status`'s 4 MiB
   scrape cap ([operations.md](../operations.md#status)).
 
+## Memory pressure and out-of-memory order
+
+The starter sets each process's `oom_score_adj` from a fixed rank scaled
+into the range above the starter's own score (`Process::oom_score_adj` in
+`crates/taipe-server/src/role.rs`,
+[ADR 0027](../decisions/0027-delegated-cgroup-and-the-kill-order.md),
+[operations.md](../operations.md#running-out-of-memory)): the verifier
+(900), the metrics server (850), the web server (825), the indexer (800),
+the query worker (600), the query front (400), the ingest front (300),
+the ACL servers, key holders and admin server (200), the backup server
+(150), and the ingest worker (100). Under memory pressure, when the
+kernel provides pressure stall information, the starter kills the first
+process in that order holding more than its floor, never the backup
+server or the ingest worker; killing the web server restarts the query
+group as killing any other query-group process does.
+
 ## Restarts
 
 - A process that exits, or that the starter killed for not beating
   ([Heartbeat pages](#heartbeat-pages)), is restarted, after a backoff,
   together with its group: every process holding the other end of one of
   its channels, which needs a fresh socketpair. A front, its worker, its
-  ACL server and its key holder are a group, and the backup server is in
-  the ingest group, as it holds a channel to the ingest worker. In restore
-  mode the ingest group is the ingest worker and the backup server. The
-  admin server, the indexer, the verifier and the metrics server are each
-  alone.
+  ACL server and its key holder are a group, the backup server is in the
+  ingest group as it holds a channel to the ingest worker, and the web
+  server is in the query group when a web socket is configured as it holds
+  a channel to the query front. In restore mode the ingest group is the
+  ingest worker and the backup server. The admin server, the indexer, the
+  verifier and the metrics server are each alone.
 - The starter kills the rest of a failed group and restarts it once all of
   it is down.
 - No group's restart causes another's.
@@ -1532,11 +1596,16 @@ injected into each process is on the starter's own page
   whose mean is `chaos.interval`, from a generator seeded with
   `chaos.seed`, or with a seed the starter draws and reports. One seed
   makes the same draws.
-- A fault is injected only into a process whose group has run for
-  `chaos.settle`, has none of its processes down or being killed, no
-  restart pending and no fault that lasts, while the server has gone
-  `chaos.settle` without a kill under memory pressure, and never while the
-  server stops. An injection due when no process qualifies is dropped.
+- A fault is injected only into a process this incarnation runs whose
+  group has run for `chaos.settle`, has none of its processes down or
+  being killed, no restart pending and no fault that lasts, while the
+  server has gone `chaos.settle` without a kill under memory pressure, and
+  never while the server stops. A process not running in the incarnation
+  (such as the web server without a web socket, the metrics server without
+  a metrics socket, or the query group in restore mode) is never chosen.
+  When a web socket is configured, the web server participates in all four
+  faults (`kill`, `stop`, `slow` and `squeeze`). An injection due when no
+  process qualifies is dropped.
 - The starter reports an injection before it makes it, and marks an
   indexer it injects a fault into, so that the indexer's failure is no
   entry's or training's. The mark lasts until the next indexer starts. A
@@ -1551,17 +1620,21 @@ injected into each process is on the starter's own page
 
 - A stop signal acts on the starter alone: the processes keep SIGTERM and
   SIGINT blocked.
-- The starter tells the fronts, the admin server, the metrics server and
-  the verifier to stop, and the backup server once the ingest front is
-  down, at once in restore mode, which has no ingest front. The metrics
-  server drops the scrapes in progress. A front stops accepting, ends its
-  connections as [wire.md](wire.md) states, and then closes its channels.
-  The backup server ends its backup socket's connection and closes its
-  channel. The workers, the ACL servers and the key holders end as their
-  fronts close the channels, and in restore mode the ingest worker as the
-  backup server closes its channel. The starter tells the indexer to stop
-  once every other process but the verifier is down; the verifier only
-  reads.
+- The starter tells the fronts, the web server, the admin server, the
+  metrics server and the verifier to stop, and the backup server once the
+  ingest front is down, at once in restore mode, which has no ingest
+  front. The metrics server drops the scrapes in progress. The web server
+  stops accepting new connections and closes idle HTTP connections at
+  once, while continuing to relay active WebSocket streams until the query
+  front delivers `End` with `SHUTDOWN` and closes the stream-multiplexing
+  channel. A front stops accepting, ends its connections as
+  [wire.md](wire.md) states, and then closes its channels. The backup
+  server ends its backup socket's connection and closes its channel. The
+  workers, the ACL servers, the key holders and the web server end as
+  their fronts close the channels, and in restore mode the ingest worker
+  as the backup server closes its channel. The starter tells the indexer
+  to stop once every other process but the verifier is down; the verifier
+  only reads.
 - A stopping front drops the connections still open after its drain
   timeout, so it ends on its own.
 - The starter kills what remains a margin past the fronts' drain timeout,
@@ -1574,7 +1647,11 @@ error ([operations.md](../operations.md)).
 
 - A report carries topics, LSNs, heads, paths and error text. It never
   carries an entry's text or a query's terms: session logs hold secrets
-  that redaction may have missed.
+  that redaction may have missed. The web server also never logs unbounded
+  untrusted HTTP or WebSocket strings (`Origin`, paths, headers) in
+  reports, keeping every report strictly below the journald
+  single-datagram ceiling so `tracing-journald` never falls back to
+  `memfd_create` and `sendmsg` with `SCM_RIGHTS`.
 - A storage failure while answering a request is reported as an error as
   well as answered to the client. A refusal a client caused, such as an
   unknown topic or a conflict, is reported at debug level, so a peer

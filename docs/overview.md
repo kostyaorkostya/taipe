@@ -22,9 +22,15 @@ Terms are those of [GLOSSARY.md](../GLOSSARY.md).
   registry of topics and identities. The backup server reads every log
   for backups and archiving, and hands what a restore or an unarchive
   stores to the ingest worker. The metrics server serves a scraper, on the
-  metrics socket, the counts and timings every process records.
+  metrics socket, the counts and timings every process records. The web
+  server serves the web UI's static assets and bridges WebSocket byte
+  streams to the query front on the web socket.
 - Query CLI: the agent's tool. It lists, searches and reads the topics
   its identity is allowed, one topic a search or show, read-only.
+- Web UI: the browser client compiled to WebAssembly. It lists, searches
+  and reads the topics its identity is allowed, read-only, speaking the
+  query wire protocol over a WebSocket through a reverse proxy and the
+  web server ([spec/web.md](spec/web.md)).
 - Admin CLI: the operator's tool for topics and identities, over the admin
   socket on the server host, and for backups, restores and archiving, over
   the admin socket and the backup socket.
@@ -32,6 +38,7 @@ Terms are those of [GLOSSARY.md](../GLOSSARY.md).
 ```text
 agent ---writes--> session logs <--reads-- collector -(write identity)-> server
 agent ---runs----> query CLI -------------------------(read identity)--> server
+operator --uses--> web UI -(HTTPS/WSS)-> reverse proxy ---(web socket)-> server
 operator --------> admin CLI -------------(admin socket, server host)--> server
 operator --------> admin CLI ------------(backup socket, server host)--> server
 scraper --------------------------------(metrics socket, server host)--> server
@@ -60,10 +67,13 @@ sandboxes is the operator's job ([operations.md](operations.md)).
    [spec/storage.md](spec/storage.md)).
 5. The indexer reads the log and applies each entry's docs to the topic's
    index, with a checkpoint ([spec/index.md](spec/index.md)).
-6. The query CLI sends a structured query to the query listener. The query
+6. The query CLI sends a structured query to the query listener, or the
+   web UI sends the same Noise-encrypted query stream over a WebSocket
+   through a reverse proxy and the web server's channel to the query
+   front ([spec/web.md](spec/web.md)). The query
    front asks its ACL server to authorize it by its connection, and passes
    it with the ACL server's voucher to the query worker, which checks the
-   voucher and the CLI's MAC of the request, searches the index and
+   voucher and the client's MAC of the request, searches the index and
    returns a page of hits, each with an entry reference
    ([spec/search.md](spec/search.md),
    `proto/taipe/query/v1/query.proto`).
@@ -101,6 +111,14 @@ In the order an attacker reaches them ([threat-model.md](threat-model.md)):
   reached only through the metrics socket on the server host, whose file
   permissions are its access control
   ([ADR 0041](decisions/0041-metrics-are-pages-the-starter-keeps.md)).
+- The web server: serves embedded static assets and bridges WebSocket
+  byte streams to the query front over a starter-made channel; opens no
+  file, makes no socket, holds no server, TLS, connection, voucher,
+  ticket or cursor key, and is reached only through the web socket on the
+  server host, whose file permissions are its access control. TLS and
+  browser code integrity sit in the reverse proxy and the web server
+  together ([spec/web.md](spec/web.md),
+  [ADR 0045](decisions/0045-web-ui-over-websocket-through-a-unix-socket-web-server.md)).
 - Content: session logs hold untrusted text, so every hit says what
   produced it.
 
@@ -261,6 +279,14 @@ Processes and storage:
   only the starter makes processes and sockets
   ([spec/processes.md](spec/processes.md),
   [ADR 0024](decisions/0024-every-process-narrows-itself.md)).
+- The server terminates no TLS and holds no TLS keys; the web server
+  listens only on the web socket, opens no file, makes no socket and
+  reaches the query front only over its starter-made channel
+  ([spec/web.md](spec/web.md),
+  [ADR 0045](decisions/0045-web-ui-over-websocket-through-a-unix-socket-web-server.md)).
+- The web UI keeps credentials in memory alone and renders untrusted
+  session log text only as text nodes under a strict
+  Content-Security-Policy ([spec/web.md](spec/web.md)).
 - All processes of a run have one build and one configuration, and a
   process holds only the descriptors named for it
   ([spec/processes.md](spec/processes.md),
@@ -285,14 +311,15 @@ Processes and storage:
   refused with a wait, never buffered ([spec/wire.md](spec/wire.md)).
 - In the collector, filesystem notifications give latency and a periodic
   rescan gives correctness ([spec/collector.md](spec/collector.md)).
-- A front restarts with its worker, ACL server and key holder, and the
-  ingest front with the backup server too; the admin server, the indexer,
-  the verifier and the metrics server restart alone. Clients reconnect
-  ([spec/processes.md](spec/processes.md)).
+- A front restarts with its worker, ACL server and key holder, the
+  ingest group with the backup server too, and the query group with the
+  web server too when a web socket is configured; the admin server, the
+  indexer, the verifier and the metrics server restart alone. Clients
+  reconnect ([spec/processes.md](spec/processes.md)).
 - Under memory pressure the verifier ranks first to go, then the metrics
-  server, then the indexer, and the backup server just before the ingest
-  worker, which ranks last; the kernel weighs each rank against the
-  process's size
+  server, then the web server, then the indexer, and the backup server
+  just before the ingest worker, which ranks last; the kernel weighs each
+  rank against the process's size
   ([operations.md](operations.md)).
 - Reports carry topics, LSNs, heads, paths and error text, never an
   entry's text or a query's terms, since session logs hold secrets that
@@ -349,6 +376,8 @@ Processes and storage:
   each other.
 - [spec/backup.md](spec/backup.md): what backups and archive files hold,
   byte for byte, and how they are made and taken.
+- [spec/web.md](spec/web.md): the web server's HTTP, WebSocket and
+  channel bridge, and the web UI.
 - [threat-model.md](threat-model.md): who attacks, and what holds.
 - [operations.md](operations.md): what the operator configures and what
   the server reports.

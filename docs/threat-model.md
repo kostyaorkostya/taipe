@@ -25,6 +25,14 @@ decision records; this file states the positions and links both.
   logs a backup or an archiving covers, and writes a restore in restore
   mode and an unarchive of the topic the operation names
   ([ADR 0031](decisions/0031-backups-are-logical-and-restored-through-the-writers.md)).
+- Whoever can open the web socket, and the reverse proxy (such as Caddy)
+  in front of it. The web socket's file permissions are its access
+  control; the reverse proxy is trusted for TLS termination, honest `Host`
+  forwarding and, together with the web server, browser code integrity
+  when serving the web UI's HTML, JavaScript and WebAssembly over HTTPS
+  ([ADR 0045](decisions/0045-web-ui-over-websocket-through-a-unix-socket-web-server.md)).
+  The web server still defends itself against malformed or slow HTTP and
+  WebSocket traffic on the web socket.
 - The backup a restore is given. A full restore stores what it holds,
   checked only against itself.
 - The stored times of the archive file an unarchive is given, which no
@@ -72,7 +80,11 @@ every process that can connect to the forwarder's socket
 ([operations.md](operations.md#the-servers-configuration-file)). Not
 defended: a flood from many prefixes can delay a hello from a source not
 admitted recently past its handshake deadline
-([ADR 0034](decisions/0034-a-key-holder-per-group.md)).
+([ADR 0034](decisions/0034-a-key-holder-per-group.md)). Unlike the silent
+TCP listeners, an HTTPS and WebSocket endpoint serving the web UI is
+observable as a web server, and all web clients share one source
+(`Source::Web`) in the query front without sharing it with local
+`127.0.0.1` TCP clients ([spec/web.md](spec/web.md)).
 
 ### Attacker on the path
 
@@ -537,6 +549,76 @@ after every stop, or fail the socket unit, until the socket unit is
 stopped or reaches its trigger limit. Changing the shared listener's
 flags, such as making it non-blocking, is of the same kind.
 
+### Compromised web server
+
+Holds only the web socket, its stream-multiplexing channel to the query
+front, its own aggregate metrics page and heartbeat page, the server's
+configuration, incarnation id and primary public key, and the embedded
+read-only static assets ([spec/processes.md](spec/processes.md),
+[spec/web.md](spec/web.md)). Its narrowing grants it no filesystem path
+(except the journal's socket when reporting there), forbids opening files,
+creating sockets and sending or receiving descriptors (`sendmsg`,
+`recvmsg`), and it holds no server private key, TLS key, connection key,
+ticket key, voucher key, cursor key, topic manifest or per-topic metrics
+page. Even on kernels without Landlock or older than Landlock ABI 9, it
+cannot reach `admin.sock`, `backup.sock`, or any database
+([ADR 0045](decisions/0045-web-ui-over-websocket-through-a-unix-socket-web-server.md)).
+
+Because it serves the web UI's HTML, JavaScript and WebAssembly to
+browsers, it sits — together with the reverse proxy — in the client
+code-integrity TCB on standard HTTPS loads: a compromised web server (or
+compromised reverse proxy) can serve trojanized assets to capture
+credentials or alter displayed results. Release
+`dist/taipe-web-assets.sha256` (covered by `dist/SHA256SUMS`) publishes
+deterministic hashes of the embedded assets for out-of-band verification.
+Against a non-trojanizing proxy or passive observer, the browser's
+end-to-end Noise handshake and worker MACs still guarantee that
+credentials, queries, hits and docs never appear in HTTP headers, URLs
+(fragment routing stays client-side), cookies or proxy access logs, and
+that an observer or compromised web server cannot decrypt Noise traffic or
+forge worker-MAC'd answers; it can still inspect metadata, drop, delay or
+corrupt WebSocket streams.
+
+It can disrupt service in four ways:
+
+- Like the metrics server on the metrics socket, it shares the listening
+  web socket descriptor with the starter, so calling `shutdown()` or
+  changing descriptor flags (such as making it non-blocking) disables the
+  web socket across its own restarts until the server restarts (when
+  starter-bound at `listen.web`) or `taipe-web.socket` restarts (under
+  socket activation, where it can also trigger repeated service starts or
+  fail the socket unit).
+- Before the server first reports ready, it can hold back `READY=1`
+  through its serving slot, by withholding its `web-bridge` channel hello
+  from the query front, or by exiting repeatedly before the query group
+  serves, tripping systemd's start timeout across the whole server (see
+  Accepted costs).
+- Because it joins the query group, crashing, exiting or stalling the
+  `web-bridge` channel restarts the query group — disconnecting TCP query
+  CLIs and replacing the query worker's cursor key, which invalidates
+  active search cursors. The query front bounds outbound buffering on the
+  `web-bridge` channel and fails the channel if the web server stalls, so
+  a stalled web server cannot block the query front's reactor or starve
+  TCP query CLIs.
+- Like every process, it can forge the metrics it owns on its own
+  aggregate metrics page (at most 8 bytes per slot per scrape).
+
+### Cross-site web attacker
+
+A hostile web page in a browser can attempt Cross-Site WebSocket
+Hijacking (CSWSH) or connection flooding against `/ws`. The web server
+parses `Origin` strictly and checks it against the normalized `Host` and
+scheme (`X-Forwarded-Proto`, or `https` except loopback) unless the origin
+is listed in `web.allowed_origins`, rejecting mismatches with `403
+Forbidden` before opening any stream to the query front
+([spec/web.md](spec/web.md#websocket-bridge)). Concurrent HTTP and
+WebSocket connections are capped by `web.max_connections`, and all web
+streams map to `Source::Web` in the query front under the shared
+handshake cap and per-source handshake cap, without colliding with local
+`127.0.0.1` TCP query CLIs. Credentials live only in WASM linear memory,
+never in `localStorage`, `sessionStorage`, IndexedDB, cookies or URLs,
+and are zeroized on `Disconnect`.
+
 ### Hostile content in session logs
 
 Session logs carry text from web pages and tool output, and an agent can
@@ -560,7 +642,11 @@ compromises can (see Accepted costs). An entry appended under a higher line
 ceiling, here or on a server a restore or an unarchive brought it from,
 whose kept bytes do not fit the current one is searchable by its two
 ends at most, as a stub of the same entry is. Search carries this text
-into new sessions, so every hit says what produced it.
+into new sessions, so every hit says what produced it. In the web UI,
+untrusted session log text is rendered exclusively via text nodes (never
+`innerHTML`, `outerHTML` or `insert_adjacent_html`) under the strict
+Content-Security-Policy in [spec/web.md](spec/web.md#security-headers),
+with control and bidirectional reordering characters escaped.
 
 ### Tampered archive file
 
@@ -628,11 +714,28 @@ collide with one whose streams the logs still hold
   own buffer; and reading a configuration or a credential file longer
   than its size as stated when opened, such as a pipe, frees the buffers
   it outgrows. The X25519 private keys and the transport keys taipe itself
-  holds are wiped.
+  holds are wiped. In the web UI, credentials are cleared from DOM inputs
+  immediately on submit and zeroized in WASM linear memory on disconnect,
+  but transient JavaScript strings created by reading `<input>.value`
+  cannot be deterministically zeroized before browser garbage collection.
 - The backup server is in the ingest group, so an ingest front that
   exits interrupts a backup, an archiving or an unarchiving in progress,
   and a backup server that exits ends every collector connection
   ([ADR 0031](decisions/0031-backups-are-logical-and-restored-through-the-writers.md)).
+- The web server is in the query group when a web socket is configured, so
+  a web server that exits or stalls restarts the query group,
+  disconnecting TCP query CLIs and invalidating active search cursors, and
+  a query-group restart drops active web UI WebSockets
+  ([ADR 0045](decisions/0045-web-ui-over-websocket-through-a-unix-socket-web-server.md)).
+- All web UI clients behind the reverse proxy share one source
+  (`Source::Web`) in the query front: per-client IP fairness behind the
+  proxy is not provided, and valid-origin WebSocket floods compete with
+  legitimate web clients under the query front's per-source handshake cap
+  without affecting `127.0.0.1` TCP query CLIs
+  ([spec/web.md](spec/web.md#mux-channel)).
+- An HTTPS and WebSocket endpoint serving the web UI is observable as a
+  web server, unlike the silent TCP `ingest` and `query` listeners
+  ([ADR 0020](decisions/0020-unobservable-wire.md)).
 - The ingest worker serves the ingest front and the backup server on one
   thread, so a compromised ingest front can stall every unarchiving and
   archiving by holding it (see Compromised front), and a compromised
@@ -649,7 +752,9 @@ collide with one whose streams the logs still hold
   processes have first served, so that the starter kills and restarts the
   group each time. A front compromised, or crashed by a bug, through a
   connection already waiting in its listener's backlog can do the latter,
-  as it accepts before its worker and its ACL server serve. Either way
+  as it accepts before its worker and its ACL server serve; so can the web
+  server through a connection on the web socket, or by withholding its
+  `web-bridge` channel hello from the query front. Either way
   systemd stops the whole server at its start timeout and
   `Restart=on-failure` starts it again, for as long as the cause lasts:
   one process reaches every group through systemd. Once the server has
@@ -734,3 +839,7 @@ collide with one whose streams the logs still hold
   and personal data inside conversation text. The log keeps both for
   longer than the agent keeps its own copy
   ([ADR 0006](decisions/0006-redaction-at-ingest-is-final.md)).
+- Browser code integrity against a compromised reverse proxy (such as
+  Caddy), compromised web server or compromised browser extensions on
+  standard HTTPS loads
+  ([ADR 0045](decisions/0045-web-ui-over-websocket-through-a-unix-socket-web-server.md)).
