@@ -137,7 +137,12 @@ impl ServerConfig {
             .fold(0, u64::saturating_add)
     }
 
+    #[cfg(test)]
     pub(crate) fn validate_resources(&self) -> Result<(), ResourcesError> {
+        self.validate_resources_for(self.listen.web.is_some())
+    }
+
+    pub(crate) fn validate_resources_for(&self, web_runs: bool) -> Result<(), ResourcesError> {
         let resources = &self.resources;
         if resources
             .cpus
@@ -145,7 +150,6 @@ impl ServerConfig {
         {
             return Err(ResourcesError::Cpus);
         }
-        let web_runs = self.listen.web.is_some();
         for &process in Process::VARIANTS {
             resources
                 .of(process)
@@ -598,12 +602,10 @@ mod tests {
             no_web.memory_floors() - base_qf + mux_qf + web_floor
         );
 
-        // Socket-activated web (listen.web unset, web_runs = true) still enforces both floors.
         let activated = Limits::new_for(&no_web, true, None, 16 * GIB).unwrap();
         assert_eq!(activated.of(Process::QueryFront).memory, mux_qf);
         assert_eq!(activated.of(Process::Web).memory, web_floor);
 
-        // Tight resources.memory that fits without web is rejected when web runs via activation.
         let tight = config(&format!(
             "[resources]\nmemory = {}\n",
             no_web.memory_floors()
@@ -614,6 +616,16 @@ mod tests {
             Limits::new_for(&tight, true, None, 16 * GIB),
             Err(ResourcesError::FloorsPastLimit { .. })
         ));
+
+        let restore_with_web = config(&format!(
+            "[listen]\nweb = \"/tmp/taipe-web.sock\"\n\
+             [resources]\nmemory = {}\n\
+             [resources.query-front]\nmemory = {base_qf}\n",
+            no_web.memory_floors()
+        ));
+        assert!(restore_with_web.validate().is_err());
+        assert!(restore_with_web.validate_for(false).is_ok());
+        assert!(Limits::new_for(&restore_with_web, false, None, 16 * GIB).is_ok());
     }
 
     #[test]

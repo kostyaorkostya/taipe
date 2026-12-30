@@ -426,9 +426,9 @@ impl Starter {
         if let Err(error) = disable_transparent_huge_pages(true) {
             warn!(%error, "cannot keep the processes off transparent huge pages");
         }
-        config.validate()?;
-        config.validate_socket_paths()?;
         let web_runs = !restore && (activated.has(WEB) || config.listen.web.is_some());
+        config.validate_for(web_runs)?;
+        config.validate_socket_paths()?;
         Self::check_web_assets(web_runs, taipe_web_assets::is_embedded())?;
         let rules = Self::seal_rules(&config, path)?;
         let sha256 = Self::report_build(executable, &config.starter.build_label)?;

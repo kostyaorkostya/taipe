@@ -564,6 +564,10 @@ impl ServerConfig {
     ///
     /// Returns the first setting refused.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        self.validate_for(self.listen.web.is_some())
+    }
+
+    pub(crate) fn validate_for(&self, web_runs: bool) -> Result<(), ConfigError> {
         if self.data.is_relative() {
             return Err(ConfigError::RelativeData);
         }
@@ -629,7 +633,7 @@ impl ServerConfig {
             return Err(ConfigError::NoRules);
         }
         RedactionRules::new(worker.rules.iter().flatten().cloned())?;
-        self.validate_resources()?;
+        self.validate_resources_for(web_runs)?;
         self.chaos.validate()?;
         if self.verifier.every.is_zero() {
             return Err(ConfigError::VerifierEvery);
@@ -1377,6 +1381,13 @@ mod tests {
         let zero_conn = "data = \"/data\"\nkey = \"key\"\n[ingest.worker]\nrules = []\n\
                          [web]\nmax_connections = 0\n";
         assert!(toml::from_str::<ServerConfig>(zero_conn).is_err());
+
+        let mut overflow_conn = ServerConfig::for_test("");
+        overflow_conn.web.max_connections = NonZeroUsize::new(usize::MAX).unwrap();
+        assert!(matches!(
+            overflow_conn.validate(),
+            Err(ConfigError::WebMaxConnections(_))
+        ));
 
         let valid_origins = ServerConfig::for_test(
             "[web]\nmax_connections = 16\n\
