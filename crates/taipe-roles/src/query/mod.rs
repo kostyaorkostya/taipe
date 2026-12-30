@@ -2,6 +2,7 @@
 //! which reads every topic's log and index.
 
 pub mod front;
+pub mod mux;
 mod schedule;
 mod seal;
 mod show;

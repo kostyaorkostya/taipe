@@ -13,6 +13,7 @@ use taipe_core::registry::Capability;
 use taipe_redact::{RedactionRules, Rule, RuleError, RulesFile};
 use taipe_roles::backup::Batching;
 use taipe_roles::{acl, indexer, ingest, query, verifier};
+use taipe_web::{Mux, MuxConfig, MuxConfigError, Origin, OriginError};
 use taipe_wire::auth::Listener;
 
 use crate::Process;
@@ -52,6 +53,8 @@ pub struct ServerConfig {
     pub ingest: IngestSection,
     #[serde(default)]
     pub query: QuerySection,
+    #[serde(default)]
+    pub web: WebSection,
     #[serde(default)]
     pub indexer: indexer::Config,
     #[serde(default)]
@@ -198,15 +201,19 @@ pub struct Listen {
     /// The path of the metrics socket, made as the admin socket is; unset
     /// for no metrics server.
     pub metrics: Option<PathBuf>,
+    /// The path of the web socket, made as the admin socket is; unset for no
+    /// web server.
+    pub web: Option<PathBuf>,
 }
 
 impl Listen {
     /// Returns the Unix sockets' keys, each with its path.
-    fn paths(&self) -> [(&'static str, &Option<PathBuf>); 3] {
+    fn paths(&self) -> [(&'static str, &Option<PathBuf>); 4] {
         [
             ("admin", &self.admin),
             ("backup", &self.backup),
             ("metrics", &self.metrics),
+            ("web", &self.web),
         ]
     }
 
@@ -365,6 +372,50 @@ fn default_connection_ttl() -> Duration {
     Duration::from_mins(30)
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebSection {
+    /// Concurrent HTTP and WebSocket connections served by `web` and logical
+    /// streams tracked on the `web-bridge` mux channel.
+    #[serde(default = "WebSection::default_max_connections")]
+    pub max_connections: NonZeroUsize,
+    /// Optional closed-world allowlist of `http` or `https` origins permitted
+    /// on `GET /ws`.
+    #[serde(default)]
+    pub allowed_origins: Vec<String>,
+}
+
+impl WebSection {
+    fn default_max_connections() -> NonZeroUsize {
+        const { NonZeroUsize::new(Mux::DEFAULT_MAX_STREAMS).unwrap() }
+    }
+
+    pub fn parsed_origins(&self) -> Result<Vec<Origin>, (usize, OriginError)> {
+        self.allowed_origins
+            .iter()
+            .enumerate()
+            .map(|(index, raw)| Origin::parse(raw.as_bytes()).map_err(|error| (index, error)))
+            .collect()
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        MuxConfig::for_max_streams(self.max_connections.get())?;
+        if let Err((index, error)) = self.parsed_origins() {
+            return Err(ConfigError::WebOrigin { index, error });
+        }
+        Ok(())
+    }
+}
+
+impl Default for WebSection {
+    fn default() -> Self {
+        Self {
+            max_connections: Self::default_max_connections(),
+            allowed_origins: Vec::new(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QueryWorkerSection {
@@ -471,6 +522,10 @@ pub enum ConfigError {
          front's ACL channel"
     )]
     FencesPastFrame(usize),
+    #[error("web.max_connections: {0}")]
+    WebMaxConnections(#[from] MuxConfigError),
+    #[error("web.allowed_origins[{index}]: {error}")]
+    WebOrigin { index: usize, error: OriginError },
     #[error(
         "{0}.connection_ttl must be at least {least:#}, so that each connection lasts at least \
          half that",
@@ -549,6 +604,7 @@ impl ServerConfig {
         }
         self.ingest.front.validate()?;
         self.query.front.validate()?;
+        self.web.validate()?;
         if self.ingest.worker.sync.is_zero() {
             return Err(ConfigError::ZeroSync);
         }
@@ -1276,5 +1332,75 @@ mod tests {
         let negative = "data = \"/data\"\nkey = \"key\"\n[ingest.worker]\nrules = []\n\
                         [starter]\nmetrics_max_topics = -1\n";
         assert!(toml::from_str::<ServerConfig>(negative).is_err());
+    }
+
+    #[test]
+    fn web_listen_and_section_validation_checks_paths_bounds_and_origins() {
+        let default = ServerConfig::for_test("");
+        assert_eq!(default.web.max_connections.get(), 64);
+        assert_eq!(default.web.allowed_origins, Vec::<String>::new());
+
+        let relative = ServerConfig::for_test("[listen]\nweb = \"relative.sock\"\n");
+        assert!(matches!(
+            relative.validate(),
+            Err(ConfigError::RelativeSocket("web"))
+        ));
+
+        for other in ["admin", "backup", "metrics"] {
+            let shared = ServerConfig::for_test(&format!(
+                "[listen]\n{other} = \"/run/taipe/shared.sock\"\nweb = \"/run/taipe/shared.sock\"\n"
+            ));
+            assert!(
+                matches!(
+                    shared.validate(),
+                    Err(ConfigError::SharedSocketPath(first, "web")) if first == other
+                ),
+                "{other}"
+            );
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let inside = toml::from_str::<ServerConfig>(&format!(
+            "data = {:?}\nkey = \"key\"\n[ingest.worker]\nrules = []\n[listen]\nweb = {:?}\n",
+            data,
+            data.join("web.sock")
+        ))
+        .unwrap();
+        inside.validate().unwrap();
+        assert!(matches!(
+            inside.validate_socket_paths(),
+            Err(ConfigError::SocketInData { key: "web", .. })
+        ));
+
+        let zero_conn = "data = \"/data\"\nkey = \"key\"\n[ingest.worker]\nrules = []\n\
+                         [web]\nmax_connections = 0\n";
+        assert!(toml::from_str::<ServerConfig>(zero_conn).is_err());
+
+        let valid_origins = ServerConfig::for_test(
+            "[web]\nmax_connections = 16\n\
+             allowed_origins = [\"https://TAIPE.Example:443\", \"http://127.0.0.1:8080\"]\n",
+        );
+        valid_origins.validate().unwrap();
+        let parsed = valid_origins.web.parsed_origins().unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].to_string(), "https://taipe.example");
+        assert_eq!(parsed[1].to_string(), "http://127.0.0.1:8080");
+
+        for bad in [
+            "null",
+            "ftp://example.com",
+            "https://example.com/path",
+            "https://user@example.com",
+            "example.com",
+            "https://example.com:0",
+        ] {
+            let cfg = ServerConfig::for_test(&format!("[web]\nallowed_origins = [{bad:?}]\n"));
+            assert!(
+                matches!(cfg.validate(), Err(ConfigError::WebOrigin { index: 0, .. })),
+                "{bad}"
+            );
+        }
     }
 }

@@ -2038,10 +2038,12 @@ impl Arrivals {
 impl Listener for Arrivals {
     type Stream = UnixStream;
 
-    fn accept(&self) -> impl std::future::Future<Output = std::io::Result<(UnixStream, Source)>> {
+    fn accept(
+        &self,
+    ) -> impl std::future::Future<Output = std::io::Result<Option<(UnixStream, Source)>>> {
         std::future::poll_fn(|cx| {
             if let Some(stream) = self.queue.borrow_mut().pop_front() {
-                std::task::Poll::Ready(Ok((stream, Source::V4(Ipv4Addr::LOCALHOST))))
+                std::task::Poll::Ready(Ok(Some((stream, Source::V4(Ipv4Addr::LOCALHOST)))))
             } else {
                 self.waker.set(Some(cx.waker().clone()));
                 std::task::Poll::Pending

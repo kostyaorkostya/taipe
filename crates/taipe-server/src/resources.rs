@@ -4,6 +4,7 @@ use std::num::{NonZeroU16, NonZeroU64};
 use serde::Deserialize;
 use strum::VariantArray;
 use taipe_roles::backup::Backup;
+use taipe_web::{Mux, MuxConfig};
 use taipe_wire::message::MAX_MESSAGE;
 
 use crate::{Process, ServerConfig};
@@ -125,9 +126,14 @@ impl ProcessResources {
 
 impl ServerConfig {
     pub fn memory_floors(&self) -> u64 {
+        self.memory_floors_for(self.listen.web.is_some())
+    }
+
+    pub(crate) fn memory_floors_for(&self, web_runs: bool) -> u64 {
         Process::VARIANTS
             .iter()
-            .map(|&process| process.memory_floor(self))
+            .filter(|&&process| web_runs || process != Process::Web)
+            .map(|&process| process.memory_floor_for(self, web_runs))
             .fold(0, u64::saturating_add)
     }
 
@@ -139,12 +145,13 @@ impl ServerConfig {
         {
             return Err(ResourcesError::Cpus);
         }
+        let web_runs = self.listen.web.is_some();
         for &process in Process::VARIANTS {
             resources
                 .of(process)
-                .validate(process, process.memory_floor(self))?;
+                .validate(process, process.memory_floor_for(self, web_runs))?;
         }
-        let floors = self.memory_floors();
+        let floors = self.memory_floors_for(web_runs);
         match resources.memory {
             Some(limit) if limit.get() < floors => Err(ResourcesError::FloorsPastLimit {
                 floors,
@@ -199,7 +206,17 @@ impl Process {
     /// Returns the process's memory floor under `config`, in bytes (see
     /// Memory in docs/operations.md).
     pub fn memory_floor(self, config: &ServerConfig) -> u64 {
+        self.memory_floor_for(config, config.listen.web.is_some())
+    }
+
+    /// Returns the process's memory floor under `config`, counting
+    /// `web-bridge` mux buffers on `query-front` when `web_runs` is `true`.
+    pub(crate) fn memory_floor_for(self, config: &ServerConfig, web_runs: bool) -> u64 {
         let message = MAX_MESSAGE as u64;
+        let mux_outbound = |max_streams: usize| {
+            MuxConfig::for_max_streams(max_streams)
+                .map_or(u64::MAX, |cfg| cfg.max_outbound_bytes as u64)
+        };
         let held = match self {
             Self::IngestFront => {
                 let front = &config.ingest.front;
@@ -213,9 +230,26 @@ impl Process {
                 let messages = u64::from(front.max_in_flight.get())
                     .saturating_mul(Self::QUERY_MESSAGES_PER_REQUEST)
                     .saturating_add(Self::QUERY_MESSAGES_PER_CONNECTION);
-                (front.max_connections.get() as u64)
+                let base = (front.max_connections.get() as u64)
                     .saturating_mul(messages)
-                    .saturating_mul(message)
+                    .saturating_mul(message);
+                if web_runs {
+                    let streams = config.web.max_connections.get();
+                    let mux_recv =
+                        (streams as u64).saturating_mul(u64::from(Mux::DEFAULT_INITIAL_WINDOW));
+                    base.saturating_add(mux_recv)
+                        .saturating_add(mux_outbound(streams))
+                } else {
+                    base
+                }
+            }
+            Self::Web => {
+                let streams = config.web.max_connections.get();
+                let per_stream = u64::from(Mux::DEFAULT_INITIAL_WINDOW)
+                    .saturating_add(Mux::DEFAULT_MAX_DATA_CHUNK as u64);
+                (streams as u64)
+                    .saturating_mul(per_stream)
+                    .saturating_add(mux_outbound(streams))
             }
             Self::Indexer | Self::Verifier => config
                 .indexer
@@ -272,7 +306,8 @@ impl Process {
             | Self::QueryKeyHolder
             | Self::Admin
             | Self::Backup
-            | Self::Metrics => 1,
+            | Self::Metrics
+            | Self::Web => 1,
         };
         threads.saturating_add(Self::THREAD_HEADROOM)
     }
@@ -319,18 +354,48 @@ impl Limits {
     ///
     /// Returns [`ResourcesError::FloorsPastLimit`] if the processes' floors
     /// do not fit within the supervisor's limit.
+    #[cfg(test)]
     pub fn new(
         config: &ServerConfig,
         supervisor_memory: Option<u64>,
         host_memory: u64,
     ) -> Result<Self, ResourcesError> {
-        let floors = config.memory_floors();
+        Self::new_for(
+            config,
+            config.listen.web.is_some(),
+            supervisor_memory,
+            host_memory,
+        )
+    }
+
+    /// Returns the limits of `config`'s processes, gating `web` and
+    /// `query-front`'s `web-bridge` mux floors on `web_runs`.
+    pub(crate) fn new_for(
+        config: &ServerConfig,
+        web_runs: bool,
+        supervisor_memory: Option<u64>,
+        host_memory: u64,
+    ) -> Result<Self, ResourcesError> {
+        let resources = &config.resources;
+        for &process in Process::VARIANTS {
+            resources
+                .of(process)
+                .validate(process, process.memory_floor_for(config, web_runs))?;
+        }
+        let floors = config.memory_floors_for(web_runs);
+        if let Some(limit) = resources.memory
+            && floors > limit.get()
+        {
+            return Err(ResourcesError::FloorsPastLimit {
+                floors,
+                limit: limit.get(),
+            });
+        }
         if let Some(limit) = supervisor_memory
             && floors > limit
         {
             return Err(ResourcesError::FloorsPastLimit { floors, limit });
         }
-        let resources = &config.resources;
         let total = [resources.memory.map(NonZeroU64::get), supervisor_memory]
             .into_iter()
             .flatten()
@@ -339,7 +404,7 @@ impl Limits {
             let process = Process::VARIANTS[at];
             resources.of(process).limits(
                 process,
-                process.memory_floor(config),
+                process.memory_floor_for(config, web_runs),
                 total,
                 process.max_threads(config),
             )
@@ -506,7 +571,49 @@ mod tests {
         }
         let lanes = pids_max("[query.worker]\nlanes = 7\n");
         assert!(lanes.contains(&(Process::QueryWorker, 12)), "{lanes:?}");
-        assert_eq!(pids_max("").iter().map(|(_, max)| max).sum::<u64>(), 1097);
+        let all = pids_max("");
+        let without_web: u64 = all
+            .iter()
+            .filter(|(p, _)| *p != Process::Web)
+            .map(|(_, max)| *max)
+            .sum();
+        let with_web: u64 = all.iter().map(|(_, max)| *max).sum();
+        assert_eq!(without_web, 1097);
+        assert_eq!(with_web, 1102);
+    }
+
+    #[test]
+    fn web_and_query_front_mux_floors_count_only_when_web_runs() {
+        let no_web = config("");
+        let with_web = config("[listen]\nweb = \"/tmp/taipe-web.sock\"\n");
+        let base_qf = floor_of(128 * (4 * 2 + 7) * MESSAGE);
+        let mux_qf = floor_of(128 * (4 * 2 + 7) * MESSAGE + 64 * 64 * KIB + 512 * KIB);
+        let web_floor = floor_of(64 * 80 * KIB + 512 * KIB);
+
+        assert_eq!(Process::QueryFront.memory_floor(&no_web), base_qf);
+        assert_eq!(Process::QueryFront.memory_floor(&with_web), mux_qf);
+        assert_eq!(Process::Web.memory_floor(&with_web), web_floor);
+        assert_eq!(
+            with_web.memory_floors(),
+            no_web.memory_floors() - base_qf + mux_qf + web_floor
+        );
+
+        // Socket-activated web (listen.web unset, web_runs = true) still enforces both floors.
+        let activated = Limits::new_for(&no_web, true, None, 16 * GIB).unwrap();
+        assert_eq!(activated.of(Process::QueryFront).memory, mux_qf);
+        assert_eq!(activated.of(Process::Web).memory, web_floor);
+
+        // Tight resources.memory that fits without web is rejected when web runs via activation.
+        let tight = config(&format!(
+            "[resources]\nmemory = {}\n",
+            no_web.memory_floors()
+        ));
+        tight.validate().unwrap();
+        assert!(Limits::new_for(&tight, false, None, 16 * GIB).is_ok());
+        assert!(matches!(
+            Limits::new_for(&tight, true, None, 16 * GIB),
+            Err(ResourcesError::FloorsPastLimit { .. })
+        ));
     }
 
     #[test]

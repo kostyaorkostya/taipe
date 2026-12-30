@@ -56,27 +56,28 @@ pub trait Listener {
     /// those of `UnixStream` and `TcpStream` do.
     type Stream: Splittable<ReadHalf: AsyncRead, WriteHalf: AsyncWrite> + 'static;
 
-    /// Returns the next connection, with where it came from.
-    fn accept(&self) -> impl Future<Output = io::Result<(Self::Stream, Source)>>;
+    /// Returns the next connection, with where it came from, or `Ok(None)` once
+    /// the listener has ended permanently.
+    fn accept(&self) -> impl Future<Output = io::Result<Option<(Self::Stream, Source)>>>;
 }
 
 impl Listener for TcpListener {
     type Stream = TcpStream;
 
-    async fn accept(&self) -> io::Result<(TcpStream, Source)> {
+    async fn accept(&self) -> io::Result<Option<(TcpStream, Source)>> {
         let (stream, address) = Self::accept(self).await?;
-        Ok((stream, address.ip().into()))
+        Ok(Some((stream, address.ip().into())))
     }
 }
 
-/// Where a TCP connection comes from: an IPv4 address, or the /64 an IPv6
-/// address is in, since one host is commonly given a whole /64 and could
-/// otherwise pass for countless sources.
+/// Where a connection comes from: an IPv4 address, the /64 an IPv6 address is
+/// in, or the web server.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum Source {
     V4(Ipv4Addr),
     /// The upper 64 bits of the address.
     V6(u64),
+    Web,
 }
 
 impl Source {
@@ -84,19 +85,22 @@ impl Source {
         match self {
             Self::V4(address) => Prefix::V4(address.to_bits() >> 8),
             Self::V6(upper) => Prefix::V6(upper >> 16),
+            Self::Web => Prefix::Web,
         }
     }
 }
 
 /// The network a [`Source`] is in, as far as sharing the key holder between
-/// sources goes: an IPv4 /24, or an IPv6 /48, so that a network holding many
-/// addresses gets no more of it than one holding a single address.
+/// sources goes: an IPv4 /24, an IPv6 /48, or a prefix of its own for the web
+/// server, so that a network holding many addresses gets no more of it than
+/// one holding a single address.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 enum Prefix {
     /// The upper 24 bits of the address.
     V4(u32),
     /// The upper 48 bits of the address.
     V6(u64),
+    Web,
 }
 
 impl From<IpAddr> for Source {
@@ -115,6 +119,7 @@ impl Display for Source {
         match self {
             Self::V4(address) => address.fmt(f),
             Self::V6(prefix) => write!(f, "{}/64", Ipv6Addr::from_bits(u128::from(*prefix) << 64)),
+            Self::Web => f.write_str("web"),
         }
     }
 }
@@ -407,7 +412,8 @@ pub(crate) trait Front: 'static {
                 Either::Right(((), _)) => return self.drain().await,
             };
             let (stream, source) = match accepted {
-                Ok(accepted) => accepted,
+                Ok(Some(accepted)) => accepted,
+                Ok(None) => return self.drain().await,
                 Err(error) => {
                     warn!(%error, "cannot accept a connection");
                     compio::time::sleep(ACCEPT_BACKOFF).await;
@@ -3207,5 +3213,29 @@ mod tests {
         assert_eq!(limit.allow(far), Some(u64::MAX));
         assert_eq!(limit.allow(far), Some(0));
         assert_eq!(limit.allow(far), None);
+    }
+
+    #[test]
+    fn source_web_uses_its_own_prefix_handshake_cap_and_recent_entry() {
+        let loopback = Source::V4(Ipv4Addr::LOCALHOST);
+        assert_ne!(Source::Web.prefix(), loopback.prefix());
+        assert_eq!(Source::Web.to_string(), "web");
+
+        let handshakes = Rc::new(Handshakes {
+            max_per_source: 1,
+            count: Cell::new(0),
+            by_source: RefCell::default(),
+            ended: Event::new(),
+        });
+        let web_slot = HandshakeSlot::take(&handshakes, Source::Web).expect("web slot");
+        assert!(HandshakeSlot::take(&handshakes, Source::Web).is_none());
+        let tcp_slot = HandshakeSlot::take(&handshakes, loopback).expect("loopback unaffected");
+        drop((web_slot, tcp_slot));
+
+        let now = Instant::from_nanos(1_000_000_000);
+        let mut recent = Recent::new(8, Duration::from_mins(30));
+        recent.admitted(Source::Web, now);
+        assert!(recent.contains(Source::Web, now));
+        assert!(!recent.contains(loopback, now));
     }
 }

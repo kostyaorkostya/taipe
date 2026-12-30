@@ -879,7 +879,7 @@ fn a_server_is_read_with_its_processes_and_once_stopped_without() {
         })]
     );
     let processes = of(&running, "process");
-    assert_eq!(processes.len(), 13);
+    assert_eq!(processes.len(), 14);
     for name in ["metrics", "indexer"] {
         let process = processes
             .iter()
@@ -893,7 +893,7 @@ fn a_server_is_read_with_its_processes_and_once_stopped_without() {
         || {
             let (_, records) = status(dir.path());
             let processes = of(&records, "process");
-            processes.len() == 13
+            processes.len() == 14
                 && processes
                     .iter()
                     .all(|process| process["not_serving"] == false)
@@ -1423,5 +1423,5 @@ fn a_read_of_the_answer_interrupted_by_a_stop_goes_on_once_continued() {
             "socket": socket.display().to_string(),
         })]
     );
-    assert_eq!(of(&records, "process").len(), 13);
+    assert_eq!(of(&records, "process").len(), 14);
 }

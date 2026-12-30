@@ -132,11 +132,11 @@ impl Arrivals {
 impl Listener for Arrivals {
     type Stream = UnixStream;
 
-    fn accept(&self) -> impl Future<Output = io::Result<(UnixStream, Source)>> {
+    fn accept(&self) -> impl Future<Output = io::Result<Option<(UnixStream, Source)>>> {
         poll_fn(|cx| {
             if let Some(arrived) = self.queue.borrow_mut().pop_front() {
                 self.taken.set(self.taken.get() + 1);
-                Poll::Ready(Ok(arrived))
+                Poll::Ready(Ok(Some(arrived)))
             } else {
                 self.waker.set(Some(cx.waker().clone()));
                 Poll::Pending

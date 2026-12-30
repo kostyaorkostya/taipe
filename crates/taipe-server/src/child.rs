@@ -47,7 +47,10 @@ use zeroize::Zeroizing;
 use crate::control::Control;
 use crate::temp::TempDirs;
 use crate::watchdog::{Beats, Page, Watched};
-use crate::{FrontError, IngestFrontChannels, Process, QueryFrontChannels, RunError, ServerConfig};
+use crate::{
+    FrontError, IngestFrontChannels, Process, QueryFrontChannels, QueryFrontListeners, RunError,
+    ServerConfig, WebConfig, WebError,
+};
 
 /// Names the starter's pid, which a process checks is its parent's.
 pub(crate) const STARTER_VAR: &str = "TAIPE_STARTER";
@@ -84,6 +87,7 @@ pub(crate) mod fds {
     pub const TOPIC_METRICS: &str = "topic-metrics";
     pub const BACKUP: &str = "backup";
     pub const RULES: &str = "rules";
+    pub const WEB: &str = "web";
 
     /// Names one of a query channel's lanes, such as `worker-0`, or one of
     /// the previous keys, such as `previous-key-0`.
@@ -146,6 +150,8 @@ pub enum ChildError {
     Run(#[from] RunError),
     #[error(transparent)]
     Front(#[from] FrontError),
+    #[error(transparent)]
+    Web(#[from] WebError),
     #[error(transparent)]
     Channel(#[from] taipe_ipc::Error),
     #[error(transparent)]
@@ -440,7 +446,31 @@ impl Child {
             }
             Process::Backup => self.run_backup(),
             Process::Metrics => self.run_metrics(),
+            Process::Web => self.run_web(),
         }
+    }
+
+    fn run_web(mut self) -> Result<(), ChildError> {
+        let listener = self.fds.take_unix_listener(fds::LISTENER)?;
+        let front = self.fds.take_stream(fds::FRONT)?;
+        let origins = self.config.web.parsed_origins().map_err(|(index, error)| {
+            ChildError::Config(format!("web.allowed_origins[{index}]: {error}"))
+        })?;
+        let web_config = WebConfig::new(self.config.web.max_connections, origins);
+        let assets = taipe_web_assets::bundle();
+        crate::serve_web(
+            &listener,
+            front,
+            &assets,
+            self.incarnation,
+            web_config,
+            &self.control,
+            &SystemClock,
+            &self.metrics,
+            &Beats(self.heartbeat),
+            self.config.starter.beat_every(),
+        )?;
+        Ok(())
     }
 
     fn run_metrics(mut self) -> Result<(), ChildError> {
@@ -654,7 +684,6 @@ impl Child {
             previous_keys = ?previous,
             "serving"
         );
-        let listener = self.fds.take_listener(fds::LISTENER)?;
         let acl = self.fds.take_stream(fds::ACL)?;
         let key_holder = self.fds.take_stream(fds::KEY_HOLDER)?;
         let (stop, stopped) = oneshot::channel::<()>();
@@ -674,73 +703,119 @@ impl Child {
             .build()?;
         let every = self.config.starter.beat_every();
         if self.process == Process::IngestFront {
-            let worker = self.fds.take_stream(fds::WORKER)?;
-            let frame = self.config.ingest_frame();
-            let metrics: Rc<dyn MetricsWrite> = Rc::new(self.metrics);
-            let heartbeat: Rc<dyn ProcessHeartbeat> = Rc::new(Beats(self.heartbeat));
-            runtime.block_on(async {
-                let channels = IngestFrontChannels {
-                    worker: compio::net::UnixStream::from_std(worker)?,
-                    acl: compio::net::UnixStream::from_std(acl)?,
-                    key_holder: compio::net::UnixStream::from_std(key_holder)?,
-                };
-                let listener = compio::net::TcpListener::from_std(listener)?;
-                crate::ingest_front(
-                    self.config.into_ingest_front(),
-                    keys,
-                    listener,
-                    channels,
-                    self.incarnation,
-                    frame,
-                    stopped,
-                    Rc::new(OsRandom),
-                    Rc::new(SystemClock),
-                    metrics,
-                    heartbeat,
-                    every,
-                )
-                .await?;
-                Ok(())
-            })
+            self.run_ingest_front(keys, acl, key_holder, &runtime, stopped, every)
         } else {
-            let workers = (0..self.config.query.worker.lanes.get())
-                .map(|lane| {
-                    let worker = self.fds.take_stream(&fds::lane(fds::WORKER, lane))?;
-                    Ok((worker, self.take_cancels(lane)?))
-                })
-                .collect::<Result<Vec<_>, ChildError>>()?;
-            let metrics: Rc<dyn MetricsWrite> = Rc::new(self.metrics);
-            let heartbeat: Rc<dyn ProcessHeartbeat> = Rc::new(Beats(self.heartbeat));
-            runtime.block_on(async {
-                let channels = QueryFrontChannels {
-                    workers: workers
-                        .into_iter()
-                        .map(|(worker, cancels)| {
-                            Ok((compio::net::UnixStream::from_std(worker)?, cancels))
-                        })
-                        .collect::<io::Result<_>>()?,
-                    acl: compio::net::UnixStream::from_std(acl)?,
-                    key_holder: compio::net::UnixStream::from_std(key_holder)?,
-                };
-                let listener = compio::net::TcpListener::from_std(listener)?;
-                crate::query_front(
-                    self.config.into_query_front(),
-                    keys,
-                    listener,
-                    channels,
-                    self.incarnation,
-                    ServerConfig::CHANNEL_FRAME,
-                    stopped,
-                    Rc::new(OsRandom),
-                    Rc::new(SystemClock),
-                    metrics,
-                    heartbeat,
-                    every,
-                )
-                .await?;
-                Ok(())
-            })
+            self.run_query_front(keys, acl, key_holder, &runtime, stopped, every)
         }
+    }
+
+    fn run_ingest_front(
+        mut self,
+        keys: Vec<[u8; KEY_LEN]>,
+        acl: UnixStream,
+        key_holder: UnixStream,
+        runtime: &compio::runtime::Runtime,
+        stopped: impl std::future::Future<Output = ()>,
+        every: std::time::Duration,
+    ) -> Result<(), ChildError> {
+        let listener = self.fds.take_listener(fds::LISTENER)?;
+        let worker = self.fds.take_stream(fds::WORKER)?;
+        let frame = self.config.ingest_frame();
+        let metrics: Rc<dyn MetricsWrite> = Rc::new(self.metrics);
+        let heartbeat: Rc<dyn ProcessHeartbeat> = Rc::new(Beats(self.heartbeat));
+        runtime.block_on(async {
+            let channels = IngestFrontChannels {
+                worker: compio::net::UnixStream::from_std(worker)?,
+                acl: compio::net::UnixStream::from_std(acl)?,
+                key_holder: compio::net::UnixStream::from_std(key_holder)?,
+            };
+            let listener = compio::net::TcpListener::from_std(listener)?;
+            crate::ingest_front(
+                self.config.into_ingest_front(),
+                keys,
+                listener,
+                channels,
+                self.incarnation,
+                frame,
+                stopped,
+                Rc::new(OsRandom),
+                Rc::new(SystemClock),
+                metrics,
+                heartbeat,
+                every,
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    fn run_query_front(
+        mut self,
+        keys: Vec<[u8; KEY_LEN]>,
+        acl: UnixStream,
+        key_holder: UnixStream,
+        runtime: &compio::runtime::Runtime,
+        stopped: impl std::future::Future<Output = ()>,
+        every: std::time::Duration,
+    ) -> Result<(), ChildError> {
+        let tcp = if self.fds.has(fds::LISTENER) {
+            Some(self.fds.take_listener(fds::LISTENER)?)
+        } else {
+            None
+        };
+        let web = if self.fds.has(fds::WEB) {
+            Some(self.fds.take_stream(fds::WEB)?)
+        } else {
+            None
+        };
+        let max_web_connections = self.config.web.max_connections.get();
+        let workers = (0..self.config.query.worker.lanes.get())
+            .map(|lane| {
+                let worker = self.fds.take_stream(&fds::lane(fds::WORKER, lane))?;
+                Ok((worker, self.take_cancels(lane)?))
+            })
+            .collect::<Result<Vec<_>, ChildError>>()?;
+        let metrics: Rc<dyn MetricsWrite> = Rc::new(self.metrics);
+        let heartbeat: Rc<dyn ProcessHeartbeat> = Rc::new(Beats(self.heartbeat));
+        runtime.block_on(async {
+            let channels = QueryFrontChannels {
+                workers: workers
+                    .into_iter()
+                    .map(|(worker, cancels)| {
+                        Ok((compio::net::UnixStream::from_std(worker)?, cancels))
+                    })
+                    .collect::<io::Result<_>>()?,
+                acl: compio::net::UnixStream::from_std(acl)?,
+                key_holder: compio::net::UnixStream::from_std(key_holder)?,
+            };
+            let listeners = QueryFrontListeners {
+                tcp: tcp.map(compio::net::TcpListener::from_std).transpose()?,
+                web: web
+                    .map(|stream| {
+                        Ok::<_, io::Error>((
+                            compio::net::UnixStream::from_std(stream)?,
+                            max_web_connections,
+                        ))
+                    })
+                    .transpose()?,
+            };
+            crate::query_front_with_web(
+                self.config.into_query_front(),
+                keys,
+                listeners,
+                channels,
+                self.incarnation,
+                ServerConfig::CHANNEL_FRAME,
+                stopped,
+                Rc::new(OsRandom),
+                Rc::new(SystemClock),
+                metrics,
+                heartbeat,
+                every,
+            )
+            .await?;
+            Ok(())
+        })
     }
 
     /// Reads the control channel on a thread of its own, calling `stop` once

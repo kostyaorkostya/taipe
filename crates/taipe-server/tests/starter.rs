@@ -1752,7 +1752,7 @@ fn no_process_dumps_core_or_can_raise_its_core_limit() {
     check("starter", server.starter.id());
     for process in Process::VARIANTS
         .iter()
-        .filter(|&&p| !matches!(p, Process::Backup | Process::Metrics))
+        .filter(|&&p| !matches!(p, Process::Backup | Process::Metrics | Process::Web))
     {
         let name = process.name();
         check(name, server.pid_of(name).cast_unsigned());

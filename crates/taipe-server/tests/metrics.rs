@@ -324,7 +324,7 @@ fn the_metrics_server_is_handed_the_socket_and_every_other_page_read_only() {
         expected.insert(format!("topic-metrics-{owner}"));
     }
     for process in Process::VARIANTS {
-        if !matches!(process, Process::Metrics | Process::Backup) {
+        if !matches!(process, Process::Metrics | Process::Backup | Process::Web) {
             expected.insert(format!("metrics-{}", process.name()));
         }
     }

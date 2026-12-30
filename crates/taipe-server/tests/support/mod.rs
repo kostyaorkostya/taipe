@@ -213,12 +213,13 @@ impl Server {
     }
 
     /// Starts the server as [`Self::start_notifying`] does, with a backup
-    /// server on `backup.sock` too.
+    /// server on `backup.sock` and a web server on `web.sock` too.
     pub fn start_notifying_with_backup(data: &Path, extra: &str, socket: &Path) -> Self {
         let listen = format!(
-            "metrics = \"{}\"\nbackup = \"{}\"\n",
+            "metrics = \"{}\"\nbackup = \"{}\"\nweb = \"{}\"\n",
             data.join("metrics.sock").display(),
-            data.join("backup.sock").display()
+            data.join("backup.sock").display(),
+            data.join("web.sock").display()
         );
         let notify = [("NOTIFY_SOCKET", socket.as_os_str())];
         Self::launch_listening(data, "", &listen, extra, None, false, &notify)

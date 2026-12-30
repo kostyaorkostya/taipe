@@ -36,6 +36,10 @@ use crate::front::{
 };
 pub use crate::front::{Accepting, HandshakeTimeout, Listener, Source};
 use crate::key_holder::KeyHolder;
+pub use crate::query::mux::{
+    MuxDriver, MuxDriverError, MuxListener, MuxReadHalf, MuxShutdown, MuxStream, MuxWriteHalf,
+    QueryListener, QueryReadHalf, QueryStream, QueryWriteHalf,
+};
 
 /// What a request is assumed to cost before its identity's requests were
 /// measured.

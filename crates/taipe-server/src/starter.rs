@@ -65,9 +65,10 @@ const QUERY: &str = "query";
 const ADMIN: &str = "admin";
 const BACKUP: &str = "backup";
 const METRICS: &str = "metrics";
+const WEB: &str = "web";
 /// Names of the sockets socket activation hands the starter, in the order
 /// systemfd passes them when it names none.
-pub const ACTIVATED: &[&str] = &[INGEST, QUERY, ADMIN, BACKUP, METRICS];
+pub const ACTIVATED: &[&str] = &[INGEST, QUERY, ADMIN, BACKUP, METRICS, WEB];
 
 /// Time the processes get to stop beyond the fronts' drain timeout, before
 /// the starter kills those left.
@@ -148,6 +149,16 @@ pub enum StartError {
     SyncData { path: PathBuf, error: io::Error },
     #[error("nothing to listen on for {0}: neither socket activation nor `listen.{0}` gives it")]
     NoListener(&'static str),
+    #[error(
+        "nothing to listen on for query or web: neither socket activation nor `listen.query` or \
+         `listen.web` gives either"
+    )]
+    NoQueryOrWebListener,
+    #[error(
+        "cannot start the web server: this release build embeds no web UI assets; build them with \
+         `scripts/build-web-ui.sh` and set `TAIPE_WEB_ASSETS_DIR`"
+    )]
+    UnbundledWebAssets,
     #[error("cannot listen for {name}: {error}")]
     Listen {
         name: &'static str,
@@ -245,6 +256,8 @@ struct Shared {
     backup: Option<(UnixListener, Option<PathBuf>)>,
     /// The metrics socket, and its path if the starter bound it.
     metrics: Option<(UnixListener, Option<PathBuf>)>,
+    /// The web socket, and its path if the starter bound it.
+    web: Option<(UnixListener, Option<PathBuf>)>,
     /// The SHA-256 of the server's executable, for the metrics server.
     sha256: [u8; 32],
     incarnation: IncarnationId,
@@ -274,7 +287,8 @@ impl Asked {
             | Process::QueryFront
             | Process::Admin
             | Process::Verifier
-            | Process::Metrics => Self::AtOnce,
+            | Process::Metrics
+            | Process::Web => Self::AtOnce,
             Process::Backup => Self::AfterIngestFront,
             Process::Indexer => Self::Last,
             Process::IngestWorker
@@ -315,7 +329,8 @@ impl Kind {
             Process::QueryFront
             | Process::QueryWorker
             | Process::QueryAcl
-            | Process::QueryKeyHolder => Self::Query,
+            | Process::QueryKeyHolder
+            | Process::Web => Self::Query,
             Process::Indexer => Self::Indexer,
             Process::Verifier => Self::Verifier,
             Process::Admin => Self::Admin,
@@ -413,19 +428,24 @@ impl Starter {
         }
         config.validate()?;
         config.validate_socket_paths()?;
+        let web_runs = !restore && (activated.has(WEB) || config.listen.web.is_some());
+        Self::check_web_assets(web_runs, taipe_web_assets::is_embedded())?;
         let rules = Self::seal_rules(&config, path)?;
         let sha256 = Self::report_build(executable, &config.starter.build_label)?;
-        let (cgroups, startup, limits, data_cap) = Self::set_up_limits(&config)?;
+        let (cgroups, startup, limits, data_cap) = Self::set_up_limits(&config, web_runs)?;
         let pressure = Self::watch_pressure(cgroups.as_ref());
         let credentials = env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
         let (key, publics) = Self::open_keys(path, &config, credentials.as_deref())?;
-        let (ingest, query) = if restore {
-            (None, None)
+        let (ingest, query, web) = if restore {
+            (None, None, None)
         } else {
-            (
-                Some(listener(&mut activated, INGEST, config.listen.ingest)?),
-                Some(listener(&mut activated, QUERY, config.listen.query)?),
-            )
+            let ingest = Some(listener(&mut activated, INGEST, config.listen.ingest)?);
+            let query = optional_listener(&mut activated, QUERY, config.listen.query)?;
+            let web = unix_listener(&mut activated, WEB, config.listen.web.as_deref())?;
+            if query.is_none() && web.is_none() {
+                return Err(StartError::NoQueryOrWebListener);
+            }
+            (ingest, query, web)
         };
         let admin = unix_listener(&mut activated, ADMIN, config.listen.admin.as_deref())?;
         let backup = unix_listener(&mut activated, BACKUP, config.listen.backup.as_deref())?;
@@ -467,6 +487,7 @@ impl Starter {
             admin,
             backup,
             metrics,
+            web,
             sha256,
             incarnation,
             temp,
@@ -485,6 +506,13 @@ impl Starter {
             random,
             clock,
         )?)
+    }
+
+    fn check_web_assets(web_runs: bool, embedded: bool) -> Result<(), StartError> {
+        if web_runs && !embedded {
+            return Err(StartError::UnbundledWebAssets);
+        }
+        Ok(())
     }
 
     /// Reads the control database once at startup (outside restore mode, when
@@ -799,19 +827,21 @@ impl Starter {
 
     fn set_up_limits(
         config: &ServerConfig,
+        web_runs: bool,
     ) -> Result<(Option<Cgroups>, StartupCgroup, Limits, Option<u64>), StartError> {
         let (cgroups, startup) = Cgroups::set_up(config.starter.cgroups)?;
-        Self::finish_limits(config, cgroups, startup, Self::host_memory())
+        Self::finish_limits(config, web_runs, cgroups, startup, Self::host_memory())
     }
 
     fn finish_limits(
         config: &ServerConfig,
+        web_runs: bool,
         cgroups: Option<Cgroups>,
         startup: StartupCgroup,
         host: u64,
     ) -> Result<(Option<Cgroups>, StartupCgroup, Limits, Option<u64>), StartError> {
-        let limits = Limits::new(config, startup.memory_max(), host)?;
-        let floors = config.memory_floors();
+        let limits = Limits::new_for(config, web_runs, startup.memory_max(), host)?;
+        let floors = config.memory_floors_for(web_runs);
         if floors > host {
             warn!(
                 floors,
@@ -889,7 +919,8 @@ impl Starter {
                 .and_then(|member| Member::resident(member.child.id()))
         };
         let config = &self.shared.config;
-        let floor = |process: Process| process.memory_floor(config);
+        let web_runs = self.shared.web.is_some();
+        let floor = |process: Process| process.memory_floor_for(config, web_runs);
         let Some((process, resident)) = Process::to_relieve(holds, floor) else {
             warn!("the server stalls on memory, but no process holds more than its floor");
             return;
@@ -933,6 +964,7 @@ impl Starter {
             admin = self.shared.admin.is_some(),
             backup = self.shared.backup.is_some(),
             metrics = self.shared.metrics.is_some(),
+            web = self.shared.web.is_some(),
             "starting"
         );
         let ended = self.supervise();
@@ -940,6 +972,7 @@ impl Starter {
             (ADMIN, &self.shared.admin),
             (BACKUP, &self.shared.backup),
             (METRICS, &self.shared.metrics),
+            (WEB, &self.shared.web),
         ];
         for (name, socket) in sockets {
             if let Some((_, Some(path))) = socket
@@ -1174,7 +1207,8 @@ impl Starter {
             Fault::Kill | Fault::Stop => Ok(()),
             Fault::Slow => self.cgroup(|cgroups| cgroups.throttle(process, Some(chaos.slow.cpus))),
             Fault::Squeeze => {
-                let floor = process.memory_floor(&self.shared.config);
+                let floor =
+                    process.memory_floor_for(&self.shared.config, self.shared.web.is_some());
                 self.cgroup(|cgroups| cgroups.squeeze(process, Some(floor)))
             }
         };
@@ -1577,13 +1611,13 @@ impl Starter {
     }
 
     /// Starts the query group into `members`: the worker, the ACL server, the
-    /// key holder and the front.
+    /// key holder, the front, and the web server when a web socket is
+    /// configured or handed over.
     fn start_query(&self, members: &mut Vec<Member>) -> io::Result<()> {
-        let query = self
-            .shared
-            .query
-            .as_ref()
-            .expect("the query group runs only with its listener");
+        assert!(
+            self.shared.query.is_some() || self.shared.web.is_some(),
+            "the query group runs only with a query or web listener"
+        );
         let lanes = self.shared.config.query.worker.lanes.get();
         let mut front_ends = Vec::with_capacity(lanes);
         let mut worker_ends = Vec::with_capacity(lanes);
@@ -1614,7 +1648,20 @@ impl Starter {
         }
         let (front_acl, acl) = UnixStream::pair()?;
         let (front_key_holder, key_holder) = UnixStream::pair()?;
-        front_fds.push((fds::LISTENER, query.as_fd()));
+        let web_channel = self
+            .shared
+            .web
+            .as_ref()
+            .map(|(listener, _)| {
+                UnixStream::pair().map(|(front_web, web_front)| (listener, front_web, web_front))
+            })
+            .transpose()?;
+        if let Some(query) = &self.shared.query {
+            front_fds.push((fds::LISTENER, query.as_fd()));
+        }
+        if let Some((_, front_web, _)) = &web_channel {
+            front_fds.push((fds::WEB, front_web.as_fd()));
+        }
         front_fds.push((fds::ACL, front_acl.as_fd()));
         front_fds.push((fds::KEY_HOLDER, front_key_holder.as_fd()));
         members.push(self.spawn(Process::QueryWorker, &worker_fds)?);
@@ -1635,6 +1682,15 @@ impl Starter {
         ]);
         members.push(self.spawn(Process::QueryKeyHolder, &key_holder_fds)?);
         members.push(self.spawn(Process::QueryFront, &front_fds)?);
+        if let Some((listener, _, web_front)) = &web_channel {
+            members.push(self.spawn(
+                Process::Web,
+                &[
+                    (fds::LISTENER, listener.as_fd()),
+                    (fds::FRONT, web_front.as_fd()),
+                ],
+            )?);
+        }
         Ok(())
     }
 
@@ -2009,11 +2065,12 @@ impl Shared {
             Process::QueryFront
             | Process::QueryWorker
             | Process::QueryAcl
-            | Process::QueryKeyHolder => self.query.is_some(),
+            | Process::QueryKeyHolder => self.query.is_some() || self.web.is_some(),
             Process::Verifier => self.config.verifier.enabled,
             Process::Admin => self.admin.is_some(),
             Process::Backup => self.backup.is_some(),
             Process::Metrics => self.metrics.is_some(),
+            Process::Web => self.web.is_some(),
         }
     }
 
@@ -2168,6 +2225,22 @@ fn listener(
     }
     let address = configured.ok_or(StartError::NoListener(name))?;
     TcpListener::bind(address).map_err(|error| StartError::Listen { name, error })
+}
+
+fn optional_listener(
+    activated: &mut Inherited,
+    name: &'static str,
+    configured: Option<std::net::SocketAddr>,
+) -> Result<Option<TcpListener>, StartError> {
+    if activated.has(name) {
+        return Ok(Some(activated.take_listener(name)?));
+    }
+    let Some(address) = configured else {
+        return Ok(None);
+    };
+    TcpListener::bind(address)
+        .map(Some)
+        .map_err(|error| StartError::Listen { name, error })
 }
 
 /// The keys drawn for one start of a service's group, each in a memfd as
@@ -2477,6 +2550,7 @@ mod tests {
                 Kind::Admin,
                 Kind::Ingest,
                 Kind::Metrics,
+                Kind::Query,
             ]
         );
     }
@@ -2503,8 +2577,21 @@ mod tests {
                 (Process::Admin, Asked::AtOnce),
                 (Process::Backup, Asked::AfterIngestFront),
                 (Process::Metrics, Asked::AtOnce),
+                (Process::Web, Asked::AtOnce),
             ]
         );
+    }
+
+    #[test]
+    fn unbundled_release_web_assets_fail_fast_only_when_web_runs() {
+        assert!(Starter::check_web_assets(false, false).is_ok());
+        assert!(Starter::check_web_assets(false, true).is_ok());
+        assert!(Starter::check_web_assets(true, true).is_ok());
+        let err = Starter::check_web_assets(true, false).unwrap_err();
+        assert!(matches!(err, StartError::UnbundledWebAssets));
+        let msg = err.to_string();
+        assert!(msg.contains("scripts/build-web-ui.sh"), "{msg}");
+        assert!(msg.contains("TAIPE_WEB_ASSETS_DIR"), "{msg}");
     }
 
     #[test]
@@ -2773,6 +2860,7 @@ mod tests {
             admin: None,
             backup: None,
             metrics: None,
+            web: None,
             sha256: [0; 32],
             incarnation,
             temp,
@@ -3197,7 +3285,7 @@ mod tests {
             Cgroups::set_up_with(config.starter.cgroups, Ok(root.path().to_owned())).unwrap();
         assert!(cgroups.is_none());
         let (cgroups, startup, limits, data_cap) =
-            Starter::finish_limits(&config, cgroups, startup, 16 * GIB).unwrap();
+            Starter::finish_limits(&config, false, cgroups, startup, 16 * GIB).unwrap();
         assert!(cgroups.is_none());
         assert_eq!(startup.memory_max(), Some(4 * GIB));
         assert!(data_cap.is_some());
@@ -3207,7 +3295,7 @@ mod tests {
         let (cgroups, startup) =
             Cgroups::set_up_with(CgroupMode::Auto, Ok(root.path().to_owned())).unwrap();
         assert!(cgroups.is_none());
-        let error = Starter::finish_limits(&config, cgroups, startup, 16 * GIB).unwrap_err();
+        let error = Starter::finish_limits(&config, false, cgroups, startup, 16 * GIB).unwrap_err();
         assert!(
             matches!(
                 error,
@@ -3220,7 +3308,7 @@ mod tests {
         let (cgroups, startup) =
             Cgroups::set_up_with(CgroupMode::Off, Err(CgroupError::Unknown)).unwrap();
         let (_, _, limits, _) =
-            Starter::finish_limits(&config, cgroups, startup, 16 * GIB).unwrap();
+            Starter::finish_limits(&config, false, cgroups, startup, 16 * GIB).unwrap();
         assert_eq!(limits.of(Process::Indexer).memory, 16 * GIB * 2 / 5);
 
         let auto_config = ServerConfig::for_test("[starter]\ncgroups = \"auto\"\n");
@@ -3235,7 +3323,7 @@ mod tests {
         assert!(cgroups.is_some());
         assert_eq!(startup.memory_max(), Some(5 * GIB));
         let (cgroups, startup, limits, data_cap) =
-            Starter::finish_limits(&auto_config, cgroups, startup, 16 * GIB).unwrap();
+            Starter::finish_limits(&auto_config, false, cgroups, startup, 16 * GIB).unwrap();
         assert!(cgroups.is_some());
         assert_eq!(startup.memory_max(), Some(5 * GIB));
         assert!(data_cap.is_none());
@@ -3360,7 +3448,7 @@ mod tests {
             "[starter]\ncgroups = \"off\"\n[query.front]\nmax_connections = 1125899906842624\n",
         );
         let (_, startup, limits, data_cap) =
-            Starter::finish_limits(&huge, None, StartupCgroup::default(), 16 * GIB).unwrap();
+            Starter::finish_limits(&huge, false, None, StartupCgroup::default(), 16 * GIB).unwrap();
         assert_eq!(limits.of(Process::QueryFront).memory, u64::MAX);
         let expected_cap = data_cap.unwrap();
         assert!(expected_cap < u64::MAX);

@@ -268,6 +268,7 @@ impl From<Process> for table::Process {
             Process::Admin => Self::Admin,
             Process::Backup => Self::Backup,
             Process::Metrics => Self::Metrics,
+            Process::Web => Self::Web,
         }
     }
 }

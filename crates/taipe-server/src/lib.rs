@@ -25,6 +25,7 @@ mod temp;
 #[cfg(test)]
 mod testing;
 mod watchdog;
+mod web;
 
 use std::future::Future;
 use std::io;
@@ -64,7 +65,7 @@ pub use backup::backup;
 pub use chaos::{ChaosConfig, ChaosError, ChaosMode};
 pub use config::{
     CgroupMode, ConfigError, IngestSection, IngestWorkerSection, Listen, QuerySection,
-    QueryWorkerSection, RulesFileError, ServerConfig, StarterSection,
+    QueryWorkerSection, RulesFileError, ServerConfig, StarterSection, WebSection,
 };
 pub use print::PrintArgs;
 pub use role::{Process, Role};
@@ -72,6 +73,7 @@ pub use scrapes::{Served, ServedTopics, serve_metrics};
 pub use status::StatusArgs;
 pub use taipe_log::{LogConfig, LogError, LogFormat, LogLevel};
 pub use watchdog::Page as HeartbeatPage;
+pub use web::{WebConfig, WebError, serve_web};
 
 /// How a process that writes databases checkpoints them.
 #[derive(Debug, Deserialize)]
@@ -478,6 +480,10 @@ pub enum FrontError {
     QueryConfig(#[from] query::front::ConfigError),
     #[error(transparent)]
     Channel(#[from] taipe_ipc::Error),
+    #[error(transparent)]
+    Mux(#[from] query::front::MuxDriverError),
+    #[error("web-bridge channel failed: {0}")]
+    MuxFailed(String),
     #[error("a channel's driver stopped before the channel closed")]
     Driver,
 }
@@ -602,6 +608,106 @@ pub async fn query_front(
     }
     acl_driver.await.map_err(|_| FrontError::Driver)??;
     key_holder_driver.await.map_err(|_| FrontError::Driver)??;
+    Ok(())
+}
+
+/// Listeners handed to the query front process: TCP `query`, `web-bridge`
+/// mux socketpair, or both.
+pub struct QueryFrontListeners {
+    pub tcp: Option<compio::net::TcpListener>,
+    pub web: Option<(compio::net::UnixStream, usize)>,
+}
+
+/// Runs the query front with TCP `query`, `web-bridge` mux, or both under one
+/// unified listener, completing all channel hellos (including `web-bridge`)
+/// before announcing serving, and running the post-drain mux half-close
+/// shutdown after connection draining completes.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each is a part its process hands the front"
+)]
+pub async fn query_front_with_web(
+    config: FrontConfig<query::front::Config>,
+    keys: Vec<[u8; KEY_LEN]>,
+    listeners: QueryFrontListeners,
+    channels: QueryFrontChannels,
+    incarnation: IncarnationId,
+    max_frame: usize,
+    stop: impl Future<Output = ()>,
+    random: Rc<dyn Random>,
+    clock: Rc<dyn Clock>,
+    metrics: Rc<dyn MetricsWrite>,
+    heartbeat: Rc<dyn ProcessHeartbeat>,
+    every: Duration,
+) -> Result<(), FrontError> {
+    let mut workers = Vec::new();
+    let mut drivers = Vec::new();
+    for (stream, cancels) in channels.workers {
+        let (worker, driver) =
+            Client::<Queries>::connect_cancellable(stream, cancels, incarnation, max_frame).await?;
+        workers.push(worker);
+        drivers.push(compio::runtime::spawn(driver));
+    }
+    let (acl, acl_driver) = Client::<Acl>::connect(channels.acl, incarnation, max_frame).await?;
+    let acl_driver = compio::runtime::spawn(acl_driver);
+    let (key_holder, key_holder_driver) =
+        Client::<KeyHolder>::connect(channels.key_holder, incarnation, max_frame).await?;
+    let key_holder_driver = compio::runtime::spawn(key_holder_driver);
+    let (mux_listener, mux_shutdown) = match listeners.web {
+        Some((web_stream, max_streams)) => {
+            let mux_config = taipe_web::MuxConfig::for_max_streams(max_streams)
+                .map_err(query::front::MuxDriverError::Config)?;
+            let (listener, shutdown) = query::front::MuxDriver::connect(
+                web_stream,
+                incarnation,
+                mux_config,
+                config.front.accepting.write_timeout,
+            )
+            .await?;
+            (Some(listener), Some(shutdown))
+        }
+        None => (None, None),
+    };
+    let mux_only = listeners.tcp.is_none();
+    let listener = match (listeners.tcp, mux_listener) {
+        (Some(tcp), Some(mux)) => query::front::QueryListener::both(tcp, mux),
+        (Some(tcp), None) => query::front::QueryListener::tcp(tcp),
+        (None, Some(mux)) => query::front::QueryListener::mux(mux),
+        (None, None) => {
+            return Err(FrontError::Mux(query::front::MuxDriverError::Closed));
+        }
+    };
+    let beat = compio::runtime::spawn(heartbeat::beat_on(heartbeat, every, Rc::clone(&clock)));
+    let front = Rc::new(query::front::Front::new(
+        config.front,
+        config.connection_ttl,
+        keys,
+        key_holder,
+        acl,
+        workers,
+        random,
+        clock,
+        metrics,
+    )?);
+    front.run(listener, stop).await;
+    let mux_result = match mux_shutdown {
+        Some(shutdown) => {
+            shutdown
+                .shutdown(query::front::MuxDriver::POST_DRAIN_SHUTDOWN_TIMEOUT)
+                .await
+        }
+        None => Ok(()),
+    };
+    drop(beat);
+    drop(front);
+    for driver in drivers {
+        driver.await.map_err(|_| FrontError::Driver)??;
+    }
+    acl_driver.await.map_err(|_| FrontError::Driver)??;
+    key_holder_driver.await.map_err(|_| FrontError::Driver)??;
+    if mux_only && let Err(error) = mux_result {
+        return Err(FrontError::MuxFailed(error));
+    }
     Ok(())
 }
 

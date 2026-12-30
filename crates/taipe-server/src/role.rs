@@ -52,6 +52,7 @@ pub enum Process {
     Admin,
     Backup,
     Metrics,
+    Web,
 }
 
 impl Process {
@@ -70,6 +71,7 @@ impl Process {
         let rank = match self {
             Self::Verifier => 900,
             Self::Metrics => 850,
+            Self::Web => 825,
             Self::Indexer => 800,
             Self::QueryWorker => 600,
             Self::QueryFront => 400,
@@ -121,6 +123,7 @@ impl Process {
                 | Self::IngestKeyHolder
                 | Self::QueryKeyHolder
                 | Self::Metrics
+                | Self::Web
         )
     }
 
@@ -156,11 +159,12 @@ impl Process {
                 .tree(trees.control, Tree::Read)
                 .allow(Syscalls::Accept),
             Self::Metrics => Sandbox::new().allow(Syscalls::Accept),
+            Self::Web => Sandbox::new().allow(Syscalls::Accept).allow(Syscalls::Poll),
         };
         if self.opens_files() {
             sandbox = sandbox.tree(temp, Tree::Write).allow(Syscalls::Files);
         }
-        if self != Self::Metrics {
+        if !matches!(self, Self::Metrics | Self::Web) {
             sandbox = sandbox.allow(Syscalls::Ancillary);
         }
         match sink.socket() {
@@ -178,6 +182,7 @@ mod tests {
         [
             Process::Verifier,
             Process::Metrics,
+            Process::Web,
             Process::Indexer,
             Process::QueryWorker,
             Process::QueryFront,
@@ -193,19 +198,22 @@ mod tests {
 
     #[test]
     fn processes_rank_above_the_starter_in_its_part_of_the_range() {
-        assert_eq!(ranks(0), [900, 850, 800, 600, 400, 300, 200, 150, 100]);
-        assert_eq!(ranks(500), [950, 925, 900, 800, 700, 650, 600, 575, 550]);
+        assert_eq!(ranks(0), [900, 850, 825, 800, 600, 400, 300, 200, 150, 100]);
+        assert_eq!(
+            ranks(500),
+            [950, 925, 912, 900, 800, 700, 650, 600, 575, 550]
+        );
         assert_eq!(
             ranks(-500),
-            [850, 775, 700, 400, 100, -50, -200, -275, -350]
+            [850, 775, 737, 700, 400, 100, -50, -200, -275, -350]
         );
         assert_eq!(
             ranks(-1000),
-            [800, 700, 600, 200, -200, -400, -600, -700, -800]
+            [800, 700, 650, 600, 200, -200, -400, -600, -700, -800]
         );
-        assert_eq!(ranks(999), [1000; 9]);
-        assert_eq!(ranks(998), [999; 9]);
-        assert_eq!(ranks(1000), [1000; 9]);
+        assert_eq!(ranks(999), [1000; 10]);
+        assert_eq!(ranks(998), [999; 10]);
+        assert_eq!(ranks(1000), [1000; 10]);
         assert_eq!(Process::QueryAcl.oom_score_adj(0), 200);
         assert_eq!(Process::IngestAcl.oom_score_adj(0), 200);
         assert_eq!(Process::IngestKeyHolder.oom_score_adj(0), 200);
@@ -253,15 +261,31 @@ mod tests {
     }
 
     #[test]
-    fn the_metrics_server_accepts_connections_alone_and_passes_no_descriptor() {
+    fn the_metrics_and_web_servers_pass_no_descriptors_and_keep_no_paths() {
         assert_eq!(
             sandbox(Process::Metrics),
             Sandbox::new().allow(Syscalls::Accept)
         );
+        assert_eq!(
+            sandbox(Process::Web),
+            Sandbox::new().allow(Syscalls::Accept).allow(Syscalls::Poll)
+        );
         for &process in Process::VARIANTS {
             let passes = format!("{:?}", sandbox(process)).contains("Ancillary");
-            assert_eq!(passes, process != Process::Metrics, "{process:?}");
+            assert_eq!(
+                passes,
+                !matches!(process, Process::Metrics | Process::Web),
+                "{process:?}"
+            );
         }
+        let journal = Process::Web.sandbox(Path::new(DATA), Path::new(TEMP), Sink::Journal);
+        assert_eq!(
+            journal,
+            Sandbox::new()
+                .allow(Syscalls::Accept)
+                .allow(Syscalls::Poll)
+                .socket(Sink::Journal.socket().unwrap())
+        );
     }
 
     #[test]
@@ -339,13 +363,21 @@ mod tests {
             Some((Process::Metrics, 150))
         );
         let indexer_within = |process| match process {
-            Process::Verifier | Process::Metrics | Process::Indexer => Some(100),
+            Process::Verifier | Process::Metrics | Process::Web | Process::Indexer => Some(100),
             Process::QueryWorker => None,
             _ => Some(150),
         };
         assert_eq!(
             Process::to_relieve(indexer_within, floor),
             Some((Process::QueryFront, 150))
+        );
+        let web_over = |process| match process {
+            Process::Verifier | Process::Metrics => Some(100),
+            _ => Some(150),
+        };
+        assert_eq!(
+            Process::to_relieve(web_over, floor),
+            Some((Process::Web, 150))
         );
         let only_ingest_group_past =
             |process| matches!(process, Process::IngestWorker | Process::Backup).then_some(500);
@@ -359,6 +391,7 @@ mod tests {
             [
                 Process::Verifier,
                 Process::Metrics,
+                Process::Web,
                 Process::Indexer,
                 Process::QueryWorker,
                 Process::QueryFront,

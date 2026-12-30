@@ -155,10 +155,10 @@ table! {
     pub STORAGE_FILESYSTEM_AVAILABLE_BYTES: gauge "taipe_storage_filesystem_available_bytes" ["starter"]
         "Bytes available to unprivileged processes on the filesystem holding `data` (`f_bavail * f_frsize`, or `f_bsize` if `f_frsize` is 0), as of the starter's last sample; 0 if unavailable.";
     pub QUERY_REQUESTS: counter<QueryMethod> "taipe_query_requests_total" ["query-front"]
-        "Searches, shows and lists the query front read from query CLIs, by method.";
+        "Searches, shows and lists the query front read from query clients, by method.";
     pub QUERY_REQUESTS_FAILED: counter<(QueryMethod, QueryFailure)>
         "taipe_query_requests_failed_total" ["query-front"]
-        "Searches, shows and lists the query front read that got no answer of the query worker running them, by method and reason: `busy`, refused because the request's identity's or topic's queue was full or too little of its budget, `query.front.search_budget` for a search and `query.front.show_budget` for a show or a list, was left at its turn; `deadline`, run past that budget; `denied`, denied by the ACL server and answered by the query worker under the denial voucher, an `INVALID` answer included; `unavailable`, answered unavailable; or `unanswered`, left unanswered, those whose connection ended before their answer included. An answer of the query worker running the request counts as no failure, one refusing it as invalid, not indexed, stale or ambiguous included. A request counts by its own answer even if the query CLI never receives it.";
+        "Searches, shows and lists the query front read that got no answer of the query worker running them, by method and reason: `busy`, refused because the request's identity's or topic's queue was full or too little of its budget, `query.front.search_budget` for a search and `query.front.show_budget` for a show or a list, was left at its turn; `deadline`, run past that budget; `denied`, denied by the ACL server and answered by the query worker under the denial voucher, an `INVALID` answer included; `unavailable`, answered unavailable; or `unanswered`, left unanswered, those whose connection ended before their answer included. An answer of the query worker running the request counts as no failure, one refusing it as invalid, not indexed, stale or ambiguous included. A request counts by its own answer even if the query client never receives it.";
     pub QUERY_WAIT_DURATION: histogram(Buckets::micros(4, 24)) "taipe_query_wait_duration_seconds"
         ["query-front"]
         "From the query front queueing a request for the query worker to handing it to the worker, for each request handed over, denials included.";
@@ -171,6 +171,63 @@ table! {
         "Docs whose text the query worker's searches read back and matched against their terms and excluded terms, those of searches that failed included.";
     pub QUERY_HITS: counter "taipe_query_hits_total" ["query-worker"]
         "Hits on the pages the query worker's searches returned.";
+    pub WEB_HTTP_REQUESTS: counter<WebStatusClass> "taipe_web_http_requests_total" ["web"]
+        "HTTP responses the web server sent, by status class (`1xx` for `101 Switching Protocols` WebSocket upgrades).";
+    pub WEB_WS_CONNECTIONS: gauge "taipe_web_ws_connections" ["web"]
+        "Active WebSocket connections the web server bridges to the query front.";
+    pub WEB_WS_BYTES: counter<WebDirection> "taipe_web_ws_bytes_total" ["web"]
+        "WebSocket binary payload bytes bridged by the web server, by direction (`in` from browsers, `out` to browsers).";
+    pub WEB_ORIGIN_REJECTIONS: counter "taipe_web_origin_rejections_total" ["web"]
+        "WebSocket upgrade requests the web server rejected with `403 Forbidden` during `Origin` validation.";
+}
+
+/// HTTP response status class recorded by the web server.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WebStatusClass {
+    Informational,
+    Success,
+    Redirection,
+    ClientError,
+    ServerError,
+}
+
+impl WebStatusClass {
+    /// Classifies an HTTP status code into its status class.
+    pub const fn from_status(status: u16) -> Option<Self> {
+        match status {
+            100..=199 => Some(Self::Informational),
+            200..=299 => Some(Self::Success),
+            300..=399 => Some(Self::Redirection),
+            400..=499 => Some(Self::ClientError),
+            500..=599 => Some(Self::ServerError),
+            _ => None,
+        }
+    }
+}
+
+impl Label for WebStatusClass {
+    const NAME: &'static str = "class";
+    const VALUES: &'static [&'static str] = &["1xx", "2xx", "3xx", "4xx", "5xx"];
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// Direction of WebSocket binary payload bytes bridged by the web server.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WebDirection {
+    In,
+    Out,
+}
+
+impl Label for WebDirection {
+    const NAME: &'static str = "direction";
+    const VALUES: &'static [&'static str] = &["in", "out"];
+
+    fn index(self) -> usize {
+        self as usize
+    }
 }
 
 /// A storage tree whose allocated bytes the starter samples.
@@ -277,6 +334,7 @@ pub enum Process {
     Admin,
     Backup,
     Metrics,
+    Web,
 }
 
 impl Label for Process {
@@ -295,6 +353,7 @@ impl Label for Process {
         "admin",
         "backup",
         "metrics",
+        "web",
     ];
 
     fn index(self) -> usize {
@@ -365,6 +424,7 @@ impl Label for Cgroup {
         "admin",
         "backup",
         "metrics",
+        "web",
     ];
 
     fn index(self) -> usize {
@@ -812,13 +872,15 @@ mod tests {
 
     use super::{
         Buckets, Cgroup, CounterUnit, Kind, Label, Metric, PressureKind, Process, StorageTree,
-        TABLE, Table, Unit,
+        TABLE, Table, Unit, WEB_HTTP_REQUESTS, WEB_ORIGIN_REJECTIONS, WEB_WS_BYTES,
+        WEB_WS_CONNECTIONS, WebDirection, WebStatusClass,
     };
+    use crate::MetricsWrite;
     use crate::conformance::{
         self, APPENDS, BEHIND, COMMIT_DURATION, FAILED, Method, RUN_DURATION, Reason,
     };
 
-    const SUBSYSTEMS: [&str; 5] = ["ingest", "index", "query", "storage", "starter"];
+    const SUBSYSTEMS: [&str; 6] = ["ingest", "index", "query", "storage", "starter", "web"];
 
     fn is_word(text: &str, extra: &str) -> bool {
         !text.is_empty()
@@ -920,7 +982,7 @@ mod tests {
                     || line.starts_with("taipe_storage_filesystem_")
             })
             .collect();
-        assert_eq!(samples.len(), 13 * (6 + 4 + 4 + 4) + 14 * (7 + 2 + 2) + 6);
+        assert_eq!(samples.len(), 14 * (6 + 4 + 4 + 4) + 15 * (7 + 2 + 2) + 6);
         assert!(
             out.lines()
                 .filter(|line| {
@@ -952,9 +1014,11 @@ mod tests {
             "taipe_starter_memory_pressure_kills_total{process=\"query-key-holder\"} 0",
             "taipe_starter_chaos_injections_total{process=\"ingest-acl\",fault=\"squeeze\"} 0",
             "taipe_starter_process_starts_total{process=\"metrics\"} 0",
+            "taipe_starter_process_starts_total{process=\"web\"} 0",
             "taipe_starter_cgroup_memory_current_bytes{process=\"starter\",cgroup=\"server\"} 0",
             "taipe_starter_cgroup_memory_peak_bytes{process=\"starter\",cgroup=\"indexer\"} 0",
             "taipe_starter_cgroup_memory_max_bytes{process=\"starter\",cgroup=\"metrics\"} 0",
+            "taipe_starter_cgroup_memory_max_bytes{process=\"starter\",cgroup=\"web\"} 0",
             "taipe_starter_cgroup_oom_kills_total{process=\"starter\",cgroup=\"server\"} 0",
             "taipe_starter_cgroup_cpu_usage_seconds_total{process=\"starter\",cgroup=\"server\"} 0.000000",
             "taipe_starter_cgroup_cpu_throttled_periods_total{process=\"starter\",cgroup=\"query-worker\"} 0",
@@ -1017,9 +1081,63 @@ mod tests {
             Process::Admin,
             Process::Backup,
             Process::Metrics,
+            Process::Web,
         ] {
             assert_eq!(Cgroup::Process(process).value(), process.value());
         }
+    }
+
+    #[test]
+    fn web_metrics_render_when_web_page_is_present_and_are_omitted_otherwise() {
+        for (status, expected) in [
+            (99, None),
+            (101, Some(WebStatusClass::Informational)),
+            (200, Some(WebStatusClass::Success)),
+            (304, Some(WebStatusClass::Redirection)),
+            (403, Some(WebStatusClass::ClientError)),
+            (503, Some(WebStatusClass::ServerError)),
+            (600, None),
+        ] {
+            assert_eq!(WebStatusClass::from_status(status), expected, "{status}");
+        }
+        let web = crate::MemoryMetrics::new();
+        web.add(WEB_HTTP_REQUESTS.at(WebStatusClass::Informational), 1);
+        web.add(WEB_HTTP_REQUESTS.at(WebStatusClass::Success), 2);
+        web.add(WEB_HTTP_REQUESTS.at(WebStatusClass::ClientError), 3);
+        web.set(WEB_WS_CONNECTIONS, 4);
+        web.add(WEB_WS_BYTES.at(WebDirection::In), 50);
+        web.add(WEB_WS_BYTES.at(WebDirection::Out), 60);
+        web.add(WEB_ORIGIN_REJECTIONS, 7);
+
+        let mut with_web = Vec::new();
+        TABLE.render(&[("web", &web)], &mut with_web);
+        let with_web = String::from_utf8(with_web).unwrap();
+        for line in [
+            "taipe_web_http_requests_total{process=\"web\",class=\"1xx\"} 1",
+            "taipe_web_http_requests_total{process=\"web\",class=\"2xx\"} 2",
+            "taipe_web_http_requests_total{process=\"web\",class=\"3xx\"} 0",
+            "taipe_web_http_requests_total{process=\"web\",class=\"4xx\"} 3",
+            "taipe_web_http_requests_total{process=\"web\",class=\"5xx\"} 0",
+            "taipe_web_ws_connections{process=\"web\"} 4",
+            "taipe_web_ws_bytes_total{process=\"web\",direction=\"in\"} 50",
+            "taipe_web_ws_bytes_total{process=\"web\",direction=\"out\"} 60",
+            "taipe_web_origin_rejections_total{process=\"web\"} 7",
+        ] {
+            assert!(with_web.lines().any(|l| l == line), "{line}");
+        }
+
+        let mut without_web = Vec::new();
+        TABLE.render(
+            &[("starter", &crate::MemoryMetrics::new())],
+            &mut without_web,
+        );
+        let without_web = String::from_utf8(without_web).unwrap();
+        assert!(
+            without_web
+                .lines()
+                .filter(|line| !line.starts_with('#'))
+                .all(|line| !line.starts_with("taipe_web_"))
+        );
     }
 
     #[test]
