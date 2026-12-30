@@ -1,7 +1,9 @@
 //! Command lines the CLI prints for an agent to run next, quoted for a POSIX
-//! shell.
+//! shell, and the POSIX shell-word tokenizer that reads them back.
 
 use std::fmt::Write as _;
+use std::iter::Peekable;
+use std::str::Chars;
 
 use crate::text::is_hidden;
 
@@ -47,8 +49,236 @@ pub fn command<S: AsRef<str>>(words: &[S]) -> String {
         .join(" ")
 }
 
+/// Why a shell command line could not be split into words.
+#[derive(Clone, PartialEq, Eq, Debug, thiserror::Error)]
+pub enum TokenizeError {
+    #[error("unclosed single quote")]
+    UnclosedSingleQuote,
+    #[error("unclosed double quote")]
+    UnclosedDoubleQuote,
+    #[error("unclosed $'...' quote")]
+    UnclosedAnsiCQuote,
+    #[error("trailing backslash at end of input")]
+    TrailingBackslash,
+    #[error("invalid escape sequence in $'...': {0}")]
+    InvalidEscape(String),
+    #[error("invalid UTF-8 byte sequence in $'...'")]
+    InvalidUtf8,
+}
+
+/// Splits `input` into words following POSIX.1-2024 shell quoting rules:
+/// unquoted words with backslash escapes, `'...'`, `"..."`, `$'...'`, and
+/// `#` comments starting at a word boundary.
+pub fn tokenize(input: &str) -> Result<Vec<String>, TokenizeError> {
+    let mut words = Vec::new();
+    let mut current = Vec::new();
+    let mut in_word = false;
+    let mut chars = input.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' | '\t' | '\n' | '\r' => finish_word(&mut words, &mut current, &mut in_word)?,
+            '#' if !in_word => {
+                for next in chars.by_ref() {
+                    if next == '\n' {
+                        break;
+                    }
+                }
+            }
+            '\\' => match chars.next() {
+                None => return Err(TokenizeError::TrailingBackslash),
+                Some('\n') => {}
+                Some(escaped) => {
+                    in_word = true;
+                    push_char(&mut current, escaped);
+                }
+            },
+            '\'' => {
+                in_word = true;
+                parse_single_quoted(&mut chars, &mut current)?;
+            }
+            '"' => {
+                in_word = true;
+                parse_double_quoted(&mut chars, &mut current)?;
+            }
+            '$' if chars.peek() == Some(&'\'') => {
+                chars.next();
+                in_word = true;
+                parse_ansi_c_quoted(&mut chars, &mut current)?;
+            }
+            other => {
+                in_word = true;
+                push_char(&mut current, other);
+            }
+        }
+    }
+
+    finish_word(&mut words, &mut current, &mut in_word)?;
+    Ok(words)
+}
+
+fn push_char(buf: &mut Vec<u8>, c: char) {
+    let mut encoded = [0u8; 4];
+    buf.extend_from_slice(c.encode_utf8(&mut encoded).as_bytes());
+}
+
+fn finish_word(
+    words: &mut Vec<String>,
+    current: &mut Vec<u8>,
+    in_word: &mut bool,
+) -> Result<(), TokenizeError> {
+    if *in_word {
+        let bytes = std::mem::take(current);
+        let word = String::from_utf8(bytes).map_err(|_| TokenizeError::InvalidUtf8)?;
+        words.push(word);
+        *in_word = false;
+    }
+    Ok(())
+}
+
+fn parse_single_quoted(
+    chars: &mut Peekable<Chars<'_>>,
+    current: &mut Vec<u8>,
+) -> Result<(), TokenizeError> {
+    for c in chars.by_ref() {
+        if c == '\'' {
+            return Ok(());
+        }
+        push_char(current, c);
+    }
+    Err(TokenizeError::UnclosedSingleQuote)
+}
+
+fn parse_double_quoted(
+    chars: &mut Peekable<Chars<'_>>,
+    current: &mut Vec<u8>,
+) -> Result<(), TokenizeError> {
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Ok(()),
+            '\\' => match chars.next() {
+                None => return Err(TokenizeError::UnclosedDoubleQuote),
+                Some(escaped @ ('"' | '\\' | '$' | '`')) => push_char(current, escaped),
+                Some('\n') => {}
+                Some(other) => {
+                    current.push(b'\\');
+                    push_char(current, other);
+                }
+            },
+            other => push_char(current, other),
+        }
+    }
+    Err(TokenizeError::UnclosedDoubleQuote)
+}
+
+fn parse_ansi_c_quoted(
+    chars: &mut Peekable<Chars<'_>>,
+    current: &mut Vec<u8>,
+) -> Result<(), TokenizeError> {
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => return Ok(()),
+            '\\' => parse_ansi_c_escape(chars, current)?,
+            other => push_char(current, other),
+        }
+    }
+    Err(TokenizeError::UnclosedAnsiCQuote)
+}
+
+fn parse_ansi_c_escape(
+    chars: &mut Peekable<Chars<'_>>,
+    current: &mut Vec<u8>,
+) -> Result<(), TokenizeError> {
+    let Some(esc) = chars.next() else {
+        return Err(TokenizeError::UnclosedAnsiCQuote);
+    };
+    match esc {
+        'a' => current.push(0x07),
+        'b' => current.push(0x08),
+        'e' | 'E' => current.push(0x1b),
+        'f' => current.push(0x0c),
+        'n' => current.push(b'\n'),
+        'r' => current.push(b'\r'),
+        't' => current.push(b'\t'),
+        'v' => current.push(0x0b),
+        '\\' => current.push(b'\\'),
+        '\'' => current.push(b'\''),
+        '"' => current.push(b'"'),
+        '?' => current.push(b'?'),
+        'x' => {
+            let (digits, value) = take_hex(chars, 2);
+            if digits.is_empty() {
+                return Err(TokenizeError::InvalidEscape(r"\x".to_owned()));
+            }
+            let byte = u8::try_from(value)
+                .map_err(|_| TokenizeError::InvalidEscape(format!(r"\x{digits}")))?;
+            current.push(byte);
+        }
+        'u' => parse_unicode_escape(chars, 'u', 4, current)?,
+        'U' => parse_unicode_escape(chars, 'U', 8, current)?,
+        d @ '0'..='7' => {
+            let byte = parse_octal(chars, d)?;
+            current.push(byte);
+        }
+        other => return Err(TokenizeError::InvalidEscape(format!(r"\{other}"))),
+    }
+    Ok(())
+}
+
+fn take_hex(chars: &mut Peekable<Chars<'_>>, max: usize) -> (String, u32) {
+    let mut digits = String::new();
+    let mut value = 0u32;
+    while digits.len() < max {
+        let Some(&next) = chars.peek() else {
+            break;
+        };
+        let Some(digit) = next.to_digit(16) else {
+            break;
+        };
+        chars.next();
+        digits.push(next);
+        value = (value << 4) | digit;
+    }
+    (digits, value)
+}
+
+fn parse_unicode_escape(
+    chars: &mut Peekable<Chars<'_>>,
+    prefix: char,
+    max: usize,
+    current: &mut Vec<u8>,
+) -> Result<(), TokenizeError> {
+    let (digits, value) = take_hex(chars, max);
+    if digits.is_empty() {
+        return Err(TokenizeError::InvalidEscape(format!(r"\{prefix}")));
+    }
+    let ch = char::from_u32(value)
+        .ok_or_else(|| TokenizeError::InvalidEscape(format!(r"\{prefix}{digits}")))?;
+    push_char(current, ch);
+    Ok(())
+}
+
+fn parse_octal(chars: &mut Peekable<Chars<'_>>, first: char) -> Result<u8, TokenizeError> {
+    let mut digits = String::from(first);
+    let mut value = first.to_digit(8).unwrap_or(0);
+    while digits.len() < 3 {
+        let Some(&next) = chars.peek() else {
+            break;
+        };
+        let Some(digit) = next.to_digit(8) else {
+            break;
+        };
+        chars.next();
+        digits.push(next);
+        value = (value << 3) | digit;
+    }
+    u8::try_from(value).map_err(|_| TokenizeError::InvalidEscape(format!(r"\{digits}")))
+}
+
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
     #[test]
@@ -65,5 +295,134 @@ mod tests {
         assert_eq!(quote("a\nb"), r"$'a\x0ab'");
         assert_eq!(quote("x\x1b'\\"), r"$'x\x1b\'\\'");
         assert_eq!(quote("\u{202e}"), r"$'\xe2\x80\xae'");
+    }
+
+    fn words(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn tokenizes_unquoted_single_double_and_adjacent_segments() {
+        assert_eq!(tokenize(""), Ok(words(&[])));
+        assert_eq!(tokenize("  \t\n\r  "), Ok(words(&[])));
+        assert_eq!(
+            tokenize("taipe search 'connection refused' \"zig build\""),
+            Ok(words(&[
+                "taipe",
+                "search",
+                "connection refused",
+                "zig build"
+            ]))
+        );
+        assert_eq!(tokenize(r"'it'\''s'"), Ok(words(&["it's"])));
+        assert_eq!(tokenize("'' \"\" $''"), Ok(words(&["", "", ""])));
+        assert_eq!(
+            tokenize("foo\"bar baz\"'qux'"),
+            Ok(words(&["foobar bazqux"]))
+        );
+        assert_eq!(tokenize("$HOME $ a$"), Ok(words(&["$HOME", "$", "a$"])));
+    }
+
+    #[test]
+    fn tokenizes_posix_backslashes_double_quotes_and_comments() {
+        assert_eq!(
+            tokenize(r"a\ b c\\d \'e\' \#f"),
+            Ok(words(&["a b", r"c\d", "'e'", "#f"]))
+        );
+        assert_eq!(tokenize("a\\\nb \\\n c"), Ok(words(&["ab", "c"])));
+        assert_eq!(
+            tokenize(r#""a\"b\\c\$d\`e\nf""#),
+            Ok(words(&[r#"a"b\c$d`e\nf"#]))
+        );
+        assert_eq!(tokenize("\"a\\\nb\""), Ok(words(&["ab"])));
+        assert_eq!(tokenize("a b # comment here"), Ok(words(&["a", "b"])));
+        assert_eq!(tokenize("a b # comment\nc"), Ok(words(&["a", "b", "c"])));
+        assert_eq!(tokenize("a#b '#c' \"#d\""), Ok(words(&["a#b", "#c", "#d"])));
+    }
+
+    #[test]
+    fn tokenizes_ansi_c_escapes() {
+        assert_eq!(tokenize(r"$'a\x0ab'"), Ok(words(&["a\nb"])));
+        assert_eq!(tokenize(r"$'x\x1b\'\\'"), Ok(words(&["x\x1b'\\"])));
+        assert_eq!(tokenize(r"$'\xe2\x80\xae'"), Ok(words(&["\u{202e}"])));
+        assert_eq!(tokenize(r"$'\x9g'"), Ok(words(&["\tg"])));
+        assert_eq!(
+            tokenize(r#"$'\a\b\e\E\f\n\r\t\v\\\'\"\?'"#),
+            Ok(words(&["\x07\x08\x1b\x1b\x0c\n\r\t\x0b\\'\"?"]))
+        );
+        assert_eq!(
+            tokenize(r"$'\u0041b\u2603\U0001F600'"),
+            Ok(words(&["Ab\u{2603}\u{1f600}"]))
+        );
+        assert_eq!(tokenize(r"$'\1012\012\0'"), Ok(words(&["A2\n\0"])));
+        assert_eq!(tokenize(r"$'\xe2'$'\x80\xae'"), Ok(words(&["\u{202e}"])));
+    }
+
+    #[test]
+    fn refuses_unclosed_quotes_trailing_backslash_and_bad_escapes() {
+        assert_eq!(
+            tokenize("'unclosed"),
+            Err(TokenizeError::UnclosedSingleQuote)
+        );
+        assert_eq!(
+            tokenize("\"unclosed"),
+            Err(TokenizeError::UnclosedDoubleQuote)
+        );
+        assert_eq!(
+            tokenize("\"trailing\\"),
+            Err(TokenizeError::UnclosedDoubleQuote)
+        );
+        assert_eq!(
+            tokenize("$'unclosed"),
+            Err(TokenizeError::UnclosedAnsiCQuote)
+        );
+        assert_eq!(
+            tokenize(r"$'trailing\"),
+            Err(TokenizeError::UnclosedAnsiCQuote)
+        );
+        assert_eq!(tokenize(r"abc\"), Err(TokenizeError::TrailingBackslash));
+        assert_eq!(
+            tokenize(r"$'\x'"),
+            Err(TokenizeError::InvalidEscape(r"\x".to_owned()))
+        );
+        assert_eq!(
+            tokenize(r"$'\xZZ'"),
+            Err(TokenizeError::InvalidEscape(r"\x".to_owned()))
+        );
+        assert_eq!(
+            tokenize(r"$'\u'"),
+            Err(TokenizeError::InvalidEscape(r"\u".to_owned()))
+        );
+        assert_eq!(
+            tokenize(r"$'\uD800'"),
+            Err(TokenizeError::InvalidEscape(r"\uD800".to_owned()))
+        );
+        assert_eq!(
+            tokenize(r"$'\U00110000'"),
+            Err(TokenizeError::InvalidEscape(r"\U00110000".to_owned()))
+        );
+        assert_eq!(
+            tokenize(r"$'\400'"),
+            Err(TokenizeError::InvalidEscape(r"\400".to_owned()))
+        );
+        assert_eq!(
+            tokenize(r"$'\z'"),
+            Err(TokenizeError::InvalidEscape(r"\z".to_owned()))
+        );
+        assert_eq!(tokenize(r"$'\xff'"), Err(TokenizeError::InvalidUtf8));
+    }
+
+    proptest! {
+        #[test]
+        fn quote_round_trips_through_tokenize(word in any::<String>()) {
+            prop_assert_eq!(tokenize(&quote(&word)), Ok(vec![word]));
+        }
+
+        #[test]
+        fn command_round_trips_through_tokenize(
+            words in prop::collection::vec(any::<String>(), 0..16),
+        ) {
+            prop_assert_eq!(tokenize(&command(&words)), Ok(words));
+        }
     }
 }
