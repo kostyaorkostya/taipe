@@ -111,8 +111,9 @@ unless `services.taipe-server.sockets.query` is `false`,
 and the collector's unit. The server module adds each enabled optional
 socket to `taipe-server.service`'s `Sockets=` drop-in and tracks socket
 enablement, `sockets.ingest`, `sockets.query` and `web.socketGroup` in
-`restartTriggers`, so a live switch stops any removed socket and
-restarts `taipe-server.service` and its active sockets cleanly.
+`restartTriggers`, so while `taipe-server.service` is running, a live
+switch stops any removed socket and restarts `taipe-server.service` and
+its active sockets cleanly.
 
 | Option | Type | Meaning | Default |
 |---|---|---|---|
