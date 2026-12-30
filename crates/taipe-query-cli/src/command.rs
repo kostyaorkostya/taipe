@@ -217,6 +217,14 @@ impl QueryCommand {
             return Err(ParseError::Empty);
         }
         let normalized = ValueOptions::normalize_query(&refs);
+        if matches!(
+            ValueOptions::split_top_level(&normalized).1,
+            Some("-h" | "--help" | "help")
+        ) {
+            return Err(ParseError::Arguments(
+                "help is not a query command".to_owned(),
+            ));
+        }
         let parsed = QueryArgs::from_args(&["taipe"], &normalized).map_err(|exit| {
             if exit.status.is_ok() {
                 return ParseError::Arguments("help is not a query command".to_owned());
@@ -591,10 +599,52 @@ mod tests {
         );
         let dash = QueryCommand::parse_shell_line("taipe search --no-verify").unwrap_err();
         assert!(dash.to_string().contains("-e --no-verify"), "{dash}");
-        for bad in [
+        let help_err = Err(ParseError::Arguments(
+            "help is not a query command".to_owned(),
+        ));
+        let topic_help_show = format!("taipe --topic {TOPIC} help show");
+        for help_cmd in [
             "taipe --help",
-            "taipe search --help",
+            "taipe -h",
             "taipe help",
+            "taipe --help search",
+            "taipe help show",
+            "taipe --help session",
+            "taipe --help sessions",
+            "taipe help topics",
+            "taipe search --help",
+            "taipe search -h",
+            topic_help_show.as_str(),
+        ] {
+            assert_eq!(
+                QueryCommand::parse_shell_line(help_cmd),
+                help_err,
+                "{help_cmd}"
+            );
+        }
+        assert_eq!(
+            QueryCommand::parse_shell_line("taipe search help"),
+            Ok(QueryCommand::Search(SearchCommand {
+                terms: vec!["help".to_owned()],
+                ..SearchCommand::default()
+            }))
+        );
+        assert_eq!(
+            QueryCommand::parse_shell_line("taipe show help"),
+            Ok(QueryCommand::Show(ShowCommand::new("help")))
+        );
+        assert_eq!(
+            QueryCommand::parse_shell_line("taipe session help"),
+            Ok(QueryCommand::Session(SessionCommand::new("help")))
+        );
+        assert_eq!(
+            QueryCommand::parse_shell_line("taipe --config help search foo"),
+            Ok(QueryCommand::Search(SearchCommand {
+                terms: vec!["foo".to_owned()],
+                ..SearchCommand::default()
+            }))
+        );
+        for bad in [
             "taipe --json search foo",
             "taipe search foo --json=true",
             "taipe search foo --config c.toml",
