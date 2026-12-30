@@ -67,8 +67,8 @@ impl Asset {
     ) -> Self {
         let etag_zstd = etag_zstd.into();
         let etag_identity = etag_identity.into();
-        debug_assert!(is_quoted_etag(&etag_zstd));
-        debug_assert!(is_quoted_etag(&etag_identity));
+        debug_assert!(Self::is_quoted_etag(&etag_zstd));
+        debug_assert!(Self::is_quoted_etag(&etag_identity));
         Self {
             path: path.into(),
             content_type: content_type.into(),
@@ -125,15 +125,15 @@ impl Asset {
             Err(err) => Err(*err),
         }
     }
-}
 
-fn is_quoted_etag(etag: &str) -> bool {
-    let bytes = etag.as_bytes();
-    bytes.len() >= 2
-        && bytes[0] == b'"'
-        && bytes[bytes.len() - 1] == b'"'
-        && !bytes.contains(&b'\r')
-        && !bytes.contains(&b'\n')
+    fn is_quoted_etag(etag: &str) -> bool {
+        let bytes = etag.as_bytes();
+        bytes.len() >= 2
+            && bytes[0] == b'"'
+            && bytes[bytes.len() - 1] == b'"'
+            && !bytes.contains(&b'\r')
+            && !bytes.contains(&b'\n')
+    }
 }
 
 /// Collection of static assets served by the web server.

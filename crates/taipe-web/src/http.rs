@@ -9,12 +9,6 @@ use thiserror::Error;
 use crate::assets::AssetBundle;
 use crate::sha1::Sha1;
 
-const SECURITY_HEADERS_STR: &str = "\
-Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\
-X-Content-Type-Options: nosniff\r\n\
-Referrer-Policy: no-referrer\r\n\
-Cross-Origin-Opener-Policy: same-origin\r\n";
-
 macro_rules! fixed_response {
     ($status:literal $(, $extra:literal)*) => {
         concat!(
@@ -32,16 +26,6 @@ macro_rules! fixed_response {
         .as_bytes()
     };
 }
-
-const RESP_400: &[u8] = fixed_response!("400 Bad Request");
-const RESP_403: &[u8] = fixed_response!("403 Forbidden");
-const RESP_404: &[u8] = fixed_response!("404 Not Found");
-const RESP_405_STATIC: &[u8] = fixed_response!("405 Method Not Allowed", "Allow: GET, HEAD");
-const RESP_405_WS: &[u8] = fixed_response!("405 Method Not Allowed", "Allow: GET");
-const RESP_426: &[u8] = fixed_response!("426 Upgrade Required", "Sec-WebSocket-Version: 13");
-const RESP_431: &[u8] = fixed_response!("431 Request Header Fields Too Large");
-const RESP_500: &[u8] = fixed_response!("500 Internal Server Error");
-const RESP_503: &[u8] = fixed_response!("503 Service Unavailable");
 
 /// URL scheme accepted for `Origin` and `X-Forwarded-Proto`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -127,7 +111,7 @@ impl ParsedHost {
             let port = if rest.is_empty() {
                 None
             } else if let Some(port_bytes) = rest.strip_prefix(b":") {
-                Some(parse_port(port_bytes)?)
+                Some(Self::parse_port(port_bytes)?)
             } else {
                 return Err(HostError::InvalidIpv6);
             };
@@ -147,7 +131,7 @@ impl ParsedHost {
                 if port_bytes.contains(&b':') {
                     return Err(HostError::InvalidPort);
                 }
-                (&raw[..colon], Some(parse_port(port_bytes)?))
+                (&raw[..colon], Some(Self::parse_port(port_bytes)?))
             }
             None => (raw, None),
         };
@@ -181,14 +165,14 @@ impl ParsedHost {
     pub const fn port(&self) -> Option<u16> {
         self.port
     }
-}
 
-fn parse_port(raw: &[u8]) -> Result<u16, HostError> {
-    if raw.is_empty() || raw[0] == b'0' || !raw.iter().all(u8::is_ascii_digit) {
-        return Err(HostError::InvalidPort);
+    fn parse_port(raw: &[u8]) -> Result<u16, HostError> {
+        if raw.is_empty() || raw[0] == b'0' || !raw.iter().all(u8::is_ascii_digit) {
+            return Err(HostError::InvalidPort);
+        }
+        let text = std::str::from_utf8(raw).map_err(|_| HostError::InvalidPort)?;
+        text.parse::<u16>().map_err(|_| HostError::InvalidPort)
     }
-    let text = std::str::from_utf8(raw).map_err(|_| HostError::InvalidPort)?;
-    text.parse::<u16>().map_err(|_| HostError::InvalidPort)
 }
 
 /// Failure parsing an HTTP `Origin` value or `web.allowed_origins` entry.
@@ -312,10 +296,10 @@ impl ContentEncoding {
                     continue;
                 }
                 let weight = trim_ows(weight);
-                let Some(q_bytes) = strip_q_prefix(weight) else {
+                let Some(q_bytes) = Self::strip_q_prefix(weight) else {
                     continue;
                 };
-                match parse_qvalue(q_bytes) {
+                match Self::parse_qvalue(q_bytes) {
                     Some(0) => saw_zero = true,
                     Some(_) => saw_positive = true,
                     None => {}
@@ -325,33 +309,33 @@ impl ContentEncoding {
 
         saw_positive && !saw_zero
     }
-}
 
-fn strip_q_prefix(weight: &[u8]) -> Option<&[u8]> {
-    if weight.len() >= 2 && weight[0].eq_ignore_ascii_case(&b'q') && weight[1] == b'=' {
-        Some(&weight[2..])
-    } else {
-        None
+    fn strip_q_prefix(weight: &[u8]) -> Option<&[u8]> {
+        if weight.len() >= 2 && weight[0].eq_ignore_ascii_case(&b'q') && weight[1] == b'=' {
+            Some(&weight[2..])
+        } else {
+            None
+        }
     }
-}
 
-fn parse_qvalue(raw: &[u8]) -> Option<u16> {
-    match raw {
-        b"1" | b"1." | b"1.0" | b"1.00" | b"1.000" => Some(1000),
-        b"0" | b"0." => Some(0),
-        _ => {
-            let frac = raw.strip_prefix(b"0.")?;
-            if frac.is_empty() || frac.len() > 3 || !frac.iter().all(u8::is_ascii_digit) {
-                return None;
+    fn parse_qvalue(raw: &[u8]) -> Option<u16> {
+        match raw {
+            b"1" | b"1." | b"1.0" | b"1.00" | b"1.000" => Some(1000),
+            b"0" | b"0." => Some(0),
+            _ => {
+                let frac = raw.strip_prefix(b"0.")?;
+                if frac.is_empty() || frac.len() > 3 || !frac.iter().all(u8::is_ascii_digit) {
+                    return None;
+                }
+                let mut val: u16 = 0;
+                for &b in frac {
+                    val = val * 10 + u16::from(b - b'0');
+                }
+                for _ in frac.len()..3 {
+                    val *= 10;
+                }
+                Some(val)
             }
-            let mut val: u16 = 0;
-            for &b in frac {
-                val = val * 10 + u16::from(b - b'0');
-            }
-            for _ in frac.len()..3 {
-                val *= 10;
-            }
-            Some(val)
         }
     }
 }
@@ -372,64 +356,6 @@ fn trim_ows(mut bytes: &[u8]) -> &[u8] {
         }
     }
     bytes
-}
-
-fn header_has_token(value: &[u8], expected: &[u8]) -> bool {
-    value
-        .split(|&b| b == b',')
-        .any(|token| trim_ows(token).eq_ignore_ascii_case(expected))
-}
-
-fn is_valid_ws_key(raw: &[u8]) -> bool {
-    let key = trim_ows(raw);
-    if key.len() != 24 {
-        return false;
-    }
-    STANDARD
-        .decode(key)
-        .is_ok_and(|decoded| decoded.len() == 16)
-}
-
-fn if_none_match_matches<'a>(
-    header_values: impl IntoIterator<Item = &'a [u8]>,
-    etag: &str,
-) -> bool {
-    let target = etag.as_bytes();
-    for value in header_values {
-        let mut rest = value;
-        while !rest.is_empty() {
-            let (item, next) = split_etag_item(rest);
-            rest = next;
-            let item = trim_ows(item);
-            if item.is_empty() {
-                continue;
-            }
-            if item == b"*" {
-                return true;
-            }
-            let opaque = item.strip_prefix(b"W/").unwrap_or(item);
-            if opaque.len() >= 2
-                && opaque[0] == b'"'
-                && opaque[opaque.len() - 1] == b'"'
-                && opaque == target
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn split_etag_item(bytes: &[u8]) -> (&[u8], &[u8]) {
-    let mut in_quotes = false;
-    for (idx, &byte) in bytes.iter().enumerate() {
-        if byte == b'"' {
-            in_quotes = !in_quotes;
-        } else if byte == b',' && !in_quotes {
-            return (&bytes[..idx], &bytes[idx + 1..]);
-        }
-    }
-    (bytes, &[])
 }
 
 /// Configuration for [`HttpServer`].
@@ -472,6 +398,17 @@ struct BodyCursor {
     pos: usize,
 }
 
+impl BodyCursor {
+    fn slice<'a>(&self, assets: &'a AssetBundle) -> &'a [u8] {
+        let asset = &assets.as_slice()[self.asset_index];
+        match self.encoding {
+            ContentEncoding::Zstd => asset.zstd_bytes(),
+            // `HttpServer::static_transition` initializes and validates identity bytes before entering `Owned`.
+            ContentEncoding::Identity => asset.identity_bytes().expect("validated before 200 OK"),
+        }
+    }
+}
+
 enum HttpState {
     ReadingHead {
         buf: Vec<u8>,
@@ -510,7 +447,21 @@ impl Default for HttpServer {
 impl HttpServer {
     pub const DEFAULT_MAX_HEAD: usize = 8192;
     pub const DEFAULT_MAX_HEADERS: usize = 32;
-    pub const SECURITY_HEADERS: &'static str = SECURITY_HEADERS_STR;
+    pub const SECURITY_HEADERS: &'static str = "\
+Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\
+X-Content-Type-Options: nosniff\r\n\
+Referrer-Policy: no-referrer\r\n\
+Cross-Origin-Opener-Policy: same-origin\r\n";
+
+    const RESP_400: &[u8] = fixed_response!("400 Bad Request");
+    const RESP_403: &[u8] = fixed_response!("403 Forbidden");
+    const RESP_404: &[u8] = fixed_response!("404 Not Found");
+    const RESP_405_STATIC: &[u8] = fixed_response!("405 Method Not Allowed", "Allow: GET, HEAD");
+    const RESP_405_WS: &[u8] = fixed_response!("405 Method Not Allowed", "Allow: GET");
+    const RESP_426: &[u8] = fixed_response!("426 Upgrade Required", "Sec-WebSocket-Version: 13");
+    const RESP_431: &[u8] = fixed_response!("431 Request Header Fields Too Large");
+    const RESP_500: &[u8] = fixed_response!("500 Internal Server Error");
+    const RESP_503: &[u8] = fixed_response!("503 Service Unavailable");
 
     pub fn new() -> Self {
         Self {
@@ -643,30 +594,30 @@ impl HttpServer {
                 if buf.len() < max_head {
                     return None;
                 }
-                return Some(Self::fixed_transition(431, false, RESP_431));
+                return Some(Self::fixed_transition(431, false, Self::RESP_431));
             }
             Err(httparse::Error::TooManyHeaders) => {
-                return Some(Self::fixed_transition(431, false, RESP_431));
+                return Some(Self::fixed_transition(431, false, Self::RESP_431));
             }
             Err(_) => {
-                return Some(Self::fixed_transition(400, false, RESP_400));
+                return Some(Self::fixed_transition(400, false, Self::RESP_400));
             }
         };
 
         let Some(version @ (0 | 1)) = req.version else {
-            return Some(Self::fixed_transition(400, false, RESP_400));
+            return Some(Self::fixed_transition(400, false, Self::RESP_400));
         };
         let (Some(method), Some(path)) = (req.method, req.path) else {
-            return Some(Self::fixed_transition(400, false, RESP_400));
+            return Some(Self::fixed_transition(400, false, Self::RESP_400));
         };
 
-        let Ok(parsed_host) = validate_framing_and_host(version, req.headers) else {
-            return Some(Self::fixed_transition(400, false, RESP_400));
+        let Ok(parsed_host) = Self::validate_framing_and_host(version, req.headers) else {
+            return Some(Self::fixed_transition(400, false, Self::RESP_400));
         };
 
         if path == "/ws" {
             if method != "GET" {
-                return Some(Self::fixed_transition(405, false, RESP_405_WS));
+                return Some(Self::fixed_transition(405, false, Self::RESP_405_WS));
             }
             return Some(Self::ws_upgrade_transition(
                 version,
@@ -680,10 +631,10 @@ impl HttpServer {
         }
 
         let Some(asset_index) = assets.index_of(path) else {
-            return Some(Self::fixed_transition(404, false, RESP_404));
+            return Some(Self::fixed_transition(404, false, Self::RESP_404));
         };
         if method != "GET" && method != "HEAD" {
-            return Some(Self::fixed_transition(405, false, RESP_405_STATIC));
+            return Some(Self::fixed_transition(405, false, Self::RESP_405_STATIC));
         }
 
         Some(Self::static_transition(
@@ -732,7 +683,7 @@ impl HttpServer {
             (ContentEncoding::Identity, asset.etag_identity())
         };
 
-        let not_modified = if_none_match_matches(
+        let not_modified = Self::if_none_match_matches(
             headers
                 .iter()
                 .filter(|h| h.name.eq_ignore_ascii_case("if-none-match"))
@@ -747,9 +698,10 @@ impl HttpServer {
 ETag: {etag}\r\n\
 Cache-Control: {}\r\n\
 Vary: Accept-Encoding\r\n\
-{SECURITY_HEADERS_STR}\
+{}\
 Connection: close\r\n\r\n",
                 asset.cache_control(),
+                Self::SECURITY_HEADERS,
             );
             return (
                 HttpState::Owned {
@@ -769,7 +721,7 @@ Connection: close\r\n\r\n",
             ContentEncoding::Zstd => asset.zstd_bytes().len(),
             ContentEncoding::Identity => {
                 let Ok(bytes) = asset.identity_bytes() else {
-                    return Self::fixed_transition(500, false, RESP_500);
+                    return Self::fixed_transition(500, false, Self::RESP_500);
                 };
                 bytes.len()
             }
@@ -792,8 +744,9 @@ Vary: Accept-Encoding\r\n",
         let _ = write!(
             head,
             "Content-Length: {content_len}\r\n\
-{SECURITY_HEADERS_STR}\
+{}\
 Connection: close\r\n\r\n",
+            Self::SECURITY_HEADERS,
         );
 
         let body = if is_head || content_len == 0 {
@@ -829,7 +782,7 @@ Connection: close\r\n\r\n",
         can_open_ws: bool,
     ) -> (HttpState, HttpEvent) {
         if version != 1 {
-            return Self::fixed_transition(400, false, RESP_400);
+            return Self::fixed_transition(400, false, Self::RESP_400);
         }
 
         let mut has_upgrade_ws = false;
@@ -845,11 +798,11 @@ Connection: close\r\n\r\n",
 
         for header in headers {
             if header.name.eq_ignore_ascii_case("upgrade") {
-                if header_has_token(header.value, b"websocket") {
+                if Self::header_has_token(header.value, b"websocket") {
                     has_upgrade_ws = true;
                 }
             } else if header.name.eq_ignore_ascii_case("connection") {
-                if header_has_token(header.value, b"upgrade") {
+                if Self::header_has_token(header.value, b"upgrade") {
                     has_connection_upgrade = true;
                 }
             } else if header.name.eq_ignore_ascii_case("sec-websocket-key") {
@@ -870,24 +823,24 @@ Connection: close\r\n\r\n",
         if !has_upgrade_ws
             || !has_connection_upgrade
             || ws_key_count != 1
-            || !ws_key.is_some_and(is_valid_ws_key)
+            || !ws_key.is_some_and(Self::is_valid_ws_key)
         {
-            return Self::fixed_transition(400, false, RESP_400);
+            return Self::fixed_transition(400, false, Self::RESP_400);
         }
 
         if ws_version_count != 1 || ws_version.map(trim_ows) != Some(b"13".as_slice()) {
-            return Self::fixed_transition(426, false, RESP_426);
+            return Self::fixed_transition(426, false, Self::RESP_426);
         }
 
         let Some(host) = parsed_host else {
-            return Self::fixed_transition(400, false, RESP_400);
+            return Self::fixed_transition(400, false, Self::RESP_400);
         };
-        if !validate_ws_origin(origin_count, origin_raw, xfp_count, xfp_raw, &host, config) {
-            return Self::fixed_transition(403, true, RESP_403);
+        if !Self::validate_ws_origin(origin_count, origin_raw, xfp_count, xfp_raw, &host, config) {
+            return Self::fixed_transition(403, true, Self::RESP_403);
         }
 
         if !can_open_ws {
-            return Self::fixed_transition(503, false, RESP_503);
+            return Self::fixed_transition(503, false, Self::RESP_503);
         }
 
         let accept = Sha1::websocket_accept(trim_ows(ws_key.unwrap_or_default()));
@@ -898,7 +851,8 @@ Connection: close\r\n\r\n",
 Upgrade: websocket\r\n\
 Connection: Upgrade\r\n\
 Sec-WebSocket-Accept: {accept}\r\n\
-{SECURITY_HEADERS_STR}\r\n"
+{}\r\n",
+            Self::SECURITY_HEADERS,
         );
 
         let mut trailing = Vec::with_capacity(head_tail.len() + overflow.len());
@@ -931,7 +885,7 @@ Sec-WebSocket-Accept: {accept}\r\n\
                 let Some(cursor) = body else {
                     return &[];
                 };
-                let slice = asset_slice(assets, cursor);
+                let slice = cursor.slice(assets);
                 &slice[cursor.pos..]
             }
         }
@@ -982,7 +936,7 @@ Sec-WebSocket-Accept: {accept}\r\n\
                         };
                     }
                 } else if let Some(cursor) = body {
-                    let len = asset_slice(assets, cursor).len();
+                    let len = cursor.slice(assets).len();
                     assert!(n <= len - cursor.pos, "consume_output({n}) past body");
                     cursor.pos += n;
                     if cursor.pos == len {
@@ -997,88 +951,135 @@ Sec-WebSocket-Accept: {accept}\r\n\
             }
         }
     }
-}
 
-fn asset_slice<'a>(assets: &'a AssetBundle, cursor: &BodyCursor) -> &'a [u8] {
-    let asset = &assets.as_slice()[cursor.asset_index];
-    match cursor.encoding {
-        ContentEncoding::Zstd => asset.zstd_bytes(),
-        // `handle_static` initializes and validates identity bytes before entering `Owned`.
-        ContentEncoding::Identity => asset.identity_bytes().expect("validated before 200 OK"),
+    fn header_has_token(value: &[u8], expected: &[u8]) -> bool {
+        value
+            .split(|&b| b == b',')
+            .any(|token| trim_ows(token).eq_ignore_ascii_case(expected))
     }
-}
 
-/// Validates framing (`Transfer-Encoding`, `Content-Length`) and RFC 9112 §3.2
-/// `Host` presence, uniqueness, and syntax. Returns `Err(())` on any `400` violation.
-fn validate_framing_and_host(
-    version: u8,
-    headers: &[httparse::Header<'_>],
-) -> Result<Option<ParsedHost>, ()> {
-    let mut content_length_count = 0usize;
-    let mut host_raw: Option<&[u8]> = None;
-    let mut host_count = 0usize;
+    fn is_valid_ws_key(raw: &[u8]) -> bool {
+        let key = trim_ows(raw);
+        if key.len() != 24 {
+            return false;
+        }
+        STANDARD
+            .decode(key)
+            .is_ok_and(|decoded| decoded.len() == 16)
+    }
 
-    for header in headers {
-        if header.name.eq_ignore_ascii_case("transfer-encoding") {
+    fn if_none_match_matches<'a>(
+        header_values: impl IntoIterator<Item = &'a [u8]>,
+        etag: &str,
+    ) -> bool {
+        let target = etag.as_bytes();
+        for value in header_values {
+            let mut rest = value;
+            while !rest.is_empty() {
+                let (item, next) = Self::split_etag_item(rest);
+                rest = next;
+                let item = trim_ows(item);
+                if item.is_empty() {
+                    continue;
+                }
+                if item == b"*" {
+                    return true;
+                }
+                let opaque = item.strip_prefix(b"W/").unwrap_or(item);
+                if opaque.len() >= 2
+                    && opaque[0] == b'"'
+                    && opaque[opaque.len() - 1] == b'"'
+                    && opaque == target
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn split_etag_item(bytes: &[u8]) -> (&[u8], &[u8]) {
+        let mut in_quotes = false;
+        for (idx, &byte) in bytes.iter().enumerate() {
+            if byte == b'"' {
+                in_quotes = !in_quotes;
+            } else if byte == b',' && !in_quotes {
+                return (&bytes[..idx], &bytes[idx + 1..]);
+            }
+        }
+        (bytes, &[])
+    }
+
+    fn validate_framing_and_host(
+        version: u8,
+        headers: &[httparse::Header<'_>],
+    ) -> Result<Option<ParsedHost>, ()> {
+        let mut content_length_count = 0usize;
+        let mut host_raw: Option<&[u8]> = None;
+        let mut host_count = 0usize;
+
+        for header in headers {
+            if header.name.eq_ignore_ascii_case("transfer-encoding") {
+                return Err(());
+            }
+            if header.name.eq_ignore_ascii_case("content-length") {
+                content_length_count += 1;
+                if content_length_count > 1 || trim_ows(header.value) != b"0" {
+                    return Err(());
+                }
+            } else if header.name.eq_ignore_ascii_case("host") {
+                host_count += 1;
+                if host_count > 1 {
+                    return Err(());
+                }
+                host_raw = Some(header.value);
+            }
+        }
+
+        if version == 1 && host_count == 0 {
             return Err(());
         }
-        if header.name.eq_ignore_ascii_case("content-length") {
-            content_length_count += 1;
-            if content_length_count > 1 || trim_ows(header.value) != b"0" {
-                return Err(());
-            }
-        } else if header.name.eq_ignore_ascii_case("host") {
-            host_count += 1;
-            if host_count > 1 {
-                return Err(());
-            }
-            host_raw = Some(header.value);
+
+        match host_raw {
+            Some(raw) => ParsedHost::parse(raw).map(Some).map_err(|_| ()),
+            None => Ok(None),
         }
     }
 
-    if version == 1 && host_count == 0 {
-        return Err(());
-    }
+    fn validate_ws_origin(
+        origin_count: usize,
+        origin_raw: Option<&[u8]>,
+        xfp_count: usize,
+        xfp_raw: Option<&[u8]>,
+        host: &ParsedHost,
+        config: &HttpConfig,
+    ) -> bool {
+        if origin_count != 1 {
+            return false;
+        }
+        let Ok(parsed_origin) = Origin::parse(origin_raw.unwrap_or_default()) else {
+            return false;
+        };
 
-    match host_raw {
-        Some(raw) => ParsedHost::parse(raw).map(Some).map_err(|_| ()),
-        None => Ok(None),
-    }
-}
+        if !config.allowed_origins.is_empty() {
+            return config.allowed_origins.contains(&parsed_origin);
+        }
 
-fn validate_ws_origin(
-    origin_count: usize,
-    origin_raw: Option<&[u8]>,
-    xfp_count: usize,
-    xfp_raw: Option<&[u8]>,
-    host: &ParsedHost,
-    config: &HttpConfig,
-) -> bool {
-    if origin_count != 1 {
-        return false;
+        let expected_scheme = match xfp_count {
+            0 => Scheme::Https,
+            1 => match Scheme::parse(xfp_raw.unwrap_or_default()) {
+                Some(scheme) => scheme,
+                None => return false,
+            },
+            _ => return false,
+        };
+        let expected = Origin {
+            scheme: expected_scheme,
+            host: host.host.clone(),
+            port: host.port.unwrap_or_else(|| expected_scheme.default_port()),
+        };
+        parsed_origin == expected
     }
-    let Ok(parsed_origin) = Origin::parse(origin_raw.unwrap_or_default()) else {
-        return false;
-    };
-
-    if !config.allowed_origins.is_empty() {
-        return config.allowed_origins.contains(&parsed_origin);
-    }
-
-    let expected_scheme = match xfp_count {
-        0 => Scheme::Https,
-        1 => match Scheme::parse(xfp_raw.unwrap_or_default()) {
-            Some(scheme) => scheme,
-            None => return false,
-        },
-        _ => return false,
-    };
-    let expected = Origin {
-        scheme: expected_scheme,
-        host: host.host.clone(),
-        port: host.port.unwrap_or_else(|| expected_scheme.default_port()),
-    };
-    parsed_origin == expected
 }
 
 #[cfg(test)]

@@ -452,7 +452,7 @@ impl WsConn {
                     1 => self.fail(WsError::ProtocolError),
                     _ => {
                         let code = u16::from_be_bytes([self.ctrl_buf[0], self.ctrl_buf[1]]);
-                        if !is_valid_close_code(code) {
+                        if !Self::is_valid_close_code(code) {
                             self.fail(WsError::ProtocolError);
                         } else if std::str::from_utf8(&self.ctrl_buf[2..len]).is_err() {
                             self.fail(WsError::InvalidClosePayload);
@@ -594,10 +594,10 @@ impl WsConn {
             }
         }
     }
-}
 
-const fn is_valid_close_code(code: u16) -> bool {
-    matches!(code, 1000..=1003 | 1007..=1014 | 3000..=4999)
+    const fn is_valid_close_code(code: u16) -> bool {
+        matches!(code, 1000..=1003 | 1007..=1014 | 3000..=4999)
+    }
 }
 
 #[cfg(test)]

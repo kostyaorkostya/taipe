@@ -2,11 +2,6 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use thiserror::Error;
 
-const KIND_OPEN: u8 = 1;
-const KIND_DATA: u8 = 2;
-const KIND_WINDOW: u8 = 3;
-const KIND_CLOSE: u8 = 4;
-
 /// Endpoint role on the starter-created `web-bridge` socketpair.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MuxRole {
@@ -252,6 +247,10 @@ impl Mux {
     pub const DEFAULT_MIN_MAX_OUTBOUND_BYTES: usize = 524_288;
 
     const HELLO_PAYLOAD_LEN_LE: [u8; 4] = 42u32.to_le_bytes();
+    const KIND_OPEN: u8 = 1;
+    const KIND_DATA: u8 = 2;
+    const KIND_WINDOW: u8 = 3;
+    const KIND_CLOSE: u8 = 4;
 
     /// Creates a new mux state machine and enqueues its 46-byte channel hello
     /// immediately into the outbound buffer.
@@ -375,7 +374,7 @@ impl Mux {
             self.failed = true;
             return Err(MuxError::StreamIdsExhausted);
         };
-        if let Err(err) = self.enqueue_header(KIND_OPEN, id, 0) {
+        if let Err(err) = self.enqueue_header(Self::KIND_OPEN, id, 0) {
             self.failed = true;
             return Err(err);
         }
@@ -433,7 +432,7 @@ impl Mux {
         if let Some(stream) = self.streams.get_mut(&stream_id) {
             stream.send_credit -= n_u32;
         }
-        self.push_header_unchecked(KIND_DATA, stream_id, n_u32);
+        self.push_header_unchecked(Self::KIND_DATA, stream_id, n_u32);
         self.outbound.extend(&payload[..n]);
         self.debug_assert_invariants();
         Ok(n)
@@ -500,7 +499,7 @@ impl Mux {
         };
 
         if let Some(credit) = credit_to_send
-            && let Err(err) = self.enqueue_header(KIND_WINDOW, stream_id, credit)
+            && let Err(err) = self.enqueue_header(Self::KIND_WINDOW, stream_id, credit)
         {
             self.failed = true;
             return Err(err);
@@ -510,7 +509,7 @@ impl Mux {
     }
 
     /// Closes `stream_id` locally with `reason`. Idempotent for already-closed
-    /// or already-removed streams so Close-is-Final holds by construction.
+    /// or already-removed streams so no frame is sent after Close.
     pub fn close_stream(&mut self, stream_id: u64, reason: CloseReason) -> Result<(), MuxError> {
         if self.failed {
             return Err(MuxError::ChannelFailed);
@@ -524,7 +523,7 @@ impl Mux {
         match phase {
             StreamPhase::LocalClosed => Ok(()),
             StreamPhase::Open => {
-                if let Err(err) = self.enqueue_header(KIND_CLOSE, stream_id, reason as u32) {
+                if let Err(err) = self.enqueue_header(Self::KIND_CLOSE, stream_id, reason as u32) {
                     self.failed = true;
                     return Err(err);
                 }
@@ -541,7 +540,7 @@ impl Mux {
                 Ok(())
             }
             StreamPhase::RemoteEof => {
-                if let Err(err) = self.enqueue_header(KIND_CLOSE, stream_id, reason as u32) {
+                if let Err(err) = self.enqueue_header(Self::KIND_CLOSE, stream_id, reason as u32) {
                     self.failed = true;
                     return Err(err);
                 }
@@ -614,20 +613,20 @@ impl Mux {
             );
 
             match kind {
-                KIND_OPEN => {
+                Self::KIND_OPEN => {
                     self.handle_open(stream_id, arg, events)?;
                     self.inbound.clear();
                 }
-                KIND_DATA => {
+                Self::KIND_DATA => {
                     if !self.handle_data(stream_id, arg, &mut rest, events)? {
                         break;
                     }
                 }
-                KIND_WINDOW => {
+                Self::KIND_WINDOW => {
                     self.handle_window(stream_id, arg, events)?;
                     self.inbound.clear();
                 }
-                KIND_CLOSE => {
+                Self::KIND_CLOSE => {
                     self.handle_close(stream_id, arg, events)?;
                     self.inbound.clear();
                 }
@@ -822,7 +821,7 @@ impl Mux {
                     Ok(())
                 }
                 CloseReason::Reset => {
-                    self.enqueue_header(KIND_CLOSE, stream_id, CloseReason::Reset as u32)?;
+                    self.enqueue_header(Self::KIND_CLOSE, stream_id, CloseReason::Reset as u32)?;
                     if !accepted {
                         self.pending_accept.remove(&stream_id);
                     }
@@ -1001,7 +1000,7 @@ mod tests {
         combined.extend_from_slice(&42u32.to_le_bytes());
         combined.extend_from_slice(&inc);
         combined.extend_from_slice(Mux::PROTOCOL);
-        combined.extend_from_slice(&raw_frame(KIND_OPEN, 1, 0, &[]));
+        combined.extend_from_slice(&raw_frame(Mux::KIND_OPEN, 1, 0, &[]));
         events.clear();
         front.push_input(&combined, &mut events).unwrap();
         assert_eq!(events, [MuxEvent::Greeted, MuxEvent::StreamOpened(1)]);
@@ -1071,8 +1070,13 @@ mod tests {
         assert_eq!(front.stream_count(), 3);
 
         for i in 4u64..504 {
-            let mut batch = raw_frame(KIND_OPEN, i, 0, &[]);
-            batch.extend_from_slice(&raw_frame(KIND_CLOSE, i, CloseReason::Reset as u32, &[]));
+            let mut batch = raw_frame(Mux::KIND_OPEN, i, 0, &[]);
+            batch.extend_from_slice(&raw_frame(
+                Mux::KIND_CLOSE,
+                i,
+                CloseReason::Reset as u32,
+                &[],
+            ));
             let mut ev = Vec::new();
             front.push_input(&batch, &mut ev).unwrap();
             assert_eq!(ev, [MuxEvent::StreamOpened(i)]);
@@ -1081,7 +1085,7 @@ mod tests {
             let echo = drain_outbound(&mut front);
             assert_eq!(
                 echo,
-                raw_frame(KIND_CLOSE, i, CloseReason::Reset as u32, &[])
+                raw_frame(Mux::KIND_CLOSE, i, CloseReason::Reset as u32, &[])
             );
         }
 
@@ -1141,7 +1145,7 @@ mod tests {
         let web_close = drain_outbound(&mut web);
         assert_eq!(
             web_close,
-            raw_frame(KIND_CLOSE, s, CloseReason::Reset as u32, &[])
+            raw_frame(Mux::KIND_CLOSE, s, CloseReason::Reset as u32, &[])
         );
 
         let mut f_ev = Vec::new();
@@ -1158,42 +1162,42 @@ mod tests {
         for (role, frame, expected) in [
             (
                 MuxRole::Web,
-                raw_frame(KIND_OPEN, 1, 0, &[]),
+                raw_frame(Mux::KIND_OPEN, 1, 0, &[]),
                 MuxError::UnexpectedOpen,
             ),
             (
                 MuxRole::QueryFront,
-                raw_frame(KIND_OPEN, 1, 1, &[]),
+                raw_frame(Mux::KIND_OPEN, 1, 1, &[]),
                 MuxError::InvalidFrame,
             ),
             (
                 MuxRole::QueryFront,
-                raw_frame(KIND_OPEN, 0, 0, &[]),
+                raw_frame(Mux::KIND_OPEN, 0, 0, &[]),
                 MuxError::InvalidStreamId,
             ),
             (
                 MuxRole::QueryFront,
-                raw_frame(KIND_DATA, 1, 0, &[]),
+                raw_frame(Mux::KIND_DATA, 1, 0, &[]),
                 MuxError::InvalidFrame,
             ),
             (
                 MuxRole::QueryFront,
-                raw_frame(KIND_DATA, 1, 16_385, &[]),
+                raw_frame(Mux::KIND_DATA, 1, 16_385, &[]),
                 MuxError::InvalidFrame,
             ),
             (
                 MuxRole::QueryFront,
-                raw_frame(KIND_WINDOW, 1, 0, &[]),
+                raw_frame(Mux::KIND_WINDOW, 1, 0, &[]),
                 MuxError::InvalidWindow,
             ),
             (
                 MuxRole::QueryFront,
-                raw_frame(KIND_WINDOW, 1, 65_537, &[]),
+                raw_frame(Mux::KIND_WINDOW, 1, 65_537, &[]),
                 MuxError::InvalidWindow,
             ),
             (
                 MuxRole::QueryFront,
-                raw_frame(KIND_CLOSE, 1, 2, &[]),
+                raw_frame(Mux::KIND_CLOSE, 1, 2, &[]),
                 MuxError::InvalidFrame,
             ),
             (
@@ -1203,7 +1207,7 @@ mod tests {
             ),
             (
                 MuxRole::QueryFront,
-                raw_frame(KIND_DATA, 42, 1, b"x"),
+                raw_frame(Mux::KIND_DATA, 42, 1, b"x"),
                 MuxError::UnknownStream,
             ),
         ] {
@@ -1224,7 +1228,7 @@ mod tests {
 
         let mut ev = Vec::new();
         assert_eq!(
-            front.push_input(&raw_frame(KIND_OPEN, s, 0, &[]), &mut ev),
+            front.push_input(&raw_frame(Mux::KIND_OPEN, s, 0, &[]), &mut ev),
             Err(MuxError::InvalidStreamId)
         );
 
@@ -1233,7 +1237,7 @@ mod tests {
         let _ = web.open_stream().unwrap();
         let _ = pump(&mut web, &mut front);
         assert_eq!(
-            front.push_input(&raw_frame(KIND_OPEN, 3, 0, &[]), &mut ev),
+            front.push_input(&raw_frame(Mux::KIND_OPEN, 3, 0, &[]), &mut ev),
             Err(MuxError::TooManyStreams)
         );
     }
@@ -1247,7 +1251,7 @@ mod tests {
         let s = web.open_stream().unwrap();
         let _ = pump(&mut web, &mut front);
         assert_eq!(
-            front.push_input(&raw_frame(KIND_WINDOW, s, 1, &[]), &mut ev),
+            front.push_input(&raw_frame(Mux::KIND_WINDOW, s, 1, &[]), &mut ev),
             Err(MuxError::WindowOverflow)
         );
 
@@ -1256,7 +1260,7 @@ mod tests {
         web.close_stream(s, CloseReason::Eof).unwrap();
         let _ = pump(&mut web, &mut front);
         assert_eq!(
-            front.push_input(&raw_frame(KIND_DATA, s, 1, b"x"), &mut ev),
+            front.push_input(&raw_frame(Mux::KIND_DATA, s, 1, b"x"), &mut ev),
             Err(MuxError::FrameAfterClose)
         );
 
@@ -1273,10 +1277,10 @@ mod tests {
         let _ = pump(&mut web, &mut front);
         assert_eq!(front.accept_stream(), Some(s));
         front
-            .push_input(&raw_frame(KIND_DATA, s, 16, &[1u8; 16]), &mut ev)
+            .push_input(&raw_frame(Mux::KIND_DATA, s, 16, &[1u8; 16]), &mut ev)
             .unwrap();
         assert_eq!(
-            front.push_input(&raw_frame(KIND_DATA, s, 1, b"x"), &mut ev),
+            front.push_input(&raw_frame(Mux::KIND_DATA, s, 1, b"x"), &mut ev),
             Err(MuxError::WindowExceeded)
         );
 
@@ -1286,11 +1290,11 @@ mod tests {
         assert_eq!(front.accept_stream(), Some(s));
         front.close_stream(s, CloseReason::Reset).unwrap();
         front
-            .push_input(&raw_frame(KIND_DATA, s, 16, &[2u8; 16]), &mut ev)
+            .push_input(&raw_frame(Mux::KIND_DATA, s, 16, &[2u8; 16]), &mut ev)
             .unwrap();
         assert_eq!(front.recv_len(s), 0);
         assert_eq!(
-            front.push_input(&raw_frame(KIND_DATA, s, 1, b"x"), &mut ev),
+            front.push_input(&raw_frame(Mux::KIND_DATA, s, 1, b"x"), &mut ev),
             Err(MuxError::WindowExceeded)
         );
 
@@ -1299,7 +1303,7 @@ mod tests {
 
         let (_, mut partial_front) = make_pair(cfg);
         partial_front
-            .push_input(&[KIND_OPEN, 1, 0], &mut ev)
+            .push_input(&[Mux::KIND_OPEN, 1, 0], &mut ev)
             .unwrap();
         assert_eq!(partial_front.finish_input(), Err(MuxError::Truncated));
     }
@@ -1311,8 +1315,13 @@ mod tests {
         let mut ev = Vec::new();
         let mut hit_overflow = false;
         for i in 1u64..100_000 {
-            let mut batch = raw_frame(KIND_OPEN, i, 0, &[]);
-            batch.extend_from_slice(&raw_frame(KIND_CLOSE, i, CloseReason::Reset as u32, &[]));
+            let mut batch = raw_frame(Mux::KIND_OPEN, i, 0, &[]);
+            batch.extend_from_slice(&raw_frame(
+                Mux::KIND_CLOSE,
+                i,
+                CloseReason::Reset as u32,
+                &[],
+            ));
             if let Err(err) = front.push_input(&batch, &mut ev) {
                 assert_eq!(err, MuxError::OutboundOverflow);
                 hit_overflow = true;
