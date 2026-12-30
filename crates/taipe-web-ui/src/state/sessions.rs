@@ -310,7 +310,8 @@ impl SessionReaderState {
         };
 
         exp.doc_index = Some(doc_idx);
-        if exp.text.is_empty() {
+        let was_empty = exp.text.is_empty();
+        if was_empty {
             exp.start = doc.start;
             exp.text.clone_from(&doc.text);
         } else {
@@ -329,8 +330,10 @@ impl SessionReaderState {
         exp.cut_at_ingest |= doc.truncated;
         exp.redacted |= entry.redacted;
         exp.more = entry.more.filter(|pos| pos.doc == doc_idx);
-        exp.pretty_json =
-            item.hit.kind == Kind::ToolCall && PrettyJson::parse(&exp.text).is_valid_json;
+        if was_empty {
+            exp.pretty_json =
+                item.hit.kind == Kind::ToolCall && PrettyJson::parse(&exp.text).is_valid_json;
+        }
         exp.loading = false;
         exp.error = None;
         None

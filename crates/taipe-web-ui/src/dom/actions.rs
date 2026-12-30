@@ -244,11 +244,16 @@ impl AppInner {
             "session-search-in" => {
                 if let Some(handle) = action_el.get_attribute("data-session-handle") {
                     let now = self.now();
-                    let effects = self
-                        .runtime
-                        .borrow_mut()
-                        .state
-                        .search_in_session(&handle, now);
+                    let (effects, aux_slots) = {
+                        let mut rt = self.runtime.borrow_mut();
+                        rt.topic_menu_open = false;
+                        rt.full_session_reader = false;
+                        let aux_slots: Vec<RequestSlot> = rt.aux_contexts.keys().copied().collect();
+                        rt.aux_contexts.clear();
+                        let effects = rt.state.search_in_session(&handle, now);
+                        (effects, aux_slots)
+                    };
+                    self.cancel_slots(&aux_slots);
                     self.execute_effects(effects, true);
                     self.render_authenticated_workspace();
                 }
@@ -1021,14 +1026,14 @@ impl AppInner {
 
     fn submit_search_form(&self) {
         let now = self.now();
-        let result = {
+        let (committed_draft, result) = {
             let mut rt = self.runtime.borrow_mut();
-            if rt.state.search_form.input_mode == TermInputMode::LiteralChips
-                && !rt.state.search_form.chip_draft.is_empty()
-            {
+            let committed = rt.state.search_form.input_mode == TermInputMode::LiteralChips
+                && !rt.state.search_form.chip_draft.is_empty();
+            if committed {
                 rt.state.search_form.commit_chip_draft();
             }
-            rt.state.submit_search(now)
+            (committed, rt.state.submit_search(now))
         };
         match result {
             Ok(effects) => {
@@ -1036,7 +1041,11 @@ impl AppInner {
                 self.execute_effects(effects, true);
             }
             Err(_) => {
-                self.refresh_validation_only();
+                if committed_draft {
+                    self.refresh_search_toolbar_only(Some("chip_draft"));
+                } else {
+                    self.refresh_validation_only();
+                }
             }
         }
     }

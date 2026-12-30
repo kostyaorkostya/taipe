@@ -233,6 +233,7 @@ fn render_topic_menu(doc: &Document, state: &AppState) -> Element {
 
     let default_opt = el_class(doc, "button", "topic-option");
     set_attr(&default_opt, "type", "button");
+    set_attr(&default_opt, "role", "option");
     set_attr(&default_opt, "data-action", "select-topic-default");
     toggle_class(
         &default_opt,

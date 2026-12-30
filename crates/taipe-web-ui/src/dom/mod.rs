@@ -1221,7 +1221,7 @@ impl AppInner {
                 }
             } else if let Some(show) = &rt.state.show {
                 let in_split = matches!(rt.state.route, Route::Search(_));
-                if show.error.is_some() {
+                if show.error.is_some() || show.ambiguous.is_some() {
                     render_show_into(
                         &self.document,
                         &pane,
