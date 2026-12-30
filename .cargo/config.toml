@@ -1,6 +1,7 @@
 [alias]
 release-musl = "zigbuild --release --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl"
 test-browser = "test -p taipe-wire --target wasm32-unknown-unknown --test browser"
+test-browser-ui = "test -p taipe-web-ui --target wasm32-unknown-unknown --test browser"
 
 # Recommended compile-time options for the bundled SQLite
 # (https://sqlite.org/compile.html#rcmd), less those that remove functions
