@@ -305,6 +305,7 @@ mod tests {
         let suffix = ExcerptBounds::of(10, 10, 20);
         assert!(suffix.has_before);
         assert!(!suffix.has_after);
+        assert!(suffix.is_excerpt());
     }
 
     proptest! {

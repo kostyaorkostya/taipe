@@ -904,6 +904,40 @@ mod tests {
             let parsed = Route::from_hash(&hash).unwrap();
             assert_eq!(parsed, route, "hash: {hash}");
         }
+
+        assert_eq!(
+            Route::Search(SearchRoute::default()).to_hash(),
+            "#/t/default/search"
+        );
+        assert_eq!(
+            Route::Sessions(SessionsRoute::default()).to_hash(),
+            "#/t/default/sessions"
+        );
+        assert_eq!(
+            Route::Session(SessionRoute::new(RouteTopic::Default, "0d54")).to_hash(),
+            "#/t/default/session/0d54"
+        );
+        assert_eq!(
+            Route::Show(ShowRoute::new(RouteTopic::Default, "zyxwvuts")).to_hash(),
+            "#/t/default/show/zyxwvuts"
+        );
+        assert_eq!(percent_decode("c++"), Ok("c++".to_owned()));
+        assert_eq!(percent_decode("a+b"), Ok("a+b".to_owned()));
+        assert_eq!(
+            Route::from_hash("#/t/default/search?q=c++"),
+            Ok(Route::Search(SearchRoute {
+                terms: vec!["c++".to_owned()],
+                ..SearchRoute::default()
+            }))
+        );
+        assert_eq!(
+            Route::from_hash("#/t/default/search?q=%"),
+            Err(RouteError::InvalidPercentEncoding)
+        );
+        assert_eq!(
+            Route::from_hash("#/t/default/search?q=%2"),
+            Err(RouteError::InvalidPercentEncoding)
+        );
     }
 
     #[test]
@@ -1026,16 +1060,79 @@ mod tests {
             Ok(CommandRoute::Route(Box::new(route)))
         );
 
-        let show_cmd = QueryCommand::parse_shell_line("taipe show zyxwvuts -C 5").unwrap();
+        let show_cmd = QueryCommand::parse_shell_line("taipe show zyxwvuts -C 5 -B 1").unwrap();
         assert_eq!(
             Route::from_query_command(show_cmd, topic_id()),
             Ok(CommandRoute::Route(Box::new(Route::Show(ShowRoute {
                 topic: topic_id(),
                 entry: "zyxwvuts".to_owned(),
-                before: Some(5),
+                before: Some(1),
                 after: Some(5),
                 from: None,
             }))))
+        );
+
+        let list_route = Route::Sessions(SessionsRoute {
+            topic: topic_id(),
+            since: Some("24h".parse().unwrap()),
+            until: Some("1h".parse().unwrap()),
+            limit: 12,
+            cursor: None,
+        });
+        let list_cli = list_route.to_query_command().format_cli();
+        assert_eq!(
+            Route::from_query_command(
+                QueryCommand::parse_shell_line(&list_cli).unwrap(),
+                RouteTopic::Default,
+            ),
+            Ok(CommandRoute::Route(Box::new(list_route)))
+        );
+
+        let reader_route = Route::Session(SessionRoute {
+            topic: topic_id(),
+            handle: "0d54d8fc".to_owned(),
+            kinds: vec![Kind::Prompt, Kind::Response],
+            limit: 30,
+            cursor: Some(cursor(b"sess-c")),
+        });
+        let reader_cli = reader_route.to_query_command().format_cli();
+        assert_eq!(
+            Route::from_query_command(
+                QueryCommand::parse_shell_line(&reader_cli).unwrap(),
+                RouteTopic::Default,
+            ),
+            Ok(CommandRoute::Route(Box::new(reader_route)))
+        );
+
+        let show_route = Route::Show(ShowRoute {
+            topic: topic_id(),
+            entry: "zyxwvuts".to_owned(),
+            before: Some(2),
+            after: Some(4),
+            from: Some(Position(TextPosition { doc: 1, offset: 8 })),
+        });
+        let show_cli = show_route.to_query_command().format_cli();
+        assert_eq!(
+            Route::from_query_command(
+                QueryCommand::parse_shell_line(&show_cli).unwrap(),
+                RouteTopic::Default,
+            ),
+            Ok(CommandRoute::Route(Box::new(show_route)))
+        );
+
+        assert_eq!(
+            Route::from_query_command(
+                QueryCommand::parse_shell_line("taipe session not-hex").unwrap(),
+                RouteTopic::Default,
+            ),
+            Err(RouteError::InvalidSession("not-hex".to_owned()))
+        );
+        assert_eq!(
+            Route::from_query_command(
+                QueryCommand::parse_shell_line("taipe show 0d54").unwrap(),
+                RouteTopic::Default,
+            ),
+            Err(RouteError::InvalidEntryRef("0d54".to_owned()))
         );
     }
 

@@ -2058,4 +2058,162 @@ mod tests {
         assert_eq!(app.handle_key(key("]"), now()), []);
         assert_eq!(app.handle_key(key("f"), now()), []);
     }
+
+    #[test]
+    fn excluded_session_session_false_cursor_and_search_time_clear_work_on_ambiguous() {
+        let mut app = AppState::default();
+        let _ = app.on_authenticated(now());
+        let cursor = SealedCursor::new(b"excl-cursor".to_vec().into()).unwrap();
+
+        let _ = app.navigate(
+            Route::Search(SearchRoute {
+                topic: RouteTopic::Default,
+                terms: vec!["error".to_owned()],
+                exclude_sessions: vec!["aa".to_owned()],
+                since: Some("7d".parse().unwrap()),
+                until: Some("1h".parse().unwrap()),
+                cursor: Some(Cursor(cursor.clone())),
+                ..SearchRoute::default()
+            }),
+            now(),
+        );
+        app.on_search_error(&DeliverError::Failure(Failure::Ambiguous {
+            input: Some(Input::ExcludedSession(0)),
+            candidates: vec![candidate("aa11bb22", true)],
+            more: false,
+        }));
+        assert_eq!(app.hits.ambiguous.as_ref().unwrap().given, "aa");
+        let effects = app
+            .select_ambiguous_candidate(AmbiguousTarget::Search, 0, now())
+            .unwrap();
+        assert_eq!(
+            app.search_form.exclude_sessions,
+            vec!["aa11bb22".to_owned()]
+        );
+        assert_eq!(app.search_form.since, "");
+        assert_eq!(app.search_form.until, "");
+        assert!(matches!(
+            &app.route,
+            Route::Search(r) if r.since.is_none() && r.until.is_none() && r.cursor.is_some()
+        ));
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            AppEffect::Enqueue { slot: RequestSlot::Search, payload }
+                if matches!(payload.as_ref(), QueryPayload::Search { args, .. } if args.query.after == Some(cursor.clone()))
+        )));
+
+        let _ = app.navigate(
+            Route::Session(SessionRoute {
+                topic: RouteTopic::Default,
+                handle: "0d".to_owned(),
+                kinds: Vec::new(),
+                limit: 20,
+                cursor: Some(Cursor(cursor)),
+            }),
+            now(),
+        );
+        app.on_session_error(&DeliverError::Failure(Failure::Ambiguous {
+            input: Some(Input::Session(0)),
+            candidates: vec![candidate("0d99aaaa", false)],
+            more: false,
+        }));
+        let effects = app
+            .select_ambiguous_candidate(AmbiguousTarget::Session, 0, now())
+            .unwrap();
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            AppEffect::Enqueue { slot: RequestSlot::Session, payload }
+                if matches!(payload.as_ref(), QueryPayload::Search { args, .. } if args.query.after.is_none())
+        )));
+    }
+
+    #[test]
+    fn submit_search_select_topic_select_hit_and_copy_cli_cover_all_views() {
+        let topic_a = RouteTopic::Id(TOPIC_A.parse().unwrap());
+        let topic_b = RouteTopic::Id(TOPIC_B.parse().unwrap());
+        let mut app = AppState::default();
+        let _ = app.on_authenticated(now());
+
+        app.search_form.query_input = "ab".to_owned();
+        assert!(matches!(
+            app.submit_search(now()),
+            Err(SearchValidationError::Query(_))
+        ));
+
+        app.search_form.query_input = "error".to_owned();
+        let effects = app.submit_search(now()).unwrap();
+        assert!(effects.contains(&AppEffect::CancelSlot(RequestSlot::Show)));
+        assert!(effects.iter().any(|e| matches!(e, AppEffect::SetHash(_))));
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            AppEffect::Enqueue {
+                slot: RequestSlot::Search,
+                ..
+            }
+        )));
+
+        let _ = app.on_search_page(
+            Page {
+                hits: vec![sample_hit("zzzzzzzz"), sample_hit("yyyyyyyy")],
+                next: None,
+            },
+            false,
+        );
+        assert_eq!(app.select_hit(99), []);
+        let hit_effects = app.select_hit(1);
+        assert_eq!(app.hits.selected_index, Some(1));
+        assert!(hit_effects.iter().any(|e| matches!(
+            e,
+            AppEffect::Enqueue { slot: RequestSlot::Show, payload }
+                if matches!(payload.as_ref(), QueryPayload::Show { args, .. } if args.entry == "yyyyyyyy")
+        )));
+
+        let _ = app.select_topic(topic_a, now());
+        assert!(matches!(
+            &app.route,
+            Route::Search(r) if r.topic == topic_a && r.cursor.is_none() && r.selected.is_none()
+        ));
+
+        let _ = app
+            .apply_jump(
+                &format!("taipe --topic {TOPIC_A} sessions --since 24h --limit 10"),
+                now(),
+            )
+            .unwrap();
+        assert_eq!(
+            app.copy_cli(),
+            format!("taipe --topic {TOPIC_A} sessions --since 24h --limit 10")
+        );
+        let _ = app.select_topic(topic_b, now());
+        assert!(matches!(
+            &app.route,
+            Route::Sessions(r) if r.topic == topic_b && r.cursor.is_none()
+        ));
+
+        let _ = app
+            .apply_jump(
+                &format!("taipe --topic {TOPIC_B} session 0d54d8fc --kind prompt --limit 15"),
+                now(),
+            )
+            .unwrap();
+        assert_eq!(
+            app.copy_cli(),
+            format!("taipe --topic {TOPIC_B} session 0d54d8fc --kind prompt --limit 15")
+        );
+        let _ = app.select_topic(topic_a, now());
+        assert!(matches!(&app.route, Route::Search(r) if r.topic == topic_a));
+
+        let _ = app
+            .apply_jump(
+                &format!("taipe --topic {TOPIC_A} show zyxwvuts -B 1 -A 2 --from 1:4096"),
+                now(),
+            )
+            .unwrap();
+        assert_eq!(
+            app.copy_cli(),
+            format!("taipe --topic {TOPIC_A} show zyxwvuts -B 1 -A 2 --from 1:4096")
+        );
+        let _ = app.select_topic(topic_b, now());
+        assert!(matches!(&app.route, Route::Search(r) if r.topic == topic_b));
+    }
 }

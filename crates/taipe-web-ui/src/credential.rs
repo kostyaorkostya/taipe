@@ -365,6 +365,33 @@ mod tests {
             Err(CredentialError::InvalidJson)
         );
         assert_eq!(
+            WebCredential::parse_json(&format!(
+                r#"{{"private_key":"{good}","server_key":"{good}","server_key":"{good}"}}"#
+            )),
+            Err(CredentialError::InvalidJson)
+        );
+        assert_eq!(
+            WebCredential::parse_json(&format!(r#"{{"private_key":"bad","server_key":"{good}"}}"#)),
+            Err(CredentialError::InvalidPrivateKey)
+        );
+        assert_eq!(
+            WebCredential::parse_json(&format!(r#"{{"private_key":"{good}","server_key":"bad"}}"#)),
+            Err(CredentialError::InvalidServerKey)
+        );
+        assert_eq!(
+            WebCredential::parse_json(&format!(r#"{{"private_key":7,"server_key":"{good}"}}"#)),
+            Err(CredentialError::InvalidPrivateKey)
+        );
+        assert_eq!(
+            WebCredential::parse_json(&format!(r#"{{"private_key":"{good}","server_key":7}}"#)),
+            Err(CredentialError::InvalidServerKey)
+        );
+        let valid_json = format!(r#"{{"private_key":"{good}","server_key":"{good}"}}"#);
+        assert_eq!(
+            WebCredential::parse_login("not-hex", &valid_json),
+            Err(CredentialError::InvalidServerKey)
+        );
+        assert_eq!(
             WebCredential::parse_json("[]"),
             Err(CredentialError::InvalidJson)
         );

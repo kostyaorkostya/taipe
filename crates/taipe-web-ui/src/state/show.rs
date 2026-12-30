@@ -882,4 +882,62 @@ mod tests {
         assert!(!show.entries[2].loading_more);
         assert_eq!(show.entries[2].more, None);
     }
+
+    #[test]
+    fn non_tool_call_json_stays_raw_and_overlapping_utf8_continuation_merges_cleanly() {
+        let prefs = UiPrefs::default();
+        let mut show = ShowState::new(&ShowRoute::new(RouteTopic::Default, "mmmmmmmm"));
+        show.apply_initial(
+            Shown {
+                entries: vec![entry(
+                    "mmmmmmmm",
+                    true,
+                    vec![
+                        doc(Kind::Response, r#"{"valid":true}"#, 0, 14, false),
+                        doc(Kind::Prompt, "a🦀", 0, 8, false),
+                    ],
+                    Some(TextPosition { doc: 1, offset: 5 }),
+                )],
+                more_before: false,
+                more_after: false,
+            },
+            &prefs,
+        );
+        assert!(!show.entries[0].docs[0].pretty_json);
+        assert!(!show.entries[0].docs[1].cut_at_ingest);
+
+        let req = show.begin_load_more_entry("mmmmmmmm").unwrap();
+        show.apply_entry_continuation(
+            "mmmmmmmm",
+            req.from.unwrap(),
+            Shown {
+                entries: vec![entry(
+                    "mmmmmmmm",
+                    true,
+                    vec![doc(Kind::Prompt, "🦀bé", 1, 8, true)],
+                    None,
+                )],
+                more_before: false,
+                more_after: false,
+            },
+            &prefs,
+        );
+        assert_eq!(show.entries[0].docs[1].text, "a🦀bé");
+        assert!(show.entries[0].docs[1].cut_at_ingest);
+
+        show.entries[0].more = Some(TextPosition { doc: 1, offset: 8 });
+        let req2 = show.begin_load_more_entry("mmmmmmmm").unwrap();
+        show.apply_entry_continuation(
+            "mmmmmmmm",
+            req2.from.unwrap(),
+            Shown {
+                entries: Vec::new(),
+                more_before: false,
+                more_after: false,
+            },
+            &prefs,
+        );
+        assert!(!show.entries[0].loading_more);
+        assert!(show.entries[0].load_more_error.is_some());
+    }
 }

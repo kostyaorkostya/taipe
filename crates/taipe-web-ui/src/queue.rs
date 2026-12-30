@@ -1037,4 +1037,141 @@ mod tests {
             vec![QueueAction::CloseConnection, QueueAction::Connect]
         );
     }
+
+    #[test]
+    fn terminal_end_protocol_close_and_busy_with_queued_work_behave_correctly() {
+        for reason in [Reason::Protocol, Reason::Done] {
+            let mut queue = RequestQueue::new();
+            let (id, _) = queue.enqueue(RequestSlot::Search, search_payload("term"), 0);
+            let _ = queue.on_connected(Limits { max_in_flight: 1 }, 60_000, 10);
+            let actions = queue.on_server_end(reason, 20);
+            assert_eq!(
+                actions,
+                vec![QueueAction::Deliver {
+                    id,
+                    slot: RequestSlot::Search,
+                    outcome: Err(DeliverError::Queue(QueueError::ConnectionLost(
+                        ConnectionLoss::End(reason),
+                    ))),
+                }]
+            );
+            assert_eq!(queue.phase(), ConnectionPhase::IdleClosed);
+        }
+
+        let mut connecting = RequestQueue::new();
+        let (cid, _) = connecting.enqueue(RequestSlot::Search, search_payload("conn"), 0);
+        let actions = connecting.on_transport_closed(&ConnectionLoss::UnexpectedClose, 10);
+        assert_eq!(
+            actions,
+            vec![QueueAction::Deliver {
+                id: cid,
+                slot: RequestSlot::Search,
+                outcome: Err(DeliverError::Queue(QueueError::ConnectionLost(
+                    ConnectionLoss::UnexpectedClose,
+                ))),
+            }]
+        );
+        assert_eq!(connecting.phase(), ConnectionPhase::IdleClosed);
+
+        let mut proto = RequestQueue::new();
+        let (pid, _) = proto.enqueue(RequestSlot::Search, search_payload("proto"), 0);
+        let _ = proto.on_connected(Limits { max_in_flight: 1 }, 60_000, 10);
+        let loss = ConnectionLoss::Protocol("bad mac".to_owned());
+        let actions = proto.on_transport_closed(&loss, 20);
+        assert_eq!(
+            actions,
+            vec![QueueAction::Deliver {
+                id: pid,
+                slot: RequestSlot::Search,
+                outcome: Err(DeliverError::Queue(QueueError::ConnectionLost(loss))),
+            }]
+        );
+
+        let mut busy_both = RequestQueue::new();
+        let (b1, _) = busy_both.enqueue(RequestSlot::Search, search_payload("a"), 0);
+        let (b2, _) = busy_both.enqueue(RequestSlot::Show, show_payload("zzzzzzzz"), 0);
+        let _ = busy_both.on_connected(Limits { max_in_flight: 1 }, 60_000, 10);
+        assert_eq!(busy_both.in_flight_len(), 1);
+        assert_eq!(busy_both.queued_len(), 1);
+        assert_eq!(
+            busy_both.on_server_end(
+                Reason::Busy {
+                    retry_after_ms: 600
+                },
+                20
+            ),
+            []
+        );
+        assert_eq!(busy_both.queued_len(), 0);
+        assert_eq!(busy_both.next_deadline_ms(), Some(620));
+        assert_eq!(busy_both.tick(620), vec![QueueAction::Connect]);
+        let dispatched = busy_both.on_connected(Limits { max_in_flight: 2 }, 60_000, 630);
+        assert_eq!(dispatched.len(), 2);
+        assert!(matches!(dispatched[0], QueueAction::Send { id, .. } if id == b1));
+        assert!(matches!(dispatched[1], QueueAction::Send { id, .. } if id == b2));
+    }
+
+    #[test]
+    fn selective_cancel_retry_and_enqueue_supersede_waiting_retries() {
+        let mut cancel_q = RequestQueue::new();
+        let (search_id, _) = cancel_q.enqueue(RequestSlot::Search, search_payload("s"), 0);
+        let (show_id, _) = cancel_q.enqueue(RequestSlot::Show, show_payload("zzzzzzzz"), 0);
+        let _ = cancel_q.on_connected(Limits { max_in_flight: 2 }, 60_000, 10);
+        let _ = cancel_q.on_response(
+            search_id,
+            Err(Failure::Busy {
+                retry_after_ms: 1_000,
+            }),
+            20,
+            &FixedRandom(0),
+        );
+        let _ = cancel_q.on_response(
+            show_id,
+            Err(Failure::Busy {
+                retry_after_ms: 2_000,
+            }),
+            20,
+            &FixedRandom(0),
+        );
+        let cancelled_search = cancel_q.cancel_retry(Some(RequestSlot::Search), 30);
+        assert_eq!(
+            cancelled_search,
+            vec![QueueAction::Deliver {
+                id: search_id,
+                slot: RequestSlot::Search,
+                outcome: Err(DeliverError::Queue(QueueError::Cancelled)),
+            }]
+        );
+        assert_eq!(cancel_q.next_deadline_ms(), Some(2_020));
+        let cancelled_rest = cancel_q.cancel_retry(None, 40);
+        assert_eq!(
+            cancelled_rest,
+            vec![QueueAction::Deliver {
+                id: show_id,
+                slot: RequestSlot::Show,
+                outcome: Err(DeliverError::Queue(QueueError::Cancelled)),
+            }]
+        );
+        assert_eq!(cancel_q.next_deadline_ms(), None);
+
+        let (old_id, _) = cancel_q.enqueue(RequestSlot::Search, search_payload("old"), 50);
+        let _ = cancel_q.on_response(
+            old_id,
+            Err(Failure::Busy {
+                retry_after_ms: 1_000,
+            }),
+            60,
+            &FixedRandom(0),
+        );
+        let (new_id, actions) = cancel_q.enqueue(RequestSlot::Search, search_payload("new"), 70);
+        assert_eq!(
+            actions,
+            vec![QueueAction::Send {
+                id: new_id,
+                payload: search_payload("new"),
+            }]
+        );
+        assert_eq!(cancel_q.next_deadline_ms(), None);
+        assert_eq!(cancel_q.tick(2_000), []);
+    }
 }
