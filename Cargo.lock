@@ -2755,6 +2755,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "taipe-web-assets"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "hex",
+ "serde",
+ "serde_json",
+ "taipe-web",
+ "tempfile",
+ "thiserror",
+ "zstd",
+]
+
+[[package]]
 name = "taipe-wire"
 version = "0.1.0"
 dependencies = [
