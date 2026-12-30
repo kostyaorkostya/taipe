@@ -24,7 +24,8 @@ proxy setup are in [operations.md](../operations.md).
   server host (`listen.web` or systemd socket activation with
   `FileDescriptorName=web`, packaged at `/run/taipe-web/web.sock`),
   behind a reverse proxy (such as Caddy) that terminates HTTPS and WSS.
-- The web socket speaks HTTP/1.1 only (no HTTP/2 or HTTP/3).
+- The web socket speaks HTTP/1.x only (HTTP/1.1 is required for WebSocket
+  upgrades; no HTTP/2 or HTTP/3).
 - The web server and web UI are strictly read-only toward topics: they
   expose no admin, backup, ingest or key-generation endpoints. Every query
   request crosses the WebSocket bridge as opaque v1 `taipe/query/1` Noise
@@ -101,8 +102,8 @@ Every HTTP response — `101 Switching Protocols`, `200`, `304` and every
     bytes zero-copy with `Content-Encoding: zstd` and
     `ETag: "<hash>-zstd"`.
   - Otherwise, it decompresses each asset lazily at most once into a
-    process-shared `OnceLock` buffer bounded by and verified against the
-    manifest's known uncompressed size, and serves the identity bytes with
+    process-shared buffer bounded by and verified against the manifest's
+    known uncompressed size, and serves the identity bytes with
     `ETag: "<hash>"`. If decompression fails or yields a different size,
     the web server answers `500 Internal Server Error` with
     `Content-Length: 0`, `Connection: close` and the mandatory security
@@ -272,7 +273,7 @@ a fixed 13-byte little-endian header:
 | 4 | Kind-specific argument (`u32`) |
 | `N` | Payload bytes: `N` equals the argument for `Data`, and `0` for `Open`, `Window` and `Close` |
 
-- Every header field (frame kind, sender role, stream id, argument range,
+- Every header field (frame kind, sender, stream id, argument range,
   stream state and receive allowance) is validated on the 13-byte header
   before buffering or allocating any payload. Only an incomplete trailing
   frame (at most 13 bytes plus one byte less than the data chunk cap) is
@@ -299,10 +300,10 @@ a fixed 13-byte little-endian header:
 
 ### Stream lifecycle and pending-accept bound
 
-- Close-is-Final: once an endpoint enqueues `Close` for a stream, it never
-  enqueues any later `Data`, `Window` or `Close` frame for that stream.
-  Receiving any frame for a stream after the peer has already sent `Close`
-  for it fails the channel.
+- Close is final: once an endpoint enqueues `Close` for a stream, it
+  never enqueues any later `Data`, `Window` or `Close` frame for that
+  stream. Receiving any frame for a stream after the peer has already sent
+  `Close` for it fails the channel.
 - Each tracked stream moves through three states:
   - Open: bidirectional `Data` and `Window` frames are active. Receiving
     `Close` with reason `0` (EOF) moves the stream to remote-EOF.
@@ -313,8 +314,8 @@ a fixed 13-byte little-endian header:
     the accept loop.
   - Remote-EOF: the peer will send no further frames. An unaccepted stream
     on the query front that receives `Close` with reason `0` (EOF) stays
-    in both the tracked stream map and the pending-accept set until it is
-    accepted, drained and closed. The local consumer drains any buffered
+    in the pending-accept set until accepted, and in the tracked stream
+    map until drained and closed. The local consumer drains any buffered
     receive bytes without emitting further `Window` frames, may still send
     remaining `Data` within its remaining send credit, and then sends
     `Close` and removes the stream.
@@ -332,13 +333,12 @@ a fixed 13-byte little-endian header:
   frame boundary, and neither side needs a tombstone cache for late
   frames.
 - Pending-accept bound: on the query front, unaccepted streams are held in
-  a pending-accept set inside the mux state machine that is a strict
-  subset of the tracked stream map, ordered by ascending stream id
-  (preserving FIFO open order because stream ids strictly increase). At
-  every frame boundary — including under rapid `Open` followed by `Close`
-  with reason `1` (reset) before acceptance — the pending-accept count
-  never exceeds the tracked stream count, which never exceeds
-  `web.max_connections`.
+  a pending-accept set inside the mux state machine that is a subset of
+  the tracked stream map, ordered by ascending stream id (preserving FIFO
+  open order because stream ids strictly increase). At every frame
+  boundary — including under rapid `Open` followed by `Close` with reason
+  `1` (reset) before acceptance — the pending-accept count never exceeds
+  the tracked stream count, which never exceeds `web.max_connections`.
 - Close reasons: the query front sends `Close` with reason `0` (EOF) after
   a clean connection shutdown (such as after `End` with `SHUTDOWN`,
   `IDLE`, `EXPIRED`, `BUSY` or `DONE`) and `1` (reset) when dropping a
@@ -387,13 +387,14 @@ a fixed 13-byte little-endian header:
   mux socketpair while its outbound buffer is at or above the high-water
   mark.
 - Channel-fatal errors: every channel hello, framing, stream-id,
-  stream-cap, Close-is-Final, flow-control or outbound-ceiling error is
-  channel-fatal: the mux state machine latches failed and refuses further
-  operations. On failure, the web server closes all active WebSocket
-  connections and exits non-zero so the starter restarts the query group;
-  the query front drops the mux socketpair and fails all mux streams,
-  continuing to serve TCP query clients unstarved when a query listener is
-  also configured, or exiting when running in web-only mode.
+  stream-cap, frame after `Close`, flow-control or outbound-ceiling error
+  is channel-fatal; the mux state machine latches failed and refuses
+  further operations. The query front also fails and drops the mux channel
+  if outbound mux writes stall past its write timeout (default 30 s). On
+  failure, the web server closes active WebSocket connections and exits
+  non-zero ([processes.md](processes.md#restarts)); the query front drops
+  the mux socketpair and fails all mux streams without blocking TCP query
+  clients ([processes.md](processes.md#stream-multiplexing-channel)).
 - How the query front accepts `web-bridge` streams alongside TCP query
   connections under `Source::Web`, one shared global handshake cap and one
   key-holder queue is stated in
@@ -401,35 +402,22 @@ a fixed 13-byte little-endian header:
 
 ### Stopping and channel drain
 
-When the starter sends the request to stop
-([processes.md](processes.md#stopping)):
+On the request to stop ([processes.md](processes.md#stopping)), the
+`web-bridge` channel closes with a half-close handshake to prevent
+`AF_UNIX` `ECONNRESET` from discarding final frames:
 
-- The query front stops accepting new TCP and mux connections and drains
-  established connections up to its drain timeout, sending `End` with
-  `SHUTDOWN` and `Close` with reason `0` (EOF) on clean connections and
-  `Close` with reason `1` (reset) on connections aborted at the drain
-  timeout.
-- Once connection draining returns, the query front runs a dedicated
-  post-drain mux shutdown budget (default 4 s, independent of any
-  remaining drain timeout and strictly inside the starter's stop margin):
-  it flushes all remaining outbound mux bytes while concurrently reading
-  and discarding incoming peer bytes, shuts down the writing half of the
-  mux socketpair once outbound bytes are flushed, and drains peer reads
-  until EOF or the post-drain budget expires before closing the
-  descriptor.
-- The web server stops accepting on the web socket, closes HTTP
-  connections still reading their request head, keeps reading from the mux
-  socketpair so the query front's final `Data` and `Close` frames are
-  pulled into stream receive buffers regardless of slow browsers, and
-  closes its mux socketpair descriptor immediately upon reading EOF —
-  before waiting on browser socket writes — so the query front observes
-  EOF with an empty receive queue without `AF_UNIX` `ECONNRESET`.
-- After closing the mux descriptor, the web server closes non-remote-EOF
-  WebSocket connections and finishes flushing already-buffered bytes and
-  WebSocket Close `1000` on remaining remote-EOF WebSocket connections
-  within a bounded post-EOF flush budget (default 2 s, keeping the
-  combined post-drain and post-EOF budgets within the starter's stop
-  margin) before exiting cleanly.
+- After connection draining completes (having enqueued `Close` with reason
+  `0` (EOF) on cleanly ended streams and `1` (reset) on aborted streams),
+  the query front flushes remaining outbound mux bytes while concurrently
+  draining and discarding incoming peer bytes, shuts down the writing half
+  of the mux socketpair, and drains peer reads until EOF within a
+  dedicated post-drain budget (default 4 s, independent of remaining drain
+  timeout and inside the starter's stop margin).
+- While stopping, the web server keeps reading the mux socketpair into
+  stream receive buffers and closes its mux descriptor immediately upon
+  reading EOF — before flushing remaining remote-EOF WebSocket bytes to
+  browsers (bounded by a post-EOF flush budget, default 2 s) — so the
+  query front observes EOF on an empty receive queue.
 
 ## Web UI client
 
