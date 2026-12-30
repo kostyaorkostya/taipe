@@ -111,12 +111,8 @@ in
     (lib.mkIf cfg.enable {
       assertions = [
         {
-          assertion =
-            querySocketEnabled
-            || cfg.web.enable
-            || (cfg.settings.listen.query or null != null)
-            || (cfg.settings.listen.web or null != null);
-          message = "services.taipe-server: disabling sockets.query requires services.taipe-server.web.enable, settings.listen.query, or settings.listen.web";
+          assertion = querySocketEnabled || cfg.web.enable;
+          message = "disabling services.taipe-server.sockets.query requires services.taipe-server.web.enable";
         }
       ];
 
