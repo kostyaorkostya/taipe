@@ -30,8 +30,9 @@ How the processes work together is in
 
 ## Installing the packages
 
-A release carries three Debian packages for each of amd64 and arm64,
-listed in its `SHA256SUMS`: `taipe-server`, `taipe-collector` and
+A release carries three Debian packages for each of amd64 and arm64 and
+`taipe-web-assets.sha256` ([Serving the web UI](#serving-the-web-ui)),
+all listed in its `SHA256SUMS`: `taipe-server`, `taipe-collector` and
 `taipe`, the query CLI. `taipe-server` and `taipe-collector` need systemd
 257 or later (`Depends: systemd (>= 257)`): Debian 13 (trixie), Ubuntu
 26.04 or later.
@@ -41,9 +42,11 @@ listed in its `SHA256SUMS`: `taipe-server`, `taipe-collector` and
   and the starting redaction rules as `/usr/share/taipe/rules.toml`,
   which `server.toml` names in `ingest.worker.rules_file`. Installing it
   makes the server's key, `/etc/taipe/server.key`, when there is none,
-  enables the server's sockets and unit, and, on a host booted with
-  systemd, starts the sockets, so the server starts at boot or when a
-  socket is first used.
+  enables the server's five default sockets and unit (leaving
+  `taipe-web.socket` disabled until the operator enables it;
+  [Serving the web UI](#serving-the-web-ui)), and, on a host booted with
+  systemd, starts the enabled sockets, so the server starts at boot or
+  when a socket is first used.
 - `taipe-collector` installs the collector's executable, unit, user and
   `/srv/taipe` ([Running the collector](#running-the-collector)),
   `/etc/taipe/collector.toml`, and the mount unit as an example, as
@@ -102,14 +105,20 @@ runuser -u reader -- taipe --config ~reader/.config/taipe/query.toml --topic "$t
 The flake's `nixosModules.server` and `nixosModules.collector` install
 the units of `packaging/systemd` ([Running the server](#running-the-server),
 [Running the collector](#running-the-collector)) and enable the server's
-unit and its five sockets, and the collector's unit.
+unit and its five default sockets (plus `taipe-web.socket` when
+`services.taipe-server.web.enable` is true, and without
+`taipe-query.socket` when `services.taipe-server.sockets.query` is
+`false`), and the collector's unit.
 
 | Option | Type | Meaning | Default |
 |---|---|---|---|
 | `services.taipe-server.enable` | boolean | Runs the server. | `false` |
 | `services.taipe-server.package` | package | The build whose executable and units are installed. | the flake's `default` package |
 | `services.taipe-server.keyFile` | string | Absolute path of the server's key, handed to the units with `LoadCredential=`. | required |
-| `services.taipe-server.sockets.ingest`, `services.taipe-server.sockets.query` | null or string | The address `taipe-ingest.socket` or `taipe-query.socket` listens on, as `ListenStream=` takes it; null keeps the unit's own. | `null` |
+| `services.taipe-server.sockets.ingest` | null or string | The address `taipe-ingest.socket` listens on, as `ListenStream=` takes it; null keeps the unit's own. | `null` |
+| `services.taipe-server.sockets.query` | null, string or `false` | The address `taipe-query.socket` listens on, as `ListenStream=` takes it; null keeps the unit's own; `false` disables `taipe-query.socket` for web-only query mode. | `null` |
+| `services.taipe-server.web.enable` | boolean | Enables `taipe-web.socket` so the web server listens on `/run/taipe-web/web.sock` ([Serving the web UI](#serving-the-web-ui)). | `false` |
+| `services.taipe-server.web.socketGroup` | null or string | Group set as `SocketGroup=` on `taipe-web.socket` when `web.enable` is true (such as `"caddy"`); null keeps the unit's own. | `null` |
 | `services.taipe-server.settings` | TOML | `/etc/taipe/server.toml` ([The server's configuration file](#the-servers-configuration-file)). The module sets `key`, and `data` and `listen.admin` unless given. | `{}` |
 | `services.taipe-collector.enable` | boolean | Runs the collector. | `false` |
 | `services.taipe-collector.package` | package | The build whose unit and `tmpfiles.d` entry are installed; its executable goes on no `PATH`, the unit runs it from the store. | the flake's `default` package |
@@ -122,7 +131,13 @@ unit and its five sockets, and the collector's unit.
 The server module names no rules: a site gives `ingest.worker.rules` or
 `ingest.worker.rules_file` in `settings`, as the configuration table
 says. The package's starting rules are at
-`<package>/share/taipe/rules.toml`. The collector's user,
+`<package>/share/taipe/rules.toml`. The flake's `default` package builds
+without `TAIPE_WEB_ASSETS_DIR`, which leaves the web UI assets
+unembedded; when `services.taipe-server.web.enable` is true (or
+`listen.web` is set), override the package with
+`package.override { webAssets = <path>; }` pointing at an asset directory
+built by `scripts/build-web-ui.sh`
+([Serving the web UI](#serving-the-web-ui)). The collector's user,
 `taipe-collector`, has uid and gid 399 under the module; the Debian
 package's comes from `sysusers.d/taipe-collector.conf`.
 
@@ -324,17 +339,24 @@ disposable machine.
 `taipe-server.service` runs the server as a dynamic user, its main process
 the starter, with the sockets of `taipe-ingest.socket`,
 `taipe-query.socket`, `taipe-admin.socket`, `taipe-backup.socket` and
-`taipe-metrics.socket`.
+`taipe-metrics.socket`, and optionally `taipe-web.socket` when the
+operator enables it (`After=` and `Sockets=` only, with neither
+`Requires=` nor `Wants=`; [Serving the web UI](#serving-the-web-ui)).
 Handed its sockets, the server needs no network of its own, and the unit
 gives it none (`PrivateNetwork=`). The admin, backup and metrics sockets
-are in `/run/taipe`, reachable by root alone. `server.toml` is the
-configuration it reads. `server.toml` sets no `listen.metrics`: give
-`taipe-server status` `--metrics-socket /run/taipe/metrics.sock`.
+are in `/run/taipe`, reachable by root alone; `taipe-web.socket` listens
+at `/run/taipe-web/web.sock` (`DirectoryMode=0750`, `SocketMode=0660`) so
+a reverse proxy's group can reach it without reaching `/run/taipe`.
+`server.toml` is the configuration it reads. `server.toml` sets no
+`listen.metrics`: give `taipe-server status`
+`--metrics-socket /run/taipe/metrics.sock`.
 `taipe-server-restore.service` runs the server in restore mode in the
 server's place, as the same dynamic user on the same state directory,
-with sockets of its own, `taipe-restore-admin.socket` and
-`taipe-restore-backup.socket`, at `/run/taipe-restore/admin.sock` and
-`/run/taipe-restore/backup.sock`, and none for metrics
+conflicting with `taipe-server.service` and its sockets (including
+`taipe-web.socket`), with sockets of its own,
+`taipe-restore-admin.socket` and `taipe-restore-backup.socket`, at
+`/run/taipe-restore/admin.sock` and `/run/taipe-restore/backup.sock`, and
+none for metrics or the web server
 ([Backups, restores and archiving](#backups-restores-and-archiving)).
 
 - The executable. The user the server runs as must be able to read the
@@ -388,7 +410,9 @@ with sockets of its own, `taipe-restore-admin.socket` and
   the starter binds at `listen.web` is kept as the one at `listen.admin`
   is, so a reverse proxy running as another unprivileged user needs the
   socket handed over with a mode or group that admits it (`SocketMode=`,
-  `SocketGroup=`).
+  `SocketGroup=`). [Serving the web UI](#serving-the-web-ui) gives the
+  unit setup, reverse proxy configuration, web-only query mode and asset
+  verification.
 - Signals. SIGTERM or SIGINT to the starter stops the server. The other
   processes keep both blocked, so a terminal's interrupt or a stray
   SIGTERM acts on the starter alone. The unit sets `KillMode=mixed`,
@@ -499,7 +523,8 @@ with sockets of its own, `taipe-restore-admin.socket` and
      unit, which stops the server.
   4. `systemctl start taipe-ingest.socket taipe-query.socket
      taipe-admin.socket taipe-backup.socket taipe-metrics.socket
-     taipe-server.service`.
+     taipe-server.service` (include `taipe-web.socket` if enabled, and
+     omit `taipe-query.socket` in web-only query mode).
 
   The restore unit refuses a data directory that holds something, as
   restore mode does, and leaves the server's units stopped; step 4 starts
@@ -516,7 +541,9 @@ with sockets of its own, `taipe-restore-admin.socket` and
   1. `taipe-server admin backup <file>`, with the old build serving.
   2. `systemctl disable --now taipe-ingest.socket taipe-query.socket
      taipe-admin.socket taipe-backup.socket taipe-metrics.socket
-     taipe-server.service`.
+     taipe-server.service` (include `taipe-web.socket` if enabled, and
+     omit `taipe-query.socket` if already disabled for web-only query
+     mode).
   3. `dpkg -i` the new `taipe-server` package.
   4. `find /var/lib/private/taipe -mindepth 1 -delete`.
   5. Steps 1 to 3 of the restore above, with `<file>`.
@@ -1499,3 +1526,153 @@ its standard output is not open; 1 when it cannot write the file or cannot
 print to an open standard output; and 2 for a command line it refuses. A
 file it made before failing to write is left, and must be removed before
 it writes there again.
+
+## Serving the web UI
+
+The web server (`web`) serves the web UI's static assets and bridges
+WebSocket byte streams to the query front on the web socket
+([spec/web.md](spec/web.md)). The server terminates no TLS and holds no
+TLS keys: a reverse proxy (such as Caddy) terminates HTTPS and WSS and
+forwards HTTP/1.1 and WebSocket requests to `/run/taipe-web/web.sock`.
+
+### Enabling the web socket
+
+`packaging/systemd/taipe-web.socket` listens at
+`/run/taipe-web/web.sock` with `DirectoryMode=0750`, `SocketMode=0660`,
+`FileDescriptorName=web` and `Service=taipe-server.service`. Keeping it
+under `/run/taipe-web` leaves `/run/taipe` at `0700` for root alone.
+`taipe-server` installs `taipe-web.socket` disabled, and
+`taipe-server.service` lists it in `After=` and `Sockets=` with neither
+`Requires=` nor `Wants=`; on package upgrades, `taipe-web.socket` is
+started only if already enabled, and on package removal it is stopped.
+
+To expose the web socket to a same-host Caddy running in group `caddy`
+(Debian 13 / trixie's packaged `caddy`), grant the group access via a
+drop-in, enable and start the socket, and restart `taipe-server.service`
+so the starter inherits the `web` descriptor:
+
+```sh
+printf '[Socket]\nSocketGroup=caddy\n' |
+	systemctl edit --stdin --drop-in=group.conf taipe-web.socket
+systemctl daemon-reload
+systemctl enable --now taipe-web.socket
+systemctl restart taipe-server.service
+```
+
+Without systemd, set `listen.web` to an absolute path outside `data` in
+`server.toml` (owned by the starter's user alone), or pass the socket by
+socket activation named `web` (or unnamed as descriptor 6).
+
+### Reverse proxy configuration
+
+With Caddy on the server host (Debian 13 / trixie):
+
+```caddyfile
+taipe.example.com {
+	reverse_proxy unix//run/taipe-web/web.sock
+}
+```
+
+Caddy forwards `Host` and `X-Forwarded-Proto` by default, which satisfies
+the web server's default same-origin `Origin` check
+(`web.allowed_origins = []`,
+[spec/web.md](spec/web.md#origin-validation)) for
+`https://taipe.example.com`. If the browser origin differs from the
+forwarded `Host` header, or for plaintext `http://` access without
+`X-Forwarded-Proto: http`, list each permitted origin in
+`web.allowed_origins`.
+
+With an outer Caddy on another host, run a local TLS terminator (such as
+a local Caddy instance, `hitch` or `stunnel`) on the server host
+terminating an internal certificate and forwarding to
+`unix//run/taipe-web/web.sock`, and proxy to it over HTTPS with
+`tls_trust_pool`:
+
+```caddyfile
+# On the server host (local TLS terminator):
+:8443 {
+	tls /etc/caddy/internal.crt /etc/caddy/internal.key
+	reverse_proxy unix//run/taipe-web/web.sock
+}
+```
+
+```caddyfile
+# On the outer Caddy host:
+taipe.example.com {
+	reverse_proxy https://taipe-internal.example.net:8443 {
+		transport http {
+			tls_trust_pool file /etc/caddy/internal-ca.crt
+		}
+	}
+}
+```
+
+The inner listener on `:8443` accepts the public `Host` header forwarded
+by the outer Caddy while presenting the internal certificate for
+`taipe-internal.example.net`. If another host TLS terminator rewrites
+`Host` or drops `X-Forwarded-Proto`, list the browser's exact origin in
+`web.allowed_origins`.
+
+Any identity holding `read`, `search` or `list` signs in on the web UI's
+login form using its credential JSON or separate `server_key` and
+`private_key` ([A client's credential](#a-clients-credential),
+[spec/web.md](spec/web.md#credentials-and-storage)).
+
+### Web-only query mode
+
+Outside restore mode, the query group starts whenever a query listener,
+a web socket, or both are configured or handed over
+([spec/processes.md](spec/processes.md#the-process-set)).
+
+- Without systemd: set `listen.web` and omit `listen.query` in
+  `server.toml`.
+- Under `packaging/systemd/`: `taipe-server.service` lists
+  `taipe-query.socket` in `Requires=`, so disabling `taipe-query.socket`
+  alone does not prevent `taipe-server.service` from starting it, and
+  masking it fails `taipe-server.service`. After enabling and starting
+  `taipe-web.socket`, add a drop-in with a condition that always fails
+  (systemd.unit(5): a failed condition skips the unit without failing
+  `Requires=`), disable and stop `taipe-query.socket` (which stops
+  `taipe-server.service`), and start `taipe-server.service` again:
+
+  ```sh
+  printf '[Unit]\nConditionPathExists=!/\n' |
+  	systemctl edit --stdin --drop-in=disable.conf taipe-query.socket
+  systemctl daemon-reload
+  systemctl disable --now taipe-query.socket
+  systemctl start taipe-server.service
+  ```
+
+- Under the NixOS module: set `services.taipe-server.web.enable = true`
+  and `services.taipe-server.sockets.query = false`
+  ([The NixOS modules](#the-nixos-modules)).
+
+### Building and verifying embedded assets
+
+`scripts/build-web-ui.sh <output-dir>` compiles `taipe-web-ui` for
+`wasm32-unknown-unknown` (`--profile release-small --locked` with the
+same path remapping as `scripts/release-build.sh`), runs `wasm-bindgen
+--target web --no-typescript --out-name app`, content-hashes the static
+assets, compresses each with deterministic `zstd -19`, and writes
+`manifest.json`, the uncompressed and `.zst` assets, and
+`taipe-web-assets.sha256` into `<output-dir>`. Running it twice into
+separate directories produces byte-identical outputs.
+
+Building `taipe-server` with `TAIPE_WEB_ASSETS_DIR=<output-dir>` embeds
+that bundle into the server binary (`crates/taipe-web-assets`).
+`scripts/release-build.sh` runs `scripts/build-web-ui.sh`, exports
+`TAIPE_WEB_ASSETS_DIR` for the server build, and writes
+`taipe-web-assets.sha256` into `dist/` before generating
+`dist/SHA256SUMS`. Outside restore mode, a release build compiled without
+`TAIPE_WEB_ASSETS_DIR` embeds no assets and refuses to start if
+`listen.web` is set or a `web` socket is handed over; debug builds with
+`TAIPE_WEB_ASSETS_DIR` unset embed a small built-in test fixture so
+`cargo test` compiles no WebAssembly.
+
+For out-of-band verification of the assets served by the web server or
+reverse proxy ([threat-model.md](threat-model.md#compromised-web-server)),
+verify `taipe-web-assets.sha256` against the release's `SHA256SUMS` and
+compare the SHA-256 of `/` and `/assets/<filename>` against it: a
+response served with `Accept-Encoding: zstd` matches the `.zst` entry,
+and one served with `Accept-Encoding: identity` (or decompressed) matches
+the uncompressed entry.
