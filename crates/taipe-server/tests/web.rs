@@ -174,7 +174,7 @@ impl WsClient {
         (Self { stream, buf }, head)
     }
 
-    fn send_masked(&mut self, opcode: u8, payload: &[u8]) {
+    fn encode_masked(opcode: u8, payload: &[u8]) -> Vec<u8> {
         let mask = [0x37u8, 0xfa, 0x21, 0x3d];
         let mut frame = Vec::with_capacity(14 + payload.len());
         frame.push(0x80 | (opcode & 0x0f));
@@ -191,6 +191,11 @@ impl WsClient {
         for (i, &b) in payload.iter().enumerate() {
             frame.push(b ^ mask[i & 3]);
         }
+        frame
+    }
+
+    fn send_masked(&mut self, opcode: u8, payload: &[u8]) {
+        let frame = Self::encode_masked(opcode, payload);
         self.stream.write_all(&frame).unwrap();
     }
 
@@ -1239,4 +1244,58 @@ fn chaos_skips_web_without_web_socket_and_restore_mode_starts_no_web() {
     assert!(!spawned_web, "restore mode must never spawn web");
     signal(i32::try_from(restore.starter.id()).unwrap(), Signal::TERM);
     assert!(restore.wait().success());
+}
+
+#[test]
+fn web_socket_coalesced_end_done_and_ws_close_reaches_query_front() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    register_with_reader(dir.path());
+    let web_sock = dir.path().join("web.sock");
+    let cfg_body = format!(
+        "data = \"{}\"\nkey = \"server.key\"\n[log]\nlevel = \"debug\"\nformat = \"json\"\n\
+         [listen]\ningest = \"127.0.0.1:0\"\nweb = \"{}\"\n\
+         [ingest.worker]\nsync = \"10ms\"\nrules = []\n",
+        dir.path().join("data").display(),
+        web_sock.display()
+    );
+    let server = spawn_custom_server(dir.path(), &cfg_body, None, false);
+
+    let serving = wait_for_report(
+        &server.lines,
+        |l| l["role"] == "ingest-front" && l["fields"]["message"] == "serving",
+        "ingest-front serving",
+    );
+    let public: [u8; 32] = hex::decode(serving["fields"]["public_key"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+
+    let mut client =
+        NoiseOverWs::connect(&web_sock, public, "taipe.example", "https://taipe.example");
+    assert_eq!(client.list_topics().topics.len(), 1);
+
+    client.client.finish();
+    let mut plain = Vec::new();
+    client.client.drain_output(&mut plain);
+    let mut sealed = Vec::new();
+    client.transport.seal(&plain, &mut sealed).unwrap();
+
+    let mut coalesced = WsClient::encode_masked(0x2, &sealed);
+    coalesced.extend_from_slice(&WsClient::encode_masked(0x8, &1000u16.to_be_bytes()));
+    client.ws.stream.write_all(&coalesced).unwrap();
+
+    let (opcode, payload) = client.ws.read_frame().expect("expected WS Close 1000");
+    assert_eq!(opcode, 0x8);
+    assert_eq!(payload, 1000u16.to_be_bytes());
+    assert!(client.ws.read_frame().is_none());
+
+    let closed = wait_for_report(
+        &server.lines,
+        |l| l["role"] == "query-front" && l["fields"]["message"] == "connection closed",
+        "query-front connection closed",
+    );
+    assert_eq!(closed["fields"]["reason"], "done", "{closed}");
+
+    assert!(server.stop_and_wait().success());
 }

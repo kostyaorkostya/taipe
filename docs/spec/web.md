@@ -210,8 +210,10 @@ validates `Origin`:
   or more bytes requires a valid status code (`1000`–`1003`,
   `1007`–`1014`, or `3000`–`4999`, else closes with `1002`) and valid
   UTF-8 in any trailing reason bytes (else closes with `1007`), and when
-  valid echoes the peer's status code; in every case it closes the logical
-  stream with reset.
+  valid echoes the peer's status code. A valid Close frame drains any
+  already-buffered inbound binary bytes to the logical stream before
+  closing it with EOF (`0`); an invalid Close frame discards buffered
+  inbound bytes and closes the logical stream with reset (`1`).
 - Single WebSocket frame payload and reassembled message size are each
   capped (default 64 KiB); an oversized frame or message closes the
   WebSocket with code `1009`.
@@ -345,10 +347,12 @@ a fixed 13-byte little-endian header:
   `IDLE`, `EXPIRED`, `BUSY` or `DONE`) and `1` (reset) when dropping a
   stream without clean shutdown (handshake cap, handshake timeout, bad
   hello, write timeout, drain timeout abort or I/O error). The web server
-  sends `Close` with reason `0` (EOF) only after draining a remote-EOF
-  stream's buffered bytes and queuing WebSocket Close `1000`, and sends
-  `1` (reset) on any browser-initiated close, WebSocket protocol error or
-  WebSocket write-stall timeout.
+  sends `Close` with reason `0` (EOF) after draining a remote-EOF
+  stream's buffered bytes and queuing WebSocket Close `1000`, or after a
+  valid peer WebSocket Close frame once any buffered inbound binary bytes
+  have drained to the mux channel; it sends `1` (reset) on an abrupt
+  browser disconnect, WebSocket protocol error or WebSocket write-stall
+  timeout.
 
 ### Flow control and outbound bounds
 

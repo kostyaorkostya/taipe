@@ -79,6 +79,13 @@ struct HttpConn {
     phase: HttpPhase,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MuxRemote {
+    Open,
+    Eof,
+    Reset,
+}
+
 struct WsBridge {
     stream_id: u64,
     ws: WsConn,
@@ -86,8 +93,8 @@ struct WsBridge {
     upgrade_pos: usize,
     to_mux: Vec<u8>,
     to_mux_pos: usize,
-    remote_eof: bool,
-    mux_reset: bool,
+    peer_closed: bool,
+    mux_remote: MuxRemote,
     mux_closed: bool,
     write_deadline: Option<Instant>,
 }
@@ -105,10 +112,19 @@ impl WsBridge {
         }
     }
 
+    fn waiting_for_mux_drain(&self) -> bool {
+        self.peer_closed && !self.mux_closed && self.mux_remote == MuxRemote::Open
+    }
+
+    fn ws_tx_finished(&self) -> bool {
+        self.upgrade_pos >= self.upgrade_response.len()
+            && (self.ws.is_tx_done() || self.mux_remote == MuxRemote::Reset)
+    }
+
     fn wants_read(&self, mux: &Mux, mux_open: bool) -> bool {
         mux_open
-            && !self.remote_eof
-            && !self.mux_reset
+            && !self.peer_closed
+            && self.mux_remote == MuxRemote::Open
             && !self.mux_closed
             && !self.ws.is_rx_closed()
             && self.to_mux_pending().is_empty()
@@ -120,11 +136,13 @@ impl WsBridge {
         if self.upgrade_pos < self.upgrade_response.len() {
             return true;
         }
-        if self.mux_reset || self.ws.is_tx_done() {
+        if self.mux_remote == MuxRemote::Reset || self.ws.is_tx_done() {
             return false;
         }
         let recv_len = mux.recv_len(self.stream_id);
-        self.ws.poll_tx(recv_len, self.remote_eof).is_some()
+        self.ws
+            .poll_tx(recv_len, self.mux_remote == MuxRemote::Eof)
+            .is_some()
     }
 }
 
@@ -134,7 +152,7 @@ enum ConnState {
 }
 
 struct Connection {
-    stream: UnixStream,
+    stream: Option<UnixStream>,
     state: ConnState,
 }
 
@@ -147,6 +165,18 @@ impl Connection {
         match &mut self.state {
             ConnState::Ws(ws) => Some(ws),
             ConnState::Http(_) => None,
+        }
+    }
+
+    fn finish_ws_stream(&mut self) -> bool {
+        if let ConnState::Ws(ws) = &mut self.state
+            && ws.waiting_for_mux_drain()
+        {
+            self.stream = None;
+            ws.write_deadline = None;
+            true
+        } else {
+            false
         }
     }
 }
@@ -277,6 +307,7 @@ impl<'a> WebDriver<'a> {
         let now = self.clock.now();
         self.expire_connections(now)?;
         self.flush_ws_to_mux()?;
+        self.reap_done_connections()?;
         self.flush_mux_outbound()?;
 
         if let Some(deadline) = self.post_eof_deadline
@@ -331,6 +362,7 @@ impl<'a> WebDriver<'a> {
             self.advance_connections(&conn_revents, conn_buf, now)?;
         }
         self.flush_ws_to_mux()?;
+        self.reap_done_connections()?;
         self.flush_mux_outbound()?;
         Ok(false)
     }
@@ -368,16 +400,24 @@ impl<'a> WebDriver<'a> {
         if accepting {
             polled.push(PollFd::new(self.listener, PollFlags::IN));
         }
+        let mut polled_conn_indices = Vec::with_capacity(self.connections.len());
         let mut flags_list = Vec::with_capacity(self.connections.len());
-        for conn in &mut self.connections {
-            flags_list.push(Self::conn_poll_flags(
-                conn,
-                &self.mux,
-                self.mux_stream.is_some(),
-            ));
+        for (i, conn) in self.connections.iter_mut().enumerate() {
+            if conn.stream.is_some() {
+                polled_conn_indices.push(i);
+                flags_list.push(Self::conn_poll_flags(
+                    conn,
+                    &self.mux,
+                    self.mux_stream.is_some(),
+                ));
+            }
         }
-        for (conn, flags) in self.connections.iter().zip(flags_list) {
-            polled.push(PollFd::new(&conn.stream, flags));
+        for (&i, flags) in polled_conn_indices.iter().zip(flags_list) {
+            let stream = self.connections[i]
+                .stream
+                .as_ref()
+                .expect("polled connection has stream");
+            polled.push(PollFd::new(stream, flags));
         }
         match poll(&mut polled, timeout) {
             Ok(_) => {}
@@ -406,7 +446,10 @@ impl<'a> WebDriver<'a> {
         } else {
             false
         };
-        let conn_revents: Vec<PollFlags> = polled[idx..].iter().map(PollFd::revents).collect();
+        let mut conn_revents = vec![PollFlags::empty(); self.connections.len()];
+        for (&conn_idx, poll_fd) in polled_conn_indices.iter().zip(&polled[idx..]) {
+            conn_revents[conn_idx] = poll_fd.revents();
+        }
         Ok(Some((stopped, mux_ready, accept_ready, conn_revents)))
     }
 
@@ -500,14 +543,15 @@ impl<'a> WebDriver<'a> {
     fn expire_connections(&mut self, now: Instant) -> Result<(), WebError> {
         let mut i = 0;
         while i < self.connections.len() {
-            let expired = match &mut self.connections[i].state {
+            let conn = &mut self.connections[i];
+            let expired = match &mut conn.state {
                 ConnState::Http(http) => match http.phase {
                     HttpPhase::ReadingHead { deadline }
                     | HttpPhase::WritingResponse { deadline } => now >= deadline,
                 },
                 ConnState::Ws(ws) => {
-                    let wants_write = ws.wants_write(&self.mux);
-                    if wants_write {
+                    let browser_wants_write = conn.stream.is_some() && ws.wants_write(&self.mux);
+                    if browser_wants_write || ws.waiting_for_mux_drain() {
                         let deadline = *ws
                             .write_deadline
                             .get_or_insert(now + self.config.ws_write_timeout);
@@ -519,6 +563,44 @@ impl<'a> WebDriver<'a> {
                 }
             };
             if expired {
+                let conn = self.connections.swap_remove(i);
+                self.close_dropped_conn(conn)?;
+            } else {
+                i += 1;
+            }
+        }
+        self.update_ws_gauge();
+        Ok(())
+    }
+
+    fn reap_done_connections(&mut self) -> Result<(), WebError> {
+        let mut i = 0;
+        while i < self.connections.len() {
+            let conn = &mut self.connections[i];
+            let (remove, close_eof_stream) = match &mut conn.state {
+                ConnState::Http(_) => (false, None),
+                ConnState::Ws(ws) => {
+                    let browser_done = conn.stream.is_none() || ws.ws_tx_finished();
+                    if !browser_done {
+                        (false, None)
+                    } else if ws.waiting_for_mux_drain() {
+                        conn.stream = None;
+                        (false, None)
+                    } else if ws.mux_remote == MuxRemote::Eof
+                        && !ws.mux_closed
+                        && self.mux_stream.is_some()
+                    {
+                        ws.mux_closed = true;
+                        (true, Some(ws.stream_id))
+                    } else {
+                        (true, None)
+                    }
+                }
+            };
+            if let Some(stream_id) = close_eof_stream {
+                self.close_mux_stream(stream_id, CloseReason::Eof)?;
+            }
+            if remove {
                 let conn = self.connections.swap_remove(i);
                 self.close_dropped_conn(conn)?;
             } else {
@@ -604,8 +686,14 @@ impl<'a> WebDriver<'a> {
                 // buffered RemoteEof bytes to browsers so query-front sees EOF
                 // on an empty receive queue.
                 self.mux_stream = None;
-                self.connections
-                    .retain(|conn| matches!(&conn.state, ConnState::Ws(ws) if ws.remote_eof));
+                self.connections.retain(|conn| {
+                    conn.stream.is_some()
+                        && matches!(
+                            &conn.state,
+                            ConnState::Ws(ws)
+                                if ws.mux_remote == MuxRemote::Eof && !ws.ws_tx_finished()
+                        )
+                });
                 self.update_ws_gauge();
                 self.post_eof_deadline = Some(now + self.config.post_eof_flush_timeout);
                 return Ok(());
@@ -632,7 +720,7 @@ impl<'a> WebDriver<'a> {
                         if let Some(ws) = conn.ws_mut()
                             && ws.stream_id == id
                         {
-                            ws.remote_eof = true;
+                            ws.mux_remote = MuxRemote::Eof;
                             ws.to_mux.clear();
                             ws.to_mux_pos = 0;
                             break;
@@ -644,7 +732,7 @@ impl<'a> WebDriver<'a> {
                         if let Some(ws) = conn.ws_mut()
                             && ws.stream_id == id
                         {
-                            ws.mux_reset = true;
+                            ws.mux_remote = MuxRemote::Reset;
                             ws.mux_closed = true;
                             ws.to_mux.clear();
                             ws.to_mux_pos = 0;
@@ -665,7 +753,7 @@ impl<'a> WebDriver<'a> {
                         continue;
                     }
                     self.connections.push(Connection {
-                        stream,
+                        stream: Some(stream),
                         state: ConnState::Http(HttpConn {
                             server: HttpServer::new(),
                             phase: HttpPhase::ReadingHead {
@@ -701,12 +789,6 @@ impl<'a> WebDriver<'a> {
             let idx = (self.rr_cursor + offset) % len;
             let rev = revents[idx];
             if rev.is_empty() {
-                if let ConnState::Ws(ws) = &self.connections[idx].state
-                    && ws.mux_reset
-                    && ws.upgrade_pos >= ws.upgrade_response.len()
-                {
-                    to_remove.push(idx);
-                }
                 continue;
             }
             let keep = self.advance_one(idx, rev, buf, now)?;
@@ -758,7 +840,10 @@ impl<'a> WebDriver<'a> {
         );
         if reading && rev.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR) {
             let n = loop {
-                match self.connections[idx].stream.read(buf) {
+                let Some(stream) = self.connections[idx].stream.as_mut() else {
+                    return Ok(false);
+                };
+                match stream.read(buf) {
                     Ok(n) => break n,
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(true),
                     Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
@@ -810,13 +895,19 @@ impl<'a> WebDriver<'a> {
                     };
                     let mut ws = WsConn::new(WsConfig::default());
                     let mut to_mux = Vec::new();
+                    let mut peer_closed = false;
                     let mut mux_closed = false;
                     if !trailing.is_empty() {
-                        let ev = ws.push_input(&trailing, &mut to_mux);
-                        if matches!(ev, WsInputEvent::PeerClosed { .. } | WsInputEvent::Error(_)) {
-                            self.close_mux_stream(stream_id, CloseReason::Reset)?;
-                            mux_closed = true;
-                            to_mux.clear();
+                        match ws.push_input(&trailing, &mut to_mux) {
+                            WsInputEvent::Open => {}
+                            WsInputEvent::PeerClosed { .. } => {
+                                peer_closed = true;
+                            }
+                            WsInputEvent::Error(_) => {
+                                self.close_mux_stream(stream_id, CloseReason::Reset)?;
+                                mux_closed = true;
+                                to_mux.clear();
+                            }
                         }
                     }
                     self.connections[idx].state = ConnState::Ws(Box::new(WsBridge {
@@ -826,8 +917,8 @@ impl<'a> WebDriver<'a> {
                         upgrade_pos: 0,
                         to_mux,
                         to_mux_pos: 0,
-                        remote_eof: false,
-                        mux_reset: false,
+                        peer_closed,
+                        mux_remote: MuxRemote::Open,
                         mux_closed,
                         write_deadline: Some(now + self.config.ws_write_timeout),
                     }));
@@ -846,12 +937,15 @@ impl<'a> WebDriver<'a> {
         let ConnState::Http(http) = &mut conn.state else {
             return Ok(false);
         };
+        let Some(stream) = conn.stream.as_mut() else {
+            return Ok(false);
+        };
         loop {
             let chunk = http.server.poll_output(self.assets);
             if chunk.is_empty() {
                 return Ok(false);
             }
-            match conn.stream.write(chunk) {
+            match stream.write(chunk) {
                 Ok(0) => return Ok(false),
                 Ok(n) => http.server.consume_output(n, self.assets),
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(true),
@@ -875,7 +969,10 @@ impl<'a> WebDriver<'a> {
             };
             if wants_read {
                 let read_result = loop {
-                    match self.connections[idx].stream.read(buf) {
+                    let Some(stream) = self.connections[idx].stream.as_mut() else {
+                        return Ok(true);
+                    };
+                    match stream.read(buf) {
                         Ok(n) => break Some(n),
                         Err(err) if err.kind() == io::ErrorKind::WouldBlock => break None,
                         Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
@@ -893,27 +990,35 @@ impl<'a> WebDriver<'a> {
                         let ev = ws.ws.push_input(&buf[..n], &mut ws.to_mux);
                         (ev, ws.stream_id)
                     };
-                    if matches!(ev, WsInputEvent::PeerClosed { .. } | WsInputEvent::Error(_)) {
-                        let should_close = match &mut self.connections[idx].state {
-                            ConnState::Ws(ws) => {
-                                ws.to_mux.clear();
-                                ws.to_mux_pos = 0;
-                                if ws.mux_closed {
-                                    false
-                                } else {
-                                    ws.mux_closed = true;
-                                    true
-                                }
+                    match ev {
+                        WsInputEvent::Open => {}
+                        WsInputEvent::PeerClosed { .. } => {
+                            if let ConnState::Ws(ws) = &mut self.connections[idx].state {
+                                ws.peer_closed = true;
                             }
-                            ConnState::Http(_) => false,
-                        };
-                        if should_close && self.mux_stream.is_some() {
-                            self.close_mux_stream(stream_id, CloseReason::Reset)?;
+                        }
+                        WsInputEvent::Error(_) => {
+                            let should_close = match &mut self.connections[idx].state {
+                                ConnState::Ws(ws) => {
+                                    ws.to_mux.clear();
+                                    ws.to_mux_pos = 0;
+                                    if ws.mux_closed {
+                                        false
+                                    } else {
+                                        ws.mux_closed = true;
+                                        true
+                                    }
+                                }
+                                ConnState::Http(_) => false,
+                            };
+                            if should_close && self.mux_stream.is_some() {
+                                self.close_mux_stream(stream_id, CloseReason::Reset)?;
+                            }
                         }
                     }
                 }
             } else if rev.intersects(PollFlags::ERR | PollFlags::HUP) {
-                return Ok(false);
+                return Ok(self.connections[idx].finish_ws_stream());
             }
         }
         self.write_ws(idx, now)
@@ -925,9 +1030,12 @@ impl<'a> WebDriver<'a> {
             let ConnState::Ws(ws) = &mut conn.state else {
                 return Ok(false);
             };
+            let Some(stream) = conn.stream.as_mut() else {
+                return Ok(ws.waiting_for_mux_drain());
+            };
             if ws.upgrade_pos < ws.upgrade_response.len() {
-                match conn.stream.write(&ws.upgrade_response[ws.upgrade_pos..]) {
-                    Ok(0) => return Ok(false),
+                match stream.write(&ws.upgrade_response[ws.upgrade_pos..]) {
+                    Ok(0) => return Ok(conn.finish_ws_stream()),
                     Ok(n) => {
                         ws.upgrade_pos += n;
                         ws.write_deadline = None;
@@ -939,18 +1047,21 @@ impl<'a> WebDriver<'a> {
                         return Ok(true);
                     }
                     Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-                    Err(_) => return Ok(false),
+                    Err(_) => return Ok(conn.finish_ws_stream()),
                 }
             }
-            if ws.mux_reset {
+            if ws.mux_remote == MuxRemote::Reset {
                 return Ok(false);
             }
             let stream_id = ws.stream_id;
-            let remote_eof = ws.remote_eof;
+            let remote_eof = ws.mux_remote == MuxRemote::Eof;
             let payload_total = self.mux.recv_len(stream_id);
             let Some(chunk) = ws.ws.poll_tx(payload_total, remote_eof) else {
                 ws.write_deadline = None;
                 if ws.ws.is_tx_done() {
+                    if ws.waiting_for_mux_drain() {
+                        return Ok(conn.finish_ws_stream());
+                    }
                     let echo_eof = !ws.mux_closed && remote_eof;
                     if echo_eof {
                         ws.mux_closed = true;
@@ -963,8 +1074,8 @@ impl<'a> WebDriver<'a> {
                 return Ok(true);
             };
             match chunk {
-                WsTxChunk::Control(bytes) => match conn.stream.write(bytes) {
-                    Ok(0) => return Ok(false),
+                WsTxChunk::Control(bytes) => match stream.write(bytes) {
+                    Ok(0) => return Ok(conn.finish_ws_stream()),
                     Ok(n) => {
                         ws.ws.advance_tx(n);
                         ws.write_deadline = None;
@@ -975,16 +1086,16 @@ impl<'a> WebDriver<'a> {
                         return Ok(true);
                     }
                     Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-                    Err(_) => return Ok(false),
+                    Err(_) => return Ok(conn.finish_ws_stream()),
                 },
                 WsTxChunk::Payload(limit) => {
                     let peek = self.mux.peek_recv(stream_id);
                     let to_write = &peek[..peek.len().min(limit)];
                     if to_write.is_empty() {
-                        return Ok(true);
+                        return Ok(!ws.mux_closed);
                     }
-                    match conn.stream.write(to_write) {
-                        Ok(0) => return Ok(false),
+                    match stream.write(to_write) {
+                        Ok(0) => return Ok(conn.finish_ws_stream()),
                         Ok(n) => {
                             ws.ws.advance_tx(n);
                             ws.write_deadline = None;
@@ -1003,7 +1114,7 @@ impl<'a> WebDriver<'a> {
                             return Ok(true);
                         }
                         Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-                        Err(_) => return Ok(false),
+                        Err(_) => return Ok(conn.finish_ws_stream()),
                     }
                 }
             }
@@ -1016,33 +1127,48 @@ impl<'a> WebDriver<'a> {
         }
         let len = self.connections.len();
         for offset in 0..len {
-            if !self.mux.can_send_data() {
-                break;
-            }
             let idx = (self.rr_cursor + offset) % len;
-            let ConnState::Ws(ws) = &mut self.connections[idx].state else {
-                continue;
-            };
-            if ws.mux_closed || ws.remote_eof || ws.to_mux_pending().is_empty() {
-                continue;
-            }
-            let stream_id = ws.stream_id;
-            match self.mux.send_data(stream_id, ws.to_mux_pending()) {
-                Ok(0) => {}
-                Ok(n) => {
-                    self.metrics
-                        .add(WEB_WS_BYTES.at(WebDirection::In), n as u64);
-                    ws.advance_to_mux(n);
+            let (stream_id, should_close_eof) = {
+                let conn = &mut self.connections[idx];
+                let ConnState::Ws(ws) = &mut conn.state else {
+                    continue;
+                };
+                if ws.mux_closed || ws.mux_remote != MuxRemote::Open {
+                    continue;
                 }
-                Err(err) => {
-                    if self.mux.is_failed() {
-                        self.close_all_connections();
-                        return Err(WebError::Mux(err));
+                let stream_id = ws.stream_id;
+                while !ws.to_mux_pending().is_empty() && self.mux.can_send_data() {
+                    match self.mux.send_data(stream_id, ws.to_mux_pending()) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            self.metrics
+                                .add(WEB_WS_BYTES.at(WebDirection::In), n as u64);
+                            ws.advance_to_mux(n);
+                            if conn.stream.is_none() || !ws.wants_write(&self.mux) {
+                                ws.write_deadline = None;
+                            }
+                        }
+                        Err(err) => {
+                            if self.mux.is_failed() {
+                                self.close_all_connections();
+                                return Err(WebError::Mux(err));
+                            }
+                            ws.to_mux.clear();
+                            ws.to_mux_pos = 0;
+                            ws.mux_closed = true;
+                            break;
+                        }
                     }
-                    ws.to_mux.clear();
-                    ws.to_mux_pos = 0;
-                    ws.mux_closed = true;
                 }
+                if ws.peer_closed && !ws.mux_closed && ws.to_mux_pending().is_empty() {
+                    ws.mux_closed = true;
+                    (stream_id, true)
+                } else {
+                    (0, false)
+                }
+            };
+            if should_close_eof {
+                self.close_mux_stream(stream_id, CloseReason::Eof)?;
             }
         }
         Ok(())
@@ -1822,5 +1948,441 @@ mod tests {
         front_mux.write_all(&[99u8; Mux::HEADER_LEN]).unwrap();
         let err = handle.join().unwrap().unwrap_err();
         assert!(matches!(err, WebError::Mux(MuxError::InvalidKind)), "{err}");
+    }
+
+    fn drain_front_until_close(
+        front: &mut Mux,
+        front_mux: &mut UnixStream,
+        sid: u64,
+    ) -> (Vec<u8>, MuxEvent) {
+        let mut buf = vec![0u8; 32 << 10];
+        let mut events = Vec::new();
+        let mut received = Vec::new();
+        loop {
+            while front.recv_len(sid) > 0 {
+                let mut tmp = [0u8; 4096];
+                let n = front.read_recv(sid, &mut tmp).unwrap();
+                received.extend_from_slice(&tmp[..n]);
+            }
+            flush_front_mux(front, front_mux);
+            if front.stream_is_remote_eof(sid) {
+                return (received, MuxEvent::StreamEof(sid));
+            }
+            if let Some(&close_ev) = events.iter().find(|e| {
+                matches!(
+                    e,
+                    MuxEvent::StreamEof(id) | MuxEvent::StreamReset(id) if *id == sid
+                )
+            }) {
+                return (received, close_ev);
+            }
+            let n = front_mux.read(&mut buf).unwrap();
+            assert!(n > 0, "unexpected EOF on front_mux waiting for close");
+            events.clear();
+            front.push_input(&buf[..n], &mut events).unwrap();
+        }
+    }
+
+    #[test]
+    fn web_driver_peer_close_drains_coalesced_binary_and_sends_eof() {
+        let dir = TempDir::new().unwrap();
+        let sock_path = dir.path().join("web.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let (web_mux, mut front_mux) = UnixStream::pair().unwrap();
+        let (ctrl_starter, ctrl_web) = UnixStream::pair().unwrap();
+        let (heartbeat, _told) = Relay::new();
+        let metrics = std::sync::Arc::new(MemoryMetrics::new());
+        let metrics_t = std::sync::Arc::clone(&metrics);
+        let assets = taipe_web_assets::bundle();
+
+        let handle = thread::spawn(move || {
+            serve_web(
+                &listener,
+                web_mux,
+                &assets,
+                INCARNATION,
+                WebConfig::new(NonZeroUsize::new(4).unwrap(), Vec::new()),
+                ctrl_web,
+                &SystemClock,
+                &*metrics_t,
+                &heartbeat,
+                Duration::from_secs(60),
+            )
+        });
+
+        let mut front = greet_front(4, &mut front_mux);
+        front_mux
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        let mut ws1 = UnixStream::connect(&sock_path).unwrap();
+        ws1.write_all(ws_upgrade_request()).unwrap();
+        let sid1 = accept_front_stream(&mut front, &mut front_mux);
+        let _ = read_http_head(&mut ws1);
+        let mut coalesced = masked_ws_frame(0x2, b"end-done-payload");
+        coalesced.extend_from_slice(&masked_ws_frame(0x8, &1000u16.to_be_bytes()));
+        ws1.write_all(&coalesced).unwrap();
+
+        let (data1, ev1) = drain_front_until_close(&mut front, &mut front_mux, sid1);
+        assert_eq!(data1, b"end-done-payload");
+        assert_eq!(ev1, MuxEvent::StreamEof(sid1));
+        front.close_stream(sid1, CloseReason::Eof).unwrap();
+        flush_front_mux(&mut front, &mut front_mux);
+
+        let mut close_reply1 = Vec::new();
+        ws1.read_to_end(&mut close_reply1).unwrap();
+        assert_eq!(close_reply1, &[0x88, 0x02, 0x03, 0xe8]);
+
+        let mut ws2 = UnixStream::connect(&sock_path).unwrap();
+        ws2.write_all(ws_upgrade_request()).unwrap();
+        let sid2 = accept_front_stream(&mut front, &mut front_mux);
+        let _ = read_http_head(&mut ws2);
+        let mut fast_drop = masked_ws_frame(0x2, b"drop-fast-payload");
+        fast_drop.extend_from_slice(&masked_ws_frame(0x8, &1000u16.to_be_bytes()));
+        ws2.write_all(&fast_drop).unwrap();
+        drop(ws2);
+
+        let (data2, ev2) = drain_front_until_close(&mut front, &mut front_mux, sid2);
+        assert_eq!(data2, b"drop-fast-payload");
+        assert_eq!(ev2, MuxEvent::StreamEof(sid2));
+        front.close_stream(sid2, CloseReason::Eof).unwrap();
+        flush_front_mux(&mut front, &mut front_mux);
+
+        let mut ws3 = UnixStream::connect(&sock_path).unwrap();
+        let mut upgrade_coalesced = ws_upgrade_request().to_vec();
+        upgrade_coalesced.extend_from_slice(&masked_ws_frame(0x2, b"upgrade-trailing-end-done"));
+        upgrade_coalesced.extend_from_slice(&masked_ws_frame(0x8, &1000u16.to_be_bytes()));
+        ws3.write_all(&upgrade_coalesced).unwrap();
+        let sid3 = accept_front_stream(&mut front, &mut front_mux);
+
+        let (data3, ev3) = drain_front_until_close(&mut front, &mut front_mux, sid3);
+        assert_eq!(data3, b"upgrade-trailing-end-done");
+        assert_eq!(ev3, MuxEvent::StreamEof(sid3));
+        front.close_stream(sid3, CloseReason::Eof).unwrap();
+        flush_front_mux(&mut front, &mut front_mux);
+
+        let mut resp3 = Vec::new();
+        ws3.read_to_end(&mut resp3).unwrap();
+        let head_end = resp3.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        assert!(resp3[..head_end].starts_with(b"HTTP/1.1 101 Switching Protocols\r\n"));
+        assert_eq!(&resp3[head_end + 4..], &[0x88, 0x02, 0x03, 0xe8]);
+
+        let bytes_in = metrics.counter(WEB_WS_BYTES.at(WebDirection::In));
+        assert_eq!(
+            bytes_in,
+            (b"end-done-payload".len()
+                + b"drop-fast-payload".len()
+                + b"upgrade-trailing-end-done".len()) as u64
+        );
+
+        Control::Stop.send(&ctrl_starter).unwrap();
+        front_mux.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut buf = [0u8; 64];
+        while front_mux.read(&mut buf).unwrap() != 0 {}
+        handle.join().unwrap().unwrap();
+        assert_eq!(metrics.gauge(WEB_WS_CONNECTIONS), 0);
+    }
+
+    #[test]
+    fn web_driver_invalid_ws_close_discards_buffered_binary_and_sends_reset() {
+        let dir = TempDir::new().unwrap();
+        let sock_path = dir.path().join("web.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let (web_mux, mut front_mux) = UnixStream::pair().unwrap();
+        let (ctrl_starter, ctrl_web) = UnixStream::pair().unwrap();
+        let (heartbeat, _told) = Relay::new();
+        let metrics = std::sync::Arc::new(MemoryMetrics::new());
+        let metrics_t = std::sync::Arc::clone(&metrics);
+        let assets = taipe_web_assets::bundle();
+
+        let handle = thread::spawn(move || {
+            serve_web(
+                &listener,
+                web_mux,
+                &assets,
+                INCARNATION,
+                WebConfig::new(NonZeroUsize::new(4).unwrap(), Vec::new()),
+                ctrl_web,
+                &SystemClock,
+                &*metrics_t,
+                &heartbeat,
+                Duration::from_secs(60),
+            )
+        });
+
+        let mut front = greet_front(4, &mut front_mux);
+        front_mux
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        let mut ws1 = UnixStream::connect(&sock_path).unwrap();
+        let mut bad_upgrade = ws_upgrade_request().to_vec();
+        bad_upgrade.extend_from_slice(&masked_ws_frame(0x2, b"discard-trailing"));
+        bad_upgrade.extend_from_slice(&masked_ws_frame(0x8, &1005u16.to_be_bytes()));
+        ws1.write_all(&bad_upgrade).unwrap();
+        let mut resp1 = Vec::new();
+        ws1.read_to_end(&mut resp1).unwrap();
+        let head_end1 = resp1.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        assert!(resp1[..head_end1].starts_with(b"HTTP/1.1 101 Switching Protocols\r\n"));
+        assert_eq!(&resp1[head_end1 + 4..], &[0x88, 0x02, 0x03, 0xea]);
+        assert_eq!(metrics.counter(WEB_WS_BYTES.at(WebDirection::In)), 0);
+
+        let mut ws2 = UnixStream::connect(&sock_path).unwrap();
+        ws2.write_all(ws_upgrade_request()).unwrap();
+        let sid2 = accept_front_stream(&mut front, &mut front_mux);
+        let _ = read_http_head(&mut ws2);
+        let mut bad_close = masked_ws_frame(0x2, b"discard-bad-close");
+        bad_close.extend_from_slice(&masked_ws_frame(0x8, &1005u16.to_be_bytes()));
+        ws2.write_all(&bad_close).unwrap();
+        let (data2, ev2) = drain_front_until_close(&mut front, &mut front_mux, sid2);
+        assert_eq!(data2, [] as [u8; 0]);
+        assert_eq!(ev2, MuxEvent::StreamReset(sid2));
+        let mut resp2 = Vec::new();
+        ws2.read_to_end(&mut resp2).unwrap();
+        assert_eq!(resp2, &[0x88, 0x02, 0x03, 0xea]);
+        assert_eq!(metrics.counter(WEB_WS_BYTES.at(WebDirection::In)), 0);
+
+        Control::Stop.send(&ctrl_starter).unwrap();
+        front_mux.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut buf = [0u8; 64];
+        while front_mux.read(&mut buf).unwrap() != 0 {}
+        handle.join().unwrap().unwrap();
+        assert_eq!(metrics.gauge(WEB_WS_CONNECTIONS), 0);
+    }
+
+    #[test]
+    fn web_driver_peer_close_backpressured_drains_on_window_without_spinning() {
+        let dir = TempDir::new().unwrap();
+        let sock_path = dir.path().join("web.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let (web_mux, mut front_mux) = UnixStream::pair().unwrap();
+        let (ctrl_starter, ctrl_web) = UnixStream::pair().unwrap();
+        let beats = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let serving = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hb = CountingHeartbeat {
+            beats: std::sync::Arc::clone(&beats),
+            serving: std::sync::Arc::clone(&serving),
+        };
+        let metrics = std::sync::Arc::new(MemoryMetrics::new());
+        let metrics_t = std::sync::Arc::clone(&metrics);
+        let assets = taipe_web_assets::bundle();
+
+        let handle = thread::spawn(move || {
+            serve_web(
+                &listener,
+                web_mux,
+                &assets,
+                INCARNATION,
+                WebConfig::new(NonZeroUsize::new(4).unwrap(), Vec::new()),
+                ctrl_web,
+                &SystemClock,
+                &*metrics_t,
+                &hb,
+                Duration::from_secs(60),
+            )
+        });
+
+        let mut front = greet_front(4, &mut front_mux);
+        front_mux
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        let mut ws = UnixStream::connect(&sock_path).unwrap();
+        ws.write_all(ws_upgrade_request()).unwrap();
+        let sid = accept_front_stream(&mut front, &mut front_mux);
+        let _ = read_http_head(&mut ws);
+
+        let prefill_len = Mux::DEFAULT_INITIAL_WINDOW as usize - 10;
+        let prefill = vec![0x41u8; prefill_len];
+        for chunk in prefill.chunks(16_384) {
+            ws.write_all(&masked_ws_frame(0x2, chunk)).unwrap();
+        }
+        let mut buf = vec![0u8; 32 << 10];
+        let mut events = Vec::new();
+        while front.recv_len(sid) < prefill_len {
+            let n = front_mux.read(&mut buf).unwrap();
+            assert!(n > 0);
+            front.push_input(&buf[..n], &mut events).unwrap();
+        }
+
+        let final_payload = b"0123456789tail-after-window-end-done";
+        let mut coalesced = masked_ws_frame(0x2, final_payload);
+        coalesced.extend_from_slice(&masked_ws_frame(0x8, &1000u16.to_be_bytes()));
+        ws.write_all(&coalesced).unwrap();
+
+        let mut close_reply = Vec::new();
+        ws.read_to_end(&mut close_reply).unwrap();
+        assert_eq!(close_reply, &[0x88, 0x02, 0x03, 0xe8]);
+        drop(ws);
+
+        while front.recv_len(sid) < Mux::DEFAULT_INITIAL_WINDOW as usize {
+            let n = front_mux.read(&mut buf).unwrap();
+            assert!(n > 0);
+            events.clear();
+            front.push_input(&buf[..n], &mut events).unwrap();
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, MuxEvent::StreamEof(_) | MuxEvent::StreamReset(_))),
+                "stream closed before backpressured payload drained: {events:?}"
+            );
+        }
+
+        thread::sleep(Duration::from_millis(20));
+        let before = beats.load(std::sync::atomic::Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(120));
+        let after = beats.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            after - before < 10,
+            "web busy-spun while waiting for mux window on peer-closed bridge: {} extra poll turns in 120 ms",
+            after - before
+        );
+
+        let (received, close_ev) = drain_front_until_close(&mut front, &mut front_mux, sid);
+        assert_eq!(close_ev, MuxEvent::StreamEof(sid));
+        let mut expected = prefill;
+        expected.extend_from_slice(final_payload);
+        assert_eq!(received, expected);
+
+        front.close_stream(sid, CloseReason::Eof).unwrap();
+        flush_front_mux(&mut front, &mut front_mux);
+
+        Control::Stop.send(&ctrl_starter).unwrap();
+        front_mux.shutdown(std::net::Shutdown::Write).unwrap();
+        while front_mux.read(&mut buf).unwrap() != 0 {}
+        handle.join().unwrap().unwrap();
+        assert_eq!(metrics.gauge(WEB_WS_CONNECTIONS), 0);
+    }
+
+    fn open_backpressured_peer_closed(
+        sock_path: &std::path::Path,
+        front: &mut Mux,
+        front_mux: &mut UnixStream,
+    ) -> u64 {
+        let mut ws = UnixStream::connect(sock_path).unwrap();
+        ws.write_all(ws_upgrade_request()).unwrap();
+        let sid = accept_front_stream(front, front_mux);
+        let _ = read_http_head(&mut ws);
+
+        let prefill_len = Mux::DEFAULT_INITIAL_WINDOW as usize - 10;
+        let prefill = vec![0x42u8; prefill_len];
+        for chunk in prefill.chunks(16_384) {
+            ws.write_all(&masked_ws_frame(0x2, chunk)).unwrap();
+        }
+        let mut buf = vec![0u8; 32 << 10];
+        let mut events = Vec::new();
+        while front.recv_len(sid) < prefill_len {
+            let n = front_mux.read(&mut buf).unwrap();
+            assert!(n > 0);
+            front.push_input(&buf[..n], &mut events).unwrap();
+        }
+
+        let mut coalesced = masked_ws_frame(0x2, b"0123456789blocked-tail");
+        coalesced.extend_from_slice(&masked_ws_frame(0x8, &1000u16.to_be_bytes()));
+        ws.write_all(&coalesced).unwrap();
+        let mut reply = Vec::new();
+        ws.read_to_end(&mut reply).unwrap();
+        assert_eq!(reply, &[0x88, 0x02, 0x03, 0xe8]);
+        drop(ws);
+
+        while front.recv_len(sid) < Mux::DEFAULT_INITIAL_WINDOW as usize {
+            let n = front_mux.read(&mut buf).unwrap();
+            assert!(n > 0);
+            front.push_input(&buf[..n], &mut events).unwrap();
+        }
+        sid
+    }
+
+    #[test]
+    fn web_driver_peer_close_backpressured_exits_on_timeout_eof_reset_and_stop() {
+        let dir = TempDir::new().unwrap();
+        let sock_path = dir.path().join("web.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let (web_mux, mut front_mux) = UnixStream::pair().unwrap();
+        let (ctrl_starter, ctrl_web) = UnixStream::pair().unwrap();
+        let (heartbeat, _told) = Relay::new();
+        let metrics = std::sync::Arc::new(MemoryMetrics::new());
+        let metrics_t = std::sync::Arc::clone(&metrics);
+        let assets = taipe_web_assets::bundle();
+
+        let mut cfg = WebConfig::new(NonZeroUsize::new(4).unwrap(), Vec::new());
+        cfg.ws_write_timeout = Duration::from_millis(100);
+        cfg.post_eof_flush_timeout = Duration::from_millis(100);
+
+        let handle = thread::spawn(move || {
+            serve_web(
+                &listener,
+                web_mux,
+                &assets,
+                INCARNATION,
+                cfg,
+                ctrl_web,
+                &SystemClock,
+                &*metrics_t,
+                &heartbeat,
+                Duration::from_secs(60),
+            )
+        });
+
+        let mut front = greet_front(4, &mut front_mux);
+        front_mux
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        let mut buf = vec![0u8; 32 << 10];
+        let mut events = Vec::new();
+
+        let sid_timeout = open_backpressured_peer_closed(&sock_path, &mut front, &mut front_mux);
+        let mut saw_reset = false;
+        while !saw_reset {
+            let n = front_mux.read(&mut buf).unwrap();
+            assert!(n > 0);
+            events.clear();
+            front.push_input(&buf[..n], &mut events).unwrap();
+            saw_reset = events.contains(&MuxEvent::StreamReset(sid_timeout));
+        }
+        flush_front_mux(&mut front, &mut front_mux);
+        assert_eq!(front.stream_count(), 0);
+        assert_eq!(metrics.gauge(WEB_WS_CONNECTIONS), 0);
+
+        let sid_eof = open_backpressured_peer_closed(&sock_path, &mut front, &mut front_mux);
+        front.close_stream(sid_eof, CloseReason::Eof).unwrap();
+        flush_front_mux(&mut front, &mut front_mux);
+        let mut raw_close = Vec::new();
+        while front.stream_count() > 0 {
+            let n = front_mux.read(&mut buf).unwrap();
+            assert!(n > 0);
+            raw_close.extend_from_slice(&buf[..n]);
+            events.clear();
+            front.push_input(&buf[..n], &mut events).unwrap();
+        }
+        let mut expected_eof_frame = Vec::with_capacity(Mux::HEADER_LEN);
+        expected_eof_frame.push(4);
+        expected_eof_frame.extend_from_slice(&sid_eof.to_le_bytes());
+        expected_eof_frame.extend_from_slice(&(CloseReason::Eof as u32).to_le_bytes());
+        assert_eq!(raw_close, expected_eof_frame);
+        assert_eq!(metrics.gauge(WEB_WS_CONNECTIONS), 0);
+
+        let sid_reset = open_backpressured_peer_closed(&sock_path, &mut front, &mut front_mux);
+        front.close_stream(sid_reset, CloseReason::Reset).unwrap();
+        flush_front_mux(&mut front, &mut front_mux);
+        while front.stream_count() > 0 {
+            let n = front_mux.read(&mut buf).unwrap();
+            assert!(n > 0);
+            events.clear();
+            front.push_input(&buf[..n], &mut events).unwrap();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while metrics.gauge(WEB_WS_CONNECTIONS) != 0 {
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let _sid_stop = open_backpressured_peer_closed(&sock_path, &mut front, &mut front_mux);
+        Control::Stop.send(&ctrl_starter).unwrap();
+        front_mux.shutdown(std::net::Shutdown::Write).unwrap();
+        while front_mux.read(&mut buf).unwrap() != 0 {}
+        handle.join().unwrap().unwrap();
+        assert_eq!(metrics.gauge(WEB_WS_CONNECTIONS), 0);
     }
 }
