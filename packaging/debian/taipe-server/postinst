@@ -1,11 +1,32 @@
 #!/bin/sh
 set -e
 
+start_enabled() {
+  want_server=$1
+  shift
+  count=$#
+  while [ "$count" -gt 0 ]; do
+    socket=$1
+    shift
+    if systemctl --quiet is-enabled "$socket"; then
+      set -- "$@" "$socket"
+    fi
+    count=$((count - 1))
+  done
+  if [ "$want_server" = 1 ]; then
+    set -- "$@" taipe-server.service
+  fi
+  if [ "$#" -gt 0 ]; then
+    systemctl start "$@" || true
+  fi
+}
+
 if [ "$1" = configure ]; then
+  prev_version=$2
   if [ ! -e /etc/taipe/server.key ]; then
     (umask 077 && head -c32 /dev/urandom >/etc/taipe/server.key)
   fi
-  if [ -z "$2" ]; then
+  if [ -z "$prev_version" ]; then
     systemctl --no-reload enable taipe-ingest.socket taipe-query.socket taipe-admin.socket \
       taipe-backup.socket taipe-metrics.socket taipe-server.service
   fi
@@ -16,14 +37,32 @@ if [ "$1" = configure ]; then
       echo "taipe-server-restore.service is running: the server's units were left as they are"
       ;;
     *)
-      for socket in taipe-ingest.socket taipe-query.socket taipe-admin.socket taipe-backup.socket taipe-metrics.socket; do
-        if systemctl --quiet is-enabled "$socket"; then
-          systemctl start "$socket" || true
+      set -- taipe-ingest.socket taipe-query.socket taipe-admin.socket \
+        taipe-backup.socket taipe-metrics.socket taipe-web.socket
+      missing_enabled=0
+      for socket; do
+        if systemctl --quiet is-enabled "$socket" && ! systemctl --quiet is-active "$socket"; then
+          missing_enabled=1
         fi
       done
-      if [ -n "$2" ]; then
-        systemctl try-restart taipe-server.service || true
-      fi
+      case $(systemctl show --property=ActiveState --value taipe-server.service || true) in
+      active | activating | reloading | refreshing | deactivating)
+        if [ "$missing_enabled" = 1 ]; then
+          # Stop the service and all sockets together so no listening socket
+          # re-activates taipe-server.service before newly enabled sockets start.
+          systemctl stop taipe-server.service "$@" || true
+          start_enabled 1 "$@"
+        elif [ -n "$prev_version" ]; then
+          systemctl try-restart taipe-server.service || true
+        fi
+        ;;
+      *)
+        start_enabled 0 "$@"
+        if [ -n "$prev_version" ]; then
+          systemctl try-restart taipe-server.service || true
+        fi
+        ;;
+      esac
       ;;
     esac
   fi

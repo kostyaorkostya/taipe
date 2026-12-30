@@ -83,6 +83,8 @@ each_unit() {
 check "installing taipe-server made the server's key, root's alone" key_made
 check "installing taipe-server enabled the server's sockets and unit" each_unit is-enabled "${server_units[@]}"
 check "installing taipe-server started the server's sockets" each_unit is-active "${server_sockets[@]}"
+check "installing taipe-server left taipe-web.socket disabled" test "$(systemctl is-enabled taipe-web.socket)" = disabled
+check "installing taipe-server left taipe-web.socket inactive" test "$(systemctl is-active taipe-web.socket)" = inactive
 check "installing taipe-collector enabled nothing" test "$(systemctl is-enabled taipe-collector.service)" = disabled
 
 unit_file() {
@@ -100,7 +102,7 @@ exposed_at_most() {
   systemd-analyze security --offline=yes --threshold="$2" --no-pager "$(unit_file "$1")" | grep -v '^✓' || true
   systemd-analyze security --offline=yes --threshold="$2" --no-pager "$(unit_file "$1")" >/dev/null
 }
-for unit in "${server_units[@]}" "${restore_units[@]}"; do
+for unit in "${server_units[@]}" taipe-web.socket "${restore_units[@]}"; do
   check "$unit verifies without a warning" verifies "$unit"
 done
 check "taipe-server.service exposure at most 0.4" exposed_at_most taipe-server.service 4
@@ -175,7 +177,11 @@ server_status() {
 processes_up() {
   local processes
   processes=$(server_status | jq -c 'select(.kind == "process")')
-  jq -se 'length > 1 and all(.running and .starts == 1 and .last_exit == null)' <<<"$processes" >/dev/null || {
+  jq -se '
+    length > 1
+    and any(.[]; .name == "web")
+    and all(.[]; if .name == "web" then (.running | not) and .starts == 0 and .last_exit == null else .running and .starts == 1 and .last_exit == null end)
+  ' <<<"$processes" >/dev/null || {
     printf '%s\n' "$processes"
     return 1
   }

@@ -1,0 +1,12 @@
+[Unit]
+Description=taipe web socket
+
+[Socket]
+ListenStream=/run/taipe-web/web.sock
+SocketMode=0660
+DirectoryMode=0755
+FileDescriptorName=web
+Service=taipe-server.service
+
+[Install]
+WantedBy=sockets.target

@@ -63,7 +63,7 @@ files() {
 package taipe-server
 files taipe-server 0755 /usr/bin "$bindir/taipe-server"
 files taipe-server 0644 /usr/lib/systemd/system \
-  "$units"/taipe-{ingest,query,admin,backup,metrics,restore-admin,restore-backup}.socket \
+  "$units"/taipe-{ingest,query,admin,backup,metrics,web,restore-admin,restore-backup}.socket \
   "$units"/taipe-server.service "$units"/taipe-server-restore.service
 files taipe-server 0644 /etc/taipe "$units/server.toml"
 files taipe-server 0644 /usr/share/taipe "$repo/crates/taipe-redact/rules.toml"
