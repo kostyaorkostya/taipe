@@ -6,14 +6,17 @@ use std::sync::Arc;
 
 use jiff::Timestamp;
 use taipe_core::index::{Kind, Printed, Timestamp as DocTimestamp};
-use taipe_core::log::TopicId;
+use taipe_core::log::{IdentityId, TopicId};
 use taipe_core::registry::{Capabilities, ListedTopic, TopicPage};
 use taipe_core::search::{Hit, Page, Query, Shown, ShownDoc, ShownEntry, Snippet};
-use taipe_wire::auth::{ConnectionKeys, RequestKey, ResponseKey};
+use taipe_wire::auth::{
+    Authorized, ConnectionId, ConnectionKeyRoot, Forwarded, Method, ResponseKey, VoucherKey,
+    WorkerKeys,
+};
 use taipe_wire::noise::{HelloReader, KEY_LEN, ServerKey, ServerKeys, StartNonce};
 use taipe_wire::query::{
     Answer, CloseReason, Failure, Limits, ListArgs, QueryServer, Reason, Request, SearchArgs,
-    ShowArgs, Unauthenticated,
+    ShowArgs, Unauthenticated, open_search, open_show,
 };
 use taipe_wire::{OsRandom, Random};
 use wasm_bindgen_futures::JsFuture;
@@ -173,6 +176,27 @@ enum PeerMode {
 
 type EventSink = Rc<dyn Fn(SocketEvent)>;
 
+enum DecodedRequest {
+    List,
+    Search {
+        #[expect(dead_code, reason = "available to tests that inspect routed topic")]
+        topic: Option<TopicId>,
+        args: SearchArgs,
+    },
+    Show {
+        #[expect(dead_code, reason = "available to tests that inspect routed topic")]
+        topic: Option<TopicId>,
+        args: ShowArgs,
+    },
+}
+
+enum MockReply {
+    Answer(Answer),
+    Fail(Unauthenticated),
+}
+
+type Responder = Rc<dyn Fn(&DecodedRequest) -> MockReply>;
+
 struct MockPeerConn {
     sink: EventSink,
     hello_reader: HelloReader,
@@ -194,6 +218,7 @@ struct MockNetworkInner {
     connections: Vec<Rc<RefCell<MockPeerConn>>>,
     auto_answer: bool,
     inbound_chunk_size: Option<usize>,
+    responder: Option<Responder>,
 }
 
 #[derive(Clone)]
@@ -209,7 +234,61 @@ impl MockNetwork {
             connections: Vec::new(),
             auto_answer: true,
             inbound_chunk_size: None,
+            responder: None,
         })))
+    }
+
+    fn set_responder(&self, responder: impl Fn(&DecodedRequest) -> MockReply + 'static) {
+        self.0.borrow_mut().responder = Some(Rc::new(responder));
+    }
+
+    fn decode_request(req: &Request) -> DecodedRequest {
+        let root = ConnectionKeyRoot::new(Zeroizing::new([7; ConnectionKeyRoot::LEN]));
+        let voucher_key = VoucherKey::new(Zeroizing::new([8; VoucherKey::LEN]));
+        let worker = WorkerKeys::new(VoucherKey::new(Zeroizing::new([8; VoucherKey::LEN])), root);
+        let conn = ConnectionId([9; ConnectionId::LEN]);
+        let identity = IdentityId([1; 16]);
+        let default_topic = TopicId([0xaa; 16]);
+
+        match req {
+            Request::List { .. } => DecodedRequest::List,
+            Request::Search { sent, topic, .. } => {
+                let voucher = voucher_key.issue(Authorized {
+                    connection: conn,
+                    identity,
+                    topic: topic.unwrap_or(default_topic),
+                    named: topic.is_some(),
+                    method: Method::Search,
+                    id: sent.id,
+                    hash: sent.hash,
+                    expiry: 100,
+                });
+                let forwarded = Forwarded::new(voucher, sent.clone());
+                let args = open_search(&worker, &forwarded, 1).unwrap().unwrap();
+                DecodedRequest::Search {
+                    topic: *topic,
+                    args,
+                }
+            }
+            Request::Show { sent, topic, .. } => {
+                let voucher = voucher_key.issue(Authorized {
+                    connection: conn,
+                    identity,
+                    topic: topic.unwrap_or(default_topic),
+                    named: topic.is_some(),
+                    method: Method::Show,
+                    id: sent.id,
+                    hash: sent.hash,
+                    expiry: 100,
+                });
+                let forwarded = Forwarded::new(voucher, sent.clone());
+                let args = open_show(&worker, &forwarded, 1).unwrap().unwrap();
+                DecodedRequest::Show {
+                    topic: *topic,
+                    args,
+                }
+            }
+        }
     }
 
     fn set_mode(&self, mode: PeerMode) {
@@ -320,10 +399,13 @@ impl MockNetwork {
 
     fn answer_one_pending_on_last(&self) -> bool {
         let conn = self.last_conn();
-        let mode = self.0.borrow().mode;
+        let (mode, responder) = {
+            let net = self.0.borrow();
+            (net.mode, net.responder.clone())
+        };
         let (sink, bytes, answered) = {
             let mut c = conn.borrow_mut();
-            Self::drain_server_requests(&mut c, mode, Some(1))
+            Self::drain_server_requests(&mut c, mode, responder.as_ref(), Some(1))
         };
         if !bytes.is_empty() {
             sink(SocketEvent::Binary(bytes));
@@ -333,10 +415,13 @@ impl MockNetwork {
 
     fn answer_all_pending_on_last(&self) -> usize {
         let conn = self.last_conn();
-        let mode = self.0.borrow().mode;
+        let (mode, responder) = {
+            let net = self.0.borrow();
+            (net.mode, net.responder.clone())
+        };
         let (sink, bytes, answered) = {
             let mut c = conn.borrow_mut();
-            Self::drain_server_requests(&mut c, mode, None)
+            Self::drain_server_requests(&mut c, mode, responder.as_ref(), None)
         };
         if !bytes.is_empty() {
             sink(SocketEvent::Binary(bytes));
@@ -409,6 +494,7 @@ impl MockNetwork {
     fn drain_server_requests(
         c: &mut MockPeerConn,
         mode: PeerMode,
+        responder: Option<&Responder>,
         limit: Option<usize>,
     ) -> (EventSink, Vec<u8>, usize) {
         let sink = Rc::clone(&c.sink);
@@ -431,7 +517,29 @@ impl MockNetwork {
             count += 1;
             let sent = req.sent().clone();
             c.received_requests.push(sent.id);
-            let (reply, answer) = Self::mock_answer(req);
+            let custom = responder.map(|f| {
+                let decoded = Self::decode_request(&req);
+                f(&decoded)
+            });
+            let (reply, mock_reply) = if let Some(custom_reply) = custom {
+                let reply = match req {
+                    Request::List { reply, .. }
+                    | Request::Search { reply, .. }
+                    | Request::Show { reply, .. } => reply,
+                };
+                (reply, custom_reply)
+            } else {
+                let (reply, ans) = Self::mock_answer(req);
+                (reply, MockReply::Answer(ans))
+            };
+
+            let answer = match mock_reply {
+                MockReply::Fail(unauth) => {
+                    server.fail(reply, unauth);
+                    continue;
+                }
+                MockReply::Answer(ans) => ans,
+            };
 
             match mode {
                 PeerMode::ForgedMac => {
@@ -525,10 +633,9 @@ impl MockSocket {
                 if let Some(opened) = opened {
                     c.hello_reader.told(opened.len);
                     if c.hello_reader.is_whole() {
-                        let keys = ConnectionKeys {
-                            request: RequestKey::new(Zeroizing::new([3; RequestKey::LEN])),
-                            response: ResponseKey::new(Zeroizing::new([4; ResponseKey::LEN])),
-                        };
+                        let root =
+                            ConnectionKeyRoot::new(Zeroizing::new([7; ConnectionKeyRoot::LEN]));
+                        let keys = root.keys(ConnectionId([9; ConnectionId::LEN]));
                         let answered = opened
                             .reply(
                                 &limits,
@@ -575,7 +682,7 @@ impl ByteSocket for MockSocket {
             "outbound chunk exceeded cap: {}",
             bytes.len()
         );
-        let (mode, auto_answer, limits, lifetime_ns, server_key, inbound_chunk_size) = {
+        let (mode, auto_answer, limits, lifetime_ns, server_key, inbound_chunk_size, responder) = {
             let net = self.network.0.borrow();
             (
                 net.mode,
@@ -584,6 +691,7 @@ impl ByteSocket for MockSocket {
                 net.lifetime_ns,
                 net.server_key.clone(),
                 net.inbound_chunk_size,
+                net.responder.clone(),
             )
         };
 
@@ -610,7 +718,8 @@ impl ByteSocket for MockSocket {
                 transport.open(&mut plain).unwrap();
                 c.inbound_plain.extend_from_slice(&plain);
                 if auto_answer {
-                    let (_, out, _) = MockNetwork::drain_server_requests(&mut c, mode, None);
+                    let (_, out, _) =
+                        MockNetwork::drain_server_requests(&mut c, mode, responder.as_ref(), None);
                     if !out.is_empty() {
                         MockNetwork::push_binary_events(&mut to_deliver, out, inbound_chunk_size);
                     }
@@ -1448,3 +1557,6 @@ fn chunks_large_outbound_requests_and_reassembles_split_inbound_messages() {
         TransportEvent::Deliver { id, outcome: Ok(QueryAnswer::Search(_)), .. } if *id == large_id
     )));
 }
+
+#[path = "browser_support/dom_tests.rs"]
+mod dom_tests;
