@@ -296,6 +296,10 @@ impl Mux {
         self.failed
     }
 
+    pub const fn is_stream_id_exhausted(&self) -> bool {
+        self.next_stream_id.is_none()
+    }
+
     pub fn stream_count(&self) -> usize {
         self.streams.len()
     }
@@ -1333,7 +1337,10 @@ mod tests {
 
         let (mut web, _) = make_pair(cfg);
         web.next_stream_id = Some(u64::MAX);
+        assert!(!web.is_stream_id_exhausted());
         assert_eq!(web.open_stream().unwrap(), u64::MAX);
+        assert!(web.is_stream_id_exhausted());
+        assert!(!web.can_open_stream());
         assert_eq!(web.open_stream(), Err(MuxError::StreamIdsExhausted));
         assert!(web.is_failed());
     }
