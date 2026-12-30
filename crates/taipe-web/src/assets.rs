@@ -183,6 +183,12 @@ impl AssetBundle {
     pub fn get(&self, path: &str) -> Option<&Asset> {
         self.as_slice().iter().find(|asset| asset.path() == path)
     }
+
+    pub(crate) fn index_of(&self, path: &str) -> Option<usize> {
+        self.as_slice()
+            .iter()
+            .position(|asset| asset.path() == path)
+    }
 }
 
 #[cfg(test)]

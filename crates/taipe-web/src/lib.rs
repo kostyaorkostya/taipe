@@ -2,6 +2,11 @@
 //! stream multiplexer for the `web` server process.
 
 pub mod assets;
+pub mod http;
 pub mod sha1;
 
 pub use assets::{Asset, AssetBundle, AssetError};
+pub use http::{
+    ContentEncoding, HostError, HttpConfig, HttpEvent, HttpServer, Origin, OriginError, ParsedHost,
+    Scheme,
+};
