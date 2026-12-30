@@ -2744,6 +2744,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "taipe-web"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "thiserror",
+ "zstd",
+]
+
+[[package]]
 name = "taipe-wire"
 version = "0.1.0"
 dependencies = [

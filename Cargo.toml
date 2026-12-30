@@ -67,6 +67,7 @@ taipe-redact = { path = "crates/taipe-redact" }
 taipe-roles = { path = "crates/taipe-roles" }
 taipe-sqlite = { path = "crates/taipe-sqlite" }
 taipe-sys = { path = "crates/taipe-sys" }
+taipe-web = { path = "crates/taipe-web" }
 taipe-wire = { path = "crates/taipe-wire" }
 tempfile = "3.27.0"
 thiserror = "2.0.21"
