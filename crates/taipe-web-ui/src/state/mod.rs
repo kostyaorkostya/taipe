@@ -325,6 +325,18 @@ impl AppState {
             if let Some(show) = &mut self.show {
                 show.topic = self.topics.selected;
             }
+            self.hits.loading = false;
+            self.hits.loading_more = false;
+            self.sessions.sessions.clear();
+            self.sessions.next_cursor = None;
+            self.sessions.active_query = None;
+            self.sessions.loading = false;
+            self.sessions.loading_more = false;
+            self.sessions.error = None;
+            if let Some(reader) = &mut self.sessions.reader {
+                reader.loading = false;
+                reader.loading_more = false;
+            }
             let mut effects = vec![AppEffect::SetHash(self.route.to_hash())];
             if self.auth.is_authenticated() {
                 Self::cancel_view_slots(
@@ -395,6 +407,8 @@ impl AppState {
 
         let mut slots = Vec::new();
         if matches!(prev_route, Route::Search(_)) && !matches!(self.route, Route::Search(_)) {
+            self.hits.loading = false;
+            self.hits.loading_more = false;
             slots.push(RequestSlot::Search);
             if !matches!(self.route, Route::Show(_)) {
                 self.show = None;
@@ -421,11 +435,21 @@ impl AppState {
         if matches!(prev_route, Route::Sessions(_) | Route::Session(_))
             && !matches!(self.route, Route::Sessions(_) | Route::Session(_))
         {
+            self.sessions.loading = false;
+            self.sessions.loading_more = false;
+            if let Some(reader) = &mut self.sessions.reader {
+                reader.loading = false;
+                reader.loading_more = false;
+            }
             slots.push(RequestSlot::Sessions);
             slots.push(RequestSlot::Session);
         } else if matches!(prev_route, Route::Session(_))
             && matches!(self.route, Route::Sessions(_))
         {
+            if let Some(reader) = &mut self.sessions.reader {
+                reader.loading = false;
+                reader.loading_more = false;
+            }
             slots.push(RequestSlot::Session);
         }
         if authed {
@@ -1888,7 +1912,7 @@ mod tests {
             Route::Search(SearchRoute {
                 topic: RouteTopic::Default,
                 terms: vec!["error".to_owned()],
-                cursor: Some(c1),
+                cursor: Some(c1.clone()),
                 ..SearchRoute::default()
             }),
         );
@@ -1897,6 +1921,43 @@ mod tests {
         let edited_cli = app.copy_cli();
         assert!(edited_cli.contains("panic"), "{edited_cli}");
         assert!(!edited_cli.contains("--cursor"), "{edited_cli}");
+
+        let mut sessions_app = AppState::new(
+            UiPrefs::default(),
+            Route::Sessions(SessionsRoute {
+                topic: RouteTopic::Default,
+                since: None,
+                until: None,
+                limit: 20,
+                cursor: Some(c1.clone()),
+            }),
+        );
+        assert!(sessions_app.copy_cli().contains("--cursor"));
+        sessions_app.sessions.since = "24h".to_owned();
+        let edited_sessions = sessions_app.copy_cli();
+        assert!(edited_sessions.contains("--since 24h"), "{edited_sessions}");
+        assert!(!edited_sessions.contains("--cursor"), "{edited_sessions}");
+
+        let mut reader_app = AppState::new(
+            UiPrefs::default(),
+            Route::Session(SessionRoute {
+                topic: RouteTopic::Default,
+                handle: "0d54d8fc".to_owned(),
+                kinds: vec![Kind::Prompt],
+                limit: 20,
+                cursor: Some(c1),
+            }),
+        );
+        assert!(reader_app.copy_cli().contains("--cursor"));
+        reader_app
+            .sessions
+            .reader
+            .as_mut()
+            .unwrap()
+            .toggle_kind(Kind::Response);
+        let edited_reader = reader_app.copy_cli();
+        assert!(edited_reader.contains("--kind response"), "{edited_reader}");
+        assert!(!edited_reader.contains("--cursor"), "{edited_reader}");
     }
 
     #[test]
@@ -2215,5 +2276,67 @@ mod tests {
         );
         let _ = app.select_topic(topic_b, now());
         assert!(matches!(&app.route, Route::Search(r) if r.topic == topic_b));
+    }
+
+    #[test]
+    fn cancelling_sessions_resets_loading_for_default_resolution_and_same_topic_return() {
+        let mut app = AppState::new(
+            UiPrefs::default(),
+            Route::Session(SessionRoute::new(RouteTopic::Default, "0d54d8fc")),
+        );
+        let auth_effects = app.on_authenticated(now());
+        assert!(app.sessions.loading);
+        assert!(auth_effects.iter().any(|e| matches!(
+            e,
+            AppEffect::Enqueue {
+                slot: RequestSlot::Sessions,
+                ..
+            }
+        )));
+
+        let resolved_effects = app.on_topics_page(
+            TopicPage {
+                topics: vec![
+                    topic(TOPIC_A, "agents", true, true),
+                    topic(TOPIC_B, "ops", true, true),
+                ],
+                more: false,
+            },
+            false,
+            now(),
+        );
+        let topic_a_id = TOPIC_A.parse::<HexTopicId>().unwrap().0;
+        assert!(resolved_effects.contains(&AppEffect::CancelSlot(RequestSlot::Sessions)));
+        assert!(resolved_effects.iter().any(|e| matches!(
+            e,
+            AppEffect::Enqueue { slot: RequestSlot::Sessions, payload }
+                if matches!(payload.as_ref(), QueryPayload::Search { topic: Some(id), .. } if *id == topic_a_id)
+        )));
+        assert!(resolved_effects.iter().any(|e| matches!(
+            e,
+            AppEffect::Enqueue { slot: RequestSlot::Session, payload }
+                if matches!(payload.as_ref(), QueryPayload::Search { topic: Some(id), .. } if *id == topic_a_id)
+        )));
+
+        let topic_a = RouteTopic::Id(TOPIC_A.parse().unwrap());
+        let leave_effects = app.navigate(
+            Route::Search(SearchRoute {
+                topic: topic_a,
+                ..SearchRoute::default()
+            }),
+            now(),
+        );
+        assert!(leave_effects.contains(&AppEffect::CancelSlot(RequestSlot::Sessions)));
+        assert!(!app.sessions.loading);
+
+        let return_effects = app.navigate(
+            Route::Session(SessionRoute::new(topic_a, "0d54d8fc")),
+            now(),
+        );
+        assert!(return_effects.iter().any(|e| matches!(
+            e,
+            AppEffect::Enqueue { slot: RequestSlot::Sessions, payload }
+                if matches!(payload.as_ref(), QueryPayload::Search { topic: Some(id), .. } if *id == topic_a_id)
+        )));
     }
 }

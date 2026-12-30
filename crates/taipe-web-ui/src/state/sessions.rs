@@ -352,7 +352,8 @@ impl SessionReaderState {
         let mut fallback: Option<(u32, &'a taipe_core::search::ShownDoc)> = None;
 
         for (offset, doc) in docs.iter().enumerate() {
-            if doc.kind != hit.kind
+            if doc.start > 0
+                || doc.kind != hit.kind
                 || doc.tool != hit.tool
                 || doc.len != hit.len
                 || doc.truncated != hit.truncated
@@ -834,5 +835,61 @@ mod tests {
         let failed = reader.entries[0].inline_expansion.as_ref().unwrap();
         assert!(!failed.loading);
         assert_eq!(failed.error.as_deref(), Some("boom"));
+
+        let mut reader2 =
+            SessionReaderState::from_route(&SessionRoute::new(RouteTopic::Default, "0d54d8fc"));
+        reader2.apply_first_page(
+            Page {
+                hits: vec![hit("zzzzzzzz", Kind::ToolOutput, "0d54d8fc", "hello", 100)],
+                next: None,
+            },
+            &prefs,
+        );
+        let _ = reader2.begin_inline_expand(0).unwrap();
+        let page1 = reader2
+            .apply_inline_expand(
+                0,
+                Shown {
+                    entries: vec![ShownEntry {
+                        reference: Printed("zzzzzzzz".to_owned()),
+                        named: true,
+                        redacted: false,
+                        docs: vec![ShownDoc {
+                            kind: Kind::ToolOutput,
+                            ts: None,
+                            session: Some(Printed("0d54d8fc".to_owned())),
+                            tool: Some("Bash".to_owned()),
+                            text: "other".to_owned(),
+                            start: 50,
+                            len: 100,
+                            truncated: false,
+                        }],
+                        more: Some(TextPosition { doc: 1, offset: 0 }),
+                    }],
+                    more_before: false,
+                    more_after: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(page1.from, Some(TextPosition { doc: 1, offset: 0 }));
+
+        let stagnant = reader2.apply_inline_expand(
+            0,
+            Shown {
+                entries: vec![ShownEntry {
+                    reference: Printed("zzzzzzzz".to_owned()),
+                    named: true,
+                    redacted: false,
+                    docs: Vec::new(),
+                    more: Some(TextPosition { doc: 1, offset: 0 }),
+                }],
+                more_before: false,
+                more_after: false,
+            },
+        );
+        assert_eq!(stagnant, None);
+        let stagnant_exp = reader2.entries[0].inline_expansion.as_ref().unwrap();
+        assert!(!stagnant_exp.loading);
+        assert!(stagnant_exp.error.is_some());
     }
 }
