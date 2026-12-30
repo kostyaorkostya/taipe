@@ -33,7 +33,8 @@ use tempfile::TempDir;
 mod support;
 
 use support::{
-    BIN, Collector, Server, TOPIC, WITHIN, WRITER_KEY, prompt, register, wait_for, write_key,
+    BIN, Collector, Deadline, Server, TOPIC, WITHIN, WRITER_KEY, prompt, register, wait_for,
+    write_key,
 };
 
 const READER: IdentityId = IdentityId([9; 16]);
@@ -475,14 +476,43 @@ fn consecutive(fds: &[&dyn AsFd]) -> Vec<OwnedFd> {
     }
 }
 
+/// RAII guard for custom-configured `taipe-server` child processes so a panic
+/// cannot leave an orphaned starter tree behind.
+struct CustomServer {
+    child: std::process::Child,
+    lines: Arc<Mutex<Vec<serde_json::Value>>>,
+    _deadline: Deadline,
+}
+
+impl CustomServer {
+    fn stop_and_wait(mut self) -> std::process::ExitStatus {
+        signal(i32::try_from(self.child.id()).unwrap(), Signal::TERM);
+        let deadline = SystemClock.now() + WITHIN;
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
+            }
+            assert!(SystemClock.now() < deadline, "custom starter did not stop");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for CustomServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 /// Starts a custom `taipe-server` configuration directly so tests can control
 /// `listen.query` omission, socket activation, and `listen.web`.
 fn spawn_custom_server(
     dir: &Path,
     config_body: &str,
-    activated: Option<(Vec<OwnedFd>, &str)>,
+    activated: Option<(Vec<OwnedFd>, Option<&str>)>,
     restore: bool,
-) -> (std::process::Child, Arc<Mutex<Vec<serde_json::Value>>>) {
+) -> CustomServer {
     let key = dir.join("server.key");
     if !key.exists() {
         write_key(&key);
@@ -497,8 +527,12 @@ fn spawn_custom_server(
             fcntl_setfd(fd, FdFlags::empty()).unwrap();
         }
         cmd.env("LISTEN_FDS", fds.len().to_string())
-            .env("LISTEN_FDS_FIRST_FD", first.to_string())
-            .env("LISTEN_FDNAMES", names);
+            .env("LISTEN_FDS_FIRST_FD", first.to_string());
+        if let Some(names) = names {
+            cmd.env("LISTEN_FDNAMES", names);
+        } else {
+            cmd.env_remove("LISTEN_FDNAMES");
+        }
     }
     cmd.env("MIMALLOC_USE_NUMA_NODES", "2")
         .args(["run", "--config"])
@@ -520,7 +554,11 @@ fn spawn_custom_server(
             }
         }
     });
-    (child, lines)
+    CustomServer {
+        child,
+        lines,
+        _deadline: Deadline::start(),
+    }
 }
 
 fn wait_for_report(
@@ -902,10 +940,10 @@ async fn web_only_mode_serves_queries_without_tcp_query_listener_and_missing_bot
         metrics_sock.display(),
         web_sock.display()
     );
-    let (mut child, lines) = spawn_custom_server(dir.path(), &cfg_body, None, false);
+    let server = spawn_custom_server(dir.path(), &cfg_body, None, false);
 
     let starting = wait_for_report(
-        &lines,
+        &server.lines,
         |l| l["fields"]["message"] == "starting",
         "starting report",
     );
@@ -918,7 +956,7 @@ async fn web_only_mode_serves_queries_without_tcp_query_listener_and_missing_bot
         .unwrap();
 
     let serving = wait_for_report(
-        &lines,
+        &server.lines,
         |l| l["role"] == "ingest-front" && l["fields"]["message"] == "serving",
         "ingest-front serving",
     );
@@ -952,8 +990,7 @@ async fn web_only_mode_serves_queries_without_tcp_query_listener_and_missing_bot
     }));
     client.finish_and_expect_clean_close();
 
-    signal(i32::try_from(child.id()).unwrap(), Signal::TERM);
-    assert!(child.wait().unwrap().success());
+    assert!(server.stop_and_wait().success());
     assert!(!web_sock.exists());
 }
 
@@ -972,11 +1009,15 @@ fn web_socket_activation_by_name_starts_web_only_query_group() {
          [ingest.worker]\nsync = \"10ms\"\nrules = []\n",
         dir.path().join("data").display()
     );
-    let (mut child, lines) =
-        spawn_custom_server(dir.path(), &cfg_body, Some((fds, "ingest:web")), false);
+    let server = spawn_custom_server(
+        dir.path(),
+        &cfg_body,
+        Some((fds, Some("ingest:web"))),
+        false,
+    );
 
     let serving = wait_for_report(
-        &lines,
+        &server.lines,
         |l| l["role"] == "ingest-front" && l["fields"]["message"] == "serving",
         "ingest-front serving",
     );
@@ -994,9 +1035,104 @@ fn web_socket_activation_by_name_starts_web_only_query_group() {
     assert_eq!(topics.topics.len(), 1);
     client.finish_and_expect_clean_close();
 
-    signal(i32::try_from(child.id()).unwrap(), Signal::TERM);
-    assert!(child.wait().unwrap().success());
+    assert!(server.stop_and_wait().success());
     assert!(web_sock.exists());
+}
+
+#[test]
+fn web_unnamed_positional_slot_six_and_restore_ignores_activated_web_and_web_floors() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    register_with_reader(dir.path());
+    let ingest_tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let query_tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let admin_unix = UnixListener::bind(dir.path().join("admin.sock")).unwrap();
+    let backup_unix = UnixListener::bind(dir.path().join("backup.sock")).unwrap();
+    let metrics_unix = UnixListener::bind(dir.path().join("metrics.sock")).unwrap();
+    let web_sock = dir.path().join("positional-web.sock");
+    let web_unix = UnixListener::bind(&web_sock).unwrap();
+
+    let fds = consecutive(&[
+        &ingest_tcp,
+        &query_tcp,
+        &admin_unix,
+        &backup_unix,
+        &metrics_unix,
+        &web_unix,
+    ]);
+    let cfg_body = format!(
+        "data = \"{}\"\nkey = \"server.key\"\n[log]\nformat = \"json\"\n\
+         [ingest.worker]\nsync = \"10ms\"\nrules = []\n",
+        dir.path().join("data").display()
+    );
+    let server = spawn_custom_server(dir.path(), &cfg_body, Some((fds, None)), false);
+    let serving = wait_for_report(
+        &server.lines,
+        |l| l["role"] == "ingest-front" && l["fields"]["message"] == "serving",
+        "ingest-front serving",
+    );
+    let public: [u8; 32] = hex::decode(serving["fields"]["public_key"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let (head, _) = http_exchange(&web_sock, b"GET / HTTP/1.1\r\nHost: taipe.example\r\n\r\n");
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"));
+    let mut client =
+        NoiseOverWs::connect(&web_sock, public, "taipe.example", "https://taipe.example");
+    assert_eq!(client.list_topics().topics.len(), 1);
+    client.finish_and_expect_clean_close();
+    assert!(server.stop_and_wait().success());
+
+    let dir2 = TempDir::new().unwrap();
+    let base_cfg: taipe_server::ServerConfig = toml::from_str(&format!(
+        "data = {:?}\nkey = \"server.key\"\n[ingest.worker]\nrules = []\n",
+        dir2.path().join("data")
+    ))
+    .unwrap();
+    let tight_server_mem = base_cfg.memory_floors();
+    let tight_qf_mem = taipe_server::Process::QueryFront.memory_floor(&base_cfg);
+    let restore_admin = UnixListener::bind(dir2.path().join("admin.sock")).unwrap();
+    let restore_backup = UnixListener::bind(dir2.path().join("backup.sock")).unwrap();
+    let restore_web = UnixListener::bind(dir2.path().join("activated-web.sock")).unwrap();
+    let restore_fds = consecutive(&[&restore_admin, &restore_backup, &restore_web]);
+    let restore_cfg = format!(
+        "data = \"{}\"\nkey = \"server.key\"\n[log]\nformat = \"json\"\n\
+         [listen]\nweb = \"{}\"\n\
+         [resources]\nmemory = {tight_server_mem}\n\
+         [resources.query-front]\nmemory = {tight_qf_mem}\n\
+         [ingest.worker]\nsync = \"10ms\"\nrules = []\n",
+        dir2.path().join("data").display(),
+        dir2.path().join("ignored-web.sock").display()
+    );
+    let restore = spawn_custom_server(
+        dir2.path(),
+        &restore_cfg,
+        Some((restore_fds, Some("admin:backup:web"))),
+        true,
+    );
+    let unused = wait_for_report(
+        &restore.lines,
+        |l| {
+            l["fields"]["message"] == "handed a socket the server has no use for"
+                && l["fields"]["name"] == "web"
+        },
+        "unused web socket warning in restore mode",
+    );
+    assert_eq!(unused["fields"]["name"], "web");
+    wait_for_report(
+        &restore.lines,
+        |l| l["fields"]["message"] == "starting",
+        "restore starting",
+    );
+    assert!(!dir2.path().join("ignored-web.sock").exists());
+    let spawned_web = restore
+        .lines
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|l| l["fields"]["message"] == "spawned" && l["fields"]["role"] == "web");
+    assert!(!spawned_web);
+    assert!(restore.stop_and_wait().success());
 }
 
 #[test]
