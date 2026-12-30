@@ -199,7 +199,7 @@ nothing: once the path is free, run
 | `query.front.retry_after` | About how long a CLI refused as busy waits. CLIs hold the wait to at least 500 ms and give up after 30 s in all ([spec/search.md](spec/search.md)). At least `1s`, so that no wait drawn ([spec/wire.md](spec/wire.md)) is under the 500 ms CLIs wait anyway. | `1s` |
 | `query.front.idle_timeout` | How long a connection may have nothing in flight. | `30s` |
 | `web.max_connections` | HTTP and WebSocket connections the web server serves at once, and logical streams it opens at once on its stream-multiplexing channel to the query front ([spec/web.md](spec/web.md#mux-channel)). At least 1, and low enough that the channel's scaled outbound ceiling does not overflow. | 64 |
-| `web.allowed_origins` | Allowed browser origins for `GET /ws` WebSocket upgrades, each an `http` or `https` origin validated and normalized at start ([spec/web.md](spec/web.md#origin-validation)). Empty: `GET /ws` requires `Origin` to match `Host` using the scheme from `X-Forwarded-Proto` (`http` or `https`), or `https` when `X-Forwarded-Proto` is absent (including on loopback hosts `127.0.0.1`, `[::1]` and `localhost`). Non-empty: replaces same-origin `Host` matching, accepting `Origin` if and only if its normalized origin appears in this list. | `[]` |
+| `web.allowed_origins` | Allowed `http` or `https` origins for `GET /ws` WebSocket upgrades, validated and normalized at start ([spec/web.md](spec/web.md#origin-validation)). Empty: same-origin `Host` matching (`https` unless `X-Forwarded-Proto` names `http`). Non-empty: closed-world allowlist replacing `Host` matching. | `[]` |
 | `indexer.batch_entries`, `indexer.batch_bytes` | Bounds of one batch: entries, and bytes of stored entries. | 1000, 8 MiB |
 | `indexer.poll` | Wait when no topic has work. The indexer also reads every topic's log end again for the `taipe_index_*_behind` gauges, at the start of the first round once this has passed since it last did. Besides, it reads a topic's log end when it finds the topic, and a turn raises it to the last entry it indexed, reading nothing; so those gauges can lag the logs by up to this plus a round. | `250ms` |
 | `starter.suspect_timeout` | How long the indexer may work on what its last beat names, parsing one entry or running one training, before it is killed and that suspect blamed. | `30s` |
@@ -234,8 +234,7 @@ address, one source: `max_handshakes_per_source` bounds their handshakes
 together ([spec/wire.md](spec/wire.md#handshake)), and they are admitted
 recently together ([spec/processes.md](spec/processes.md)). Every
 WebSocket connection bridged from the web server likewise shares one
-source of its own (`Source::Web` in `crates/taipe-roles/src/front.rs`),
-distinct from `127.0.0.1` and every other TCP source
+source of its own, distinct from `127.0.0.1` and every other TCP source
 ([spec/processes.md](spec/processes.md#the-handshake)):
 `query.front.accepting.max_handshakes_per_source` (default 16) bounds
 their handshakes in progress together, while `web.max_connections`
@@ -397,8 +396,8 @@ with sockets of its own, `taipe-restore-admin.socket` and
 - Stopping. The fronts stop accepting and drain for up to their
   `drain_timeout`, and the web server, the admin server and the metrics
   server stop with them; the web server stops accepting and closes idle
-  HTTP connections at once, draining active WebSocket streams until the
-  query front shuts down the stream-multiplexing channel
+  HTTP connections at once, draining active WebSocket connections until
+  the query front shuts down the stream-multiplexing channel
   ([spec/processes.md](spec/processes.md#stopping)); the workers, the ACL
   servers and the key holders follow, the backup server once the ingest
   front is down, and the indexer once every other process but the
@@ -470,7 +469,7 @@ with sockets of its own, `taipe-restore-admin.socket` and
 - A restore needs the server in restore mode, `taipe-server run --config
   <file> --restore`, on a missing or empty data directory. The server then
   serves the admin socket, the backup socket and, if it has one, the
-  metrics socket, and no network listener or web server.
+  metrics socket, and no network listener or web socket.
   A data directory takes one restore: another `admin restore` is refused
   until the data directory is emptied. A restore cut short leaves
   `logs/.restoring`, and the server starts in no other mode until the
@@ -615,18 +614,23 @@ per process, named as the process is: `ingest-front`, `ingest-worker`,
   messages for each of `max_connections` connections served and as many
   fenced ones finishing what their ACL server answered before the fencing,
   but not the fenced ones it cuts short, which it holds for at most 200 ms
-  each; its connections' buffers for the query front; a batch and a line
-  for the indexer and the verifier; 8 MiB a lane for the query worker;
-  the backup server's below; and for the web server, 80 KiB per
-  connection of `web.max_connections` (its 64 KiB receive window and
-  16 KiB send buffer) plus its stream-multiplexing channel's outbound
-  ceiling (at least 512 KiB, scaled with `web.max_connections`). The
-  ingest worker, the ACL servers, the key holders, the admin server and
-  the metrics server count nothing but idle and the margin. The metrics
-  server streams scrapes through a fixed per-connection buffer, giving it
-  a flat 32 MiB floor regardless of `starter.metrics_max_topics`. The web
-  server's floor is counted toward the server's memory limit only when a
-  web socket is configured or handed over (outside restore mode).
+  each; its connections' buffers for the query front, plus, when a web
+  socket is configured or handed over outside restore mode, 64 KiB per
+  connection of `web.max_connections` and its stream-multiplexing
+  channel's outbound ceiling (at least 512 KiB, scaled with
+  `web.max_connections`); a batch and a line for the indexer and the
+  verifier; 8 MiB a lane for the query worker; the backup server's below;
+  and for the web server, 80 KiB per connection of `web.max_connections`
+  (its 64 KiB receive window and 16 KiB send buffer) plus its
+  stream-multiplexing channel's outbound ceiling (at least 512 KiB,
+  scaled with `web.max_connections`). The ingest worker, the ACL servers,
+  the key holders, the admin server and the metrics server count nothing
+  but idle and the margin. The metrics server streams scrapes through a
+  fixed per-connection buffer, giving it a flat 32 MiB floor regardless
+  of `starter.metrics_max_topics`. The web server's floor (and the query
+  front's stream-multiplexing channel buffers) are counted toward the
+  server's memory limit only when a web socket is configured or handed
+  over (outside restore mode).
 - The indexer's estimate leaves out a training of an index's dictionary:
   the sample it reads and the memory the trainer works in.
 - The verifier's, the ACL servers' and the admin server's estimates leave
@@ -1027,8 +1031,8 @@ Byte counts say which bytes they count:
 | `taipe_storage_bytes` | gauge | starter | `tree`: `logs`, `indexes`, `control`, `tmp` | Allocated bytes on disk (`st_blocks * 512`) of regular files under the tree, as of the starter's last sample. |
 | `taipe_storage_filesystem_bytes` | gauge | starter |  | Total size of the filesystem holding `data`, in bytes (`f_blocks * f_frsize`, or `f_bsize` if `f_frsize` is 0), as of the starter's last sample; 0 if unavailable. |
 | `taipe_storage_filesystem_available_bytes` | gauge | starter |  | Bytes available to unprivileged processes on the filesystem holding `data` (`f_bavail * f_frsize`, or `f_bsize` if `f_frsize` is 0), as of the starter's last sample; 0 if unavailable. |
-| `taipe_query_requests_total` | counter | query-front | `method`: `search`, `show`, `list` | Searches, shows and lists the query front read from query CLIs, by method. |
-| `taipe_query_requests_failed_total` | counter | query-front | `method`: `search`, `show`, `list`; `reason`: `busy`, `deadline`, `denied`, `unavailable`, `unanswered` | Searches, shows and lists the query front read that got no answer of the query worker running them, by method and reason: `busy`, refused because the request's identity's or topic's queue was full or too little of its budget, `query.front.search_budget` for a search and `query.front.show_budget` for a show or a list, was left at its turn; `deadline`, run past that budget; `denied`, denied by the ACL server and answered by the query worker under the denial voucher, an `INVALID` answer included; `unavailable`, answered unavailable; or `unanswered`, left unanswered, those whose connection ended before their answer included. An answer of the query worker running the request counts as no failure, one refusing it as invalid, not indexed, stale or ambiguous included. A request counts by its own answer even if the query CLI never receives it. |
+| `taipe_query_requests_total` | counter | query-front | `method`: `search`, `show`, `list` | Searches, shows and lists the query front read from query clients, by method. |
+| `taipe_query_requests_failed_total` | counter | query-front | `method`: `search`, `show`, `list`; `reason`: `busy`, `deadline`, `denied`, `unavailable`, `unanswered` | Searches, shows and lists the query front read that got no answer of the query worker running them, by method and reason: `busy`, refused because the request's identity's or topic's queue was full or too little of its budget, `query.front.search_budget` for a search and `query.front.show_budget` for a show or a list, was left at its turn; `deadline`, run past that budget; `denied`, denied by the ACL server and answered by the query worker under the denial voucher, an `INVALID` answer included; `unavailable`, answered unavailable; or `unanswered`, left unanswered, those whose connection ended before their answer included. An answer of the query worker running the request counts as no failure, one refusing it as invalid, not indexed, stale or ambiguous included. A request counts by its own answer even if the query client never receives it. |
 | `taipe_query_wait_duration_seconds` | histogram, `le` 0.000016 to 16.777216 | query-front |  | From the query front queueing a request for the query worker to handing it to the worker, for each request handed over, denials included. |
 | `taipe_query_run_duration_seconds` | histogram, `le` 0.000016 to 16.777216 | query-worker | `method`: `search`, `show`, `list` | From the query worker taking a search, show or list from the query front to its answer, by method, for each that passed the worker's checks, those it refused as invalid, not indexed, stale or ambiguous included; denials left out. |
 | `taipe_query_candidates_total` | counter | query-worker |  | Candidates the index proposed that the query worker's searches with terms took, those of searches that failed included. |
@@ -1191,7 +1195,7 @@ This term holds only within the output of `status`:
   states what each leaves).
 - A group restarts after a wait drawn up to 1 s, its ceiling doubled for
   each failure that follows within a minute of a start, up to 30 s.
-- Collectors, query CLIs and Web UI clients reconnect. A collector resends what was not
+- Collectors, query CLIs and web UI clients reconnect. A collector resends what was not
   answered, which loses and duplicates nothing. After a restart of the
   ingest group, every collector starts over and verifies all its files
   once ([spec/collector.md](spec/collector.md#the-start-nonce)), and

@@ -404,11 +404,11 @@ head-of-line block other streams on the channel. The query front bounds
 its pending outbound bytes and write wait to the web server and fails
 the channel if the web server stalls rather than blocking its reactor or
 starving TCP query clients: when also serving a TCP query listener, it
-drops the channel and fails all mux streams while continuing to accept
-and serve TCP query clients; when serving the web server alone, it exits
-so the starter restarts the query group.
-[web.md](web.md#mux-channel) states the frame kinds, caps, timeouts and
-stream rules.
+drops the channel and fails all of the stream-multiplexing channel's
+streams while continuing to accept and serve TCP query clients; when
+serving the web server alone, it exits so the starter restarts the query
+group. [web.md](web.md#mux-channel) states the frame kinds, caps,
+timeouts and stream rules.
 
 ## The handshake
 
@@ -1568,8 +1568,8 @@ group as killing any other query-group process does.
   its channels, which needs a fresh socketpair. A front, its worker, its
   ACL server and its key holder are a group, the backup server is in the
   ingest group as it holds a channel to the ingest worker, and the web
-  server is in the query group when a web socket is configured as it holds
-  a channel to the query front. In restore mode the ingest group is the
+  server is in the query group when a web socket is configured or handed
+  over as it holds a channel to the query front. In restore mode the ingest group is the
   ingest worker and the backup server. The admin server, the indexer, the
   verifier and the metrics server are each alone.
 - The starter kills the rest of a failed group and restarts it once all of
@@ -1617,8 +1617,8 @@ injected into each process is on the starter's own page
   never while the server stops. A process not running in the incarnation
   (such as the web server without a web socket, the metrics server without
   a metrics socket, or the query group in restore mode) is never chosen.
-  When a web socket is configured, the web server participates in all four
-  faults (`kill`, `stop`, `slow` and `squeeze`). An injection due when no
+  When a web socket is configured or handed over, the web server
+  participates in all four faults (`kill`, `stop`, `slow` and `squeeze`). An injection due when no
   process qualifies is dropped.
 - The starter reports an injection before it makes it, and marks an
   indexer it injects a fault into, so that the indexer's failure is no
@@ -1640,23 +1640,20 @@ injected into each process is on the starter's own page
   front. The metrics server drops the scrapes in progress. The web server
   stops accepting new connections and closes idle HTTP connections at
   once, while keeping in-flight static responses and active WebSocket
-  streams draining until it reads EOF on the stream-multiplexing channel;
-  it then closes its mux descriptor immediately and flushes remaining
-  buffered WebSocket bytes within its post-EOF flush budget (default 2 s,
-  [web.md](web.md#stopping-and-channel-drain)). A front stops accepting,
+  connections draining until the query front shuts down the
+  stream-multiplexing channel
+  ([web.md](web.md#stopping-and-channel-drain)). A front stops accepting,
   ends its connections as [wire.md](wire.md) states, and then closes its
-  channels; when a web server runs, after connection draining completes
-  the query front finishes the stream-multiplexing channel's half-close
-  shutdown within a dedicated post-drain budget (default 4 s, independent
-  of remaining drain timeout and inside the starter's stop margin,
-  [web.md](web.md#stopping-and-channel-drain)) before closing its
-  remaining channels. The backup server ends its backup socket's
-  connection and closes its channel. The workers, the ACL servers and the
-  key holders end as their fronts close the channels, the web server once
-  it finishes its post-EOF flush after the query front shuts down the
-  stream-multiplexing channel, and in restore mode the ingest worker as
-  the backup server closes its channel. The starter tells the indexer to
-  stop once every other process but the verifier is down; the verifier
+  channels; when a web server runs, the query front finishes the
+  stream-multiplexing channel's half-close shutdown after connection
+  draining completes ([web.md](web.md#stopping-and-channel-drain)) before
+  closing its remaining channels. The backup server ends its backup
+  socket's connection and closes its channel. The workers, the ACL
+  servers and the key holders end as their fronts close the channels, the
+  web server once it finishes draining after the query front shuts down
+  the stream-multiplexing channel, and in restore mode the ingest worker
+  as the backup server closes its channel. The starter tells the indexer
+  to stop once every other process but the verifier is down; the verifier
   only reads.
 - A stopping front drops the connections still open after its drain
   timeout, so it ends on its own.

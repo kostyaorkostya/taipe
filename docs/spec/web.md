@@ -93,8 +93,9 @@ Every HTTP response — `101 Switching Protocols`, `200`, `304` and every
   are embedded into the server binary as one deterministic `zstd`
   (RFC 8878) compressed copy per asset, together with route, MIME type,
   content hash and known uncompressed size (`crates/taipe-web-assets`).
-- Release builds without embedded assets fail fast at server startup when
-  a web socket is configured.
+- Release builds without embedded assets fail fast at server startup
+  outside restore mode when `listen.web` is set or a `web` socket is
+  handed over by socket activation.
 - `Accept-Encoding` is parsed per RFC 9110 §12.5.3 (exact coding token
   match and non-zero quality value; wildcard `*` does not opt into `zstd`,
   and any `zstd;q=0` declines `zstd` even if another `zstd` item appears):
@@ -397,10 +398,9 @@ a fixed 13-byte little-endian header:
   fails and drops the mux channel if outbound mux writes stall past its
   write timeout (default 30 s). On failure, the web server closes active
   WebSocket connections and exits non-zero
-  ([processes.md](processes.md#restarts)); the query front drops the mux
-  socketpair and fails all mux streams without blocking TCP query
-  clients, or exits when serving no TCP query listener
-  ([processes.md](processes.md#stream-multiplexing-channel)).
+  ([processes.md](processes.md#restarts)); the query front tears down the
+  channel as [processes.md](processes.md#stream-multiplexing-channel)
+  states.
 - How the query front accepts `web-bridge` streams alongside TCP query
   connections under `Source::Web`, one shared global handshake cap and one
   key-holder queue is stated in
