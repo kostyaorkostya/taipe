@@ -66,9 +66,14 @@ pub enum TokenizeError {
     InvalidUtf8,
 }
 
-/// Splits `input` into words following POSIX.1-2024 shell quoting rules:
-/// unquoted words with backslash escapes, `'...'`, `"..."`, `$'...'`, and
-/// `#` comments starting at a word boundary.
+/// Splits `input` into words on ASCII `' '`, `'\t'`, `'\n'`, and `'\r'` using
+/// a POSIX.1-2024 shell quoting subset: unquoted backslash escapes (with
+/// `\<newline>` line continuation except between `$` and `'`), `'...'`,
+/// `"..."` (escaping `"`, `\`, `$`, `` ` ``, and `\<newline>`), `$'...'`
+/// (supporting `\a`, `\b`, `\e`/`\E`, `\f`, `\n`, `\r`, `\t`, `\v`, `\\`,
+/// `\'`, `\"`, `\?`, `\xH`/`\xHH`, `\uH`..`\uHHHH`, `\UH`..`\UHHHHHHHH`, and
+/// octal `\N`..`\NNN` up to `0o377`, without `\cX`), and `#` comments starting
+/// at a word boundary.
 pub fn tokenize(input: &str) -> Result<Vec<String>, TokenizeError> {
     let mut words = Vec::new();
     let mut current = Vec::new();

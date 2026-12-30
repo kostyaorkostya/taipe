@@ -33,13 +33,11 @@ pub enum QueryCommand {
     Show(ShowCommand),
 }
 
-/// Parsed `topics` query command.
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
 pub struct TopicsCommand {
     pub after: Option<HexTopicId>,
 }
 
-/// Parsed `search` query command.
 #[derive(Clone, PartialEq, Debug)]
 pub struct SearchCommand {
     pub topic: Option<HexTopicId>,
@@ -87,7 +85,6 @@ impl SearchCommand {
     }
 }
 
-/// Parsed `sessions` query command.
 #[derive(Clone, PartialEq, Debug)]
 pub struct SessionsCommand {
     pub topic: Option<HexTopicId>,
@@ -109,7 +106,6 @@ impl Default for SessionsCommand {
     }
 }
 
-/// Parsed `session` query command.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct SessionCommand {
     pub topic: Option<HexTopicId>,
@@ -139,7 +135,6 @@ impl SessionCommand {
     }
 }
 
-/// Parsed `show` query command.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ShowCommand {
     pub topic: Option<HexTopicId>,
@@ -285,8 +280,6 @@ impl QueryCommand {
         }
     }
 
-    /// Returns the command's `--topic`, or `None` for `topics` and
-    /// topic-less commands.
     pub fn topic(&self) -> Option<HexTopicId> {
         match self {
             Self::Topics(_) => None,
@@ -389,7 +382,8 @@ impl QueryCommand {
     }
 
     /// Formats the command as a POSIX-quoted `taipe ...` shell line that
-    /// round-trips through [`Self::parse_shell_line`].
+    /// round-trips through [`Self::parse_shell_line`] when any [`When::Ago`]
+    /// spans are non-negative.
     pub fn format_cli(&self) -> String {
         shell::command(&self.format_words())
     }
