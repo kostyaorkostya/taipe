@@ -154,30 +154,63 @@ fn sign_in_with_json(root: &Element, server_priv: [u8; KEY_LEN]) -> String {
     priv_hex
 }
 
-fn storage_contains(needle: &str) -> bool {
+fn storage_contains(needle: &str, app: &WebUiApp) -> bool {
+    if app.current_hash().contains(needle) {
+        return true;
+    }
     let Some(win) = web_sys::window() else {
         return false;
     };
-    let Ok(Some(storage)) = win.local_storage() else {
-        return false;
-    };
-    let len = storage.length().unwrap_or(0);
-    for i in 0..len {
-        if let Ok(Some(k)) = storage.key(i) {
-            if k.contains(needle) {
-                return true;
-            }
-            if let Ok(Some(v)) = storage.get_item(&k)
-                && v.contains(needle)
-            {
-                return true;
+    if win
+        .location()
+        .hash()
+        .is_ok_and(|hash| hash.contains(needle))
+    {
+        return true;
+    }
+    for storage in [
+        win.local_storage().ok().flatten(),
+        win.session_storage().ok().flatten(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let len = storage.length().unwrap_or(0);
+        for i in 0..len {
+            if let Ok(Some(k)) = storage.key(i) {
+                if k.contains(needle) {
+                    return true;
+                }
+                if let Ok(Some(v)) = storage.get_item(&k)
+                    && v.contains(needle)
+                {
+                    return true;
+                }
             }
         }
     }
     false
 }
 
+fn login_inputs(root: &Element) -> (HtmlInputElement, HtmlInputElement) {
+    let srv_in: HtmlInputElement = root
+        .query_selector("input[name=\"server_key\"]")
+        .unwrap()
+        .unwrap()
+        .unchecked_into();
+    let sec_in: HtmlInputElement = root
+        .query_selector("input[name=\"secret\"]")
+        .unwrap()
+        .unwrap()
+        .unchecked_into();
+    (srv_in, sec_in)
+}
+
 #[wasm_bindgen_test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end login input wipe, authenticating guard, auth failure, pair/JSON auth, and disconnect cleanup test"
+)]
 fn dom_login_wipes_inputs_accepts_json_and_pair_and_never_persists_creds() {
     clear_storage();
     let server_priv = [0x61; KEY_LEN];
@@ -185,18 +218,7 @@ fn dom_login_wipes_inputs_accepts_json_and_pair_and_never_persists_creds() {
     let clock = ManualClock::new(1_000);
     let m = mount_app(&network, &clock, LocalTimeFormatter::browser(), None);
 
-    let srv_in: HtmlInputElement = m
-        .root
-        .query_selector("input[name=\"server_key\"]")
-        .unwrap()
-        .unwrap()
-        .unchecked_into();
-    let sec_in: HtmlInputElement = m
-        .root
-        .query_selector("input[name=\"secret\"]")
-        .unwrap()
-        .unwrap()
-        .unchecked_into();
+    let (srv_in, sec_in) = login_inputs(&m.root);
     assert_eq!(
         srv_in.get_attribute("autocomplete").as_deref(),
         Some("username")
@@ -212,20 +234,8 @@ fn dom_login_wipes_inputs_accepts_json_and_pair_and_never_persists_creds() {
     set_input(&m.root, "input[name=\"secret\"]", bogus_secret);
     submit_form(&m.root, "form[data-action=\"login-submit\"]");
 
-    let srv_after: HtmlInputElement = m
-        .root
-        .query_selector("input[name=\"server_key\"]")
-        .unwrap()
-        .unwrap()
-        .unchecked_into();
-    let sec_after: HtmlInputElement = m
-        .root
-        .query_selector("input[name=\"secret\"]")
-        .unwrap()
-        .unwrap()
-        .unchecked_into();
-    assert_eq!(srv_after.value(), "");
-    assert_eq!(sec_after.value(), "");
+    assert!(srv_in.value().is_empty(), "pre-submit server_key not wiped");
+    assert!(sec_in.value().is_empty(), "pre-submit secret not wiped");
     let err_text = m
         .root
         .query_selector("[data-login-error]")
@@ -239,9 +249,45 @@ fn dom_login_wipes_inputs_accepts_json_and_pair_and_never_persists_creds() {
     );
     assert!(!m.app.is_authenticated());
 
+    network.set_mode(PeerMode::Silent);
+    let silent_cred = test_credential(server_priv);
+    let (srv_silent, sec_silent) = login_inputs(&m.root);
+    set_input(
+        &m.root,
+        "input[name=\"server_key\"]",
+        &silent_cred.server_key_hex(),
+    );
+    set_input(
+        &m.root,
+        "input[name=\"secret\"]",
+        &hex::encode(silent_cred.private_key()),
+    );
+    submit_form(&m.root, "form[data-action=\"login-submit\"]");
+    assert_eq!(srv_silent.value(), "");
+    assert_eq!(sec_silent.value(), "");
+    let (srv_auth, sec_auth) = login_inputs(&m.root);
+    assert!(srv_auth.disabled());
+    assert!(sec_auth.disabled());
+    submit_form(&m.root, "form[data-action=\"login-submit\"]");
+    assert!(
+        m.root
+            .query_selector("[data-login-error]")
+            .unwrap()
+            .is_none(),
+        "submit during Authenticating must be ignored"
+    );
+    clock.advance(11_000);
+    assert!(
+        m.root
+            .query_selector("[data-login-error]")
+            .unwrap()
+            .is_some()
+    );
+
     network.set_mode(PeerMode::CloseBeforeReply);
     let fail_cred = test_credential(server_priv);
     let fail_priv_hex = hex::encode(fail_cred.private_key());
+    let (srv_fail, sec_fail) = login_inputs(&m.root);
     set_input(
         &m.root,
         "input[name=\"server_key\"]",
@@ -249,6 +295,8 @@ fn dom_login_wipes_inputs_accepts_json_and_pair_and_never_persists_creds() {
     );
     set_input(&m.root, "input[name=\"secret\"]", &fail_priv_hex);
     submit_form(&m.root, "form[data-action=\"login-submit\"]");
+    assert_eq!(srv_fail.value(), "");
+    assert_eq!(sec_fail.value(), "");
     assert!(!m.app.is_authenticated());
     assert!(
         m.root
@@ -256,11 +304,12 @@ fn dom_login_wipes_inputs_accepts_json_and_pair_and_never_persists_creds() {
             .unwrap()
             .is_some()
     );
-    assert!(!storage_contains(&fail_priv_hex));
+    assert!(!storage_contains(&fail_priv_hex, &m.app));
 
     network.set_mode(PeerMode::Normal);
     let pair_cred = test_credential(server_priv);
     let pair_priv_hex = hex::encode(pair_cred.private_key());
+    let (srv_pair, sec_pair) = login_inputs(&m.root);
     set_input(
         &m.root,
         "input[name=\"server_key\"]",
@@ -268,16 +317,34 @@ fn dom_login_wipes_inputs_accepts_json_and_pair_and_never_persists_creds() {
     );
     set_input(&m.root, "input[name=\"secret\"]", &pair_priv_hex);
     submit_form(&m.root, "form[data-action=\"login-submit\"]");
+    assert_eq!(srv_pair.value(), "");
+    assert_eq!(sec_pair.value(), "");
     assert!(m.app.is_authenticated());
-    assert!(!storage_contains(&pair_priv_hex));
-    assert!(!storage_contains(&pair_cred.server_key_hex()));
+    assert!(!storage_contains(&pair_priv_hex, &m.app));
+    assert!(!storage_contains(&pair_cred.server_key_hex(), &m.app));
 
+    set_input(&m.root, "[data-role=\"jump-input\"]", "stale-jump");
     click(&m.root, "[data-action=\"disconnect\"]");
     assert!(!m.app.is_authenticated());
+    assert_eq!(m.app.last_copied_text(), None);
 
+    let (srv_json, sec_json) = login_inputs(&m.root);
     let json_priv_hex = sign_in_with_json(&m.root, server_priv);
+    assert_eq!(srv_json.value(), "");
+    assert_eq!(sec_json.value(), "");
     assert!(m.app.is_authenticated());
-    assert!(!storage_contains(&json_priv_hex));
+    assert!(!storage_contains(&json_priv_hex, &m.app));
+    let jump_after: HtmlInputElement = m
+        .root
+        .query_selector("[data-role=\"jump-input\"]")
+        .unwrap()
+        .unwrap()
+        .unchecked_into();
+    assert_eq!(
+        jump_after.value(),
+        "",
+        "disconnect must clear ephemeral jump input"
+    );
 }
 
 #[wasm_bindgen_test]
@@ -418,7 +485,7 @@ fn dom_search_show_surgical_updates_continuations_and_dst_timestamps() {
             if args.entry == "zzzzzzzz" && args.from.is_some() {
                 return MockReply::Answer(Answer::Show(Shown {
                     entries: vec![ShownEntry {
-                        reference: Printed("zzzzzzzz".to_owned()),
+                        reference: Printed("zzzzzzzzkkkk".to_owned()),
                         named: true,
                         redacted: false,
                         docs: vec![ShownDoc {
@@ -459,7 +526,7 @@ fn dom_search_show_surgical_updates_continuations_and_dst_timestamps() {
                     more_after: false,
                 }));
             }
-            if args.entry == "zzzzzzzz" && args.before > 0 && args.after == 0 {
+            if args.entry == "zzzzzzzzkkkk" && args.before > 0 && args.after == 0 {
                 return MockReply::Answer(Answer::Show(Shown {
                     entries: vec![
                         ShownEntry {
@@ -479,7 +546,7 @@ fn dom_search_show_surgical_updates_continuations_and_dst_timestamps() {
                             more: None,
                         },
                         ShownEntry {
-                            reference: Printed("zzzzzzzz".to_owned()),
+                            reference: Printed("zzzzzzzzkkkk".to_owned()),
                             named: true,
                             redacted: false,
                             docs: vec![],
@@ -769,6 +836,33 @@ fn dom_search_show_surgical_updates_continuations_and_dst_timestamps() {
             .unwrap()
             .is_none()
     );
+    assert_eq!(
+        m.root
+            .query_selector(
+                ".show-entry[data-entry-ref=\"zzzzzzzzkkkk\"] [data-slot=\"entry-ref-label\"]"
+            )
+            .unwrap()
+            .unwrap()
+            .text_content()
+            .as_deref(),
+        Some("zzzzzzzzkkkk")
+    );
+    click(
+        &m.root,
+        ".doc-card[data-entry-ref=\"zzzzzzzzkkkk\"][data-doc-index=\"0\"] [data-action=\"show-toggle-collapse\"]",
+    );
+    assert!(
+        !neighbor_card_0.class_list().contains("is-collapsed"),
+        "toggling Collapse after prefix extension must still work"
+    );
+    click(
+        &m.root,
+        ".doc-card[data-entry-ref=\"zzzzzzzzkkkk\"][data-doc-index=\"0\"] [data-action=\"show-copy-text\"]",
+    );
+    assert_eq!(
+        m.app.last_copied_text().as_deref(),
+        Some("neighbor-thought")
+    );
     assert!(
         m.root
             .query_selector(".doc-card[data-entry-ref=\"mmmmmmmm\"][data-doc-index=\"1\"]")
@@ -776,6 +870,23 @@ fn dom_search_show_surgical_updates_continuations_and_dst_timestamps() {
             .unwrap()
             .is_same_node(Some(&named_card_1))
     );
+
+    click(&m.root, "[data-action=\"search-toggle-filters\"]");
+    assert!(
+        m.root
+            .query_selector("[data-slot=\"search-filters-panel\"]")
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        m.root
+            .query_selector(".doc-card[data-entry-ref=\"mmmmmmmm\"][data-doc-index=\"1\"]")
+            .unwrap()
+            .unwrap()
+            .is_same_node(Some(&named_card_1)),
+        "toggling filters must preserve split Show DOM nodes"
+    );
+    click(&m.root, "[data-action=\"search-toggle-filters\"]");
 
     click(
         &m.root,
@@ -808,7 +919,10 @@ fn dom_search_show_surgical_updates_continuations_and_dst_timestamps() {
                 .unwrap()
         })
         .collect();
-    assert_eq!(refs, vec!["yyyyyyyy", "zzzzzzzz", "mmmmmmmm", "kkkkkkkk"]);
+    assert_eq!(
+        refs,
+        vec!["yyyyyyyy", "zzzzzzzzkkkk", "mmmmmmmm", "kkkkkkkk"]
+    );
     assert!(
         m.root
             .query_selector(".doc-card[data-entry-ref=\"mmmmmmmm\"][data-doc-index=\"1\"]")
@@ -988,6 +1102,11 @@ fn dom_sessions_reader_collapse_and_inline_expand() {
 
     click(
         &m.root,
+        ".session-entry[data-session-entry-idx=\"2\"] [data-action=\"session-toggle-collapse\"]",
+    );
+    assert!(!card_2.class_list().contains("is-collapsed"));
+    click(
+        &m.root,
         ".session-entry[data-session-entry-idx=\"2\"] [data-action=\"session-inline-expand\"]",
     );
     assert_eq!(*show_calls.borrow(), vec![(0, 0)]);
@@ -1007,6 +1126,37 @@ fn dom_sessions_reader_collapse_and_inline_expand() {
             .unwrap()
             .unwrap()
             .is_same_node(Some(&card_0))
+    );
+
+    click(&m.root, "[data-action=\"session-toggle-full\"]");
+    assert!(
+        m.root
+            .query_selector("[data-slot=\"sessions-split\"]")
+            .unwrap()
+            .unwrap()
+            .class_list()
+            .contains("is-full-reader")
+    );
+    click(&m.root, "[data-action=\"session-toggle-full\"]");
+    assert!(
+        !m.root
+            .query_selector("[data-slot=\"sessions-split\"]")
+            .unwrap()
+            .unwrap()
+            .class_list()
+            .contains("is-full-reader")
+    );
+    click(&m.root, "[data-action=\"session-toggle-full\"]");
+    click(&m.root, "[data-action=\"tab-sessions\"]");
+    assert!(m.app.current_hash().contains("/sessions"));
+    assert!(
+        !m.root
+            .query_selector("[data-slot=\"sessions-split\"]")
+            .unwrap()
+            .unwrap()
+            .class_list()
+            .contains("is-full-reader"),
+        "returning to Route::Sessions after [Full] must restore the sessions list"
     );
 }
 
@@ -1494,4 +1644,716 @@ fn dom_topic_caps_live_validation_chips_and_drop_cleanup() {
     drop(m);
     let win = web_sys::window().unwrap();
     press_key(&win, "?");
+}
+
+fn simple_hit(reference: &str, session: &str, text: &str) -> Hit {
+    Hit {
+        reference: Printed(reference.to_owned()),
+        kind: Kind::Prompt,
+        tool: None,
+        session: Some(Printed(session.to_owned())),
+        ts: Some(DocTimestamp(1_768_507_200_000)),
+        snippet: Snippet {
+            text: text.to_owned(),
+            start: 0,
+            matches: vec![],
+        },
+        len: text.len() as u64,
+        truncated: false,
+    }
+}
+
+#[wasm_bindgen_test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end synchronous pagination append, outside-click menu close, and manual topic switch test"
+)]
+fn dom_load_more_pagination_manual_topic_cleanup_and_outside_menu_click() {
+    clear_storage();
+    let server_priv = [0x6a; KEY_LEN];
+    let network = MockNetwork::new(server_priv, Limits { max_in_flight: 2 }, 60_000_000_000);
+    let list_calls = Rc::new(RefCell::new(0u32));
+    let list_calls_ref = Rc::clone(&list_calls);
+    let page2_cursor = SealedCursor::new(b"page-2".to_vec().into()).unwrap();
+    let c_clone = page2_cursor.clone();
+
+    network.set_responder(move |req| match req {
+        DecodedRequest::List => {
+            let mut n = list_calls_ref.borrow_mut();
+            *n += 1;
+            if *n == 1 {
+                MockReply::Answer(Answer::List(TopicPage {
+                    topics: vec![ListedTopic {
+                        id: TopicId([0xaa; 16]),
+                        name: "topic-one".to_owned(),
+                        capabilities: Capabilities {
+                            read: true,
+                            search: true,
+                        },
+                    }],
+                    more: true,
+                }))
+            } else {
+                MockReply::Answer(Answer::List(TopicPage {
+                    topics: vec![ListedTopic {
+                        id: TopicId([0xbb; 16]),
+                        name: "topic-two".to_owned(),
+                        capabilities: Capabilities {
+                            read: true,
+                            search: true,
+                        },
+                    }],
+                    more: false,
+                }))
+            }
+        }
+        DecodedRequest::Search { args, .. } => {
+            let is_page2 = args.query.after.is_some();
+            if args.query.collapse.is_some() {
+                MockReply::Answer(Answer::Search(Page {
+                    hits: vec![if is_page2 {
+                        simple_hit("yyyyyyyy", "22222222", "session-page-2")
+                    } else {
+                        simple_hit("zzzzzzzz", "11111111", "session-page-1")
+                    }],
+                    next: (!is_page2).then(|| c_clone.clone()),
+                }))
+            } else if !args.query.filter.sessions.is_empty() {
+                MockReply::Answer(Answer::Search(Page {
+                    hits: vec![if is_page2 {
+                        simple_hit("wwwwwwww", "11111111", "reader-entry-2")
+                    } else {
+                        simple_hit("xxxxxxxx", "11111111", "reader-entry-1")
+                    }],
+                    next: (!is_page2).then(|| c_clone.clone()),
+                }))
+            } else {
+                MockReply::Answer(Answer::Search(Page {
+                    hits: vec![if is_page2 {
+                        simple_hit("vvvvvvvv", "11111111", "hit-page-2")
+                    } else {
+                        simple_hit("uuuuuuuu", "11111111", "hit-page-1")
+                    }],
+                    next: (!is_page2).then(|| c_clone.clone()),
+                }))
+            }
+        }
+        DecodedRequest::Show { .. } => MockReply::Answer(Answer::Show(Shown {
+            entries: vec![],
+            more_before: false,
+            more_after: false,
+        })),
+    });
+
+    let clock = ManualClock::new(1_000);
+    let m = mount_app(&network, &clock, LocalTimeFormatter::browser(), None);
+    let _ = sign_in_with_json(&m.root, server_priv);
+
+    click(&m.root, "[data-action=\"toggle-topic-menu\"]");
+    assert_eq!(
+        m.root.query_selector_all(".topic-option").unwrap().length(),
+        2
+    );
+    click(&m.root, "[data-action=\"topics-load-more\"]");
+    let menu_text = m
+        .root
+        .query_selector(".topic-menu")
+        .unwrap()
+        .unwrap()
+        .text_content()
+        .unwrap();
+    assert!(menu_text.contains("topic-one") && menu_text.contains("topic-two"));
+
+    click(&m.root, ".brand");
+    assert!(
+        m.root.query_selector(".topic-menu").unwrap().is_none(),
+        "clicking outside topic-selector must close the dropdown menu"
+    );
+
+    set_input(&m.root, "[data-role=\"search-query-input\"]", "paging");
+    submit_form(&m.root, "form[data-action=\"search-submit\"]");
+    let first_hit_node = m
+        .root
+        .query_selector(".hit-card[data-hit-index=\"0\"]")
+        .unwrap()
+        .unwrap();
+    click(&m.root, "[data-action=\"search-load-more\"]");
+    assert_eq!(m.root.query_selector_all(".hit-card").unwrap().length(), 2);
+    assert!(
+        m.root
+            .query_selector(".hit-card[data-hit-index=\"0\"]")
+            .unwrap()
+            .unwrap()
+            .is_same_node(Some(&first_hit_node)),
+        "search-load-more must preserve page-1 hit DOM nodes and append page 2"
+    );
+
+    click(&m.root, "[data-action=\"tab-sessions\"]");
+    click(&m.root, "[data-action=\"sessions-load-more\"]");
+    assert_eq!(
+        m.root.query_selector_all(".session-item").unwrap().length(),
+        2
+    );
+
+    click(&m.root, ".session-item[data-session-handle=\"11111111\"]");
+    click(&m.root, "[data-action=\"session-load-more\"]");
+    assert_eq!(
+        m.root
+            .query_selector_all(".session-entry")
+            .unwrap()
+            .length(),
+        2
+    );
+
+    drop(m);
+
+    let net2 = MockNetwork::new(server_priv, Limits { max_in_flight: 2 }, 60_000_000_000);
+    let seen_topics: Rc<RefCell<Vec<Option<TopicId>>>> = Rc::new(RefCell::new(Vec::new()));
+    let seen_ref = Rc::clone(&seen_topics);
+    let target_topic = TopicId([0x42; 16]);
+    net2.set_responder(move |req| match req {
+        DecodedRequest::List => MockReply::Answer(Answer::Denied),
+        DecodedRequest::Search { topic, .. } => {
+            seen_ref.borrow_mut().push(*topic);
+            if *topic == Some(target_topic) {
+                MockReply::Answer(Answer::Denied)
+            } else {
+                MockReply::Answer(Answer::Search(Page {
+                    hits: vec![simple_hit("zzzzzzzz", "11111111", "old-topic-hit")],
+                    next: None,
+                }))
+            }
+        }
+        DecodedRequest::Show { .. } => MockReply::Answer(Answer::Show(Shown {
+            entries: vec![],
+            more_before: false,
+            more_after: false,
+        })),
+    });
+    let m2 = mount_app(&net2, &clock, LocalTimeFormatter::browser(), None);
+    let _ = sign_in_with_json(&m2.root, server_priv);
+    set_input(&m2.root, "[data-role=\"search-query-input\"]", "hello");
+    submit_form(&m2.root, "form[data-action=\"search-submit\"]");
+    assert_eq!(m2.root.query_selector_all(".hit-card").unwrap().length(), 1);
+
+    let new_hex = hex::encode(target_topic.0);
+    set_input(&m2.root, "input[name=\"manual_topic\"]", &new_hex);
+    submit_form(&m2.root, "form[data-action=\"manual-topic-submit\"]");
+    assert_eq!(
+        m2.root.query_selector_all(".hit-card").unwrap().length(),
+        0,
+        "manual topic switch must clear prior topic hits"
+    );
+    assert_eq!(*seen_topics.borrow(), vec![None, Some(target_topic)]);
+}
+
+#[wasm_bindgen_test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end error banner, recovery, and invalid-input validation test"
+)]
+fn dom_error_banners_recovery_and_invalid_inputs() {
+    clear_storage();
+    let server_priv = [0x6b; KEY_LEN];
+    let network = MockNetwork::new(server_priv, Limits { max_in_flight: 2 }, 60_000_000_000);
+    let search_step = Rc::new(RefCell::new(0u8));
+    let search_step_ref = Rc::clone(&search_step);
+    let show_fail = Rc::new(RefCell::new(false));
+    let show_fail_ref = Rc::clone(&show_fail);
+    let long_body = "Y".repeat(300);
+    let long_body_clone = long_body.clone();
+
+    network.set_responder(move |req| match req {
+        DecodedRequest::List => MockReply::Answer(Answer::Denied),
+        DecodedRequest::Search { args, .. } => {
+            if args.query.collapse.is_some() {
+                return MockReply::Answer(Answer::Search(Page {
+                    hits: vec![simple_hit("zzzzzzzz", "0d54d8fc", "sess")],
+                    next: None,
+                }));
+            }
+            if !args.query.filter.sessions.is_empty() {
+                return MockReply::Answer(Answer::Search(Page {
+                    hits: vec![Hit {
+                        reference: Printed("xxxxxxxx".to_owned()),
+                        kind: Kind::Prompt,
+                        tool: None,
+                        session: Some(Printed("0d54d8fc".to_owned())),
+                        ts: Some(DocTimestamp(1_768_507_200_000)),
+                        snippet: Snippet {
+                            text: long_body_clone[..240].to_owned(),
+                            start: 0,
+                            matches: vec![],
+                        },
+                        len: long_body_clone.len() as u64,
+                        truncated: false,
+                    }],
+                    next: None,
+                }));
+            }
+            let step = *search_step_ref.borrow();
+            *search_step_ref.borrow_mut() = step + 1;
+            match step {
+                0 => MockReply::Answer(Answer::Stale(Some(Input::After))),
+                1 => MockReply::Fail(Unauthenticated::Deadline),
+                2 => MockReply::Answer(Answer::NotIndexed),
+                3 => MockReply::Answer(Answer::Denied),
+                _ => MockReply::Answer(Answer::Search(Page {
+                    hits: vec![simple_hit("mmmmmmmm", "0d54d8fc", "recovered-hit")],
+                    next: None,
+                })),
+            }
+        }
+        DecodedRequest::Show { args, .. } => {
+            if args.from.is_some() || *show_fail_ref.borrow() {
+                return MockReply::Answer(Answer::Stale(Some(Input::Entry)));
+            }
+            MockReply::Answer(Answer::Show(Shown {
+                entries: vec![ShownEntry {
+                    reference: Printed("mmmmmmmm".to_owned()),
+                    named: true,
+                    redacted: false,
+                    docs: vec![ShownDoc {
+                        kind: Kind::Response,
+                        tool: None,
+                        session: Some(Printed("0d54d8fc".to_owned())),
+                        ts: Some(DocTimestamp(1_768_507_200_000)),
+                        text: "partial".to_owned(),
+                        start: 0,
+                        len: 40,
+                        truncated: false,
+                    }],
+                    more: Some(TextPosition { doc: 0, offset: 7 }),
+                }],
+                more_before: false,
+                more_after: false,
+            }))
+        }
+    });
+
+    let clock = ManualClock::new(1_000);
+    let cursor = SealedCursor::new(b"stale-cur".to_vec().into()).unwrap();
+    let hash = format!(
+        "#/t/default/search?q=err&cursor={}",
+        taipe_query_cli::Cursor(cursor)
+    );
+    let m = mount_app(&network, &clock, LocalTimeFormatter::browser(), Some(hash));
+    let _ = sign_in_with_json(&m.root, server_priv);
+
+    assert!(
+        m.root
+            .query_selector("[data-error-kind=\"stale\"] [data-action=\"search-restart\"]")
+            .unwrap()
+            .is_some()
+    );
+    click(&m.root, "[data-action=\"search-restart\"]");
+    assert!(
+        m.root
+            .query_selector("[data-error-kind=\"deadline\"] [data-action=\"search-retry\"]")
+            .unwrap()
+            .is_some()
+    );
+    click(&m.root, "[data-action=\"search-retry\"]");
+    assert!(
+        m.root
+            .query_selector("[data-error-kind=\"not_indexed\"] [data-action=\"search-retry\"]")
+            .unwrap()
+            .is_some()
+    );
+    click(&m.root, "[data-action=\"search-retry\"]");
+    assert!(
+        m.root
+            .query_selector("[data-error-kind=\"denied\"]")
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        m.root
+            .query_selector("[data-error-kind=\"denied\"] [data-action=\"search-retry\"]")
+            .unwrap()
+            .is_none()
+    );
+
+    submit_form(&m.root, "form[data-action=\"search-submit\"]");
+    click(
+        &m.root,
+        "[data-action=\"show-load-more\"][data-entry-ref=\"mmmmmmmm\"]",
+    );
+    let footer_err = m
+        .root
+        .query_selector(".entry-footer .jump-error")
+        .unwrap()
+        .expect("continuation failure must render inside .entry-footer")
+        .text_content()
+        .unwrap();
+    assert_ne!(footer_err, "");
+
+    set_input(&m.root, "[data-role=\"jump-input\"]", "not a valid command");
+    submit_form(&m.root, "form[data-action=\"jump-submit\"]");
+    let jump_err = m
+        .root
+        .query_selector("[data-slot=\"jump-error\"]")
+        .unwrap()
+        .unwrap()
+        .text_content()
+        .unwrap();
+    assert_ne!(jump_err, "");
+
+    set_input(&m.root, "input[name=\"manual_topic\"]", "not-32-hex");
+    submit_form(&m.root, "form[data-action=\"manual-topic-submit\"]");
+    let topic_err = m
+        .root
+        .query_selector("[data-slot=\"topic-selector\"] .jump-error")
+        .unwrap()
+        .expect("invalid manual topic must show inline error")
+        .text_content()
+        .unwrap();
+    assert_ne!(topic_err, "");
+
+    *show_fail.borrow_mut() = true;
+    click(&m.root, "[data-action=\"tab-sessions\"]");
+    click(&m.root, ".session-item[data-session-handle=\"0d54d8fc\"]");
+    click(
+        &m.root,
+        ".session-entry[data-session-entry-idx=\"0\"] [data-action=\"session-inline-expand\"]",
+    );
+    let inline_err = m
+        .root
+        .query_selector(".session-entry-footer .jump-error")
+        .unwrap()
+        .expect("inline expand error must render inside .session-entry-footer")
+        .text_content()
+        .unwrap();
+    assert_ne!(inline_err, "");
+}
+
+#[wasm_bindgen_test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end Search opens_cursor:false, Session, and Show REASON_AMBIGUOUS picker test"
+)]
+fn dom_ambiguous_session_show_and_opens_cursor_false() {
+    clear_storage();
+    let server_priv = [0x6c; KEY_LEN];
+    let network = MockNetwork::new(server_priv, Limits { max_in_flight: 2 }, 60_000_000_000);
+    let seen_cursors: Rc<RefCell<Vec<Option<SealedCursor>>>> = Rc::new(RefCell::new(Vec::new()));
+    let seen_cursors_ref = Rc::clone(&seen_cursors);
+    let search_hits = Rc::new(RefCell::new(0u8));
+    let search_hits_ref = Rc::clone(&search_hits);
+    let show_calls = Rc::new(RefCell::new(0u8));
+    let show_calls_ref = Rc::clone(&show_calls);
+
+    let make_candidate = |handle: &str, opens_cursor: bool| Candidate {
+        handle: Printed(handle.to_owned()),
+        ts: Some(DocTimestamp(1_768_507_200_000)),
+        kind: Kind::Prompt,
+        text: format!("cand-{handle}"),
+        len: 12,
+        tool: None,
+        session: None,
+        opens_cursor,
+    };
+
+    network.set_responder(move |req| match req {
+        DecodedRequest::List => MockReply::Answer(Answer::Denied),
+        DecodedRequest::Search { args, .. } => {
+            if args.query.collapse.is_some() {
+                return MockReply::Answer(Answer::Search(Page {
+                    hits: vec![],
+                    next: None,
+                }));
+            }
+            if !args.query.terms.is_empty() {
+                seen_cursors_ref.borrow_mut().push(args.query.after.clone());
+                let n = *search_hits_ref.borrow();
+                *search_hits_ref.borrow_mut() = n + 1;
+                if n == 0 {
+                    return MockReply::Answer(Answer::Ambiguous(Ambiguous {
+                        input: Input::Session(0),
+                        candidates: vec![make_candidate("0d99aaaa", false)],
+                        more: false,
+                    }));
+                }
+                return MockReply::Answer(Answer::Search(Page {
+                    hits: vec![],
+                    next: None,
+                }));
+            }
+            if args.query.filter.sessions[0].to_string() == "0d" {
+                MockReply::Answer(Answer::Ambiguous(Ambiguous {
+                    input: Input::Session(0),
+                    candidates: vec![make_candidate("0d54d8fc", false)],
+                    more: false,
+                }))
+            } else {
+                MockReply::Answer(Answer::Search(Page {
+                    hits: vec![simple_hit("zzzzzzzz", "0d54d8fc", "session-resolved")],
+                    next: None,
+                }))
+            }
+        }
+        DecodedRequest::Show { .. } => {
+            let n = *show_calls_ref.borrow();
+            *show_calls_ref.borrow_mut() = n + 1;
+            if n == 0 {
+                MockReply::Answer(Answer::Ambiguous(Ambiguous {
+                    input: Input::Entry,
+                    candidates: vec![make_candidate("zzzzzzzzkkkk", false)],
+                    more: false,
+                }))
+            } else {
+                MockReply::Answer(Answer::Show(Shown {
+                    entries: vec![ShownEntry {
+                        reference: Printed("zzzzzzzzkkkk".to_owned()),
+                        named: true,
+                        redacted: false,
+                        docs: vec![ShownDoc {
+                            kind: Kind::Response,
+                            tool: None,
+                            session: Some(Printed("0d54d8fc".to_owned())),
+                            ts: Some(DocTimestamp(1_768_507_200_000)),
+                            text: "show-resolved".to_owned(),
+                            start: 0,
+                            len: 13,
+                            truncated: false,
+                        }],
+                        more: None,
+                    }],
+                    more_before: false,
+                    more_after: false,
+                }))
+            }
+        }
+    });
+
+    let clock = ManualClock::new(1_000);
+    let cursor = SealedCursor::new(b"cur-drop".to_vec().into()).unwrap();
+    let hash = format!(
+        "#/t/default/search?q=err&session=0d&cursor={}",
+        taipe_query_cli::Cursor(cursor)
+    );
+    let m = mount_app(&network, &clock, LocalTimeFormatter::browser(), Some(hash));
+    let _ = sign_in_with_json(&m.root, server_priv);
+
+    click(
+        &m.root,
+        "[data-ambiguous-target=\"search\"] [data-action=\"select-ambiguous\"][data-candidate-index=\"0\"]",
+    );
+    let cursors = seen_cursors.borrow().clone();
+    assert_eq!(cursors.len(), 2);
+    assert!(cursors[0].is_some());
+    assert_eq!(
+        cursors[1], None,
+        "opens_cursor: false must drop the cursor on retry"
+    );
+
+    set_input(&m.root, "[data-role=\"jump-input\"]", "0d");
+    submit_form(&m.root, "form[data-action=\"jump-submit\"]");
+    assert!(
+        m.root
+            .query_selector("[data-ambiguous-target=\"session\"]")
+            .unwrap()
+            .is_some()
+    );
+    click(
+        &m.root,
+        "[data-ambiguous-target=\"session\"] [data-action=\"select-ambiguous\"][data-candidate-index=\"0\"]",
+    );
+    assert!(m.app.current_hash().contains("/session/0d54d8fc"));
+    assert!(
+        m.root
+            .text_content()
+            .unwrap_or_default()
+            .contains("session-resolved")
+    );
+
+    set_input(&m.root, "[data-role=\"jump-input\"]", "zzzz");
+    submit_form(&m.root, "form[data-action=\"jump-submit\"]");
+    assert!(
+        m.root
+            .query_selector("[data-ambiguous-target=\"show\"]")
+            .unwrap()
+            .is_some()
+    );
+    click(
+        &m.root,
+        "[data-ambiguous-target=\"show\"] [data-action=\"select-ambiguous\"][data-candidate-index=\"0\"]",
+    );
+    assert!(m.app.current_hash().contains("/show/zzzzzzzzkkkk"));
+    assert!(
+        m.root
+            .text_content()
+            .unwrap_or_default()
+            .contains("show-resolved")
+    );
+}
+
+struct ClipboardUndefinedGuard {
+    navigator: web_sys::Navigator,
+}
+
+impl ClipboardUndefinedGuard {
+    fn install(win: &web_sys::Window) -> Self {
+        let navigator = win.navigator();
+        let desc = js_sys::Object::new();
+        js_sys::Reflect::set(&desc, &JsValue::from_str("value"), &JsValue::UNDEFINED).unwrap();
+        js_sys::Reflect::set(&desc, &JsValue::from_str("configurable"), &JsValue::TRUE).unwrap();
+        js_sys::Object::define_property(&navigator, &JsValue::from_str("clipboard"), &desc);
+        Self { navigator }
+    }
+}
+
+impl Drop for ClipboardUndefinedGuard {
+    fn drop(&mut self) {
+        let _ = js_sys::Reflect::delete_property(&self.navigator, &JsValue::from_str("clipboard"));
+    }
+}
+
+struct WindowStateGuard {
+    win: web_sys::Window,
+    prev_hash: String,
+    prev_theme: Option<String>,
+}
+
+impl WindowStateGuard {
+    fn capture(win: &web_sys::Window) -> Self {
+        let prev_hash = win.location().hash().unwrap_or_default();
+        let prev_theme = win
+            .document()
+            .and_then(|d| d.document_element())
+            .and_then(|el| el.get_attribute("data-theme"));
+        Self {
+            win: win.clone(),
+            prev_hash,
+            prev_theme,
+        }
+    }
+}
+
+impl Drop for WindowStateGuard {
+    fn drop(&mut self) {
+        let _ = self.win.location().set_hash(&self.prev_hash);
+        if let Some(doc_el) = self.win.document().and_then(|d| d.document_element()) {
+            match &self.prev_theme {
+                Some(val) => {
+                    let _ = doc_el.set_attribute("data-theme", val);
+                }
+                None => {
+                    let _ = doc_el.remove_attribute("data-theme");
+                }
+            }
+        }
+    }
+}
+
+#[wasm_bindgen_test]
+fn dom_clipboard_fallback_local_time_edges_and_hash_theme_sync() {
+    clear_storage();
+
+    let la = LocalTimeFormatter::for_time_zone("America/Los_Angeles");
+    assert_eq!(la.format_local(i64::MIN), i64::MIN.to_string());
+    assert_eq!(la.format_local(i64::MAX), i64::MAX.to_string());
+    assert_eq!(
+        LocalTimeFormatter::for_time_zone("Mars/Olympus").format_local(1_768_507_200_000),
+        taipe_web_ui::format::format_utc_timestamp(1_768_507_200_000)
+    );
+    let pre_1000 = -46_388_678_400_000;
+    assert_eq!(
+        la.format_local(pre_1000),
+        taipe_web_ui::format::format_utc_timestamp(pre_1000)
+    );
+    let year_1000_boundary = -30_610_216_800_000;
+    assert_eq!(
+        la.format_local(year_1000_boundary),
+        taipe_web_ui::format::format_utc_timestamp(year_1000_boundary)
+    );
+    let la_midnight = "2026-01-15T08:00:00Z"
+        .parse::<Timestamp>()
+        .unwrap()
+        .as_millisecond();
+    let midnight_str = la.format_local(la_midnight);
+    assert!(
+        midnight_str.starts_with("2026-01-15 00:00:00"),
+        "expected 00:00:00 midnight normalization, got: {midnight_str}"
+    );
+
+    let win = web_sys::window().unwrap();
+    let _win_guard = WindowStateGuard::capture(&win);
+    let doc = win.document().unwrap();
+    let root: HtmlElement = doc.create_element("div").unwrap().unchecked_into();
+    doc.body().unwrap().append_child(&root).unwrap();
+
+    let server_priv = [0x6d; KEY_LEN];
+    let network = MockNetwork::new(server_priv, Limits { max_in_flight: 2 }, 60_000_000_000);
+    let clock = ManualClock::new(1_000);
+    let net_clone = network.clone();
+    let clk_clone = clock.clone();
+    let now_clk = clock.clone();
+
+    let app = WebUiApp::mount(
+        &root,
+        move |on_event| {
+            Ok(QueryTransport::new(
+                "wss://taipe.test/ws".to_owned(),
+                TransportConfig::default(),
+                Box::new(net_clone),
+                Box::new(clk_clone),
+                Arc::new(OsRandom),
+                on_event,
+            ))
+        },
+        MountOptions {
+            time_formatter: LocalTimeFormatter::browser(),
+            now_fn: Box::new(move || now_clk.wall()),
+            sync_location_hash: true,
+            initial_hash: None,
+            apply_document_theme: true,
+        },
+    )
+    .unwrap();
+    let _ = sign_in_with_json(&root, server_priv);
+
+    click(&root, "[data-action=\"cycle-theme\"]");
+    assert_eq!(
+        doc.document_element()
+            .unwrap()
+            .get_attribute("data-theme")
+            .as_deref(),
+        Some("light")
+    );
+    click(&root, "[data-action=\"cycle-theme\"]");
+    assert_eq!(
+        doc.document_element()
+            .unwrap()
+            .get_attribute("data-theme")
+            .as_deref(),
+        Some("dark")
+    );
+
+    {
+        let _clip_guard = ClipboardUndefinedGuard::install(&win);
+        click(&root, "[data-action=\"copy-cli\"]");
+        let toast = root
+            .query_selector(".toast-pill")
+            .unwrap()
+            .expect("toast pill on clipboard unavailable");
+        assert!(toast.get_attribute("data-last-copied").is_none());
+        assert_eq!(
+            toast.text_content().as_deref(),
+            Some("Clipboard unavailable (requires HTTPS or localhost)")
+        );
+    }
+
+    win.location()
+        .set_hash("#/t/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/sessions")
+        .unwrap();
+    win.dispatch_event(&make_event("hashchange", false))
+        .unwrap();
+    assert_eq!(
+        app.current_hash(),
+        "#/t/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/sessions"
+    );
+
+    drop(app);
+    root.remove();
 }

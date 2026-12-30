@@ -179,13 +179,10 @@ type EventSink = Rc<dyn Fn(SocketEvent)>;
 enum DecodedRequest {
     List,
     Search {
-        #[expect(dead_code, reason = "available to tests that inspect routed topic")]
         topic: Option<TopicId>,
         args: SearchArgs,
     },
     Show {
-        #[expect(dead_code, reason = "available to tests that inspect routed topic")]
-        topic: Option<TopicId>,
         args: ShowArgs,
     },
 }
@@ -283,10 +280,7 @@ impl MockNetwork {
                 });
                 let forwarded = Forwarded::new(voucher, sent.clone());
                 let args = open_show(&worker, &forwarded, 1).unwrap().unwrap();
-                DecodedRequest::Show {
-                    topic: *topic,
-                    args,
-                }
+                DecodedRequest::Show { args }
             }
         }
     }
