@@ -124,11 +124,16 @@ fuzz_target!(|data: &[u8]| {
 
     let mut chunk_server = HttpServer::new();
     let mut chunk_event = HttpEvent::NeedMore;
+    let mut offset = 0;
     for chunk in stream.chunks(step) {
         if !chunk_server.wants_input() {
             break;
         }
         chunk_event = chunk_server.push_input(chunk, &config, &ASSETS, can_open_ws);
+        offset += chunk.len();
+    }
+    if let HttpEvent::Upgrade { trailing, .. } = &mut chunk_event {
+        trailing.extend_from_slice(&stream[offset..]);
     }
 
     assert_eq!(
