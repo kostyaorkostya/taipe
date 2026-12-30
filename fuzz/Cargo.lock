@@ -2104,8 +2104,10 @@ dependencies = [
  "taipe-parsers",
  "taipe-proto",
  "taipe-roles",
+ "taipe-web",
  "taipe-wire",
  "zeroize",
+ "zstd",
 ]
 
 [[package]]

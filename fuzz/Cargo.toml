@@ -24,8 +24,10 @@ taipe-metrics = { path = "../crates/taipe-metrics" }
 taipe-parsers = { path = "../crates/taipe-parsers" }
 taipe-proto = { path = "../crates/taipe-proto" }
 taipe-roles = { path = "../crates/taipe-roles" }
+taipe-web = { path = "../crates/taipe-web" }
 taipe-wire = { path = "../crates/taipe-wire" }
 zeroize = "1.9.2"
+zstd = { version = "0.14.5", default-features = false }
 
 [[bin]]
 name = "parse_claude_code"
@@ -123,6 +125,27 @@ bench = false
 [[bin]]
 name = "metrics_scrape"
 path = "fuzz_targets/metrics_scrape.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "web_http"
+path = "fuzz_targets/web_http.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "web_ws"
+path = "fuzz_targets/web_ws.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "web_mux"
+path = "fuzz_targets/web_mux.rs"
 test = false
 doc = false
 bench = false

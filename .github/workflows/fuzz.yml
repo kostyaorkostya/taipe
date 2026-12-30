@@ -67,6 +67,21 @@ jobs:
           restore-keys: fuzz-corpus-stub_proof-
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
+          path: fuzz/corpus/web_http
+          key: fuzz-corpus-web_http-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: fuzz-corpus-web_http-
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/web_mux
+          key: fuzz-corpus-web_mux-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: fuzz-corpus-web_mux-
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/web_ws
+          key: fuzz-corpus-web_ws-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: fuzz-corpus-web_ws-
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
           path: fuzz/corpus/wire_backup_server
           key: fuzz-corpus-wire_backup_server-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: fuzz-corpus-wire_backup_server-
@@ -142,6 +157,21 @@ jobs:
         with:
           path: fuzz/corpus/stub_proof
           key: fuzz-corpus-stub_proof-${{ github.run_id }}-${{ github.run_attempt }}
+      - if: always()
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/web_http
+          key: fuzz-corpus-web_http-${{ github.run_id }}-${{ github.run_attempt }}
+      - if: always()
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/web_mux
+          key: fuzz-corpus-web_mux-${{ github.run_id }}-${{ github.run_attempt }}
+      - if: always()
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/web_ws
+          key: fuzz-corpus-web_ws-${{ github.run_id }}-${{ github.run_attempt }}
       - if: always()
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
