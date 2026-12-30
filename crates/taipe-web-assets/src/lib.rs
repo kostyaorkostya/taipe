@@ -182,8 +182,12 @@ mod tests {
             assert_eq!(asset.content_type(), content_type);
             assert_eq!(asset.cache_control(), cache_control);
             assert_ne!(asset.etag_zstd(), asset.etag_identity());
-            assert!(asset.etag_zstd().starts_with('"') && asset.etag_zstd().ends_with('"'));
-            assert!(asset.etag_identity().starts_with('"') && asset.etag_identity().ends_with('"'));
+            assert!(asset.etag_zstd().starts_with('"') && asset.etag_zstd().ends_with("-zstd\""));
+            assert!(
+                asset.etag_identity().starts_with('"')
+                    && asset.etag_identity().ends_with('"')
+                    && !asset.etag_identity().ends_with("-zstd\"")
+            );
             total_zstd_bytes += asset.zstd_bytes().len();
 
             let identity = asset.identity_bytes().unwrap();
@@ -266,6 +270,44 @@ mod tests {
         assert_eq!(&id_resp[split + 4..], index.identity_bytes().unwrap());
     }
 
+    fn expected_synthetic_rust(tag_idx: &str, tag_js: &str, tag_css: &str) -> String {
+        format!(
+            "\
+const EMBEDDED: bool = true;
+
+static ASSETS: [taipe_web::Asset; 3] = [
+    taipe_web::Asset::from_static(
+        \"/\",
+        \"text/html; charset=utf-8\",
+        \"no-cache\",
+        \"\\\"{tag_idx}-zstd\\\"\",
+        \"\\\"{tag_idx}\\\"\",
+        36,
+        include_bytes!(concat!(env!(\"OUT_DIR\"), \"/assets/asset_0.zst\")),
+    ),
+    taipe_web::Asset::from_static(
+        \"/assets/app.1234.js\",
+        \"text/javascript; charset=utf-8\",
+        \"public, max-age=31536000, immutable\",
+        \"\\\"{tag_js}-zstd\\\"\",
+        \"\\\"{tag_js}\\\"\",
+        12_345,
+        include_bytes!(concat!(env!(\"OUT_DIR\"), \"/assets/asset_1.zst\")),
+    ),
+    taipe_web::Asset::from_static(
+        \"/assets/empty.css\",
+        \"text/css; charset=utf-8\",
+        \"public, max-age=31536000, immutable\",
+        \"\\\"{tag_css}-zstd\\\"\",
+        \"\\\"{tag_css}\\\"\",
+        0,
+        include_bytes!(concat!(env!(\"OUT_DIR\"), \"/assets/asset_2.zst\")),
+    ),
+];
+"
+        )
+    }
+
     #[test]
     fn manifest_loading_codegen_and_determinism_across_dirs_and_entry_orders() {
         let large_js = vec![b'a'; 12_345];
@@ -318,10 +360,10 @@ mod tests {
         let rust_a = fs::read_to_string(out_a.path().join("generated_assets.rs")).unwrap();
         let rust_b = fs::read_to_string(out_b.path().join("generated_assets.rs")).unwrap();
         assert_eq!(rust_a, rust_b);
-        assert!(rust_a.contains("const EMBEDDED: bool = true;"));
-        assert!(rust_a.contains("static ASSETS: [taipe_web::Asset; 3] = ["));
-        assert!(rust_a.contains("12_345,"));
-        assert!(!rust_a.contains(&dir_a.path().display().to_string()));
+        let tag_idx = hex::encode(&blake3::hash(entries[1].4).as_bytes()[..8]);
+        let tag_js = hex::encode(&blake3::hash(entries[0].4).as_bytes()[..8]);
+        let tag_css = hex::encode(&blake3::hash(entries[2].4).as_bytes()[..8]);
+        assert_eq!(rust_a, expected_synthetic_rust(&tag_idx, &tag_js, &tag_css));
 
         let abs_a = std::path::absolute(dir_a.path()).unwrap();
         assert_eq!(
@@ -377,8 +419,10 @@ mod tests {
     #[test]
     fn shared_file_emits_deduplicated_rerun_directive_and_formats_large_lengths() {
         let dir = TempDir::new().unwrap();
-        let payload = vec![b'x'; 1_000_000];
-        fs::write(dir.path().join("shared.zst"), compress(&payload)).unwrap();
+        let payload_1m = vec![b'x'; 1_000_000];
+        let payload_100k = vec![b'y'; 100_000];
+        fs::write(dir.path().join("shared.zst"), compress(&payload_1m)).unwrap();
+        fs::write(dir.path().join("sixdigit.zst"), compress(&payload_100k)).unwrap();
         write_manifest(
             dir.path(),
             &json!({
@@ -386,6 +430,7 @@ mod tests {
                 "assets": [
                     entry_json("/", "shared.zst", "text/html", "no-cache", "\"a-z\"", "\"a\"", 1_000_000),
                     entry_json("/assets/mirror.html", "shared.zst", "text/html", "no-cache", "\"b-z\"", "\"b\"", 1_000_000),
+                    entry_json("/assets/six.js", "sixdigit.zst", "text/javascript", "no-cache", "\"c-z\"", "\"c\"", 100_000),
                 ],
             }),
         );
@@ -412,10 +457,15 @@ mod tests {
                     "cargo::rerun-if-changed={}",
                     abs.join("shared.zst").display()
                 ),
+                format!(
+                    "cargo::rerun-if-changed={}",
+                    abs.join("sixdigit.zst").display()
+                ),
             ]
         );
         let generated = fs::read_to_string(out.path().join("generated_assets.rs")).unwrap();
         assert!(generated.contains("1_000_000,"));
+        assert!(generated.contains("100_000,"));
     }
 
     #[cfg(unix)]
@@ -676,6 +726,26 @@ mod tests {
         let err = Manifest::load_dir(unknown_field.path()).unwrap_err();
         assert!(matches!(err, GeneratorError::InvalidManifestJson { .. }));
 
+        let unknown_entry_field = TempDir::new().unwrap();
+        write_manifest(
+            unknown_entry_field.path(),
+            &json!({
+                "version": 1,
+                "assets": [{
+                    "path": "/",
+                    "file": "a.zst",
+                    "content_type": "text/html",
+                    "cache_control": "no-cache",
+                    "etag_zstd": "\"a-z\"",
+                    "etag_identity": "\"a\"",
+                    "uncompressed_len": 2,
+                    "unexpected": 1,
+                }],
+            }),
+        );
+        let err = Manifest::load_dir(unknown_entry_field.path()).unwrap_err();
+        assert!(matches!(err, GeneratorError::InvalidManifestJson { .. }));
+
         let bad_version = TempDir::new().unwrap();
         write_manifest(bad_version.path(), &json!({"version": 2, "assets": []}));
         let err = Manifest::load_dir(bad_version.path()).unwrap_err();
@@ -736,7 +806,10 @@ mod tests {
             "",
             "index.html",
             "/assets/../secret",
+            "/assets/./app.js",
             "/assets//app.js",
+            "/assets\\app.js",
+            "/assets/\x7f",
             "/assets/app.js?v=1",
             "/assets/app.js#x",
             "/assets/app js",
@@ -801,6 +874,7 @@ mod tests {
         for (ct, cc) in [
             ("", "no-cache"),
             ("text/html\r\nX-Injected: 1", "no-cache"),
+            ("text/html\x7f", "no-cache"),
             (" text/html", "no-cache"),
             ("text/html", ""),
             ("text/html", "no-cache\n"),
@@ -822,11 +896,13 @@ mod tests {
         for (ez, ei) in [
             ("unquoted-zstd", "\"id\""),
             ("\"zstd\"", "unquoted"),
+            ("\"unterminated", "\"id\""),
             ("\"\"", "\"id\""),
             ("W/\"weak\"", "\"id\""),
             ("\"has space\"", "\"id\""),
             ("\"bad\"quote\"", "\"id\""),
             ("\"bad\r\n\"", "\"id\""),
+            ("\"bad\x7f\"", "\"id\""),
         ] {
             let dir = TempDir::new().unwrap();
             write_manifest(
