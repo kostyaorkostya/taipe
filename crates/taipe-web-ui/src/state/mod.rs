@@ -1,0 +1,1552 @@
+//! Pure-Rust Web UI application state machine.
+
+pub mod prefs;
+pub mod search;
+pub mod sessions;
+pub mod shortcuts;
+pub mod show;
+
+use jiff::Timestamp as JiffTimestamp;
+use taipe_core::registry::{ListedTopic, TopicPage};
+use taipe_core::search::{Input, Page, Shown};
+use taipe_query_cli::{Cursor, HexTopicId};
+use taipe_wire::query::{Failure, ListArgs, SearchArgs};
+
+use crate::queue::{ConnectionPhase, DeliverError, QueryPayload, RequestSlot};
+use crate::route::{
+    CommandRoute, JumpError, JumpTarget, Route, RouteTopic, SearchRoute, SessionRoute,
+    SessionsRoute, ShowRoute,
+};
+
+pub use prefs::{ThemeMode, UiPrefs};
+pub use search::{
+    AmbiguousState, ResultsState, SearchForm, SearchValidationError, TermInputMode, TermParseError,
+    ViewError, ViewErrorKind, format_search_terms, parse_search_terms,
+};
+pub use sessions::{InlineExpansion, SessionEntryItem, SessionReaderState, SessionsState};
+pub use shortcuts::{KeyInput, ShortcutAction};
+pub use show::{ShowDocState, ShowEntryState, ShowState};
+
+/// Top-bar connection indicator state while authenticated.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ConnectionStatus {
+    Ready,
+    Connecting,
+    Retrying,
+    Disconnected,
+}
+
+impl ConnectionStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ready => "Ready (authenticated)",
+            Self::Connecting => "Connecting...",
+            Self::Retrying => "Retrying...",
+            Self::Disconnected => "Disconnected",
+        }
+    }
+}
+
+/// Authentication phase of the Web UI.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum AuthState {
+    SignedOut { error: Option<String> },
+    Authenticating,
+    Authenticated { status: ConnectionStatus },
+}
+
+impl Default for AuthState {
+    fn default() -> Self {
+        Self::SignedOut { error: None }
+    }
+}
+
+impl AuthState {
+    pub fn is_authenticated(&self) -> bool {
+        matches!(self, Self::Authenticated { .. })
+    }
+}
+
+/// Topic selector state, including graceful fallback when the identity lacks
+/// `list`.
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct TopicsState {
+    pub topics: Vec<ListedTopic>,
+    pub more: bool,
+    pub selected: RouteTopic,
+    pub list_denied: bool,
+    pub manual_topic_input: String,
+    pub loading: bool,
+    pub error: Option<ViewError>,
+}
+
+impl TopicsState {
+    /// Returns the selector label, tagging `(read-only)` or `(search-only)`
+    /// only when restricted.
+    pub fn topic_label(topic: &ListedTopic) -> String {
+        let caps = topic.capabilities;
+        match (caps.read, caps.search) {
+            (true, true) => topic.name.clone(),
+            (true, false) => format!("{} (read-only)", topic.name),
+            (false, true) => format!("{} (search-only)", topic.name),
+            (false, false) => format!("{} (no access)", topic.name),
+        }
+    }
+
+    /// Returns the full capabilities text shown inside the topic dropdown.
+    pub fn capability_summary(topic: &ListedTopic) -> &'static str {
+        let caps = topic.capabilities;
+        match (caps.read, caps.search) {
+            (true, true) => "read, search",
+            (true, false) => "read only",
+            (false, true) => "search only",
+            (false, false) => "none",
+        }
+    }
+
+    pub fn apply_page(&mut self, page: TopicPage, append: bool) {
+        self.loading = false;
+        self.error = None;
+        self.list_denied = false;
+        if !append {
+            self.topics.clear();
+        }
+        for topic in page.topics {
+            if !self.topics.iter().any(|existing| existing.id == topic.id) {
+                self.topics.push(topic);
+            }
+        }
+        self.more = page.more;
+        if self.selected == RouteTopic::Default
+            && let Some(first) = self.topics.first()
+        {
+            self.selected = RouteTopic::Id(HexTopicId(first.id));
+        }
+    }
+
+    /// Switches to the single-topic default + manual 32-hex topic id fallback
+    /// when `List` returns `REASON_DENIED`.
+    pub fn apply_list_denied(&mut self) {
+        self.loading = false;
+        self.error = None;
+        self.list_denied = true;
+        self.topics.clear();
+        self.more = false;
+    }
+
+    pub fn next_page_args(&self) -> Option<ListArgs> {
+        if !self.more || self.loading {
+            return None;
+        }
+        let last = self.topics.last()?;
+        Some(ListArgs {
+            after: Some(last.id),
+        })
+    }
+
+    /// Parses manual topic selection (`""` or `"default"` -> `RouteTopic::Default`,
+    /// otherwise a 32-hex-digit topic id).
+    pub fn select_manual_topic(&mut self, raw: &str) -> Result<RouteTopic, String> {
+        let trimmed = raw.trim();
+        let resolved = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+            RouteTopic::Default
+        } else {
+            let parsed: HexTopicId = trimmed.parse()?;
+            RouteTopic::Id(parsed)
+        };
+        trimmed.clone_into(&mut self.manual_topic_input);
+        self.selected = resolved;
+        Ok(resolved)
+    }
+}
+
+/// Which view owns an open [`AmbiguousState`] disambiguation picker.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AmbiguousTarget {
+    Search,
+    Session,
+    Show,
+}
+
+/// Side effect returned by [`AppState`] transitions for the transport and DOM
+/// layers to execute.
+#[derive(Clone, PartialEq, Debug)]
+pub enum AppEffect {
+    SetHash(String),
+    SavePrefs(String),
+    Enqueue {
+        slot: RequestSlot,
+        payload: Box<QueryPayload>,
+    },
+    CancelSlot(RequestSlot),
+    DisconnectTransport,
+    FocusSearchInput,
+    FocusJumpInput,
+    CopyToClipboard(String),
+}
+
+impl AppEffect {
+    fn enqueue(slot: RequestSlot, payload: QueryPayload) -> Self {
+        Self::Enqueue {
+            slot,
+            payload: Box::new(payload),
+        }
+    }
+}
+
+/// Root sans-IO state machine for the Web UI.
+#[derive(Clone, PartialEq, Debug)]
+pub struct AppState {
+    pub auth: AuthState,
+    pub route: Route,
+    pub prefs: UiPrefs,
+    pub topics: TopicsState,
+    pub search_form: SearchForm,
+    pub results: ResultsState,
+    pub sessions: SessionsState,
+    pub show: Option<ShowState>,
+    pub shortcuts_modal_open: bool,
+    next_aux_slot: u64,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self::new(UiPrefs::default(), Route::default())
+    }
+}
+
+impl AppState {
+    pub fn new(prefs: UiPrefs, initial_route: Route) -> Self {
+        let selected = initial_route.topic();
+        let mut state = Self {
+            auth: AuthState::default(),
+            route: initial_route,
+            prefs,
+            topics: TopicsState {
+                selected,
+                ..TopicsState::default()
+            },
+            search_form: SearchForm::default(),
+            results: ResultsState::default(),
+            sessions: SessionsState::default(),
+            show: None,
+            shortcuts_modal_open: false,
+            next_aux_slot: 1,
+        };
+        state.sync_views_to_current_route();
+        state
+    }
+
+    pub fn alloc_auxiliary_slot(&mut self) -> RequestSlot {
+        let slot = RequestSlot::Auxiliary(self.next_aux_slot);
+        self.next_aux_slot = self.next_aux_slot.saturating_add(1);
+        slot
+    }
+
+    pub fn begin_sign_in(&mut self) {
+        self.auth = AuthState::Authenticating;
+    }
+
+    pub fn on_sign_in_failed(&mut self, error: String) {
+        self.auth = AuthState::SignedOut { error: Some(error) };
+    }
+
+    /// Transitions to authenticated, requests the first page of topics, and
+    /// dispatches any queries implied by the current route.
+    pub fn on_authenticated(&mut self, now: JiffTimestamp) -> Vec<AppEffect> {
+        self.auth = AuthState::Authenticated {
+            status: ConnectionStatus::Ready,
+        };
+        self.topics.loading = true;
+        self.topics.error = None;
+        let mut effects = vec![AppEffect::enqueue(
+            RequestSlot::Topics,
+            QueryPayload::List(ListArgs { after: None }),
+        )];
+        effects.extend(self.dispatch_current_route(now));
+        effects
+    }
+
+    /// Updates the top-bar connection status from [`crate::queue::RequestQueue`].
+    ///
+    /// Clean idle closes (`IdleClosed` without an active retry) remain
+    /// [`ConnectionStatus::Ready`] so the status dot does not flash
+    /// disconnected every 30 s.
+    pub fn sync_connection_status(&mut self, phase: ConnectionPhase, has_active_retry: bool) {
+        if let AuthState::Authenticated { status } = &mut self.auth {
+            *status = if has_active_retry {
+                ConnectionStatus::Retrying
+            } else {
+                match phase {
+                    ConnectionPhase::IdleClosed
+                    | ConnectionPhase::Ready { .. }
+                    | ConnectionPhase::Draining { .. } => ConnectionStatus::Ready,
+                    ConnectionPhase::Connecting => ConnectionStatus::Connecting,
+                }
+            };
+        }
+    }
+
+    /// Clears all topic-derived state while preserving non-secret [`UiPrefs`].
+    pub fn disconnect(&mut self) -> Vec<AppEffect> {
+        self.auth = AuthState::SignedOut { error: None };
+        self.topics = TopicsState {
+            selected: self.route.topic(),
+            ..TopicsState::default()
+        };
+        self.results = ResultsState::default();
+        self.sessions = SessionsState::default();
+        self.show = None;
+        self.shortcuts_modal_open = false;
+        vec![AppEffect::DisconnectTransport]
+    }
+
+    pub fn cycle_theme(&mut self) -> Vec<AppEffect> {
+        self.prefs.theme = self.prefs.theme.cycle();
+        vec![AppEffect::SavePrefs(self.prefs.to_json())]
+    }
+
+    pub fn toggle_timezone(&mut self) -> Vec<AppEffect> {
+        self.prefs.timezone = self.prefs.timezone.toggle();
+        vec![AppEffect::SavePrefs(self.prefs.to_json())]
+    }
+
+    pub fn set_split_ratio(&mut self, ratio: f64) -> Vec<AppEffect> {
+        self.prefs.set_split_ratio(ratio);
+        vec![AppEffect::SavePrefs(self.prefs.to_json())]
+    }
+
+    /// Applies a `List` response page; keeps the active route in sync if the
+    /// default topic resolves to the first listed topic.
+    pub fn on_topics_page(&mut self, page: TopicPage, append: bool) -> Vec<AppEffect> {
+        let prev = self.topics.selected;
+        self.topics.apply_page(page, append);
+        if prev != self.topics.selected {
+            self.route = self.route.clone().with_topic(self.topics.selected);
+            return vec![AppEffect::SetHash(self.route.to_hash())];
+        }
+        Vec::new()
+    }
+
+    pub fn on_topics_error(&mut self, err: &DeliverError) {
+        if matches!(err, DeliverError::Failure(Failure::Denied)) {
+            self.topics.apply_list_denied();
+        } else {
+            self.topics.loading = false;
+            self.topics.error = Some(ViewError::from_deliver_error(err, false));
+        }
+    }
+
+    /// Navigates to `route`, syncs local view state, updates the URL hash, and
+    /// enqueues requests if authenticated.
+    pub fn navigate(&mut self, route: Route, now: JiffTimestamp) -> Vec<AppEffect> {
+        let hash = route.to_hash();
+        self.topics.selected = route.topic();
+        self.route = route;
+        self.sync_views_to_current_route();
+        let mut effects = vec![AppEffect::SetHash(hash)];
+        if self.auth.is_authenticated() {
+            effects.extend(self.dispatch_current_route(now));
+        }
+        effects
+    }
+
+    /// Selects a topic (from dropdown or manual entry) and reloads the active
+    /// view on that topic.
+    pub fn select_topic(&mut self, topic: RouteTopic, now: JiffTimestamp) -> Vec<AppEffect> {
+        let next_route = match &self.route {
+            Route::Search(route) => Route::Search(SearchRoute {
+                topic,
+                cursor: None,
+                selected: None,
+                ..route.clone()
+            }),
+            Route::Sessions(route) => Route::Sessions(SessionsRoute {
+                topic,
+                cursor: None,
+                ..route.clone()
+            }),
+            Route::Session(_) | Route::Show(_) => Route::Search(SearchRoute {
+                topic,
+                ..SearchRoute::default()
+            }),
+        };
+        self.navigate(next_route, now)
+    }
+
+    /// Validates [`Self::search_form`] against `Query::check()`, updates the
+    /// route, and enqueues the search.
+    pub fn submit_search(
+        &mut self,
+        now: JiffTimestamp,
+    ) -> Result<Vec<AppEffect>, SearchValidationError> {
+        let args = self.search_form.validate(now, None)?;
+        let route = self
+            .search_form
+            .to_route(self.topics.selected, None, None)?;
+        self.route = Route::Search(route);
+        self.results.begin_search(args.clone());
+        self.show = None;
+        let mut effects = vec![AppEffect::SetHash(self.route.to_hash())];
+        if self.auth.is_authenticated() {
+            effects.push(AppEffect::CancelSlot(RequestSlot::Show));
+            effects.push(AppEffect::enqueue(
+                RequestSlot::Search,
+                QueryPayload::Search {
+                    topic: self.topics.selected.topic_id(),
+                    args,
+                },
+            ));
+        }
+        Ok(effects)
+    }
+
+    /// Applies a verified search page, auto-opening the first hit in the split
+    /// `Show` pane on a first page.
+    pub fn on_search_page(&mut self, page: Page, is_load_more: bool) -> Vec<AppEffect> {
+        if is_load_more {
+            self.results.apply_next_page(page);
+            return Vec::new();
+        }
+        let deep_linked = match &self.route {
+            Route::Search(route) => route.selected.clone(),
+            _ => None,
+        };
+        let to_open = self.results.apply_first_page(page, deep_linked.as_deref());
+        let Some(reference) = to_open else {
+            self.show = None;
+            return Vec::new();
+        };
+        if let Some(existing) = &self.show
+            && existing.requested_ref.eq_ignore_ascii_case(&reference)
+            && (existing.loading || !existing.entries.is_empty())
+        {
+            return Vec::new();
+        }
+        self.open_split_show(reference)
+    }
+
+    pub fn on_search_error(&mut self, err: &DeliverError) {
+        self.results.loading = false;
+        self.results.loading_more = false;
+        let had_cursor = self
+            .results
+            .active_query
+            .as_ref()
+            .is_some_and(|args| args.query.after.is_some());
+        if let DeliverError::Failure(Failure::Ambiguous {
+            input: Some(input),
+            candidates,
+            more,
+        }) = err
+        {
+            let given = self
+                .results
+                .active_query
+                .as_ref()
+                .and_then(|args| given_session_prefix(args, *input))
+                .unwrap_or_default();
+            let pending_cursor = self
+                .results
+                .active_query
+                .as_ref()
+                .and_then(|args| args.query.after.clone());
+            self.results.ambiguous = Some(AmbiguousState {
+                input: *input,
+                given,
+                candidates: candidates.clone(),
+                more: *more,
+                pending_cursor,
+            });
+            self.results.error = None;
+            return;
+        }
+        self.results.ambiguous = None;
+        self.results.error = Some(ViewError::from_deliver_error(err, had_cursor));
+    }
+
+    pub fn on_session_error(&mut self, err: &DeliverError) {
+        let Some(reader) = &mut self.sessions.reader else {
+            return;
+        };
+        reader.loading = false;
+        reader.loading_more = false;
+        let had_cursor = reader
+            .active_query
+            .as_ref()
+            .is_some_and(|args| args.query.after.is_some());
+        if let DeliverError::Failure(Failure::Ambiguous {
+            input: Some(input),
+            candidates,
+            more,
+        }) = err
+        {
+            let pending_cursor = reader
+                .active_query
+                .as_ref()
+                .and_then(|args| args.query.after.clone());
+            reader.ambiguous = Some(AmbiguousState {
+                input: *input,
+                given: reader.handle.clone(),
+                candidates: candidates.clone(),
+                more: *more,
+                pending_cursor,
+            });
+            reader.error = None;
+            return;
+        }
+        reader.ambiguous = None;
+        reader.error = Some(ViewError::from_deliver_error(err, had_cursor));
+    }
+
+    pub fn on_show_error(&mut self, err: &DeliverError) {
+        let Some(show) = &mut self.show else {
+            return;
+        };
+        show.loading = false;
+        show.loading_earlier = false;
+        show.loading_later = false;
+        if let DeliverError::Failure(Failure::Ambiguous {
+            input: Some(input),
+            candidates,
+            more,
+        }) = err
+        {
+            show.ambiguous = Some(AmbiguousState {
+                input: *input,
+                given: show.requested_ref.clone(),
+                candidates: candidates.clone(),
+                more: *more,
+                pending_cursor: None,
+            });
+            show.error = None;
+            return;
+        }
+        show.ambiguous = None;
+        show.error = Some(ViewError::from_deliver_error(err, false));
+    }
+
+    /// Substitutes a clicked `REASON_AMBIGUOUS` candidate, preserving the
+    /// cursor when `candidate.opens_cursor` is true and restarting from page 1
+    /// otherwise.
+    pub fn select_ambiguous_candidate(
+        &mut self,
+        target: AmbiguousTarget,
+        candidate_idx: usize,
+        now: JiffTimestamp,
+    ) -> Result<Vec<AppEffect>, SearchValidationError> {
+        match target {
+            AmbiguousTarget::Search => self.select_search_ambiguous(candidate_idx, now),
+            AmbiguousTarget::Session => self.select_session_ambiguous(candidate_idx),
+            AmbiguousTarget::Show => Ok(self.select_show_ambiguous(candidate_idx)),
+        }
+    }
+
+    fn select_search_ambiguous(
+        &mut self,
+        candidate_idx: usize,
+        now: JiffTimestamp,
+    ) -> Result<Vec<AppEffect>, SearchValidationError> {
+        let Some(ambiguous) = self.results.ambiguous.clone() else {
+            return Ok(Vec::new());
+        };
+        let Some(candidate) = ambiguous.candidates.get(candidate_idx) else {
+            return Ok(Vec::new());
+        };
+        match ambiguous.input {
+            Input::Session(idx) => {
+                if let Some(slot) = self.search_form.sessions.get_mut(idx) {
+                    slot.clone_from(&candidate.handle.0);
+                }
+            }
+            Input::ExcludedSession(idx) => {
+                if let Some(slot) = self.search_form.exclude_sessions.get_mut(idx) {
+                    slot.clone_from(&candidate.handle.0);
+                }
+            }
+            Input::After | Input::Entry => return Ok(Vec::new()),
+        }
+
+        let preserved_cursor = if candidate.opens_cursor {
+            ambiguous.pending_cursor
+        } else {
+            None
+        };
+        let args = self.search_form.validate(now, preserved_cursor.clone())?;
+        let route_cursor = preserved_cursor.map(Cursor);
+        let mut route =
+            self.search_form
+                .to_route(self.topics.selected, route_cursor.clone(), None)?;
+        if route_cursor.is_some() {
+            route.since = None;
+            route.until = None;
+        }
+        self.route = Route::Search(route);
+        self.results.begin_search(args.clone());
+        let mut effects = vec![AppEffect::SetHash(self.route.to_hash())];
+        if self.auth.is_authenticated() {
+            effects.push(AppEffect::enqueue(
+                RequestSlot::Search,
+                QueryPayload::Search {
+                    topic: self.topics.selected.topic_id(),
+                    args,
+                },
+            ));
+        }
+        Ok(effects)
+    }
+
+    fn select_session_ambiguous(
+        &mut self,
+        candidate_idx: usize,
+    ) -> Result<Vec<AppEffect>, SearchValidationError> {
+        let Some(reader) = &mut self.sessions.reader else {
+            return Ok(Vec::new());
+        };
+        let Some(ambiguous) = reader.ambiguous.clone() else {
+            return Ok(Vec::new());
+        };
+        let Some(candidate) = ambiguous.candidates.get(candidate_idx) else {
+            return Ok(Vec::new());
+        };
+        reader.handle.clone_from(&candidate.handle.0);
+        let preserved_cursor = if candidate.opens_cursor {
+            ambiguous.pending_cursor
+        } else {
+            None
+        };
+        let args = reader.build_query(preserved_cursor.clone())?;
+        let route = reader.to_route(self.topics.selected, preserved_cursor.map(Cursor));
+        reader.begin_load(args.clone());
+        self.route = Route::Session(route);
+        let mut effects = vec![AppEffect::SetHash(self.route.to_hash())];
+        if self.auth.is_authenticated() {
+            effects.push(AppEffect::enqueue(
+                RequestSlot::Session,
+                QueryPayload::Search {
+                    topic: self.topics.selected.topic_id(),
+                    args,
+                },
+            ));
+        }
+        Ok(effects)
+    }
+
+    fn select_show_ambiguous(&mut self, candidate_idx: usize) -> Vec<AppEffect> {
+        let Some(show) = &mut self.show else {
+            return Vec::new();
+        };
+        let Some(ambiguous) = show.ambiguous.clone() else {
+            return Vec::new();
+        };
+        let Some(candidate) = ambiguous.candidates.get(candidate_idx) else {
+            return Vec::new();
+        };
+        show.requested_ref.clone_from(&candidate.handle.0);
+        // `docs/spec/search.md`: ambiguous `show` keeps `-B`/`-A` and drops `--from`.
+        show.initial_from = None;
+        let args = show.initial_request();
+        let show_route = show.to_route();
+        if matches!(self.route, Route::Show(_)) {
+            self.route = Route::Show(show_route);
+        } else if let Route::Search(search_route) = &mut self.route {
+            search_route.selected = Some(candidate.handle.0.clone());
+        }
+        let mut effects = vec![AppEffect::SetHash(self.route.to_hash())];
+        if self.auth.is_authenticated() {
+            effects.push(AppEffect::enqueue(
+                RequestSlot::Show,
+                QueryPayload::Show {
+                    topic: self.topics.selected.topic_id(),
+                    args,
+                },
+            ));
+        }
+        effects
+    }
+
+    /// Parses and executes the `g` Jump / Paste CLI box input.
+    pub fn apply_jump(
+        &mut self,
+        input: &str,
+        now: JiffTimestamp,
+    ) -> Result<Vec<AppEffect>, JumpError> {
+        let current_topic = self.topics.selected;
+        match JumpTarget::parse(input)? {
+            JumpTarget::EntryRef(entry_ref) => Ok(self.navigate(
+                Route::Show(ShowRoute::new(current_topic, entry_ref.to_string())),
+                now,
+            )),
+            JumpTarget::SessionHandle(handle) => Ok(self.navigate(
+                Route::Session(SessionRoute::new(current_topic, handle.to_string())),
+                now,
+            )),
+            JumpTarget::Route(route) => Ok(self.navigate(route, now)),
+            JumpTarget::Command(command) => {
+                match Route::from_query_command(command, current_topic)? {
+                    CommandRoute::ListTopics { after } => {
+                        self.topics.loading = true;
+                        self.topics.error = None;
+                        if self.auth.is_authenticated() {
+                            Ok(vec![AppEffect::enqueue(
+                                RequestSlot::Topics,
+                                QueryPayload::List(ListArgs {
+                                    after: after.map(|id| id.0),
+                                }),
+                            )])
+                        } else {
+                            Ok(Vec::new())
+                        }
+                    }
+                    CommandRoute::Route(route) => {
+                        let route = *route;
+                        let expand_filters = matches!(
+                            &route,
+                            Route::Search(s)
+                                if !s.exclude.is_empty()
+                                    || !s.kinds.is_empty()
+                                    || s.since.is_some()
+                                    || s.until.is_some()
+                                    || !s.tools.is_empty()
+                                    || !s.sessions.is_empty()
+                                    || !s.exclude_sessions.is_empty()
+                        );
+                        let effects = self.navigate(route, now);
+                        if expand_filters {
+                            self.search_form.filters_expanded = true;
+                        }
+                        Ok(effects)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Navigates to Search filtered to `handle` with filters expanded.
+    pub fn search_in_session(&mut self, handle: &str, now: JiffTimestamp) -> Vec<AppEffect> {
+        let route = Route::Search(SearchRoute {
+            topic: self.topics.selected,
+            sessions: vec![handle.to_ascii_lowercase()],
+            ..SearchRoute::default()
+        });
+        let effects = self.navigate(route, now);
+        self.search_form.filters_expanded = true;
+        effects
+    }
+
+    /// Formats the active view as a copyable `taipe ...` CLI command.
+    pub fn copy_cli(&self) -> String {
+        match &self.route {
+            Route::Search(route) => self
+                .search_form
+                .to_route(self.topics.selected, route.cursor.clone(), None)
+                .map_or_else(
+                    |_| self.route.to_query_command(),
+                    |r| Route::Search(r).to_query_command(),
+                )
+                .format_cli(),
+            Route::Sessions(route) => self
+                .sessions
+                .to_route(self.topics.selected, route.cursor.clone())
+                .map_or_else(
+                    |_| self.route.to_query_command(),
+                    |r| Route::Sessions(r).to_query_command(),
+                )
+                .format_cli(),
+            Route::Session(route) => self
+                .sessions
+                .reader
+                .as_ref()
+                .map_or_else(
+                    || self.route.to_query_command(),
+                    |reader| {
+                        Route::Session(reader.to_route(self.topics.selected, route.cursor.clone()))
+                            .to_query_command()
+                    },
+                )
+                .format_cli(),
+            Route::Show(_) => self
+                .copy_show_cli()
+                .unwrap_or_else(|| self.route.to_query_command().format_cli()),
+        }
+    }
+
+    /// Formats the currently open `Show` panel (split or full-width) as a
+    /// copyable `taipe ... show ...` CLI command.
+    pub fn copy_show_cli(&self) -> Option<String> {
+        self.show
+            .as_ref()
+            .map(|show| Route::Show(show.to_route()).to_query_command().format_cli())
+    }
+
+    /// Handles a keyboard event and returns any resulting [`AppEffect`]s.
+    pub fn handle_key(&mut self, input: KeyInput<'_>, now: JiffTimestamp) -> Vec<AppEffect> {
+        let Some(action) = ShortcutAction::from_key(input) else {
+            return Vec::new();
+        };
+        if action == ShortcutAction::Escape {
+            self.shortcuts_modal_open = false;
+            return Vec::new();
+        }
+        if !self.auth.is_authenticated() {
+            return Vec::new();
+        }
+        if action == ShortcutAction::ToggleShortcutsHelp {
+            self.shortcuts_modal_open = !self.shortcuts_modal_open;
+            return Vec::new();
+        }
+        if self.shortcuts_modal_open {
+            return Vec::new();
+        }
+        self.run_shortcut(action, now)
+    }
+
+    fn run_shortcut(&mut self, action: ShortcutAction, now: JiffTimestamp) -> Vec<AppEffect> {
+        match action {
+            ShortcutAction::FocusSearch => vec![AppEffect::FocusSearchInput],
+            ShortcutAction::FocusJump => vec![AppEffect::FocusJumpInput],
+            ShortcutAction::ToggleFilters => {
+                self.search_form.toggle_filters();
+                Vec::new()
+            }
+            ShortcutAction::SwitchToSearch => self.switch_to_search_tab(now),
+            ShortcutAction::SwitchToSessions => self.switch_to_sessions_tab(now),
+            ShortcutAction::SelectNext => self
+                .results
+                .select_next()
+                .map(|hit| hit.reference.0.clone())
+                .map_or_else(Vec::new, |r| self.open_split_show(r)),
+            ShortcutAction::SelectPrev => self
+                .results
+                .select_prev()
+                .map(|hit| hit.reference.0.clone())
+                .map_or_else(Vec::new, |r| self.open_split_show(r)),
+            ShortcutAction::LoadEarlier => self.enqueue_show_context(true),
+            ShortcutAction::LoadLater => self.enqueue_show_context(false),
+            ShortcutAction::CopyCli => vec![AppEffect::CopyToClipboard(self.copy_cli())],
+            ShortcutAction::Escape | ShortcutAction::ToggleShortcutsHelp => Vec::new(),
+        }
+    }
+
+    fn switch_to_search_tab(&mut self, now: JiffTimestamp) -> Vec<AppEffect> {
+        if matches!(self.route, Route::Search(_)) {
+            return Vec::new();
+        }
+        let route = self
+            .search_form
+            .to_route(self.topics.selected, None, None)
+            .unwrap_or_else(|_| SearchRoute {
+                topic: self.topics.selected,
+                ..SearchRoute::default()
+            });
+        self.navigate(Route::Search(route), now)
+    }
+
+    fn switch_to_sessions_tab(&mut self, now: JiffTimestamp) -> Vec<AppEffect> {
+        if matches!(self.route, Route::Sessions(_) | Route::Session(_)) {
+            return Vec::new();
+        }
+        let route = self
+            .sessions
+            .to_route(self.topics.selected, None)
+            .unwrap_or_else(|_| SessionsRoute {
+                topic: self.topics.selected,
+                ..SessionsRoute::default()
+            });
+        self.navigate(Route::Sessions(route), now)
+    }
+
+    fn enqueue_show_context(&mut self, earlier: bool) -> Vec<AppEffect> {
+        let slot = self.alloc_auxiliary_slot();
+        let Some(show) = &mut self.show else {
+            return Vec::new();
+        };
+        let args = if earlier {
+            show.begin_load_earlier()
+        } else {
+            show.begin_load_later()
+        };
+        args.map_or_else(Vec::new, |args| {
+            vec![AppEffect::enqueue(
+                slot,
+                QueryPayload::Show {
+                    topic: show.topic.topic_id(),
+                    args,
+                },
+            )]
+        })
+    }
+
+    /// Selects hit `index` in Search and opens it in the split `Show` pane.
+    pub fn select_hit(&mut self, index: usize) -> Vec<AppEffect> {
+        let Some(hit) = self.results.select_index(index) else {
+            return Vec::new();
+        };
+        let reference = hit.reference.0.clone();
+        self.open_split_show(reference)
+    }
+
+    fn open_split_show(&mut self, reference: String) -> Vec<AppEffect> {
+        let show_route = ShowRoute::new(self.topics.selected, reference.clone());
+        let mut show = ShowState::new(&show_route);
+        let args = show.initial_request();
+        self.show = Some(show);
+
+        let mut effects = Vec::new();
+        if let Route::Search(search_route) = &mut self.route {
+            search_route.selected = Some(reference);
+            effects.push(AppEffect::SetHash(self.route.to_hash()));
+        }
+        if self.auth.is_authenticated() {
+            effects.push(AppEffect::enqueue(
+                RequestSlot::Show,
+                QueryPayload::Show {
+                    topic: self.topics.selected.topic_id(),
+                    args,
+                },
+            ));
+        }
+        effects
+    }
+
+    fn sync_views_to_current_route(&mut self) {
+        match &self.route {
+            Route::Search(search_route) => {
+                self.search_form = SearchForm::from_route(search_route);
+                if let Some(selected) = &search_route.selected {
+                    self.show = Some(ShowState::new(&ShowRoute::new(
+                        search_route.topic,
+                        selected.clone(),
+                    )));
+                }
+            }
+            Route::Sessions(sessions_route) => {
+                self.sessions.apply_route(sessions_route);
+                self.sessions.reader = None;
+            }
+            Route::Session(session_route) => {
+                self.sessions.reader = Some(SessionReaderState::from_route(session_route));
+            }
+            Route::Show(show_route) => {
+                self.show = Some(ShowState::new(show_route));
+            }
+        }
+    }
+
+    fn dispatch_current_route(&mut self, now: JiffTimestamp) -> Vec<AppEffect> {
+        match self.route.clone() {
+            Route::Search(route) => self.dispatch_search_route(&route, now),
+            Route::Sessions(route) => self.dispatch_sessions_route(&route, now),
+            Route::Session(route) => self.dispatch_session_route(&route, now),
+            Route::Show(route) => self.dispatch_show_route(&route),
+        }
+    }
+
+    fn dispatch_search_route(&mut self, route: &SearchRoute, now: JiffTimestamp) -> Vec<AppEffect> {
+        let mut effects = Vec::new();
+        let has_query = !route.terms.is_empty()
+            || !route.exclude.is_empty()
+            || !route.kinds.is_empty()
+            || !route.tools.is_empty()
+            || !route.sessions.is_empty()
+            || !route.exclude_sessions.is_empty()
+            || route.since.is_some()
+            || route.until.is_some()
+            || route.cursor.is_some();
+        if has_query {
+            match self
+                .search_form
+                .validate(now, route.cursor.as_ref().map(|c| c.0.clone()))
+            {
+                Ok(args) => {
+                    self.results.begin_search(args.clone());
+                    effects.push(AppEffect::enqueue(
+                        RequestSlot::Search,
+                        QueryPayload::Search {
+                            topic: route.topic.topic_id(),
+                            args,
+                        },
+                    ));
+                }
+                Err(err) => {
+                    self.results.error = Some(ViewError {
+                        kind: ViewErrorKind::Invalid,
+                        message: err.to_string(),
+                        can_retry: false,
+                        can_restart_from_first_page: false,
+                    });
+                }
+            }
+        }
+        if let Some(selected) = &route.selected {
+            let mut show = ShowState::new(&ShowRoute::new(route.topic, selected.clone()));
+            let args = show.initial_request();
+            self.show = Some(show);
+            effects.push(AppEffect::enqueue(
+                RequestSlot::Show,
+                QueryPayload::Show {
+                    topic: route.topic.topic_id(),
+                    args,
+                },
+            ));
+        }
+        effects
+    }
+
+    fn dispatch_sessions_route(
+        &mut self,
+        route: &SessionsRoute,
+        now: JiffTimestamp,
+    ) -> Vec<AppEffect> {
+        match self
+            .sessions
+            .build_list_query(now, route.cursor.as_ref().map(|c| c.0.clone()))
+        {
+            Ok(args) => {
+                self.sessions.begin_list(args.clone());
+                vec![AppEffect::enqueue(
+                    RequestSlot::Sessions,
+                    QueryPayload::Search {
+                        topic: route.topic.topic_id(),
+                        args,
+                    },
+                )]
+            }
+            Err(err) => {
+                self.sessions.error = Some(ViewError {
+                    kind: ViewErrorKind::Invalid,
+                    message: err.to_string(),
+                    can_retry: false,
+                    can_restart_from_first_page: false,
+                });
+                Vec::new()
+            }
+        }
+    }
+
+    fn dispatch_session_route(
+        &mut self,
+        route: &SessionRoute,
+        now: JiffTimestamp,
+    ) -> Vec<AppEffect> {
+        let mut effects = Vec::new();
+        if self.sessions.sessions.is_empty()
+            && !self.sessions.loading
+            && let Ok(list_args) = self.sessions.build_list_query(now, None)
+        {
+            self.sessions.begin_list(list_args.clone());
+            effects.push(AppEffect::enqueue(
+                RequestSlot::Sessions,
+                QueryPayload::Search {
+                    topic: route.topic.topic_id(),
+                    args: list_args,
+                },
+            ));
+        }
+        if let Some(reader) = &mut self.sessions.reader {
+            match reader.build_query(route.cursor.as_ref().map(|c| c.0.clone())) {
+                Ok(args) => {
+                    reader.begin_load(args.clone());
+                    effects.push(AppEffect::enqueue(
+                        RequestSlot::Session,
+                        QueryPayload::Search {
+                            topic: route.topic.topic_id(),
+                            args,
+                        },
+                    ));
+                }
+                Err(err) => {
+                    reader.error = Some(ViewError {
+                        kind: ViewErrorKind::Invalid,
+                        message: err.to_string(),
+                        can_retry: false,
+                        can_restart_from_first_page: false,
+                    });
+                }
+            }
+        }
+        effects
+    }
+
+    fn dispatch_show_route(&mut self, route: &ShowRoute) -> Vec<AppEffect> {
+        let mut show = ShowState::new(route);
+        let args = show.initial_request();
+        self.show = Some(show);
+        vec![AppEffect::enqueue(
+            RequestSlot::Show,
+            QueryPayload::Show {
+                topic: route.topic.topic_id(),
+                args,
+            },
+        )]
+    }
+
+    pub fn apply_show_initial(&mut self, shown: Shown) {
+        if let Some(show) = &mut self.show {
+            show.apply_initial(shown, &self.prefs);
+        }
+    }
+}
+
+fn given_session_prefix(args: &SearchArgs, input: Input) -> Option<String> {
+    match input {
+        Input::Session(idx) => args.query.filter.sessions.get(idx).map(ToString::to_string),
+        Input::ExcludedSession(idx) => args
+            .query
+            .filter
+            .exclude_sessions
+            .get(idx)
+            .map(ToString::to_string),
+        Input::After | Input::Entry => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ops::Range;
+
+    use taipe_core::index::{Kind, Printed, Timestamp};
+    use taipe_core::log::TopicId;
+    use taipe_core::registry::Capabilities;
+    use taipe_core::search::{Candidate, Hit, SealedCursor, ShownDoc, ShownEntry, Snippet};
+
+    use super::*;
+
+    const TOPIC_A: &str = "00112233445566778899aabbccddeeff";
+    const TOPIC_B: &str = "ffeeddccbbaa99887766554433221100";
+
+    fn now() -> JiffTimestamp {
+        "2026-11-09T12:00:00Z".parse().unwrap()
+    }
+
+    fn topic(hex_id: &str, name: &str, read: bool, search: bool) -> ListedTopic {
+        ListedTopic {
+            id: hex_id.parse::<HexTopicId>().unwrap().0,
+            name: name.to_owned(),
+            capabilities: Capabilities { read, search },
+        }
+    }
+
+    fn sample_hit(reference: &str) -> Hit {
+        Hit {
+            reference: Printed(reference.to_owned()),
+            len: 5,
+            truncated: false,
+            ts: Some(Timestamp(1_700_000_000_000)),
+            session: Some(Printed("0d54d8fc".to_owned())),
+            kind: Kind::Prompt,
+            tool: None,
+            snippet: Snippet {
+                text: "hello".to_owned(),
+                start: 0,
+                matches: vec![Range { start: 0, end: 5 }],
+            },
+        }
+    }
+
+    fn candidate(handle: &str, opens_cursor: bool) -> Candidate {
+        Candidate {
+            handle: Printed(handle.to_owned()),
+            ts: None,
+            kind: Kind::Prompt,
+            text: "hi".to_owned(),
+            len: 2,
+            tool: None,
+            session: None,
+            opens_cursor,
+        }
+    }
+
+    #[test]
+    fn no_list_fallback_keeps_default_topic_and_accepts_manual_topic_id() {
+        let mut app = AppState::default();
+        let _ = app.on_authenticated(now());
+        app.on_topics_error(&DeliverError::Failure(Failure::Denied));
+        assert!(app.topics.list_denied);
+        assert_eq!(app.topics.selected, RouteTopic::Default);
+        assert!(app.topics.error.is_none());
+
+        assert!(app.topics.select_manual_topic("not-hex").is_err());
+        let selected = app.topics.select_manual_topic(TOPIC_A).unwrap();
+        assert_eq!(selected, RouteTopic::Id(TOPIC_A.parse().unwrap()));
+        assert_eq!(
+            app.topics.select_manual_topic("").unwrap(),
+            RouteTopic::Default
+        );
+
+        let full = topic(TOPIC_A, "agents", true, true);
+        let ro = topic(TOPIC_B, "archive", true, false);
+        let so = topic(TOPIC_B, "index", false, true);
+        assert_eq!(TopicsState::topic_label(&full), "agents");
+        assert_eq!(TopicsState::topic_label(&ro), "archive (read-only)");
+        assert_eq!(TopicsState::topic_label(&so), "index (search-only)");
+        assert_eq!(TopicsState::capability_summary(&full), "read, search");
+        assert_eq!(TopicsState::capability_summary(&ro), "read only");
+        assert_eq!(TopicsState::capability_summary(&so), "search only");
+    }
+
+    #[test]
+    fn ambiguous_candidate_preserves_cursor_only_when_opens_cursor_is_true() {
+        let mut app = AppState::default();
+        let _ = app.on_authenticated(now());
+        let cursor = SealedCursor::new(b"sealed-page-2".to_vec().into()).unwrap();
+        let route = Route::Search(SearchRoute {
+            topic: RouteTopic::Id(TOPIC_A.parse().unwrap()),
+            terms: vec!["error".to_owned()],
+            sessions: vec!["0d".to_owned()],
+            cursor: Some(Cursor(cursor.clone())),
+            ..SearchRoute::default()
+        });
+        let _ = app.navigate(route, now());
+
+        app.on_search_error(&DeliverError::Failure(Failure::Ambiguous {
+            input: Some(Input::Session(0)),
+            candidates: vec![candidate("0d54d8fc", true), candidate("0d99aaaa", false)],
+            more: true,
+        }));
+        assert!(app.results.ambiguous.is_some());
+
+        let effects = app
+            .select_ambiguous_candidate(AmbiguousTarget::Search, 0, now())
+            .unwrap();
+        assert_eq!(app.search_form.sessions, vec!["0d54d8fc".to_owned()]);
+        let enqueued = effects.iter().find_map(|eff| match eff {
+            AppEffect::Enqueue {
+                slot: RequestSlot::Search,
+                payload,
+            } => match payload.as_ref() {
+                QueryPayload::Search { args, .. } => Some(args),
+                _ => None,
+            },
+            _ => None,
+        });
+        assert_eq!(enqueued.unwrap().query.after, Some(cursor.clone()));
+
+        app.results.active_query.as_mut().unwrap().query.after = Some(cursor);
+        app.on_search_error(&DeliverError::Failure(Failure::Ambiguous {
+            input: Some(Input::Session(0)),
+            candidates: vec![candidate("0d54d8fc", true), candidate("0d99aaaa", false)],
+            more: false,
+        }));
+        let effects = app
+            .select_ambiguous_candidate(AmbiguousTarget::Search, 1, now())
+            .unwrap();
+        assert_eq!(app.search_form.sessions, vec!["0d99aaaa".to_owned()]);
+        let enqueued = effects.iter().find_map(|eff| match eff {
+            AppEffect::Enqueue {
+                slot: RequestSlot::Search,
+                payload,
+            } => match payload.as_ref() {
+                QueryPayload::Search { args, .. } => Some(args),
+                _ => None,
+            },
+            _ => None,
+        });
+        assert_eq!(enqueued.unwrap().query.after, None);
+    }
+
+    #[test]
+    fn copy_cli_and_paste_cli_jump_round_trip_and_auto_open_first_hit() {
+        let mut app = AppState::default();
+        let _ = app.on_authenticated(now());
+
+        let effects = app
+            .apply_jump(
+                &format!(
+                    "taipe --topic {TOPIC_A} search 'connection refused' --not panic --since 7d --kind tool_call"
+                ),
+                now(),
+            )
+            .unwrap();
+        assert!(app.search_form.filters_expanded);
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            AppEffect::Enqueue {
+                slot: RequestSlot::Search,
+                ..
+            }
+        )));
+        let copied = app.copy_cli();
+        assert_eq!(
+            copied,
+            format!(
+                "taipe --topic {TOPIC_A} search 'connection refused' --not panic --kind tool_call --since 7d"
+            )
+        );
+
+        let show_effects = app.on_search_page(
+            Page {
+                hits: vec![sample_hit("zzzzzzzz"), sample_hit("yyyyyyyy")],
+                next: None,
+            },
+            false,
+        );
+        assert!(show_effects.iter().any(|e| matches!(
+            e,
+            AppEffect::Enqueue {
+                slot: RequestSlot::Show,
+                payload,
+            } if matches!(payload.as_ref(), QueryPayload::Show { args, .. } if args.entry == "zzzzzzzz")
+        )));
+        assert_eq!(
+            app.copy_show_cli().as_deref(),
+            Some(format!("taipe --topic {TOPIC_A} show zzzzzzzz").as_str())
+        );
+
+        let _ = app.apply_jump("mmmmmmmm", now()).unwrap();
+        assert!(matches!(app.route, Route::Show(ref r) if r.entry == "mmmmmmmm"));
+
+        let _ = app.apply_jump("0d54d8fc", now()).unwrap();
+        assert!(matches!(app.route, Route::Session(ref r) if r.handle == "0d54d8fc"));
+    }
+
+    #[test]
+    fn keyboard_shortcuts_drive_navigation_selection_context_and_modal() {
+        let mut app = AppState::default();
+        let key = |k: &'static str| KeyInput {
+            key: k,
+            ctrl: false,
+            alt: false,
+            meta: false,
+            input_focused: false,
+        };
+
+        assert_eq!(app.handle_key(key("/"), now()), []);
+
+        let _ = app.on_authenticated(now());
+        assert_eq!(
+            app.handle_key(key("/"), now()),
+            vec![AppEffect::FocusSearchInput]
+        );
+        assert_eq!(
+            app.handle_key(key("g"), now()),
+            vec![AppEffect::FocusJumpInput]
+        );
+        assert!(!app.search_form.filters_expanded);
+        let _ = app.handle_key(key("f"), now());
+        assert!(app.search_form.filters_expanded);
+
+        let _ = app.on_search_page(
+            Page {
+                hits: vec![sample_hit("zzzzzzzz"), sample_hit("yyyyyyyy")],
+                next: None,
+            },
+            false,
+        );
+        let effects = app.handle_key(key("j"), now());
+        assert_eq!(app.results.selected_index, Some(1));
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            AppEffect::Enqueue {
+                slot: RequestSlot::Show,
+                payload,
+            } if matches!(payload.as_ref(), QueryPayload::Show { args, .. } if args.entry == "yyyyyyyy")
+        )));
+
+        app.apply_show_initial(Shown {
+            entries: vec![ShownEntry {
+                reference: Printed("yyyyyyyy".to_owned()),
+                named: true,
+                redacted: false,
+                docs: vec![ShownDoc {
+                    kind: Kind::Prompt,
+                    ts: None,
+                    session: None,
+                    tool: None,
+                    text: "hi".to_owned(),
+                    start: 0,
+                    len: 2,
+                    truncated: false,
+                }],
+                more: None,
+            }],
+            more_before: true,
+            more_after: true,
+        });
+        assert!(app.handle_key(key("["), now()).iter().any(|e| matches!(
+            e,
+            AppEffect::Enqueue { payload, .. }
+                if matches!(payload.as_ref(), QueryPayload::Show { args, .. } if args.before == 10 && args.after == 0)
+        )));
+        assert!(app.handle_key(key("]"), now()).iter().any(|e| matches!(
+            e,
+            AppEffect::Enqueue { payload, .. }
+                if matches!(payload.as_ref(), QueryPayload::Show { args, .. } if args.before == 0 && args.after == 10)
+        )));
+
+        let _ = app.handle_key(key("?"), now());
+        assert!(app.shortcuts_modal_open);
+        assert_eq!(app.handle_key(key("2"), now()), []);
+        let _ = app.handle_key(key("Escape"), now());
+        assert!(!app.shortcuts_modal_open);
+
+        let _ = app.handle_key(key("2"), now());
+        assert!(matches!(app.route, Route::Sessions(_)));
+        let _ = app.handle_key(key("1"), now());
+        assert!(matches!(app.route, Route::Search(_)));
+
+        assert!(matches!(
+            app.handle_key(key("c"), now()).as_slice(),
+            [AppEffect::CopyToClipboard(cmd)] if cmd.starts_with("taipe ")
+        ));
+    }
+
+    #[test]
+    fn idle_status_disconnect_and_topic_auto_selection_work_cleanly() {
+        let mut app = AppState::default();
+        let _ = app.on_authenticated(now());
+        app.sync_connection_status(ConnectionPhase::IdleClosed, false);
+        assert_eq!(
+            app.auth,
+            AuthState::Authenticated {
+                status: ConnectionStatus::Ready
+            }
+        );
+        assert_eq!(ConnectionStatus::Ready.label(), "Ready (authenticated)");
+
+        app.sync_connection_status(ConnectionPhase::Connecting, false);
+        assert_eq!(
+            app.auth,
+            AuthState::Authenticated {
+                status: ConnectionStatus::Connecting
+            }
+        );
+        app.sync_connection_status(
+            ConnectionPhase::Ready {
+                max_in_flight: 2,
+                expires_at_ms: 60_000,
+            },
+            true,
+        );
+        assert_eq!(
+            app.auth,
+            AuthState::Authenticated {
+                status: ConnectionStatus::Retrying
+            }
+        );
+
+        let _ = app.cycle_theme();
+        let saved_theme = app.prefs.theme;
+        assert_eq!(app.disconnect(), vec![AppEffect::DisconnectTransport]);
+        assert!(!app.auth.is_authenticated());
+        assert_eq!(app.results.hits, []);
+        assert!(app.show.is_none());
+        assert_eq!(app.prefs.theme, saved_theme);
+
+        let _ = app.on_authenticated(now());
+        let topic_effects = app.on_topics_page(
+            TopicPage {
+                topics: vec![topic(TOPIC_A, "agents", true, true)],
+                more: false,
+            },
+            false,
+        );
+        assert_eq!(
+            app.topics.selected.topic_id(),
+            Some(TopicId(TOPIC_A.parse::<HexTopicId>().unwrap().0.0))
+        );
+        assert_eq!(topic_effects.len(), 1);
+    }
+
+    #[test]
+    fn ambiguous_session_show_and_excluded_session_substitute_correctly() {
+        let mut app = AppState::default();
+        let _ = app.on_authenticated(now());
+        let cursor = SealedCursor::new(b"sess-cursor".to_vec().into()).unwrap();
+
+        let _ = app.navigate(
+            Route::Session(SessionRoute {
+                topic: RouteTopic::Default,
+                handle: "0d".to_owned(),
+                kinds: vec![Kind::Prompt],
+                limit: 20,
+                cursor: Some(Cursor(cursor.clone())),
+            }),
+            now(),
+        );
+        app.on_session_error(&DeliverError::Failure(Failure::Ambiguous {
+            input: Some(Input::Session(0)),
+            candidates: vec![candidate("0d54d8fc", true), candidate("0d99aaaa", false)],
+            more: false,
+        }));
+        let effects = app
+            .select_ambiguous_candidate(AmbiguousTarget::Session, 0, now())
+            .unwrap();
+        assert_eq!(app.sessions.reader.as_ref().unwrap().handle, "0d54d8fc");
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            AppEffect::Enqueue { slot: RequestSlot::Session, payload }
+                if matches!(payload.as_ref(), QueryPayload::Search { args, .. } if args.query.after == Some(cursor.clone()))
+        )));
+
+        let mut show_route = ShowRoute::new(RouteTopic::Default, "zyx");
+        show_route.before = Some(2);
+        show_route.after = Some(4);
+        show_route.from = Some(taipe_query_cli::Position(
+            taipe_core::search::TextPosition { doc: 0, offset: 50 },
+        ));
+        let _ = app.navigate(Route::Show(show_route), now());
+        app.on_show_error(&DeliverError::Failure(Failure::Ambiguous {
+            input: Some(Input::Entry),
+            candidates: vec![candidate("zyxwvuts", false)],
+            more: false,
+        }));
+        let effects = app
+            .select_ambiguous_candidate(AmbiguousTarget::Show, 0, now())
+            .unwrap();
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            AppEffect::Enqueue { slot: RequestSlot::Show, payload }
+                if matches!(payload.as_ref(), QueryPayload::Show { args, .. } if args.entry == "zyxwvuts" && args.before == 2 && args.after == 4 && args.from.is_none())
+        )));
+
+        let effects = app
+            .apply_jump(&format!("taipe topics --after {TOPIC_A}"), now())
+            .unwrap();
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            AppEffect::Enqueue { slot: RequestSlot::Topics, payload }
+                if matches!(payload.as_ref(), QueryPayload::List(ListArgs { after: Some(_) }))
+        )));
+
+        let _ = app.search_in_session("0d54d8fc", now());
+        assert!(app.search_form.filters_expanded);
+        assert_eq!(app.search_form.sessions, vec!["0d54d8fc".to_owned()]);
+    }
+
+    #[test]
+    fn deep_linked_search_and_show_dispatches_both_without_duplicating_show() {
+        let route = Route::Search(SearchRoute {
+            topic: RouteTopic::Id(TOPIC_A.parse().unwrap()),
+            terms: vec!["error".to_owned()],
+            selected: Some("yyyyyyyy".to_owned()),
+            ..SearchRoute::default()
+        });
+        let mut app = AppState::new(UiPrefs::default(), route);
+        let effects = app.on_authenticated(now());
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            AppEffect::Enqueue {
+                slot: RequestSlot::Search,
+                ..
+            }
+        )));
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            AppEffect::Enqueue {
+                slot: RequestSlot::Show,
+                payload,
+            } if matches!(payload.as_ref(), QueryPayload::Show { args, .. } if args.entry == "yyyyyyyy")
+        )));
+
+        let after_search = app.on_search_page(
+            Page {
+                hits: vec![sample_hit("zzzzzzzz"), sample_hit("yyyyyyyy")],
+                next: None,
+            },
+            false,
+        );
+        assert_eq!(after_search, []);
+        assert_eq!(app.results.selected_index, Some(1));
+    }
+}
