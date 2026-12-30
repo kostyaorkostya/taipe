@@ -2428,7 +2428,6 @@ name = "taipe"
 version = "0.1.0"
 dependencies = [
  "argh",
- "base64",
  "hex",
  "jiff",
  "libc",
@@ -2439,6 +2438,7 @@ dependencies = [
  "taipe-client",
  "taipe-core",
  "taipe-proto",
+ "taipe-query-cli",
  "taipe-sys",
  "taipe-wire",
  "tempfile",
@@ -2623,6 +2623,20 @@ dependencies = [
  "prost",
  "prost-build",
  "protox",
+]
+
+[[package]]
+name = "taipe-query-cli"
+version = "0.1.0"
+dependencies = [
+ "argh",
+ "base64",
+ "getrandom 0.4.4",
+ "hex",
+ "jiff",
+ "proptest",
+ "serde",
+ "taipe-core",
 ]
 
 [[package]]

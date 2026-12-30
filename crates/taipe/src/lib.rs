@@ -4,10 +4,10 @@
 pub mod args;
 pub mod config;
 mod render;
-mod shell;
 pub mod skill;
-mod time;
-pub mod token;
+pub use taipe_query_cli::token;
+
+use taipe_query_cli::shell;
 
 use std::io::{self, Write};
 use std::net::SocketAddr;

@@ -2,7 +2,6 @@
 //! default, JSON on request. Their text is untrusted, so text output
 //! escapes whatever could steer a terminal or reorder what is shown.
 
-use std::borrow::Cow;
 use std::fmt::{self, Write as _};
 use std::io::{self, Write};
 
@@ -10,43 +9,11 @@ use serde_json::{Map, Value};
 use taipe_core::index::{Kind, Printed, Timestamp};
 use taipe_core::registry::{Capabilities, TopicPage};
 use taipe_core::search::{Candidate, Hit, Input, MAX_CONTEXT, Page, Shown, ShownDoc, ShownEntry};
+pub use taipe_query_cli::text::escape;
 
 use crate::Invocation;
 use crate::args::Listing;
 use crate::token::Position;
-
-/// Returns whether `c` is a control, other than tab and, in `lines`,
-/// newline, or a character that reorders text.
-pub fn is_hidden(c: char, lines: bool) -> bool {
-    (c.is_control() && c != '\t' && !(lines && c == '\n'))
-        || matches!(
-            c,
-            '\u{061c}'
-                | '\u{200e}'
-                | '\u{200f}'
-                | '\u{2028}'
-                | '\u{2029}'
-                | '\u{202a}'..='\u{202e}'
-                | '\u{2066}'..='\u{2069}'
-        )
-}
-
-/// Returns `text` with each character [`is_hidden`] finds written as
-/// `\u{…}`.
-pub fn escape(text: &str, lines: bool) -> Cow<'_, str> {
-    if !text.contains(|c| is_hidden(c, lines)) {
-        return Cow::Borrowed(text);
-    }
-    let mut escaped = String::with_capacity(text.len() + 8);
-    for c in text.chars() {
-        if is_hidden(c, lines) {
-            let _ = write!(escaped, "\\u{{{:x}}}", u32::from(c));
-        } else {
-            escaped.push(c);
-        }
-    }
-    Cow::Owned(escaped)
-}
 
 /// Returns `ts` in UTC as `format` says, or as its milliseconds if no date
 /// holds it.

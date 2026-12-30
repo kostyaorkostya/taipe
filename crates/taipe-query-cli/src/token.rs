@@ -12,7 +12,7 @@ use taipe_core::index::{RefError, RefPrefix};
 use taipe_core::log::TopicId;
 use taipe_core::search::{SealedCursor, TextPosition};
 
-use crate::render::escape;
+use crate::text::escape;
 
 /// A topic's id in hex, as the admin CLI prints it, upper case read as
 /// lower.

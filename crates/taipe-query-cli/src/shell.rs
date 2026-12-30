@@ -3,7 +3,7 @@
 
 use std::fmt::Write as _;
 
-use crate::render::is_hidden;
+use crate::text::is_hidden;
 
 /// Returns `word` quoted so that a POSIX shell reads it back unchanged: as
 /// it is when it needs no quoting, in single quotes, or, when it holds a
