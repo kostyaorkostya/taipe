@@ -788,16 +788,22 @@ impl Child {
                 acl: compio::net::UnixStream::from_std(acl)?,
                 key_holder: compio::net::UnixStream::from_std(key_holder)?,
             };
-            let listeners = QueryFrontListeners {
-                tcp: tcp.map(compio::net::TcpListener::from_std).transpose()?,
-                web: web
-                    .map(|stream| {
-                        Ok::<_, io::Error>((
-                            compio::net::UnixStream::from_std(stream)?,
-                            max_web_connections,
-                        ))
-                    })
-                    .transpose()?,
+            let listeners = match (tcp, web) {
+                (Some(tcp), Some(stream)) => QueryFrontListeners::Both {
+                    tcp: compio::net::TcpListener::from_std(tcp)?,
+                    stream: compio::net::UnixStream::from_std(stream)?,
+                    max_connections: max_web_connections,
+                },
+                (Some(tcp), None) => {
+                    QueryFrontListeners::Tcp(compio::net::TcpListener::from_std(tcp)?)
+                }
+                (None, Some(stream)) => QueryFrontListeners::Web {
+                    stream: compio::net::UnixStream::from_std(stream)?,
+                    max_connections: max_web_connections,
+                },
+                (None, None) => {
+                    return Err(InheritError::Missing(fds::LISTENER.to_owned()).into());
+                }
             };
             crate::query_front_with_web(
                 self.config.into_query_front(),

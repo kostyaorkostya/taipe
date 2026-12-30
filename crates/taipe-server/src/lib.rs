@@ -613,16 +613,24 @@ pub async fn query_front(
 
 /// Listeners handed to the query front process: TCP `query`, `web-bridge`
 /// mux socketpair, or both.
-pub struct QueryFrontListeners {
-    pub tcp: Option<compio::net::TcpListener>,
-    pub web: Option<(compio::net::UnixStream, usize)>,
+pub enum QueryFrontListeners {
+    Tcp(compio::net::TcpListener),
+    Web {
+        stream: compio::net::UnixStream,
+        max_connections: usize,
+    },
+    Both {
+        tcp: compio::net::TcpListener,
+        stream: compio::net::UnixStream,
+        max_connections: usize,
+    },
 }
 
 /// Runs the query front with TCP `query`, `web-bridge` mux, or both under one
 /// unified listener, completing all channel hellos (including `web-bridge`)
 /// before announcing serving, and running the post-drain mux half-close
 /// shutdown after connection draining completes.
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "each is a part its process hands the front"
 )]
@@ -653,28 +661,42 @@ pub async fn query_front_with_web(
     let (key_holder, key_holder_driver) =
         Client::<KeyHolder>::connect(channels.key_holder, incarnation, max_frame).await?;
     let key_holder_driver = compio::runtime::spawn(key_holder_driver);
-    let (mux_listener, mux_shutdown) = match listeners.web {
-        Some((web_stream, max_streams)) => {
-            let mux_config = taipe_web::MuxConfig::for_max_streams(max_streams)
+    let (listener, mux_shutdown, mux_only) = match listeners {
+        QueryFrontListeners::Tcp(tcp) => (query::front::QueryListener::tcp(tcp), None, false),
+        QueryFrontListeners::Web {
+            stream,
+            max_connections,
+        } => {
+            let mux_config = taipe_web::MuxConfig::for_max_streams(max_connections)
                 .map_err(query::front::MuxDriverError::Config)?;
-            let (listener, shutdown) = query::front::MuxDriver::connect(
-                web_stream,
+            let (mux, shutdown) = query::front::MuxDriver::connect(
+                stream,
                 incarnation,
                 mux_config,
                 config.front.accepting.write_timeout,
             )
             .await?;
-            (Some(listener), Some(shutdown))
+            (query::front::QueryListener::mux(mux), Some(shutdown), true)
         }
-        None => (None, None),
-    };
-    let mux_only = listeners.tcp.is_none();
-    let listener = match (listeners.tcp, mux_listener) {
-        (Some(tcp), Some(mux)) => query::front::QueryListener::both(tcp, mux),
-        (Some(tcp), None) => query::front::QueryListener::tcp(tcp),
-        (None, Some(mux)) => query::front::QueryListener::mux(mux),
-        (None, None) => {
-            return Err(FrontError::Mux(query::front::MuxDriverError::Closed));
+        QueryFrontListeners::Both {
+            tcp,
+            stream,
+            max_connections,
+        } => {
+            let mux_config = taipe_web::MuxConfig::for_max_streams(max_connections)
+                .map_err(query::front::MuxDriverError::Config)?;
+            let (mux, shutdown) = query::front::MuxDriver::connect(
+                stream,
+                incarnation,
+                mux_config,
+                config.front.accepting.write_timeout,
+            )
+            .await?;
+            (
+                query::front::QueryListener::both(tcp, mux),
+                Some(shutdown),
+                false,
+            )
         }
     };
     let beat = compio::runtime::spawn(heartbeat::beat_on(heartbeat, every, Rc::clone(&clock)));
