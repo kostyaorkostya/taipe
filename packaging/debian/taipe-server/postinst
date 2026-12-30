@@ -46,7 +46,7 @@ if [ "$1" = configure ]; then
         fi
       done
       case $(systemctl show --property=ActiveState --value taipe-server.service || true) in
-      active | activating | reloading | refreshing | deactivating)
+      active | activating | reloading | refreshing)
         if [ "$missing_enabled" = 1 ]; then
           # Stop the service and all sockets together so no listening socket
           # re-activates taipe-server.service before newly enabled sockets start.
@@ -56,8 +56,19 @@ if [ "$1" = configure ]; then
           systemctl try-restart taipe-server.service || true
         fi
         ;;
+      deactivating)
+        if [ "$missing_enabled" = 1 ]; then
+          systemctl stop taipe-server.service "$@" || true
+          start_enabled 0 "$@"
+        fi
+        ;;
       *)
-        start_enabled 0 "$@"
+        if [ "$missing_enabled" = 1 ]; then
+          # Stop active sockets before starting newly enabled ones so a
+          # listening socket cannot activate taipe-server.service mid-start.
+          systemctl stop "$@" || true
+          start_enabled 0 "$@"
+        fi
         if [ -n "$prev_version" ]; then
           systemctl try-restart taipe-server.service || true
         fi
