@@ -401,9 +401,13 @@ non-recursive, length-prefixed frames asynchronously to multiplex logical
 bidirectional byte streams (`Open`, `Data`, `Window` and `Close`), with
 per-stream flow-control credits so one stalled WebSocket cannot
 head-of-line block other streams on the channel. The query front bounds
-its pending outbound bytes to the web server and fails the channel if the
-web server stalls rather than blocking its reactor or starving TCP query
-clients. [web.md](web.md#mux-channel) states the frame kinds, caps and
+its pending outbound bytes and write wait to the web server and fails
+the channel if the web server stalls rather than blocking its reactor or
+starving TCP query clients: when also serving a TCP query listener, it
+drops the channel and fails all mux streams while continuing to accept
+and serve TCP query clients; when serving the web server alone, it exits
+so the starter restarts the query group.
+[web.md](web.md#mux-channel) states the frame kinds, caps, timeouts and
 stream rules.
 
 ## The handshake
@@ -1635,15 +1639,24 @@ injected into each process is on the starter's own page
   ingest front is down, at once in restore mode, which has no ingest
   front. The metrics server drops the scrapes in progress. The web server
   stops accepting new connections and closes idle HTTP connections at
-  once, while continuing to relay active WebSocket streams until the query
-  front delivers `End` with `SHUTDOWN` and closes the stream-multiplexing
-  channel. A front stops accepting, ends its connections as
-  [wire.md](wire.md) states, and then closes its channels. The backup
-  server ends its backup socket's connection and closes its channel. The
-  workers, the ACL servers, the key holders and the web server end as
-  their fronts close the channels, and in restore mode the ingest worker
-  as the backup server closes its channel. The starter tells the indexer
-  to stop once every other process but the verifier is down; the verifier
+  once, while keeping in-flight static responses and active WebSocket
+  streams draining until it reads EOF on the stream-multiplexing channel;
+  it then closes its mux descriptor immediately and flushes remaining
+  buffered WebSocket bytes within its post-EOF flush budget (default 2 s,
+  [web.md](web.md#stopping-and-channel-drain)). A front stops accepting,
+  ends its connections as [wire.md](wire.md) states, and then closes its
+  channels; when a web server runs, after connection draining completes
+  the query front finishes the stream-multiplexing channel's half-close
+  shutdown within a dedicated post-drain budget (default 4 s, independent
+  of remaining drain timeout and inside the starter's stop margin,
+  [web.md](web.md#stopping-and-channel-drain)) before closing its
+  remaining channels. The backup server ends its backup socket's
+  connection and closes its channel. The workers, the ACL servers and the
+  key holders end as their fronts close the channels, the web server once
+  it finishes its post-EOF flush after the query front shuts down the
+  stream-multiplexing channel, and in restore mode the ingest worker as
+  the backup server closes its channel. The starter tells the indexer to
+  stop once every other process but the verifier is down; the verifier
   only reads.
 - A stopping front drops the connections still open after its drain
   timeout, so it ends on its own.

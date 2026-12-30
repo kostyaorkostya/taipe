@@ -162,10 +162,12 @@ nothing: once the path is free, run
 | `temp.spill` | Bytes of a statement journal a process keeps in memory before it writes it to its temporary directory. 0 writes every one. At most 2,147,483,647. | 1 MiB |
 | `key` | File of the server's static key. See below. | required |
 | `previous_keys` | Files of keys the server held before `key`, which it still answers. See below. | `[]` |
-| `listen.ingest`, `listen.query` | Addresses to listen on when the sockets are not handed over. | unset |
+| `listen.ingest` | Address to listen on when the ingest socket is not handed over. Outside restore mode, required unless handed over by socket activation. | unset |
+| `listen.query` | Address to listen on when the query socket is not handed over. Outside restore mode, optional when a web socket is configured or handed over (web-only query mode); if neither a query socket nor a web socket is configured or handed over, the starter refuses to start. | unset |
 | `listen.admin` | Path of the admin socket when it is not handed over. Unset and not handed over: no admin server runs, and restore mode refuses to start. Must be an absolute path, as `data` must. Must be a path outside `data` ([spec/storage.md](spec/storage.md#layout)): as it starts, the starter refuses a socket path that leads into `data`, or to `data` itself, naming the key and the path. It tells directories apart by device and inode, so a socket path that reaches `data` through a symbolic link, a `..`, or a bind mount of `data` or of a directory above it counts, and it takes each `..` below a directory not yet made as a step back up. A bind mount of a directory inside `data` is not seen: a socket path through it passes. | unset |
 | `listen.backup` | Path of the backup socket when it is not handed over. Unset and not handed over: nothing serves backups, restores or archiving, and restore mode refuses to start. Must be an absolute path other than `listen.admin`, and outside `data` as `listen.admin` is. | unset |
 | `listen.metrics` | Path of the metrics socket when it is not handed over. Unset and not handed over: no metrics server runs, and the processes still record their metrics. Must be an absolute path other than `listen.admin` and `listen.backup`, and outside `data` as `listen.admin` is. | unset |
+| `listen.web` | Path of the web socket when it is not handed over ([spec/web.md](spec/web.md)). Unset and not handed over: no web server runs. In restore mode no web server runs, and `listen.web` is not bound. Must be an absolute path other than `listen.admin`, `listen.backup` and `listen.metrics`, and outside `data` as `listen.admin` is. Outside restore mode, a release build without embedded web UI assets refuses to start when `listen.web` is set or a `web` socket is handed over. | unset |
 | `backup.batch_bytes` | Bytes of an encoded store call within which the backup server ends a batch of a restore or an unarchiving. A call passes it only when it holds a single entry that, with the call's envelope, does, which an entry near the line ceiling can; the ingest worker holds one batch in memory. At most 4 GiB less one byte, the longest frame of the backup server's channel. | 1 MiB |
 | `backup.in_flight_bytes` | Bytes of encoded calls the backup server lets wait for the ingest worker on its channel, in memory; the calls number at most this over `backup.batch_bytes`, rounded down, plus one ([spec/backup.md](spec/backup.md)). At least twice `backup.batch_bytes`, so that one call waits while the worker runs another; at twice, that holds only while each call fits `backup.batch_bytes`. Keep this over `backup.batch_bytes` below about 270: the ingest worker writes its answers blocking, and that many small answers must fit its socket's buffer, which charges each about 768 bytes, so about 270 fit the default 208 KiB. | 4 MiB |
 | `log.format` | `auto`, `journald` or `json`. | `auto` |
@@ -196,6 +198,8 @@ nothing: once the path is free, run
 | `query.front.min_run` | Least time a request must have left when its turn comes. | `50ms` |
 | `query.front.retry_after` | About how long a CLI refused as busy waits. CLIs hold the wait to at least 500 ms and give up after 30 s in all ([spec/search.md](spec/search.md)). At least `1s`, so that no wait drawn ([spec/wire.md](spec/wire.md)) is under the 500 ms CLIs wait anyway. | `1s` |
 | `query.front.idle_timeout` | How long a connection may have nothing in flight. | `30s` |
+| `web.max_connections` | HTTP and WebSocket connections the web server serves at once, and logical streams it opens at once on its stream-multiplexing channel to the query front ([spec/web.md](spec/web.md#mux-channel)). At least 1, and low enough that the channel's scaled outbound ceiling does not overflow. | 64 |
+| `web.allowed_origins` | Allowed browser origins for `GET /ws` WebSocket upgrades, each an `http` or `https` origin validated and normalized at start ([spec/web.md](spec/web.md#origin-validation)). Empty: `GET /ws` requires `Origin` to match `Host` using the scheme from `X-Forwarded-Proto` (`http` or `https`), or `https` when `X-Forwarded-Proto` is absent (including on loopback hosts `127.0.0.1`, `[::1]` and `localhost`). Non-empty: replaces same-origin `Host` matching, accepting `Origin` if and only if its normalized origin appears in this list. | `[]` |
 | `indexer.batch_entries`, `indexer.batch_bytes` | Bounds of one batch: entries, and bytes of stored entries. | 1000, 8 MiB |
 | `indexer.poll` | Wait when no topic has work. The indexer also reads every topic's log end again for the `taipe_index_*_behind` gauges, at the start of the first round once this has passed since it last did. Besides, it reads a topic's log end when it finds the topic, and a turn raises it to the last entry it indexed, reading nothing; so those gauges can lag the logs by up to this plus a round. | `250ms` |
 | `starter.suspect_timeout` | How long the indexer may work on what its last beat names, parsing one entry or running one training, before it is killed and that suspect blamed. | `30s` |
@@ -210,7 +214,7 @@ nothing: once the path is free, run
 | `chaos.interval` | Mean time between injections, above zero and at most 100 years. | `1h` |
 | `chaos.settle` | How long a group runs, and the server goes without a kill under memory pressure, before a fault is injected into it. | `10m` |
 | `chaos.seed` | Seed of the draws, so that a run can be replayed. Unset, the starter draws one and reports it. | unset |
-| `chaos.kill.<process>`, `chaos.stop.<process>`, `chaos.slow.<process>`, `chaos.squeeze.<process>` | Weight of the process in the choice of the one to kill, stop, slow down or squeeze. A mode other than `off` needs one above 0, and none on the verifier when `verifier.enabled` is false. A process the server does not run, such as `metrics` without a metrics socket, is never chosen. | 0 |
+| `chaos.kill.<process>`, `chaos.stop.<process>`, `chaos.slow.<process>`, `chaos.squeeze.<process>` | Weight of the process in the choice of the one to kill, stop, slow down or squeeze. A mode other than `off` needs one above 0, and none on the verifier when `verifier.enabled` is false. A process the server does not run, such as `metrics` without a metrics socket or `web` without a web socket, is never chosen. | 0 |
 | `chaos.stop.duration`, `chaos.slow.duration`, `chaos.squeeze.duration` | How long a stop, a slowdown or a squeeze lasts, above zero and at most 100 years for a fault with a weight. | `10s` |
 | `chaos.slow.cpus` | CPUs a slowed process gets, above 0 and at most 65536. | 0.1 |
 
@@ -220,7 +224,7 @@ Each front also has an `accepting` section (`ingest.front.accepting`,
 | Key | Meaning | Default |
 |---|---|---|
 | `max_handshakes` | Handshakes in progress at once, past which the front stops accepting. | 128 |
-| `max_handshakes_per_source` | Handshakes in progress at once from one source, an IPv4 address or an IPv6 /64. | 16 |
+| `max_handshakes_per_source` | Handshakes in progress at once from one source: an IPv4 address, an IPv6 /64 or, on the query front, the web server. | 16 |
 | `handshake_timeout_min`, `handshake_timeout_max` | Bounds of the time a connection is given for its handshake. Each front draws the time once as it starts, between them ([spec/wire.md](spec/wire.md)), and the ACL server refuses a ticket minted longer ago than the maximum ([spec/processes.md](spec/processes.md)). | `30s`, `90s` |
 | `drain_timeout` | How long a stopping front waits for its connections before it drops them. On the ingest front, also how long past the end of a connection's lifetime the ingest worker still runs a head or an append vouched for on it ([spec/processes.md](spec/processes.md)). | `10s` |
 | `write_timeout` | How long one write to a client may take before the connection is dropped. | `30s` |
@@ -228,7 +232,14 @@ Each front also has an `accepting` section (`ingest.front.accepting`,
 Behind a forwarder, every client's connection comes from the forwarder's
 address, one source: `max_handshakes_per_source` bounds their handshakes
 together ([spec/wire.md](spec/wire.md#handshake)), and they are admitted
-recently together ([spec/processes.md](spec/processes.md)).
+recently together ([spec/processes.md](spec/processes.md)). Every
+WebSocket connection bridged from the web server likewise shares one
+source of its own (`Source::Web` in `crates/taipe-roles/src/front.rs`),
+distinct from `127.0.0.1` and every other TCP source
+([spec/processes.md](spec/processes.md#the-handshake)):
+`query.front.accepting.max_handshakes_per_source` (default 16) bounds
+their handshakes in progress together, while `web.max_connections`
+(default 64) bounds total concurrent HTTP and WebSocket connections.
 
 An ACL server's capabilities are not configurable: the server sets them
 per listener, `write` for ingest and `read`, `search` and `list` for
@@ -331,8 +342,9 @@ with sockets of its own, `taipe-restore-admin.socket` and
   server's executable, not only run it: the starter reads it for its
   SHA-256, and stops at once, naming it, when it cannot open it.
 - Sockets. The starter takes its listening sockets by socket activation,
-  named `ingest`, `query`, `admin`, `backup` and `metrics`
-  (`LISTEN_FDNAMES`), or unnamed in that order, as systemfd passes them.
+  named `ingest`, `query`, `admin`, `backup`, `metrics` and `web`
+  (`LISTEN_FDNAMES`, `FileDescriptorName=web` for the web socket), or
+  unnamed in that order, as systemfd passes them.
   Each name takes one socket; one listening on `[::]` takes IPv4 too
   unless `BindIPv6Only=ipv6-only`. A socket of another name is reported.
   The starter takes them when `LISTEN_FDS` is set and `LISTEN_PID` is
@@ -342,12 +354,15 @@ with sockets of its own, `taipe-restore-admin.socket` and
   UTF-8 counts as unset. The starter refuses to start, reporting `the
   server did not start` with `<variable> does not describe the sockets
   passed by socket activation`, naming `LISTEN_FDS` when it is not a
-  number above 0, when it is above 5 with no `LISTEN_FDNAMES`, or when the
+  number above 0, when it is above 6 with no `LISTEN_FDNAMES`, or when the
   last descriptor it counts from `LISTEN_FDS_FIRST_FD` would be above
   2147483647; naming `LISTEN_FDNAMES` when it does not hold as many names
   as `LISTEN_FDS` counts; and naming `LISTEN_FDS_FIRST_FD` when it is not
   a number.
-  Without activation the starter binds the `listen` addresses.
+  Without activation the starter binds the `listen` addresses. Outside
+  restore mode, the starter needs an ingest socket and at least one of a
+  query socket or a web socket; when neither a query socket nor a web
+  socket is configured or handed over, it refuses to start.
 - The admin socket. Whoever can open it holds every capability over topics
   and identities, so its file permissions are the access control. The
   admin server serves one connection at a time, and refuses a second
@@ -369,18 +384,28 @@ with sockets of its own, `taipe-restore-admin.socket` and
   `listen.admin` is, so a scraper running as another unprivileged user
   needs the socket handed over with a mode or group that admits it
   (`SocketMode=`, `SocketGroup=`).
+- The web socket. A reverse proxy reaches the web server over HTTP/1.x
+  and WebSocket on the web socket ([spec/web.md](spec/web.md)). A socket
+  the starter binds at `listen.web` is kept as the one at `listen.admin`
+  is, so a reverse proxy running as another unprivileged user needs the
+  socket handed over with a mode or group that admits it (`SocketMode=`,
+  `SocketGroup=`).
 - Signals. SIGTERM or SIGINT to the starter stops the server. The other
   processes keep both blocked, so a terminal's interrupt or a stray
   SIGTERM acts on the starter alone. The unit sets `KillMode=mixed`,
   which sends the stop signal to the starter alone.
 - Stopping. The fronts stop accepting and drain for up to their
-  `drain_timeout`, and the admin server and the metrics server stop with
-  them; the workers, the ACL servers and the key holders follow, the
-  backup server once the ingest front is down, and the indexer once every
-  other process but the verifier is down. In restore mode the backup
-  server stops at once and the ingest worker follows it. The starter kills
-  what remains 10 s past the longer drain timeout, and at once on a second
-  stop signal. systemd kills what remains after `TimeoutStopSec=`.
+  `drain_timeout`, and the web server, the admin server and the metrics
+  server stop with them; the web server stops accepting and closes idle
+  HTTP connections at once, draining active WebSocket streams until the
+  query front shuts down the stream-multiplexing channel
+  ([spec/processes.md](spec/processes.md#stopping)); the workers, the ACL
+  servers and the key holders follow, the backup server once the ingest
+  front is down, and the indexer once every other process but the
+  verifier is down. In restore mode the backup server stops at once and
+  the ingest worker follows it. The starter kills what remains 10 s past
+  the longer drain timeout, and at once on a second stop signal. systemd
+  kills what remains after `TimeoutStopSec=`.
 - Readiness. The unit is `Type=notify` with `NotifyAccess=main`: systemd
   counts the server started when the starter sends `READY=1`, soon after
   every process has first served, and `systemctl status` shows on its
@@ -445,7 +470,7 @@ with sockets of its own, `taipe-restore-admin.socket` and
 - A restore needs the server in restore mode, `taipe-server run --config
   <file> --restore`, on a missing or empty data directory. The server then
   serves the admin socket, the backup socket and, if it has one, the
-  metrics socket, and no network listener.
+  metrics socket, and no network listener or web server.
   A data directory takes one restore: another `admin restore` is refused
   until the data directory is emptied. A restore cut short leaves
   `logs/.restoring`, and the server starts in no other mode until the
@@ -561,7 +586,7 @@ itself, and `server`, which holds the whole server's limits and a cgroup
 per process, named as the process is: `ingest-front`, `ingest-worker`,
 `ingest-acl`, `ingest-key-holder`, `query-front`, `query-worker`,
 `query-acl`, `query-key-holder`, `indexer`, `verifier`, `admin`, `backup`,
-`metrics`. It kills what a crashed starter left in those cgroups.
+`metrics`, `web`. It kills what a crashed starter left in those cgroups.
 
 ### Memory
 
@@ -592,11 +617,16 @@ per process, named as the process is: `ingest-front`, `ingest-worker`,
   but not the fenced ones it cuts short, which it holds for at most 200 ms
   each; its connections' buffers for the query front; a batch and a line
   for the indexer and the verifier; 8 MiB a lane for the query worker;
-  and the backup server's below. The ingest worker, the ACL servers, the
-  key holders, the admin server and the metrics server count nothing but
-  idle and the margin. The metrics server streams scrapes through a fixed
-  per-connection buffer, giving it a flat 32 MiB floor regardless of
-  `starter.metrics_max_topics`.
+  the backup server's below; and for the web server, 80 KiB per
+  connection of `web.max_connections` (its 64 KiB receive window and
+  16 KiB send buffer) plus its stream-multiplexing channel's outbound
+  ceiling (at least 512 KiB, scaled with `web.max_connections`). The
+  ingest worker, the ACL servers, the key holders, the admin server and
+  the metrics server count nothing but idle and the margin. The metrics
+  server streams scrapes through a fixed per-connection buffer, giving it
+  a flat 32 MiB floor regardless of `starter.metrics_max_topics`. The web
+  server's floor is counted toward the server's memory limit only when a
+  web socket is configured or handed over (outside restore mode).
 - The indexer's estimate leaves out a training of an index's dictionary:
   the sample it reads and the memory the trainer works in.
 - The verifier's, the ACL servers' and the admin server's estimates leave
@@ -651,7 +681,9 @@ per process, named as the process is: `ingest-front`, `ingest-worker`,
   still pass its limit, and then fails as a process at its limit does; 7
   for the indexer; 6 for the ingest worker and the verifier; 5 plus
   `query.worker.lanes` for the query worker; and 5 for every other
-  process. With the default lanes they total 1097.
+  process, the web server included (it polls its descriptors on one thread
+  rather than running a thread pool). With the default lanes they total
+  1097 without the web server, and 1102 with it.
 - A process at its limit cannot start a thread, and fails: it reports
   `the process failed`, or it aborts and the starter reports it `killed by
   a signal`. The starter restarts its group, and the kernel logs `fork
@@ -660,7 +692,7 @@ per process, named as the process is: `ingest-front`, `ingest-worker`,
   included: the starter's own cgroup, `supervisor`, has no limit of its
   own; what a server process can change of these limits is in
   [threat-model.md](threat-model.md#accepted-costs). A `query.worker.lanes`
-  above 952 needs a higher `TasksMax=`. When the unit's limit is met
+  above 952 needs a higher `TasksMax=` (above 947 with the web server). When the unit's limit is met
   rather than a process's own, the process that cannot start a thread
   fails as above, and the kernel's line names that process's cgroup,
   whichever limit was met. To tell which, compare the unit's
@@ -680,7 +712,9 @@ per process, named as the process is: `ingest-front`, `ingest-worker`,
   indexer and the verifier keep open the databases of every topic they
   have opened, so their descriptors grow with the topics; the query
   worker's grow with the topics times `query.worker.lanes`, as each lane
-  keeps its own. The backup server holds one log open at a time.
+  keeps its own. The backup server holds one log open at a time. The web
+  server's descriptors grow with `web.max_connections`, one per active
+  HTTP or WebSocket connection plus its listening socket and channels.
 - A front that cannot accept for want of descriptors warns `cannot accept
   a connection` and tries again after 100 ms.
 
@@ -689,19 +723,21 @@ per process, named as the process is: `ingest-front`, `ingest-worker`,
 - A process over its own limit is killed alone; its group restarts.
 - When the server or the host runs out, the kernel kills by a rank the
   starter gives each process, in this order: the verifier first, then the
-  metrics server, the indexer, the query worker, the query front, the
-  ingest front, the ACL servers, the key holders, the admin server and the
-  backup server, and the ingest worker last, each before the starter. The
-  kernel weighs each rank against the process's size, so a much larger
-  process can go before a smaller one ranked above it. The starter ranks
-  the processes in the range above its own `oom_score_adj`, which the
-  unit's `OOMScoreAdjust=` sets. Unprivileged, it cannot rank a process
-  below its own value, and at 1000 the ranks meet.
+  metrics server, the web server, the indexer, the query worker, the
+  query front, the ingest front, the ACL servers, the key holders, the
+  admin server and the backup server, and the ingest worker last, each
+  before the starter. The kernel weighs each rank against the process's
+  size, so a much larger process can go before a smaller one ranked above
+  it. The starter ranks the processes in the range above its own
+  `oom_score_adj`, which the unit's `OOMScoreAdjust=` sets. Unprivileged,
+  it cannot rank a process below its own value, and at 1000 the ranks
+  meet.
 - Where the kernel has pressure stall information, the starter acts before
   the out-of-memory killer: when the server stalls on memory it kills the
   first process in that order that holds more than its floor, never the
   backup server or the ingest worker, and reports the kill. Killing the
-  backup server would restart the ingest group.
+  backup server would restart the ingest group; killing the web server
+  restarts the query group, as killing any other query-group process does.
 
 `scripts/cgroup-check.sh` starts the server and checks its cgroups, limits
 and out-of-memory report on the host's kernel. Run as root under systemd,
@@ -737,8 +773,11 @@ says so in a line of text on standard error, `taipe-<process>: <report>:
 <error>`.
 
 Reports carry topics, LSNs, heads, paths and error text, never an entry's
-text or a query's terms. Keeping reports off the disk is the journal's
-configuration (`Storage=volatile`, or a `LogNamespace=` of its own).
+text or a query's terms. The web server never includes untrusted HTTP or
+WebSocket strings (such as `Origin`, paths or headers) in reports
+([spec/processes.md](spec/processes.md#reports)). Keeping reports off the
+disk is the journal's configuration (`Storage=volatile`, or a
+`LogNamespace=` of its own).
 
 The starter reports `build` as it starts, with the SHA-256 of the
 server's executable, the build's version (`version`) and
@@ -750,11 +789,15 @@ Events an operator acts on:
   stops before it starts any process, such as when it cannot open the
   server's executable or read its configuration, the socket activation
   variables do not describe the sockets
-  ([Running the server](#running-the-server)), or its configuration,
-  keys, limits, cgroups, sockets, temporary directory or data directory
-  stop the start; and, before it reads its configuration, `cannot forbid
-  core dumps` and `cannot take signals`, with the error. After each of
-  the three the starter exits 1;
+  ([Running the server](#running-the-server)), neither a query socket nor
+  a web socket is configured or handed over outside restore mode, a
+  release build without embedded web UI assets has `listen.web` set or a
+  `web` socket handed over outside restore mode (naming
+  `scripts/build-web-ui.sh`), or its configuration, keys, limits,
+  cgroups, sockets, temporary directory or data directory stop the start;
+  and, before it reads its configuration, `cannot forbid core dumps` and
+  `cannot take signals`, with the error. After each of the three the
+  starter exits 1;
 - the public key and any previous keys, from each front as it starts
   serving, and from each ACL server an identity the first time it
   connects through a previous key (`an identity pins a previous key`);
@@ -991,6 +1034,10 @@ Byte counts say which bytes they count:
 | `taipe_query_candidates_total` | counter | query-worker |  | Candidates the index proposed that the query worker's searches with terms took, those of searches that failed included. |
 | `taipe_query_docs_checked_total` | counter | query-worker |  | Docs whose text the query worker's searches read back and matched against their terms and excluded terms, those of searches that failed included. |
 | `taipe_query_hits_total` | counter | query-worker |  | Hits on the pages the query worker's searches returned. |
+| `taipe_web_http_requests_total` | counter | web | `class`: `1xx`, `2xx`, `3xx`, `4xx`, `5xx` | HTTP responses the web server sent, by status class (`1xx` for `101 Switching Protocols` WebSocket upgrades). |
+| `taipe_web_ws_connections` | gauge | web |  | Active WebSocket connections the web server bridges to the query front. |
+| `taipe_web_ws_bytes_total` | counter | web | `direction`: `in`, `out` | WebSocket binary payload bytes bridged by the web server, by direction (`in` from browsers, `out` to browsers). |
+| `taipe_web_origin_rejections_total` | counter | web |  | WebSocket upgrade requests the web server rejected with `403 Forbidden` during `Origin` validation. |
 
 When `temp.path` is on a separate mount or quota from `data`,
 `taipe_storage_filesystem_*` measures `data`'s filesystem only.
@@ -1134,16 +1181,17 @@ This term holds only within the output of `status`:
 
 - A process that exits, or that the starter kills for not beating, is
   restarted with its group: a front with its worker, its ACL server and
-  its key holder, and the ingest front's group also holds the backup
-  server, when one runs. In restore mode the ingest worker and the backup
-  server restart together. The admin server, the indexer, the verifier
-  and the metrics server restart alone.
+  its key holder, the ingest group also holding the backup server when
+  one runs, and the query group also holding the web server when one
+  runs. In restore mode the ingest worker and the backup server restart
+  together. The admin server, the indexer, the verifier and the metrics
+  server restart alone.
 - A restart of the ingest group interrupts the backup, archiving,
   unarchiving or restore in progress ([spec/backup.md](spec/backup.md)
   states what each leaves).
 - A group restarts after a wait drawn up to 1 s, its ceiling doubled for
   each failure that follows within a minute of a start, up to 30 s.
-- Collectors and query CLIs reconnect. A collector resends what was not
+- Collectors, query CLIs and Web UI clients reconnect. A collector resends what was not
   answered, which loses and duplicates nothing. After a restart of the
   ingest group, every collector starts over and verifies all its files
   once ([spec/collector.md](spec/collector.md#the-start-nonce)), and

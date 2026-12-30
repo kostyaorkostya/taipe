@@ -398,7 +398,8 @@ a fixed 13-byte little-endian header:
   write timeout (default 30 s). On failure, the web server closes active
   WebSocket connections and exits non-zero
   ([processes.md](processes.md#restarts)); the query front drops the mux
-  socketpair and fails all mux streams without blocking TCP query clients
+  socketpair and fails all mux streams without blocking TCP query
+  clients, or exits when serving no TCP query listener
   ([processes.md](processes.md#stream-multiplexing-channel)).
 - How the query front accepts `web-bridge` streams alongside TCP query
   connections under `Source::Web`, one shared global handshake cap and one
