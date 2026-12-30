@@ -43,10 +43,12 @@ rules, and [threat-model.md](../threat-model.md) the security boundaries.
   starter-bound — and would violate the invariant that only the starter
   makes sockets ([ADR 0024](0024-every-process-narrows-itself.md)).
 - Mapping bridged web connections to `127.0.0.1` in `query-front`.
-  Rejected: internet WebSocket probers would collide with local
-  `127.0.0.1` TCP query CLIs in per-source handshake caps and
-  recent-admission priority. A dedicated `Source::Web` isolates web
-  handshakes from local TCP clients.
+  Rejected: internet WebSocket probers would share local `127.0.0.1` TCP
+  query CLIs' per-source handshake cap and recent-admission entry. A
+  dedicated `Source::Web` keeps web traffic out of `127.0.0.1`'s
+  per-source cap and recent-admission entry (while still sharing the
+  global handshake cap, key-holder queue and, once recently admitted, the
+  recent-admission tier ahead of non-recent TCP clients).
 - `tokio`/`hyper`/`tungstenite` or `compio` in `web`. Rejected: HTTP/1.1
   static serving and RFC 6455 WebSocket framing fit small sans-IO state
   machines on `httparse` and `poll(2)`, avoiding a large async HTTP/WS
@@ -78,7 +80,8 @@ rules, and [threat-model.md](../threat-model.md) the security boundaries.
 
 ## Consequences
 
-- `web` narrows to `Accept` and `Poll` with an empty Landlock ruleset (no
+- `web` narrows to `Accept` and `Poll` with no filesystem paths in its
+  Landlock ruleset (except the journal's socket when reporting there; no
   `Files`, no `Ancillary`, no `socket()`, no `connect()`), so even on
   kernels without Landlock it cannot open files, pass descriptors or reach
   `admin.sock`, `backup.sock` or any database.
@@ -92,8 +95,11 @@ rules, and [threat-model.md](../threat-model.md) the security boundaries.
 - Under memory pressure and out-of-memory ranking, `web` ranks at `825`
   (between `metrics` at `850` and `indexer` at `800`), amending the kill
   order of
-  [ADR 0027](0027-delegated-cgroup-and-the-kill-order.md#update-2026-12-11)
-  so `web` is shed before the indexer and the query and ingest core.
+  [ADR 0027](0027-delegated-cgroup-and-the-kill-order.md#update-2026-12-11).
+  Because `web` joins the query group, killing `web` at rank `825` under
+  starter PSI memory pressure or kernel out-of-memory kills sheds `web` —
+  and with it, via query-group restart, the entire query group — before
+  the indexer and the ingest core.
 - `web` participates in starter-injected chaos (`kill`, `stop`, `slow`,
   `squeeze`) when a web socket is configured, respecting `chaos.settle` on
   the query group.

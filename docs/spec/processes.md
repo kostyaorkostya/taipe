@@ -79,11 +79,10 @@ and `web` on the command line, in the `resources` section and in reports
   channel but its control channel and its stream-multiplexing channel to
   the query front, opens no file, makes no socket, and sends and receives
   no descriptor over a socket. Without a web socket, no web server runs.
-  The query group runs whenever a query listener, a web socket, or both
-  are configured, so a server may serve query clients through the web
-  server alone without a TCP query listener; outside restore mode, the
-  starter refuses to start when neither a query listener nor a web socket
-  is configured or handed over
+  Outside restore mode, the query group runs whenever a query listener, a
+  web socket, or both are configured or handed over, so a server may serve
+  query clients through the web server alone without a TCP query listener;
+  when neither is configured or handed over, the starter refuses to start
   ([ADR 0045](../decisions/0045-web-ui-over-websocket-through-a-unix-socket-web-server.md)).
 - One indexer serves every topic. It has no network and no channel to any
   process but its control channel.
@@ -255,8 +254,9 @@ Each process narrows itself with Landlock and seccomp
   the starter hands each process its listeners and channels, and the
   journal's socket is made before the filter.
 - A filter cannot see the operations an io_uring ring carries, so
-  `io_uring_setup` fails with `ENOSYS` in the fronts, which run compio's
-  poll driver. The web server polls its descriptors directly with
+  `io_uring_setup` fails with `ENOSYS` in both fronts and the web server
+  (the processes that keep `Syscalls::Poll`). The fronts run compio's poll
+  driver, while the web server polls its descriptors directly with
   `poll(2)` rather than compio or io_uring.
 - The collector and the query CLI narrow themselves the same way when
   they run. [collector.md](collector.md) and [search.md](search.md) state
@@ -267,12 +267,17 @@ Each process narrows itself with Landlock and seccomp
 
 ## Channels
 
-A channel is a `SOCK_STREAM` socketpair the starter made. Its messages are
-Rust enums encoded with postcard, each length-prefixed. Protobuf is only
-for clients' messages: a front passes a request's messages to its worker
-as the client sent them, as bytes inside a channel message, and the worker
-decodes them. `crates/taipe-ipc` implements every channel; the protocols'
-message types are in `crates/taipe-roles`.
+A channel is a `SOCK_STREAM` socketpair the starter made. On a
+request-response channel, messages are Rust enums encoded with postcard,
+each length-prefixed; protobuf is only for clients' messages, which a
+front passes to its worker as the client sent them, as bytes inside a
+channel message, for the worker to decode. `crates/taipe-ipc` implements
+request-response channels, and their message types are in
+`crates/taipe-roles`. The stream-multiplexing `web-bridge` channel
+between the web server and the query front instead uses fixed-header
+binary frames whose codec lives in `crates/taipe-web`
+([Stream-multiplexing channel](#stream-multiplexing-channel),
+[web.md](web.md#mux-channel)).
 
 - Each end of a channel first sends a channel hello: its incarnation id
   and the name of the protocol it speaks. A mismatch fails the channel.
@@ -426,10 +431,15 @@ handshake ([ADR 0034](../decisions/0034-a-key-holder-per-group.md));
   number of keys it lists; a source's calls go in the order they were
   queued. A connection bridged from the web server maps to its own source
   (`Source::Web`), distinct from every IPv4 and IPv6 source, so web
-  traffic never collides with local `127.0.0.1` TCP clients. The query
-  front accepts TCP connections (when a query listener is configured) and
-  web-bridged streams (when a web server runs) under one shared cap on
-  handshakes in progress. A call still waiting when its connection's handshake
+  traffic does not share `127.0.0.1`'s per-source handshake cap or
+  recent-admission entry; all web clients share `Source::Web` (and so
+  share its per-source handshake cap and recent-admission entry), and once
+  any web client has been admitted recently, `Source::Web` competes in the
+  recent-admission tier ahead of non-recent TCP clients. The query front
+  accepts TCP connections (when a query listener is configured or handed
+  over) and web-bridged streams (when a web server runs) under one unified
+  listener, one shared global cap on handshakes in progress, and one
+  key-holder queue. A call still waiting when its connection's handshake
   ends, or when the front has discarded its hello, leaves the queue unmade.
   A call whose deadline passes counts as an answer that no key decrypts the
   hello.
@@ -1647,9 +1657,9 @@ error ([operations.md](../operations.md)).
 
 - A report carries topics, LSNs, heads, paths and error text. It never
   carries an entry's text or a query's terms: session logs hold secrets
-  that redaction may have missed. The web server also never logs unbounded
-  untrusted HTTP or WebSocket strings (`Origin`, paths, headers) in
-  reports, keeping every report strictly below the journald
+  that redaction may have missed. The web server also never includes
+  unbounded untrusted HTTP or WebSocket strings (`Origin`, paths, headers)
+  in reports, keeping every report strictly below the journald
   single-datagram ceiling so `tracing-journald` never falls back to
   `memfd_create` and `sendmsg` with `SCM_RIGHTS`.
 - A storage failure while answering a request is reported as an error as

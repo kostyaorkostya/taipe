@@ -68,7 +68,7 @@ sandboxes is the operator's job ([operations.md](operations.md)).
 5. The indexer reads the log and applies each entry's docs to the topic's
    index, with a checkpoint ([spec/index.md](spec/index.md)).
 6. The query CLI sends a structured query to the query listener, or the
-   web UI sends the same Noise-encrypted query stream over a WebSocket
+   web UI sends the same Noise-encrypted queries over a WebSocket
    through a reverse proxy and the web server's channel to the query
    front ([spec/web.md](spec/web.md)). The query
    front asks its ACL server to authorize it by its connection, and passes
@@ -113,11 +113,12 @@ In the order an attacker reaches them ([threat-model.md](threat-model.md)):
   ([ADR 0041](decisions/0041-metrics-are-pages-the-starter-keeps.md)).
 - The web server: serves embedded static assets and bridges WebSocket
   byte streams to the query front over a starter-made channel; opens no
-  file, makes no socket, holds no server, TLS, connection, voucher,
-  ticket or cursor key, and is reached only through the web socket on the
-  server host, whose file permissions are its access control. TLS and
-  browser code integrity sit in the reverse proxy and the web server
-  together ([spec/web.md](spec/web.md),
+  file, makes no socket, holds no server private, TLS, connection,
+  voucher, ticket or cursor key, and is reached only through the web
+  socket on the server host, whose file permissions are its access
+  control. TLS sits in the reverse proxy alone, while browser code
+  integrity sits in the reverse proxy and the web server together
+  ([spec/web.md](spec/web.md),
   [ADR 0045](decisions/0045-web-ui-over-websocket-through-a-unix-socket-web-server.md)).
 - Content: session logs hold untrusted text, so every hit says what
   produced it.

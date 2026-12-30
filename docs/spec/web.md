@@ -27,14 +27,11 @@ proxy setup are in [operations.md](../operations.md).
 - The web socket speaks HTTP/1.1 only (no HTTP/2 or HTTP/3).
 - The web server and web UI are strictly read-only toward topics: they
   expose no admin, backup, ingest or key-generation endpoints. Every query
-  operation crosses the WebSocket bridge as opaque v1 `taipe/query/1`
-  Noise wire bytes ([wire.md](wire.md)).
-- The query group runs whenever a TCP query listener (`listen.query`), a
-  web socket, or both are configured, so a server may serve query clients
-  through the web server alone without a TCP query listener; outside
-  restore mode, the starter refuses to start when neither a query listener
-  nor a web socket is configured or handed over. The web server never runs
-  in restore mode ([processes.md](processes.md#restore-mode)).
+  request crosses the WebSocket bridge as opaque v1 `taipe/query/1` Noise
+  wire bytes ([wire.md](wire.md)).
+- Process startup, web-only query mode and restore-mode exclusion are
+  stated in [processes.md](processes.md#the-process-set) and
+  [processes.md](processes.md#restore-mode).
 
 ## HTTP/1.1 server
 
@@ -42,18 +39,24 @@ Protocol parsing and framing are sans-IO state machines in
 `crates/taipe-web` (touching no socket, clock or thread), driven by a
 single-threaded non-blocking `poll(2)` loop in `crates/taipe-server`.
 
-- Only `GET` and `HEAD` are accepted on static routes; any other method is
-  answered `405 Method Not Allowed` with `Allow: GET, HEAD`. On `/ws`,
-  only `GET` is accepted; any other method is answered `405 Method Not
-  Allowed` with `Allow: GET`.
-- Any request carrying a `Transfer-Encoding` header or a non-zero
-  `Content-Length` is rejected with `400 Bad Request`.
 - The web server enforces finite bounds on request head size (default
   8 KiB), header count (default 32), read timeout (default 10 s), write
   timeout (default 30 s) and total concurrent HTTP and WebSocket
-  connections (`web.max_connections`, default 64). A request head past the
-  size or header cap is answered `431 Request Header Fields Too Large`;
-  malformed HTTP/1.1 syntax is answered `400 Bad Request`.
+  connections (`web.max_connections`, default 64).
+- Every incoming HTTP request is validated in this deterministic order
+  (first failure wins):
+  1. Request head past the size cap or header count cap -> `431 Request
+     Header Fields Too Large`.
+  2. Malformed HTTP/1.x syntax, any `Transfer-Encoding` header, duplicate
+     or non-`"0"` `Content-Length`, or an RFC 9112 §3.2 `Host` violation
+     (missing `Host` on HTTP/1.1, duplicate `Host`, or syntactically
+     invalid `uri-host [":" port]`) -> `400 Bad Request` (enforced before
+     routing, method checks, `Origin` validation and
+     `web.allowed_origins`).
+  3. Unknown path -> `404 Not Found`.
+  4. Disallowed method -> `405 Method Not Allowed`, with `Allow: GET,
+     HEAD` on static routes and `Allow: GET` on `/ws`.
+  5. Route execution.
 - Every non-upgrade HTTP response carries `Connection: close`, and the
   web server closes the connection once the response is written.
 
@@ -73,7 +76,8 @@ single-threaded non-blocking `poll(2)` loop in `crates/taipe-server`.
 
 ### Security headers
 
-Every HTTP response carries:
+Every HTTP response — `101 Switching Protocols`, `200`, `304` and every
+`4xx` and `5xx` response — carries:
 
 - `Content-Security-Policy: default-src 'none'; script-src 'self'
   'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src
@@ -110,23 +114,33 @@ RFC 3174 SHA-1 over `Sec-WebSocket-Key` concatenated with
 
 ### Origin validation
 
-Before opening a logical stream to the query front, the web server
+`Host` presence (on HTTP/1.1), uniqueness and syntax are enforced as `400
+Bad Request` during HTTP/1.1 framing validation before routing or `Origin`
+validation. Before opening a logical stream to the query front, `GET /ws`
 validates `Origin`:
 
-- `Origin` is parsed strictly as `(scheme, host, effective_port)` where
-  `scheme` is `http` or `https`, `host` is lowercased (preserving
-  bracketed IPv6 literals), and default ports (`443` for `https`, `80` for
-  `http`) are normalized. Missing `Origin`, `null`, userinfo, paths,
-  queries or fragments are rejected.
-- If `web.allowed_origins` (default empty) contains the normalized origin,
-  it is accepted.
-- Otherwise, the scheme must match `X-Forwarded-Proto` when present, or
-  else be `https` except for loopback hosts (`127.0.0.1`, `[::1]`,
-  `localhost`); `Host` is normalized the same way (case-insensitive,
-  bracketed IPv6, applying the scheme's default port when omitted) and
-  must match `Origin`'s host and `effective_port`.
-- Any mismatch or malformed `Origin` or `Host` is rejected with `403
-  Forbidden` before touching the query front.
+- `Origin` must appear as a single header parsed strictly as `(scheme,
+  host, effective_port)` where `scheme` is `http` or `https`, `host` is
+  lowercased (with canonical bracketed IPv6 literals), and explicit ports
+  (`1` to `65535`) or scheme default ports (`443` for `https`, `80` for
+  `http`) are normalized. Missing or duplicate `Origin`, `null`, userinfo,
+  paths, queries or fragments are rejected.
+- When `web.allowed_origins` is non-empty, it replaces same-origin `Host`
+  matching: `Origin` is accepted if and only if its normalized `(scheme,
+  host, effective_port)` appears in `web.allowed_origins`.
+- When `web.allowed_origins` is empty (default), the expected scheme is
+  `X-Forwarded-Proto` when present (a single header whose value is `http`
+  or `https`, else `403`), or `https` when `X-Forwarded-Proto` is absent
+  (including on loopback hosts `127.0.0.1`, `[::1]` and `localhost`).
+  `Host` is normalized using that expected scheme's default port (`443`
+  for `https`, `80` for `http`) and must match `Origin` on `(scheme, host,
+  effective_port)`. Plaintext `http://` access (for local development or
+  tests) therefore requires either `X-Forwarded-Proto: http` from the
+  reverse proxy (which Caddy sets by default) or listing the exact origin
+  in `web.allowed_origins`.
+- Any missing, duplicate or malformed `Origin`, duplicate or invalid
+  `X-Forwarded-Proto`, or origin mismatch is rejected with `403 Forbidden`
+  before touching the query front.
 
 ### Framing and caps
 
@@ -148,16 +162,15 @@ validates `Origin`:
   front's `idle_timeout` and `connection_ttl`
   ([wire.md](wire.md#lifetime)). The web server also closes a connection
   whose outbound writes stall past its write timeout (default 30 s).
-- On stop ([processes.md](processes.md#stopping)), the web server stops
-  accepting new connections and closes idle HTTP connections at once,
-  while continuing to relay active WebSocket streams until the query front
-  sends `End` with `SHUTDOWN` and closes the `web-bridge` channel, bounded
-  by the starter's stop deadline.
-- The web server never includes unbounded untrusted HTTP or WebSocket
-  strings (`Origin`, paths, headers) in reports
-  ([processes.md](processes.md#reports)).
+- Shutdown draining and reporting rules are stated in
+  [processes.md](processes.md#stopping) and
+  [processes.md](processes.md#reports).
 
 ## Mux channel
+
+In this file and in `crates/taipe-web`, a stream is one bidirectional byte
+stream multiplexed over the `web-bridge` channel for one WebSocket
+connection, not the glossary's append stream of a file.
 
 The starter creates one `SOCK_STREAM` socketpair between the web server
 and the query front each time the query group starts with a web socket
@@ -166,28 +179,25 @@ and the query front each time the query group starts with a web socket
 - Both ends first exchange a channel hello carrying the incarnation id and
   protocol name `"web-bridge"`; a mismatch fails the channel.
 - Frames are fixed-header, non-recursive, length-prefixed messages with
-  four operations:
-  - `Open { stream_id }`: the web server opens a logical stream, bounded
-    by `web.max_connections`.
-  - `Data { stream_id, bytes }`: bidirectional byte payload, chunked to a
-    finite per-frame cap (default 16 KiB).
-  - `Window { stream_id, credit }`: per-stream flow-control credit
-    replenishment (default initial window 64 KiB) so one stalled WebSocket
-    cannot head-of-line block other streams on the channel.
-  - `Close { stream_id }`: either side closes the logical stream (EOF or
-    reset), ending the corresponding WebSocket or query connection.
-- A peer that violates framing, opens an already-open stream id, exceeds
-  its granted send window or exceeds `web.max_connections` fails the
-  channel.
-- The query front accepts TCP connections (when `listen.query` is set) and
-  `web-bridge` streams (when a web server runs) under one unified listener
-  and one shared cap on handshakes in progress
-  ([processes.md](processes.md#the-handshake)).
-- Every stream from `web-bridge` maps to `Source::Web`, distinct from
-  every IPv4 and IPv6 source, so web traffic never collides with local
-  `127.0.0.1` TCP query CLIs in handshake caps or recent-admission
-  priority. All web clients share `Source::Web` and therefore share the
-  query front's per-source handshake cap.
+  four frame kinds:
+  - `Open`, carrying a stream id: the web server opens a logical stream,
+    bounded by `web.max_connections`.
+  - `Data`, carrying a stream id and payload bytes: bidirectional byte
+    payload, chunked to a finite per-frame cap (default 16 KiB).
+  - `Window`, carrying a stream id and a byte credit: per-stream
+    flow-control credit replenishment (default initial window 64 KiB) so
+    one stalled WebSocket cannot head-of-line block other streams on the
+    channel.
+  - `Close`, carrying a stream id and a close reason (clean EOF or reset):
+    either side closes the logical stream, ending the corresponding
+    WebSocket or query connection.
+- A peer that violates framing, opens an already-open or non-monotonic
+  stream id, exceeds its granted send window or exceeds
+  `web.max_connections` fails the channel.
+- How the query front accepts `web-bridge` streams alongside TCP query
+  connections under `Source::Web`, one shared global handshake cap and one
+  key-holder queue is stated in
+  [processes.md](processes.md#the-handshake).
 - The query front bounds pending outbound bytes to the web server; if the
   web server stalls past that bound, the query front fails the channel
   rather than blocking its reactor or starving TCP query clients.
@@ -205,11 +215,12 @@ same-origin `/ws` (`wss://` on `https:`, `ws://` on `http:`).
 - The login form is password-manager-friendly and accepts either a
   one-line credential JSON (`{"private_key":...,"server_key":...}`) or
   separate `server_key` and `private_key` inputs.
-- On submit, credentials are read into WASM linear memory (`Zeroizing`)
-  and cleared from DOM inputs immediately. Credentials are never written
-  to `localStorage`, `sessionStorage`, IndexedDB, cookies, HTTP headers or
-  URLs, and are zeroized on `Disconnect` (subject to the transient JS
-  string GC caveat in [threat-model.md](../threat-model.md#accepted-costs)).
+- On submit, credentials are read into WASM linear memory, wiped from
+  memory when dropped, and cleared from DOM inputs immediately.
+  Credentials are never written to `localStorage`, `sessionStorage`,
+  IndexedDB, cookies, HTTP headers or URLs, and are wiped on `Disconnect`
+  (subject to the transient JS string GC caveat in
+  [threat-model.md](../threat-model.md#accepted-costs)).
 - Only non-secret UI preferences (theme, timezone display mode, split-pane
   width and default collapse setting) may persist in `localStorage`.
 
@@ -242,9 +253,9 @@ same-origin `/ws` (`wss://` on `https:`, `ws://` on `http:`).
   `REASON_BUSY` retries after `max(retry_after_ms, 500 ms)` for up to 30 s
   (cancelable by the operator); `REASON_UNAVAILABLE` retries once after at
   most 1 s.
-- The client acts on a server message only once its response MAC verifies
-  as [wire.md](wire.md#response-macs) states, and never displays text from
-  a message sent without a MAC.
+- The client acts on any server message other than the fixed un-MAC'd ones
+  in [wire.md](wire.md#response-macs) only once its response MAC verifies,
+  and never displays text from a message sent without a MAC.
 - `Disconnect` sends `End` with `DONE`, closes the WebSocket and zeroizes
   the credential.
 
@@ -260,9 +271,10 @@ same-origin `/ws` (`wss://` on `https:`, `ws://` on `http:`).
     allowed topic or manual 32-hex topic id entry when the identity lacks
     `list`.
   - Search with space-separated plus quoted-phrase input and an explicit
-    literal-chip mode, live `Query::check()` validation, collapsible
-    filters, sort order (`Relevance`, `Newest`, `Oldest`), session
-    collapse, cursor pagination and split-pane auto-open of the first hit.
+    literal-chip mode, live `Query::check()` validation
+    (`crates/taipe-core/src/search/mod.rs`), collapsible filters, sort
+    order (`Relevance`, `Newest`, `Oldest`), session collapse, cursor
+    pagination and split-pane auto-open of the first hit.
   - Sessions browser and chronological session reader with `thinking` and
     `tool_output` collapsed by default and inline expansion via `Show`.
   - Entry `Show` view keeping the named entry expanded, collapsing

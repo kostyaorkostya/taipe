@@ -66,6 +66,9 @@ what a process reports, log for the audit log
 **Stream**:
 One file as appended by one identity, identified by the identity and a
 path: the root's name, then the file's path under the root.
+[spec/web.md](docs/spec/web.md#mux-channel) gives the word a sense of its
+own, which holds only within the web server's bridge and
+stream-multiplexing channel.
 _Avoid_: file, stream for a connection's messages
 
 **Line**:

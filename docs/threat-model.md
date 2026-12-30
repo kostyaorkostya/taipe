@@ -82,9 +82,12 @@ defended: a flood from many prefixes can delay a hello from a source not
 admitted recently past its handshake deadline
 ([ADR 0034](decisions/0034-a-key-holder-per-group.md)). Unlike the silent
 TCP listeners, an HTTPS and WebSocket endpoint serving the web UI is
-observable as a web server, and all web clients share one source
-(`Source::Web`) in the query front without sharing it with local
-`127.0.0.1` TCP clients ([spec/web.md](spec/web.md)).
+observable as a web server. All web clients share one source
+(`Source::Web`) in the query front: it does not share `127.0.0.1`'s
+per-source handshake cap or recent-admission entry, while still sharing
+the global handshake cap and key-holder queue and, once any web client has
+been admitted recently, competing in the recent-admission tier ahead of
+non-recent TCP clients ([spec/processes.md](spec/processes.md#the-handshake)).
 
 ### Attacker on the path
 
@@ -568,56 +571,69 @@ Because it serves the web UI's HTML, JavaScript and WebAssembly to
 browsers, it sits — together with the reverse proxy — in the client
 code-integrity TCB on standard HTTPS loads: a compromised web server (or
 compromised reverse proxy) can serve trojanized assets to capture
-credentials or alter displayed results. Release
+credentials or alter displayed hits or docs. Release
 `dist/taipe-web-assets.sha256` (covered by `dist/SHA256SUMS`) publishes
 deterministic hashes of the embedded assets for out-of-band verification.
-Against a non-trojanizing proxy or passive observer, the browser's
-end-to-end Noise handshake and worker MACs still guarantee that
-credentials, queries, hits and docs never appear in HTTP headers, URLs
-(fragment routing stays client-side), cookies or proxy access logs, and
-that an observer or compromised web server cannot decrypt Noise traffic or
-forge worker-MAC'd answers; it can still inspect metadata, drop, delay or
-corrupt WebSocket streams.
+For a browser running untampered assets behind a non-trojanizing proxy or
+passive observer, the browser's end-to-end Noise handshake and worker MACs
+still guarantee that credentials, queries, hits and docs never appear in
+HTTP headers, URLs (fragment routing stays client-side), cookies or proxy
+access logs, and that an observer or compromised web server cannot decrypt
+Noise traffic or forge worker-MAC'd answers; it can still inspect
+metadata, drop, delay or corrupt WebSocket streams.
 
-It can disrupt service in four ways:
+It can disrupt service in five ways:
 
 - Like the metrics server on the metrics socket, it shares the listening
-  web socket descriptor with the starter, so calling `shutdown()` or
-  changing descriptor flags (such as making it non-blocking) disables the
-  web socket across its own restarts until the server restarts (when
-  starter-bound at `listen.web`) or `taipe-web.socket` restarts (under
-  socket activation, where it can also trigger repeated service starts or
-  fail the socket unit).
+  web socket descriptor with the starter, so calling `shutdown()` disables
+  accepting on the web socket across its own restarts until the server
+  restarts (when starter-bound at `listen.web`) or `taipe-web.socket`
+  restarts (under socket activation, where it can also trigger repeated
+  service starts or fail the socket unit). Other open-file-description
+  flag or socket-option changes persist across restarts when they conflict
+  with what the restarted process expects.
 - Before the server first reports ready, it can hold back `READY=1`
   through its serving slot, by withholding its `web-bridge` channel hello
   from the query front, or by exiting repeatedly before the query group
   serves, tripping systemd's start timeout across the whole server (see
   Accepted costs).
-- Because it joins the query group, crashing, exiting or stalling the
-  `web-bridge` channel restarts the query group — disconnecting TCP query
-  CLIs and replacing the query worker's cursor key, which invalidates
-  active search cursors. The query front bounds outbound buffering on the
-  `web-bridge` channel and fails the channel if the web server stalls, so
-  a stalled web server cannot block the query front's reactor or starve
-  TCP query CLIs.
+- Because it joins the query group, crashing, exiting, stalling the
+  `web-bridge` channel, or being killed at `oom_score_adj` rank 825 (ahead
+  of the indexer at 800) by starter PSI memory-pressure relief or the
+  kernel out-of-memory killer restarts the entire query group —
+  disconnecting TCP query CLIs and replacing the query worker's cursor
+  key, which invalidates active search cursors. The query front bounds
+  outbound buffering on the `web-bridge` channel and fails the channel if
+  the web server stalls, so a stalled web server cannot block the query
+  front's reactor or starve TCP query CLIs.
+- Over the `web-bridge` channel, it can flood handshakes under
+  `Source::Web` up to the per-source and global handshake caps; once any
+  web client has been admitted recently, that flood shares the
+  recent-admission tier in the query key holder's queue and can delay
+  handshakes from non-recent TCP clients
+  ([spec/processes.md](spec/processes.md#the-handshake)).
 - Like every process, it can forge the metrics it owns on its own
   aggregate metrics page (at most 8 bytes per slot per scrape).
 
 ### Cross-site web attacker
 
 A hostile web page in a browser can attempt Cross-Site WebSocket
-Hijacking (CSWSH) or connection flooding against `/ws`. The web server
-parses `Origin` strictly and checks it against the normalized `Host` and
-scheme (`X-Forwarded-Proto`, or `https` except loopback) unless the origin
-is listed in `web.allowed_origins`, rejecting mismatches with `403
-Forbidden` before opening any stream to the query front
-([spec/web.md](spec/web.md#websocket-bridge)). Concurrent HTTP and
+Hijacking (CSWSH) or connection flooding against `/ws`. After RFC 9112
+§3.2 `Host` validation, the web server parses `Origin` strictly and
+checks it either against `web.allowed_origins` when non-empty (replacing
+same-origin matching) or against the normalized `Host` and expected scheme
+(`X-Forwarded-Proto` when present, or `https` when absent, including on
+loopback hosts), rejecting mismatches with `403 Forbidden` before opening
+any stream to the query front
+([spec/web.md](spec/web.md#origin-validation)). Concurrent HTTP and
 WebSocket connections are capped by `web.max_connections`, and all web
-streams map to `Source::Web` in the query front under the shared
-handshake cap and per-source handshake cap, without colliding with local
-`127.0.0.1` TCP query CLIs. Credentials live only in WASM linear memory,
-never in `localStorage`, `sessionStorage`, IndexedDB, cookies or URLs,
-and are zeroized on `Disconnect`.
+streams map to `Source::Web` in the query front under the shared global
+handshake cap and per-source handshake cap, without sharing `127.0.0.1`'s
+per-source cap or recent-admission entry (though once any web client is
+admitted recently, `Source::Web` competes in the recent-admission tier
+ahead of non-recent TCP clients). Credentials live only in WASM linear
+memory, never in `localStorage`, `sessionStorage`, IndexedDB, cookies or
+URLs, and are wiped on `Disconnect`.
 
 ### Hostile content in session logs
 
@@ -723,16 +739,21 @@ collide with one whose streams the logs still hold
   and a backup server that exits ends every collector connection
   ([ADR 0031](decisions/0031-backups-are-logical-and-restored-through-the-writers.md)).
 - The web server is in the query group when a web socket is configured, so
-  a web server that exits or stalls restarts the query group,
+  a web server that exits, stalls, or is killed at `oom_score_adj` rank
+  825 (ahead of the indexer at 800) by starter PSI memory-pressure relief
+  or the kernel out-of-memory killer restarts the entire query group,
   disconnecting TCP query CLIs and invalidating active search cursors, and
   a query-group restart drops active web UI WebSockets
   ([ADR 0045](decisions/0045-web-ui-over-websocket-through-a-unix-socket-web-server.md)).
 - All web UI clients behind the reverse proxy share one source
   (`Source::Web`) in the query front: per-client IP fairness behind the
   proxy is not provided, and valid-origin WebSocket floods compete with
-  legitimate web clients under the query front's per-source handshake cap
-  without affecting `127.0.0.1` TCP query CLIs
-  ([spec/web.md](spec/web.md#mux-channel)).
+  legitimate web clients under the query front's per-source handshake cap.
+  `Source::Web` keeps web traffic out of `127.0.0.1`'s per-source cap and
+  recent-admission entry, but still shares the global handshake cap and
+  key-holder queue and, once any web client has been admitted recently,
+  competes in the recent-admission tier ahead of non-recent TCP clients
+  ([spec/processes.md](spec/processes.md#the-handshake)).
 - An HTTPS and WebSocket endpoint serving the web UI is observable as a
   web server, unlike the silent TCP `ingest` and `query` listeners
   ([ADR 0020](decisions/0020-unobservable-wire.md)).
@@ -753,8 +774,11 @@ collide with one whose streams the logs still hold
   group each time. A front compromised, or crashed by a bug, through a
   connection already waiting in its listener's backlog can do the latter,
   as it accepts before its worker and its ACL server serve; so can the web
-  server through a connection on the web socket, or by withholding its
-  `web-bridge` channel hello from the query front. Either way
+  server if it crashes through a connection on the web socket before the
+  query group has served. Separately, an already-compromised or pre-loop
+  stalled web server can hold back `READY=1` without exiting by
+  withholding its `web-bridge` channel hello from the query front. Either
+  way
   systemd stops the whole server at its start timeout and
   `Restart=on-failure` starts it again, for as long as the cause lasts:
   one process reaches every group through systemd. Once the server has
