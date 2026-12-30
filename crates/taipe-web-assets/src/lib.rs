@@ -32,12 +32,14 @@ mod tests {
     use serde_json::{Value, json};
     use tempfile::TempDir;
 
-    use super::generator::{BuildInput, BuildPlan, GeneratorError, Manifest};
+    use super::generator::{
+        BuildInput, BuildPlan, DebugFixture, GeneratorError, Manifest, ManifestEntry,
+    };
     use super::{bundle, is_embedded};
     use taipe_web::{AssetBundle, HttpConfig, HttpEvent, HttpServer};
 
     fn compress(raw: &[u8]) -> Vec<u8> {
-        zstd::bulk::compress(raw, BuildInput::ZSTD_LEVEL).unwrap()
+        zstd::bulk::compress(raw, DebugFixture::ZSTD_LEVEL).unwrap()
     }
 
     fn compress_streamed_without_content_size(raw: &[u8]) -> Vec<u8> {
@@ -994,7 +996,7 @@ mod tests {
                     "no-cache",
                     "\"a-z\"",
                     "\"a\"",
-                    (BuildInput::MAX_UNCOMPRESSED_LEN as u64) + 1,
+                    (ManifestEntry::MAX_UNCOMPRESSED_LEN as u64) + 1,
                 )],
             }),
         );

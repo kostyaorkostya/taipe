@@ -171,6 +171,8 @@ impl Manifest {
 }
 
 impl ManifestEntry {
+    pub const MAX_UNCOMPRESSED_LEN: usize = 64 * 1024 * 1024;
+
     fn validate(&self, seen_routes: &mut BTreeSet<String>) -> Result<usize, GeneratorError> {
         Self::validate_route(&self.path)?;
         if !seen_routes.insert(self.path.clone()) {
@@ -192,7 +194,7 @@ impl ManifestEntry {
                 len: self.uncompressed_len,
             });
         };
-        if uncompressed_len > BuildInput::MAX_UNCOMPRESSED_LEN {
+        if uncompressed_len > Self::MAX_UNCOMPRESSED_LEN {
             return Err(GeneratorError::UncompressedLenOutOfRange {
                 route: self.path.clone(),
                 len: self.uncompressed_len,
@@ -375,9 +377,11 @@ impl PreparedAsset {
     }
 }
 
-struct DebugFixture;
+pub struct DebugFixture;
 
 impl DebugFixture {
+    pub const ZSTD_LEVEL: i32 = 19;
+
     const FILES: [(&'static str, &'static str, &'static str, &'static [u8]); 4] = [
         (
             "/",
@@ -408,7 +412,7 @@ impl DebugFixture {
     fn build() -> Result<Vec<PreparedAsset>, GeneratorError> {
         let mut assets = Vec::with_capacity(Self::FILES.len());
         for (path, content_type, cache_control, raw) in Self::FILES {
-            let zstd_bytes = zstd::bulk::compress(raw, BuildInput::ZSTD_LEVEL).map_err(|err| {
+            let zstd_bytes = zstd::bulk::compress(raw, Self::ZSTD_LEVEL).map_err(|err| {
                 GeneratorError::CorruptZstd {
                     file: path.to_owned(),
                     reason: err.to_string(),
@@ -441,8 +445,6 @@ pub struct BuildInput {
 impl BuildInput {
     pub const ENV_VAR: &'static str = "TAIPE_WEB_ASSETS_DIR";
     pub const CARGO_DEBUG_ASSERTIONS_VAR: &'static str = "CARGO_CFG_DEBUG_ASSERTIONS";
-    pub const ZSTD_LEVEL: i32 = 19;
-    pub const MAX_UNCOMPRESSED_LEN: usize = 64 * 1024 * 1024;
 
     pub fn from_env(var_os: impl Fn(&str) -> Option<OsString>) -> Self {
         Self {
