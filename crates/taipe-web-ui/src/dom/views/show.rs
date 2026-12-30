@@ -172,7 +172,9 @@ pub fn build_entry_element(
     let header = el_class(doc, "div", "show-entry-header");
     let left = el_class(doc, "div", "card-meta");
     set_attr(&left, "data-slot", "entry-badges");
-    append(&left, &el_text(doc, "span", "mono", &entry.reference));
+    let ref_label = el_text(doc, "span", "mono", &entry.reference);
+    set_attr(&ref_label, "data-slot", "entry-ref-label");
+    append(&left, &ref_label);
     if entry.named {
         append(&left, &el_text(doc, "span", "badge badge-accent", "named"));
     }
@@ -239,7 +241,7 @@ pub fn build_doc_card(
         append(&meta, &timestamp_span(doc, ts.0, tz, time_fmt));
     }
 
-    let size_span = el_text(doc, "span", "mono muted", &format_doc_bytes(doc_state));
+    let size_span = el_text(doc, "span", "mono muted", &doc_state.format_bytes());
     set_attr(&size_span, "data-slot", "doc-bytes");
     append(&meta, &size_span);
 
@@ -339,15 +341,6 @@ fn build_doc_controls(doc: &Document, entry_ref: &str, doc_state: &ShowDocState)
     set_attr(&copy_btn, "data-doc-index", &doc_idx);
     append(&controls, &copy_btn);
     controls
-}
-
-fn format_doc_bytes(doc_state: &ShowDocState) -> String {
-    let bounds = doc_state.excerpt_bounds();
-    if bounds.is_excerpt() {
-        format!("{}/{} B", doc_state.text.len(), doc_state.len)
-    } else {
-        format!("{} B", doc_state.len)
-    }
 }
 
 fn render_entry_footer_into(doc: &Document, footer: &Element, entry: &ShowEntryState) {
@@ -494,6 +487,18 @@ pub fn patch_entry_continuation(
         return;
     };
     set_attr(&entry_el, "data-entry-ref", &entry.reference);
+    if let Ok(Some(label)) = entry_el.query_selector("[data-slot=\"entry-ref-label\"]") {
+        label.set_text_content(Some(&entry.reference));
+    }
+    if let Ok(nodes) = entry_el.query_selector_all("[data-entry-ref]") {
+        for idx in 0..nodes.length() {
+            if let Some(node) = nodes.item(idx)
+                && let Ok(elem) = node.dyn_into::<Element>()
+            {
+                set_attr(&elem, "data-entry-ref", &entry.reference);
+            }
+        }
+    }
     if entry.redacted
         && let Ok(Some(badges)) = entry_el.query_selector("[data-slot=\"entry-badges\"]")
         && badges
@@ -517,7 +522,7 @@ pub fn patch_entry_continuation(
                     body.set_text_content(Some(&escape(&rendered.text, true)));
                 }
                 if let Ok(Some(size)) = card.query_selector("[data-slot=\"doc-bytes\"]") {
-                    size.set_text_content(Some(&format_doc_bytes(doc_state)));
+                    size.set_text_content(Some(&doc_state.format_bytes()));
                 }
                 if let Ok(Some(cut)) = card.query_selector("[data-slot=\"cut-badge\"]") {
                     if doc_state.cut_at_ingest {

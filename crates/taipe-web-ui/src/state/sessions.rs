@@ -140,6 +140,9 @@ impl SessionReaderState {
     }
 
     pub fn begin_load_more(&mut self) -> Option<SearchArgs> {
+        if self.loading_more {
+            return None;
+        }
         let cursor = self.next_cursor.clone()?;
         let mut next = self.active_query.clone()?;
         next.query.after = Some(cursor);
@@ -489,6 +492,9 @@ impl SessionsState {
     }
 
     pub fn begin_list_more(&mut self) -> Option<SearchArgs> {
+        if self.loading_more {
+            return None;
+        }
         let cursor = self.next_cursor.clone()?;
         let mut next = self.active_query.clone()?;
         next.query.after = Some(cursor);

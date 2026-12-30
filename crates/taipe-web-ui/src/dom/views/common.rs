@@ -8,15 +8,6 @@ use crate::format::{SnippetSegment, TimezoneMode, escape};
 use crate::queue::{RetryReason, RetryStatus};
 use crate::state::{AmbiguousState, AmbiguousTarget, ViewError, ViewErrorKind};
 
-pub const ALL_KINDS: [Kind; 6] = [
-    Kind::Prompt,
-    Kind::Response,
-    Kind::ToolCall,
-    Kind::ToolOutput,
-    Kind::Thinking,
-    Kind::Other,
-];
-
 pub const TIME_PRESETS: [(&str, &str); 5] = [
     ("1h", "1h"),
     ("24h", "24h"),
@@ -130,7 +121,7 @@ pub fn render_error_banner(
     };
     let banner = el_class(doc, "div", severity);
     set_attr(&banner, "role", "alert");
-    set_attr(&banner, "data-error-kind", error_kind_slug(err.kind));
+    set_attr(&banner, "data-error-kind", err.kind.slug());
 
     let msg = el_text(doc, "span", "", &err.message);
     append(&banner, &msg);
@@ -150,22 +141,6 @@ pub fn render_error_banner(
         append(&banner, &actions);
     }
     banner
-}
-
-fn error_kind_slug(kind: ViewErrorKind) -> &'static str {
-    match kind {
-        ViewErrorKind::Denied => "denied",
-        ViewErrorKind::NotIndexed => "not_indexed",
-        ViewErrorKind::Stale => "stale",
-        ViewErrorKind::Deadline => "deadline",
-        ViewErrorKind::Busy => "busy",
-        ViewErrorKind::Unavailable => "unavailable",
-        ViewErrorKind::Invalid => "invalid",
-        ViewErrorKind::Unsupported => "unsupported",
-        ViewErrorKind::Connection => "connection",
-        ViewErrorKind::Cancelled => "cancelled",
-        ViewErrorKind::Unknown => "unknown",
-    }
 }
 
 pub fn render_ambiguous_picker(

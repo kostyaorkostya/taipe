@@ -25,6 +25,7 @@ pub fn render_login(doc: &Document, auth: &AuthState) -> Element {
         append(&card, &err);
     }
 
+    let authenticating = matches!(auth, AuthState::Authenticating);
     let form = el_class(doc, "form", "login-form");
     set_attr(&form, "data-action", "login-submit");
     set_attr(&form, "method", "post");
@@ -42,6 +43,7 @@ pub fn render_login(doc: &Document, auth: &AuthState) -> Element {
     set_attr(&server_input, "autocomplete", "username");
     set_attr(&server_input, "spellcheck", "false");
     set_attr(&server_input, "placeholder", "64-hex server_key (optional)");
+    server_input.set_disabled(authenticating);
     append(&server_field, &server_label);
     append(&server_field, &server_input);
     append(&form, &server_field);
@@ -58,12 +60,12 @@ pub fn render_login(doc: &Document, auth: &AuthState) -> Element {
         "placeholder",
         r#"{"private_key":"...","server_key":"..."} or 64-hex private_key"#,
     );
+    secret_input.set_disabled(authenticating);
     append(&secret_field, &secret_label);
     append(&secret_field, &secret_input);
     append(&form, &secret_field);
 
     let actions = el_class(doc, "div", "login-actions");
-    let authenticating = matches!(auth, AuthState::Authenticating);
     let submit = submit_button(
         doc,
         "btn-primary",

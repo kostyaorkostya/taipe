@@ -463,6 +463,24 @@ pub enum ViewErrorKind {
     Unknown,
 }
 
+impl ViewErrorKind {
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Denied => "denied",
+            Self::NotIndexed => "not_indexed",
+            Self::Stale => "stale",
+            Self::Deadline => "deadline",
+            Self::Busy => "busy",
+            Self::Unavailable => "unavailable",
+            Self::Invalid => "invalid",
+            Self::Unsupported => "unsupported",
+            Self::Connection => "connection",
+            Self::Cancelled => "cancelled",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ViewError {
     pub kind: ViewErrorKind,
@@ -625,6 +643,9 @@ impl HitsState {
     }
 
     pub fn begin_load_more(&mut self) -> Option<SearchArgs> {
+        if self.loading_more {
+            return None;
+        }
         let cursor = self.next_cursor.clone()?;
         let mut next = self.active_query.clone()?;
         next.query.after = Some(cursor);

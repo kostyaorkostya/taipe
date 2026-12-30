@@ -12,6 +12,7 @@ pub struct LocalTimeFormatter {
 
 impl LocalTimeFormatter {
     const MAX_JS_DATE_MS: i64 = 8_640_000_000_000_000;
+    const MIN_FOUR_DIGIT_YEAR_MS: i64 = -30_610_224_000_000;
 
     pub fn browser() -> Self {
         Self::build(None)
@@ -71,7 +72,9 @@ impl LocalTimeFormatter {
         reason = "JS Date milliseconds use f64; i64 timestamps within ECMA-262 Date bounds are exact"
     )]
     pub fn format_local(&self, ts_ms: i64) -> String {
-        if ts_ms.abs() > Self::MAX_JS_DATE_MS {
+        if !(-Self::MAX_JS_DATE_MS..=Self::MAX_JS_DATE_MS).contains(&ts_ms)
+            || ts_ms < Self::MIN_FOUR_DIGIT_YEAR_MS
+        {
             return format_utc_timestamp(ts_ms);
         }
         let Some(formatter) = &self.formatter else {
@@ -112,7 +115,12 @@ impl LocalTimeFormatter {
             }
         }
 
-        if year.is_empty() || month.is_empty() || day.is_empty() || hour.is_empty() {
+        if year.len() != 4
+            || !year.bytes().all(|b| b.is_ascii_digit())
+            || month.is_empty()
+            || day.is_empty()
+            || hour.is_empty()
+        {
             return format_utc_timestamp(ts_ms);
         }
         if tz_name.is_empty() {

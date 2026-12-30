@@ -44,6 +44,15 @@ impl ConnectionStatus {
             Self::Disconnected => "Disconnected",
         }
     }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Connecting => "connecting",
+            Self::Retrying => "retrying",
+            Self::Disconnected => "disconnected",
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]

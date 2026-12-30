@@ -80,7 +80,7 @@ pub fn render_top_bar(
     };
     let conn = el_class(doc, "span", "conn-status");
     set_attr(&conn, "data-slot", "conn-status");
-    set_attr(&conn, "data-conn-status", conn_status_slug(status));
+    set_attr(&conn, "data-conn-status", status.slug());
     append(&conn, &el_class(doc, "span", "conn-dot"));
     let conn_label = el_text(doc, "span", "conn-status-label", status.label());
     append(&conn, &conn_label);
@@ -117,18 +117,9 @@ pub fn update_connection_status_in(root: &Element, status: ConnectionStatus) {
     let Ok(Some(conn)) = root.query_selector("[data-slot=\"conn-status\"]") else {
         return;
     };
-    set_attr(&conn, "data-conn-status", conn_status_slug(status));
+    set_attr(&conn, "data-conn-status", status.slug());
     if let Ok(Some(label)) = conn.query_selector(".conn-status-label") {
         label.set_text_content(Some(status.label()));
-    }
-}
-
-fn conn_status_slug(status: ConnectionStatus) -> &'static str {
-    match status {
-        ConnectionStatus::Ready => "ready",
-        ConnectionStatus::Connecting => "connecting",
-        ConnectionStatus::Retrying => "retrying",
-        ConnectionStatus::Disconnected => "disconnected",
     }
 }
 

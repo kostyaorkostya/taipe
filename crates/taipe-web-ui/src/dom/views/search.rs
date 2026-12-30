@@ -1,4 +1,5 @@
 use jiff::Timestamp as JiffTimestamp;
+use taipe_core::index::{Kind, VariantArray};
 use taipe_core::search::{Hit, Order};
 use wasm_bindgen::JsCast;
 use web_sys::{Document, Element, HtmlElement, HtmlOptionElement, HtmlSelectElement};
@@ -9,7 +10,7 @@ use crate::dom::el::{
 };
 use crate::dom::time::LocalTimeFormatter;
 use crate::dom::views::common::{
-    ALL_KINDS, TIME_PRESETS, apply_split_width_cssom, kind_badge, render_ambiguous_picker,
+    TIME_PRESETS, apply_split_width_cssom, kind_badge, render_ambiguous_picker,
     render_error_banner, render_snippet_into, timestamp_span,
 };
 use crate::dom::views::show::render_show_into;
@@ -26,6 +27,19 @@ pub fn render_search_into(
     clear_children(workspace);
 
     let toolbar = el_class(doc, "section", "view-toolbar");
+    set_attr(&toolbar, "data-slot", "search-toolbar");
+    render_search_toolbar_into(doc, &toolbar, state, now);
+    append(workspace, &toolbar);
+    append(workspace, &render_search_split(doc, state, time_fmt));
+}
+
+pub fn render_search_toolbar_into(
+    doc: &Document,
+    toolbar: &Element,
+    state: &AppState,
+    now: JiffTimestamp,
+) {
+    clear_children(toolbar);
     let form = el_class(doc, "form", "search-bar-row");
     set_attr(&form, "data-action", "search-submit");
 
@@ -90,19 +104,16 @@ pub fn render_search_into(
 
     append(&form, &submit_button(doc, "btn-primary btn-sm", "Search"));
     append(&form, &button(doc, "btn-sm", "Copy CLI", "copy-cli"));
-    append(&toolbar, &form);
+    append(toolbar, &form);
 
     let validation_host = el_class(doc, "div", "");
     set_attr(&validation_host, "data-slot", "search-validation-host");
     render_validation_into(doc, &validation_host, state, now);
-    append(&toolbar, &validation_host);
+    append(toolbar, &validation_host);
 
     if state.search_form.filters_expanded {
-        append(&toolbar, &render_filters_panel(doc, state));
+        append(toolbar, &render_filters_panel(doc, state));
     }
-
-    append(workspace, &toolbar);
-    append(workspace, &render_search_split(doc, state, time_fmt));
 }
 
 fn render_search_split(doc: &Document, state: &AppState, time_fmt: &LocalTimeFormatter) -> Element {
@@ -242,7 +253,7 @@ fn render_filters_panel(doc: &Document, state: &AppState) -> Element {
         &kinds_group,
         &el_text(doc, "span", "filter-group-label", "Kinds"),
     );
-    for kind in ALL_KINDS {
+    for &kind in Kind::VARIANTS {
         let active = state.search_form.kinds.contains(&kind);
         let btn = button(doc, "btn-sm", kind.name(), "search-toggle-kind");
         set_attr(&btn, "data-kind", kind.name());
@@ -459,7 +470,7 @@ pub fn patch_selected_hit(pane: &Element, selected_index: Option<usize>) {
     }
 }
 
-fn render_hits_footer_into(doc: &Document, footer: &Element, state: &AppState) {
+pub fn render_hits_footer_into(doc: &Document, footer: &Element, state: &AppState) {
     clear_children(footer);
     if state.hits.next_cursor.is_some() {
         let btn = button(

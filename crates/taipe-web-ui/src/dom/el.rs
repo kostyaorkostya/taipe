@@ -1,10 +1,13 @@
+use std::cell::Cell;
+use std::rc::Rc;
+
 use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{
-    Document, Element, Event, EventTarget, HtmlButtonElement, HtmlElement, HtmlInputElement,
-    MediaQueryList, MediaQueryListEvent, Node, Window,
+    Clipboard, Document, Element, Event, EventTarget, HtmlButtonElement, HtmlElement,
+    HtmlInputElement, MediaQueryList, MediaQueryListEvent, Node, Window,
 };
 
 use crate::state::UiPrefs;
@@ -74,6 +77,49 @@ impl Drop for MediaQueryGuard {
                 .query
                 .remove_event_listener_with_callback("change", closure.as_ref().unchecked_ref());
         }
+    }
+}
+
+pub struct ToastTimerGuard {
+    window: Window,
+    id: Option<i32>,
+    cancelled: Rc<Cell<bool>>,
+    closure: Option<Closure<dyn FnMut()>>,
+}
+
+impl ToastTimerGuard {
+    pub fn schedule(window: &Window, delay_ms: i32, host: Element) -> Self {
+        let cancelled = Rc::new(Cell::new(false));
+        let closure = {
+            let cancelled = Rc::clone(&cancelled);
+            Closure::once(move || {
+                if !cancelled.get() {
+                    clear_children(&host);
+                }
+            })
+        };
+        let id = window
+            .set_timeout_with_callback_and_timeout_and_arguments_0(
+                closure.as_ref().unchecked_ref(),
+                delay_ms,
+            )
+            .ok();
+        Self {
+            window: window.clone(),
+            id,
+            cancelled,
+            closure: Some(closure),
+        }
+    }
+}
+
+impl Drop for ToastTimerGuard {
+    fn drop(&mut self) {
+        self.cancelled.set(true);
+        if let Some(id) = self.id.take() {
+            self.window.clear_timeout_with_handle(id);
+        }
+        self.closure = None;
     }
 }
 
@@ -206,11 +252,18 @@ pub fn save_prefs_to_storage(window: &Window, json: &str) {
     }
 }
 
-pub fn write_to_clipboard(window: &Window, text: &str) {
-    let promise = window.navigator().clipboard().write_text(text);
+pub fn write_to_clipboard(window: &Window, text: &str) -> bool {
+    let clipboard = js_sys::Reflect::get(&window.navigator(), &JsValue::from_str("clipboard"))
+        .ok()
+        .and_then(|val| val.dyn_into::<Clipboard>().ok());
+    let Some(clipboard) = clipboard else {
+        return false;
+    };
+    let promise = clipboard.write_text(text);
     // Attach a rejection handler so permission denials in headless or
     // unfocused contexts never trigger unhandled promise rejections.
     spawn_local(async move {
         let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
     });
+    true
 }

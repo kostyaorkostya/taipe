@@ -1,3 +1,4 @@
+use taipe_core::index::{Kind, VariantArray};
 use taipe_core::search::Hit;
 use wasm_bindgen::JsCast;
 use web_sys::{Document, Element, HtmlElement};
@@ -7,7 +8,7 @@ use crate::dom::el::{
 };
 use crate::dom::time::LocalTimeFormatter;
 use crate::dom::views::common::{
-    ALL_KINDS, TIME_PRESETS, apply_split_width_cssom, kind_badge, render_ambiguous_picker,
+    TIME_PRESETS, apply_split_width_cssom, kind_badge, render_ambiguous_picker,
     render_error_banner, timestamp_span,
 };
 use crate::format::{PrettyJson, TimezoneMode, escape};
@@ -52,10 +53,11 @@ pub fn render_sessions_into(
     append(&toolbar, &form);
     append(workspace, &toolbar);
 
+    let is_full = full_reader && state.sessions.reader.is_some();
     let split = el_class(
         doc,
         "div",
-        if full_reader {
+        if is_full {
             "split-pane is-full-reader"
         } else {
             "split-pane"
@@ -160,7 +162,7 @@ pub fn append_sessions_page(
     }
 }
 
-fn render_sessions_footer_into(doc: &Document, footer: &Element, state: &AppState) {
+pub fn render_sessions_footer_into(doc: &Document, footer: &Element, state: &AppState) {
     clear_children(footer);
     if state.sessions.next_cursor.is_some() {
         let btn = button(
@@ -285,7 +287,7 @@ pub fn render_session_reader_into(
         &kind_bar,
         &el_text(doc, "span", "filter-group-label", "Kinds"),
     );
-    for kind in ALL_KINDS {
+    for &kind in Kind::VARIANTS {
         let active = reader.kinds.contains(&kind);
         let btn = button(doc, "btn-sm", kind.name(), "session-toggle-kind");
         set_attr(&btn, "data-kind", kind.name());
@@ -366,7 +368,7 @@ fn render_subagent_bar_into(doc: &Document, bar: &Element, reader: &SessionReade
     }
 }
 
-fn render_session_reader_footer_into(
+pub fn render_session_reader_footer_into(
     doc: &Document,
     footer: &Element,
     reader: &SessionReaderState,

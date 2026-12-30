@@ -14,17 +14,18 @@ use jiff::Timestamp as JiffTimestamp;
 use taipe_core::search::TextPosition;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::{JsCast, JsValue};
-use web_sys::{Document, EventTarget, HtmlElement, Window};
+use web_sys::{Document, EventTarget, HtmlElement, HtmlInputElement, Window};
 
 use crate::dom::el::{
-    ListenerGuard, MediaQueryGuard, append, clear_children, el_class, el_text,
+    ListenerGuard, MediaQueryGuard, ToastTimerGuard, append, clear_children, el_class, el_text,
     load_prefs_from_storage, save_prefs_to_storage, set_attr, write_to_clipboard,
 };
 use crate::dom::time::LocalTimeFormatter;
 use crate::dom::views::common::{render_retry_banner, update_all_timestamps};
 use crate::dom::views::login::render_login;
 use crate::dom::views::search::{
-    append_hits_page, render_hits_into, render_search_into, render_validation_into,
+    append_hits_page, render_hits_into, render_search_into, render_search_toolbar_into,
+    render_validation_into,
 };
 use crate::dom::views::sessions::{
     append_session_entries, append_sessions_page, patch_session_entry_inline,
@@ -38,8 +39,7 @@ use crate::dom::views::topbar::{
     render_shortcuts_modal, render_top_bar, render_topic_selector_into, update_connection_status_in,
 };
 use crate::queue::{
-    ConnectionPhase, DeliverError, QueryAnswer, QueryPayload, QueueRequestId, RequestSlot,
-    RetryStatus,
+    ConnectionPhase, DeliverError, QueryAnswer, QueryPayload, RequestSlot, RetryStatus,
 };
 use crate::route::{Route, RouteTopic};
 use crate::state::{AppEffect, AppState, AuthState};
@@ -152,12 +152,26 @@ pub(crate) struct UiRuntime {
     pub last_copied: Option<String>,
     pub last_written_hash: String,
     pub rendered_screen: Option<RenderedScreen>,
-    pub topics_load_more_id: Option<QueueRequestId>,
-    pub search_load_more_id: Option<QueueRequestId>,
-    pub sessions_load_more_id: Option<QueueRequestId>,
-    pub session_load_more_id: Option<QueueRequestId>,
+    pub topics_loading_more: bool,
     pub aux_contexts: BTreeMap<RequestSlot, AuxContext>,
     pub dragging_split: bool,
+    pub toast_timer: Option<ToastTimerGuard>,
+}
+
+impl UiRuntime {
+    pub(crate) fn reset_session_ephemeral(&mut self) {
+        self.active_retry = None;
+        self.aux_contexts.clear();
+        self.topic_menu_open = false;
+        self.full_session_reader = false;
+        self.jump_input.clear();
+        self.jump_error = None;
+        self.manual_topic_error = None;
+        self.last_copied = None;
+        self.topics_loading_more = false;
+        self.dragging_split = false;
+        self.toast_timer = None;
+    }
 }
 
 pub(crate) struct AppInner {
@@ -253,12 +267,10 @@ impl WebUiApp {
                 last_copied: None,
                 last_written_hash: initial_written_hash,
                 rendered_screen: None,
-                topics_load_more_id: None,
-                search_load_more_id: None,
-                sessions_load_more_id: None,
-                session_load_more_id: None,
+                topics_loading_more: false,
                 aux_contexts: BTreeMap::new(),
                 dragging_split: false,
+                toast_timer: None,
             }),
             unmounted: Cell::new(false),
         });
@@ -401,17 +413,12 @@ impl WebUiApp {
     pub fn is_authenticated(&self) -> bool {
         self.inner.runtime.borrow().state.auth.is_authenticated()
     }
-
-    pub fn navigate_hash(&self, hash: &str) -> Result<(), String> {
-        let route = Route::from_hash(hash).map_err(|err| err.to_string())?;
-        self.inner.navigate_to(route, true);
-        Ok(())
-    }
 }
 
 impl Drop for WebUiApp {
     fn drop(&mut self) {
         self.inner.unmounted.set(true);
+        self.inner.runtime.borrow_mut().toast_timer = None;
         let _ = self.inner.transport.borrow_mut().take();
     }
 }
@@ -461,6 +468,9 @@ impl AppInner {
         let (effects, aux_to_cancel) = {
             let mut rt = self.runtime.borrow_mut();
             rt.topic_menu_open = false;
+            if !matches!(route, Route::Session(_)) {
+                rt.full_session_reader = false;
+            }
             let aux_slots: Vec<RequestSlot> = rt.aux_contexts.keys().copied().collect();
             rt.aux_contexts.clear();
             let effects = rt.state.navigate(route, now);
@@ -670,24 +680,57 @@ impl AppInner {
         }
     }
 
-    pub(crate) fn show_toast(&self, label: &str, copied_value: Option<&str>) {
-        if let Some(val) = copied_value {
-            self.runtime.borrow_mut().last_copied = Some(val.to_owned());
+    pub(crate) fn refresh_search_toolbar_only(&self, clear_input: Option<&str>) {
+        let Ok(Some(toolbar)) = self.root.query_selector("[data-slot=\"search-toolbar\"]") else {
+            return;
+        };
+        let preserved_names = ["filter_exclude", "filter_tool", "filter_session"];
+        let mut preserved = Vec::new();
+        for name in preserved_names {
+            if clear_input == Some(name) {
+                continue;
+            }
+            if let Ok(Some(el)) = toolbar.query_selector(&format!("input[name=\"{name}\"]"))
+                && let Ok(inp) = el.dyn_into::<HtmlInputElement>()
+            {
+                let val = inp.value();
+                if !val.is_empty() {
+                    preserved.push((name, val));
+                }
+            }
         }
+        {
+            let rt = self.runtime.borrow();
+            render_search_toolbar_into(&self.document, &toolbar, &rt.state, self.now());
+        }
+        for (name, val) in preserved {
+            if let Ok(Some(el)) = toolbar.query_selector(&format!("input[name=\"{name}\"]"))
+                && let Ok(inp) = el.dyn_into::<HtmlInputElement>()
+            {
+                inp.set_value(&val);
+            }
+        }
+    }
+
+    pub(crate) fn show_toast(&self, label: &str) {
+        const TOAST_DISMISS_MS: i32 = 3_000;
         if let Ok(Some(host)) = self.root.query_selector("[data-slot=\"toast-host\"]") {
             clear_children(&host);
             let pill = el_text(&self.document, "div", "toast-pill", label);
             set_attr(&pill, "role", "status");
-            if let Some(val) = copied_value {
-                set_attr(&pill, "data-last-copied", val);
-            }
             append(&host, &pill);
+            let timer = ToastTimerGuard::schedule(&self.window, TOAST_DISMISS_MS, host);
+            self.runtime.borrow_mut().toast_timer = Some(timer);
         }
     }
 
     pub(crate) fn copy_text(&self, text: &str, label: &str) {
-        self.show_toast(label, Some(text));
-        write_to_clipboard(&self.window, text);
+        self.runtime.borrow_mut().last_copied = Some(text.to_owned());
+        if write_to_clipboard(&self.window, text) {
+            self.show_toast(label);
+        } else {
+            self.show_toast("Clipboard unavailable (requires HTTPS or localhost)");
+        }
     }
 
     pub(crate) fn cancel_slots(&self, slots: &[RequestSlot]) {
@@ -783,6 +826,7 @@ impl AppInner {
                 let effects = {
                     let mut rt = self.runtime.borrow_mut();
                     rt.active_retry = None;
+                    rt.topics_loading_more = false;
                     rt.state.on_authenticated(now)
                 };
                 self.render_full();
@@ -798,11 +842,12 @@ impl AppInner {
             }
             TransportEvent::Disconnected => {
                 let was_authed = self.runtime.borrow().state.auth.is_authenticated();
-                if was_authed {
+                {
                     let mut rt = self.runtime.borrow_mut();
-                    rt.active_retry = None;
-                    rt.aux_contexts.clear();
-                    let _ = rt.state.disconnect();
+                    rt.reset_session_ephemeral();
+                    if was_authed {
+                        let _ = rt.state.disconnect();
+                    }
                 }
                 self.render_full();
             }
@@ -812,8 +857,8 @@ impl AppInner {
             } => {
                 self.on_status_changed(phase, active_retry);
             }
-            TransportEvent::Deliver { id, slot, outcome } => {
-                self.on_deliver(id, slot, outcome);
+            TransportEvent::Deliver { slot, outcome, .. } => {
+                self.on_deliver(slot, outcome);
             }
         }
     }
@@ -840,33 +885,25 @@ impl AppInner {
         }
     }
 
-    fn on_deliver(
-        &self,
-        id: QueueRequestId,
-        slot: RequestSlot,
-        outcome: Result<QueryAnswer, DeliverError>,
-    ) {
+    fn on_deliver(&self, slot: RequestSlot, outcome: Result<QueryAnswer, DeliverError>) {
         if !self.runtime.borrow().state.auth.is_authenticated() {
             return;
         }
         match slot {
-            RequestSlot::Topics => self.on_topics_deliver(id, outcome),
-            RequestSlot::Search => self.on_search_deliver(id, outcome),
-            RequestSlot::Sessions => self.on_sessions_deliver(id, outcome),
-            RequestSlot::Session => self.on_session_deliver(id, outcome),
+            RequestSlot::Topics => self.on_topics_deliver(outcome),
+            RequestSlot::Search => self.on_search_deliver(outcome),
+            RequestSlot::Sessions => self.on_sessions_deliver(outcome),
+            RequestSlot::Session => self.on_session_deliver(outcome),
             RequestSlot::Show => self.on_show_deliver(outcome),
             RequestSlot::Auxiliary(_) => self.on_aux_deliver(slot, outcome),
         }
     }
 
-    fn on_topics_deliver(&self, id: QueueRequestId, outcome: Result<QueryAnswer, DeliverError>) {
+    fn on_topics_deliver(&self, outcome: Result<QueryAnswer, DeliverError>) {
         let now = self.now();
         let (effects, topic_changed) = {
             let mut rt = self.runtime.borrow_mut();
-            let append = rt.topics_load_more_id == Some(id);
-            if append {
-                rt.topics_load_more_id = None;
-            }
+            let append = std::mem::replace(&mut rt.topics_loading_more, false);
             let prev = rt.state.topics.selected;
             let effects = match outcome {
                 Ok(QueryAnswer::List(page)) => rt.state.on_topics_page(page, append, now),
@@ -886,13 +923,10 @@ impl AppInner {
         }
     }
 
-    fn on_search_deliver(&self, id: QueueRequestId, outcome: Result<QueryAnswer, DeliverError>) {
+    fn on_search_deliver(&self, outcome: Result<QueryAnswer, DeliverError>) {
         let (effects, is_load_more, prev_len) = {
             let mut rt = self.runtime.borrow_mut();
-            let is_load_more = rt.search_load_more_id == Some(id);
-            if is_load_more {
-                rt.search_load_more_id = None;
-            }
+            let is_load_more = rt.state.hits.loading_more;
             let prev_len = rt.state.hits.hits.len();
             let effects = match outcome {
                 Ok(QueryAnswer::Search(page)) => rt.state.on_search_page(page, is_load_more),
@@ -935,13 +969,10 @@ impl AppInner {
         self.execute_effects(effects, true);
     }
 
-    fn on_sessions_deliver(&self, id: QueueRequestId, outcome: Result<QueryAnswer, DeliverError>) {
+    fn on_sessions_deliver(&self, outcome: Result<QueryAnswer, DeliverError>) {
         let (is_load_more, prev_len) = {
             let mut rt = self.runtime.borrow_mut();
-            let is_load_more = rt.sessions_load_more_id == Some(id);
-            if is_load_more {
-                rt.sessions_load_more_id = None;
-            }
+            let is_load_more = rt.state.sessions.loading_more;
             let prev_len = rt.state.sessions.sessions.len();
             match outcome {
                 Ok(QueryAnswer::Search(page)) => {
@@ -970,13 +1001,15 @@ impl AppInner {
         }
     }
 
-    fn on_session_deliver(&self, id: QueueRequestId, outcome: Result<QueryAnswer, DeliverError>) {
+    fn on_session_deliver(&self, outcome: Result<QueryAnswer, DeliverError>) {
         let (is_load_more, prev_len) = {
             let mut rt = self.runtime.borrow_mut();
-            let is_load_more = rt.session_load_more_id == Some(id);
-            if is_load_more {
-                rt.session_load_more_id = None;
-            }
+            let is_load_more = rt
+                .state
+                .sessions
+                .reader
+                .as_ref()
+                .is_some_and(|r| r.loading_more);
             let prev_len = rt
                 .state
                 .sessions

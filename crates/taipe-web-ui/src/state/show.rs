@@ -98,6 +98,14 @@ impl ShowDocState {
         ExcerptBounds::of(self.start, self.text.len(), self.len)
     }
 
+    pub fn format_bytes(&self) -> String {
+        if self.excerpt_bounds().is_excerpt() {
+            format!("{}/{} B", self.text.len(), self.len)
+        } else {
+            format!("{} B", self.len)
+        }
+    }
+
     pub fn toggle_collapse(&mut self) {
         self.collapsed = !self.collapsed;
     }

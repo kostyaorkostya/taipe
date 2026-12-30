@@ -13,10 +13,10 @@ use zeroize::Zeroizing;
 use crate::credential::WebCredential;
 use crate::dom::el::{closest_with_attr, is_editable_target, toggle_class};
 use crate::dom::views::common::apply_split_width_cssom;
-use crate::dom::views::search::{patch_selected_hit, render_hits_into};
+use crate::dom::views::search::{patch_selected_hit, render_hits_footer_into};
 use crate::dom::views::sessions::{
-    patch_session_entry_collapse, patch_session_entry_inline, render_session_reader_into,
-    render_sessions_list_into,
+    patch_session_entry_collapse, patch_session_entry_inline, render_session_reader_footer_into,
+    render_session_reader_into, render_sessions_footer_into, render_sessions_list_into,
 };
 use crate::dom::views::show::{
     patch_context_loading, patch_doc_collapse, patch_doc_pretty, patch_doc_wrap,
@@ -25,10 +25,28 @@ use crate::dom::views::show::{
 use crate::dom::{AppInner, AuxContext};
 use crate::queue::{QueryPayload, RequestSlot};
 use crate::route::{Route, RouteTopic, SearchRoute, SessionRoute, SessionsRoute, ShowRoute};
-use crate::state::{AmbiguousTarget, KeyInput, ShortcutAction, TermInputMode, UiPrefs};
+use crate::state::{AmbiguousTarget, AuthState, KeyInput, ShortcutAction, TermInputMode, UiPrefs};
 
 impl AppInner {
     pub(crate) fn on_click(self: &Rc<Self>, ev: &Event) {
+        if self.runtime.borrow().topic_menu_open {
+            let inside_selector = ev
+                .target()
+                .and_then(|t| t.dyn_into::<web_sys::Node>().ok())
+                .and_then(|n| {
+                    n.clone()
+                        .dyn_into::<Element>()
+                        .ok()
+                        .or_else(|| n.parent_element())
+                })
+                .and_then(|el| el.closest("[data-slot=\"topic-selector\"]").ok().flatten())
+                .is_some();
+            if !inside_selector {
+                self.runtime.borrow_mut().topic_menu_open = false;
+                self.refresh_topic_selector_only();
+            }
+        }
+
         let Some(action_el) = closest_with_attr(ev.target(), "data-action") else {
             return;
         };
@@ -94,9 +112,7 @@ impl AppInner {
             "disconnect" => {
                 let effects = {
                     let mut rt = self.runtime.borrow_mut();
-                    rt.active_retry = None;
-                    rt.aux_contexts.clear();
-                    rt.topic_menu_open = false;
+                    rt.reset_session_ephemeral();
                     rt.state.disconnect()
                 };
                 self.execute_effects(effects, false);
@@ -124,12 +140,12 @@ impl AppInner {
             "search-remove-chip" => {
                 if let Some(idx) = parse_usize_attr(action_el, "data-index") {
                     self.runtime.borrow_mut().state.search_form.remove_chip(idx);
-                    self.render_authenticated_workspace();
+                    self.refresh_search_toolbar_only(None);
                 }
             }
             "search-toggle-filters" => {
                 self.runtime.borrow_mut().state.search_form.toggle_filters();
-                self.render_authenticated_workspace();
+                self.refresh_search_toolbar_only(None);
             }
             "search-add-exclude" => {
                 self.add_filter_list_item("filter_exclude", FilterList::Exclude);
@@ -146,7 +162,7 @@ impl AppInner {
                         .state
                         .search_form
                         .toggle_kind(kind);
-                    self.render_authenticated_workspace();
+                    self.refresh_search_toolbar_only(None);
                 }
             }
             "search-time-preset" => {
@@ -156,7 +172,7 @@ impl AppInner {
                     rt.state.search_form.since = since;
                     rt.state.search_form.until.clear();
                 }
-                self.render_authenticated_workspace();
+                self.refresh_search_toolbar_only(None);
             }
             "search-add-tool" => self.add_filter_list_item("filter_tool", FilterList::Tool),
             "search-remove-tool" => self.remove_filter_list_item(action_el, FilterList::Tool),
@@ -416,7 +432,7 @@ impl AppInner {
                 target.remove(idx);
             }
         }
-        self.render_authenticated_workspace();
+        self.refresh_search_toolbar_only(None);
     }
 
     pub(crate) fn on_submit(self: &Rc<Self>, ev: &Event) {
@@ -619,7 +635,7 @@ impl AppInner {
             ShortcutAction::ToggleShortcutsHelp => self.refresh_shortcuts_modal_only(),
             ShortcutAction::ToggleFilters => {
                 if self.runtime.borrow().state.search_form.filters_expanded != prev_filters {
-                    self.render_authenticated_workspace();
+                    self.refresh_search_toolbar_only(None);
                 }
             }
             ShortcutAction::SelectNext | ShortcutAction::SelectPrev => {
@@ -655,6 +671,12 @@ impl AppInner {
                 self.execute_effects(effects, true);
             }
             ShortcutAction::SwitchToSearch | ShortcutAction::SwitchToSessions => {
+                {
+                    let mut rt = self.runtime.borrow_mut();
+                    if !matches!(rt.state.route, Route::Session(_)) {
+                        rt.full_session_reader = false;
+                    }
+                }
                 self.execute_effects(effects, true);
                 if &self.runtime.borrow().state.route != prev_route {
                     self.render_authenticated_workspace();
@@ -731,6 +753,9 @@ impl AppInner {
     }
 
     fn handle_login_submit(&self, form_el: &Element) {
+        if matches!(self.runtime.borrow().state.auth, AuthState::Authenticating) {
+            return;
+        }
         let server_input = form_el
             .query_selector("input[name=\"server_key\"]")
             .ok()
@@ -790,8 +815,10 @@ impl AppInner {
 
         let resolved = {
             let mut rt = self.runtime.borrow_mut();
+            let prev_topic = rt.state.topics.selected;
             match rt.state.topics.select_manual_topic(&raw) {
                 Ok(topic) => {
+                    rt.state.topics.selected = prev_topic;
                     rt.manual_topic_error = None;
                     Ok(topic)
                 }
@@ -822,6 +849,9 @@ impl AppInner {
                 Ok(effects) => {
                     rt.jump_error = None;
                     rt.jump_input.clear();
+                    if !matches!(rt.state.route, Route::Session(_)) {
+                        rt.full_session_reader = false;
+                    }
                     Ok(effects)
                 }
                 Err(err) => {
@@ -855,6 +885,7 @@ impl AppInner {
         let (effects, aux_slots) = {
             let mut rt = self.runtime.borrow_mut();
             rt.topic_menu_open = false;
+            rt.full_session_reader = false;
             let aux_slots: Vec<RequestSlot> = rt.aux_contexts.keys().copied().collect();
             rt.aux_contexts.clear();
             let effects = rt.state.select_topic(topic, now);
@@ -872,13 +903,12 @@ impl AppInner {
                 return;
             };
             rt.state.topics.loading = true;
+            rt.topics_loading_more = true;
             args
         };
         self.refresh_topic_selector_only();
-        if let Some(transport) = self.transport.borrow().as_ref()
-            && let Ok(id) = transport.enqueue(RequestSlot::Topics, QueryPayload::List(args))
-        {
-            self.runtime.borrow_mut().topics_load_more_id = Some(id);
+        if let Some(transport) = self.transport.borrow().as_ref() {
+            let _ = transport.enqueue(RequestSlot::Topics, QueryPayload::List(args));
         }
     }
 
@@ -887,7 +917,7 @@ impl AppInner {
             let mut rt = self.runtime.borrow_mut();
             rt.state.topics.loading = true;
             rt.state.topics.error = None;
-            rt.topics_load_more_id = None;
+            rt.topics_loading_more = false;
         }
         self.refresh_topic_selector_only();
         if let Some(transport) = self.transport.borrow().as_ref() {
@@ -903,7 +933,7 @@ impl AppInner {
             let rt = self.runtime.borrow();
             let topic = rt.state.topics.selected;
             if to_sessions {
-                if matches!(rt.state.route, Route::Sessions(_) | Route::Session(_)) {
+                if matches!(rt.state.route, Route::Sessions(_)) {
                     return;
                 }
                 Route::Sessions(rt.state.sessions.to_route(topic, None).unwrap_or_else(|_| {
@@ -940,7 +970,7 @@ impl AppInner {
             rt.state.search_form.set_input_mode(next)
         };
         if res.is_ok() {
-            self.render_authenticated_workspace();
+            self.refresh_search_toolbar_only(None);
         } else {
             self.refresh_validation_only();
         }
@@ -952,7 +982,7 @@ impl AppInner {
             .state
             .search_form
             .commit_chip_draft();
-        self.render_authenticated_workspace();
+        self.refresh_search_toolbar_only(None);
     }
 
     fn add_filter_list_item(&self, input_name: &str, list: FilterList) {
@@ -986,7 +1016,7 @@ impl AppInner {
                 FilterList::ExcludeSession => form.exclude_session(trimmed),
             }
         }
-        self.render_authenticated_workspace();
+        self.refresh_search_toolbar_only(Some(input_name));
     }
 
     fn submit_search_form(&self) {
@@ -998,7 +1028,6 @@ impl AppInner {
             {
                 rt.state.search_form.commit_chip_draft();
             }
-            rt.search_load_more_id = None;
             rt.state.submit_search(now)
         };
         match result {
@@ -1041,20 +1070,16 @@ impl AppInner {
         let Some((topic, args)) = req else {
             return;
         };
-        if let Ok(Some(hits_pane)) = self.root.query_selector("[data-slot=\"hits-pane\"]") {
+        if let Ok(Some(footer)) = self.root.query_selector("[data-slot=\"hits-footer\"]") {
             let rt = self.runtime.borrow();
-            render_hits_into(&self.document, &hits_pane, &rt.state, &self.time_fmt);
+            render_hits_footer_into(&self.document, &footer, &rt.state);
         }
-        if let Some(transport) = self.transport.borrow().as_ref()
-            && let Ok(id) =
-                transport.enqueue(RequestSlot::Search, QueryPayload::Search { topic, args })
-        {
-            self.runtime.borrow_mut().search_load_more_id = Some(id);
+        if let Some(transport) = self.transport.borrow().as_ref() {
+            let _ = transport.enqueue(RequestSlot::Search, QueryPayload::Search { topic, args });
         }
     }
 
     fn submit_sessions_filter(&self) {
-        let now = self.now();
         let next_route = {
             let mut rt = self.runtime.borrow_mut();
             let topic = rt.state.topics.selected;
@@ -1072,11 +1097,7 @@ impl AppInner {
             }
         };
         match next_route {
-            Ok(route) => {
-                let effects = self.runtime.borrow_mut().state.navigate(route, now);
-                self.render_authenticated_workspace();
-                self.execute_effects(effects, true);
-            }
+            Ok(route) => self.navigate_to(route, true),
             Err(()) => {
                 if let Ok(Some(pane)) = self
                     .root
@@ -1101,11 +1122,12 @@ impl AppInner {
         let Some((topic, args)) = req else {
             return;
         };
-        if let Some(transport) = self.transport.borrow().as_ref()
-            && let Ok(id) =
-                transport.enqueue(RequestSlot::Sessions, QueryPayload::Search { topic, args })
-        {
-            self.runtime.borrow_mut().sessions_load_more_id = Some(id);
+        if let Ok(Some(footer)) = self.root.query_selector("[data-slot=\"sessions-footer\"]") {
+            let rt = self.runtime.borrow();
+            render_sessions_footer_into(&self.document, &footer, &rt.state);
+        }
+        if let Some(transport) = self.transport.borrow().as_ref() {
+            let _ = transport.enqueue(RequestSlot::Sessions, QueryPayload::Search { topic, args });
         }
     }
 
@@ -1136,11 +1158,15 @@ impl AppInner {
         let Some((topic, args)) = req else {
             return;
         };
-        if let Some(transport) = self.transport.borrow().as_ref()
-            && let Ok(id) =
-                transport.enqueue(RequestSlot::Session, QueryPayload::Search { topic, args })
+        if let Ok(Some(footer)) = self
+            .root
+            .query_selector("[data-slot=\"session-reader-footer\"]")
+            && let Some(reader) = &self.runtime.borrow().state.sessions.reader
         {
-            self.runtime.borrow_mut().session_load_more_id = Some(id);
+            render_session_reader_footer_into(&self.document, &footer, reader);
+        }
+        if let Some(transport) = self.transport.borrow().as_ref() {
+            let _ = transport.enqueue(RequestSlot::Session, QueryPayload::Search { topic, args });
         }
     }
 
@@ -1391,37 +1417,9 @@ impl AppInner {
         if let Ok(effects) = res {
             match target {
                 AmbiguousTarget::Search => {
-                    let is_load_more = self.runtime.borrow().state.hits.loading_more;
                     self.render_authenticated_workspace();
-                    if is_load_more {
-                        for effect in effects {
-                            match effect {
-                                crate::state::AppEffect::Enqueue {
-                                    slot: RequestSlot::Search,
-                                    payload,
-                                } => {
-                                    if let Some(transport) = self.transport.borrow().as_ref()
-                                        && let Ok(id) =
-                                            transport.enqueue(RequestSlot::Search, *payload)
-                                    {
-                                        self.runtime.borrow_mut().search_load_more_id = Some(id);
-                                    }
-                                }
-                                other => self.execute_effects(vec![other], true),
-                            }
-                        }
-                        return;
-                    }
                 }
                 AmbiguousTarget::Session => {
-                    let is_load_more = self
-                        .runtime
-                        .borrow()
-                        .state
-                        .sessions
-                        .reader
-                        .as_ref()
-                        .is_some_and(|r| r.loading_more);
                     if let Ok(Some(pane)) = self
                         .root
                         .query_selector("[data-slot=\"session-reader-pane\"]")
@@ -1434,25 +1432,6 @@ impl AppInner {
                             rt.full_session_reader,
                             &self.time_fmt,
                         );
-                    }
-                    if is_load_more {
-                        for effect in effects {
-                            match effect {
-                                crate::state::AppEffect::Enqueue {
-                                    slot: RequestSlot::Session,
-                                    payload,
-                                } => {
-                                    if let Some(transport) = self.transport.borrow().as_ref()
-                                        && let Ok(id) =
-                                            transport.enqueue(RequestSlot::Session, *payload)
-                                    {
-                                        self.runtime.borrow_mut().session_load_more_id = Some(id);
-                                    }
-                                }
-                                other => self.execute_effects(vec![other], true),
-                            }
-                        }
-                        return;
                     }
                 }
                 AmbiguousTarget::Show => {
