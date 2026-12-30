@@ -1768,6 +1768,217 @@ Origin: https://a\r\n\r\n"
         assert_eq!(trailing, tail);
     }
 
+    #[test]
+    fn websocket_upgrade_rejects_missing_non_matching_and_duplicate_headers() {
+        let assets = test_bundle();
+        let config = HttpConfig::default();
+
+        for bad_400 in [
+            b"GET /ws HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: https://a\r\n\r\n".as_slice(),
+            b"GET /ws HTTP/1.1\r\nHost: a\r\nUpgrade: h2c\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: https://a\r\n\r\n",
+            b"GET /ws HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: https://a\r\n\r\n",
+            b"GET /ws HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: keep-alive\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: https://a\r\n\r\n",
+            b"GET /ws HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nOrigin: https://a\r\n\r\n",
+            b"GET /ws HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: https://a\r\n\r\n",
+            b"GET /ws HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAAAA\r\nSec-WebSocket-Version: 13\r\nOrigin: https://a\r\n\r\n",
+        ] {
+            let mut srv = HttpServer::new();
+            assert_eq!(
+                srv.push_input(bad_400, &config, &assets, true),
+                HttpEvent::Response {
+                    status: 400,
+                    origin_rejected: false,
+                }
+            );
+            assert_has_security_headers(&drain_response(&mut srv, &assets));
+        }
+
+        for bad_426 in [
+            b"GET /ws HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nOrigin: https://a\r\n\r\n".as_slice(),
+            b"GET /ws HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Version: 13\r\nOrigin: https://a\r\n\r\n",
+        ] {
+            let mut srv = HttpServer::new();
+            assert_eq!(
+                srv.push_input(bad_426, &config, &assets, true),
+                HttpEvent::Response {
+                    status: 426,
+                    origin_rejected: false,
+                }
+            );
+            assert_has_security_headers(&drain_response(&mut srv, &assets));
+        }
+    }
+
+    #[test]
+    fn identity_304_head_consistency_and_port_mismatch_origin() {
+        let assets = test_bundle();
+        let config = HttpConfig::default();
+
+        let mut srv = HttpServer::new();
+        assert_eq!(
+            srv.push_input(
+                b"GET / HTTP/1.1\r\nHost: a\r\nIf-None-Match: \"idx123\"\r\n\r\n",
+                &config,
+                &assets,
+                true,
+            ),
+            HttpEvent::Response {
+                status: 304,
+                origin_rejected: false,
+            }
+        );
+        let raw = drain_response(&mut srv, &assets);
+        assert_has_security_headers(&raw);
+        let (head, body) = split_response(&raw);
+        assert!(head.contains("ETag: \"idx123\"\r\n"));
+        assert_eq!(body, []);
+
+        let mut srv = HttpServer::new();
+        assert_eq!(
+            srv.push_input(
+                b"GET / HTTP/1.1\r\nHost: a\r\nIf-None-Match: \"idx123-zstd\"\r\n\r\n",
+                &config,
+                &assets,
+                true,
+            ),
+            HttpEvent::Response {
+                status: 200,
+                origin_rejected: false,
+            }
+        );
+
+        let mut srv = HttpServer::new();
+        assert_eq!(
+            srv.push_input(
+                b"HEAD / HTTP/1.1\r\nHost: a\r\n\r\n",
+                &config,
+                &assets,
+                true
+            ),
+            HttpEvent::Response {
+                status: 200,
+                origin_rejected: false,
+            }
+        );
+        let raw = drain_response(&mut srv, &assets);
+        let (head, body) = split_response(&raw);
+        assert!(head.contains("Content-Length: 46\r\n"));
+        assert_eq!(body, []);
+
+        let corrupt = AssetBundle::new(vec![Asset::new(
+            "/",
+            "text/html",
+            "no-cache",
+            "\"bad-zstd\"",
+            "\"bad\"",
+            10,
+            vec![0xde, 0xad, 0xbe, 0xef],
+        )]);
+        let mut srv = HttpServer::new();
+        assert_eq!(
+            srv.push_input(
+                b"HEAD / HTTP/1.1\r\nHost: a\r\n\r\n",
+                &config,
+                &corrupt,
+                true
+            ),
+            HttpEvent::Response {
+                status: 500,
+                origin_rejected: false,
+            }
+        );
+        for method in ["GET", "HEAD"] {
+            let req = format!("{method} / HTTP/1.1\r\nHost: a\r\nIf-None-Match: \"bad\"\r\n\r\n");
+            let mut srv = HttpServer::new();
+            assert_eq!(
+                srv.push_input(req.as_bytes(), &config, &corrupt, true),
+                HttpEvent::Response {
+                    status: 304,
+                    origin_rejected: false,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn websocket_origin_rejects_same_host_port_mismatch() {
+        let assets = test_bundle();
+        let config = HttpConfig::default();
+
+        for (host, origin) in [
+            ("example.com:8443", "https://example.com"),
+            ("example.com", "https://example.com:8443"),
+        ] {
+            let req = format!(
+                "GET /ws HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: {origin}\r\n\r\n"
+            );
+            let mut srv = HttpServer::new();
+            assert_eq!(
+                srv.push_input(req.as_bytes(), &config, &assets, true),
+                HttpEvent::Response {
+                    status: 403,
+                    origin_rejected: true,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn partial_writes_zero_noop_and_heap_header_cap_work() {
+        let assets = test_bundle();
+        let cfg = HttpConfig {
+            max_headers: 40,
+            ..HttpConfig::default()
+        };
+
+        let mut req_ok = String::from("GET / HTTP/1.1\r\nHost: a\r\n");
+        for i in 0..35 {
+            let _ = write!(req_ok, "X-H{i}: v\r\n");
+        }
+        req_ok.push_str("\r\n");
+
+        let mut srv = HttpServer::new();
+        assert_eq!(
+            srv.push_input(req_ok.as_bytes(), &cfg, &assets, true),
+            HttpEvent::Response {
+                status: 200,
+                origin_rejected: false,
+            }
+        );
+        let mut streamed = Vec::new();
+        while !srv.is_finished() {
+            srv.consume_output(0, &assets);
+            let chunk = srv.poll_output(&assets);
+            assert_ne!(chunk, []);
+            streamed.push(chunk[0]);
+            srv.consume_output(1, &assets);
+        }
+        let (_, body) = split_response(&streamed);
+        assert_eq!(body, b"<!doctype html><html><body>taipe</body></html>");
+
+        let mut req_over = String::from("GET / HTTP/1.1\r\nHost: a\r\n");
+        for i in 0..40 {
+            let _ = write!(req_over, "X-H{i}: v\r\n");
+        }
+        req_over.push_str("\r\n");
+        let mut srv = HttpServer::new();
+        assert_eq!(
+            srv.push_input(req_over.as_bytes(), &cfg, &assets, true),
+            HttpEvent::Response {
+                status: 431,
+                origin_rejected: false,
+            }
+        );
+        let mut fixed_stream = Vec::new();
+        while !srv.is_finished() {
+            srv.consume_output(0, &assets);
+            let chunk = srv.poll_output(&assets);
+            fixed_stream.push(chunk[0]);
+            srv.consume_output(1, &assets);
+        }
+        assert!(fixed_stream.starts_with(b"HTTP/1.1 431 "));
+    }
+
     proptest! {
         #[test]
         fn arbitrary_http_input_never_panics_and_always_emits_security_headers(

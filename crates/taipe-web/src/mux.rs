@@ -1345,6 +1345,136 @@ mod tests {
         assert!(web.is_failed());
     }
 
+    #[test]
+    fn accepted_reset_remote_eof_drain_and_high_water_gating() {
+        let (mut web, mut front) = make_pair(MuxConfig::default());
+        let s = web.open_stream().unwrap();
+        assert_eq!(web.send_data(s, b"unread").unwrap(), 6);
+        let _ = pump(&mut web, &mut front);
+        assert_eq!(front.accept_stream(), Some(s));
+        assert_eq!(front.recv_len(s), 6);
+
+        let mut ev = Vec::new();
+        front
+            .push_input(
+                &raw_frame(Mux::KIND_CLOSE, s, CloseReason::Reset as u32, &[]),
+                &mut ev,
+            )
+            .unwrap();
+        assert_eq!(ev, [MuxEvent::StreamReset(s)]);
+        assert_eq!(front.recv_len(s), 0);
+        assert_eq!(front.stream_count(), 0);
+        assert_eq!(
+            drain_outbound(&mut front),
+            raw_frame(Mux::KIND_CLOSE, s, CloseReason::Reset as u32, &[])
+        );
+
+        let (mut web, mut front) = make_pair(MuxConfig::default());
+        let s = web.open_stream().unwrap();
+        let bulk = vec![0x77; 40_000];
+        let mut sent = 0;
+        while sent < bulk.len() {
+            sent += web.send_data(s, &bulk[sent..]).unwrap();
+        }
+        web.close_stream(s, CloseReason::Eof).unwrap();
+        let _ = pump(&mut web, &mut front);
+        assert_eq!(front.accept_stream(), Some(s));
+        let mut sink = vec![0u8; 40_000];
+        assert_eq!(front.read_recv(s, &mut sink).unwrap(), 40_000);
+        assert_eq!(front.outbound_len(), 0);
+
+        for bad_after_eof in [
+            raw_frame(Mux::KIND_WINDOW, s, 1, &[]),
+            raw_frame(Mux::KIND_CLOSE, s, CloseReason::Eof as u32, &[]),
+            raw_frame(Mux::KIND_CLOSE, s, CloseReason::Reset as u32, &[]),
+        ] {
+            let (mut w, mut f) = make_pair(MuxConfig::default());
+            let sid = w.open_stream().unwrap();
+            w.close_stream(sid, CloseReason::Eof).unwrap();
+            let _ = pump(&mut w, &mut f);
+            let mut ev = Vec::new();
+            assert_eq!(
+                f.push_input(&bad_after_eof, &mut ev),
+                Err(MuxError::FrameAfterClose)
+            );
+            assert!(f.is_failed());
+        }
+
+        let small_hw = MuxConfig {
+            max_streams: 2,
+            max_data_chunk: 32,
+            initial_window: 128,
+            window_update_threshold: 64,
+            outbound_high_water: 64,
+            max_outbound_bytes: 512,
+        };
+        let (mut web, _) = make_pair(small_hw);
+        let s = web.open_stream().unwrap();
+        assert_eq!(web.send_data(s, &[1u8; 32]).unwrap(), 32);
+        assert_eq!(web.send_data(s, &[2u8; 32]).unwrap(), 32);
+        assert!(web.outbound_len() >= small_hw.outbound_high_water);
+        assert!(!web.can_send_data());
+        assert!(!web.can_open_stream());
+        assert_eq!(web.send_data(s, &[3u8; 16]).unwrap(), 0);
+
+        let _ = drain_outbound(&mut web);
+        assert!(web.can_send_data());
+        assert!(web.can_open_stream());
+        assert_eq!(web.send_data(s, &[3u8; 16]).unwrap(), 16);
+    }
+
+    #[test]
+    fn caller_precondition_errors_do_not_latch_and_local_closed_validates_window() {
+        let cfg = MuxConfig::for_max_streams(1).unwrap();
+        let mut un_greeted = Mux::new(MuxEnd::Web, [0u8; 32], cfg).unwrap();
+        assert_eq!(un_greeted.open_stream(), Err(MuxError::NotGreeted));
+        assert_eq!(un_greeted.send_data(1, b"a"), Err(MuxError::NotGreeted));
+        assert_eq!(
+            un_greeted.close_stream(1, CloseReason::Eof),
+            Err(MuxError::NotGreeted)
+        );
+        assert!(!un_greeted.is_failed());
+
+        let (mut web, mut front) = make_pair(cfg);
+        assert_eq!(front.open_stream(), Err(MuxError::EndNotAllowed));
+        assert!(!front.is_failed());
+        assert_eq!(web.accept_stream(), None);
+        assert!(!web.is_failed());
+
+        let mut buf = [0u8; 8];
+        assert_eq!(web.send_data(999, b"a"), Err(MuxError::UnknownStream));
+        assert_eq!(web.read_recv(999, &mut buf), Err(MuxError::UnknownStream));
+        assert_eq!(web.consume_recv(999, 1), Err(MuxError::UnknownStream));
+        assert!(!web.is_failed());
+
+        let s = web.open_stream().unwrap();
+        assert_eq!(web.open_stream(), Err(MuxError::TooManyStreams));
+        assert!(!web.is_failed());
+        assert_eq!(web.send_data(s, &[1u8; 100]).unwrap(), 100);
+        let _ = pump(&mut web, &mut front);
+
+        web.close_stream(s, CloseReason::Reset).unwrap();
+        assert_eq!(web.send_data(s, b"more"), Err(MuxError::FrameAfterClose));
+        assert!(!web.is_failed());
+        let out_before = web.outbound_len();
+        web.close_stream(s, CloseReason::Reset).unwrap();
+        web.close_stream(999, CloseReason::Eof).unwrap();
+        assert_eq!(web.outbound_len(), out_before);
+        assert!(!web.is_failed());
+
+        let mut ev = Vec::new();
+        web.push_input(&raw_frame(Mux::KIND_WINDOW, s, 50, &[]), &mut ev)
+            .unwrap();
+        assert_eq!(ev, []);
+        assert!(!web.is_failed());
+
+        assert_eq!(
+            web.push_input(&raw_frame(Mux::KIND_WINDOW, s, 51, &[]), &mut ev),
+            Err(MuxError::WindowOverflow)
+        );
+        assert!(web.is_failed());
+    }
+
     proptest! {
         #[test]
         fn bidirectional_transfers_round_trip_across_arbitrary_splits(

@@ -831,6 +831,75 @@ mod tests {
         assert!(ws.is_tx_done());
     }
 
+    #[test]
+    fn default_64k_len64_boundary_and_consecutive_message_reset() {
+        let mut ws = WsConn::default();
+        let exact_64k = vec![0x55; 65_536];
+        let frame_64k = masked_frame(true, 0, 0x2, [1, 2, 3, 4], &exact_64k);
+        assert_eq!(frame_64k[1], 0x80 | 0x7f);
+        let mut out = Vec::new();
+        assert_eq!(ws.push_input(&frame_64k, &mut out), WsInputEvent::Open);
+        assert_eq!(out.len(), 65_536);
+
+        let second_64k = masked_frame(true, 0, 0x2, [5, 6, 7, 8], &exact_64k);
+        assert_eq!(ws.push_input(&second_64k, &mut out), WsInputEvent::Open);
+        assert_eq!(out.len(), 131_072);
+
+        let mut ws_over = WsConn::default();
+        let over_64k = vec![0x66; 65_537];
+        let frame_over = masked_frame(true, 0, 0x2, [1, 2, 3, 4], &over_64k);
+        assert_eq!(
+            ws_over.push_input(&frame_over, &mut Vec::new()),
+            WsInputEvent::Error(WsError::MessageTooBig)
+        );
+        assert_eq!(drain_tx(&mut ws_over, b"", false), [0x88, 0x02, 0x03, 0xf1]);
+    }
+
+    #[test]
+    fn small_outbound_binary_queue_close_priority_and_one_byte_tx_steps() {
+        let mut ws = WsConn::default();
+        let small = b"hello";
+        let mut wire = Vec::new();
+        let mut off = 0;
+        while let Some(chunk) = ws.poll_tx(small.len() - off, false) {
+            match chunk {
+                WsTxChunk::Control(bytes) => {
+                    wire.push(bytes[0]);
+                    ws.advance_tx(0);
+                    ws.advance_tx(1);
+                }
+                WsTxChunk::Payload(budget) => {
+                    assert!(budget >= 1);
+                    wire.push(small[off]);
+                    off += 1;
+                    ws.advance_tx(0);
+                    ws.advance_tx(1);
+                }
+            }
+        }
+        assert_eq!(wire, b"\x82\x05hello");
+
+        let exact_125 = vec![0x42; 125];
+        let mut expected_125 = vec![0x82, 125];
+        expected_125.extend_from_slice(&exact_125);
+        assert_eq!(drain_tx(&mut ws, &exact_125, false), expected_125);
+
+        let mut ws = WsConn::default();
+        ws.push_input(
+            &masked_frame(true, 0, 0x9, [1, 2, 3, 4], b"ping"),
+            &mut Vec::new(),
+        );
+        ws.queue_close(WsConn::CLOSE_NORMAL);
+        let mut closed_wire = Vec::new();
+        while let Some(WsTxChunk::Control(bytes)) = ws.poll_tx(100, false) {
+            closed_wire.push(bytes[0]);
+            ws.advance_tx(0);
+            ws.advance_tx(1);
+        }
+        assert_eq!(closed_wire, [0x88, 0x02, 0x03, 0xe8]);
+        assert!(ws.is_tx_done());
+    }
+
     proptest! {
         #[test]
         fn arbitrary_binary_payload_round_trips_across_random_splits(
