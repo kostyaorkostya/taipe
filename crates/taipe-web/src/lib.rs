@@ -4,9 +4,11 @@
 pub mod assets;
 pub mod http;
 pub mod sha1;
+pub mod ws;
 
 pub use assets::{Asset, AssetBundle, AssetError};
 pub use http::{
     ContentEncoding, HostError, HttpConfig, HttpEvent, HttpServer, Origin, OriginError, ParsedHost,
     Scheme,
 };
+pub use ws::{WsConfig, WsConn, WsError, WsInputEvent, WsTxChunk};
