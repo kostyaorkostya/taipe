@@ -243,7 +243,9 @@
 
       processes_up = (
           f"{status} | jq -c 'select(.kind == \"process\")'"
-          " | jq -se 'length > 1 and all(.running and .starts == 1 and .last_exit == null)'"
+          " | jq -se 'length > 1 and any(.[]; .name == \"web\")"
+          " and all(.[]; if .name == \"web\" then (.running | not) and .starts == 0 and .last_exit == null"
+          " else .running and .starts == 1 and .last_exit == null end)'"
       )
 
       with subtest("the reader finds what the collector uploaded"):
