@@ -56,6 +56,8 @@ pub enum GeneratorError {
     },
     #[error("non-UTF-8 path cannot be emitted to Cargo: {0:?}")]
     NonUtf8Path(PathBuf),
+    #[error("path containing CR or LF cannot be emitted to Cargo: {0:?}")]
+    NewlineInPath(PathBuf),
     #[error("failed to write generated output {path}: {source}")]
     WriteOutput { path: PathBuf, source: io::Error },
 }
@@ -83,13 +85,27 @@ impl Manifest {
     pub const VERSION: u32 = 1;
     pub const FILE_NAME: &'static str = "manifest.json";
 
-    pub fn load_dir(dir: &Path) -> Result<(Vec<PreparedAsset>, Vec<PathBuf>), GeneratorError> {
-        let canonical_dir =
-            fs::canonicalize(dir).map_err(|source| GeneratorError::ReadAssetsDir {
+    pub fn load_dir(dir: &Path) -> Result<(Vec<PreparedAsset>, Vec<String>), GeneratorError> {
+        let meta = fs::metadata(dir).map_err(|source| GeneratorError::ReadAssetsDir {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        if !meta.is_dir() {
+            return Err(GeneratorError::ReadAssetsDir {
                 path: dir.to_path_buf(),
-                source,
-            })?;
-        let manifest_path = canonical_dir.join(Self::FILE_NAME);
+                source: io::Error::new(
+                    io::ErrorKind::NotADirectory,
+                    "assets path is not a directory",
+                ),
+            });
+        }
+        let abs_dir = std::path::absolute(dir).map_err(|source| GeneratorError::ReadAssetsDir {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        let abs_dir_str = Self::validate_cargo_path(&abs_dir)?;
+        let manifest_path = abs_dir.join(Self::FILE_NAME);
+        let manifest_path_str = Self::validate_cargo_path(&manifest_path)?;
         let raw = fs::read(&manifest_path).map_err(|source| GeneratorError::ReadManifest {
             path: manifest_path.clone(),
             source,
@@ -109,14 +125,15 @@ impl Manifest {
 
         for entry in manifest.assets {
             let uncompressed_len = entry.validate(&mut seen_routes)?;
-            let file_path = canonical_dir.join(&entry.file);
+            let file_path = abs_dir.join(&entry.file);
+            let file_path_str = Self::validate_cargo_path(&file_path)?;
             let zstd_bytes =
                 fs::read(&file_path).map_err(|source| GeneratorError::ReadAssetFile {
                     path: file_path.clone(),
                     source,
                 })?;
             PreparedAsset::verify_zstd(&entry.file, &zstd_bytes, uncompressed_len)?;
-            rerun_asset_paths.insert(file_path);
+            rerun_asset_paths.insert(file_path_str);
             prepared.push(PreparedAsset {
                 path: entry.path,
                 content_type: entry.content_type,
@@ -134,16 +151,22 @@ impl Manifest {
 
         prepared.sort_by(|a, b| a.path.cmp(&b.path));
 
-        let mut rerun_files = Vec::with_capacity(1 + rerun_asset_paths.len());
-        rerun_files.push(manifest_path);
+        let mut rerun_files = Vec::with_capacity(2 + rerun_asset_paths.len());
+        rerun_files.push(abs_dir_str);
+        rerun_files.push(manifest_path_str);
         rerun_files.extend(rerun_asset_paths);
-        for path in &rerun_files {
-            if path.to_str().is_none() {
-                return Err(GeneratorError::NonUtf8Path(path.clone()));
-            }
-        }
 
         Ok((prepared, rerun_files))
+    }
+
+    fn validate_cargo_path(path: &Path) -> Result<String, GeneratorError> {
+        let utf8 = path
+            .to_str()
+            .ok_or_else(|| GeneratorError::NonUtf8Path(path.to_path_buf()))?;
+        if utf8.bytes().any(|b| matches!(b, b'\r' | b'\n')) {
+            return Err(GeneratorError::NewlineInPath(path.to_path_buf()));
+        }
+        Ok(utf8.to_owned())
     }
 }
 
@@ -202,8 +225,16 @@ impl ManifestEntry {
     }
 
     fn validate_file(file: &str) -> Result<(), GeneratorError> {
-        if file.is_empty() || file.contains('\0') || file.contains('\\') {
+        if file.is_empty()
+            || file.starts_with('/')
+            || file.bytes().any(|b| b <= 0x1f || b == 0x7f || b == b'\\')
+        {
             return Err(GeneratorError::InvalidAssetFile(file.to_owned()));
+        }
+        for segment in file.split('/') {
+            if segment.is_empty() || segment == "." || segment == ".." {
+                return Err(GeneratorError::InvalidAssetFile(file.to_owned()));
+            }
         }
         let mut saw_component = false;
         for component in Path::new(file).components() {
@@ -446,7 +477,7 @@ impl BuildInput {
 pub enum BuildPlan {
     Embedded {
         assets: Vec<PreparedAsset>,
-        rerun_files: Vec<PathBuf>,
+        rerun_files: Vec<String>,
     },
     Unbundled,
 }
@@ -481,7 +512,7 @@ impl BuildPlan {
             }
         })?;
 
-        self.cargo_directives()
+        Ok(self.cargo_directives())
     }
 
     fn render_rust(&self) -> String {
@@ -523,19 +554,16 @@ impl BuildPlan {
         }
     }
 
-    fn cargo_directives(&self) -> Result<Vec<String>, GeneratorError> {
+    fn cargo_directives(&self) -> Vec<String> {
         let mut directives = vec![format!(
             "cargo::rerun-if-env-changed={}",
             BuildInput::ENV_VAR
         )];
         if let Self::Embedded { rerun_files, .. } = self {
             for path in rerun_files {
-                let utf8 = path
-                    .to_str()
-                    .ok_or_else(|| GeneratorError::NonUtf8Path(path.clone()))?;
-                directives.push(format!("cargo::rerun-if-changed={utf8}"));
+                directives.push(format!("cargo::rerun-if-changed={path}"));
             }
         }
-        Ok(directives)
+        directives
     }
 }

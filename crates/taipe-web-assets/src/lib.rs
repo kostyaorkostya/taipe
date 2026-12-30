@@ -321,26 +321,27 @@ mod tests {
         assert!(rust_a.contains("12_345,"));
         assert!(!rust_a.contains(&dir_a.path().display().to_string()));
 
-        let canonical_a = fs::canonicalize(dir_a.path()).unwrap();
+        let abs_a = std::path::absolute(dir_a.path()).unwrap();
         assert_eq!(
             directives_a,
             vec![
                 "cargo::rerun-if-env-changed=TAIPE_WEB_ASSETS_DIR".to_owned(),
+                format!("cargo::rerun-if-changed={}", abs_a.display()),
                 format!(
                     "cargo::rerun-if-changed={}",
-                    canonical_a.join("manifest.json").display()
+                    abs_a.join("manifest.json").display()
                 ),
                 format!(
                     "cargo::rerun-if-changed={}",
-                    canonical_a.join("app.1234.js.zst").display()
+                    abs_a.join("app.1234.js.zst").display()
                 ),
                 format!(
                     "cargo::rerun-if-changed={}",
-                    canonical_a.join("index.html.zst").display()
+                    abs_a.join("index.html.zst").display()
                 ),
                 format!(
                     "cargo::rerun-if-changed={}",
-                    canonical_a.join("sub/empty.css.zst").display()
+                    abs_a.join("sub/empty.css.zst").display()
                 ),
             ]
         );
@@ -395,18 +396,19 @@ mod tests {
         .unwrap()
         .write_to(out.path())
         .unwrap();
-        let canonical = fs::canonicalize(dir.path()).unwrap();
+        let abs = std::path::absolute(dir.path()).unwrap();
         assert_eq!(
             directives,
             vec![
                 "cargo::rerun-if-env-changed=TAIPE_WEB_ASSETS_DIR".to_owned(),
+                format!("cargo::rerun-if-changed={}", abs.display()),
                 format!(
                     "cargo::rerun-if-changed={}",
-                    canonical.join("manifest.json").display()
+                    abs.join("manifest.json").display()
                 ),
                 format!(
                     "cargo::rerun-if-changed={}",
-                    canonical.join("shared.zst").display()
+                    abs.join("shared.zst").display()
                 ),
             ]
         );
@@ -416,25 +418,96 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn rejects_non_utf8_assets_dir_path() {
+    fn symlinked_assets_dir_emits_uncanonicalized_symlink_paths() {
+        use std::os::unix::fs::symlink;
+
+        let target = make_synthetic_dir(&[(
+            "/",
+            "index.html.zst",
+            "text/html; charset=utf-8",
+            "no-cache",
+            b"ok",
+        )]);
+        let holder = TempDir::new().unwrap();
+        let link = holder.path().join("result");
+        symlink(target.path(), &link).unwrap();
+
+        let out = TempDir::new().unwrap();
+        let directives = BuildInput {
+            assets_dir: Some(link.as_os_str().to_owned()),
+            debug_assertions: false,
+        }
+        .resolve()
+        .unwrap()
+        .write_to(out.path())
+        .unwrap();
+
+        let abs_link = std::path::absolute(&link).unwrap();
+        assert_eq!(
+            directives,
+            vec![
+                "cargo::rerun-if-env-changed=TAIPE_WEB_ASSETS_DIR".to_owned(),
+                format!("cargo::rerun-if-changed={}", abs_link.display()),
+                format!(
+                    "cargo::rerun-if-changed={}",
+                    abs_link.join("manifest.json").display()
+                ),
+                format!(
+                    "cargo::rerun-if-changed={}",
+                    abs_link.join("index.html.zst").display()
+                ),
+            ]
+        );
+        let canonical_target = fs::canonicalize(target.path()).unwrap();
+        for directive in &directives {
+            assert!(
+                !directive.contains(&canonical_target.display().to_string()),
+                "directive unexpectedly canonicalized symlink target: {directive}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_non_utf8_and_newline_assets_dir_paths() {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
 
         let root = TempDir::new().unwrap();
-        let bad_dir = root.path().join(OsStr::from_bytes(b"assets-\xff"));
-        fs::create_dir(&bad_dir).unwrap();
-        fs::write(bad_dir.join("index.zst"), compress(b"hi")).unwrap();
+        let bad_utf8_dir = root.path().join(OsStr::from_bytes(b"assets-\xff"));
+        fs::create_dir(&bad_utf8_dir).unwrap();
+        fs::write(bad_utf8_dir.join("index.zst"), compress(b"hi")).unwrap();
         write_manifest(
-            &bad_dir,
+            &bad_utf8_dir,
             &json!({
                 "version": 1,
                 "assets": [entry_json("/", "index.zst", "text/html", "no-cache", "\"a-z\"", "\"a\"", 2)],
             }),
         );
         assert!(matches!(
-            Manifest::load_dir(&bad_dir).unwrap_err(),
+            Manifest::load_dir(&bad_utf8_dir).unwrap_err(),
             GeneratorError::NonUtf8Path(_)
         ));
+
+        for name in ["dir\nwith-lf", "dir\rwith-cr"] {
+            let nl_dir = root.path().join(name);
+            fs::create_dir(&nl_dir).unwrap();
+            fs::write(nl_dir.join("index.zst"), compress(b"hi")).unwrap();
+            write_manifest(
+                &nl_dir,
+                &json!({
+                    "version": 1,
+                    "assets": [entry_json("/", "index.zst", "text/html", "no-cache", "\"a-z\"", "\"a\"", 2)],
+                }),
+            );
+            assert!(
+                matches!(
+                    Manifest::load_dir(&nl_dir).unwrap_err(),
+                    GeneratorError::NewlineInPath(_)
+                ),
+                "dir name {name:?} should be rejected"
+            );
+        }
     }
 
     #[test]
@@ -574,6 +647,12 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, GeneratorError::ReadAssetsDir { .. }));
 
+        let file_as_dir = TempDir::new().unwrap();
+        let regular_file = file_as_dir.path().join("not-a-dir");
+        fs::write(&regular_file, b"file").unwrap();
+        let err = Manifest::load_dir(&regular_file).unwrap_err();
+        assert!(matches!(err, GeneratorError::ReadAssetsDir { .. }));
+
         let no_manifest = TempDir::new().unwrap();
         let err = Manifest::load_dir(no_manifest.path()).unwrap_err();
         assert!(matches!(err, GeneratorError::ReadManifest { .. }));
@@ -685,10 +764,17 @@ mod tests {
             "",
             "../escape.zst",
             "sub/../escape.zst",
+            "sub/./a.zst",
+            "sub//a.zst",
+            "sub/",
             "/etc/passwd",
             "./index.zst",
             ".",
             "sub\\file.zst",
+            "a\nb.zst",
+            "a\rb.zst",
+            "a\x7fb.zst",
+            "a\0b.zst",
         ] {
             let dir = TempDir::new().unwrap();
             write_manifest(
