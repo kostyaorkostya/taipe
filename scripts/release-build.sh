@@ -64,9 +64,9 @@ target_dir=$(cargo metadata --locked --offline --format-version 1 --no-deps | jq
 web_assets=$target_dir/web-assets
 scripts/build-web-ui.sh "$web_assets"
 export TAIPE_WEB_ASSETS_DIR=$web_assets
-index_etag=$(jq -r '.assets[] | select(.path == "/") | .etag_zstd' "$web_assets/manifest.json")
-[[ -n $index_etag ]] || {
-  echo "${0##*/}: web assets manifest missing index etag" >&2
+index_etag=$(jq -er '.assets[] | select(.path == "/") | .etag_zstd | strings' "$web_assets/manifest.json")
+[[ $index_etag == \"*-zstd\" ]] || {
+  echo "${0##*/}: web assets manifest has invalid index etag: $index_etag" >&2
   exit 1
 }
 
