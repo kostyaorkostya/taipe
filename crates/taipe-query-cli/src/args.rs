@@ -1,8 +1,4 @@
 //! Query subcommand definitions and argument normalization.
-#![allow(
-    clippy::doc_markdown,
-    reason = "argh prints these doc comments as help, where backticks would show"
-)]
 
 use argh::{ArgsInfo, EarlyExit, FromArgs};
 use taipe_core::index::Kind;
@@ -53,6 +49,10 @@ pub struct Search {
     /// only this kind: prompt, response, tool_call, tool_output, thinking or
     /// other
     #[argh(option)]
+    #[expect(
+        clippy::doc_markdown,
+        reason = "argh prints these doc comments as help, where backticks would show"
+    )]
     pub kind: Vec<Kind>,
     /// only docs from then on: 7d, 2h, 2026-11-09 or 2026-11-09T14:30Z
     #[argh(option)]
@@ -171,7 +171,11 @@ impl Topics {
 }
 
 /// Appends `--flag value` to `words` for each of `values`.
-fn each<T: ToString>(words: &mut Vec<String>, flag: &str, values: impl IntoIterator<Item = T>) {
+pub(crate) fn each<T: ToString>(
+    words: &mut Vec<String>,
+    flag: &str,
+    values: impl IntoIterator<Item = T>,
+) {
     for value in values {
         words.extend([flag.to_owned(), value.to_string()]);
     }

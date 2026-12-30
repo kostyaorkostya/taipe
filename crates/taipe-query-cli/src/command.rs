@@ -5,7 +5,7 @@ use taipe_core::index::Kind;
 use taipe_core::search::Order;
 
 use crate::args::{
-    DEFAULT_CONTEXT, DEFAULT_LIMIT, Search, Session, Sessions, Show, Topics, ValueOptions,
+    DEFAULT_CONTEXT, DEFAULT_LIMIT, Search, Session, Sessions, Show, Topics, ValueOptions, each,
 };
 use crate::shell::{self, TokenizeError};
 use crate::time::When;
@@ -24,7 +24,6 @@ pub enum ParseError {
 
 /// A parsed query command without CLI-only flags (`--config`, `--json`).
 #[derive(Clone, PartialEq, Debug)]
-#[allow(clippy::large_enum_variant, reason = "constructed transiently")]
 pub enum QueryCommand {
     Topics(TopicsCommand),
     Search(SearchCommand),
@@ -172,7 +171,7 @@ impl ShowCommand {
 struct QueryArgs {
     /// configuration file (ignored)
     #[argh(option)]
-    #[allow(dead_code, reason = "accepted and ignored for query CLI parity")]
+    #[expect(dead_code, reason = "accepted and ignored for query CLI parity")]
     config: Option<String>,
     /// topic id
     #[argh(option)]
@@ -183,7 +182,6 @@ struct QueryArgs {
 
 #[derive(FromArgs, ArgsInfo, Debug)]
 #[argh(subcommand)]
-#[allow(clippy::large_enum_variant, reason = "parsed transiently")]
 enum QuerySubcommand {
     Search(Search),
     Show(Show),
@@ -299,7 +297,7 @@ impl QueryCommand {
         match self {
             Self::Topics(topics) => {
                 words.push("topics".to_owned());
-                push_each(&mut words, "--after", topics.after);
+                each(&mut words, "--after", topics.after);
             }
             Self::Search(search) => {
                 words.push("search".to_owned());
@@ -307,27 +305,27 @@ impl QueryCommand {
                 if !needs_double_dash {
                     words.extend(search.terms.iter().cloned());
                 }
-                push_each(&mut words, "--not", &search.not);
+                each(&mut words, "--not", &search.not);
                 if search.order != Order::Relevance {
                     words.extend(["--order".to_owned(), search.order.name().to_owned()]);
                 }
                 if search.collapse {
                     words.push("--collapse".to_owned());
                 }
-                push_each(
+                each(
                     &mut words,
                     "--kind",
                     search.kind.iter().copied().map(Kind::name),
                 );
-                push_each(&mut words, "--tool", &search.tool);
-                push_each(&mut words, "--session", &search.session);
-                push_each(&mut words, "--not-session", &search.not_session);
-                push_each(&mut words, "--since", &search.since);
-                push_each(&mut words, "--until", &search.until);
+                each(&mut words, "--tool", &search.tool);
+                each(&mut words, "--session", &search.session);
+                each(&mut words, "--not-session", &search.not_session);
+                each(&mut words, "--since", &search.since);
+                each(&mut words, "--until", &search.until);
                 if search.limit != DEFAULT_LIMIT {
                     words.extend(["--limit".to_owned(), search.limit.to_string()]);
                 }
-                push_each(&mut words, "--cursor", &search.cursor);
+                each(&mut words, "--cursor", &search.cursor);
                 if needs_double_dash {
                     words.push("--".to_owned());
                     words.extend(search.terms.iter().cloned());
@@ -335,12 +333,12 @@ impl QueryCommand {
             }
             Self::Sessions(sessions) => {
                 words.push("sessions".to_owned());
-                push_each(&mut words, "--since", &sessions.since);
-                push_each(&mut words, "--until", &sessions.until);
+                each(&mut words, "--since", &sessions.since);
+                each(&mut words, "--until", &sessions.until);
                 if sessions.limit != DEFAULT_LIMIT {
                     words.extend(["--limit".to_owned(), sessions.limit.to_string()]);
                 }
-                push_each(&mut words, "--cursor", &sessions.cursor);
+                each(&mut words, "--cursor", &sessions.cursor);
             }
             Self::Session(session) => {
                 words.push("session".to_owned());
@@ -348,7 +346,7 @@ impl QueryCommand {
                 if !needs_double_dash {
                     words.push(session.handle.clone());
                 }
-                push_each(
+                each(
                     &mut words,
                     "--kind",
                     session.kind.iter().copied().map(Kind::name),
@@ -356,7 +354,7 @@ impl QueryCommand {
                 if session.limit != DEFAULT_LIMIT {
                     words.extend(["--limit".to_owned(), session.limit.to_string()]);
                 }
-                push_each(&mut words, "--cursor", &session.cursor);
+                each(&mut words, "--cursor", &session.cursor);
                 if needs_double_dash {
                     words.push("--".to_owned());
                     words.push(session.handle.clone());
@@ -368,10 +366,10 @@ impl QueryCommand {
                 if !needs_double_dash {
                     words.push(show.entry.clone());
                 }
-                push_each(&mut words, "-B", show.before);
-                push_each(&mut words, "-A", show.after);
-                push_each(&mut words, "-C", show.context);
-                push_each(&mut words, "--from", show.from);
+                each(&mut words, "-B", show.before);
+                each(&mut words, "-A", show.after);
+                each(&mut words, "-C", show.context);
+                each(&mut words, "--from", show.from);
                 if needs_double_dash {
                     words.push("--".to_owned());
                     words.push(show.entry.clone());
@@ -386,16 +384,6 @@ impl QueryCommand {
     /// spans are non-negative.
     pub fn format_cli(&self) -> String {
         shell::command(&self.format_words())
-    }
-}
-
-fn push_each<T: ToString>(
-    words: &mut Vec<String>,
-    flag: &str,
-    values: impl IntoIterator<Item = T>,
-) {
-    for value in values {
-        words.extend([flag.to_owned(), value.to_string()]);
     }
 }
 

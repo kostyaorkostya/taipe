@@ -211,12 +211,7 @@ fn parse_ansi_c_escape(
         '"' => current.push(b'"'),
         '?' => current.push(b'?'),
         'x' => {
-            let (digits, value) = take_hex(chars, 2);
-            if digits.is_empty() {
-                return Err(TokenizeError::InvalidEscape(r"\x".to_owned()));
-            }
-            let byte = u8::try_from(value)
-                .map_err(|_| TokenizeError::InvalidEscape(format!(r"\x{digits}")))?;
+            let byte = parse_hex_byte(chars)?;
             current.push(byte);
         }
         'u' => parse_unicode_escape(chars, 'u', 4, current)?,
@@ -230,19 +225,42 @@ fn parse_ansi_c_escape(
     Ok(())
 }
 
+fn hex_nibble(c: char) -> Option<u8> {
+    match c {
+        '0'..='9' => Some(c as u8 - b'0'),
+        'a'..='f' => Some(c as u8 - b'a' + 10),
+        'A'..='F' => Some(c as u8 - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn parse_hex_byte(chars: &mut Peekable<Chars<'_>>) -> Result<u8, TokenizeError> {
+    let mut value = 0u8;
+    let mut count = 0;
+    while count < 2
+        && let Some(&next) = chars.peek()
+        && let Some(nibble) = hex_nibble(next)
+    {
+        chars.next();
+        value = (value << 4) | nibble;
+        count += 1;
+    }
+    if count == 0 {
+        return Err(TokenizeError::InvalidEscape(r"\x".to_owned()));
+    }
+    Ok(value)
+}
+
 fn take_hex(chars: &mut Peekable<Chars<'_>>, max: usize) -> (String, u32) {
     let mut digits = String::new();
     let mut value = 0u32;
-    while digits.len() < max {
-        let Some(&next) = chars.peek() else {
-            break;
-        };
-        let Some(digit) = next.to_digit(16) else {
-            break;
-        };
+    while digits.len() < max
+        && let Some(&next) = chars.peek()
+        && let Some(nibble) = hex_nibble(next)
+    {
         chars.next();
         digits.push(next);
-        value = (value << 4) | digit;
+        value = (value << 4) | u32::from(nibble);
     }
     (digits, value)
 }
@@ -265,17 +283,13 @@ fn parse_unicode_escape(
 
 fn parse_octal(chars: &mut Peekable<Chars<'_>>, first: char) -> Result<u8, TokenizeError> {
     let mut digits = String::from(first);
-    let mut value = first.to_digit(8).unwrap_or(0);
-    while digits.len() < 3 {
-        let Some(&next) = chars.peek() else {
-            break;
-        };
-        let Some(digit) = next.to_digit(8) else {
-            break;
-        };
+    let mut value = u16::from(first as u8 - b'0');
+    while digits.len() < 3
+        && let Some(&next @ '0'..='7') = chars.peek()
+    {
         chars.next();
         digits.push(next);
-        value = (value << 3) | digit;
+        value = (value << 3) | u16::from(next as u8 - b'0');
     }
     u8::try_from(value).map_err(|_| TokenizeError::InvalidEscape(format!(r"\{digits}")))
 }
