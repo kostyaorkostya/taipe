@@ -192,7 +192,6 @@ pub enum WebStatusClass {
 }
 
 impl WebStatusClass {
-    /// Classifies an HTTP status code into its status class.
     pub const fn from_status(status: u16) -> Option<Self> {
         match status {
             100..=199 => Some(Self::Informational),
