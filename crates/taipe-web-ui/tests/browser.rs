@@ -183,6 +183,7 @@ struct MockPeerConn {
     closed_by_client: bool,
     close_reason: Option<CloseReason>,
     received_requests: Vec<u64>,
+    outbound_chunk_sizes: Vec<usize>,
 }
 
 struct MockNetworkInner {
@@ -192,6 +193,7 @@ struct MockNetworkInner {
     mode: PeerMode,
     connections: Vec<Rc<RefCell<MockPeerConn>>>,
     auto_answer: bool,
+    inbound_chunk_size: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -206,6 +208,7 @@ impl MockNetwork {
             mode: PeerMode::Normal,
             connections: Vec::new(),
             auto_answer: true,
+            inbound_chunk_size: None,
         })))
     }
 
@@ -215,6 +218,21 @@ impl MockNetwork {
 
     fn set_auto_answer(&self, auto: bool) {
         self.0.borrow_mut().auto_answer = auto;
+    }
+
+    fn set_inbound_chunk_size(&self, chunk_size: Option<usize>) {
+        self.0.borrow_mut().inbound_chunk_size = chunk_size;
+    }
+
+    fn push_binary_events(out: &mut Vec<SocketEvent>, bytes: Vec<u8>, chunk_size: Option<usize>) {
+        match chunk_size {
+            Some(size) if size > 0 => {
+                for chunk in bytes.chunks(size) {
+                    out.push(SocketEvent::Binary(chunk.to_vec()));
+                }
+            }
+            _ => out.push(SocketEvent::Binary(bytes)),
+        }
     }
 
     fn connection_count(&self) -> usize {
@@ -472,9 +490,92 @@ struct MockSocket {
     conn: Rc<RefCell<MockPeerConn>>,
 }
 
+impl MockSocket {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test helper splits MockSocket::send handshake path"
+    )]
+    fn handle_hello_bytes(
+        c: &mut MockPeerConn,
+        bytes: &[u8],
+        mode: PeerMode,
+        limits: Limits,
+        lifetime_ns: u64,
+        server_key: ServerKey,
+        inbound_chunk_size: Option<usize>,
+        to_deliver: &mut Vec<SocketEvent>,
+    ) {
+        c.hello_reader.push(bytes);
+        match mode {
+            PeerMode::Silent => {}
+            PeerMode::CloseBeforeReply => {
+                to_deliver.push(SocketEvent::Closed {
+                    code: 1006,
+                    reason: String::new(),
+                    was_clean: false,
+                });
+            }
+            _ if c.hello_reader.is_reached() => {
+                let random: Arc<dyn Random + Send + Sync> = Arc::new(OsRandom);
+                let opened = ServerKeys::from(server_key).open::<Limits>(
+                    c.hello_reader.held(),
+                    &[0],
+                    &random,
+                );
+                if let Some(opened) = opened {
+                    c.hello_reader.told(opened.len);
+                    if c.hello_reader.is_whole() {
+                        let keys = ConnectionKeys {
+                            request: RequestKey::new(Zeroizing::new([3; RequestKey::LEN])),
+                            response: ResponseKey::new(Zeroizing::new([4; ResponseKey::LEN])),
+                        };
+                        let answered = opened
+                            .reply(
+                                &limits,
+                                &keys,
+                                lifetime_ns,
+                                StartNonce([0; StartNonce::LEN]),
+                                &*random,
+                            )
+                            .unwrap();
+                        let (mut transport, mut reply) =
+                            answered.answer.into_parts(Rc::new(OsRandom));
+                        if matches!(mode, PeerMode::TruncatedReply) {
+                            to_deliver.push(SocketEvent::Binary(reply[..100].to_vec()));
+                            to_deliver.push(SocketEvent::Closed {
+                                code: 1006,
+                                reason: String::new(),
+                                was_clean: false,
+                            });
+                        } else {
+                            let mut server = QueryServer::new(limits);
+                            if let PeerMode::EndAfterReply(reason) = mode {
+                                server.close(reason);
+                                let mut plain = Vec::new();
+                                server.drain_output(&mut plain);
+                                transport.seal(&plain, &mut reply).unwrap();
+                            }
+                            c.transport = Some(transport);
+                            c.server = Some(server);
+                            c.response_key = Some(keys.response);
+                            MockNetwork::push_binary_events(to_deliver, reply, inbound_chunk_size);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 impl ByteSocket for MockSocket {
     fn send(&mut self, bytes: &[u8]) -> Result<(), TransportError> {
-        let (mode, auto_answer, limits, lifetime_ns, server_key) = {
+        assert!(
+            bytes.len() <= QueryTransport::MAX_OUTBOUND_CHUNK,
+            "outbound chunk exceeded cap: {}",
+            bytes.len()
+        );
+        let (mode, auto_answer, limits, lifetime_ns, server_key, inbound_chunk_size) = {
             let net = self.network.0.borrow();
             (
                 net.mode,
@@ -482,76 +583,26 @@ impl ByteSocket for MockSocket {
                 net.limits,
                 net.lifetime_ns,
                 net.server_key.clone(),
+                net.inbound_chunk_size,
             )
         };
 
         let mut to_deliver = Vec::new();
         let sink = {
             let mut c = self.conn.borrow_mut();
+            c.outbound_chunk_sizes.push(bytes.len());
             let sink = Rc::clone(&c.sink);
             if c.transport.is_none() {
-                c.hello_reader.push(bytes);
-                match mode {
-                    PeerMode::Silent => {}
-                    PeerMode::CloseBeforeReply => {
-                        to_deliver.push(SocketEvent::Closed {
-                            code: 1006,
-                            reason: String::new(),
-                            was_clean: false,
-                        });
-                    }
-                    _ if c.hello_reader.is_reached() => {
-                        let random: Arc<dyn Random + Send + Sync> = Arc::new(OsRandom);
-                        let opened = ServerKeys::from(server_key).open::<Limits>(
-                            c.hello_reader.held(),
-                            &[0],
-                            &random,
-                        );
-                        if let Some(opened) = opened {
-                            c.hello_reader.told(opened.len);
-                            if c.hello_reader.is_whole() {
-                                let keys = ConnectionKeys {
-                                    request: RequestKey::new(Zeroizing::new([3; RequestKey::LEN])),
-                                    response: ResponseKey::new(Zeroizing::new(
-                                        [4; ResponseKey::LEN],
-                                    )),
-                                };
-                                let answered = opened
-                                    .reply(
-                                        &limits,
-                                        &keys,
-                                        lifetime_ns,
-                                        StartNonce([0; StartNonce::LEN]),
-                                        &*random,
-                                    )
-                                    .unwrap();
-                                let (mut transport, mut reply) =
-                                    answered.answer.into_parts(Rc::new(OsRandom));
-                                if matches!(mode, PeerMode::TruncatedReply) {
-                                    to_deliver.push(SocketEvent::Binary(reply[..100].to_vec()));
-                                    to_deliver.push(SocketEvent::Closed {
-                                        code: 1006,
-                                        reason: String::new(),
-                                        was_clean: false,
-                                    });
-                                } else {
-                                    let mut server = QueryServer::new(limits);
-                                    if let PeerMode::EndAfterReply(reason) = mode {
-                                        server.close(reason);
-                                        let mut plain = Vec::new();
-                                        server.drain_output(&mut plain);
-                                        transport.seal(&plain, &mut reply).unwrap();
-                                    }
-                                    c.transport = Some(transport);
-                                    c.server = Some(server);
-                                    c.response_key = Some(keys.response);
-                                    to_deliver.push(SocketEvent::Binary(reply));
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
+                Self::handle_hello_bytes(
+                    &mut c,
+                    bytes,
+                    mode,
+                    limits,
+                    lifetime_ns,
+                    server_key,
+                    inbound_chunk_size,
+                    &mut to_deliver,
+                );
             } else {
                 let transport = c.transport.as_mut().unwrap();
                 transport.push(bytes);
@@ -561,7 +612,7 @@ impl ByteSocket for MockSocket {
                 if auto_answer {
                     let (_, out, _) = MockNetwork::drain_server_requests(&mut c, mode, None);
                     if !out.is_empty() {
-                        to_deliver.push(SocketEvent::Binary(out));
+                        MockNetwork::push_binary_events(&mut to_deliver, out, inbound_chunk_size);
                     }
                 }
             }
@@ -607,6 +658,7 @@ impl SocketConnector for MockNetwork {
                 closed_by_client: false,
                 close_reason: None,
                 received_requests: Vec::new(),
+                outbound_chunk_sizes: Vec::new(),
             }));
             inner.connections.push(Rc::clone(&conn));
             conn
@@ -855,7 +907,6 @@ fn rejects_forged_mac_missing_mac_and_corrupt_noise_frames() {
 
 #[wasm_bindgen_test]
 async fn handles_handshake_timeout_wrong_key_and_close_before_reply() {
-    // Silent server with real BrowserClock and short timeout.
     {
         let server_priv = [0x53; KEY_LEN];
         let network = MockNetwork::new(server_priv, Limits { max_in_flight: 2 }, 60_000_000_000);
@@ -876,6 +927,7 @@ async fn handles_handshake_timeout_wrong_key_and_close_before_reply() {
         );
 
         transport.authenticate(test_credential(server_priv));
+        assert_eq!(transport.phase(), ConnectionPhase::Connecting);
         sleep_ms(100).await;
         assert!(!transport.is_authenticated());
         assert!(!transport.has_credential());
@@ -887,7 +939,6 @@ async fn handles_handshake_timeout_wrong_key_and_close_before_reply() {
         );
     }
 
-    // Wrong server key (server silently discards hello -> timeout) and pre-reply closes.
     for (mode, wrong_key) in [
         (PeerMode::Normal, true),
         (PeerMode::CloseBeforeReply, false),
@@ -932,7 +983,6 @@ async fn handles_handshake_timeout_wrong_key_and_close_before_reply() {
 
 #[wasm_bindgen_test]
 fn enforces_max_in_flight_one_and_two_with_coalescing() {
-    // max_in_flight = 1: coalesces queued Show requests and ignores stale in-flight reply.
     {
         let server_priv = [0x56; KEY_LEN];
         let network = MockNetwork::new(server_priv, Limits { max_in_flight: 1 }, 60_000_000_000);
@@ -974,7 +1024,6 @@ fn enforces_max_in_flight_one_and_two_with_coalescing() {
         assert_eq!(network.last_conn().borrow().received_requests.len(), 2);
     }
 
-    // max_in_flight = 2: distinct slots Search + Show run concurrently.
     {
         let server_priv = [0x57; KEY_LEN];
         let network = MockNetwork::new(server_priv, Limits { max_in_flight: 2 }, 60_000_000_000);
@@ -995,19 +1044,43 @@ fn enforces_max_in_flight_one_and_two_with_coalescing() {
         let search_id = transport
             .enqueue(RequestSlot::Search, search_payload("concurrent"))
             .unwrap();
-        let show_id = transport
+        let show_first = transport
             .enqueue(RequestSlot::Show, show_payload("zzzzzzzz"))
+            .unwrap();
+        let _show_superseded = transport
+            .enqueue(RequestSlot::Show, show_payload("yyyyyyyy"))
+            .unwrap();
+        let show_latest = transport
+            .enqueue(RequestSlot::Show, show_payload("xxxxxxxx"))
+            .unwrap();
+        let topics_id = transport
+            .enqueue(
+                RequestSlot::Topics,
+                QueryPayload::List(ListArgs { after: None }),
+            )
             .unwrap();
 
         assert_eq!(network.answer_all_pending_on_last(), 2);
-        let recorded = events.borrow();
-        assert!(recorded.iter().any(|ev| matches!(
+        assert_eq!(network.last_conn().borrow().received_requests.len(), 2);
+        assert!(!events.borrow().iter().any(|ev| matches!(
+            ev,
+            TransportEvent::Deliver { id, .. } if *id == show_first
+        )));
+        assert!(events.borrow().iter().any(|ev| matches!(
             ev,
             TransportEvent::Deliver { id, outcome: Ok(QueryAnswer::Search(_)), .. } if *id == search_id
         )));
+
+        assert_eq!(network.answer_all_pending_on_last(), 2);
+        assert_eq!(network.last_conn().borrow().received_requests.len(), 4);
+        let recorded = events.borrow();
         assert!(recorded.iter().any(|ev| matches!(
             ev,
-            TransportEvent::Deliver { id, outcome: Ok(QueryAnswer::Show(_)), .. } if *id == show_id
+            TransportEvent::Deliver { id, outcome: Ok(QueryAnswer::Show(_)), .. } if *id == show_latest
+        )));
+        assert!(recorded.iter().any(|ev| matches!(
+            ev,
+            TransportEvent::Deliver { id, outcome: Ok(QueryAnswer::List(_)), .. } if *id == topics_id
         )));
     }
 }
@@ -1031,24 +1104,24 @@ fn stops_starting_requests_ten_seconds_before_connection_ttl_and_drains() {
     );
 
     transport.authenticate(test_credential(server_priv));
+    clock.advance(60_000 - RequestQueue::CONNECTION_TTL_MARGIN_MS - 1);
+    assert!(matches!(transport.phase(), ConnectionPhase::Ready { .. }));
     let inflight_id = transport
         .enqueue(RequestSlot::Search, search_payload("before_margin"))
         .unwrap();
+    assert_eq!(network.connection_count(), 1);
 
-    // Advance exactly 50 s (10 s before 60 s TTL expiry).
-    clock.advance(60_000 - RequestQueue::CONNECTION_TTL_MARGIN_MS);
+    clock.advance(1);
     assert!(matches!(
         transport.phase(),
         ConnectionPhase::Draining { .. }
     ));
 
-    // A request enqueued inside the 10 s margin does NOT start on conn 1.
     let queued_id = transport
         .enqueue(RequestSlot::Show, show_payload("zzzzzzzz"))
         .unwrap();
     assert_eq!(network.connection_count(), 1);
 
-    // Draining the in-flight request sends End::Done on conn 1 and opens conn 2.
     let conn1 = network.last_conn();
     assert_eq!(network.answer_all_pending_on_last(), 1);
     assert!(conn1.borrow().closed_by_client);
@@ -1065,7 +1138,6 @@ fn stops_starting_requests_ten_seconds_before_connection_ttl_and_drains() {
         TransportEvent::Deliver { id, outcome: Ok(QueryAnswer::Show(_)), .. } if *id == queued_id
     )));
 
-    // Reaching the 10 s margin while idle closes conn 2 cleanly and stays authenticated.
     let conn2 = network.last_conn();
     clock.advance(60_000 - RequestQueue::CONNECTION_TTL_MARGIN_MS);
     assert_eq!(transport.phase(), ConnectionPhase::IdleClosed);
@@ -1116,7 +1188,6 @@ fn transparently_reconnects_and_retries_once_on_end_and_ws_close() {
             Trigger::ErrorThenClose => network.drop_last_abruptly(true),
         }
 
-        // Transparently reconnected without kicking operator to login.
         assert!(transport.is_authenticated());
         assert_eq!(network.connection_count(), 2);
         assert_eq!(network.answer_all_pending_on_last(), 1);
@@ -1125,7 +1196,6 @@ fn transparently_reconnects_and_retries_once_on_end_and_ws_close() {
             TransportEvent::Deliver { id: got, outcome: Ok(QueryAnswer::Search(_)), .. } if *got == id
         )));
 
-        // If a request loses TWO consecutive connections, the second failure is delivered.
         let id2 = transport
             .enqueue(RequestSlot::Search, search_payload("fail_second"))
             .unwrap();
@@ -1147,7 +1217,6 @@ fn transparently_reconnects_and_retries_once_on_end_and_ws_close() {
         )));
     }
 
-    // Idle close with no in-flight work stays authenticated and reconnects on next request.
     let server_priv = [0x5a; KEY_LEN];
     let network = MockNetwork::new(server_priv, Limits { max_in_flight: 2 }, 60_000_000_000);
     let events: Rc<RefCell<Vec<TransportEvent>>> = Rc::new(RefCell::new(Vec::new()));
@@ -1197,7 +1266,6 @@ fn handles_busy_countdown_cancel_and_unavailable_single_retry() {
 
     transport.authenticate(test_credential(server_priv));
 
-    // BUSY with retry_after_ms < 500 ms is clamped to 500 ms, ticks countdown, and retries.
     let busy_id = transport
         .enqueue(RequestSlot::Search, search_payload("busy_ok"))
         .unwrap();
@@ -1210,6 +1278,13 @@ fn handles_busy_countdown_cancel_and_unavailable_single_retry() {
 
     clock.advance(250);
     assert_eq!(transport.active_retry().unwrap().remaining_ms, 250);
+    assert!(events.borrow().iter().any(|ev| matches!(
+        ev,
+        TransportEvent::StatusChanged {
+            active_retry: Some(r),
+            ..
+        } if r.reason == RetryReason::Busy && r.remaining_ms == 250
+    )));
 
     clock.advance(250);
     assert!(transport.active_retry().is_none());
@@ -1219,7 +1294,6 @@ fn handles_busy_countdown_cancel_and_unavailable_single_retry() {
         TransportEvent::Deliver { id, outcome: Ok(QueryAnswer::Search(_)), .. } if *id == busy_id
     )));
 
-    // Cancelable BUSY retry delivers QueueError::Cancelled.
     let cancel_id = transport
         .enqueue(RequestSlot::Search, search_payload("busy_cancel"))
         .unwrap();
@@ -1238,7 +1312,6 @@ fn handles_busy_countdown_cancel_and_unavailable_single_retry() {
         } if *id == cancel_id
     )));
 
-    // UNAVAILABLE retries once within 1 s, and delivers Failure::Unavailable on second refusal.
     let unavail_id = transport
         .enqueue(RequestSlot::Show, show_payload("zzzzzzzz"))
         .unwrap();
@@ -1261,7 +1334,6 @@ fn handles_busy_countdown_cancel_and_unavailable_single_retry() {
         } if *id == unavail_id
     )));
 
-    // End::Busy right after reply triggers backoff and reconnects cleanly.
     network.set_mode(PeerMode::EndAfterReply(Reason::Busy {
         retry_after_ms: 600,
     }));
@@ -1283,7 +1355,7 @@ fn handles_busy_countdown_cancel_and_unavailable_single_retry() {
 }
 
 #[wasm_bindgen_test]
-fn post_auth_reconnect_failure_keeps_session_and_recovers() {
+fn post_auth_reconnect_failure_keeps_credential_and_recovers() {
     let server_priv = [0x5c; KEY_LEN];
     let network = MockNetwork::new(server_priv, Limits { max_in_flight: 2 }, 60_000_000_000);
     let events: Rc<RefCell<Vec<TransportEvent>>> = Rc::new(RefCell::new(Vec::new()));
@@ -1329,5 +1401,50 @@ fn post_auth_reconnect_failure_keeps_session_and_recovers() {
             outcome: Ok(QueryAnswer::Search(_)),
             ..
         } if *id == ok_id
+    )));
+}
+
+#[wasm_bindgen_test]
+fn chunks_large_outbound_requests_and_reassembles_split_inbound_messages() {
+    let server_priv = [0x5d; KEY_LEN];
+    let network = MockNetwork::new(server_priv, Limits { max_in_flight: 2 }, 60_000_000_000);
+    network.set_inbound_chunk_size(Some(400));
+    let events: Rc<RefCell<Vec<TransportEvent>>> = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&events);
+
+    let transport = QueryTransport::new(
+        "wss://taipe.test/ws".to_owned(),
+        TransportConfig::default(),
+        Box::new(network.clone()),
+        Box::new(ManualClock::new(1_000)),
+        Arc::new(OsRandom),
+        Box::new(move |ev| sink.borrow_mut().push(ev)),
+    );
+
+    transport.authenticate(test_credential(server_priv));
+    assert!(transport.is_authenticated());
+    let before_chunks = network.last_conn().borrow().outbound_chunk_sizes.len();
+
+    let large_query = QueryPayload::Search {
+        topic: None,
+        args: SearchArgs {
+            query: Query {
+                terms: vec!["b".repeat(256); 80],
+                ..Query::default()
+            },
+        },
+    };
+    let large_id = transport.enqueue(RequestSlot::Search, large_query).unwrap();
+
+    let chunk_sizes = network.last_conn().borrow().outbound_chunk_sizes[before_chunks..].to_vec();
+    assert!(chunk_sizes.len() >= 2, "chunk_sizes={chunk_sizes:?}");
+    assert!(
+        chunk_sizes
+            .iter()
+            .all(|&sz| sz > 0 && sz <= QueryTransport::MAX_OUTBOUND_CHUNK)
+    );
+    assert!(events.borrow().iter().any(|ev| matches!(
+        ev,
+        TransportEvent::Deliver { id, outcome: Ok(QueryAnswer::Search(_)), .. } if *id == large_id
     )));
 }
