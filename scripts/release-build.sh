@@ -44,7 +44,7 @@ find_llvm_tool() {
 
 llvm_readelf=$(find_llvm_tool llvm-readelf)
 llvm_objcopy=$(find_llvm_tool llvm-objcopy)
-for tool in cargo-zigbuild zig jq dpkg-deb; do
+for tool in cargo-zigbuild zig jq dpkg-deb wasm-bindgen zstd; do
   command -v "$tool" >/dev/null || {
     echo "${0##*/}: $tool not on PATH" >&2
     exit 1
@@ -60,6 +60,15 @@ rustc_commit=$(rustc -vV | sed -n 's/^commit-hash: //p')
 
 cargo fetch --locked
 target_dir=$(cargo metadata --locked --offline --format-version 1 --no-deps | jq -r .target_directory)
+
+web_assets=$target_dir/web-assets
+scripts/build-web-ui.sh "$web_assets"
+export TAIPE_WEB_ASSETS_DIR=$web_assets
+index_etag=$(jq -r '.assets[] | select(.path == "/") | .etag_zstd' "$web_assets/manifest.json")
+[[ -n $index_etag ]] || {
+  echo "${0##*/}: web assets manifest missing index etag" >&2
+  exit 1
+}
 
 # rustc applies the last matching --remap-path-prefix, so the general
 # prefixes come before the ones nested inside them. With rust-src
@@ -139,6 +148,10 @@ for target in "${targets[@]}"; do
       echo "${0##*/}: $out.symbols has no symbol table" >&2
       exit 1
     fi
+    if [[ $bin == taipe-server ]] && ! grep -aFq "$index_etag" "$out"; then
+      echo "${0##*/}: $out does not embed web UI assets" >&2
+      exit 1
+    fi
   done
   bindir=$target_dir/deb/$target
   rm -rf "$bindir"
@@ -149,5 +162,6 @@ for target in "${targets[@]}"; do
   scripts/package-deb.sh "$bindir" "${debian_arches[$target]}" "$dist"
 done
 
+cp "$web_assets/taipe-web-assets.sha256" "$dist/taipe-web-assets.sha256"
 (cd "$dist" && sha256sum -- * >SHA256SUMS)
 cat "$dist/SHA256SUMS"
