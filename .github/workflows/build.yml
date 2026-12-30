@@ -28,6 +28,18 @@ jobs:
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-zigbuild@0.24.1
+      - run: rustup target add wasm32-unknown-unknown
+      - id: lock
+        run: echo "wasm-bindgen=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')" >>"$GITHUB_OUTPUT"
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: wasm-bindgen@${{ steps.lock.outputs.wasm-bindgen }}
+      - name: Ensure zstd is installed
+        run: |
+          command -v zstd >/dev/null || {
+            sudo apt-get update
+            sudo apt-get install --yes --no-install-recommends zstd
+          }
       - name: Stamp the version
         if: inputs.version != ''
         env:
