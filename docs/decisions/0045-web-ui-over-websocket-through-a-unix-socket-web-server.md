@@ -114,7 +114,7 @@ rules, and [threat-model.md](../threat-model.md) the security boundaries.
   credentials, queries, hits and docs off HTTP headers, URLs, cookies and
   proxy access logs.
 - `taipe-web.socket` listens in its own directory (`/run/taipe-web/web.sock`,
-  directory `0750`, socket `0660`, e.g. `SocketGroup=caddy`), keeping
+  directory `0755`, socket `0660`, e.g. `SocketGroup=caddy`), keeping
   `/run/taipe` at `0700 root:root` for `admin`, `backup` and `metrics`.
 - Release binaries embed one deterministic `zstd -19` copy per asset (with
   bounded `OnceLock` identity fallback) and fail fast on `listen.web` if

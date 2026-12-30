@@ -108,9 +108,11 @@ the units of `packaging/systemd` ([Running the server](#running-the-server),
 the server's unit, its four always-required sockets, `taipe-query.socket`
 unless `services.taipe-server.sockets.query` is `false`,
 `taipe-web.socket` only when `services.taipe-server.web.enable` is true,
-and the collector's unit. Toggling `services.taipe-server.web.enable` or
-`services.taipe-server.sockets.query` stops any removed socket and
-restarts `taipe-server.service` on switch.
+and the collector's unit. The server module adds each enabled optional
+socket to `taipe-server.service`'s `Sockets=` drop-in and tracks socket
+enablement, `sockets.query` and `web.socketGroup` in `restartTriggers`,
+so a live switch stops any removed socket and restarts
+`taipe-server.service` and its active sockets cleanly.
 
 | Option | Type | Meaning | Default |
 |---|---|---|---|
@@ -1548,20 +1550,24 @@ socket inode (`root:root` by default, or `root:<group>` once
 disabled, and `taipe-server.service` lists both optional query sockets
 (`taipe-query.socket` and `taipe-web.socket`) in `After=` only, without
 `Requires=`, `Wants=` or `Sockets=`, relying on each socket unit's
-`Service=taipe-server.service` to pass its descriptor whenever active. On package upgrades, `taipe-web.socket` is started only if
-already enabled, and on package removal it is stopped.
+`Service=taipe-server.service` to pass its descriptor whenever active.
+On package upgrades, `taipe-web.socket` is started only if already
+enabled, and on package removal it is stopped.
 
 To expose the web socket to a same-host Caddy running in group `caddy`
 (Debian 13 / trixie's packaged `caddy`), grant the group access via a
-drop-in, enable and start the socket, and restart `taipe-server.service`
-so the starter inherits the `web` descriptor:
+drop-in, stop `taipe-server.service` before starting the socket (systemd
+refuses to start an `Accept=no` socket unit while its service is active),
+enable and start `taipe-web.socket`, and start `taipe-server.service`
+again so the starter inherits the `web` descriptor:
 
 ```sh
 printf '[Socket]\nSocketGroup=caddy\n' |
 	systemctl edit --stdin --drop-in=group.conf taipe-web.socket
 systemctl daemon-reload
+systemctl stop taipe-server.service
 systemctl enable --now taipe-web.socket
-systemctl restart taipe-server.service
+systemctl start taipe-server.service
 ```
 
 Without systemd, set `listen.web` to an absolute path outside `data` in
@@ -1643,15 +1649,16 @@ a web socket, or both are configured or handed over
 - Without systemd: set `listen.web` and omit `listen.query` in
   `server.toml`.
 - Under `packaging/systemd/`: because `taipe-server.service` lists both
-  `taipe-query.socket` and `taipe-web.socket` in `After=` only, enable
-  and start `taipe-web.socket` (with any `SocketGroup=` drop-in),
-  disable and stop `taipe-query.socket`, and restart
-  `taipe-server.service`:
+  `taipe-query.socket` and `taipe-web.socket` in `After=` only, stop
+  `taipe-server.service` before changing the active sockets, enable and
+  start `taipe-web.socket` (with any `SocketGroup=` drop-in), disable
+  and stop `taipe-query.socket`, and start `taipe-server.service`:
 
   ```sh
+  systemctl stop taipe-server.service
   systemctl enable --now taipe-web.socket
   systemctl disable --now taipe-query.socket
-  systemctl restart taipe-server.service
+  systemctl start taipe-server.service
   ```
 
 - Under the NixOS module: set `services.taipe-server.web.enable = true`
