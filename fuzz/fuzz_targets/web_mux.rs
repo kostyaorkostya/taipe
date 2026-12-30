@@ -1,7 +1,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use taipe_web::{CloseReason, Mux, MuxConfig, MuxEnd, MuxEvent};
+use taipe_web::{CloseReason, Mux, MuxConfig, MuxEnd};
 
 const INCARNATION: [u8; 32] = [0x42; 32];
 
