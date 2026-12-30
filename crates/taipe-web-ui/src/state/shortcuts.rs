@@ -1,6 +1,5 @@
 //! Keyboard shortcut mapping for the Web UI.
 
-/// Normalized keyboard event fields passed from the DOM `keydown` listener.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -14,7 +13,6 @@ pub struct KeyInput<'a> {
     pub input_focused: bool,
 }
 
-/// Semantic UI action triggered by a keyboard shortcut.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ShortcutAction {
     FocusSearch,

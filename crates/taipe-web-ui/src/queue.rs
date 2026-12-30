@@ -28,7 +28,6 @@ pub enum RequestSlot {
     Auxiliary(u64),
 }
 
-/// Wire-ready query request carried through the queue.
 #[derive(Clone, PartialEq, Debug)]
 pub enum QueryPayload {
     List(ListArgs),
@@ -42,7 +41,6 @@ pub enum QueryPayload {
     },
 }
 
-/// Verified answer delivered by `QueryClient`.
 #[derive(Clone, PartialEq, Debug)]
 pub enum QueryAnswer {
     List(TopicPage),
@@ -50,7 +48,6 @@ pub enum QueryAnswer {
     Show(Shown),
 }
 
-/// Why a connection ended or failed while serving requests.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum ConnectionLoss {
     End(Reason),
@@ -59,7 +56,6 @@ pub enum ConnectionLoss {
     Protocol(String),
 }
 
-/// Transport- or queue-level error when a request cannot be completed.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum QueueError {
     BusyExhausted,
@@ -67,21 +63,18 @@ pub enum QueueError {
     Cancelled,
 }
 
-/// Failure outcome delivered to the UI layer.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum DeliverError {
     Failure(Failure),
     Queue(QueueError),
 }
 
-/// Why a request is currently waiting for a retry timer.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RetryReason {
     Busy,
     Unavailable,
 }
 
-/// Snapshot of an active retry timer for UI countdown banners.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct RetryStatus {
     pub id: QueueRequestId,
@@ -92,7 +85,6 @@ pub struct RetryStatus {
     pub total_waited_ms: u64,
 }
 
-/// Connection lifecycle phase tracked by [`RequestQueue`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ConnectionPhase {
     IdleClosed,
@@ -106,7 +98,6 @@ pub enum ConnectionPhase {
     },
 }
 
-/// Imperative side effect emitted by [`RequestQueue`] for the WASM driver.
 #[derive(Clone, PartialEq, Debug)]
 pub enum QueueAction {
     Connect,
@@ -160,8 +151,6 @@ impl Default for RequestQueue {
 }
 
 impl RequestQueue {
-    /// Default concurrent in-flight cap when none has been announced yet.
-    pub const DEFAULT_MAX_IN_FLIGHT: usize = 2;
     /// Margin before `connection_ttl` expiry during which no new request starts
     /// (`docs/spec/wire.md` "Lifetime").
     pub const CONNECTION_TTL_MARGIN_MS: u64 = 10_000;
@@ -266,8 +255,6 @@ impl RequestQueue {
         (id, actions)
     }
 
-    /// Records that a new Noise-over-WebSocket connection completed its
-    /// handshake with `limits` and `lifetime_ms` at `now_ms`.
     pub fn on_connected(
         &mut self,
         limits: Limits,
@@ -275,7 +262,7 @@ impl RequestQueue {
         now_ms: u64,
     ) -> Vec<QueueAction> {
         let max_in_flight = usize::try_from(limits.max_in_flight)
-            .unwrap_or(Self::DEFAULT_MAX_IN_FLIGHT)
+            .unwrap_or(usize::MAX)
             .max(1);
         let expires_at_ms = now_ms.saturating_add(lifetime_ms);
         self.phase = ConnectionPhase::Ready {
@@ -404,8 +391,10 @@ impl RequestQueue {
         actions
     }
 
-    /// Processes an unexpected WebSocket close, handshake failure, or protocol
-    /// error.
+    /// Fails or retries affected requests when a connection closes or fails.
+    ///
+    /// Post-handshake unexpected closes auto-retry in-flight requests once;
+    /// handshake and protocol errors fail affected requests without retrying.
     pub fn on_transport_closed(&mut self, loss: &ConnectionLoss, now_ms: u64) -> Vec<QueueAction> {
         let mut actions = Vec::new();
         let was_connecting = self.phase == ConnectionPhase::Connecting;

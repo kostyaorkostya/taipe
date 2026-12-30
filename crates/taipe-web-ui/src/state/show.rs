@@ -7,12 +7,11 @@ use taipe_core::search::{MAX_CONTEXT, Shown, ShownDoc, ShownEntry, TextPosition}
 use taipe_query_cli::args::DEFAULT_CONTEXT;
 use taipe_wire::query::ShowArgs;
 
-use crate::format::{ExcerptBounds, PrettyJson, pretty_json_or_raw};
+use crate::format::{ExcerptBounds, PrettyJson};
 use crate::route::{RouteTopic, ShowRoute};
 use crate::state::prefs::UiPrefs;
 use crate::state::search::{AmbiguousState, ViewError};
 
-/// State for one doc inside a [`ShowEntryState`].
 #[derive(Clone, PartialEq, Eq, Debug)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -60,7 +59,7 @@ impl ShowDocState {
                 Kind::Prompt | Kind::Response | Kind::ToolCall | Kind::Other => false,
             }
         };
-        let pretty_json = doc.kind == Kind::ToolCall && pretty_json_or_raw(&doc.text).is_valid_json;
+        let pretty_json = doc.kind == Kind::ToolCall && PrettyJson::parse(&doc.text).is_valid_json;
         Self {
             doc_index,
             kind: doc.kind,
@@ -78,16 +77,15 @@ impl ShowDocState {
         }
     }
 
-    /// Returns whether this doc's text can be pretty-printed as valid JSON.
     pub fn can_pretty_print(&self) -> bool {
-        pretty_json_or_raw(&self.text).is_valid_json
+        PrettyJson::parse(&self.text).is_valid_json
     }
 
     /// Returns the display text respecting `pretty_json` (falling back to raw
     /// if the loaded slice is not valid JSON).
     pub fn rendered_text(&self) -> PrettyJson<'_> {
         if self.pretty_json {
-            pretty_json_or_raw(&self.text)
+            PrettyJson::parse(&self.text)
         } else {
             PrettyJson {
                 text: std::borrow::Cow::Borrowed(&self.text),
@@ -128,12 +126,11 @@ impl ShowDocState {
         self.len = self.len.max(incoming.len);
         self.cut_at_ingest |= incoming.truncated;
         if self.kind == Kind::ToolCall && self.pretty_json_override.is_none() {
-            self.pretty_json = pretty_json_or_raw(&self.text).is_valid_json;
+            self.pretty_json = PrettyJson::parse(&self.text).is_valid_json;
         }
     }
 }
 
-/// One entry card inside [`ShowState`].
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ShowEntryState {
     pub reference: String,
@@ -202,7 +199,6 @@ pub struct ShowState {
 }
 
 impl ShowState {
-    /// Context entries requested by `[↑ Load 10 earlier]` and `[↓ Load 10 later]`.
     pub const CONTEXT_LOAD_STEP: u32 = MAX_CONTEXT;
 
     pub fn new(route: &ShowRoute) -> Self {
@@ -730,7 +726,7 @@ mod tests {
     }
 
     #[test]
-    fn initial_from_preserves_doc_index_and_respects_user_raw_override_and_errors() {
+    fn initial_from_preserves_doc_index_and_respects_operator_raw_override_and_errors() {
         let mut prefs = UiPrefs {
             default_collapse_tools_think: false,
             ..UiPrefs::default()

@@ -7,7 +7,6 @@ use std::ops::Range;
 use serde::{Deserialize, Serialize};
 pub use taipe_query_cli::text::{escape, is_hidden};
 
-/// How timestamps are rendered in the UI.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TimezoneMode {
@@ -31,6 +30,16 @@ impl TimezoneMode {
             Self::Utc => "UTC",
         }
     }
+
+    /// Formats `ts_ms` using [`format_utc_timestamp`] in [`Self::Utc`] or
+    /// the injected `local` formatter (e.g. browser `Intl.DateTimeFormat`) in
+    /// [`Self::Local`].
+    pub fn format(self, ts_ms: i64, local: impl FnOnce(i64) -> String) -> String {
+        match self {
+            Self::Utc => format_utc_timestamp(ts_ms),
+            Self::Local => local(ts_ms),
+        }
+    }
 }
 
 /// Formats `ts_ms` (Unix epoch milliseconds) as `YYYY-MM-DD HH:MM:SSZ`, falling
@@ -51,122 +60,107 @@ pub fn format_utc_rfc3339(ts_ms: i64) -> String {
     )
 }
 
-/// Formats `ts_ms` using [`format_utc_timestamp`] in [`TimezoneMode::Utc`] or
-/// the injected `local` formatter (e.g. browser `Intl.DateTimeFormat`) in
-/// [`TimezoneMode::Local`].
-pub fn format_timestamp_with_local(
-    ts_ms: i64,
-    mode: TimezoneMode,
-    local: impl FnOnce(i64) -> String,
-) -> String {
-    match mode {
-        TimezoneMode::Utc => format_utc_timestamp(ts_ms),
-        TimezoneMode::Local => local(ts_ms),
-    }
-}
-
-/// Result of attempting to pretty-print a doc's text as JSON.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct PrettyJson<'a> {
     pub text: Cow<'a, str>,
     pub is_valid_json: bool,
 }
 
-/// Pretty-prints `text` when it is valid JSON, otherwise returns `text`
-/// unchanged with `is_valid_json == false`.
-pub fn pretty_json_or_raw(text: &str) -> PrettyJson<'_> {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
-        return PrettyJson {
-            text: Cow::Borrowed(text),
-            is_valid_json: false,
+impl<'a> PrettyJson<'a> {
+    /// Pretty-prints `text` when it is valid JSON, otherwise returns `text`
+    /// unchanged with `is_valid_json == false`.
+    pub fn parse(text: &'a str) -> Self {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+            return Self {
+                text: Cow::Borrowed(text),
+                is_valid_json: false,
+            };
         };
-    };
-    match serde_json::to_string_pretty(&value) {
-        Ok(pretty) => PrettyJson {
-            text: Cow::Owned(pretty),
-            is_valid_json: true,
-        },
-        Err(_) => PrettyJson {
-            text: Cow::Borrowed(text),
-            is_valid_json: false,
-        },
+        match serde_json::to_string_pretty(&value) {
+            Ok(pretty) => Self {
+                text: Cow::Owned(pretty),
+                is_valid_json: true,
+            },
+            Err(_) => Self {
+                text: Cow::Borrowed(text),
+                is_valid_json: false,
+            },
+        }
     }
 }
 
-/// One slice of a snippet with whether it matched a search term.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SnippetSegment<'a> {
     pub text: &'a str,
     pub matched: bool,
 }
 
-/// Splits `text` into alternating unmatched and matched segments from byte
-/// ranges in `matches`.
-///
-/// Out-of-bounds, unsorted, overlapping, inverted, and mid-codepoint byte
-/// ranges are normalized defensively so this never panics and concatenating the
-/// returned segments always equals `text`.
-pub fn split_snippet_matches<'a>(
-    text: &'a str,
-    matches: &[Range<usize>],
-) -> Vec<SnippetSegment<'a>> {
-    if text.is_empty() {
-        return Vec::new();
-    }
-    let len = text.len();
-    let mut normalized: Vec<Range<usize>> = matches
-        .iter()
-        .filter_map(|range| {
-            if range.start >= range.end || range.start >= len {
-                return None;
-            }
-            let start = text.floor_char_boundary(range.start);
-            let end = text.ceil_char_boundary(range.end.min(len));
-            (start < end).then_some(start..end)
-        })
-        .collect();
-
-    if normalized.is_empty() {
-        return vec![SnippetSegment {
-            text,
-            matched: false,
-        }];
-    }
-
-    normalized.sort_by_key(|range| (range.start, range.end));
-    let mut merged: Vec<Range<usize>> = Vec::with_capacity(normalized.len());
-    for range in normalized {
-        if let Some(last) = merged.last_mut()
-            && range.start <= last.end
-        {
-            last.end = last.end.max(range.end);
-        } else {
-            merged.push(range);
+impl<'a> SnippetSegment<'a> {
+    /// Splits `text` into alternating unmatched and matched segments from byte
+    /// ranges in `matches`.
+    ///
+    /// Out-of-bounds, unsorted, overlapping, inverted, and mid-codepoint byte
+    /// ranges are normalized defensively so this never panics and concatenating
+    /// the returned segments always equals `text`.
+    pub fn split(text: &'a str, matches: &[Range<usize>]) -> Vec<Self> {
+        if text.is_empty() {
+            return Vec::new();
         }
-    }
+        let len = text.len();
+        let mut normalized: Vec<Range<usize>> = matches
+            .iter()
+            .filter_map(|range| {
+                if range.start >= range.end || range.start >= len {
+                    return None;
+                }
+                let start = text.floor_char_boundary(range.start);
+                let end = text.ceil_char_boundary(range.end.min(len));
+                (start < end).then_some(start..end)
+            })
+            .collect();
 
-    let mut segments = Vec::with_capacity(merged.len() * 2 + 1);
-    let mut cursor = 0;
-    for range in merged {
-        if cursor < range.start {
-            segments.push(SnippetSegment {
-                text: &text[cursor..range.start],
+        if normalized.is_empty() {
+            return vec![Self {
+                text,
+                matched: false,
+            }];
+        }
+
+        normalized.sort_by_key(|range| (range.start, range.end));
+        let mut merged: Vec<Range<usize>> = Vec::with_capacity(normalized.len());
+        for range in normalized {
+            if let Some(last) = merged.last_mut()
+                && range.start <= last.end
+            {
+                last.end = last.end.max(range.end);
+            } else {
+                merged.push(range);
+            }
+        }
+
+        let mut segments = Vec::with_capacity(merged.len() * 2 + 1);
+        let mut cursor = 0;
+        for range in merged {
+            if cursor < range.start {
+                segments.push(Self {
+                    text: &text[cursor..range.start],
+                    matched: false,
+                });
+            }
+            segments.push(Self {
+                text: &text[range.start..range.end],
+                matched: true,
+            });
+            cursor = range.end;
+        }
+        if cursor < len {
+            segments.push(Self {
+                text: &text[cursor..],
                 matched: false,
             });
         }
-        segments.push(SnippetSegment {
-            text: &text[range.start..range.end],
-            matched: true,
-        });
-        cursor = range.end;
+        segments
     }
-    if cursor < len {
-        segments.push(SnippetSegment {
-            text: &text[cursor..],
-            matched: false,
-        });
-    }
-    segments
 }
 
 /// Whether a shown slice omits bytes before or after it in the whole doc.
@@ -206,15 +200,13 @@ mod tests {
         assert_eq!(format_utc_rfc3339(ts_ms), "2026-11-09T14:30:45.123Z");
 
         assert_eq!(
-            format_timestamp_with_local(ts_ms, TimezoneMode::Utc, |_| {
+            TimezoneMode::Utc.format(ts_ms, |_| {
                 panic!("local formatter must not run in UTC mode")
             }),
             "2026-11-09 14:30:45Z"
         );
         assert_eq!(
-            format_timestamp_with_local(ts_ms, TimezoneMode::Local, |ms| {
-                format!("2026-11-09 06:30:45 PST ({ms})")
-            }),
+            TimezoneMode::Local.format(ts_ms, |ms| { format!("2026-11-09 06:30:45 PST ({ms})") }),
             format!("2026-11-09 06:30:45 PST ({ts_ms})")
         );
 
@@ -228,7 +220,7 @@ mod tests {
 
     #[test]
     fn pretty_prints_valid_json_and_falls_back_on_invalid() {
-        let ok = pretty_json_or_raw(r#"{"cmd":"ls -la","args":[1,2]}"#);
+        let ok = PrettyJson::parse(r#"{"cmd":"ls -la","args":[1,2]}"#);
         assert!(ok.is_valid_json);
         assert_eq!(
             ok.text,
@@ -236,11 +228,11 @@ mod tests {
         );
 
         let raw = "not json { broken";
-        let bad = pretty_json_or_raw(raw);
+        let bad = PrettyJson::parse(raw);
         assert!(!bad.is_valid_json);
         assert_eq!(bad.text, raw);
 
-        let bidi = pretty_json_or_raw("{\"k\":\"\u{202e}evil\"}");
+        let bidi = PrettyJson::parse("{\"k\":\"\u{202e}evil\"}");
         assert!(bidi.is_valid_json);
         let escaped = escape(&bidi.text, true);
         assert!(escaped.contains(r"\u{202e}"), "{escaped}");
@@ -249,11 +241,11 @@ mod tests {
     #[test]
     fn splits_snippet_matches_safely_on_utf8_and_malformed_ranges() {
         assert_eq!(
-            split_snippet_matches("", &[Range { start: 0, end: 1 }]),
+            SnippetSegment::split("", &[Range { start: 0, end: 1 }]),
             vec![]
         );
         assert_eq!(
-            split_snippet_matches("hello", &[]),
+            SnippetSegment::split("hello", &[]),
             vec![SnippetSegment {
                 text: "hello",
                 matched: false,
@@ -262,7 +254,7 @@ mod tests {
 
         let text = "a🦀bé";
         assert_eq!(
-            split_snippet_matches(text, &[1..5, 6..8]),
+            SnippetSegment::split(text, &[1..5, 6..8]),
             vec![
                 SnippetSegment {
                     text: "a",
@@ -283,7 +275,7 @@ mod tests {
             ]
         );
 
-        let messy = split_snippet_matches(
+        let messy = SnippetSegment::split(
             text,
             &[7..99, 2..4, 3..6, Range { start: 5, end: 2 }, 100..200],
         );
@@ -322,7 +314,7 @@ mod tests {
             ranges in prop::collection::vec((0usize..64, 0usize..64), 0..12),
         ) {
             let matches: Vec<Range<usize>> = ranges.into_iter().map(|(a, b)| a..b).collect();
-            let segments = split_snippet_matches(&text, &matches);
+            let segments = SnippetSegment::split(&text, &matches);
             let joined: String = segments.iter().map(|seg| seg.text).collect();
             prop_assert_eq!(&joined, &text);
             for segment in &segments {

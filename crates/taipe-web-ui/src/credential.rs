@@ -55,7 +55,6 @@ impl fmt::Debug for WebCredential {
 }
 
 impl WebCredential {
-    /// Expected hex-digit length of each 32-byte key.
     pub const KEY_HEX_LEN: usize = KEY_LEN * 2;
 
     pub fn new(private_key: Zeroizing<[u8; KEY_LEN]>, server_key: [u8; KEY_LEN]) -> Self {
@@ -75,13 +74,13 @@ impl WebCredential {
         let mut deserializer = serde_json::Deserializer::from_str(trimmed);
         let parsed = IssuedJson::deserialize(&mut deserializer).map_err(|err| {
             let msg = err.to_string();
-            if msg.starts_with(TAG_INVALID_PRIVATE_KEY) {
+            if msg.starts_with(IssuedJson::TAG_INVALID_PRIVATE_KEY) {
                 CredentialError::InvalidPrivateKey
-            } else if msg.starts_with(TAG_INVALID_SERVER_KEY) {
+            } else if msg.starts_with(IssuedJson::TAG_INVALID_SERVER_KEY) {
                 CredentialError::InvalidServerKey
-            } else if msg.starts_with(TAG_MISSING_PRIVATE_KEY) {
+            } else if msg.starts_with(IssuedJson::TAG_MISSING_PRIVATE_KEY) {
                 CredentialError::MissingPrivateKey
-            } else if msg.starts_with(TAG_MISSING_SERVER_KEY) {
+            } else if msg.starts_with(IssuedJson::TAG_MISSING_SERVER_KEY) {
                 CredentialError::MissingServerKey
             } else {
                 CredentialError::InvalidJson
@@ -109,8 +108,8 @@ impl WebCredential {
         if private_key.is_empty() {
             return Err(CredentialError::MissingPrivateKey);
         }
-        let server = decode_key_hex(server_key, CredentialError::InvalidServerKey)?;
-        let private = decode_key_hex(private_key, CredentialError::InvalidPrivateKey)?;
+        let server = Self::decode_key_hex(server_key, CredentialError::InvalidServerKey)?;
+        let private = Self::decode_key_hex(private_key, CredentialError::InvalidPrivateKey)?;
         Ok(Self {
             private_key: private,
             server_key: *server,
@@ -131,7 +130,7 @@ impl WebCredential {
         if secret.starts_with('{') {
             let credential = Self::parse_json(secret)?;
             if !server.is_empty() {
-                let explicit = decode_key_hex(server, CredentialError::InvalidServerKey)?;
+                let explicit = Self::decode_key_hex(server, CredentialError::InvalidServerKey)?;
                 if *explicit != credential.server_key {
                     return Err(CredentialError::ServerKeyMismatch);
                 }
@@ -156,28 +155,30 @@ impl WebCredential {
     pub fn public_key(&self) -> PublicKey {
         PublicKey::of(&self.private_key)
     }
-}
 
-fn decode_key_hex(
-    digits: &str,
-    error: CredentialError,
-) -> Result<Zeroizing<[u8; KEY_LEN]>, CredentialError> {
-    if digits.len() != WebCredential::KEY_HEX_LEN {
-        return Err(error);
+    fn decode_key_hex(
+        digits: &str,
+        error: CredentialError,
+    ) -> Result<Zeroizing<[u8; KEY_LEN]>, CredentialError> {
+        if digits.len() != Self::KEY_HEX_LEN {
+            return Err(error);
+        }
+        let mut key = Zeroizing::new([0u8; KEY_LEN]);
+        hex::decode_to_slice(digits, key.as_mut_slice()).map_err(|_| error)?;
+        Ok(key)
     }
-    let mut key = Zeroizing::new([0u8; KEY_LEN]);
-    hex::decode_to_slice(digits, key.as_mut_slice()).map_err(|_| error)?;
-    Ok(key)
 }
-
-const TAG_INVALID_PRIVATE_KEY: &str = "taipe_invalid_private_key";
-const TAG_INVALID_SERVER_KEY: &str = "taipe_invalid_server_key";
-const TAG_MISSING_PRIVATE_KEY: &str = "taipe_missing_private_key";
-const TAG_MISSING_SERVER_KEY: &str = "taipe_missing_server_key";
 
 struct IssuedJson {
     private_key: Zeroizing<[u8; KEY_LEN]>,
     server_key: Zeroizing<[u8; KEY_LEN]>,
+}
+
+impl IssuedJson {
+    const TAG_INVALID_PRIVATE_KEY: &'static str = "taipe_invalid_private_key";
+    const TAG_INVALID_SERVER_KEY: &'static str = "taipe_invalid_server_key";
+    const TAG_MISSING_PRIVATE_KEY: &'static str = "taipe_missing_private_key";
+    const TAG_MISSING_SERVER_KEY: &'static str = "taipe_missing_server_key";
 }
 
 struct KeySeed(&'static str);
@@ -237,25 +238,27 @@ impl IssuedJson {
                             if private_key.is_some() {
                                 return Err(de::Error::custom("duplicate private_key"));
                             }
-                            private_key =
-                                Some(map.next_value_seed(KeySeed(TAG_INVALID_PRIVATE_KEY))?);
+                            private_key = Some(
+                                map.next_value_seed(KeySeed(IssuedJson::TAG_INVALID_PRIVATE_KEY))?,
+                            );
                         }
                         "server_key" => {
                             if server_key.is_some() {
                                 return Err(de::Error::custom("duplicate server_key"));
                             }
-                            server_key =
-                                Some(map.next_value_seed(KeySeed(TAG_INVALID_SERVER_KEY))?);
+                            server_key = Some(
+                                map.next_value_seed(KeySeed(IssuedJson::TAG_INVALID_SERVER_KEY))?,
+                            );
                         }
                         _ => {
                             let _ = map.next_value::<IgnoredAny>()?;
                         }
                     }
                 }
-                let server_key =
-                    server_key.ok_or_else(|| de::Error::custom(TAG_MISSING_SERVER_KEY))?;
-                let private_key =
-                    private_key.ok_or_else(|| de::Error::custom(TAG_MISSING_PRIVATE_KEY))?;
+                let server_key = server_key
+                    .ok_or_else(|| de::Error::custom(IssuedJson::TAG_MISSING_SERVER_KEY))?;
+                let private_key = private_key
+                    .ok_or_else(|| de::Error::custom(IssuedJson::TAG_MISSING_PRIVATE_KEY))?;
                 Ok(IssuedJson {
                     private_key,
                     server_key,

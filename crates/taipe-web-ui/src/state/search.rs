@@ -1,5 +1,5 @@
 //! Search form, term parsers (space+quoted and literal chips), live
-//! `Query::check()` validation, search results pagination, and error/ambiguous
+//! `Query::check()` validation, search hits pagination, and error/ambiguous
 //! view state.
 
 use std::ops::Range;
@@ -16,7 +16,6 @@ use taipe_wire::query::{Failure, Reason, SearchArgs};
 use crate::queue::{ConnectionLoss, DeliverError, QueueError};
 use crate::route::{RouteTopic, SearchRoute};
 
-/// How search terms are edited in the search bar.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub enum TermInputMode {
     /// Space-separated words with `"quoted phrases"` (default).
@@ -112,7 +111,6 @@ pub fn format_search_terms(terms: &[String]) -> String {
         .join(" ")
 }
 
-/// Live validation error produced by [`SearchForm::validate`].
 #[derive(Clone, PartialEq, Eq, Debug, thiserror::Error)]
 pub enum SearchValidationError {
     #[error(transparent)]
@@ -131,7 +129,6 @@ pub enum SearchValidationError {
     Query(String),
 }
 
-/// Editable search query form state.
 #[derive(Clone, PartialEq, Debug)]
 pub struct SearchForm {
     pub input_mode: TermInputMode,
@@ -295,8 +292,7 @@ impl SearchForm {
         }
     }
 
-    /// Number of non-default filter values currently set (for the collapsed
-    /// Filters toggle badge).
+    /// Returns the count of active exclude, kind, time, tool, and session filters.
     pub fn active_filter_count(&self) -> usize {
         self.exclude.len()
             + self.kinds.len()
@@ -307,7 +303,6 @@ impl SearchForm {
             + self.exclude_sessions.len()
     }
 
-    /// Resolves the current terms according to [`Self::input_mode`].
     pub fn resolved_terms(&self) -> Result<Vec<String>, TermParseError> {
         match self.input_mode {
             TermInputMode::Parsed => parse_search_terms(&self.query_input),
@@ -335,8 +330,8 @@ impl SearchForm {
             resolve_time_range(&self.since, &self.until, now)?
         };
 
-        let sessions = parse_session_list(&self.sessions, false)?;
-        let exclude_sessions = parse_session_list(&self.exclude_sessions, true)?;
+        let sessions = Self::parse_session_list(&self.sessions, false)?;
+        let exclude_sessions = Self::parse_session_list(&self.exclude_sessions, true)?;
 
         let mut kinds = self.kinds.clone();
         kinds.sort();
@@ -363,7 +358,6 @@ impl SearchForm {
         Ok(SearchArgs { query })
     }
 
-    /// Builds a [`SearchRoute`] snapshot for URL hash sync and `Copy CLI`.
     pub fn to_route(
         &self,
         topic: RouteTopic,
@@ -393,6 +387,39 @@ impl SearchForm {
             selected,
         })
     }
+
+    fn parse_session_list(
+        values: &[String],
+        excluded: bool,
+    ) -> Result<Vec<HandlePrefix>, SearchValidationError> {
+        let mut parsed = Vec::with_capacity(values.len());
+        for raw in values {
+            let trimmed = raw.trim();
+            match trimmed.parse::<HandlePrefix>() {
+                Ok(prefix) => parsed.push(prefix),
+                Err(err) => {
+                    let detail = if trimmed.parse::<RefPrefix>().is_ok() {
+                        "looks like an entry reference (letters k..z), not a hex session handle"
+                            .to_owned()
+                    } else {
+                        err.to_string()
+                    };
+                    return Err(if excluded {
+                        SearchValidationError::ExcludeSession {
+                            value: raw.clone(),
+                            detail,
+                        }
+                    } else {
+                        SearchValidationError::Session {
+                            value: raw.clone(),
+                            detail,
+                        }
+                    });
+                }
+            }
+        }
+        Ok(parsed)
+    }
 }
 
 pub(crate) fn parse_optional_when(raw: &str) -> Result<Option<When>, String> {
@@ -421,40 +448,6 @@ pub(crate) fn resolve_time_range(
     Ok(Some(start..end))
 }
 
-fn parse_session_list(
-    values: &[String],
-    excluded: bool,
-) -> Result<Vec<HandlePrefix>, SearchValidationError> {
-    let mut parsed = Vec::with_capacity(values.len());
-    for raw in values {
-        let trimmed = raw.trim();
-        match trimmed.parse::<HandlePrefix>() {
-            Ok(prefix) => parsed.push(prefix),
-            Err(err) => {
-                let detail = if trimmed.parse::<RefPrefix>().is_ok() {
-                    "looks like an entry reference (letters k..z), not a hex session handle"
-                        .to_owned()
-                } else {
-                    err.to_string()
-                };
-                return Err(if excluded {
-                    SearchValidationError::ExcludeSession {
-                        value: raw.clone(),
-                        detail,
-                    }
-                } else {
-                    SearchValidationError::Session {
-                        value: raw.clone(),
-                        detail,
-                    }
-                });
-            }
-        }
-    }
-    Ok(parsed)
-}
-
-/// Classification for inline error banners across views.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ViewErrorKind {
     Denied,
@@ -470,7 +463,6 @@ pub enum ViewErrorKind {
     Unknown,
 }
 
-/// Structured inline error banner for Search, Sessions, Session, and Show.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ViewError {
     pub kind: ViewErrorKind,
@@ -600,7 +592,6 @@ impl ViewError {
     }
 }
 
-/// Disambiguation picker state for a `REASON_AMBIGUOUS` refusal.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct AmbiguousState {
     pub input: Input,
@@ -612,7 +603,7 @@ pub struct AmbiguousState {
 
 /// Search hits pane state with cursor pagination and split-pane selection.
 #[derive(Clone, Default, PartialEq, Debug)]
-pub struct ResultsState {
+pub struct HitsState {
     pub hits: Vec<Hit>,
     pub next_cursor: Option<SealedCursor>,
     pub selected_index: Option<usize>,
@@ -623,7 +614,7 @@ pub struct ResultsState {
     pub ambiguous: Option<AmbiguousState>,
 }
 
-impl ResultsState {
+impl HitsState {
     pub fn begin_search(&mut self, query: SearchArgs) {
         self.active_query = Some(query);
         self.loading = true;
@@ -837,18 +828,18 @@ mod tests {
     }
 
     #[test]
-    fn results_auto_open_first_hit_paginate_and_step_selection() {
-        let mut results = ResultsState::default();
+    fn hits_auto_open_first_hit_paginate_and_step_selection() {
+        let mut hits = HitsState::default();
         let form = SearchForm {
             query_input: "hello".to_owned(),
             since: "7d".to_owned(),
             ..SearchForm::default()
         };
         let args = form.validate(now(), None).unwrap();
-        results.begin_search(args);
+        hits.begin_search(args);
 
         let c1 = SealedCursor::new(b"page2".to_vec().into()).unwrap();
-        let opened = results.apply_first_page(
+        let opened = hits.apply_first_page(
             Page {
                 hits: vec![sample_hit("zzzzzzzz"), sample_hit("yyyyyyyy")],
                 next: Some(c1.clone()),
@@ -856,23 +847,23 @@ mod tests {
             None,
         );
         assert_eq!(opened.as_deref(), Some("zzzzzzzz"));
-        assert_eq!(results.selected_index, Some(0));
+        assert_eq!(hits.selected_index, Some(0));
 
-        assert_eq!(results.select_next().unwrap().reference.0, "yyyyyyyy");
-        assert_eq!(results.select_next().unwrap().reference.0, "yyyyyyyy");
-        assert_eq!(results.select_prev().unwrap().reference.0, "zzzzzzzz");
+        assert_eq!(hits.select_next().unwrap().reference.0, "yyyyyyyy");
+        assert_eq!(hits.select_next().unwrap().reference.0, "yyyyyyyy");
+        assert_eq!(hits.select_prev().unwrap().reference.0, "zzzzzzzz");
 
-        let next_args = results.begin_load_more().unwrap();
+        let next_args = hits.begin_load_more().unwrap();
         assert_eq!(next_args.query.after, Some(c1));
         assert!(next_args.query.filter.time.is_none());
 
-        results.apply_next_page(Page {
+        hits.apply_next_page(Page {
             hits: vec![sample_hit("xxxxxxxx")],
             next: None,
         });
-        assert_eq!(results.hits.len(), 3);
-        assert_eq!(results.selected_index, Some(0));
-        assert!(results.begin_load_more().is_none());
+        assert_eq!(hits.hits.len(), 3);
+        assert_eq!(hits.selected_index, Some(0));
+        assert!(hits.begin_load_more().is_none());
     }
 
     #[test]

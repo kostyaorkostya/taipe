@@ -20,14 +20,13 @@ use crate::route::{
 
 pub use prefs::{ThemeMode, UiPrefs};
 pub use search::{
-    AmbiguousState, ResultsState, SearchForm, SearchValidationError, TermInputMode, TermParseError,
+    AmbiguousState, HitsState, SearchForm, SearchValidationError, TermInputMode, TermParseError,
     ViewError, ViewErrorKind, format_search_terms, parse_search_terms,
 };
 pub use sessions::{InlineExpansion, SessionEntryItem, SessionReaderState, SessionsState};
 pub use shortcuts::{KeyInput, ShortcutAction};
 pub use show::{ShowDocState, ShowEntryState, ShowState};
 
-/// Top-bar connection indicator state while authenticated.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ConnectionStatus {
     Ready,
@@ -47,7 +46,6 @@ impl ConnectionStatus {
     }
 }
 
-/// Authentication phase of the Web UI.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum AuthState {
     SignedOut { error: Option<String> },
@@ -93,7 +91,6 @@ impl TopicsState {
         }
     }
 
-    /// Returns the full capabilities text shown inside the topic dropdown.
     pub fn capability_summary(topic: &ListedTopic) -> &'static str {
         let caps = topic.capabilities;
         match (caps.read, caps.search) {
@@ -160,7 +157,6 @@ impl TopicsState {
     }
 }
 
-/// Which view owns an open [`AmbiguousState`] disambiguation picker.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AmbiguousTarget {
     Search,
@@ -168,8 +164,6 @@ pub enum AmbiguousTarget {
     Show,
 }
 
-/// Side effect returned by [`AppState`] transitions for the transport and DOM
-/// layers to execute.
 #[derive(Clone, PartialEq, Debug)]
 pub enum AppEffect {
     SetHash(String),
@@ -194,7 +188,6 @@ impl AppEffect {
     }
 }
 
-/// Root sans-IO state machine for the Web UI.
 #[derive(Clone, PartialEq, Debug)]
 pub struct AppState {
     pub auth: AuthState,
@@ -202,7 +195,7 @@ pub struct AppState {
     pub prefs: UiPrefs,
     pub topics: TopicsState,
     pub search_form: SearchForm,
-    pub results: ResultsState,
+    pub hits: HitsState,
     pub sessions: SessionsState,
     pub show: Option<ShowState>,
     pub shortcuts_modal_open: bool,
@@ -227,7 +220,7 @@ impl AppState {
                 ..TopicsState::default()
             },
             search_form: SearchForm::default(),
-            results: ResultsState::default(),
+            hits: HitsState::default(),
             sessions: SessionsState::default(),
             show: None,
             shortcuts_modal_open: false,
@@ -294,7 +287,7 @@ impl AppState {
             selected: self.route.topic(),
             ..TopicsState::default()
         };
-        self.results = ResultsState::default();
+        self.hits = HitsState::default();
         self.sessions = SessionsState::default();
         self.show = None;
         self.shortcuts_modal_open = false;
@@ -351,8 +344,9 @@ impl AppState {
         effects
     }
 
-    /// Selects a topic (from dropdown or manual entry) and reloads the active
-    /// view on that topic.
+    /// Selects `topic`, resetting cursor and split selection on `Search` and
+    /// `Sessions`, or switching from `Session` and `Show` to an empty `Search`
+    /// on `topic`.
     pub fn select_topic(&mut self, topic: RouteTopic, now: JiffTimestamp) -> Vec<AppEffect> {
         let next_route = match &self.route {
             Route::Search(route) => Route::Search(SearchRoute {
@@ -385,7 +379,7 @@ impl AppState {
             .search_form
             .to_route(self.topics.selected, None, None)?;
         self.route = Route::Search(route);
-        self.results.begin_search(args.clone());
+        self.hits.begin_search(args.clone());
         self.show = None;
         let mut effects = vec![AppEffect::SetHash(self.route.to_hash())];
         if self.auth.is_authenticated() {
@@ -405,14 +399,14 @@ impl AppState {
     /// `Show` pane on a first page.
     pub fn on_search_page(&mut self, page: Page, is_load_more: bool) -> Vec<AppEffect> {
         if is_load_more {
-            self.results.apply_next_page(page);
+            self.hits.apply_next_page(page);
             return Vec::new();
         }
         let deep_linked = match &self.route {
             Route::Search(route) => route.selected.clone(),
             _ => None,
         };
-        let to_open = self.results.apply_first_page(page, deep_linked.as_deref());
+        let to_open = self.hits.apply_first_page(page, deep_linked.as_deref());
         let Some(reference) = to_open else {
             self.show = None;
             return Vec::new();
@@ -427,10 +421,10 @@ impl AppState {
     }
 
     pub fn on_search_error(&mut self, err: &DeliverError) {
-        self.results.loading = false;
-        self.results.loading_more = false;
+        self.hits.loading = false;
+        self.hits.loading_more = false;
         let had_cursor = self
-            .results
+            .hits
             .active_query
             .as_ref()
             .is_some_and(|args| args.query.after.is_some());
@@ -441,28 +435,28 @@ impl AppState {
         }) = err
         {
             let given = self
-                .results
+                .hits
                 .active_query
                 .as_ref()
-                .and_then(|args| given_session_prefix(args, *input))
+                .and_then(|args| Self::given_session_prefix(args, *input))
                 .unwrap_or_default();
             let pending_cursor = self
-                .results
+                .hits
                 .active_query
                 .as_ref()
                 .and_then(|args| args.query.after.clone());
-            self.results.ambiguous = Some(AmbiguousState {
+            self.hits.ambiguous = Some(AmbiguousState {
                 input: *input,
                 given,
                 candidates: candidates.clone(),
                 more: *more,
                 pending_cursor,
             });
-            self.results.error = None;
+            self.hits.error = None;
             return;
         }
-        self.results.ambiguous = None;
-        self.results.error = Some(ViewError::from_deliver_error(err, had_cursor));
+        self.hits.ambiguous = None;
+        self.hits.error = Some(ViewError::from_deliver_error(err, had_cursor));
     }
 
     pub fn on_session_error(&mut self, err: &DeliverError) {
@@ -547,7 +541,7 @@ impl AppState {
         candidate_idx: usize,
         now: JiffTimestamp,
     ) -> Result<Vec<AppEffect>, SearchValidationError> {
-        let Some(ambiguous) = self.results.ambiguous.clone() else {
+        let Some(ambiguous) = self.hits.ambiguous.clone() else {
             return Ok(Vec::new());
         };
         let Some(candidate) = ambiguous.candidates.get(candidate_idx) else {
@@ -582,7 +576,7 @@ impl AppState {
             route.until = None;
         }
         self.route = Route::Search(route);
-        self.results.begin_search(args.clone());
+        self.hits.begin_search(args.clone());
         let mut effects = vec![AppEffect::SetHash(self.route.to_hash())];
         if self.auth.is_authenticated() {
             effects.push(AppEffect::enqueue(
@@ -665,7 +659,6 @@ impl AppState {
         effects
     }
 
-    /// Parses and executes the `g` Jump / Paste CLI box input.
     pub fn apply_jump(
         &mut self,
         input: &str,
@@ -734,7 +727,6 @@ impl AppState {
         effects
     }
 
-    /// Formats the active view as a copyable `taipe ...` CLI command.
     pub fn copy_cli(&self) -> String {
         match &self.route {
             Route::Search(route) => self
@@ -771,15 +763,12 @@ impl AppState {
         }
     }
 
-    /// Formats the currently open `Show` panel (split or full-width) as a
-    /// copyable `taipe ... show ...` CLI command.
     pub fn copy_show_cli(&self) -> Option<String> {
         self.show
             .as_ref()
             .map(|show| Route::Show(show.to_route()).to_query_command().format_cli())
     }
 
-    /// Handles a keyboard event and returns any resulting [`AppEffect`]s.
     pub fn handle_key(&mut self, input: KeyInput<'_>, now: JiffTimestamp) -> Vec<AppEffect> {
         let Some(action) = ShortcutAction::from_key(input) else {
             return Vec::new();
@@ -812,12 +801,12 @@ impl AppState {
             ShortcutAction::SwitchToSearch => self.switch_to_search_tab(now),
             ShortcutAction::SwitchToSessions => self.switch_to_sessions_tab(now),
             ShortcutAction::SelectNext => self
-                .results
+                .hits
                 .select_next()
                 .map(|hit| hit.reference.0.clone())
                 .map_or_else(Vec::new, |r| self.open_split_show(r)),
             ShortcutAction::SelectPrev => self
-                .results
+                .hits
                 .select_prev()
                 .map(|hit| hit.reference.0.clone())
                 .map_or_else(Vec::new, |r| self.open_split_show(r)),
@@ -879,7 +868,7 @@ impl AppState {
 
     /// Selects hit `index` in Search and opens it in the split `Show` pane.
     pub fn select_hit(&mut self, index: usize) -> Vec<AppEffect> {
-        let Some(hit) = self.results.select_index(index) else {
+        let Some(hit) = self.hits.select_index(index) else {
             return Vec::new();
         };
         let reference = hit.reference.0.clone();
@@ -959,7 +948,7 @@ impl AppState {
                 .validate(now, route.cursor.as_ref().map(|c| c.0.clone()))
             {
                 Ok(args) => {
-                    self.results.begin_search(args.clone());
+                    self.hits.begin_search(args.clone());
                     effects.push(AppEffect::enqueue(
                         RequestSlot::Search,
                         QueryPayload::Search {
@@ -969,7 +958,7 @@ impl AppState {
                     ));
                 }
                 Err(err) => {
-                    self.results.error = Some(ViewError {
+                    self.hits.error = Some(ViewError {
                         kind: ViewErrorKind::Invalid,
                         message: err.to_string(),
                         can_retry: false,
@@ -1086,18 +1075,18 @@ impl AppState {
             show.apply_initial(shown, &self.prefs);
         }
     }
-}
 
-fn given_session_prefix(args: &SearchArgs, input: Input) -> Option<String> {
-    match input {
-        Input::Session(idx) => args.query.filter.sessions.get(idx).map(ToString::to_string),
-        Input::ExcludedSession(idx) => args
-            .query
-            .filter
-            .exclude_sessions
-            .get(idx)
-            .map(ToString::to_string),
-        Input::After | Input::Entry => None,
+    fn given_session_prefix(args: &SearchArgs, input: Input) -> Option<String> {
+        match input {
+            Input::Session(idx) => args.query.filter.sessions.get(idx).map(ToString::to_string),
+            Input::ExcludedSession(idx) => args
+                .query
+                .filter
+                .exclude_sessions
+                .get(idx)
+                .map(ToString::to_string),
+            Input::After | Input::Entry => None,
+        }
     }
 }
 
@@ -1204,7 +1193,7 @@ mod tests {
             candidates: vec![candidate("0d54d8fc", true), candidate("0d99aaaa", false)],
             more: true,
         }));
-        assert!(app.results.ambiguous.is_some());
+        assert!(app.hits.ambiguous.is_some());
 
         let effects = app
             .select_ambiguous_candidate(AmbiguousTarget::Search, 0, now())
@@ -1222,7 +1211,7 @@ mod tests {
         });
         assert_eq!(enqueued.unwrap().query.after, Some(cursor.clone()));
 
-        app.results.active_query.as_mut().unwrap().query.after = Some(cursor);
+        app.hits.active_query.as_mut().unwrap().query.after = Some(cursor);
         app.on_search_error(&DeliverError::Failure(Failure::Ambiguous {
             input: Some(Input::Session(0)),
             candidates: vec![candidate("0d54d8fc", true), candidate("0d99aaaa", false)],
@@ -1334,7 +1323,7 @@ mod tests {
             false,
         );
         let effects = app.handle_key(key("j"), now());
-        assert_eq!(app.results.selected_index, Some(1));
+        assert_eq!(app.hits.selected_index, Some(1));
         assert!(effects.iter().any(|e| matches!(
             e,
             AppEffect::Enqueue {
@@ -1429,7 +1418,7 @@ mod tests {
         let saved_theme = app.prefs.theme;
         assert_eq!(app.disconnect(), vec![AppEffect::DisconnectTransport]);
         assert!(!app.auth.is_authenticated());
-        assert_eq!(app.results.hits, []);
+        assert_eq!(app.hits.hits, []);
         assert!(app.show.is_none());
         assert_eq!(app.prefs.theme, saved_theme);
 
@@ -1547,6 +1536,6 @@ mod tests {
             false,
         );
         assert_eq!(after_search, []);
-        assert_eq!(app.results.selected_index, Some(1));
+        assert_eq!(app.hits.selected_index, Some(1));
     }
 }

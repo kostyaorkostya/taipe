@@ -8,7 +8,7 @@ use taipe_core::search::{
 use taipe_query_cli::args::DEFAULT_LIMIT;
 use taipe_wire::query::{SearchArgs, ShowArgs};
 
-use crate::format::{ExcerptBounds, pretty_json_or_raw};
+use crate::format::{ExcerptBounds, PrettyJson};
 use crate::route::{RouteTopic, SessionRoute, SessionsRoute};
 use crate::state::prefs::UiPrefs;
 use crate::state::search::{
@@ -35,7 +35,6 @@ pub struct InlineExpansion {
     pub error: Option<String>,
 }
 
-/// One doc card inside [`SessionReaderState`].
 #[derive(Clone, PartialEq, Debug)]
 pub struct SessionEntryItem {
     pub hit: Hit,
@@ -299,7 +298,7 @@ impl SessionReaderState {
         exp.redacted |= entry.redacted;
         exp.more = entry.more;
         exp.pretty_json =
-            item.hit.kind == Kind::ToolCall && pretty_json_or_raw(&exp.text).is_valid_json;
+            item.hit.kind == Kind::ToolCall && PrettyJson::parse(&exp.text).is_valid_json;
         exp.loading = false;
         exp.error = None;
     }

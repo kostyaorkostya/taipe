@@ -63,7 +63,6 @@ impl fmt::Display for RouteTopic {
     }
 }
 
-/// Errors returned when decoding a URL fragment into a [`Route`].
 #[derive(Clone, PartialEq, Eq, Debug, thiserror::Error)]
 pub enum RouteError {
     #[error("invalid percent-encoding in route")]
@@ -80,7 +79,6 @@ pub enum RouteError {
     InvalidEntryRef(String),
 }
 
-/// Parsed URL fragment route for one of the four Web UI views.
 #[derive(Clone, PartialEq, Debug)]
 pub enum Route {
     Search(SearchRoute),
@@ -198,7 +196,7 @@ impl SearchRoute {
                     })?;
                 }
                 "collapse" => {
-                    route.collapse = parse_bool_param("collapse", &value)?;
+                    route.collapse = Self::parse_bool_param("collapse", &value)?;
                 }
                 "session" => route.sessions.push(value),
                 "not_session" => route.exclude_sessions.push(value),
@@ -249,6 +247,17 @@ impl SearchRoute {
             }
         }
         Ok(route)
+    }
+
+    fn parse_bool_param(name: &'static str, value: &str) -> Result<bool, RouteError> {
+        match value {
+            "1" | "true" => Ok(true),
+            "0" | "false" => Ok(false),
+            _ => Err(RouteError::InvalidParam {
+                name,
+                detail: value.to_owned(),
+            }),
+        }
     }
 }
 
@@ -485,7 +494,6 @@ impl ShowRoute {
     }
 }
 
-/// Outcome of mapping a [`QueryCommand`] into UI navigation.
 #[derive(Clone, PartialEq, Debug)]
 pub enum CommandRoute {
     Route(Box<Route>),
@@ -538,11 +546,11 @@ impl Route {
         match segments.as_slice() {
             ["t", topic_seg, "search"] => {
                 let topic = RouteTopic::from_segment(&percent_decode(topic_seg)?)?;
-                SearchRoute::from_query(topic, parse_query(query)?).map(Self::Search)
+                SearchRoute::from_query(topic, Self::parse_query(query)?).map(Self::Search)
             }
             ["t", topic_seg, "sessions"] => {
                 let topic = RouteTopic::from_segment(&percent_decode(topic_seg)?)?;
-                SessionsRoute::from_query(topic, parse_query(query)?).map(Self::Sessions)
+                SessionsRoute::from_query(topic, Self::parse_query(query)?).map(Self::Sessions)
             }
             ["t", topic_seg, "session", handle_seg] => {
                 let topic = RouteTopic::from_segment(&percent_decode(topic_seg)?)?;
@@ -551,7 +559,8 @@ impl Route {
                     .parse::<HandlePrefix>()
                     .map_err(|_| RouteError::InvalidSession(raw_handle))?
                     .to_string();
-                SessionRoute::from_query(topic, handle, parse_query(query)?).map(Self::Session)
+                SessionRoute::from_query(topic, handle, Self::parse_query(query)?)
+                    .map(Self::Session)
             }
             ["t", topic_seg, "show", entry_seg] => {
                 let topic = RouteTopic::from_segment(&percent_decode(topic_seg)?)?;
@@ -560,13 +569,30 @@ impl Route {
                     .parse::<RefPrefix>()
                     .map_err(|_| RouteError::InvalidEntryRef(raw_entry))?
                     .to_string();
-                ShowRoute::from_query(topic, entry, parse_query(query)?).map(Self::Show)
+                ShowRoute::from_query(topic, entry, Self::parse_query(query)?).map(Self::Show)
             }
             _ => Err(RouteError::UnknownPath(path.to_owned())),
         }
     }
 
-    /// Converts the route into its equivalent [`QueryCommand`] for `Copy CLI`.
+    fn parse_query(query: Option<&str>) -> Result<Vec<(String, String)>, RouteError> {
+        let Some(query) = query else {
+            return Ok(Vec::new());
+        };
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut pairs = Vec::new();
+        for part in query.split('&') {
+            if part.is_empty() {
+                continue;
+            }
+            let (k, v) = part.split_once('=').unwrap_or((part, ""));
+            pairs.push((percent_decode(k)?, percent_decode(v)?));
+        }
+        Ok(pairs)
+    }
+
     pub fn to_query_command(&self) -> QueryCommand {
         match self {
             Self::Search(route) => QueryCommand::Search(SearchCommand {
@@ -744,35 +770,6 @@ impl QueryBuilder {
 
     fn append_to(self, target: &mut String) {
         target.push_str(&self.0);
-    }
-}
-
-fn parse_query(query: Option<&str>) -> Result<Vec<(String, String)>, RouteError> {
-    let Some(query) = query else {
-        return Ok(Vec::new());
-    };
-    if query.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut pairs = Vec::new();
-    for part in query.split('&') {
-        if part.is_empty() {
-            continue;
-        }
-        let (k, v) = part.split_once('=').unwrap_or((part, ""));
-        pairs.push((percent_decode(k)?, percent_decode(v)?));
-    }
-    Ok(pairs)
-}
-
-fn parse_bool_param(name: &'static str, value: &str) -> Result<bool, RouteError> {
-    match value {
-        "1" | "true" => Ok(true),
-        "0" | "false" => Ok(false),
-        _ => Err(RouteError::InvalidParam {
-            name,
-            detail: value.to_owned(),
-        }),
     }
 }
 

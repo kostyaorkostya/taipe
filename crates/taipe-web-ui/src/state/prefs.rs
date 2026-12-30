@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::format::TimezoneMode;
 
-/// Color theme preference for the Web UI.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeMode {
@@ -32,8 +31,6 @@ impl ThemeMode {
         }
     }
 
-    /// Resolves the concrete dark/light state given the browser's
-    /// `prefers-color-scheme: dark` match.
     pub fn is_dark(self, system_prefers_dark: bool) -> bool {
         match self {
             Self::System => system_prefers_dark,
@@ -91,7 +88,6 @@ impl UiPrefs {
         prefs
     }
 
-    /// Serializes preferences as compact JSON for `localStorage`.
     pub fn to_json(&self) -> String {
         let sanitized = Self {
             split_ratio: Self::clamp_split_ratio(self.split_ratio),
