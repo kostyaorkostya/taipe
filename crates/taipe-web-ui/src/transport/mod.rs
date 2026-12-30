@@ -21,7 +21,7 @@ use crate::queue::{
 };
 
 #[cfg(target_arch = "wasm32")]
-pub use browser::{BrowserClock, BrowserConnector, BrowserWebSocket, same_origin_ws_url};
+pub use browser::{BrowserClock, BrowserConnector, same_origin_ws_url};
 
 #[derive(Clone, PartialEq, Eq, Debug, thiserror::Error)]
 pub enum TransportError {
@@ -217,10 +217,10 @@ struct TransportState {
     next_conn_id: u64,
     next_timer_token: u64,
     active: Option<ActiveConnection>,
-    handshake_timer: Option<(u64, Box<dyn TimerHandle>)>,
-    ttl_timer: Option<(u64, Box<dyn TimerHandle>)>,
-    retry_timer: Option<(u64, u64, Box<dyn TimerHandle>)>,
-    countdown_timer: Option<(u64, Box<dyn TimerHandle>)>,
+    handshake_timer: Option<Box<dyn TimerHandle>>,
+    ttl_timer: Option<Box<dyn TimerHandle>>,
+    retry_timer: Option<Box<dyn TimerHandle>>,
+    countdown_timer: Option<Box<dyn TimerHandle>>,
     pending_retry_token: Option<(u64, u64)>,
     pending_countdown_token: Option<u64>,
     last_status: Option<(ConnectionPhase, Option<RetryStatus>)>,
@@ -283,12 +283,14 @@ impl QueryTransport {
     }
 
     /// Creates a transport targeting the same-origin `/ws` endpoint using the
-    /// browser's `WebSocket`, `Date`, `setTimeout`, and `OsRandom`.
+    /// browser's `WebSocket`, `Performance`, `Date`, `setTimeout`, and
+    /// `OsRandom`.
     ///
     /// # Errors
     ///
-    /// Returns [`TransportError`] if `window.location` or `window` is
-    /// unavailable or uses an unsupported scheme or empty host.
+    /// Returns [`TransportError`] if `window`, `window.performance`, or
+    /// `window.location` is unavailable or uses an unsupported scheme or empty
+    /// host.
     #[cfg(target_arch = "wasm32")]
     pub fn browser(on_event: Box<dyn Fn(TransportEvent)>) -> Result<Self, TransportError> {
         let url = same_origin_ws_url()?;
@@ -316,7 +318,7 @@ impl QueryTransport {
     }
 
     pub fn phase(&self) -> ConnectionPhase {
-        self.core.state.borrow().queue.phase()
+        self.core.state.borrow().current_phase()
     }
 
     pub fn active_retry(&self) -> Option<RetryStatus> {
@@ -414,13 +416,13 @@ impl QueryTransport {
     pub fn disconnect(&self) {
         {
             let mut state = self.core.state.borrow_mut();
-            let had_session =
+            let was_active =
                 state.credential.is_some() || state.authenticated || state.active.is_some();
             state.teardown_for_reset(true);
             state.credential = None;
             state.authenticated = false;
             state.last_status = None;
-            if had_session {
+            if was_active {
                 state.events.push_back(TransportEvent::Disconnected);
             }
         }
@@ -536,26 +538,24 @@ impl TransportCore {
                         break;
                     }
                 }
-                let mut restore_failed = false;
-                {
-                    let mut state = core.state.borrow_mut();
-                    if let Some(active) = &mut state.active
-                        && active.id == conn_id
-                    {
-                        active.socket = Some(socket);
-                    } else {
-                        restore_failed = true;
-                        drop(state);
-                        socket.close();
-                    }
-                }
-                if !restore_failed && let Some(err) = send_err {
+                if let Some(err) = send_err {
+                    socket.close();
                     core.pending_inputs
                         .borrow_mut()
                         .push_back(DriverInput::Socket(
                             conn_id,
                             SocketEvent::Error(err.to_string()),
                         ));
+                } else {
+                    let mut state = core.state.borrow_mut();
+                    if let Some(active) = &mut state.active
+                        && active.id == conn_id
+                    {
+                        active.socket = Some(socket);
+                    } else {
+                        drop(state);
+                        socket.close();
+                    }
                 }
             }
             SideEffect::CloseSocket {
@@ -587,51 +587,44 @@ impl TransportCore {
             }),
         );
         let mut state = core.state.borrow_mut();
-        let keep = match kind {
-            TimerKind::Handshake(conn_id) => {
-                if state.active.as_ref().is_some_and(|a| a.id == conn_id) {
-                    if let Some((_, old)) = state.handshake_timer.replace((conn_id, handle)) {
-                        state.side_effects.push_back(SideEffect::CancelTimer(old));
-                    }
-                    return;
+        match kind {
+            TimerKind::Handshake(conn_id)
+                if state.active.as_ref().is_some_and(|a| a.id == conn_id) =>
+            {
+                if let Some(old) = state.handshake_timer.replace(handle) {
+                    state.side_effects.push_back(SideEffect::CancelTimer(old));
                 }
-                false
+                return;
             }
-            TimerKind::Ttl(conn_id) => {
-                if state.active.as_ref().is_some_and(|a| a.id == conn_id) {
-                    if let Some((_, old)) = state.ttl_timer.replace((conn_id, handle)) {
-                        state.side_effects.push_back(SideEffect::CancelTimer(old));
-                    }
-                    return;
+            TimerKind::Ttl(conn_id) if state.active.as_ref().is_some_and(|a| a.id == conn_id) => {
+                if let Some(old) = state.ttl_timer.replace(handle) {
+                    state.side_effects.push_back(SideEffect::CancelTimer(old));
                 }
-                false
+                return;
             }
-            TimerKind::Retry(token) => {
-                if let Some((expected, target_ms)) = state.pending_retry_token
-                    && expected == token
-                {
-                    if let Some((_, _, old)) = state.retry_timer.replace((token, target_ms, handle))
-                    {
-                        state.side_effects.push_back(SideEffect::CancelTimer(old));
-                    }
-                    return;
+            TimerKind::Retry(token)
+                if state
+                    .pending_retry_token
+                    .is_some_and(|(expected, _)| expected == token) =>
+            {
+                if let Some(old) = state.retry_timer.replace(handle) {
+                    state.side_effects.push_back(SideEffect::CancelTimer(old));
                 }
-                false
+                return;
             }
-            TimerKind::Countdown(token) => {
-                if state.pending_countdown_token == Some(token) {
-                    if let Some((_, old)) = state.countdown_timer.replace((token, handle)) {
-                        state.side_effects.push_back(SideEffect::CancelTimer(old));
-                    }
-                    return;
+            TimerKind::Countdown(token) if state.pending_countdown_token == Some(token) => {
+                if let Some(old) = state.countdown_timer.replace(handle) {
+                    state.side_effects.push_back(SideEffect::CancelTimer(old));
                 }
-                false
+                return;
             }
-        };
-        if !keep {
-            drop(state);
-            handle.cancel();
+            TimerKind::Handshake(_)
+            | TimerKind::Ttl(_)
+            | TimerKind::Retry(_)
+            | TimerKind::Countdown(_) => {}
         }
+        drop(state);
+        handle.cancel();
     }
 
     fn handle_input(core: &Rc<Self>, input: DriverInput) {
@@ -682,8 +675,20 @@ impl TransportState {
         self.active.as_ref().map(|active| active.id)
     }
 
+    fn current_phase(&self) -> ConnectionPhase {
+        if matches!(
+            self.active.as_ref().map(|active| &active.stage),
+            Some(ActiveStage::Handshaking { .. })
+        ) {
+            ConnectionPhase::Connecting
+        } else {
+            self.queue.phase()
+        }
+    }
+
     fn teardown_for_reset(&mut self, send_end_done: bool) {
         let _ = self.queue.disconnect();
+        self.events.clear();
         self.close_active_connection(send_end_done);
         self.cancel_handshake_timer();
         self.cancel_ttl_timer();
@@ -692,27 +697,27 @@ impl TransportState {
     }
 
     fn cancel_handshake_timer(&mut self) {
-        if let Some((_, handle)) = self.handshake_timer.take() {
+        if let Some(handle) = self.handshake_timer.take() {
             self.side_effects.push_back(SideEffect::CancelTimer(handle));
         }
     }
 
     fn cancel_ttl_timer(&mut self) {
-        if let Some((_, handle)) = self.ttl_timer.take() {
+        if let Some(handle) = self.ttl_timer.take() {
             self.side_effects.push_back(SideEffect::CancelTimer(handle));
         }
     }
 
     fn cancel_retry_timer(&mut self) {
         self.pending_retry_token = None;
-        if let Some((_, _, handle)) = self.retry_timer.take() {
+        if let Some(handle) = self.retry_timer.take() {
             self.side_effects.push_back(SideEffect::CancelTimer(handle));
         }
     }
 
     fn cancel_countdown_timer(&mut self) {
         self.pending_countdown_token = None;
-        if let Some((_, handle)) = self.countdown_timer.take() {
+        if let Some(handle) = self.countdown_timer.take() {
             self.side_effects.push_back(SideEffect::CancelTimer(handle));
         }
     }
@@ -1028,7 +1033,7 @@ impl TransportState {
         let actions = self.queue.on_connected(limits, lifetime_ms, now_ms);
         self.apply_actions(actions, now_ms, wall, random, config);
 
-        // Drain any Noise frames that arrived in the same packet as the reply.
+        // Drain any Noise frames that arrived in the same WebSocket message as the reply.
         if self.active_conn_id() == Some(conn_id) {
             self.pump_established_inbound(conn_id, now_ms, wall, random, config);
         }
@@ -1168,7 +1173,7 @@ impl TransportState {
                 let detail = if received_any {
                     "handshake reply was truncated".to_owned()
                 } else {
-                    "server did not answer the handshake in time; check server key, identity, permissions, or system clock".to_owned()
+                    "server did not answer the handshake in time; check server key, identity, allowances, or system clock".to_owned()
                 };
                 self.fail_handshake(detail, now_ms, wall, random, config);
             }
@@ -1179,6 +1184,18 @@ impl TransportState {
                 self.ttl_timer = None;
                 let actions = self.queue.tick(now_ms);
                 self.apply_actions(actions, now_ms, wall, random, config);
+                if self.active_conn_id() == Some(conn_id)
+                    && let ConnectionPhase::Ready { expires_at_ms, .. } = self.queue.phase()
+                {
+                    let delay_ms = expires_at_ms
+                        .saturating_sub(RequestQueue::CONNECTION_TTL_MARGIN_MS)
+                        .saturating_sub(now_ms)
+                        .max(1);
+                    self.side_effects.push_back(SideEffect::ScheduleTimer {
+                        kind: TimerKind::Ttl(conn_id),
+                        delay_ms,
+                    });
+                }
             }
             TimerKind::Retry(token) => {
                 if self
@@ -1314,7 +1331,7 @@ impl TransportState {
                     });
                 }
 
-                if let Some(interval_ms) = config.retry_countdown_interval_ms {
+                if let Some(interval_ms) = config.retry_countdown_interval_ms.filter(|&ms| ms > 0) {
                     let remaining_ms = target_ms.saturating_sub(now_ms);
                     if remaining_ms > 0 && self.pending_countdown_token.is_none() {
                         let token = self.next_token();
@@ -1332,7 +1349,7 @@ impl TransportState {
     }
 
     fn emit_status_if_changed(&mut self, now_ms: u64) {
-        let phase = self.queue.phase();
+        let phase = self.current_phase();
         let active_retry = self.queue.active_retry(now_ms);
         let current = (phase, active_retry);
         if self.last_status != Some(current) {

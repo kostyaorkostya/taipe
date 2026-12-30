@@ -7,7 +7,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen_futures::spawn_local;
-use web_sys::{BinaryType, CloseEvent, Event, MessageEvent, WebSocket, Window};
+use web_sys::{BinaryType, CloseEvent, Event, MessageEvent, Performance, WebSocket, Window};
 
 use super::{
     ByteSocket, SocketConnector, SocketEvent, TimerHandle, TransportClock, TransportError,
@@ -48,7 +48,7 @@ pub fn same_origin_ws_url() -> Result<String, TransportError> {
 
 /// Browser `WebSocket` handle owning its JS event closures so detaching and
 /// dropping never leaks via `Closure::forget`.
-pub struct BrowserWebSocket {
+struct BrowserWebSocket {
     ws: WebSocket,
     closed: Rc<Cell<bool>>,
     on_open: Option<Closure<dyn FnMut(Event)>>,
@@ -58,6 +58,8 @@ pub struct BrowserWebSocket {
 }
 
 impl BrowserWebSocket {
+    const MAX_INBOUND_MESSAGE_BYTES: u32 = 65_536;
+
     fn detach_and_close(&mut self) {
         self.closed.set(true);
         self.ws.set_onopen(None);
@@ -138,7 +140,13 @@ impl SocketConnector for BrowserConnector {
                     return;
                 }
                 let event = if let Ok(buf) = ev.data().dyn_into::<ArrayBuffer>() {
-                    SocketEvent::Binary(Uint8Array::new(&buf).to_vec())
+                    if buf.byte_length() > BrowserWebSocket::MAX_INBOUND_MESSAGE_BYTES {
+                        SocketEvent::ProtocolError(
+                            "incoming WebSocket message exceeded 64 KiB cap".to_owned(),
+                        )
+                    } else {
+                        SocketEvent::Binary(Uint8Array::new(&buf).to_vec())
+                    }
                 } else {
                     SocketEvent::ProtocolError("unexpected non-binary WebSocket message".to_owned())
                 };
@@ -236,34 +244,38 @@ impl Drop for BrowserTimerHandle {
     }
 }
 
-/// Browser wall-clock and `setTimeout`/`clearTimeout` scheduler.
+/// Browser monotonic clock (`Performance`), wall clock (`Date`), and
+/// `setTimeout`/`clearTimeout` scheduler.
 pub struct BrowserClock {
     window: Window,
-    monotonic_floor_ms: Cell<u64>,
+    performance: Performance,
 }
 
 impl BrowserClock {
-    /// Creates a clock backed by `window` and `js_sys::Date::now()`.
+    /// Creates a clock backed by `window.performance()`, `js_sys::Date::now()`,
+    /// and `setTimeout`/`clearTimeout`.
     ///
     /// # Errors
     ///
-    /// Returns [`TransportError::Browser`] if `window` is unavailable.
+    /// Returns [`TransportError::Browser`] if `window` or `window.performance`
+    /// is unavailable.
     pub fn new() -> Result<Self, TransportError> {
         let window = browser_window()?;
-        let initial = Self::raw_now_ms();
+        let performance = window.performance().ok_or_else(|| {
+            TransportError::Browser("browser performance API is unavailable".into())
+        })?;
         Ok(Self {
             window,
-            monotonic_floor_ms: Cell::new(initial),
+            performance,
         })
     }
 
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        reason = "Date::now() returns non-negative integer milliseconds representable in u64"
+        reason = "f64 millisecond timestamps from Performance::now() and Date::now() are non-negative and fit u64"
     )]
-    fn raw_now_ms() -> u64 {
-        let ms = Date::now();
+    fn f64_ms_to_u64(ms: f64) -> u64 {
         if ms.is_finite() && ms >= 0.0 {
             ms as u64
         } else {
@@ -274,13 +286,11 @@ impl BrowserClock {
 
 impl TransportClock for BrowserClock {
     fn now_ms(&self) -> u64 {
-        let current = Self::raw_now_ms().max(self.monotonic_floor_ms.get());
-        self.monotonic_floor_ms.set(current);
-        current
+        Self::f64_ms_to_u64(self.performance.now())
     }
 
     fn wall(&self) -> Timestamp {
-        let millis = i64::try_from(Self::raw_now_ms()).unwrap_or(i64::MAX);
+        let millis = i64::try_from(Self::f64_ms_to_u64(Date::now())).unwrap_or(i64::MAX);
         Timestamp::from_millisecond(millis).unwrap_or(Timestamp::UNIX_EPOCH)
     }
 

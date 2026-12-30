@@ -61,6 +61,7 @@ web-sys = { version = "0.3.107", features = [
     "Navigator",
     "Node",
     "NodeList",
+    "Performance",
     "PointerEvent",
     "ScrollBehavior",
     "ScrollIntoViewOptions",
