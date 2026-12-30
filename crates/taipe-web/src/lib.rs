@@ -12,5 +12,5 @@ pub use http::{
     ContentEncoding, HostError, HttpConfig, HttpEvent, HttpServer, Origin, OriginError, ParsedHost,
     Scheme,
 };
-pub use mux::{CloseReason, Mux, MuxConfig, MuxConfigError, MuxError, MuxEvent, MuxRole};
+pub use mux::{CloseReason, Mux, MuxConfig, MuxConfigError, MuxEnd, MuxError, MuxEvent};
 pub use ws::{WsConfig, WsConn, WsError, WsInputEvent, WsTxChunk};

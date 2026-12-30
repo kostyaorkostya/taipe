@@ -2,9 +2,9 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use thiserror::Error;
 
-/// Endpoint role on the starter-created `web-bridge` socketpair.
+/// Which end of the starter-created `web-bridge` socketpair a [`Mux`] drives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MuxRole {
+pub enum MuxEnd {
     Web,
     QueryFront,
 }
@@ -137,14 +137,14 @@ pub enum MuxError {
     ChannelFailed,
     #[error("mux channel hello has not completed")]
     NotGreeted,
-    #[error("operation is not allowed for this mux role")]
-    RoleNotAllowed,
+    #[error("operation is not allowed on this end of the mux channel")]
+    EndNotAllowed,
     #[error("channel hello length exceeds maximum")]
     HelloTooLarge,
     #[error("channel hello incarnation or protocol mismatch")]
     HelloMismatch,
-    #[error("invalid mux frame opcode")]
-    InvalidOpcode,
+    #[error("invalid mux frame kind")]
+    InvalidKind,
     #[error("invalid mux frame header or argument")]
     InvalidFrame,
     #[error("unexpected Open frame from query-front")]
@@ -219,7 +219,7 @@ impl StreamState {
 
 /// Sans-IO `web-bridge` stream multiplexer shared by `web` and `query-front`.
 pub struct Mux {
-    role: MuxRole,
+    end: MuxEnd,
     incarnation_id: [u8; 32],
     config: MuxConfig,
     hello_state: HelloState,
@@ -255,7 +255,7 @@ impl Mux {
     /// Creates a new mux state machine and enqueues its 46-byte channel hello
     /// immediately into the outbound buffer.
     pub fn new(
-        role: MuxRole,
+        end: MuxEnd,
         incarnation_id: [u8; 32],
         config: MuxConfig,
     ) -> Result<Self, MuxConfigError> {
@@ -266,7 +266,7 @@ impl Mux {
         outbound.extend(incarnation_id);
         outbound.extend(Self::PROTOCOL);
         Ok(Self {
-            role,
+            end,
             incarnation_id,
             config,
             hello_state: HelloState::ReadingPeer,
@@ -280,8 +280,8 @@ impl Mux {
         })
     }
 
-    pub const fn role(&self) -> MuxRole {
-        self.role
+    pub const fn end(&self) -> MuxEnd {
+        self.end
     }
 
     pub const fn config(&self) -> &MuxConfig {
@@ -327,7 +327,7 @@ impl Mux {
     }
 
     pub fn can_open_stream(&self) -> bool {
-        self.role == MuxRole::Web
+        self.end == MuxEnd::Web
             && self.can_send_data()
             && self.streams.len() < self.config.max_streams
             && self.next_stream_id.is_some()
@@ -364,8 +364,8 @@ impl Mux {
         if !self.is_greeted() {
             return Err(MuxError::NotGreeted);
         }
-        if self.role != MuxRole::Web {
-            return Err(MuxError::RoleNotAllowed);
+        if self.end != MuxEnd::Web {
+            return Err(MuxError::EndNotAllowed);
         }
         if self.streams.len() >= self.config.max_streams {
             return Err(MuxError::TooManyStreams);
@@ -387,7 +387,7 @@ impl Mux {
 
     /// Pops the oldest unaccepted stream on the `QueryFront` endpoint in FIFO order.
     pub fn accept_stream(&mut self) -> Option<u64> {
-        if self.failed || self.role != MuxRole::QueryFront {
+        if self.failed || self.end != MuxEnd::QueryFront {
             return None;
         }
         let id = self.pending_accept.pop_first()?;
@@ -630,7 +630,7 @@ impl Mux {
                     self.handle_close(stream_id, arg, events)?;
                     self.inbound.clear();
                 }
-                _ => return Err(MuxError::InvalidOpcode),
+                _ => return Err(MuxError::InvalidKind),
             }
         }
         Ok(())
@@ -683,7 +683,7 @@ impl Mux {
         arg: u32,
         events: &mut Vec<MuxEvent>,
     ) -> Result<(), MuxError> {
-        if self.role != MuxRole::QueryFront {
+        if self.end != MuxEnd::QueryFront {
             return Err(MuxError::UnexpectedOpen);
         }
         if arg != 0 {
@@ -889,8 +889,8 @@ mod tests {
 
     fn make_pair(config: MuxConfig) -> (Mux, Mux) {
         let inc = [0x5a; 32];
-        let mut web = Mux::new(MuxRole::Web, inc, config).unwrap();
-        let mut front = Mux::new(MuxRole::QueryFront, inc, config).unwrap();
+        let mut web = Mux::new(MuxEnd::Web, inc, config).unwrap();
+        let mut front = Mux::new(MuxEnd::QueryFront, inc, config).unwrap();
         assert!(!web.is_greeted());
         assert!(!front.is_greeted());
         let web_hello = drain_outbound(&mut web);
@@ -958,7 +958,7 @@ mod tests {
     #[test]
     fn channel_hello_rejects_oversized_mismatch_and_parses_trailing_frame() {
         let inc = [0x11; 32];
-        let mut front = Mux::new(MuxRole::QueryFront, inc, MuxConfig::default()).unwrap();
+        let mut front = Mux::new(MuxEnd::QueryFront, inc, MuxConfig::default()).unwrap();
         let _ = drain_outbound(&mut front);
 
         let mut events = Vec::new();
@@ -972,7 +972,7 @@ mod tests {
             Err(MuxError::ChannelFailed)
         );
 
-        let mut front = Mux::new(MuxRole::QueryFront, inc, MuxConfig::default()).unwrap();
+        let mut front = Mux::new(MuxEnd::QueryFront, inc, MuxConfig::default()).unwrap();
         let _ = drain_outbound(&mut front);
         let mut wrong_proto = Vec::new();
         wrong_proto.extend_from_slice(&39u32.to_le_bytes());
@@ -983,7 +983,7 @@ mod tests {
             Err(MuxError::HelloMismatch)
         );
 
-        let mut front = Mux::new(MuxRole::QueryFront, inc, MuxConfig::default()).unwrap();
+        let mut front = Mux::new(MuxEnd::QueryFront, inc, MuxConfig::default()).unwrap();
         let _ = drain_outbound(&mut front);
         let mut wrong_inc = Vec::new();
         wrong_inc.extend_from_slice(&42u32.to_le_bytes());
@@ -994,7 +994,7 @@ mod tests {
             Err(MuxError::HelloMismatch)
         );
 
-        let mut front = Mux::new(MuxRole::QueryFront, inc, MuxConfig::default()).unwrap();
+        let mut front = Mux::new(MuxEnd::QueryFront, inc, MuxConfig::default()).unwrap();
         let _ = drain_outbound(&mut front);
         let mut combined = Vec::new();
         combined.extend_from_slice(&42u32.to_le_bytes());
@@ -1159,62 +1159,62 @@ mod tests {
     fn rejects_invalid_headers_close_is_final_and_window_violations() {
         let cfg = MuxConfig::for_max_streams(2).unwrap();
 
-        for (role, frame, expected) in [
+        for (end, frame, expected) in [
             (
-                MuxRole::Web,
+                MuxEnd::Web,
                 raw_frame(Mux::KIND_OPEN, 1, 0, &[]),
                 MuxError::UnexpectedOpen,
             ),
             (
-                MuxRole::QueryFront,
+                MuxEnd::QueryFront,
                 raw_frame(Mux::KIND_OPEN, 1, 1, &[]),
                 MuxError::InvalidFrame,
             ),
             (
-                MuxRole::QueryFront,
+                MuxEnd::QueryFront,
                 raw_frame(Mux::KIND_OPEN, 0, 0, &[]),
                 MuxError::InvalidStreamId,
             ),
             (
-                MuxRole::QueryFront,
+                MuxEnd::QueryFront,
                 raw_frame(Mux::KIND_DATA, 1, 0, &[]),
                 MuxError::InvalidFrame,
             ),
             (
-                MuxRole::QueryFront,
+                MuxEnd::QueryFront,
                 raw_frame(Mux::KIND_DATA, 1, 16_385, &[]),
                 MuxError::InvalidFrame,
             ),
             (
-                MuxRole::QueryFront,
+                MuxEnd::QueryFront,
                 raw_frame(Mux::KIND_WINDOW, 1, 0, &[]),
                 MuxError::InvalidWindow,
             ),
             (
-                MuxRole::QueryFront,
+                MuxEnd::QueryFront,
                 raw_frame(Mux::KIND_WINDOW, 1, 65_537, &[]),
                 MuxError::InvalidWindow,
             ),
             (
-                MuxRole::QueryFront,
+                MuxEnd::QueryFront,
                 raw_frame(Mux::KIND_CLOSE, 1, 2, &[]),
                 MuxError::InvalidFrame,
             ),
             (
-                MuxRole::QueryFront,
+                MuxEnd::QueryFront,
                 raw_frame(99, 1, 0, &[]),
-                MuxError::InvalidOpcode,
+                MuxError::InvalidKind,
             ),
             (
-                MuxRole::QueryFront,
+                MuxEnd::QueryFront,
                 raw_frame(Mux::KIND_DATA, 42, 1, b"x"),
                 MuxError::UnknownStream,
             ),
         ] {
             let (mut web, mut front) = make_pair(cfg);
-            let target = match role {
-                MuxRole::Web => &mut web,
-                MuxRole::QueryFront => &mut front,
+            let target = match end {
+                MuxEnd::Web => &mut web,
+                MuxEnd::QueryFront => &mut front,
             };
             let mut ev = Vec::new();
             assert_eq!(target.push_input(&frame, &mut ev), Err(expected));
@@ -1298,7 +1298,7 @@ mod tests {
             Err(MuxError::WindowExceeded)
         );
 
-        let mut un_greeted = Mux::new(MuxRole::QueryFront, [0u8; 32], cfg).unwrap();
+        let mut un_greeted = Mux::new(MuxEnd::QueryFront, [0u8; 32], cfg).unwrap();
         assert_eq!(un_greeted.finish_input(), Err(MuxError::Truncated));
 
         let (_, mut partial_front) = make_pair(cfg);
@@ -1427,7 +1427,7 @@ mod tests {
 
         #[test]
         fn arbitrary_mux_bytes_never_panic(data in vec(any::<u8>(), 0..512)) {
-            let mut front = Mux::new(MuxRole::QueryFront, [0u8; 32], MuxConfig::default()).unwrap();
+            let mut front = Mux::new(MuxEnd::QueryFront, [0u8; 32], MuxConfig::default()).unwrap();
             let _ = drain_outbound(&mut front);
             let mut ev = Vec::new();
             let _ = front.push_input(&data, &mut ev);
