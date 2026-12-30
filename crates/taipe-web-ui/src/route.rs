@@ -595,28 +595,42 @@ impl Route {
 
     pub fn to_query_command(&self) -> QueryCommand {
         match self {
-            Self::Search(route) => QueryCommand::Search(SearchCommand {
-                topic: route.topic.hex_topic_id(),
-                terms: route.terms.clone(),
-                not: route.exclude.clone(),
-                order: route.order,
-                collapse: route.collapse,
-                session: route.sessions.clone(),
-                not_session: route.exclude_sessions.clone(),
-                tool: route.tools.clone(),
-                kind: route.kinds.clone(),
-                since: route.since.clone(),
-                until: route.until.clone(),
-                limit: route.limit,
-                cursor: route.cursor.clone(),
-            }),
-            Self::Sessions(route) => QueryCommand::Sessions(SessionsCommand {
-                topic: route.topic.hex_topic_id(),
-                since: route.since.clone(),
-                until: route.until.clone(),
-                limit: route.limit,
-                cursor: route.cursor.clone(),
-            }),
+            Self::Search(route) => {
+                let (since, until) = if route.cursor.is_some() {
+                    (None, None)
+                } else {
+                    (route.since.clone(), route.until.clone())
+                };
+                QueryCommand::Search(SearchCommand {
+                    topic: route.topic.hex_topic_id(),
+                    terms: route.terms.clone(),
+                    not: route.exclude.clone(),
+                    order: route.order,
+                    collapse: route.collapse,
+                    session: route.sessions.clone(),
+                    not_session: route.exclude_sessions.clone(),
+                    tool: route.tools.clone(),
+                    kind: route.kinds.clone(),
+                    since,
+                    until,
+                    limit: route.limit,
+                    cursor: route.cursor.clone(),
+                })
+            }
+            Self::Sessions(route) => {
+                let (since, until) = if route.cursor.is_some() {
+                    (None, None)
+                } else {
+                    (route.since.clone(), route.until.clone())
+                };
+                QueryCommand::Sessions(SessionsCommand {
+                    topic: route.topic.hex_topic_id(),
+                    since,
+                    until,
+                    limit: route.limit,
+                    cursor: route.cursor.clone(),
+                })
+            }
             Self::Session(route) => QueryCommand::Session(SessionCommand {
                 topic: route.topic.hex_topic_id(),
                 handle: route.handle.clone(),

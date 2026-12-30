@@ -252,9 +252,12 @@ impl ShowState {
     }
 
     /// Builds a continuation request (`[Load next 32 KiB]`) for either the
-    /// named entry or a neighbor entry at `entry_idx`.
-    pub fn begin_load_more_entry(&mut self, entry_idx: usize) -> Option<ShowArgs> {
-        let entry = self.entries.get_mut(entry_idx)?;
+    /// named entry or a neighbor entry matching `entry_ref`.
+    pub fn begin_load_more_entry(&mut self, entry_ref: &str) -> Option<ShowArgs> {
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.reference.eq_ignore_ascii_case(entry_ref))?;
         if entry.loading_more {
             return None;
         }
@@ -269,16 +272,20 @@ impl ShowState {
         })
     }
 
-    /// Merges a `TextPosition` continuation response into `entries[entry_idx]`
-    /// without disturbing sibling entries or existing card toggles.
+    /// Merges a `TextPosition` continuation response into the entry matching
+    /// `entry_ref` without disturbing sibling entries or existing card toggles.
     pub fn apply_entry_continuation(
         &mut self,
-        entry_idx: usize,
+        entry_ref: &str,
         requested_from: TextPosition,
         shown: Shown,
         prefs: &UiPrefs,
     ) {
-        let Some(entry) = self.entries.get_mut(entry_idx) else {
+        let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.reference.eq_ignore_ascii_case(entry_ref))
+        else {
             return;
         };
         entry.loading_more = false;
@@ -312,8 +319,12 @@ impl ShowState {
         }
     }
 
-    pub fn fail_entry_continuation(&mut self, entry_idx: usize, message: String) {
-        if let Some(entry) = self.entries.get_mut(entry_idx) {
+    pub fn fail_entry_continuation(&mut self, entry_ref: &str, message: String) {
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.reference.eq_ignore_ascii_case(entry_ref))
+        {
             entry.loading_more = false;
             entry.load_more_error = Some(message);
         }
@@ -565,14 +576,14 @@ mod tests {
         );
 
         assert!(!show.entries[0].docs[0].pretty_json);
-        let neighbor_req = show.begin_load_more_entry(0).unwrap();
+        let neighbor_req = show.begin_load_more_entry("zzzzzzzz").unwrap();
         assert_eq!(neighbor_req.entry, "zzzzzzzz");
         assert_eq!(neighbor_req.before, 0);
         assert_eq!(neighbor_req.after, 0);
         assert_eq!(neighbor_req.from, Some(TextPosition { doc: 0, offset: 7 }));
 
         show.apply_entry_continuation(
-            0,
+            "zzzzzzzz",
             neighbor_req.from.unwrap(),
             Shown {
                 entries: vec![entry(
@@ -597,11 +608,11 @@ mod tests {
         assert!(!show.entries[0].has_more_text());
         assert!(!show.entries[0].named);
 
-        let named_req = show.begin_load_more_entry(1).unwrap();
+        let named_req = show.begin_load_more_entry("mmmmmmmm").unwrap();
         assert_eq!(named_req.entry, "mmmmmmmm");
         assert_eq!(named_req.from, Some(TextPosition { doc: 0, offset: 6 }));
         show.apply_entry_continuation(
-            1,
+            "mmmmmmmm",
             named_req.from.unwrap(),
             Shown {
                 entries: vec![entry(
@@ -768,15 +779,15 @@ mod tests {
         show.entries[1].docs[0].toggle_pretty_json();
         assert!(!show.entries[1].docs[0].pretty_json);
 
-        let _ = show.begin_load_more_entry(1).unwrap();
-        show.fail_entry_continuation(1, "stale".to_owned());
+        let _ = show.begin_load_more_entry("mmmmmmmm").unwrap();
+        show.fail_entry_continuation("mmmmmmmm", "stale".to_owned());
         assert!(!show.entries[1].loading_more);
         assert_eq!(show.entries[1].load_more_error.as_deref(), Some("stale"));
 
-        let req = show.begin_load_more_entry(1).unwrap();
+        let req = show.begin_load_more_entry("mmmmmmmm").unwrap();
         prefs.default_collapse_tools_think = true;
         show.apply_entry_continuation(
-            1,
+            "mmmmmmmm",
             req.from.unwrap(),
             Shown {
                 entries: vec![entry(
@@ -797,5 +808,78 @@ mod tests {
         assert!(!show.entries[1].docs[0].pretty_json);
         assert_eq!(show.entries[1].docs[1].doc_index, 3);
         assert_eq!(show.entries[1].docs[1].text, "doc3");
+    }
+
+    #[test]
+    fn in_flight_entry_continuation_survives_apply_earlier_index_shift() {
+        let prefs = UiPrefs::default();
+        let mut show = ShowState::new(&ShowRoute::new(RouteTopic::Default, "mmmmmmmm"));
+        show.apply_initial(
+            Shown {
+                entries: vec![entry(
+                    "mmmmmmmm",
+                    true,
+                    vec![doc(Kind::Response, "part1 ", 0, 11, false)],
+                    Some(TextPosition { doc: 0, offset: 6 }),
+                )],
+                more_before: true,
+                more_after: false,
+            },
+            &prefs,
+        );
+
+        let cont_req = show.begin_load_more_entry("mmmmmmmm").unwrap();
+        assert!(show.entries[0].loading_more);
+
+        let _ = show.begin_load_earlier().unwrap();
+        show.apply_earlier(
+            Shown {
+                entries: vec![
+                    entry(
+                        "zzzzzzzz",
+                        false,
+                        vec![doc(Kind::Prompt, "e0", 0, 2, false)],
+                        None,
+                    ),
+                    entry(
+                        "yyyyyyyy",
+                        false,
+                        vec![doc(Kind::Prompt, "e1", 0, 2, false)],
+                        None,
+                    ),
+                    entry(
+                        "mmmmmmmm",
+                        true,
+                        vec![doc(Kind::Response, "part1 ", 0, 11, false)],
+                        None,
+                    ),
+                ],
+                more_before: false,
+                more_after: false,
+            },
+            &prefs,
+        );
+        assert_eq!(show.entries[2].reference, "mmmmmmmm");
+
+        show.apply_entry_continuation(
+            "mmmmmmmm",
+            cont_req.from.unwrap(),
+            Shown {
+                entries: vec![entry(
+                    "mmmmmmmm",
+                    true,
+                    vec![doc(Kind::Response, "part2", 6, 11, false)],
+                    None,
+                )],
+                more_before: false,
+                more_after: false,
+            },
+            &prefs,
+        );
+
+        assert_eq!(show.entries[0].docs[0].text, "e0");
+        assert_eq!(show.entries[2].docs[0].text, "part1 part2");
+        assert!(!show.entries[2].loading_more);
+        assert_eq!(show.entries[2].more, None);
     }
 }

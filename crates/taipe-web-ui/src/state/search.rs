@@ -599,6 +599,7 @@ pub struct AmbiguousState {
     pub candidates: Vec<Candidate>,
     pub more: bool,
     pub pending_cursor: Option<SealedCursor>,
+    pub for_load_more: bool,
 }
 
 /// Search hits pane state with cursor pagination and split-pane selection.
@@ -629,10 +630,16 @@ impl HitsState {
         next.query.after = Some(cursor);
         // `docs/spec/search.md`: a search carrying a cursor carries no time range.
         next.query.filter.time = None;
+        self.begin_load_more_with(next.clone());
+        Some(next)
+    }
+
+    pub fn begin_load_more_with(&mut self, query: SearchArgs) {
+        self.active_query = Some(query);
+        self.loading = false;
         self.loading_more = true;
         self.error = None;
         self.ambiguous = None;
-        Some(next)
     }
 
     /// Replaces the current hits with `page` and returns the entry reference

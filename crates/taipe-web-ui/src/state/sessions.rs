@@ -24,6 +24,8 @@ use crate::state::search::{
 )]
 pub struct InlineExpansion {
     pub loading: bool,
+    pub doc_index: Option<u32>,
+    pub requested_from: Option<TextPosition>,
     pub text: String,
     pub start: u64,
     pub len: u64,
@@ -47,11 +49,10 @@ impl SessionEntryItem {
     pub fn from_hit(hit: Hit, reader_handle: &str, prefs: &UiPrefs) -> Self {
         let collapsed = prefs.default_collapse_tools_think
             && matches!(hit.kind, Kind::Thinking | Kind::ToolOutput);
+        let reader_lc = reader_handle.to_ascii_lowercase();
         let is_subagent = hit.session.as_ref().is_some_and(|session| {
-            !session
-                .0
-                .to_ascii_lowercase()
-                .starts_with(&reader_handle.to_ascii_lowercase())
+            let session_lc = session.0.to_ascii_lowercase();
+            !session_lc.starts_with(&reader_lc) && !reader_lc.starts_with(&session_lc)
         });
         Self {
             hit,
@@ -143,10 +144,16 @@ impl SessionReaderState {
         let mut next = self.active_query.clone()?;
         next.query.after = Some(cursor);
         next.query.filter.time = None;
+        self.begin_load_more_with(next.clone());
+        Some(next)
+    }
+
+    pub fn begin_load_more_with(&mut self, args: SearchArgs) {
+        self.active_query = Some(args);
+        self.loading = false;
         self.loading_more = true;
         self.error = None;
         self.ambiguous = None;
-        Some(next)
     }
 
     pub fn apply_first_page(&mut self, page: Page, prefs: &UiPrefs) {
@@ -216,10 +223,13 @@ impl SessionReaderState {
                 return None;
             }
             exp.loading = true;
+            exp.requested_from = from;
             exp.error = None;
         } else {
             item.inline_expansion = Some(InlineExpansion {
                 loading: true,
+                doc_index: None,
+                requested_from: None,
                 text: String::new(),
                 start: 0,
                 len: item.hit.len,
@@ -240,44 +250,63 @@ impl SessionReaderState {
     }
 
     /// Merges the `Show(before=0, after=0)` response into entry card `index`.
-    pub fn apply_inline_expand(&mut self, index: usize, shown: Shown) {
-        let Some(item) = self.entries.get_mut(index) else {
-            return;
-        };
-        let Some(entry) = shown.entries.into_iter().find(|entry| entry.named) else {
-            if let Some(exp) = &mut item.inline_expansion {
-                exp.loading = false;
-                exp.error = Some("entry not returned".to_owned());
-            }
-            return;
-        };
-
-        let matching_doc = entry
-            .docs
-            .iter()
-            .find(|doc| doc.kind == item.hit.kind && doc.tool == item.hit.tool)
-            .or_else(|| entry.docs.first());
-
-        let Some(doc) = matching_doc else {
-            if let Some(exp) = &mut item.inline_expansion {
-                exp.loading = false;
-                exp.more = None;
-            }
-            return;
-        };
-
+    ///
+    /// Returns a follow-up [`ShowArgs`] when earlier docs filled the response
+    /// before the target doc appeared and `entry.more` advances forward.
+    pub fn apply_inline_expand(&mut self, index: usize, shown: Shown) -> Option<ShowArgs> {
+        let item = self.entries.get_mut(index)?;
         let exp = item.inline_expansion.get_or_insert(InlineExpansion {
             loading: false,
+            doc_index: None,
+            requested_from: None,
             text: String::new(),
-            start: doc.start,
-            len: doc.len,
-            cut_at_ingest: doc.truncated,
-            redacted: entry.redacted,
+            start: 0,
+            len: item.hit.len,
+            cut_at_ingest: item.hit.truncated,
+            redacted: false,
             more: None,
             pretty_json: false,
             wrap: true,
             error: None,
         });
+        let Some(entry) = shown.entries.into_iter().find(|entry| entry.named) else {
+            exp.loading = false;
+            exp.error = Some("entry not returned".to_owned());
+            return None;
+        };
+
+        let first_doc = exp.requested_from.map_or(0, |pos| pos.doc);
+        let matched = if let Some(target_idx) = exp.doc_index {
+            entry.docs.iter().enumerate().find_map(|(offset, doc)| {
+                let doc_idx = first_doc.saturating_add(u32::try_from(offset).unwrap_or(0));
+                (doc_idx == target_idx).then_some((doc_idx, doc))
+            })
+        } else {
+            Self::find_matching_doc(&item.hit, first_doc, &entry.docs)
+        };
+
+        let Some((doc_idx, doc)) = matched else {
+            if let Some(next_pos) = entry.more
+                && Self::position_advances(exp.requested_from, next_pos)
+            {
+                exp.requested_from = Some(next_pos);
+                exp.more = Some(next_pos);
+                exp.loading = true;
+                exp.error = None;
+                return Some(ShowArgs {
+                    entry: item.hit.reference.0.clone(),
+                    before: 0,
+                    after: 0,
+                    from: Some(next_pos),
+                });
+            }
+            exp.loading = false;
+            exp.more = None;
+            exp.error = Some("matching doc not found in entry".to_owned());
+            return None;
+        };
+
+        exp.doc_index = Some(doc_idx);
         if exp.text.is_empty() {
             exp.start = doc.start;
             exp.text.clone_from(&doc.text);
@@ -296,11 +325,64 @@ impl SessionReaderState {
         exp.len = exp.len.max(doc.len);
         exp.cut_at_ingest |= doc.truncated;
         exp.redacted |= entry.redacted;
-        exp.more = entry.more;
+        exp.more = entry.more.filter(|pos| pos.doc == doc_idx);
         exp.pretty_json =
             item.hit.kind == Kind::ToolCall && PrettyJson::parse(&exp.text).is_valid_json;
         exp.loading = false;
         exp.error = None;
+        None
+    }
+
+    pub fn fail_inline_expand(&mut self, index: usize, message: String) {
+        if let Some(item) = self.entries.get_mut(index)
+            && let Some(exp) = &mut item.inline_expansion
+        {
+            exp.loading = false;
+            exp.error = Some(message);
+        }
+    }
+
+    fn find_matching_doc<'a>(
+        hit: &Hit,
+        first_doc: u32,
+        docs: &'a [taipe_core::search::ShownDoc],
+    ) -> Option<(u32, &'a taipe_core::search::ShownDoc)> {
+        let hit_start = u64::try_from(hit.snippet.start).unwrap_or(u64::MAX);
+        let hit_end = hit_start.saturating_add(hit.snippet.text.len() as u64);
+        let mut fallback: Option<(u32, &'a taipe_core::search::ShownDoc)> = None;
+
+        for (offset, doc) in docs.iter().enumerate() {
+            if doc.kind != hit.kind
+                || doc.tool != hit.tool
+                || doc.len != hit.len
+                || doc.truncated != hit.truncated
+            {
+                continue;
+            }
+            let doc_idx = first_doc.saturating_add(u32::try_from(offset).unwrap_or(0));
+            let doc_end = doc.start.saturating_add(doc.text.len() as u64);
+            let overlap_start = doc.start.max(hit_start);
+            let overlap_end = doc_end.min(hit_end);
+            if overlap_start < overlap_end {
+                let d_from = usize::try_from(overlap_start - doc.start).unwrap_or(usize::MAX);
+                let d_to = usize::try_from(overlap_end - doc.start).unwrap_or(usize::MAX);
+                let h_from = usize::try_from(overlap_start - hit_start).unwrap_or(usize::MAX);
+                let h_to = usize::try_from(overlap_end - hit_start).unwrap_or(usize::MAX);
+                if doc.text.get(d_from..d_to) == hit.snippet.text.get(h_from..h_to) {
+                    return Some((doc_idx, doc));
+                }
+            } else if fallback.is_none() {
+                fallback = Some((doc_idx, doc));
+            }
+        }
+        fallback
+    }
+
+    fn position_advances(previous: Option<TextPosition>, next: TextPosition) -> bool {
+        match previous {
+            None => true,
+            Some(prev) => (next.doc, next.offset) > (prev.doc, prev.offset),
+        }
     }
 
     pub fn to_route(
@@ -410,6 +492,7 @@ impl SessionsState {
         let mut next = self.active_query.clone()?;
         next.query.after = Some(cursor);
         next.query.filter.time = None;
+        self.active_query = Some(next.clone());
         self.loading_more = true;
         self.error = None;
         Some(next)
@@ -583,5 +666,173 @@ mod tests {
         let next = sessions.begin_list_more().unwrap();
         assert_eq!(next.query.after, Some(c1));
         assert!(next.query.filter.time.is_none());
+        assert_eq!(
+            sessions.active_query.as_ref().unwrap().query.after,
+            next.query.after
+        );
+    }
+
+    #[test]
+    fn full_handle_in_reader_matches_short_printed_prefix_as_main_session() {
+        let prefs = UiPrefs::default();
+        let full_handle = "0d54d8fc0102030405060708090a0b0c";
+        let mut reader =
+            SessionReaderState::from_route(&SessionRoute::new(RouteTopic::Default, full_handle));
+        reader.apply_first_page(
+            Page {
+                hits: vec![
+                    hit("zzzzzzzz", Kind::Prompt, "0d54d8fc", "main", 4),
+                    hit("yyyyyyyy", Kind::Response, "aa11bb22", "sub", 3),
+                ],
+                next: None,
+            },
+            &prefs,
+        );
+        assert!(!reader.entries[0].is_subagent);
+        assert!(reader.entries[1].is_subagent);
+        assert_eq!(reader.subagent_handles(), vec!["aa11bb22".to_owned()]);
+    }
+
+    #[test]
+    fn inline_expand_pages_past_earlier_docs_and_clears_sibling_more() {
+        let prefs = UiPrefs::default();
+        let mut reader =
+            SessionReaderState::from_route(&SessionRoute::new(RouteTopic::Default, "0d54d8fc"));
+        reader.apply_first_page(
+            Page {
+                hits: vec![hit(
+                    "xxxxxxxx",
+                    Kind::ToolOutput,
+                    "0d54d8fc",
+                    "target-body",
+                    16,
+                )],
+                next: None,
+            },
+            &prefs,
+        );
+
+        let req1 = reader.begin_inline_expand(0).unwrap();
+        assert_eq!(req1.from, None);
+
+        let follow_up = reader
+            .apply_inline_expand(
+                0,
+                Shown {
+                    entries: vec![ShownEntry {
+                        reference: Printed("xxxxxxxx".to_owned()),
+                        named: true,
+                        redacted: false,
+                        docs: vec![ShownDoc {
+                            kind: Kind::Thinking,
+                            ts: None,
+                            session: Some(Printed("0d54d8fc".to_owned())),
+                            tool: None,
+                            text: "unrelated thinking".to_owned(),
+                            start: 0,
+                            len: 18,
+                            truncated: false,
+                        }],
+                        more: Some(TextPosition { doc: 1, offset: 0 }),
+                    }],
+                    more_before: false,
+                    more_after: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(follow_up.from, Some(TextPosition { doc: 1, offset: 0 }));
+        assert!(reader.entries[0].inline_expansion.as_ref().unwrap().loading);
+
+        let follow_up2 = reader.apply_inline_expand(
+            0,
+            Shown {
+                entries: vec![ShownEntry {
+                    reference: Printed("xxxxxxxx".to_owned()),
+                    named: true,
+                    redacted: false,
+                    docs: vec![
+                        ShownDoc {
+                            kind: Kind::ToolOutput,
+                            ts: None,
+                            session: Some(Printed("0d54d8fc".to_owned())),
+                            tool: Some("Bash".to_owned()),
+                            text: "other-body-12345".to_owned(),
+                            start: 0,
+                            len: 16,
+                            truncated: false,
+                        },
+                        ShownDoc {
+                            kind: Kind::ToolOutput,
+                            ts: None,
+                            session: Some(Printed("0d54d8fc".to_owned())),
+                            tool: Some("Bash".to_owned()),
+                            text: "target-body-1234".to_owned(),
+                            start: 0,
+                            len: 16,
+                            truncated: false,
+                        },
+                    ],
+                    more: Some(TextPosition { doc: 3, offset: 0 }),
+                }],
+                more_before: false,
+                more_after: false,
+            },
+        );
+        assert_eq!(follow_up2, None);
+        let exp = reader.entries[0].inline_expansion.as_ref().unwrap();
+        assert!(!exp.loading);
+        assert_eq!(exp.doc_index, Some(2));
+        assert_eq!(exp.text, "target-body-1234");
+        assert_eq!(exp.more, None);
+    }
+
+    #[test]
+    fn inline_expand_reports_missing_doc_and_failure() {
+        let prefs = UiPrefs::default();
+        let mut reader =
+            SessionReaderState::from_route(&SessionRoute::new(RouteTopic::Default, "0d54d8fc"));
+        reader.apply_first_page(
+            Page {
+                hits: vec![hit("yyyyyyyy", Kind::ToolOutput, "0d54d8fc", "missing", 9)],
+                next: None,
+            },
+            &prefs,
+        );
+
+        let _ = reader.begin_inline_expand(0).unwrap();
+        let next = reader.apply_inline_expand(
+            0,
+            Shown {
+                entries: vec![ShownEntry {
+                    reference: Printed("yyyyyyyy".to_owned()),
+                    named: true,
+                    redacted: false,
+                    docs: vec![ShownDoc {
+                        kind: Kind::Prompt,
+                        ts: None,
+                        session: None,
+                        tool: None,
+                        text: "wrong".to_owned(),
+                        start: 0,
+                        len: 5,
+                        truncated: false,
+                    }],
+                    more: None,
+                }],
+                more_before: false,
+                more_after: false,
+            },
+        );
+        assert_eq!(next, None);
+        let err_exp = reader.entries[0].inline_expansion.as_ref().unwrap();
+        assert!(!err_exp.loading);
+        assert!(err_exp.error.is_some());
+        assert_eq!(err_exp.text, "");
+
+        let _ = reader.begin_inline_expand(0).unwrap();
+        reader.fail_inline_expand(0, "boom".to_owned());
+        let failed = reader.entries[0].inline_expansion.as_ref().unwrap();
+        assert!(!failed.loading);
+        assert_eq!(failed.error.as_deref(), Some("boom"));
     }
 }

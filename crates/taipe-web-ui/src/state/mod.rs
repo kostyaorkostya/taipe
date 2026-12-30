@@ -309,14 +309,36 @@ impl AppState {
         vec![AppEffect::SavePrefs(self.prefs.to_json())]
     }
 
-    /// Applies a `List` response page; keeps the active route in sync if the
-    /// default topic resolves to the first listed topic.
-    pub fn on_topics_page(&mut self, page: TopicPage, append: bool) -> Vec<AppEffect> {
+    /// Applies a `List` response page, updating the active route and
+    /// re-dispatching on the resolved topic if `RouteTopic::Default` resolves
+    /// to the first listed topic.
+    pub fn on_topics_page(
+        &mut self,
+        page: TopicPage,
+        append: bool,
+        now: JiffTimestamp,
+    ) -> Vec<AppEffect> {
         let prev = self.topics.selected;
         self.topics.apply_page(page, append);
         if prev != self.topics.selected {
             self.route = self.route.clone().with_topic(self.topics.selected);
-            return vec![AppEffect::SetHash(self.route.to_hash())];
+            if let Some(show) = &mut self.show {
+                show.topic = self.topics.selected;
+            }
+            let mut effects = vec![AppEffect::SetHash(self.route.to_hash())];
+            if self.auth.is_authenticated() {
+                Self::cancel_view_slots(
+                    &mut effects,
+                    &[
+                        RequestSlot::Search,
+                        RequestSlot::Show,
+                        RequestSlot::Sessions,
+                        RequestSlot::Session,
+                    ],
+                );
+                effects.extend(self.dispatch_current_route(now));
+            }
+            return effects;
         }
         Vec::new()
     }
@@ -330,18 +352,94 @@ impl AppState {
         }
     }
 
-    /// Navigates to `route`, syncs local view state, updates the URL hash, and
-    /// enqueues requests if authenticated.
+    /// Navigates to `route`, clears stale cross-topic or cross-view state,
+    /// cancels abandoned request slots, updates the URL hash, and enqueues
+    /// requests if authenticated.
     pub fn navigate(&mut self, route: Route, now: JiffTimestamp) -> Vec<AppEffect> {
-        let hash = route.to_hash();
-        self.topics.selected = route.topic();
-        self.route = route;
+        let prev_topic = self.topics.selected;
+        let prev_route = std::mem::replace(&mut self.route, route);
+        self.topics.selected = self.route.topic();
+        let mut effects = vec![AppEffect::SetHash(self.route.to_hash())];
+        self.clear_stale_state_on_navigate(prev_topic, &prev_route, &mut effects);
         self.sync_views_to_current_route();
-        let mut effects = vec![AppEffect::SetHash(hash)];
         if self.auth.is_authenticated() {
             effects.extend(self.dispatch_current_route(now));
         }
         effects
+    }
+
+    fn clear_stale_state_on_navigate(
+        &mut self,
+        prev_topic: RouteTopic,
+        prev_route: &Route,
+        effects: &mut Vec<AppEffect>,
+    ) {
+        let authed = self.auth.is_authenticated();
+        if prev_topic != self.topics.selected {
+            self.hits = HitsState::default();
+            self.sessions = SessionsState::default();
+            self.show = None;
+            if authed {
+                Self::cancel_view_slots(
+                    effects,
+                    &[
+                        RequestSlot::Search,
+                        RequestSlot::Show,
+                        RequestSlot::Sessions,
+                        RequestSlot::Session,
+                    ],
+                );
+            }
+            return;
+        }
+
+        let mut slots = Vec::new();
+        if matches!(prev_route, Route::Search(_)) && !matches!(self.route, Route::Search(_)) {
+            slots.push(RequestSlot::Search);
+            if !matches!(self.route, Route::Show(_)) {
+                self.show = None;
+                slots.push(RequestSlot::Show);
+            }
+        }
+        if matches!(prev_route, Route::Show(_))
+            && !matches!(self.route, Route::Show(_))
+            && !matches!(&self.route, Route::Search(s) if s.selected.is_some())
+        {
+            self.show = None;
+            slots.push(RequestSlot::Show);
+        }
+        if let Route::Search(search_route) = &self.route {
+            if search_route.selected.is_none() {
+                self.show = None;
+                slots.push(RequestSlot::Show);
+            }
+            if !Self::search_route_has_query(search_route) {
+                self.hits = HitsState::default();
+                slots.push(RequestSlot::Search);
+            }
+        }
+        if matches!(prev_route, Route::Sessions(_) | Route::Session(_))
+            && !matches!(self.route, Route::Sessions(_) | Route::Session(_))
+        {
+            slots.push(RequestSlot::Sessions);
+            slots.push(RequestSlot::Session);
+        } else if matches!(prev_route, Route::Session(_))
+            && matches!(self.route, Route::Sessions(_))
+        {
+            slots.push(RequestSlot::Session);
+        }
+        if authed {
+            Self::cancel_view_slots(effects, &slots);
+        }
+    }
+
+    fn cancel_view_slots(effects: &mut Vec<AppEffect>, slots: &[RequestSlot]) {
+        for &slot in slots {
+            let effect = AppEffect::CancelSlot(slot);
+            if !effects.contains(&effect) {
+                effects.push(effect);
+            }
+        }
     }
 
     /// Selects `topic`, resetting cursor and split selection on `Search` and
@@ -398,20 +496,21 @@ impl AppState {
     /// Applies a verified search page, auto-opening the first hit in the split
     /// `Show` pane on a first page.
     pub fn on_search_page(&mut self, page: Page, is_load_more: bool) -> Vec<AppEffect> {
+        let Route::Search(search_route) = &self.route else {
+            return Vec::new();
+        };
         if is_load_more {
             self.hits.apply_next_page(page);
             return Vec::new();
         }
-        let deep_linked = match &self.route {
-            Route::Search(route) => route.selected.clone(),
-            _ => None,
-        };
+        let deep_linked = search_route.selected.clone();
         let to_open = self.hits.apply_first_page(page, deep_linked.as_deref());
         let Some(reference) = to_open else {
             self.show = None;
             return Vec::new();
         };
         if let Some(existing) = &self.show
+            && existing.topic == self.topics.selected
             && existing.requested_ref.eq_ignore_ascii_case(&reference)
             && (existing.loading || !existing.entries.is_empty())
         {
@@ -421,6 +520,7 @@ impl AppState {
     }
 
     pub fn on_search_error(&mut self, err: &DeliverError) {
+        let was_load_more = self.hits.loading_more;
         self.hits.loading = false;
         self.hits.loading_more = false;
         let had_cursor = self
@@ -451,6 +551,7 @@ impl AppState {
                 candidates: candidates.clone(),
                 more: *more,
                 pending_cursor,
+                for_load_more: was_load_more,
             });
             self.hits.error = None;
             return;
@@ -459,10 +560,22 @@ impl AppState {
         self.hits.error = Some(ViewError::from_deliver_error(err, had_cursor));
     }
 
+    pub fn on_sessions_error(&mut self, err: &DeliverError) {
+        self.sessions.loading = false;
+        self.sessions.loading_more = false;
+        let had_cursor = self
+            .sessions
+            .active_query
+            .as_ref()
+            .is_some_and(|args| args.query.after.is_some());
+        self.sessions.error = Some(ViewError::from_deliver_error(err, had_cursor));
+    }
+
     pub fn on_session_error(&mut self, err: &DeliverError) {
         let Some(reader) = &mut self.sessions.reader else {
             return;
         };
+        let was_load_more = reader.loading_more;
         reader.loading = false;
         reader.loading_more = false;
         let had_cursor = reader
@@ -485,6 +598,7 @@ impl AppState {
                 candidates: candidates.clone(),
                 more: *more,
                 pending_cursor,
+                for_load_more: was_load_more,
             });
             reader.error = None;
             return;
@@ -512,6 +626,7 @@ impl AppState {
                 candidates: candidates.clone(),
                 more: *more,
                 pending_cursor: None,
+                for_load_more: false,
             });
             show.error = None;
             return;
@@ -566,8 +681,20 @@ impl AppState {
         } else {
             None
         };
+        let keep_pagination = ambiguous.for_load_more && preserved_cursor.is_some();
         let args = self.search_form.validate(now, preserved_cursor.clone())?;
-        let route_cursor = preserved_cursor.map(Cursor);
+        let route_cursor = if keep_pagination {
+            match &self.route {
+                Route::Search(existing) => existing.cursor.clone(),
+                _ => None,
+            }
+        } else {
+            preserved_cursor.map(Cursor)
+        };
+        if !keep_pagination && route_cursor.is_some() {
+            self.search_form.since.clear();
+            self.search_form.until.clear();
+        }
         let mut route =
             self.search_form
                 .to_route(self.topics.selected, route_cursor.clone(), None)?;
@@ -576,7 +703,11 @@ impl AppState {
             route.until = None;
         }
         self.route = Route::Search(route);
-        self.hits.begin_search(args.clone());
+        if keep_pagination {
+            self.hits.begin_load_more_with(args.clone());
+        } else {
+            self.hits.begin_search(args.clone());
+        }
         let mut effects = vec![AppEffect::SetHash(self.route.to_hash())];
         if self.auth.is_authenticated() {
             effects.push(AppEffect::enqueue(
@@ -609,9 +740,22 @@ impl AppState {
         } else {
             None
         };
+        let keep_pagination = ambiguous.for_load_more && preserved_cursor.is_some();
         let args = reader.build_query(preserved_cursor.clone())?;
-        let route = reader.to_route(self.topics.selected, preserved_cursor.map(Cursor));
-        reader.begin_load(args.clone());
+        let route_cursor = if keep_pagination {
+            match &self.route {
+                Route::Session(existing) => existing.cursor.clone(),
+                _ => None,
+            }
+        } else {
+            preserved_cursor.map(Cursor)
+        };
+        let route = reader.to_route(self.topics.selected, route_cursor);
+        if keep_pagination {
+            reader.begin_load_more_with(args.clone());
+        } else {
+            reader.begin_load(args.clone());
+        }
         self.route = Route::Session(route);
         let mut effects = vec![AppEffect::SetHash(self.route.to_hash())];
         if self.auth.is_authenticated() {
@@ -731,18 +875,33 @@ impl AppState {
         match &self.route {
             Route::Search(route) => self
                 .search_form
-                .to_route(self.topics.selected, route.cursor.clone(), None)
+                .to_route(self.topics.selected, None, None)
                 .map_or_else(
                     |_| self.route.to_query_command(),
-                    |r| Route::Search(r).to_query_command(),
+                    |mut live| {
+                        if Self::search_matches_cursor_route(&live, route) {
+                            live.cursor.clone_from(&route.cursor);
+                        }
+                        Route::Search(live).to_query_command()
+                    },
                 )
                 .format_cli(),
             Route::Sessions(route) => self
                 .sessions
-                .to_route(self.topics.selected, route.cursor.clone())
+                .to_route(self.topics.selected, None)
                 .map_or_else(
                     |_| self.route.to_query_command(),
-                    |r| Route::Sessions(r).to_query_command(),
+                    |mut live| {
+                        if route.cursor.is_some()
+                            && live.topic == route.topic
+                            && live.limit == route.limit
+                            && live.since.is_none()
+                            && live.until.is_none()
+                        {
+                            live.cursor.clone_from(&route.cursor);
+                        }
+                        Route::Sessions(live).to_query_command()
+                    },
                 )
                 .format_cli(),
             Route::Session(route) => self
@@ -752,8 +911,16 @@ impl AppState {
                 .map_or_else(
                     || self.route.to_query_command(),
                     |reader| {
-                        Route::Session(reader.to_route(self.topics.selected, route.cursor.clone()))
-                            .to_query_command()
+                        let mut live = reader.to_route(self.topics.selected, None);
+                        if route.cursor.is_some()
+                            && live.topic == route.topic
+                            && live.handle == route.handle
+                            && live.kinds == route.kinds
+                            && live.limit == route.limit
+                        {
+                            live.cursor.clone_from(&route.cursor);
+                        }
+                        Route::Session(live).to_query_command()
                     },
                 )
                 .format_cli(),
@@ -761,6 +928,22 @@ impl AppState {
                 .copy_show_cli()
                 .unwrap_or_else(|| self.route.to_query_command().format_cli()),
         }
+    }
+
+    fn search_matches_cursor_route(live: &SearchRoute, route: &SearchRoute) -> bool {
+        route.cursor.is_some()
+            && live.topic == route.topic
+            && live.terms == route.terms
+            && live.exclude == route.exclude
+            && live.order == route.order
+            && live.collapse == route.collapse
+            && live.sessions == route.sessions
+            && live.exclude_sessions == route.exclude_sessions
+            && live.kinds == route.kinds
+            && live.tools == route.tools
+            && live.limit == route.limit
+            && live.since.is_none()
+            && live.until.is_none()
     }
 
     pub fn copy_show_cli(&self) -> Option<String> {
@@ -795,23 +978,45 @@ impl AppState {
             ShortcutAction::FocusSearch => vec![AppEffect::FocusSearchInput],
             ShortcutAction::FocusJump => vec![AppEffect::FocusJumpInput],
             ShortcutAction::ToggleFilters => {
-                self.search_form.toggle_filters();
+                if matches!(self.route, Route::Search(_)) {
+                    self.search_form.toggle_filters();
+                }
                 Vec::new()
             }
             ShortcutAction::SwitchToSearch => self.switch_to_search_tab(now),
             ShortcutAction::SwitchToSessions => self.switch_to_sessions_tab(now),
-            ShortcutAction::SelectNext => self
-                .hits
-                .select_next()
-                .map(|hit| hit.reference.0.clone())
-                .map_or_else(Vec::new, |r| self.open_split_show(r)),
-            ShortcutAction::SelectPrev => self
-                .hits
-                .select_prev()
-                .map(|hit| hit.reference.0.clone())
-                .map_or_else(Vec::new, |r| self.open_split_show(r)),
-            ShortcutAction::LoadEarlier => self.enqueue_show_context(true),
-            ShortcutAction::LoadLater => self.enqueue_show_context(false),
+            ShortcutAction::SelectNext => {
+                if !matches!(self.route, Route::Search(_)) {
+                    return Vec::new();
+                }
+                self.hits
+                    .select_next()
+                    .map(|hit| hit.reference.0.clone())
+                    .map_or_else(Vec::new, |r| self.open_split_show(r))
+            }
+            ShortcutAction::SelectPrev => {
+                if !matches!(self.route, Route::Search(_)) {
+                    return Vec::new();
+                }
+                self.hits
+                    .select_prev()
+                    .map(|hit| hit.reference.0.clone())
+                    .map_or_else(Vec::new, |r| self.open_split_show(r))
+            }
+            ShortcutAction::LoadEarlier => {
+                if matches!(self.route, Route::Search(_) | Route::Show(_)) {
+                    self.enqueue_show_context(true)
+                } else {
+                    Vec::new()
+                }
+            }
+            ShortcutAction::LoadLater => {
+                if matches!(self.route, Route::Search(_) | Route::Show(_)) {
+                    self.enqueue_show_context(false)
+                } else {
+                    Vec::new()
+                }
+            }
             ShortcutAction::CopyCli => vec![AppEffect::CopyToClipboard(self.copy_cli())],
             ShortcutAction::Escape | ShortcutAction::ToggleShortcutsHelp => Vec::new(),
         }
@@ -931,9 +1136,8 @@ impl AppState {
         }
     }
 
-    fn dispatch_search_route(&mut self, route: &SearchRoute, now: JiffTimestamp) -> Vec<AppEffect> {
-        let mut effects = Vec::new();
-        let has_query = !route.terms.is_empty()
+    fn search_route_has_query(route: &SearchRoute) -> bool {
+        !route.terms.is_empty()
             || !route.exclude.is_empty()
             || !route.kinds.is_empty()
             || !route.tools.is_empty()
@@ -941,8 +1145,12 @@ impl AppState {
             || !route.exclude_sessions.is_empty()
             || route.since.is_some()
             || route.until.is_some()
-            || route.cursor.is_some();
-        if has_query {
+            || route.cursor.is_some()
+    }
+
+    fn dispatch_search_route(&mut self, route: &SearchRoute, now: JiffTimestamp) -> Vec<AppEffect> {
+        let mut effects = Vec::new();
+        if Self::search_route_has_query(route) {
             match self
                 .search_form
                 .validate(now, route.cursor.as_ref().map(|c| c.0.clone()))
@@ -1429,12 +1637,13 @@ mod tests {
                 more: false,
             },
             false,
+            now(),
         );
         assert_eq!(
             app.topics.selected.topic_id(),
             Some(TopicId(TOPIC_A.parse::<HexTopicId>().unwrap().0.0))
         );
-        assert_eq!(topic_effects.len(), 1);
+        assert!(topic_effects.contains(&AppEffect::SetHash(app.route.to_hash())));
     }
 
     #[test]
@@ -1537,5 +1746,316 @@ mod tests {
         );
         assert_eq!(after_search, []);
         assert_eq!(app.hits.selected_index, Some(1));
+    }
+
+    #[test]
+    fn paginated_load_more_ambiguous_and_deadline_preserve_cursor_and_append() {
+        let mut app = AppState::default();
+        let _ = app.on_authenticated(now());
+        app.search_form.query_input = "error".to_owned();
+        app.search_form.sessions = vec!["0d".to_owned()];
+        app.search_form.since = "7d".to_owned();
+        let _ = app.submit_search(now()).unwrap();
+
+        let c1 = SealedCursor::new(b"page2-cursor".to_vec().into()).unwrap();
+        let _ = app.on_search_page(
+            Page {
+                hits: vec![sample_hit("zzzzzzzz")],
+                next: Some(c1.clone()),
+            },
+            false,
+        );
+
+        let next_args = app.hits.begin_load_more().unwrap();
+        assert_eq!(next_args.query.after, Some(c1.clone()));
+        assert_eq!(
+            app.hits.active_query.as_ref().unwrap().query.after,
+            Some(c1.clone())
+        );
+
+        app.on_search_error(&DeliverError::Failure(Failure::Deadline));
+        assert!(app.hits.error.as_ref().unwrap().can_restart_from_first_page);
+
+        let _ = app.hits.begin_load_more().unwrap();
+        app.on_search_error(&DeliverError::Failure(Failure::Ambiguous {
+            input: Some(Input::Session(0)),
+            candidates: vec![candidate("0d54d8fc", true), candidate("0d99aaaa", false)],
+            more: false,
+        }));
+        let amb = app.hits.ambiguous.as_ref().unwrap();
+        assert_eq!(amb.pending_cursor, Some(c1.clone()));
+        assert!(amb.for_load_more);
+
+        let effects = app
+            .select_ambiguous_candidate(AmbiguousTarget::Search, 0, now())
+            .unwrap();
+        assert!(app.hits.loading_more);
+        assert!(!app.hits.loading);
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            AppEffect::Enqueue { slot: RequestSlot::Search, payload }
+                if matches!(payload.as_ref(), QueryPayload::Search { args, .. } if args.query.after == Some(c1.clone()))
+        )));
+        let _ = app.on_search_page(
+            Page {
+                hits: vec![sample_hit("yyyyyyyy")],
+                next: None,
+            },
+            app.hits.loading_more,
+        );
+        assert_eq!(app.hits.hits.len(), 2);
+
+        let _ = app.navigate(
+            Route::Session(SessionRoute::new(RouteTopic::Default, "0d")),
+            now(),
+        );
+        let sc1 = SealedCursor::new(b"sess-p2".to_vec().into()).unwrap();
+        app.sessions.reader.as_mut().unwrap().apply_first_page(
+            Page {
+                hits: vec![sample_hit("zzzzzzzz")],
+                next: Some(sc1.clone()),
+            },
+            &app.prefs,
+        );
+        let _ = app
+            .sessions
+            .reader
+            .as_mut()
+            .unwrap()
+            .begin_load_more()
+            .unwrap();
+        app.on_session_error(&DeliverError::Failure(Failure::Ambiguous {
+            input: Some(Input::Session(0)),
+            candidates: vec![candidate("0d54d8fc", true), candidate("0d99aaaa", false)],
+            more: false,
+        }));
+        let effects = app
+            .select_ambiguous_candidate(AmbiguousTarget::Session, 0, now())
+            .unwrap();
+        assert!(app.sessions.reader.as_ref().unwrap().loading_more);
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            AppEffect::Enqueue { slot: RequestSlot::Session, payload }
+                if matches!(payload.as_ref(), QueryPayload::Search { args, .. } if args.query.after == Some(sc1.clone()))
+        )));
+
+        let _ = app.navigate(Route::Sessions(SessionsRoute::default()), now());
+        let slc = SealedCursor::new(b"list-p2".to_vec().into()).unwrap();
+        app.sessions.apply_list_first_page(Page {
+            hits: vec![sample_hit("zzzzzzzz")],
+            next: Some(slc),
+        });
+        let _ = app.sessions.begin_list_more().unwrap();
+        app.on_sessions_error(&DeliverError::Failure(Failure::Deadline));
+        assert!(
+            app.sessions
+                .error
+                .as_ref()
+                .unwrap()
+                .can_restart_from_first_page
+        );
+    }
+
+    #[test]
+    fn copy_cli_never_combines_cursor_with_time_range_or_stale_edited_form() {
+        let c1 = Cursor(SealedCursor::new(b"cursor-page".to_vec().into()).unwrap());
+        let route_both = Route::Search(SearchRoute {
+            topic: RouteTopic::Default,
+            terms: vec!["error".to_owned()],
+            since: Some("7d".parse().unwrap()),
+            until: Some("1h".parse().unwrap()),
+            cursor: Some(c1.clone()),
+            ..SearchRoute::default()
+        });
+        let cli = route_both.to_query_command().format_cli();
+        assert!(cli.contains("--cursor"), "{cli}");
+        assert!(!cli.contains("--since"), "{cli}");
+        assert!(!cli.contains("--until"), "{cli}");
+
+        let sessions_both = Route::Sessions(SessionsRoute {
+            topic: RouteTopic::Default,
+            since: Some("7d".parse().unwrap()),
+            until: Some("1h".parse().unwrap()),
+            limit: 20,
+            cursor: Some(c1.clone()),
+        });
+        let scli = sessions_both.to_query_command().format_cli();
+        assert!(scli.contains("--cursor"), "{scli}");
+        assert!(!scli.contains("--since"), "{scli}");
+
+        let mut app = AppState::new(
+            UiPrefs::default(),
+            Route::Search(SearchRoute {
+                topic: RouteTopic::Default,
+                terms: vec!["error".to_owned()],
+                cursor: Some(c1),
+                ..SearchRoute::default()
+            }),
+        );
+        assert!(app.copy_cli().contains("--cursor"));
+        app.search_form.query_input = "panic".to_owned();
+        let edited_cli = app.copy_cli();
+        assert!(edited_cli.contains("panic"), "{edited_cli}");
+        assert!(!edited_cli.contains("--cursor"), "{edited_cli}");
+    }
+
+    #[test]
+    fn multi_topic_default_route_redispatches_after_topics_list_resolves() {
+        let mut app = AppState::new(
+            UiPrefs::default(),
+            Route::Show(ShowRoute::new(RouteTopic::Default, "zyxwvuts")),
+        );
+        let _ = app.on_authenticated(now());
+        app.on_show_error(&DeliverError::Failure(Failure::Denied));
+        assert!(app.show.as_ref().unwrap().error.is_some());
+
+        let effects = app.on_topics_page(
+            TopicPage {
+                topics: vec![
+                    topic(TOPIC_A, "agents", true, true),
+                    topic(TOPIC_B, "ops", true, true),
+                ],
+                more: false,
+            },
+            false,
+            now(),
+        );
+        let expected_topic = TOPIC_A.parse::<HexTopicId>().unwrap();
+        assert_eq!(app.route.topic(), RouteTopic::Id(expected_topic));
+        assert_eq!(
+            app.show.as_ref().unwrap().topic,
+            RouteTopic::Id(expected_topic)
+        );
+        assert!(app.show.as_ref().unwrap().error.is_none());
+        assert!(effects.contains(&AppEffect::CancelSlot(RequestSlot::Show)));
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            AppEffect::Enqueue { slot: RequestSlot::Show, payload }
+                if matches!(payload.as_ref(), QueryPayload::Show { topic: Some(id), args } if *id == expected_topic.0 && args.entry == "zyxwvuts")
+        )));
+    }
+
+    #[test]
+    fn navigate_clears_stale_cross_topic_and_cross_view_state_and_cancels_slots() {
+        let topic_a = RouteTopic::Id(TOPIC_A.parse().unwrap());
+        let topic_b = RouteTopic::Id(TOPIC_B.parse().unwrap());
+        let mut app = AppState::default();
+        let _ = app.on_authenticated(now());
+        let _ = app.navigate(
+            Route::Search(SearchRoute {
+                topic: topic_a,
+                terms: vec!["error".to_owned()],
+                ..SearchRoute::default()
+            }),
+            now(),
+        );
+        let _ = app.on_search_page(
+            Page {
+                hits: vec![sample_hit("zzzzzzzz")],
+                next: None,
+            },
+            false,
+        );
+        assert!(app.show.is_some());
+        assert_eq!(app.hits.hits.len(), 1);
+
+        let effects = app.select_topic(topic_b, now());
+        assert!(effects.contains(&AppEffect::CancelSlot(RequestSlot::Search)));
+        assert!(effects.contains(&AppEffect::CancelSlot(RequestSlot::Show)));
+        assert!(effects.contains(&AppEffect::CancelSlot(RequestSlot::Sessions)));
+        assert!(effects.contains(&AppEffect::CancelSlot(RequestSlot::Session)));
+        assert_eq!(app.hits.hits, []);
+        assert!(app.show.is_none());
+
+        let show_effects = app.navigate(Route::Show(ShowRoute::new(topic_b, "yyyyyyyy")), now());
+        assert!(show_effects.contains(&AppEffect::CancelSlot(RequestSlot::Search)));
+        let ignored = app.on_search_page(
+            Page {
+                hits: vec![sample_hit("xxxxxxxx")],
+                next: None,
+            },
+            false,
+        );
+        assert_eq!(ignored, []);
+        assert_eq!(app.hits.hits, []);
+    }
+
+    #[test]
+    fn keyboard_shortcuts_are_gated_by_active_route() {
+        let mut app = AppState::default();
+        let _ = app.on_authenticated(now());
+        let key = |k: &'static str| KeyInput {
+            key: k,
+            ctrl: false,
+            alt: false,
+            meta: false,
+            input_focused: false,
+        };
+
+        let _ = app.on_search_page(
+            Page {
+                hits: vec![sample_hit("zzzzzzzz"), sample_hit("yyyyyyyy")],
+                next: None,
+            },
+            false,
+        );
+        app.apply_show_initial(Shown {
+            entries: vec![ShownEntry {
+                reference: Printed("zzzzzzzz".to_owned()),
+                named: true,
+                redacted: false,
+                docs: vec![ShownDoc {
+                    kind: Kind::Prompt,
+                    ts: None,
+                    session: None,
+                    tool: None,
+                    text: "hi".to_owned(),
+                    start: 0,
+                    len: 2,
+                    truncated: false,
+                }],
+                more: None,
+            }],
+            more_before: true,
+            more_after: true,
+        });
+
+        let _ = app.navigate(
+            Route::Show(ShowRoute::new(RouteTopic::Default, "zzzzzzzz")),
+            now(),
+        );
+        app.apply_show_initial(Shown {
+            entries: vec![ShownEntry {
+                reference: Printed("zzzzzzzz".to_owned()),
+                named: true,
+                redacted: false,
+                docs: vec![ShownDoc {
+                    kind: Kind::Prompt,
+                    ts: None,
+                    session: None,
+                    tool: None,
+                    text: "hi".to_owned(),
+                    start: 0,
+                    len: 2,
+                    truncated: false,
+                }],
+                more: None,
+            }],
+            more_before: true,
+            more_after: true,
+        });
+        assert_eq!(app.handle_key(key("j"), now()), []);
+        assert_eq!(app.handle_key(key("k"), now()), []);
+        let before_filters = app.search_form.filters_expanded;
+        assert_eq!(app.handle_key(key("f"), now()), []);
+        assert_eq!(app.search_form.filters_expanded, before_filters);
+        assert_ne!(app.handle_key(key("["), now()), []);
+
+        let _ = app.navigate(Route::Sessions(SessionsRoute::default()), now());
+        assert_eq!(app.handle_key(key("j"), now()), []);
+        assert_eq!(app.handle_key(key("k"), now()), []);
+        assert_eq!(app.handle_key(key("["), now()), []);
+        assert_eq!(app.handle_key(key("]"), now()), []);
+        assert_eq!(app.handle_key(key("f"), now()), []);
     }
 }
