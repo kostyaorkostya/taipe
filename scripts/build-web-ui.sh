@@ -42,7 +42,9 @@ fi
 cargo_home=${CARGO_HOME:-$HOME/.cargo}
 sysroot=$(rustc --print sysroot)
 rustc_commit=$(rustc -vV | sed -n 's/^commit-hash: //p')
-target_dir=$(cargo metadata --locked --format-version 1 --no-deps | jq -r .target_directory)
+
+cargo fetch --locked
+target_dir=$(cargo metadata --locked --offline --format-version 1 --no-deps | jq -r .target_directory)
 
 # rustc applies the last matching --remap-path-prefix, so the general
 # prefixes come before the ones nested inside them.
