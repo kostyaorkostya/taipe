@@ -152,9 +152,9 @@ impl Connection {
 }
 
 /// Runs the `web` server process on `listener` and `mux_stream` until `stop`
-/// signals shutdown and active WebSocket streams finish draining, or until the
-/// `web-bridge` channel fails.
-#[allow(
+/// signals shutdown and active WebSocket connections finish draining, or until
+/// the `web-bridge` channel fails.
+#[expect(
     clippy::too_many_arguments,
     reason = "each is a part the process hands the web server"
 )]
@@ -210,7 +210,7 @@ impl<'a> WebDriver<'a> {
     const READ_SCRATCH: usize = 16 << 10;
     const MUX_READ_SCRATCH: usize = 32 << 10;
 
-    #[allow(
+    #[expect(
         clippy::too_many_arguments,
         reason = "each is a part the process hands the web server"
     )]
@@ -264,7 +264,7 @@ impl<'a> WebDriver<'a> {
         loop {
             let now = self.clock.now();
             self.expire_connections(now)?;
-            self.flush_ws_to_mux(now)?;
+            self.flush_ws_to_mux()?;
             self.flush_mux_outbound()?;
 
             if let Some(deadline) = self.post_eof_deadline
@@ -282,66 +282,18 @@ impl<'a> WebDriver<'a> {
             let timeout = self.next_timeout(now);
             self.beating.beat();
 
-            let accepting = self.should_accept(now);
-            let mux_present = self.mux_stream.is_some();
-            let mux_wants_write = mux_present && self.mux.outbound_len() > 0;
-
-            let (stopped, mux_ready, accept_ready, conn_revents) = {
-                let mut polled = Vec::with_capacity(
-                    1 + usize::from(mux_present) + usize::from(accepting) + self.connections.len(),
-                );
-                polled.push(PollFd::new(&self.stop, PollFlags::IN));
-                if let Some(mux_stream) = &self.mux_stream {
-                    let mut flags = PollFlags::IN;
-                    if mux_wants_write {
-                        flags |= PollFlags::OUT;
-                    }
-                    polled.push(PollFd::new(mux_stream, flags));
-                }
-                if accepting {
-                    polled.push(PollFd::new(self.listener, PollFlags::IN));
-                }
-                let mut flags_list = Vec::with_capacity(self.connections.len());
-                for conn in &mut self.connections {
-                    flags_list.push(Self::conn_poll_flags(
-                        conn,
-                        &self.mux,
-                        self.mux_stream.is_some(),
-                    ));
-                }
-                for (conn, flags) in self.connections.iter().zip(flags_list) {
-                    polled.push(PollFd::new(&conn.stream, flags));
-                }
-                match poll(&mut polled, timeout.as_ref()) {
-                    Ok(_) => {}
-                    Err(rustix::io::Errno::INTR) => continue,
-                    Err(err) => return Err(WebError::Io(err.into())),
-                }
-                let mut idx = 0;
-                let stopped = !polled[idx].revents().is_empty();
-                idx += 1;
-                let mux_ready = if mux_present {
-                    let rev = polled[idx].revents();
-                    idx += 1;
-                    Some(rev)
-                } else {
-                    None
-                };
-                let accept_ready = if accepting {
-                    let ready = !polled[idx].revents().is_empty();
-                    idx += 1;
-                    ready
-                } else {
-                    false
-                };
-                let conn_revents: Vec<PollFlags> =
-                    polled[idx..].iter().map(PollFd::revents).collect();
-                (stopped, mux_ready, accept_ready, conn_revents)
+            let Some((stopped, mux_ready, accept_ready, conn_revents)) =
+                self.poll_once(timeout.as_ref(), now)?
+            else {
+                continue;
             };
 
             let now = self.clock.now();
+            let mut connections_removed = false;
             if stopped && !self.stopping {
+                let before = self.connections.len();
                 self.begin_stop();
+                connections_removed |= self.connections.len() != before;
                 if !self.mux.is_greeted() {
                     self.close_all_connections();
                     return Ok(());
@@ -353,7 +305,9 @@ impl<'a> WebDriver<'a> {
                     self.flush_mux_outbound()?;
                 }
                 if rev.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR) {
+                    let before = self.connections.len();
                     self.read_mux(&mut mux_buf, &mut mux_events, now)?;
+                    connections_removed |= self.connections.len() != before;
                 }
             }
 
@@ -361,10 +315,87 @@ impl<'a> WebDriver<'a> {
                 self.accept_ready(now);
             }
 
-            self.advance_connections(&conn_revents, &mut conn_buf, now)?;
-            self.flush_ws_to_mux(now)?;
+            if !connections_removed {
+                self.advance_connections(&conn_revents, &mut conn_buf, now)?;
+            }
+            self.flush_ws_to_mux()?;
             self.flush_mux_outbound()?;
         }
+    }
+
+    #[expect(
+        clippy::type_complexity,
+        reason = "internal poll return tuple matching single call site"
+    )]
+    fn poll_once(
+        &mut self,
+        timeout: Option<&Timespec>,
+        now: Instant,
+    ) -> Result<Option<(bool, Option<PollFlags>, bool, Vec<PollFlags>)>, WebError> {
+        let watch_stop = !self.stopping;
+        let accepting = self.should_accept(now);
+        let mux_present = self.mux_stream.is_some();
+        let mux_wants_write = mux_present && self.mux.outbound_len() > 0;
+
+        let mut polled = Vec::with_capacity(
+            usize::from(watch_stop)
+                + usize::from(mux_present)
+                + usize::from(accepting)
+                + self.connections.len(),
+        );
+        if watch_stop {
+            polled.push(PollFd::new(&self.stop, PollFlags::IN));
+        }
+        if let Some(mux_stream) = &self.mux_stream {
+            let mut flags = PollFlags::IN;
+            if mux_wants_write {
+                flags |= PollFlags::OUT;
+            }
+            polled.push(PollFd::new(mux_stream, flags));
+        }
+        if accepting {
+            polled.push(PollFd::new(self.listener, PollFlags::IN));
+        }
+        let mut flags_list = Vec::with_capacity(self.connections.len());
+        for conn in &mut self.connections {
+            flags_list.push(Self::conn_poll_flags(
+                conn,
+                &self.mux,
+                self.mux_stream.is_some(),
+            ));
+        }
+        for (conn, flags) in self.connections.iter().zip(flags_list) {
+            polled.push(PollFd::new(&conn.stream, flags));
+        }
+        match poll(&mut polled, timeout) {
+            Ok(_) => {}
+            Err(rustix::io::Errno::INTR) => return Ok(None),
+            Err(err) => return Err(WebError::Io(err.into())),
+        }
+        let mut idx = 0;
+        let stopped = if watch_stop {
+            let ready = !polled[idx].revents().is_empty();
+            idx += 1;
+            ready
+        } else {
+            false
+        };
+        let mux_ready = if mux_present {
+            let rev = polled[idx].revents();
+            idx += 1;
+            Some(rev)
+        } else {
+            None
+        };
+        let accept_ready = if accepting {
+            let ready = !polled[idx].revents().is_empty();
+            idx += 1;
+            ready
+        } else {
+            false
+        };
+        let conn_revents: Vec<PollFlags> = polled[idx..].iter().map(PollFd::revents).collect();
+        Ok(Some((stopped, mux_ready, accept_ready, conn_revents)))
     }
 
     fn should_accept(&self, now: Instant) -> bool {
@@ -770,10 +801,6 @@ impl<'a> WebDriver<'a> {
                     let mut mux_closed = false;
                     if !trailing.is_empty() {
                         let ev = ws.push_input(&trailing, &mut to_mux);
-                        if !to_mux.is_empty() {
-                            self.metrics
-                                .add(WEB_WS_BYTES.at(WebDirection::In), to_mux.len() as u64);
-                        }
                         if matches!(ev, WsInputEvent::PeerClosed { .. } | WsInputEvent::Error(_)) {
                             self.close_mux_stream(stream_id, CloseReason::Reset)?;
                             mux_closed = true;
@@ -835,31 +862,25 @@ impl<'a> WebDriver<'a> {
                 ConnState::Http(_) => false,
             };
             if wants_read {
-                let n = loop {
+                let read_result = loop {
                     match self.connections[idx].stream.read(buf) {
-                        Ok(n) => break n,
-                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => break usize::MAX,
+                        Ok(n) => break Some(n),
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => break None,
                         Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
                         Err(_) => return Ok(false),
                     }
                 };
-                if n == 0 {
-                    return Ok(false);
-                }
-                if n != usize::MAX {
-                    let (ev, stream_id, added) = {
+                if let Some(n) = read_result {
+                    if n == 0 {
+                        return Ok(false);
+                    }
+                    let (ev, stream_id) = {
                         let ConnState::Ws(ws) = &mut self.connections[idx].state else {
                             return Ok(false);
                         };
-                        let before = ws.to_mux.len();
                         let ev = ws.ws.push_input(&buf[..n], &mut ws.to_mux);
-                        let added = ws.to_mux.len().saturating_sub(before);
-                        (ev, ws.stream_id, added)
+                        (ev, ws.stream_id)
                     };
-                    if added > 0 {
-                        self.metrics
-                            .add(WEB_WS_BYTES.at(WebDirection::In), added as u64);
-                    }
                     if matches!(ev, WsInputEvent::PeerClosed { .. } | WsInputEvent::Error(_)) {
                         let should_close = match &mut self.connections[idx].state {
                             ConnState::Ws(ws) => {
@@ -879,7 +900,7 @@ impl<'a> WebDriver<'a> {
                         }
                     }
                 }
-            } else if rev.intersects(PollFlags::ERR) {
+            } else if rev.intersects(PollFlags::ERR | PollFlags::HUP) {
                 return Ok(false);
             }
         }
@@ -977,7 +998,7 @@ impl<'a> WebDriver<'a> {
         }
     }
 
-    fn flush_ws_to_mux(&mut self, _now: Instant) -> Result<(), WebError> {
+    fn flush_ws_to_mux(&mut self) -> Result<(), WebError> {
         if self.mux_stream.is_none() || self.connections.is_empty() {
             return Ok(());
         }
@@ -996,7 +1017,11 @@ impl<'a> WebDriver<'a> {
             let stream_id = ws.stream_id;
             match self.mux.send_data(stream_id, ws.to_mux_pending()) {
                 Ok(0) => {}
-                Ok(n) => ws.advance_to_mux(n),
+                Ok(n) => {
+                    self.metrics
+                        .add(WEB_WS_BYTES.at(WebDirection::In), n as u64);
+                    ws.advance_to_mux(n);
+                }
                 Err(err) => {
                     if self.mux.is_failed() {
                         self.close_all_connections();
@@ -1230,5 +1255,505 @@ mod tests {
         assert_eq!(frames, expected.as_slice());
 
         handle.join().unwrap().unwrap();
+    }
+
+    struct CountingHeartbeat {
+        beats: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl taipe_core::Beat for CountingHeartbeat {
+        fn beat(&self) {
+            self.beats
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    impl ProcessHeartbeat for CountingHeartbeat {
+        fn serving(&self) {}
+    }
+
+    fn ws_upgrade_request() -> &'static [u8] {
+        b"GET /ws HTTP/1.1\r\n\
+          Host: taipe.example\r\n\
+          Upgrade: websocket\r\n\
+          Connection: Upgrade\r\n\
+          Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+          Sec-WebSocket-Version: 13\r\n\
+          Origin: https://taipe.example\r\n\r\n"
+    }
+
+    fn masked_ws_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+        let mask = [0x12u8, 0x34, 0x56, 0x78];
+        let mut frame = Vec::with_capacity(14 + payload.len());
+        frame.push(0x80 | (opcode & 0x0f));
+        if payload.len() <= 125 {
+            frame.push(0x80 | u8::try_from(payload.len()).unwrap());
+        } else {
+            frame.push(0x80 | 0x7e);
+            frame.extend_from_slice(&u16::try_from(payload.len()).unwrap().to_be_bytes());
+        }
+        frame.extend_from_slice(&mask);
+        for (i, &b) in payload.iter().enumerate() {
+            frame.push(b ^ mask[i & 3]);
+        }
+        frame
+    }
+
+    fn greet_front(max_streams: usize, front_mux: &mut UnixStream) -> Mux {
+        let mut front = Mux::new(
+            MuxEnd::QueryFront,
+            INCARNATION.0,
+            MuxConfig::for_max_streams(max_streams).unwrap(),
+        )
+        .unwrap();
+        flush_front_mux(&mut front, front_mux);
+        let mut buf = [0u8; 4096];
+        let mut events = Vec::new();
+        while !front.is_greeted() {
+            let n = front_mux.read(&mut buf).unwrap();
+            assert!(n > 0);
+            front.push_input(&buf[..n], &mut events).unwrap();
+        }
+        front
+    }
+
+    fn accept_front_stream(front: &mut Mux, front_mux: &mut UnixStream) -> u64 {
+        let mut buf = [0u8; 4096];
+        let mut events = Vec::new();
+        loop {
+            if let Some(id) = front.accept_stream() {
+                return id;
+            }
+            let n = front_mux.read(&mut buf).unwrap();
+            assert!(n > 0);
+            front.push_input(&buf[..n], &mut events).unwrap();
+        }
+    }
+
+    fn read_http_head(stream: &mut UnixStream) -> Vec<u8> {
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            let n = stream.read(&mut buf).unwrap();
+            assert!(n > 0);
+            raw.extend_from_slice(&buf[..n]);
+            if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                return raw;
+            }
+        }
+    }
+
+    #[test]
+    fn web_driver_does_not_busy_spin_while_stopping() {
+        let dir = TempDir::new().unwrap();
+        let sock_path = dir.path().join("web.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let (web_mux, mut front_mux) = UnixStream::pair().unwrap();
+        let (ctrl_starter, ctrl_web) = UnixStream::pair().unwrap();
+        let beats = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let hb = CountingHeartbeat {
+            beats: std::sync::Arc::clone(&beats),
+        };
+        let metrics = MemoryMetrics::new();
+        let assets = taipe_web_assets::bundle();
+
+        let handle = thread::spawn(move || {
+            serve_web(
+                &listener,
+                web_mux,
+                &assets,
+                INCARNATION,
+                WebConfig::new(NonZeroUsize::new(4).unwrap(), Vec::new()),
+                ctrl_web,
+                &SystemClock,
+                &metrics,
+                &hb,
+                Duration::from_secs(60),
+            )
+        });
+
+        let _front = greet_front(4, &mut front_mux);
+        Control::Stop.send(&ctrl_starter).unwrap();
+        thread::sleep(Duration::from_millis(20));
+        let before = beats.load(std::sync::atomic::Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(120));
+        let after = beats.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            after - before < 10,
+            "web busy-spun while stopping: {} extra poll turns in 120 ms",
+            after - before
+        );
+
+        front_mux.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut buf = [0u8; 64];
+        while front_mux.read(&mut buf).unwrap() != 0 {}
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn web_driver_drops_backpressured_ws_on_peer_hup_without_spinning() {
+        let dir = TempDir::new().unwrap();
+        let sock_path = dir.path().join("web.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let (web_mux, mut front_mux) = UnixStream::pair().unwrap();
+        let (ctrl_starter, ctrl_web) = UnixStream::pair().unwrap();
+        let (heartbeat, _told) = Relay::new();
+        let metrics = std::sync::Arc::new(MemoryMetrics::new());
+        let metrics_t = std::sync::Arc::clone(&metrics);
+        let assets = taipe_web_assets::bundle();
+
+        let handle = thread::spawn(move || {
+            serve_web(
+                &listener,
+                web_mux,
+                &assets,
+                INCARNATION,
+                WebConfig::new(NonZeroUsize::new(4).unwrap(), Vec::new()),
+                ctrl_web,
+                &SystemClock,
+                &*metrics_t,
+                &heartbeat,
+                Duration::from_secs(60),
+            )
+        });
+
+        let mut front = greet_front(4, &mut front_mux);
+        let mut ws = UnixStream::connect(&sock_path).unwrap();
+        ws.write_all(ws_upgrade_request()).unwrap();
+        let sid = accept_front_stream(&mut front, &mut front_mux);
+        let _ = read_http_head(&mut ws);
+
+        let full_window = vec![0xAAu8; Mux::DEFAULT_INITIAL_WINDOW as usize];
+        for chunk in full_window.chunks(16_384) {
+            ws.write_all(&masked_ws_frame(0x2, chunk)).unwrap();
+        }
+        let mut buf = vec![0u8; 32 << 10];
+        let mut events = Vec::new();
+        front_mux
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        while front.recv_len(sid) < Mux::DEFAULT_INITIAL_WINDOW as usize {
+            let n = front_mux.read(&mut buf).unwrap();
+            assert!(n > 0);
+            front.push_input(&buf[..n], &mut events).unwrap();
+        }
+
+        drop(ws);
+
+        let mut saw_reset = false;
+        while !saw_reset {
+            let n = front_mux.read(&mut buf).unwrap();
+            assert!(n > 0);
+            events.clear();
+            front.push_input(&buf[..n], &mut events).unwrap();
+            if events.contains(&MuxEvent::StreamReset(sid)) {
+                saw_reset = true;
+            }
+        }
+        flush_front_mux(&mut front, &mut front_mux);
+        assert_eq!(metrics.gauge(WEB_WS_CONNECTIONS), 0);
+
+        Control::Stop.send(&ctrl_starter).unwrap();
+        front_mux.shutdown(std::net::Shutdown::Write).unwrap();
+        while front_mux.read(&mut buf).unwrap() != 0 {}
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn web_driver_stop_drops_idle_http_without_corrupting_following_ws() {
+        let dir = TempDir::new().unwrap();
+        let sock_path = dir.path().join("web.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let (web_mux, mut front_mux) = UnixStream::pair().unwrap();
+        let (ctrl_starter, ctrl_web) = UnixStream::pair().unwrap();
+        let (heartbeat, _told) = Relay::new();
+        let metrics = MemoryMetrics::new();
+        let assets = taipe_web_assets::bundle();
+
+        let handle = thread::spawn(move || {
+            serve_web(
+                &listener,
+                web_mux,
+                &assets,
+                INCARNATION,
+                WebConfig::new(NonZeroUsize::new(4).unwrap(), Vec::new()),
+                ctrl_web,
+                &SystemClock,
+                &metrics,
+                &heartbeat,
+                Duration::from_secs(60),
+            )
+        });
+
+        let mut front = greet_front(4, &mut front_mux);
+
+        let mut idle_http = UnixStream::connect(&sock_path).unwrap();
+        idle_http.write_all(b"GET / HTTP/1.1\r\n").unwrap();
+        thread::sleep(Duration::from_millis(20));
+
+        let mut active_ws = UnixStream::connect(&sock_path).unwrap();
+        active_ws.write_all(ws_upgrade_request()).unwrap();
+        let sid = accept_front_stream(&mut front, &mut front_mux);
+        let head = read_http_head(&mut active_ws);
+        assert!(head.starts_with(b"HTTP/1.1 101 Switching Protocols\r\n"));
+
+        Control::Stop.send(&ctrl_starter).unwrap();
+        drop(idle_http);
+        thread::sleep(Duration::from_millis(20));
+
+        assert_eq!(front.send_data(sid, b"kept-alive").unwrap(), 10);
+        front.close_stream(sid, CloseReason::Eof).unwrap();
+        flush_front_mux(&mut front, &mut front_mux);
+        front_mux.shutdown(std::net::Shutdown::Write).unwrap();
+
+        let mut buf = [0u8; 4096];
+        front_mux
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        while front_mux.read(&mut buf).unwrap() != 0 {}
+
+        let mut ws_tail = Vec::new();
+        active_ws.read_to_end(&mut ws_tail).unwrap();
+        let mut expected = vec![0x82, 10];
+        expected.extend_from_slice(b"kept-alive");
+        expected.extend_from_slice(&[0x88, 0x02, 0x03, 0xe8]);
+        assert_eq!(ws_tail, expected);
+
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn web_driver_expires_partial_http_stalled_ws_and_post_eof_flush() {
+        let dir = TempDir::new().unwrap();
+        let sock_path = dir.path().join("web.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let (web_mux, mut front_mux) = UnixStream::pair().unwrap();
+        let (ctrl_starter, ctrl_web) = UnixStream::pair().unwrap();
+        let (heartbeat, _told) = Relay::new();
+        let metrics = std::sync::Arc::new(MemoryMetrics::new());
+        let metrics_t = std::sync::Arc::clone(&metrics);
+        let assets = taipe_web_assets::bundle();
+
+        let mut cfg = WebConfig::new(NonZeroUsize::new(4).unwrap(), Vec::new());
+        cfg.http_read_timeout = Duration::from_millis(60);
+        cfg.ws_write_timeout = Duration::from_millis(80);
+        cfg.post_eof_flush_timeout = Duration::from_millis(80);
+
+        let handle = thread::spawn(move || {
+            serve_web(
+                &listener,
+                web_mux,
+                &assets,
+                INCARNATION,
+                cfg,
+                ctrl_web,
+                &SystemClock,
+                &*metrics_t,
+                &heartbeat,
+                Duration::from_secs(60),
+            )
+        });
+
+        let mut front = greet_front(4, &mut front_mux);
+
+        let mut partial_http = UnixStream::connect(&sock_path).unwrap();
+        partial_http.write_all(b"GET / HTTP/1.1\r\n").unwrap();
+        partial_http
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut sink = [0u8; 64];
+        assert_eq!(partial_http.read(&mut sink).unwrap(), 0);
+
+        let mut stalled_ws = UnixStream::connect(&sock_path).unwrap();
+        stalled_ws.write_all(ws_upgrade_request()).unwrap();
+        let sid1 = accept_front_stream(&mut front, &mut front_mux);
+        rustix::net::sockopt::set_socket_recv_buffer_size(&stalled_ws, 4096).unwrap();
+
+        let big = vec![0x55u8; 65_536];
+        let mut sent = 0;
+        let mut buf = vec![0u8; 32 << 10];
+        let mut events = Vec::new();
+        front_mux
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let mut saw_reset = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !saw_reset && std::time::Instant::now() < deadline {
+            while sent < big.len() && front.stream_send_credit(sid1) > 0 && front.can_send_data() {
+                let n = front.send_data(sid1, &big[sent..]).unwrap();
+                if n == 0 {
+                    break;
+                }
+                sent += n;
+            }
+            flush_front_mux(&mut front, &mut front_mux);
+            match front_mux.read(&mut buf) {
+                Ok(n) if n > 0 => {
+                    events.clear();
+                    front.push_input(&buf[..n], &mut events).unwrap();
+                    if events.contains(&MuxEvent::StreamReset(sid1)) {
+                        saw_reset = true;
+                    }
+                    flush_front_mux(&mut front, &mut front_mux);
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_reset, "stalled WS writer did not time out and reset");
+        drop(stalled_ws);
+        assert_eq!(metrics.gauge(WEB_WS_CONNECTIONS), 0);
+
+        let mut eof_stalled = UnixStream::connect(&sock_path).unwrap();
+        eof_stalled.write_all(ws_upgrade_request()).unwrap();
+        let sid2 = accept_front_stream(&mut front, &mut front_mux);
+        rustix::net::sockopt::set_socket_recv_buffer_size(&eof_stalled, 4096).unwrap();
+        let mut s2 = 0;
+        while s2 < big.len() && front.stream_send_credit(sid2) > 0 {
+            s2 += front.send_data(sid2, &big[s2..]).unwrap();
+        }
+        front.close_stream(sid2, CloseReason::Eof).unwrap();
+        flush_front_mux(&mut front, &mut front_mux);
+
+        let started = std::time::Instant::now();
+        Control::Stop.send(&ctrl_starter).unwrap();
+        front_mux.shutdown(std::net::Shutdown::Write).unwrap();
+        front_mux
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        while front_mux.read(&mut buf).unwrap() != 0 {}
+        handle.join().unwrap().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(metrics.gauge(WEB_WS_CONNECTIONS), 0);
+        drop(eof_stalled);
+    }
+
+    #[test]
+    fn web_driver_handles_ws_text_stream_reset_503_and_mux_errors() {
+        let dir = TempDir::new().unwrap();
+        let sock_path = dir.path().join("web.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let (web_mux, mut front_mux) = UnixStream::pair().unwrap();
+        let (_ctrl_starter, ctrl_web) = UnixStream::pair().unwrap();
+        let (heartbeat, _told) = Relay::new();
+        let metrics = std::sync::Arc::new(MemoryMetrics::new());
+        let metrics_t = std::sync::Arc::clone(&metrics);
+        let assets = taipe_web_assets::bundle();
+
+        let handle = thread::spawn(move || {
+            serve_web(
+                &listener,
+                web_mux,
+                &assets,
+                INCARNATION,
+                WebConfig::new(NonZeroUsize::new(2).unwrap(), Vec::new()),
+                ctrl_web,
+                &SystemClock,
+                &*metrics_t,
+                &heartbeat,
+                Duration::from_secs(60),
+            )
+        });
+
+        let mut front = greet_front(2, &mut front_mux);
+        front_mux
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        let mut text_ws = UnixStream::connect(&sock_path).unwrap();
+        text_ws.write_all(ws_upgrade_request()).unwrap();
+        let sid1 = accept_front_stream(&mut front, &mut front_mux);
+        let _ = read_http_head(&mut text_ws);
+        let mut bad_frames = masked_ws_frame(0x2, b"discard-me");
+        bad_frames.extend_from_slice(&masked_ws_frame(0x1, b"text-forbidden"));
+        text_ws.write_all(&bad_frames).unwrap();
+        let mut buf = [0u8; 4096];
+        let mut events = Vec::new();
+        while !events.contains(&MuxEvent::StreamReset(sid1)) {
+            let n = front_mux.read(&mut buf).unwrap();
+            assert!(n > 0);
+            events.clear();
+            front.push_input(&buf[..n], &mut events).unwrap();
+        }
+        flush_front_mux(&mut front, &mut front_mux);
+        let mut text_resp = Vec::new();
+        text_ws.read_to_end(&mut text_resp).unwrap();
+        assert_eq!(text_resp, &[0x88, 0x02, 0x03, 0xeb]);
+        assert_eq!(metrics.counter(WEB_WS_BYTES.at(WebDirection::In)), 0);
+
+        let mut reset_ws = UnixStream::connect(&sock_path).unwrap();
+        reset_ws.write_all(ws_upgrade_request()).unwrap();
+        let sid2 = accept_front_stream(&mut front, &mut front_mux);
+        let _ = read_http_head(&mut reset_ws);
+        front.close_stream(sid2, CloseReason::Reset).unwrap();
+        flush_front_mux(&mut front, &mut front_mux);
+        let mut eof_tail = Vec::new();
+        reset_ws.read_to_end(&mut eof_tail).unwrap();
+        assert_eq!(eof_tail, [] as [u8; 0]);
+
+        let mut held_a = UnixStream::connect(&sock_path).unwrap();
+        held_a.write_all(ws_upgrade_request()).unwrap();
+        let _sid_a = accept_front_stream(&mut front, &mut front_mux);
+        let _ = read_http_head(&mut held_a);
+
+        let mut held_b = UnixStream::connect(&sock_path).unwrap();
+        held_b.write_all(ws_upgrade_request()).unwrap();
+        let _sid_b = accept_front_stream(&mut front, &mut front_mux);
+        let _ = read_http_head(&mut held_b);
+        drop(held_b);
+        let mut saw_b_reset = false;
+        while !saw_b_reset {
+            let n = front_mux.read(&mut buf).unwrap();
+            assert!(n > 0);
+            events.clear();
+            front.push_input(&buf[..n], &mut events).unwrap();
+            saw_b_reset = events.iter().any(|e| matches!(e, MuxEvent::StreamReset(_)));
+        }
+
+        let mut capped_ws = UnixStream::connect(&sock_path).unwrap();
+        capped_ws.write_all(ws_upgrade_request()).unwrap();
+        let mut resp_503 = Vec::new();
+        capped_ws.read_to_end(&mut resp_503).unwrap();
+        assert!(
+            resp_503.starts_with(b"HTTP/1.1 503 Service Unavailable\r\n"),
+            "{}",
+            String::from_utf8_lossy(&resp_503)
+        );
+        flush_front_mux(&mut front, &mut front_mux);
+
+        drop(front_mux);
+        let err = handle.join().unwrap().unwrap_err();
+        assert!(matches!(err, WebError::MuxClosed), "{err}");
+        assert_eq!(metrics.gauge(WEB_WS_CONNECTIONS), 0);
+        drop(held_a);
+    }
+
+    #[test]
+    fn web_driver_returns_error_on_mux_protocol_violation() {
+        let dir = TempDir::new().unwrap();
+        let sock = dir.path().join("web.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let (web_mux, mut front_mux) = UnixStream::pair().unwrap();
+        let (_ctrl_s, ctrl_w) = UnixStream::pair().unwrap();
+        let (hb, _t) = Relay::new();
+        let metrics = MemoryMetrics::new();
+        let assets = taipe_web_assets::bundle();
+        let handle = thread::spawn(move || {
+            serve_web(
+                &listener,
+                web_mux,
+                &assets,
+                INCARNATION,
+                WebConfig::new(NonZeroUsize::new(2).unwrap(), Vec::new()),
+                ctrl_w,
+                &SystemClock,
+                &metrics,
+                &hb,
+                Duration::from_secs(60),
+            )
+        });
+        let _front = greet_front(2, &mut front_mux);
+        front_mux.write_all(&[99u8; Mux::HEADER_LEN]).unwrap();
+        let err = handle.join().unwrap().unwrap_err();
+        assert!(matches!(err, WebError::Mux(MuxError::InvalidKind)), "{err}");
     }
 }
