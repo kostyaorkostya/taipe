@@ -95,14 +95,18 @@ Every HTTP response — `101 Switching Protocols`, `200`, `304` and every
 - Release builds without embedded assets fail fast at server startup when
   a web socket is configured.
 - `Accept-Encoding` is parsed per RFC 9110 §12.5.3 (exact coding token
-  match and non-zero quality value; `zstd;q=0` declines `zstd`):
+  match and non-zero quality value; wildcard `*` does not opt into `zstd`,
+  and any `zstd;q=0` declines `zstd` even if another `zstd` item appears):
   - When `zstd` is accepted, the web server serves the embedded `zstd`
     bytes zero-copy with `Content-Encoding: zstd` and
     `ETag: "<hash>-zstd"`.
   - Otherwise, it decompresses each asset lazily at most once into a
-    process-shared `OnceLock` buffer bounded by the manifest's known
-    uncompressed size, and serves the identity bytes with
-    `ETag: "<hash>"`.
+    process-shared `OnceLock` buffer bounded by and verified against the
+    manifest's known uncompressed size, and serves the identity bytes with
+    `ETag: "<hash>"`. If decompression fails or yields a different size,
+    the web server answers `500 Internal Server Error` with
+    `Content-Length: 0`, `Connection: close` and the mandatory security
+    headers.
 - `If-None-Match` compares against the selected representation's `ETag`,
   and every asset response carries `Vary: Accept-Encoding`.
 
@@ -111,6 +115,35 @@ Every HTTP response — `101 Switching Protocols`, `200`, `304` and every
 `GET /ws` upgrades per RFC 6455, computing `Sec-WebSocket-Accept` with
 RFC 3174 SHA-1 over `Sec-WebSocket-Key` concatenated with
 `258EAFA5-E914-47DA-95CA-C5AB0DC85B11`.
+
+### Upgrade validation
+
+After HTTP/1.1 framing, path and method checks succeed, `GET /ws` runs
+these checks strictly in order (first failure wins):
+
+1. RFC 6455 opening handshake framing -> `400 Bad Request`: HTTP/1.1 is
+   required; `Upgrade` must contain ASCII-case-insensitive `websocket`
+   among its comma-separated tokens; `Connection` must contain
+   ASCII-case-insensitive `upgrade` among its comma-separated tokens; and
+   `Sec-WebSocket-Key` must appear once as canonical standard base64
+   decoding to 16 bytes.
+2. Protocol version -> `426 Upgrade Required` (carrying
+   `Sec-WebSocket-Version: 13`, `Content-Length: 0`, `Connection: close`
+   and the mandatory security headers): `Sec-WebSocket-Version` must
+   appear once with trimmed value `13`.
+3. `Origin` validation -> `403 Forbidden`
+   ([Origin validation](#origin-validation)), enforced before opening a
+   stream or touching the `web-bridge` channel.
+4. Channel capacity check -> `503 Service Unavailable` (carrying
+   `Content-Length: 0`, `Connection: close` and the mandatory security
+   headers): refused when the channel already tracks
+   `web.max_connections` streams (including streams closing in either
+   direction) or its outbound buffer is at or above its high-water mark
+   ([Mux channel](#mux-channel)).
+5. Upgrade -> `101 Switching Protocols` carrying `Upgrade: websocket`,
+   `Connection: Upgrade`, `Sec-WebSocket-Accept` and the four mandatory
+   security headers. Any bytes already read past the HTTP head terminator
+   are fed directly into the WebSocket frame parser.
 
 ### Origin validation
 
@@ -144,25 +177,53 @@ validates `Origin`:
 
 ### Framing and caps
 
-- Client-to-server frames must be masked (RFC 6455 §5.1); an unmasked
-  client frame closes the WebSocket with code `1002`.
+- Client-to-server frames must be masked (RFC 6455 §5.1), have all three
+  `RSV` bits clear, and use minimal payload-length encoding (a 16-bit
+  extended length must be at least 126, and a 64-bit extended length must
+  be at least 65,536 with bit 63 clear). Any violation closes the
+  WebSocket with code `1002`.
+- Control frames (`0x8` through `0xF`) must not be fragmented (`FIN` set)
+  and must carry at most 125 bytes of payload. Unknown data opcodes (`0x3`
+  through `0x7`), unknown control opcodes (`0xB` through `0xF`), invalid
+  control frames, a binary frame (`0x2`) during an unfinished fragmented
+  message, or a continuation frame (`0x0`) outside a fragmented message
+  close the WebSocket with code `1002`.
 - Binary frames (`0x2`) and continuations (`0x0`) carry raw, opaque
   `taipe/query/1` Noise bytes, spliced bidirectionally between the
   WebSocket and the logical stream on the `web-bridge` channel without
-  inspecting or interpreting Noise frames.
-- Server-to-client data frames are unmasked binary frames (`0x2`).
+  inspecting or interpreting Noise frames. Control frames may interleave
+  between fragments of a binary message (RFC 6455 §5.4).
+- Server-to-client data frames are unmasked binary frames (`0x2`), each
+  carrying at most the lesser of the mux data chunk cap and 65,535 bytes
+  so every outbound binary frame uses a 1- or 3-byte length encoding.
 - Text frames (`0x1`) are refused with close code `1003`.
-- Ping frames (`0x9`, payload at most 125 bytes) are answered with Pong
-  (`0xA`) echoing the payload; Pong frames (`0xA`) are ignored; Close
-  frames (`0x8`) echo Close and close the logical stream.
+- Ping frames (`0x9`, payload at most 125 bytes) are answered with an
+  unmasked Pong (`0xA`) echoing the payload. Each WebSocket connection
+  buffers at most one pending Pong payload (at most 125 bytes): if another
+  Ping arrives before an unsent Pong is written, the latest Ping payload
+  replaces the queued one (RFC 6455 §5.5.2), bounding memory against Ping
+  floods. Pong frames (`0xA`) are ignored.
+- Close frames (`0x8`) validate their payload: an empty payload echoes
+  close code `1000`; a 1-byte payload closes with `1002`; a payload of 2
+  or more bytes requires a valid status code (`1000`–`1003`,
+  `1007`–`1014`, or `3000`–`4999`, else closes with `1002`) and valid
+  UTF-8 in any trailing reason bytes (else closes with `1007`), and when
+  valid echoes the peer's status code; in every case it closes the logical
+  stream with reset.
 - Single WebSocket frame payload and reassembled message size are each
   capped (default 64 KiB); an oversized frame or message closes the
   WebSocket with code `1009`.
+- Outbound WebSocket frames are scheduled strictly on frame boundaries so
+  control frames never interleave mid-frame, in priority order: pending
+  error or abrupt close, then any pending Pong, then buffered stream data,
+  and finally a clean close `1000` once the query front has ended the
+  stream cleanly and all buffered stream bytes have been written.
 - Idle timeout and maximum connection lifetime are governed by the query
   front's `idle_timeout` and `connection_ttl`
   ([wire.md](wire.md#lifetime)). The web server also closes a connection
   whose outbound writes stall past its write timeout (default 30 s).
 - Shutdown draining and reporting rules are stated in
+  [Stopping and channel drain](#stopping-and-channel-drain),
   [processes.md](processes.md#stopping) and
   [processes.md](processes.md#reports).
 
@@ -176,31 +237,199 @@ The starter creates one `SOCK_STREAM` socketpair between the web server
 and the query front each time the query group starts with a web socket
 ([processes.md](processes.md#stream-multiplexing-channel)).
 
-- Both ends first exchange a channel hello carrying the incarnation id and
-  protocol name `"web-bridge"`; a mismatch fails the channel.
-- Frames are fixed-header, non-recursive, length-prefixed messages with
-  four frame kinds:
-  - `Open`, carrying a stream id: the web server opens a logical stream,
-    bounded by `web.max_connections`.
-  - `Data`, carrying a stream id and payload bytes: bidirectional byte
-    payload, chunked to a finite per-frame cap (default 16 KiB).
-  - `Window`, carrying a stream id and a byte credit: per-stream
-    flow-control credit replenishment (default initial window 64 KiB) so
-    one stalled WebSocket cannot head-of-line block other streams on the
-    channel.
-  - `Close`, carrying a stream id and a close reason (clean EOF or reset):
-    either side closes the logical stream, ending the corresponding
-    WebSocket or query connection.
-- A peer that violates framing, opens an already-open or non-monotonic
-  stream id, exceeds its granted send window or exceeds
-  `web.max_connections` fails the channel.
+### Channel hello
+
+Both ends first exchange a length-prefixed channel hello matching the
+encoding of `crates/taipe-ipc`:
+
+| Bytes | Content |
+|---|---|
+| 4 | Payload length in bytes, little-endian `u32` (42 for `web-bridge`) |
+| 32 | Incarnation id |
+| 10 | Protocol name `web-bridge` in ASCII |
+
+- Both ends enqueue their 46-byte channel hello concurrently at startup
+  without waiting for the peer's channel hello first.
+- A peer channel hello whose 4-byte length prefix exceeds 256 bytes fails
+  the channel immediately on the length header without buffering any
+  payload; a payload that does not match the incarnation id followed by
+  `web-bridge` fails the channel.
+- Bytes following the 46-byte channel hello in the same read are decoded
+  as mux frames without loss.
+- Neither endpoint emits mux frames or sets its heartbeat serving slot
+  until the peer's channel hello verifies
+  ([processes.md](processes.md#heartbeat-pages)).
+
+### Wire frames
+
+After the channel hello, every mux frame is non-recursive and starts with
+a fixed 13-byte little-endian header:
+
+| Bytes | Content |
+|---|---|
+| 1 | Frame kind (`u8`): `1` for `Open`, `2` for `Data`, `3` for `Window`, `4` for `Close` |
+| 8 | Stream id (`u64`), non-zero |
+| 4 | Kind-specific argument (`u32`) |
+| `N` | Payload bytes: `N` equals the argument for `Data`, and `0` for `Open`, `Window` and `Close` |
+
+- Every header field (frame kind, sender role, stream id, argument range,
+  stream state and receive allowance) is validated on the 13-byte header
+  before buffering or allocating any payload. Only an incomplete trailing
+  frame (at most 13 bytes plus one byte less than the data chunk cap) is
+  buffered between reads.
+- `Open` (kind `1`): sent by the web server only; argument must be `0`; no
+  payload. Stream ids start at 1, increase strictly monotonically, and are
+  never reused within a channel's lifetime. An `Open` whose stream id is
+  not strictly greater than the highest previously opened id, or that
+  arrives when the channel already tracks `web.max_connections` streams,
+  fails the channel. If the web server exhausts `u64` stream ids, it fails
+  the channel so the query group restarts with a fresh socketpair.
+- `Data` (kind `2`): sent by either side for a tracked stream (an unknown
+  stream id fails the channel); argument is the payload length, from 1 up
+  to the data chunk cap (default 16 KiB), followed by that many raw
+  payload bytes. Zero-length `Data` frames are invalid.
+- `Window` (kind `3`): sent by either side for a tracked stream (an
+  unknown stream id fails the channel); argument is the byte credit, from
+  1 up to the initial window (default 64 KiB); no payload. Zero-credit
+  `Window` frames are invalid.
+- `Close` (kind `4`): sent by either side for a tracked stream (an unknown
+  stream id fails the channel); argument is the close reason (`0` for
+  clean EOF, `1` for reset; any value above `1` is invalid); no payload.
+- Any other frame kind fails the channel.
+
+### Stream lifecycle and pending-accept bound
+
+- Close-is-Final: once an endpoint enqueues `Close` for a stream, it never
+  enqueues any later `Data`, `Window` or `Close` frame for that stream.
+  Receiving any frame for a stream after the peer has already sent `Close`
+  for it fails the channel.
+- Each tracked stream moves through three states:
+  - Open: bidirectional `Data` and `Window` frames are active. Receiving
+    `Close` with reason `0` (EOF) moves the stream to remote-EOF.
+    Receiving `Close` with reason `1` (reset) discards buffered receive
+    bytes, echoes `Close` with reason `1` (reset) and removes the stream
+    at once; on the query front, if the stream had not yet been accepted,
+    it is also removed from the pending-accept set and never surfaces to
+    the accept loop.
+  - Remote-EOF: the peer will send no further frames. An unaccepted stream
+    on the query front that receives `Close` with reason `0` (EOF) stays
+    in both the tracked stream map and the pending-accept set until it is
+    accepted, drained and closed. The local consumer drains any buffered
+    receive bytes without emitting further `Window` frames, may still send
+    remaining `Data` within its remaining send credit, and then sends
+    `Close` and removes the stream.
+  - Locally-closed: the local side has sent `Close` and dropped its
+    receive buffer, keeping only flow-control counters. Late in-flight
+    peer `Data` and `Window` frames (sent before the peer observed the
+    local `Close`) are still validated against flow-control limits and
+    discarded without buffering; when the peer's `Close` arrives, the
+    stream is removed without echoing a second `Close`.
+- Two-way close slot hold: a stream remains counted in the tracked stream
+  map (against `web.max_connections`) on both endpoints until `Close` has
+  been both sent and received for it. Because the Unix socketpair delivers
+  frames in FIFO order in each direction, an honest web server cannot
+  exceed `web.max_connections` tracked streams on the query front at any
+  frame boundary, and neither side needs a tombstone cache for late
+  frames.
+- Pending-accept bound: on the query front, unaccepted streams are held in
+  a pending-accept set inside the mux state machine that is a strict
+  subset of the tracked stream map, ordered by ascending stream id
+  (preserving FIFO open order because stream ids strictly increase). At
+  every frame boundary — including under rapid `Open` followed by `Close`
+  with reason `1` (reset) before acceptance — the pending-accept count
+  never exceeds the tracked stream count, which never exceeds
+  `web.max_connections`.
+- Close reasons: the query front sends `Close` with reason `0` (EOF) after
+  a clean connection shutdown (such as after `End` with `SHUTDOWN`,
+  `IDLE`, `EXPIRED`, `BUSY` or `DONE`) and `1` (reset) when dropping a
+  stream without clean shutdown (handshake cap, handshake timeout, bad
+  hello, write timeout, drain timeout abort or I/O error). The web server
+  sends `Close` with reason `0` (EOF) only after draining a remote-EOF
+  stream's buffered bytes and queuing WebSocket Close `1000`, and sends
+  `1` (reset) on any browser-initiated close, WebSocket protocol error or
+  WebSocket write-stall timeout.
+
+### Flow control and outbound bounds
+
+- Each direction of an open stream starts with an initial receive window
+  (default 64 KiB) and sends `Data` only within its remaining send credit,
+  emitting at least 1 byte whenever payload is non-empty and send credit
+  is positive (preventing partial-window stalls).
+- Credit conservation: while a stream is open, the receiver maintains the
+  invariant that remaining receive allowance plus buffered receive bytes
+  plus uncredited consumed bytes equals the initial window (and is at most
+  the initial window in remote-EOF and locally-closed states), bounding
+  every stream's receive buffer to at most the initial window.
+- As an open stream's local consumer drains received bytes, uncredited
+  consumed bytes accumulate until they reach the window-update threshold
+  (default half the initial window, 32 KiB), at which point the receiver
+  restores that credit to its receive allowance and enqueues a `Window`
+  frame for it.
+- Receiving `Data` larger than the remaining receive allowance, or
+  receiving `Window` that would push send credit above the initial window,
+  fails the channel.
+- Two-tier outbound bound: both endpoints cap outbound mux bytes with an
+  outbound high-water mark (default 256 KiB) and a hard outbound byte
+  ceiling (default at least 512 KiB). Once outbound bytes reach the
+  high-water mark, callers stop enqueueing `Data` frames and the web
+  server stops opening new streams (answering `503 Service Unavailable`).
+  The hard ceiling applies to all outbound bytes, including synchronous
+  `Window` and `Close` control frames; exceeding it fails the channel.
+- Scaled control-frame headroom: the hard outbound ceiling scales
+  automatically with `web.max_connections` so it is always at least the
+  high-water mark plus maximum single-frame data overshoot (13 bytes plus
+  one byte less than the data chunk cap) plus worst-case control frames
+  across all tracked streams (`web.max_connections` times 13 bytes times
+  one plus the floor of initial window divided by window-update
+  threshold). An honest peer therefore cannot overflow the hard ceiling
+  with control frames at any configured `web.max_connections`.
+- Circular-deadlock prevention: neither endpoint stops reading from the
+  mux socketpair while its outbound buffer is at or above the high-water
+  mark.
+- Channel-fatal errors: every channel hello, framing, stream-id,
+  stream-cap, Close-is-Final, flow-control or outbound-ceiling error is
+  channel-fatal: the mux state machine latches failed and refuses further
+  operations. On failure, the web server closes all active WebSocket
+  connections and exits non-zero so the starter restarts the query group;
+  the query front drops the mux socketpair and fails all mux streams,
+  continuing to serve TCP query clients unstarved when a query listener is
+  also configured, or exiting when running in web-only mode.
 - How the query front accepts `web-bridge` streams alongside TCP query
   connections under `Source::Web`, one shared global handshake cap and one
   key-holder queue is stated in
   [processes.md](processes.md#the-handshake).
-- The query front bounds pending outbound bytes to the web server; if the
-  web server stalls past that bound, the query front fails the channel
-  rather than blocking its reactor or starving TCP query clients.
+
+### Stopping and channel drain
+
+When the starter sends the request to stop
+([processes.md](processes.md#stopping)):
+
+- The query front stops accepting new TCP and mux connections and drains
+  established connections up to its drain timeout, sending `End` with
+  `SHUTDOWN` and `Close` with reason `0` (EOF) on clean connections and
+  `Close` with reason `1` (reset) on connections aborted at the drain
+  timeout.
+- Once connection draining returns, the query front runs a dedicated
+  post-drain mux shutdown budget (default 4 s, independent of any
+  remaining drain timeout and strictly inside the starter's stop margin):
+  it flushes all remaining outbound mux bytes while concurrently reading
+  and discarding incoming peer bytes, shuts down the writing half of the
+  mux socketpair once outbound bytes are flushed, and drains peer reads
+  until EOF or the post-drain budget expires before closing the
+  descriptor.
+- The web server stops accepting on the web socket, closes HTTP
+  connections still reading their request head, keeps reading from the mux
+  socketpair so the query front's final `Data` and `Close` frames are
+  pulled into stream receive buffers regardless of slow browsers, and
+  closes its mux socketpair descriptor immediately upon reading EOF —
+  before waiting on browser socket writes — so the query front observes
+  EOF with an empty receive queue without `AF_UNIX` `ECONNRESET`.
+- After closing the mux descriptor, the web server closes non-remote-EOF
+  WebSocket connections and finishes flushing already-buffered bytes and
+  WebSocket Close `1000` on remaining remote-EOF WebSocket connections
+  within a bounded post-EOF flush budget (default 2 s, keeping the
+  combined post-drain and post-EOF budgets within the starter's stop
+  margin) before exiting cleanly.
 
 ## Web UI client
 
