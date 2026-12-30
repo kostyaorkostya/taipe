@@ -464,8 +464,8 @@ static ASSETS: [taipe_web::Asset; 3] = [
             ]
         );
         let generated = fs::read_to_string(out.path().join("generated_assets.rs")).unwrap();
-        assert!(generated.contains("1_000_000,"));
-        assert!(generated.contains("100_000,"));
+        assert!(generated.contains("\n        1_000_000,\n"));
+        assert!(generated.contains("\n        100_000,\n"));
     }
 
     #[cfg(unix)]
@@ -485,8 +485,9 @@ static ASSETS: [taipe_web::Asset; 3] = [
         symlink(target.path(), &link).unwrap();
 
         let out = TempDir::new().unwrap();
+        let link_with_slash = format!("{}/", link.display());
         let directives = BuildInput {
-            assets_dir: Some(link.as_os_str().to_owned()),
+            assets_dir: Some(OsString::from(link_with_slash)),
             debug_assertions: false,
         }
         .resolve()
@@ -517,6 +518,48 @@ static ASSETS: [taipe_web::Asset; 3] = [
                 "directive unexpectedly canonicalized symlink target: {directive}"
             );
         }
+
+        let parent_real = TempDir::new().unwrap();
+        let bundle_real = parent_real.path().join("bundle");
+        fs::create_dir(&bundle_real).unwrap();
+        fs::write(bundle_real.join("index.html.zst"), compress(b"hi")).unwrap();
+        write_manifest(
+            &bundle_real,
+            &json!({
+                "version": 1,
+                "assets": [entry_json("/", "index.html.zst", "text/html", "no-cache", "\"a-z\"", "\"a\"", 2)],
+            }),
+        );
+        let parent_link = holder.path().join("env");
+        symlink(parent_real.path(), &parent_link).unwrap();
+        let nested_dir = parent_link.join("bundle");
+        let nested_out = TempDir::new().unwrap();
+        let nested_directives = BuildInput {
+            assets_dir: Some(nested_dir.as_os_str().to_owned()),
+            debug_assertions: false,
+        }
+        .resolve()
+        .unwrap()
+        .write_to(nested_out.path())
+        .unwrap();
+        let abs_parent_link = std::path::absolute(&parent_link).unwrap();
+        let abs_nested = std::path::absolute(&nested_dir).unwrap();
+        assert_eq!(
+            nested_directives,
+            vec![
+                "cargo::rerun-if-env-changed=TAIPE_WEB_ASSETS_DIR".to_owned(),
+                format!("cargo::rerun-if-changed={}", abs_parent_link.display()),
+                format!("cargo::rerun-if-changed={}", abs_nested.display()),
+                format!(
+                    "cargo::rerun-if-changed={}",
+                    abs_nested.join("manifest.json").display()
+                ),
+                format!(
+                    "cargo::rerun-if-changed={}",
+                    abs_nested.join("index.html.zst").display()
+                ),
+            ]
+        );
     }
 
     #[cfg(unix)]
@@ -560,6 +603,21 @@ static ASSETS: [taipe_web::Asset; 3] = [
                 "dir name {name:?} should be rejected"
             );
         }
+
+        let trailing_space_dir = root.path().join("dir-space ");
+        fs::create_dir(&trailing_space_dir).unwrap();
+        fs::write(trailing_space_dir.join("index.zst"), compress(b"hi")).unwrap();
+        write_manifest(
+            &trailing_space_dir,
+            &json!({
+                "version": 1,
+                "assets": [entry_json("/", "index.zst", "text/html", "no-cache", "\"a-z\"", "\"a\"", 2)],
+            }),
+        );
+        assert!(matches!(
+            Manifest::load_dir(&trailing_space_dir).unwrap_err(),
+            GeneratorError::UntrimmedPath(_)
+        ));
     }
 
     #[test]
@@ -850,6 +908,8 @@ static ASSETS: [taipe_web::Asset; 3] = [
             "a\rb.zst",
             "a\x7fb.zst",
             "a\0b.zst",
+            "a.zst ",
+            " a.zst",
         ] {
             let dir = TempDir::new().unwrap();
             write_manifest(

@@ -58,6 +58,8 @@ pub enum GeneratorError {
     NonUtf8Path(PathBuf),
     #[error("path containing CR or LF cannot be emitted to Cargo: {0:?}")]
     NewlineInPath(PathBuf),
+    #[error("path with leading or trailing whitespace cannot be emitted to Cargo: {0:?}")]
+    UntrimmedPath(PathBuf),
     #[error("failed to write generated output {path}: {source}")]
     WriteOutput { path: PathBuf, source: io::Error },
 }
@@ -99,11 +101,20 @@ impl Manifest {
                 ),
             });
         }
-        let abs_dir = std::path::absolute(dir).map_err(|source| GeneratorError::ReadAssetsDir {
-            path: dir.to_path_buf(),
-            source,
-        })?;
+        let abs_dir: PathBuf = std::path::absolute(dir)
+            .map_err(|source| GeneratorError::ReadAssetsDir {
+                path: dir.to_path_buf(),
+                source,
+            })?
+            .components()
+            .collect();
         let abs_dir_str = Self::validate_cargo_path(&abs_dir)?;
+        let mut symlink_ancestors = BTreeSet::new();
+        for ancestor in abs_dir.ancestors().skip(1) {
+            if fs::symlink_metadata(ancestor).is_ok_and(|m| m.file_type().is_symlink()) {
+                symlink_ancestors.insert(Self::validate_cargo_path(ancestor)?);
+            }
+        }
         let manifest_path = abs_dir.join(Self::FILE_NAME);
         let manifest_path_str = Self::validate_cargo_path(&manifest_path)?;
         let raw = fs::read(&manifest_path).map_err(|source| GeneratorError::ReadManifest {
@@ -151,7 +162,9 @@ impl Manifest {
 
         prepared.sort_by(|a, b| a.path.cmp(&b.path));
 
-        let mut rerun_files = Vec::with_capacity(2 + rerun_asset_paths.len());
+        let mut rerun_files =
+            Vec::with_capacity(symlink_ancestors.len() + 2 + rerun_asset_paths.len());
+        rerun_files.extend(symlink_ancestors);
         rerun_files.push(abs_dir_str);
         rerun_files.push(manifest_path_str);
         rerun_files.extend(rerun_asset_paths);
@@ -165,6 +178,9 @@ impl Manifest {
             .ok_or_else(|| GeneratorError::NonUtf8Path(path.to_path_buf()))?;
         if utf8.bytes().any(|b| matches!(b, b'\r' | b'\n')) {
             return Err(GeneratorError::NewlineInPath(path.to_path_buf()));
+        }
+        if utf8.trim() != utf8 {
+            return Err(GeneratorError::UntrimmedPath(path.to_path_buf()));
         }
         Ok(utf8.to_owned())
     }
@@ -229,6 +245,7 @@ impl ManifestEntry {
     fn validate_file(file: &str) -> Result<(), GeneratorError> {
         if file.is_empty()
             || file.starts_with('/')
+            || file.trim() != file
             || file.bytes().any(|b| b <= 0x1f || b == 0x7f || b == b'\\')
         {
             return Err(GeneratorError::InvalidAssetFile(file.to_owned()));
