@@ -42,6 +42,7 @@ struct StreamWakers {
     writable: Event,
     remote_eof: Cell<bool>,
     reset: Cell<bool>,
+    outbound_queued: Cell<bool>,
 }
 
 impl StreamWakers {
@@ -51,6 +52,7 @@ impl StreamWakers {
             writable: Event::new(),
             remote_eof: Cell::new(remote_eof),
             reset: Cell::new(false),
+            outbound_queued: Cell::new(false),
         }
     }
 }
@@ -82,6 +84,7 @@ impl Shared {
         }
         let waiters: Vec<_> = self.outbound_waiters.borrow_mut().drain(..).collect();
         for wakers in waiters {
+            wakers.outbound_queued.set(false);
             wakers.writable.notify_all();
         }
     }
@@ -95,6 +98,7 @@ impl Shared {
             let Some(wakers) = self.outbound_waiters.borrow_mut().pop_front() else {
                 break;
             };
+            wakers.outbound_queued.set(false);
             wakers.writable.notify_all();
         }
     }
@@ -384,12 +388,6 @@ pub struct MuxShutdown {
 }
 
 impl MuxShutdown {
-    /// Returns the error that caused the mux channel to fail before shutdown,
-    /// if any.
-    pub fn failure(&self) -> Option<String> {
-        self.shared.error_message()
-    }
-
     /// Flushes remaining outbound mux bytes while draining peer reads,
     /// half-closes the write side, and waits for peer EOF within `budget`.
     ///
@@ -497,7 +495,6 @@ impl Splittable for MuxStream {
     }
 }
 
-/// Read half of a [`MuxStream`].
 pub struct MuxReadHalf {
     slot: Rc<StreamSlot>,
     scratch: Vec<u8>,
@@ -595,7 +592,7 @@ impl AsyncWrite for MuxWriteHalf {
             match sent {
                 Ok(n) if n > 0 => return BufResult(Ok(n), buf),
                 Ok(_) => {
-                    if !can_send_data {
+                    if !can_send_data && !self.slot.wakers.outbound_queued.replace(true) {
                         self.slot
                             .shared
                             .outbound_waiters
@@ -643,19 +640,16 @@ impl Drop for MuxWriteHalf {
     }
 }
 
-/// Unified stream accepted by [`QueryListener`].
 pub enum QueryStream {
     Tcp(TcpStream),
     Mux(MuxStream),
 }
 
-/// Read half of a [`QueryStream`].
 pub enum QueryReadHalf {
     Tcp(<TcpStream as Splittable>::ReadHalf),
     Mux(MuxReadHalf),
 }
 
-/// Write half of a [`QueryStream`].
 pub enum QueryWriteHalf {
     Tcp(<TcpStream as Splittable>::WriteHalf),
     Mux(MuxWriteHalf),
@@ -1178,7 +1172,8 @@ mod tests {
             while !web.is_greeted() {
                 let _ = read_web_events(&mut web, &mut web_sock);
             }
-            for _ in 0..8 {
+            rustix::net::sockopt::set_socket_recv_buffer_size(&web_sock, 4096).unwrap();
+            for _ in 0..16 {
                 web.open_stream().unwrap();
             }
             flush_web_mux(&mut web, &mut web_sock);
@@ -1196,7 +1191,7 @@ mod tests {
             .await
             .unwrap();
             let mut writers = Vec::new();
-            for _ in 0..8 {
+            for _ in 0..16 {
                 let (s, _) = listener.accept().await.unwrap().unwrap();
                 writers.push(s.split().1);
             }
@@ -1210,10 +1205,102 @@ mod tests {
                 }
             }
             if !hit_err {
-                let _ = compio::time::timeout(Duration::from_secs(2), listener.accept()).await;
+                let ended = compio::time::timeout(Duration::from_secs(2), listener.accept())
+                    .await
+                    .expect("mux listener did not terminate after write timeout")
+                    .unwrap();
+                assert!(ended.is_none(), "expected listener to end on write timeout");
             }
             let _ = done_tx.send(());
-            let _ = shutdown.shutdown(Duration::from_millis(200)).await;
+            let err = shutdown
+                .shutdown(Duration::from_millis(200))
+                .await
+                .expect_err("expected WriteTimeout failure from shutdown");
+            assert!(
+                err.contains("write stalled past write timeout"),
+                "unexpected mux failure: {err}"
+            );
+        });
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn outbound_waiters_deduplicates_repeated_window_wakeups_above_high_water() {
+        let (front_sock, mut web_sock) = net::UnixStream::pair().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let peer = thread::spawn(move || {
+            let mut web = Mux::new(MuxEnd::Web, INCARNATION.0, MuxConfig::default()).unwrap();
+            flush_web_mux(&mut web, &mut web_sock);
+            while !web.is_greeted() {
+                let _ = read_web_events(&mut web, &mut web_sock);
+            }
+            rustix::net::sockopt::set_socket_recv_buffer_size(&web_sock, 4096).unwrap();
+            for _ in 0..8 {
+                web.open_stream().unwrap();
+            }
+            flush_web_mux(&mut web, &mut web_sock);
+            let _ = done_rx.recv();
+        });
+
+        compio::runtime::Runtime::new().unwrap().block_on(async {
+            let front_stream = compio::net::UnixStream::from_std(front_sock).unwrap();
+            let (listener, shutdown) = MuxDriver::connect(
+                front_stream,
+                INCARNATION,
+                MuxConfig::default(),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+            let mut streams = Vec::new();
+            for _ in 0..8 {
+                let (s, _) = listener.accept().await.unwrap().unwrap();
+                streams.push(s.split());
+            }
+            let mut fillers = Vec::new();
+            for (_, mut w) in streams.drain(..7) {
+                fillers.push(compio::runtime::spawn(async move {
+                    let _ = w.write_all(vec![0x11u8; 64 << 10]).await;
+                }));
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while listener.shared.mux.borrow().can_send_data()
+                && std::time::Instant::now() < deadline
+            {
+                compio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(
+                !listener.shared.mux.borrow().can_send_data(),
+                "outbound never reached high water"
+            );
+
+            let (_r_last, mut w_last) = streams.pop().unwrap();
+            let last_id = w_last.slot.id;
+            let last_wakers = Rc::clone(&w_last.slot.wakers);
+            let waiter_task = compio::runtime::spawn(async move {
+                let _ = w_last.write_all(vec![0x22u8; 16]).await;
+            });
+            compio::time::sleep(Duration::from_millis(20)).await;
+            for _ in 0..20 {
+                listener
+                    .shared
+                    .dispatch_events(&[MuxEvent::StreamWindow(last_id)]);
+                compio::time::sleep(Duration::from_millis(2)).await;
+            }
+            let queued_count = listener
+                .shared
+                .outbound_waiters
+                .borrow()
+                .iter()
+                .filter(|w| Rc::ptr_eq(w, &last_wakers))
+                .count();
+            assert_eq!(queued_count, 1, "stream was queued more than once");
+            assert!(listener.shared.outbound_waiters.borrow().len() <= 8);
+
+            let _ = done_tx.send(());
+            drop(waiter_task);
+            drop(fillers);
+            let _ = shutdown.shutdown(Duration::from_millis(100)).await;
         });
         peer.join().unwrap();
     }
