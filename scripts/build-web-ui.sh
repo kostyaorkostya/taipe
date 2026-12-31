@@ -103,6 +103,10 @@ rewrite_once() {
   printf '%s\n' "${content//"$needle"/"$replacement"}" >"$dst"
 }
 
+favicon_hash=$(sha256_prefix crates/taipe-web-ui/assets/favicon.svg)
+favicon_rel=assets/favicon.$favicon_hash.svg
+cp crates/taipe-web-ui/assets/favicon.svg "$stage/out/$favicon_rel"
+
 css_hash=$(sha256_prefix crates/taipe-web-ui/assets/app.css)
 css_rel=assets/app.$css_hash.css
 cp crates/taipe-web-ui/assets/app.css "$stage/out/$css_rel"
@@ -136,22 +140,30 @@ cp "$stage/boot.js" "$stage/out/$boot_rel"
 rewrite_once \
   crates/taipe-web-ui/assets/index.html \
   "$stage/index.step1.html" \
+  '"/assets/favicon.svg"' \
+  "\"/$favicon_rel\""
+rewrite_once \
+  "$stage/index.step1.html" \
+  "$stage/index.step2.html" \
   '"/assets/app.css"' \
   "\"/$css_rel\""
 rewrite_once \
-  "$stage/index.step1.html" \
+  "$stage/index.step2.html" \
   "$stage/out/index.html" \
   '"/assets/boot.js"' \
   "\"/$boot_rel\""
 index_hash=$(sha256_prefix "$stage/out/index.html")
 
-for rel in index.html "$css_rel" "$js_rel" "$wasm_rel" "$boot_rel"; do
+for rel in index.html "$favicon_rel" "$css_rel" "$js_rel" "$wasm_rel" "$boot_rel"; do
   zstd -19 -T1 -f -q -o "$stage/out/$rel.zst" "$stage/out/$rel"
 done
 
 jq -n \
   --arg index_hash "$index_hash" \
   --argjson index_len "$(stat -c%s "$stage/out/index.html")" \
+  --arg favicon_rel "$favicon_rel" \
+  --arg favicon_hash "$favicon_hash" \
+  --argjson favicon_len "$(stat -c%s "$stage/out/$favicon_rel")" \
   --arg css_rel "$css_rel" \
   --arg css_hash "$css_hash" \
   --argjson css_len "$(stat -c%s "$stage/out/$css_rel")" \
@@ -175,6 +187,15 @@ jq -n \
         etag_zstd: ("\"" + $index_hash + "-zstd\""),
         etag_identity: ("\"" + $index_hash + "\""),
         uncompressed_len: $index_len
+      },
+      {
+        path: ("/" + $favicon_rel),
+        file: ($favicon_rel + ".zst"),
+        content_type: "image/svg+xml",
+        cache_control: "public, max-age=31536000, immutable",
+        etag_zstd: ("\"" + $favicon_hash + "-zstd\""),
+        etag_identity: ("\"" + $favicon_hash + "\""),
+        uncompressed_len: $favicon_len
       },
       {
         path: ("/" + $css_rel),

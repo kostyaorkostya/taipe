@@ -67,7 +67,7 @@ single-threaded non-blocking `poll(2)` loop in `crates/taipe-server`.
   no-cache`, `ETag`, `304 Not Modified` on a matching `If-None-Match`, and
   `Vary: Accept-Encoding`.
 - `GET /assets/<filename>` and `HEAD /assets/<filename>`: serves
-  content-hashed static assets (`.js`, `.wasm`, `.css`) with
+  content-hashed static assets (`.js`, `.wasm`, `.css`, `.svg`) with
   `Cache-Control: public, max-age=31536000, immutable`, `ETag`, `304 Not
   Modified` on a matching `If-None-Match`, and `Vary: Accept-Encoding`.
   Any unknown filename is answered `404 Not Found`.
@@ -89,8 +89,8 @@ Every HTTP response — `101 Switching Protocols`, `200`, `304` and every
 
 ## Embedded assets and content encoding
 
-- Static assets (`index.html` and content-hashed `.js`, `.wasm`, `.css`)
-  are embedded into the server binary as one deterministic `zstd`
+- Static assets (`index.html` and content-hashed `.js`, `.wasm`, `.css`,
+  `.svg`) are embedded into the server binary as one deterministic `zstd`
   (RFC 8878) compressed copy per asset, together with route, MIME type,
   content hash and known uncompressed size (`crates/taipe-web-assets`).
 - Release builds without embedded assets fail fast at server startup
