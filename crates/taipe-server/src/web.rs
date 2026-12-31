@@ -885,48 +885,7 @@ impl<'a> WebDriver<'a> {
                     return self.write_http_response(idx);
                 }
                 HttpEvent::Upgrade { response, trailing } => {
-                    self.metrics
-                        .add(WEB_HTTP_REQUESTS.at(WebStatusClass::Informational), 1);
-                    let stream_id = match self.mux.open_stream() {
-                        Ok(id) => id,
-                        Err(err) => {
-                            if self.mux.is_failed() {
-                                self.close_all_connections();
-                                return Err(WebError::Mux(err));
-                            }
-                            return Ok(false);
-                        }
-                    };
-                    let mut ws = WsConn::new(WsConfig::default());
-                    let mut to_mux = Vec::new();
-                    let mut peer_closed = false;
-                    let mut mux_closed = false;
-                    if !trailing.is_empty() {
-                        match ws.push_input(&trailing, &mut to_mux) {
-                            WsInputEvent::Open => {}
-                            WsInputEvent::PeerClosed { .. } => {
-                                peer_closed = true;
-                            }
-                            WsInputEvent::Error(_) => {
-                                self.close_mux_stream(stream_id, CloseReason::Reset)?;
-                                mux_closed = true;
-                                to_mux.clear();
-                            }
-                        }
-                    }
-                    self.connections[idx].state = ConnState::Ws(Box::new(WsBridge {
-                        stream_id,
-                        ws,
-                        upgrade_response: response,
-                        upgrade_pos: 0,
-                        to_mux,
-                        to_mux_pos: 0,
-                        peer_closed,
-                        mux_remote: MuxRemote::Open,
-                        mux_closed,
-                        write_deadline: Some(now + self.config.ws_write_timeout),
-                    }));
-                    return self.write_ws(idx, now);
+                    return self.upgrade_http_to_ws(idx, response, &trailing, now);
                 }
             }
         }
@@ -934,6 +893,57 @@ impl<'a> WebDriver<'a> {
             return self.write_http_response(idx);
         }
         Ok(true)
+    }
+
+    fn upgrade_http_to_ws(
+        &mut self,
+        idx: usize,
+        response: Vec<u8>,
+        trailing: &[u8],
+        now: Instant,
+    ) -> Result<bool, WebError> {
+        self.metrics
+            .add(WEB_HTTP_REQUESTS.at(WebStatusClass::Informational), 1);
+        let stream_id = match self.mux.open_stream() {
+            Ok(id) => id,
+            Err(err) => {
+                if self.mux.is_failed() {
+                    self.close_all_connections();
+                    return Err(WebError::Mux(err));
+                }
+                return Ok(false);
+            }
+        };
+        let mut ws = WsConn::new(WsConfig::default());
+        let mut to_mux = Vec::new();
+        let mut peer_closed = false;
+        let mut mux_closed = false;
+        if !trailing.is_empty() {
+            match ws.push_input(trailing, &mut to_mux) {
+                WsInputEvent::Open => {}
+                WsInputEvent::PeerClosed { .. } => {
+                    peer_closed = true;
+                }
+                WsInputEvent::Error(_) => {
+                    self.close_mux_stream(stream_id, CloseReason::Reset)?;
+                    mux_closed = true;
+                    to_mux.clear();
+                }
+            }
+        }
+        self.connections[idx].state = ConnState::Ws(Box::new(WsBridge {
+            stream_id,
+            ws,
+            upgrade_response: response,
+            upgrade_pos: 0,
+            to_mux,
+            to_mux_pos: 0,
+            peer_closed,
+            mux_remote: MuxRemote::Open,
+            mux_closed,
+            write_deadline: Some(now + self.config.ws_write_timeout),
+        }));
+        self.write_ws(idx, now)
     }
 
     fn write_http_response(&mut self, idx: usize) -> Result<bool, WebError> {
