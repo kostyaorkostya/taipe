@@ -472,7 +472,7 @@ impl ValueOptions {
             .strip_prefix("Unrecognized argument: ")
             .and_then(|rest| match rest.strip_prefix('"') {
                 Some(quoted) => quoted.split('"').next(),
-                None => rest.lines().next(),
+                None => Some(rest.strip_suffix('\n').unwrap_or(rest)),
             })
     }
 
@@ -513,5 +513,79 @@ impl ValueOptions {
             },
             _ => exit,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command::{ParseError, QueryCommand, SearchCommand};
+
+    fn err_exit(output: &str) -> EarlyExit {
+        EarlyExit {
+            output: output.to_owned(),
+            status: Err(()),
+        }
+    }
+
+    #[test]
+    fn unknown_argument_preserves_embedded_newlines() {
+        assert_eq!(
+            ValueOptions::unknown_argument(&err_exit("Unrecognized argument: --foo\n")),
+            Some("--foo")
+        );
+        assert_eq!(
+            ValueOptions::unknown_argument(&err_exit("Unrecognized argument: -foo\nbar\n")),
+            Some("-foo\nbar")
+        );
+        assert_eq!(
+            ValueOptions::unknown_argument(&err_exit("Unrecognized argument: -foo\n\n")),
+            Some("-foo\n")
+        );
+        assert_eq!(
+            ValueOptions::unknown_argument(&err_exit("Unrecognized argument: -foo\nbar")),
+            Some("-foo\nbar")
+        );
+        assert_eq!(
+            ValueOptions::unknown_argument(&err_exit(
+                "Unrecognized argument: \"-foo\nbar\". Did you mean \"--foo\"?\n"
+            )),
+            Some("-foo\nbar")
+        );
+        assert_eq!(
+            ValueOptions::unknown_argument(&err_exit("Missing required positional arguments.\n")),
+            None
+        );
+    }
+
+    #[test]
+    fn map_query_exit_quotes_multiline_unrecognized_dash_argument() {
+        let mapped = ValueOptions::map_query_exit(
+            &["search", "-foo\nbar"],
+            err_exit("Unrecognized argument: -foo\nbar\n"),
+        );
+        assert_eq!(mapped.status, Err(()));
+        assert_eq!(
+            mapped.output,
+            "\"-foo\\nbar\" is not an option; to search for it, write -e $'-foo\\x0a'$'bar' or \
+             put it after --\n"
+        );
+
+        let err = QueryCommand::parse_shell_line(r"taipe search $'-foo\x0a'$'bar'").unwrap_err();
+        assert_eq!(
+            err,
+            ParseError::Arguments(
+                "\"-foo\\nbar\" is not an option; to search for it, write -e $'-foo\\x0a'$'bar' \
+                 or put it after --"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            QueryCommand::parse_shell_line(r"taipe search -e $'-foo\x0a'$'bar'"),
+            Ok(QueryCommand::Search(SearchCommand {
+                terms: vec!["-foo\nbar".to_owned()],
+                ..SearchCommand::default()
+            }))
+        );
     }
 }
