@@ -1039,12 +1039,14 @@ mod tests {
     #[test]
     fn query_listener_both_survives_mux_failure_while_mux_only_terminates() {
         let (front_sock, mut web_sock) = net::UnixStream::pair().unwrap();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
         let peer = thread::spawn(move || {
             let mut web = Mux::new(MuxEnd::Web, INCARNATION.0, MuxConfig::default()).unwrap();
             flush_web_mux(&mut web, &mut web_sock);
             while !web.is_greeted() {
                 let _ = read_web_events(&mut web, &mut web_sock);
             }
+            let _ = ready_rx.recv();
             let bad = [99u8; Mux::HEADER_LEN];
             web_sock.write_all(&bad).unwrap();
             let mut buf = [0u8; 64];
@@ -1063,10 +1065,14 @@ mod tests {
             )
             .await
             .unwrap();
+            let shared = Rc::clone(&mux.shared);
             let listener = QueryListener::both(tcp, mux);
+            let _ = ready_tx.send(());
 
             let client = compio::runtime::spawn(async move {
-                compio::time::sleep(Duration::from_millis(50)).await;
+                while !shared.dead.get() {
+                    compio::time::sleep(Duration::from_millis(2)).await;
+                }
                 compio::net::TcpStream::connect(addr).await.unwrap()
             });
             let accepted = listener.accept().await.unwrap().unwrap();
@@ -1078,12 +1084,14 @@ mod tests {
         peer.join().unwrap();
 
         let (front_sock, mut web_sock) = net::UnixStream::pair().unwrap();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
         let peer2 = thread::spawn(move || {
             let mut web = Mux::new(MuxEnd::Web, INCARNATION.0, MuxConfig::default()).unwrap();
             flush_web_mux(&mut web, &mut web_sock);
             while !web.is_greeted() {
                 let _ = read_web_events(&mut web, &mut web_sock);
             }
+            let _ = ready_rx.recv();
             drop(web_sock);
         });
         compio::runtime::Runtime::new().unwrap().block_on(async {
@@ -1097,6 +1105,7 @@ mod tests {
             .await
             .unwrap();
             let listener = QueryListener::mux(mux);
+            let _ = ready_tx.send(());
             assert!(listener.accept().await.unwrap().is_none());
             assert!(shutdown.shutdown(Duration::from_secs(1)).await.is_err());
         });
