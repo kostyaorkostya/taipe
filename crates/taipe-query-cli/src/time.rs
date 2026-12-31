@@ -210,6 +210,8 @@ mod tests {
             assert_eq!(when.resolve(now()).0, ts.as_millisecond());
             assert_eq!(when.to_string().parse::<When>(), Ok(when), "{ts}");
         }
+        assert_ne!(When::at(Timestamp::MIN), When::at(Timestamp::MAX));
+        assert_ne!(When::ago(Span::new()).unwrap(), When::at(now()));
     }
 
     proptest! {
