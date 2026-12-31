@@ -364,4 +364,119 @@ check "a backup of what a backup restored is the same bytes" cmp "$files/3" "$fi
 
 check "every process of the restarted server runs, started once" processes_up
 
+reader_group=$(id -gn reader)
+printf '[Socket]\nSocketGroup=%s\n' "$reader_group" |
+  systemctl edit --stdin --drop-in=group.conf taipe-web.socket
+systemctl daemon-reload
+systemctl enable taipe-web.socket
+
+web_enabled_inactive() {
+  [[ $(systemctl is-enabled taipe-web.socket) == enabled &&
+    $(systemctl show --property=ActiveState --value taipe-web.socket) == inactive ]]
+}
+check "enabling taipe-web.socket without --now leaves it inactive while the server runs" web_enabled_inactive
+
+server_before=$(systemctl show --property=MainPID --value taipe-server.service)
+dpkg -i "$server_package"
+check "reinstalling taipe-server with taipe-web.socket enabled restarts the running server" \
+  restarted taipe-server.service "$server_before"
+check "reinstalling taipe-server starts taipe-web.socket and the server's units" \
+  each_unit is-active "${server_units[@]}" taipe-web.socket
+
+web_dir_mode() {
+  local actual
+  actual=$(stat -c '%a %U %G' /run/taipe-web 2>&1) && [[ -d /run/taipe-web && $actual == "755 root root" ]] || {
+    printf '%s\n' "$actual"
+    return 1
+  }
+}
+web_sock_mode() {
+  local actual
+  actual=$(stat -c '%a %U %G' /run/taipe-web/web.sock 2>&1) && [[ -S /run/taipe-web/web.sock && $actual == "660 root $reader_group" ]] || {
+    printf '%s\n' "$actual"
+    return 1
+  }
+}
+processes_up_with_web() {
+  local processes
+  processes=$(server_status | jq -c 'select(.kind == "process")') || return 1
+  jq -se '
+    length > 1
+    and any(.[]; .name == "web")
+    and all(.[]; .running and .starts == 1 and .last_exit == null)
+  ' <<<"$processes" >/dev/null || {
+    printf '%s\n' "$processes"
+    return 1
+  }
+}
+check "/run/taipe-web has mode 0755 owned by root" web_dir_mode
+check "/run/taipe-web/web.sock has mode 0660 owned by root and reader's group" web_sock_mode
+check "every process of the server, including web, runs, started once" processes_up_with_web
+
+web_cgroup=$(systemctl show --property=ControlGroup --value taipe-server.service)
+server_pids_with_web=()
+if [[ -n $web_cgroup && -d /sys/fs/cgroup$web_cgroup ]]; then
+  mapfile -t server_pids_with_web < <(find "/sys/fs/cgroup$web_cgroup" -name cgroup.procs -exec cat {} + | sort -n)
+fi
+web_pid_in_cgroup() {
+  local pid
+  for pid in "${server_pids_with_web[@]}"; do
+    [[ -r /proc/$pid/cmdline && $(tr '\0' ' ' <"/proc/$pid/cmdline") == "taipe-server process web " ]] && return 0
+  done
+  return 1
+}
+check "the server's cgroup includes the web process" web_pid_in_cgroup
+for pid in "${server_pids_with_web[@]}"; do
+  check "$(tr '\0' ' ' <"/proc/$pid/cmdline" | cut -c1-60) has no capability and a seccomp filter" sandboxed "$pid"
+done
+
+web_get() {
+  runuser -u reader -- python3 -c '
+import http.client, socket, sys
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+    s.settimeout(10)
+    s.connect(sys.argv[1])
+    s.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    resp = http.client.HTTPResponse(s)
+    try:
+        resp.begin()
+        csp = resp.getheader("Content-Security-Policy")
+        body = resp.read()
+        if resp.status != 200 or resp.reason != "OK" or not csp or not body:
+            sys.stderr.write(f"status={resp.status} {resp.reason} csp={csp!r} body={len(body)}\n")
+            sys.exit(1)
+    finally:
+        resp.close()
+' /run/taipe-web/web.sock
+}
+web_connect_denied() {
+  runuser -u agent -- python3 -c '
+import errno, socket, sys
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+    s.settimeout(5)
+    try:
+        s.connect(sys.argv[1])
+    except PermissionError as err:
+        sys.exit(0 if err.errno in (errno.EACCES, errno.EPERM) else 1)
+    sys.stderr.write("unexpectedly connected to web socket\n")
+    sys.exit(1)
+' /run/taipe-web/web.sock
+}
+check "the reader gets 200 OK with Content-Security-Policy from the web socket" web_get
+check "another user cannot connect to the web socket" web_connect_denied
+
+server_and_web_units_stopped() {
+  local unit state
+  for unit in "${server_units[@]}" taipe-web.socket; do
+    state=$(systemctl show --property=ActiveState --value "$unit")
+    [[ $state == inactive ]] || {
+      echo "$unit is $state"
+      return 1
+    }
+  done
+}
+systemctl stop taipe-collector.service
+check "the restore unit refuses a data directory that holds something with taipe-web.socket enabled" restore_refused
+check "the refused restore unit leaves the server, its sockets and taipe-web.socket stopped" server_and_web_units_stopped
+
 exit "$failed"
