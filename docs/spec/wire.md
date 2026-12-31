@@ -167,8 +167,9 @@ encrypts or authenticates it, and a receiver ignores its content.
   source is an IPv4 address or the /64 of an IPv6 one, and an IPv4 address
   mapped into IPv6 counts as itself; connections bridged from the web
   server share a single source distinct from every IP address
-  ([web.md](web.md)). A connection leaves both counts when its handshake
-  ends. The caps and the bounds of the deadline are configuration; see
+  ([processes.md](processes.md#the-handshake), [web.md](web.md)). A
+  connection leaves both counts when its handshake ends. The caps and the
+  bounds of the deadline are configuration; see
   [operations](../operations.md).
 - Each service also caps its connections, in all and for each identity. A
   cap counts the connections, in all or of the identity, that are neither

@@ -116,8 +116,9 @@ stream-multiplexing `web-bridge` channel beside the TCP query listener
 front, its worker, its ACL server, its key holder and the web server —
 five processes — restart together
 ([ADR 0045](0045-web-ui-over-websocket-through-a-unix-socket-web-server.md)).
-The web server holds no key and bridges opaque wire bytes, and the query
-front treats every stream arriving on `web-bridge` as untrusted wire
-input. Both ends decode what the other sends as fixed-header,
-non-recursive frames with no cancels table, and the decoder and fuzzing
-invariants above cover `web-bridge` (`web_mux`) too.
+The web server holds no private, group or connection key and bridges
+opaque wire bytes, and the query front treats every stream arriving on
+`web-bridge` as untrusted wire input. Both ends decode what the other
+sends as fixed-header, non-recursive frames with no cancels table, and
+the decoder and fuzzing invariants above cover `web-bridge` (`web_mux`)
+too.
