@@ -853,6 +853,10 @@ impl<'a> WebDriver<'a> {
             if n == 0 {
                 return Ok(false);
             }
+            if self.mux.is_stream_id_exhausted() {
+                self.close_all_connections();
+                return Err(WebError::Mux(MuxError::StreamIdsExhausted));
+            }
             let can_open = self.mux.can_open_stream();
             let event = match &mut self.connections[idx].state {
                 ConnState::Http(http) => {
