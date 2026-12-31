@@ -130,10 +130,10 @@ impl Process {
     /// Returns what this process keeps of the data directory at `data`, of
     /// its temporary directory `temp` and of the system, reporting to
     /// `sink`: each tree has one writer, only a process that opens files
-    /// keeps `temp`, only the fronts, the admin server, the backup server and
-    /// the metrics server accept connections, and every process but the
-    /// metrics server, whose socket's peer is not trusted, may pass
-    /// descriptors.
+    /// keeps `temp`, only the fronts, the admin server, the backup server,
+    /// the metrics server and the web server accept connections, and every
+    /// process but the metrics server and the web server, each of whose
+    /// socket's peer is not trusted, may pass descriptors.
     pub(crate) fn sandbox(self, data: &Path, temp: &Path, sink: Sink) -> Sandbox {
         let trees = Trees::of(data);
         let mut sandbox = match self {
