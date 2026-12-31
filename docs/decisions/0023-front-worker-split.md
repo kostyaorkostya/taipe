@@ -106,3 +106,18 @@ make the backup server's requests
 ([ADR 0035](0035-the-backup-servers-channel-carries-no-key.md)). The
 invariants above cover the worker's decoder of the backup server's
 channel too.
+
+## Update, 2026-12-31
+
+Outside restore mode, when a web socket is configured or handed over,
+the web server joins the query group and the query front serves its
+stream-multiplexing `web-bridge` channel beside the TCP query listener
+(or alone in web-only mode, with no TCP query listener), so the query
+front, its worker, its ACL server, its key holder and the web server —
+five processes — restart together
+([ADR 0045](0045-web-ui-over-websocket-through-a-unix-socket-web-server.md)).
+The web server holds no key and bridges opaque wire bytes, and the query
+front treats every stream arriving on `web-bridge` as untrusted wire
+input. Both ends decode what the other sends as fixed-header,
+non-recursive frames with no cancels table, and the decoder and fuzzing
+invariants above cover `web-bridge` (`web_mux`) too.

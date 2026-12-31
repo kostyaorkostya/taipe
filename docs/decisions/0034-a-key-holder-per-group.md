@@ -400,3 +400,20 @@ and a front still cannot lengthen it.
 - A hello that takes two calls waits its turn twice, so on a loaded key
   holder, or with its last byte close to its deadline, it can miss a
   deadline that one call would have met.
+
+## Update, 2026-12-31
+
+Outside restore mode, when a web socket is configured or handed over,
+the query group also holds the web server, which has a
+stream-multiplexing `web-bridge` channel to the query front and holds no
+key — neither a server private key nor any group or connection key
+([ADR 0045](0045-web-ui-over-websocket-through-a-unix-socket-web-server.md)):
+the query group is then five processes that restart together, with the
+query front serving `web-bridge` beside the TCP query listener (or alone
+in web-only mode). Connections bridged over `web-bridge` share a single
+source (`Source::Web`) in the query front's key-holder queue, distinct
+from every IP address
+([spec/processes.md](../spec/processes.md#the-handshake)), and the
+channel-decoder and fuzzing invariants of
+[ADR 0023](0023-front-worker-split.md#update-2026-12-31) cover
+`web-bridge` (`web_mux`) too.

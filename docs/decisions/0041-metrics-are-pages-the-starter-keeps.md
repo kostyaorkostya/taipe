@@ -161,3 +161,12 @@ and a compromised process that owns per-topic metrics gains per-topic
 8-byte slots per scrape through which it can signal to readers of the
 metrics socket. Identities, paths, entry text and query terms remain off
 every metric.
+
+## Update, 2026-12-31
+
+The web socket
+([ADR 0045](0045-web-ui-over-websocket-through-a-unix-socket-web-server.md))
+is now a second Unix-socket listener whose peer is outside the server,
+so the metrics server is no longer alone in omitting descriptor passing
+(`Syscalls::Ancillary`): the web server likewise may neither send nor
+receive a message that can carry a descriptor, for the same reason.

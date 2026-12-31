@@ -119,3 +119,14 @@ whole server with `TasksMax=` (`Delegate=cpu memory pids`). `require`
 requires pids as it does cpu and memory. `RLIMIT_NPROC` was not used: it
 counts every process of the real user ID, so the whole server would
 share one (systemd.exec(5), `LimitNPROC=`).
+
+## Update, 2026-12-31
+
+The web server
+([ADR 0045](0045-web-ui-over-websocket-through-a-unix-socket-web-server.md))
+ranks between the metrics server (850) and the indexer (800), at
+`oom_score_adj` rank 825, and the starter kills it under memory pressure
+in that place once it holds more than its floor. Because the web server
+is in the query group, killing it restarts the query group,
+disconnecting TCP query CLIs and replacing the query worker's cursor key
+so active search cursors become stale.
