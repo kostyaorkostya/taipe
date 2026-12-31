@@ -465,18 +465,15 @@ impl AppInner {
 
     pub(crate) fn navigate_to(&self, route: Route, write_hash: bool) {
         let now = self.now();
-        let (effects, aux_to_cancel) = {
+        self.cancel_aux_contexts();
+        let effects = {
             let mut rt = self.runtime.borrow_mut();
             rt.topic_menu_open = false;
             if !matches!(route, Route::Session(_)) {
                 rt.full_session_reader = false;
             }
-            let aux_slots: Vec<RequestSlot> = rt.aux_contexts.keys().copied().collect();
-            rt.aux_contexts.clear();
-            let effects = rt.state.navigate(route, now);
-            (effects, aux_slots)
+            rt.state.navigate(route, now)
         };
-        self.cancel_slots(&aux_to_cancel);
         self.execute_effects(effects, write_hash);
         self.render_authenticated_workspace();
     }
@@ -733,12 +730,18 @@ impl AppInner {
         }
     }
 
-    pub(crate) fn cancel_slots(&self, slots: &[RequestSlot]) {
-        if slots.is_empty() {
-            return;
-        }
+    pub(crate) fn cancel_aux_contexts(&self) {
+        let slots: Vec<RequestSlot> = {
+            let mut rt = self.runtime.borrow_mut();
+            if rt.aux_contexts.is_empty() {
+                return;
+            }
+            let slots = rt.aux_contexts.keys().copied().collect();
+            rt.aux_contexts.clear();
+            slots
+        };
         if let Some(transport) = self.transport.borrow().as_ref() {
-            for &slot in slots {
+            for slot in slots {
                 transport.cancel_slot(slot);
             }
         }
@@ -915,6 +918,9 @@ impl AppInner {
             };
             (effects, prev != rt.state.topics.selected)
         };
+        if topic_changed {
+            self.cancel_aux_contexts();
+        }
         self.execute_effects(effects, true);
         if topic_changed {
             self.render_authenticated_workspace();
@@ -965,6 +971,9 @@ impl AppInner {
                 rt.state.prefs.timezone,
                 &self.time_fmt,
             );
+        }
+        if !is_load_more && !effects.is_empty() {
+            self.cancel_aux_contexts();
         }
         self.execute_effects(effects, true);
     }

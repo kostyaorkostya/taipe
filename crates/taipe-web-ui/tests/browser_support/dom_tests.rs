@@ -2357,3 +2357,299 @@ fn dom_clipboard_fallback_local_time_edges_and_hash_theme_sync() {
     drop(app);
     root.remove();
 }
+
+#[wasm_bindgen_test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end regression test covering auxiliary cancellation across jump and j/k hit navigation"
+)]
+fn dom_view_transitions_cancel_stale_auxiliary_requests() {
+    clear_storage();
+    let server_priv = [0x6e; KEY_LEN];
+    let network = MockNetwork::new(server_priv, Limits { max_in_flight: 3 }, 60_000_000_000);
+    let long_snippet = "LONG_ENTRY_".to_owned() + &"a".repeat(260);
+    let long_clone = long_snippet.clone();
+    let inline_busy_once = Rc::new(RefCell::new(true));
+    let inline_busy_ref = Rc::clone(&inline_busy_once);
+    let earlier_busy_once = Rc::new(RefCell::new(true));
+    let earlier_busy_ref = Rc::clone(&earlier_busy_once);
+    let stale_aux_retries = Rc::new(RefCell::new(0u32));
+    let stale_aux_retries_ref = Rc::clone(&stale_aux_retries);
+
+    network.set_responder(move |req| match req {
+        DecodedRequest::List => MockReply::Answer(Answer::List(TopicPage {
+            topics: vec![ListedTopic {
+                id: TopicId([0xaa; 16]),
+                name: "agents".to_owned(),
+                capabilities: Capabilities {
+                    read: true,
+                    search: true,
+                },
+            }],
+            more: false,
+        })),
+        DecodedRequest::Search { args, .. } => {
+            if args.query.collapse.is_some() {
+                MockReply::Answer(Answer::Search(Page {
+                    hits: vec![simple_hit("zzzzzzzz", "0d54d8fc", "session-row")],
+                    next: None,
+                }))
+            } else if !args.query.filter.sessions.is_empty() {
+                let is_prompt_filtered = args.query.filter.kinds == vec![Kind::Prompt];
+                let hit = if is_prompt_filtered {
+                    simple_hit("pppppppp", "0d54d8fc", "FILTERED_PROMPT_SNIPPET")
+                } else {
+                    Hit {
+                        reference: Printed("xxxxxxxx".to_owned()),
+                        kind: Kind::Prompt,
+                        tool: None,
+                        session: Some(Printed("0d54d8fc".to_owned())),
+                        ts: Some(DocTimestamp(1_768_507_200_000)),
+                        snippet: Snippet {
+                            text: long_clone[..240].to_owned(),
+                            start: 0,
+                            matches: vec![],
+                        },
+                        len: long_clone.len() as u64,
+                        truncated: false,
+                    }
+                };
+                MockReply::Answer(Answer::Search(Page {
+                    hits: vec![hit],
+                    next: None,
+                }))
+            } else {
+                MockReply::Answer(Answer::Search(Page {
+                    hits: vec![
+                        simple_hit("mmmmmmmm", "0d54d8fc", "first-hit"),
+                        simple_hit("nnnnnnnn", "0d54d8fc", "second-hit"),
+                    ],
+                    next: None,
+                }))
+            }
+        }
+        DecodedRequest::Show { args, .. } => {
+            if args.entry == "xxxxxxxx" {
+                let mut busy = inline_busy_ref.borrow_mut();
+                if *busy {
+                    *busy = false;
+                    return MockReply::Fail(Unauthenticated::Busy {
+                        retry_after_ms: 500,
+                    });
+                }
+                *stale_aux_retries_ref.borrow_mut() += 1;
+                return MockReply::Answer(Answer::Show(Shown {
+                    entries: vec![ShownEntry {
+                        reference: Printed("xxxxxxxx".to_owned()),
+                        named: true,
+                        redacted: false,
+                        docs: vec![ShownDoc {
+                            kind: Kind::Prompt,
+                            tool: None,
+                            session: Some(Printed("0d54d8fc".to_owned())),
+                            ts: Some(DocTimestamp(1_768_507_200_000)),
+                            text: "STALE_INLINE_PAYLOAD".to_owned(),
+                            start: 0,
+                            len: 20,
+                            truncated: false,
+                        }],
+                        more: None,
+                    }],
+                    more_before: false,
+                    more_after: false,
+                }));
+            }
+            if args.entry == "mmmmmmmm" && args.before > 0 && args.after == 0 {
+                let mut busy = earlier_busy_ref.borrow_mut();
+                if *busy {
+                    *busy = false;
+                    return MockReply::Fail(Unauthenticated::Busy {
+                        retry_after_ms: 500,
+                    });
+                }
+                *stale_aux_retries_ref.borrow_mut() += 1;
+                return MockReply::Answer(Answer::Show(Shown {
+                    entries: vec![
+                        ShownEntry {
+                            reference: Printed("yyyyyyyy".to_owned()),
+                            named: false,
+                            redacted: false,
+                            docs: vec![ShownDoc {
+                                kind: Kind::Prompt,
+                                tool: None,
+                                session: Some(Printed("0d54d8fc".to_owned())),
+                                ts: Some(DocTimestamp(1_768_507_200_000)),
+                                text: "STALE_EARLIER_ENTRY".to_owned(),
+                                start: 0,
+                                len: 19,
+                                truncated: false,
+                            }],
+                            more: None,
+                        },
+                        ShownEntry {
+                            reference: Printed("mmmmmmmm".to_owned()),
+                            named: true,
+                            redacted: false,
+                            docs: vec![],
+                            more: None,
+                        },
+                    ],
+                    more_before: false,
+                    more_after: false,
+                }));
+            }
+            MockReply::Answer(Answer::Show(Shown {
+                entries: vec![ShownEntry {
+                    reference: Printed(args.entry.clone()),
+                    named: true,
+                    redacted: false,
+                    docs: vec![ShownDoc {
+                        kind: Kind::Response,
+                        tool: None,
+                        session: Some(Printed("0d54d8fc".to_owned())),
+                        ts: Some(DocTimestamp(1_768_507_200_000)),
+                        text: format!("fresh-body-{}", args.entry),
+                        start: 0,
+                        len: 20,
+                        truncated: false,
+                    }],
+                    more: None,
+                }],
+                more_before: args.entry == "mmmmmmmm",
+                more_after: false,
+            }))
+        }
+    });
+
+    let clock = ManualClock::new(1_000);
+    let m = mount_app(&network, &clock, LocalTimeFormatter::browser(), None);
+    let _ = sign_in_with_json(&m.root, server_priv);
+
+    click(&m.root, "[data-action=\"tab-sessions\"]");
+    click(&m.root, ".session-item[data-session-handle=\"0d54d8fc\"]");
+
+    click(
+        &m.root,
+        ".session-entry[data-session-entry-idx=\"0\"] [data-action=\"session-inline-expand\"]",
+    );
+    assert!(
+        m.root
+            .query_selector("[data-retry-banner=\"active\"]")
+            .unwrap()
+            .is_some(),
+        "BUSY auxiliary request should enter retry backoff"
+    );
+
+    set_input(
+        &m.root,
+        "[data-role=\"jump-input\"]",
+        "taipe session 0d54d8fc --kind prompt",
+    );
+    submit_form(&m.root, "form[data-action=\"jump-submit\"]");
+
+    assert!(
+        m.root
+            .query_selector("[data-retry-banner=\"active\"]")
+            .unwrap()
+            .is_none(),
+        "jump must cancel the pending auxiliary retry banner"
+    );
+    clock.advance(1_000);
+    assert_eq!(
+        *stale_aux_retries.borrow(),
+        0,
+        "cancelled session-inline-expand must not retry after jump"
+    );
+    let reader_text = m
+        .root
+        .query_selector("[data-slot=\"session-reader-pane\"]")
+        .unwrap()
+        .unwrap()
+        .text_content()
+        .unwrap();
+    assert!(reader_text.contains("FILTERED_PROMPT_SNIPPET"));
+    assert!(
+        !reader_text.contains("STALE_INLINE_PAYLOAD"),
+        "stale inline expand response corrupted jumped session view: {reader_text}"
+    );
+
+    set_input(&m.root, "[data-role=\"jump-input\"]", "taipe search cargo");
+    submit_form(&m.root, "form[data-action=\"jump-submit\"]");
+
+    click(&m.root, "[data-action=\"show-load-earlier\"]");
+    assert!(
+        m.root
+            .query_selector("[data-retry-banner=\"active\"]")
+            .unwrap()
+            .is_some()
+    );
+    let win = web_sys::window().unwrap();
+    press_key(&win, "j");
+    press_key(&win, "k");
+
+    assert!(
+        m.root
+            .query_selector("[data-retry-banner=\"active\"]")
+            .unwrap()
+            .is_none()
+    );
+    clock.advance(1_000);
+    assert_eq!(
+        *stale_aux_retries.borrow(),
+        0,
+        "cancelled show-load-earlier must not retry after j/k"
+    );
+    let show_pane = m
+        .root
+        .query_selector("[data-slot=\"show-pane\"]")
+        .unwrap()
+        .unwrap();
+    assert!(
+        show_pane
+            .query_selector(".show-entry[data-entry-ref=\"mmmmmmmm\"]")
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        show_pane
+            .query_selector(".show-entry[data-entry-ref=\"yyyyyyyy\"]")
+            .unwrap()
+            .is_none(),
+        "stale show-load-earlier response corrupted re-selected hit"
+    );
+    let show_text = show_pane.text_content().unwrap();
+    assert!(show_text.contains("fresh-body-mmmmmmmm"));
+    assert!(!show_text.contains("STALE_EARLIER_ENTRY"));
+
+    network.set_auto_answer(false);
+    click(&m.root, "[data-action=\"show-load-earlier\"]");
+    press_key(&win, "j");
+    press_key(&win, "k");
+
+    assert!(network.answer_one_pending_on_last());
+    let show_pane = m
+        .root
+        .query_selector("[data-slot=\"show-pane\"]")
+        .unwrap()
+        .unwrap();
+    assert!(
+        show_pane
+            .query_selector(".show-entry[data-entry-ref=\"yyyyyyyy\"]")
+            .unwrap()
+            .is_none(),
+        "late in-flight show-load-earlier response must be discarded"
+    );
+    assert_eq!(network.answer_all_pending_on_last(), 2);
+    assert!(
+        show_pane
+            .query_selector(".show-entry[data-entry-ref=\"mmmmmmmm\"]")
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        show_pane
+            .query_selector(".show-entry[data-entry-ref=\"yyyyyyyy\"]")
+            .unwrap()
+            .is_none()
+    );
+}

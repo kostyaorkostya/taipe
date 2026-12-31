@@ -244,16 +244,13 @@ impl AppInner {
             "session-search-in" => {
                 if let Some(handle) = action_el.get_attribute("data-session-handle") {
                     let now = self.now();
-                    let (effects, aux_slots) = {
+                    self.cancel_aux_contexts();
+                    let effects = {
                         let mut rt = self.runtime.borrow_mut();
                         rt.topic_menu_open = false;
                         rt.full_session_reader = false;
-                        let aux_slots: Vec<RequestSlot> = rt.aux_contexts.keys().copied().collect();
-                        rt.aux_contexts.clear();
-                        let effects = rt.state.search_in_session(&handle, now);
-                        (effects, aux_slots)
+                        rt.state.search_in_session(&handle, now)
                     };
-                    self.cancel_slots(&aux_slots);
                     self.execute_effects(effects, true);
                     self.render_authenticated_workspace();
                 }
@@ -644,6 +641,9 @@ impl AppInner {
                 }
             }
             ShortcutAction::SelectNext | ShortcutAction::SelectPrev => {
+                if !effects.is_empty() {
+                    self.cancel_aux_contexts();
+                }
                 let selected = self.runtime.borrow().state.hits.selected_index;
                 if selected != prev_selected {
                     if let Ok(Some(hits_pane)) =
@@ -676,14 +676,16 @@ impl AppInner {
                 self.execute_effects(effects, true);
             }
             ShortcutAction::SwitchToSearch | ShortcutAction::SwitchToSessions => {
-                {
+                let route_changed = &self.runtime.borrow().state.route != prev_route;
+                if route_changed {
+                    self.cancel_aux_contexts();
                     let mut rt = self.runtime.borrow_mut();
                     if !matches!(rt.state.route, Route::Session(_)) {
                         rt.full_session_reader = false;
                     }
                 }
                 self.execute_effects(effects, true);
-                if &self.runtime.borrow().state.route != prev_route {
+                if route_changed {
                     self.render_authenticated_workspace();
                 }
             }
@@ -868,6 +870,12 @@ impl AppInner {
         };
         match result {
             Ok(effects) => {
+                if effects
+                    .iter()
+                    .any(|e| matches!(e, crate::state::AppEffect::SetHash(_)))
+                {
+                    self.cancel_aux_contexts();
+                }
                 if let Some(inp) = &input_el {
                     inp.set_value("");
                 }
@@ -887,16 +895,13 @@ impl AppInner {
 
     fn select_topic(&self, topic: RouteTopic) {
         let now = self.now();
-        let (effects, aux_slots) = {
+        self.cancel_aux_contexts();
+        let effects = {
             let mut rt = self.runtime.borrow_mut();
             rt.topic_menu_open = false;
             rt.full_session_reader = false;
-            let aux_slots: Vec<RequestSlot> = rt.aux_contexts.keys().copied().collect();
-            rt.aux_contexts.clear();
-            let effects = rt.state.select_topic(topic, now);
-            (effects, aux_slots)
+            rt.state.select_topic(topic, now)
         };
-        self.cancel_slots(&aux_slots);
         self.execute_effects(effects, true);
         self.render_authenticated_workspace();
     }
@@ -1037,6 +1042,7 @@ impl AppInner {
         };
         match result {
             Ok(effects) => {
+                self.cancel_aux_contexts();
                 self.render_authenticated_workspace();
                 self.execute_effects(effects, true);
             }
@@ -1052,6 +1058,9 @@ impl AppInner {
 
     fn select_hit_index(&self, index: usize) {
         let effects = self.runtime.borrow_mut().state.select_hit(index);
+        if !effects.is_empty() {
+            self.cancel_aux_contexts();
+        }
         if let Ok(Some(hits_pane)) = self.root.query_selector("[data-slot=\"hits-pane\"]") {
             let selected = self.runtime.borrow().state.hits.selected_index;
             patch_selected_hit(&hits_pane, selected);
@@ -1390,6 +1399,7 @@ impl AppInner {
             let in_split = matches!(rt.state.route, Route::Search(_));
             (topic, args, in_split)
         };
+        self.cancel_aux_contexts();
         let (topic, args, in_split) = req;
         if let Ok(Some(pane)) = self.root.query_selector("[data-slot=\"show-pane\"]") {
             let rt = self.runtime.borrow();
@@ -1424,6 +1434,9 @@ impl AppInner {
             .state
             .select_ambiguous_candidate(target, idx, now);
         if let Ok(effects) = res {
+            if !effects.is_empty() {
+                self.cancel_aux_contexts();
+            }
             match target {
                 AmbiguousTarget::Search => {
                     self.render_authenticated_workspace();
