@@ -468,12 +468,19 @@ impl ValueOptions {
 
     /// Extracts the unrecognized argument name from an `argh` early exit.
     pub fn unknown_argument(exit: &EarlyExit) -> Option<&str> {
-        exit.output
-            .strip_prefix("Unrecognized argument: ")
-            .and_then(|rest| match rest.strip_prefix('"') {
-                Some(quoted) => quoted.split('"').next(),
-                None => Some(rest.strip_suffix('\n').unwrap_or(rest)),
-            })
+        let rest = exit.output.strip_prefix("Unrecognized argument: ")?;
+        let rest = rest.strip_suffix('\n').unwrap_or(rest);
+        if let Some(quoted) = rest.strip_prefix('"') {
+            if let Some((arg, suggestion)) = quoted.rsplit_once("\". Did you mean \"")
+                && suggestion.ends_with("\"?")
+            {
+                return Some(arg);
+            }
+            if let Some(arg) = quoted.strip_suffix('"') {
+                return Some(arg);
+            }
+        }
+        Some(rest)
     }
 
     /// Skips top-level `--config`/`--topic` option pairs in `normalized`,
@@ -551,6 +558,24 @@ mod tests {
                 "Unrecognized argument: \"-foo\nbar\". Did you mean \"--foo\"?\n"
             )),
             Some("-foo\nbar")
+        );
+        assert_eq!(
+            ValueOptions::unknown_argument(&err_exit(
+                "Unrecognized argument: \"-foo\"bar\". Did you mean \"--foo\"?\n"
+            )),
+            Some("-foo\"bar")
+        );
+        assert_eq!(
+            ValueOptions::unknown_argument(&err_exit("Unrecognized argument: \"-foo\"bar\"\n")),
+            Some("-foo\"bar")
+        );
+        assert_eq!(
+            ValueOptions::unknown_argument(&err_exit("Unrecognized argument: \"foo\nbar\n")),
+            Some("\"foo\nbar")
+        );
+        assert_eq!(
+            ValueOptions::unknown_argument(&err_exit("Unrecognized argument: \"\n")),
+            Some("\"")
         );
         assert_eq!(
             ValueOptions::unknown_argument(&err_exit("Missing required positional arguments.\n")),
