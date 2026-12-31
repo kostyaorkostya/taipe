@@ -2744,6 +2744,76 @@ async fn flush_microtasks() {
     }
 }
 
+async fn flush_macrotask(win: &web_sys::Window) {
+    let promise = js_sys::Promise::new(&mut |resolve, _| {
+        let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, 0);
+    });
+    let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+}
+
+struct WindowErrorGuard {
+    target: web_sys::EventTarget,
+    errors: Rc<std::cell::Cell<usize>>,
+    rejections: Rc<std::cell::Cell<usize>>,
+    on_error: Option<wasm_bindgen::closure::Closure<dyn FnMut(Event)>>,
+    on_rejection: Option<wasm_bindgen::closure::Closure<dyn FnMut(Event)>>,
+}
+
+impl WindowErrorGuard {
+    fn install(win: &web_sys::Window) -> Self {
+        let target: web_sys::EventTarget = win.clone().unchecked_into();
+        let errors = Rc::new(std::cell::Cell::new(0));
+        let rejections = Rc::new(std::cell::Cell::new(0));
+
+        let errors_ref = Rc::clone(&errors);
+        let on_error = wasm_bindgen::closure::Closure::<dyn FnMut(Event)>::new(move |_ev| {
+            errors_ref.set(errors_ref.get() + 1);
+        });
+        target
+            .add_event_listener_with_callback("error", on_error.as_ref().unchecked_ref())
+            .unwrap();
+
+        let rejections_ref = Rc::clone(&rejections);
+        let on_rejection = wasm_bindgen::closure::Closure::<dyn FnMut(Event)>::new(move |_ev| {
+            rejections_ref.set(rejections_ref.get() + 1);
+        });
+        target
+            .add_event_listener_with_callback(
+                "unhandledrejection",
+                on_rejection.as_ref().unchecked_ref(),
+            )
+            .unwrap();
+
+        Self {
+            target,
+            errors,
+            rejections,
+            on_error: Some(on_error),
+            on_rejection: Some(on_rejection),
+        }
+    }
+
+    fn counts(&self) -> (usize, usize) {
+        (self.errors.get(), self.rejections.get())
+    }
+}
+
+impl Drop for WindowErrorGuard {
+    fn drop(&mut self) {
+        if let Some(cb) = self.on_error.take() {
+            let _ = self
+                .target
+                .remove_event_listener_with_callback("error", cb.as_ref().unchecked_ref());
+        }
+        if let Some(cb) = self.on_rejection.take() {
+            let _ = self.target.remove_event_listener_with_callback(
+                "unhandledrejection",
+                cb.as_ref().unchecked_ref(),
+            );
+        }
+    }
+}
+
 fn toast_text(root: &Element) -> Option<String> {
     root.query_selector(".toast-pill")
         .unwrap()
@@ -2751,7 +2821,7 @@ fn toast_text(root: &Element) -> Option<String> {
 }
 
 #[wasm_bindgen_test]
-async fn dom_clipboard_async_toast_resolve_reject_races_and_drop() {
+async fn dom_clipboard_async_toast_resolve_reject_and_races() {
     clear_storage();
     let win = web_sys::window().unwrap();
     let stub = ClipboardStubGuard::install(&win);
@@ -2839,24 +2909,61 @@ async fn dom_clipboard_async_toast_resolve_reject_races_and_drop() {
         before_disconnect.resolve();
         flush_microtasks().await;
         assert_eq!(toast_text(&m.root), None);
+
+        let _ = sign_in_with_json(&m.root, server_priv);
+        assert!(m.app.is_authenticated());
+        click(&m.root, "[data-action=\"show-copy-cli\"]");
+        let cross_session = stub.take_call();
+        click(&m.root, "[data-action=\"disconnect\"]");
+        assert!(!m.app.is_authenticated());
+        let _ = sign_in_with_json(&m.root, server_priv);
+        assert!(m.app.is_authenticated());
+        cross_session.resolve();
+        flush_microtasks().await;
+        assert_eq!(
+            toast_text(&m.root),
+            None,
+            "pre-disconnect clipboard settlement must not show a toast after signing back in"
+        );
     }
+}
+
+#[wasm_bindgen_test]
+async fn dom_clipboard_drop_before_settlement_has_no_errors_or_toast() {
+    clear_storage();
+    let win = web_sys::window().unwrap();
+    let stub = ClipboardStubGuard::install(&win);
+
+    let server_priv = [0x70; KEY_LEN];
+    let network = MockNetwork::new(server_priv, Limits { max_in_flight: 2 }, 60_000_000_000);
+    let clock = ManualClock::new(1_000);
 
     {
+        let err_guard = WindowErrorGuard::install(&win);
         let m = mount_app(&network, &clock, LocalTimeFormatter::browser(), None);
         let _ = sign_in_with_json(&m.root, server_priv);
+        let detached_root = m.root.clone();
         click(&m.root, "[data-action=\"copy-cli\"]");
         let pending_ok = stub.take_call();
         drop(m);
         pending_ok.resolve();
         flush_microtasks().await;
+        flush_macrotask(&win).await;
+        assert_eq!(err_guard.counts(), (0, 0));
+        assert_eq!(toast_text(&detached_root), None);
     }
     {
+        let err_guard = WindowErrorGuard::install(&win);
         let m = mount_app(&network, &clock, LocalTimeFormatter::browser(), None);
         let _ = sign_in_with_json(&m.root, server_priv);
+        let detached_root = m.root.clone();
         click(&m.root, "[data-action=\"copy-cli\"]");
         let pending_err = stub.take_call();
         drop(m);
         pending_err.reject("dropped");
         flush_microtasks().await;
+        flush_macrotask(&win).await;
+        assert_eq!(err_guard.counts(), (0, 0));
+        assert_eq!(toast_text(&detached_root), None);
     }
 }
