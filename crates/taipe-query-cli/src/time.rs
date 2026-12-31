@@ -31,12 +31,13 @@ impl PartialEq for When {
 impl When {
     /// Returns a relative point in time `span` before now, or `None` if `span`
     /// is negative.
-    pub fn ago(span: Span) -> Option<Self> {
+    #[cfg(test)]
+    pub(crate) fn ago(span: Span) -> Option<Self> {
         (!span.is_negative()).then_some(Self(Kind::Ago(span)))
     }
 
-    /// Returns a fixed point in time.
-    pub fn at(at: Timestamp) -> Self {
+    #[cfg(test)]
+    pub(crate) fn at(at: Timestamp) -> Self {
         Self(Kind::At(at))
     }
 
