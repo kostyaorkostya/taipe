@@ -840,10 +840,12 @@ mod tests {
         let mut out = Vec::new();
         assert_eq!(ws.push_input(&frame_64k, &mut out), WsInputEvent::Open);
         assert_eq!(out.len(), 65_536);
+        assert_eq!(&out[..65_536], exact_64k.as_slice());
 
         let second_64k = masked_frame(true, 0, 0x2, [5, 6, 7, 8], &exact_64k);
         assert_eq!(ws.push_input(&second_64k, &mut out), WsInputEvent::Open);
         assert_eq!(out.len(), 131_072);
+        assert_eq!(&out[65_536..], exact_64k.as_slice());
 
         let mut ws_over = WsConn::default();
         let over_64k = vec![0x66; 65_537];
