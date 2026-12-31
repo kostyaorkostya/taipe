@@ -24,7 +24,13 @@ pub fn quote(word: &str) -> String {
         return format!("'{}'", word.replace('\'', r"'\''"));
     }
     let mut quoted = String::from("$'");
+    let mut after_hex = false;
     for c in word.chars() {
+        if after_hex && c.is_ascii_hexdigit() {
+            // POSIX.1-2024 §2.2.4 leaves \x followed by more than two hex digits unspecified.
+            quoted.push_str("'$'");
+        }
+        after_hex = false;
         match c {
             '\\' => quoted.push_str(r"\\"),
             '\'' => quoted.push_str(r"\'"),
@@ -32,6 +38,7 @@ pub fn quote(word: &str) -> String {
                 for byte in c.encode_utf8(&mut [0; 4]).bytes() {
                     let _ = write!(quoted, r"\x{byte:02x}");
                 }
+                after_hex = true;
             }
             c => quoted.push(c),
         }
@@ -309,11 +316,85 @@ mod tests {
         assert_eq!(quote("$HOME"), "'$HOME'");
     }
 
+    fn assert_no_ambiguous_hex_escape(quoted: &str) {
+        let mut chars = quoted.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => {
+                    assert!(chars.next().is_some(), "trailing backslash in {quoted:?}");
+                }
+                '\'' => {
+                    let mut closed = false;
+                    for inner in chars.by_ref() {
+                        if inner == '\'' {
+                            closed = true;
+                            break;
+                        }
+                    }
+                    assert!(closed, "unclosed single quote in {quoted:?}");
+                }
+                '$' if chars.peek() == Some(&'\'') => {
+                    chars.next();
+                    let mut closed = false;
+                    while let Some(inner) = chars.next() {
+                        if inner == '\'' {
+                            closed = true;
+                            break;
+                        }
+                        if inner == '\\' {
+                            let esc = chars.next().expect("incomplete escape in $'...'");
+                            if esc == 'x' {
+                                let h1 = chars.next().expect("missing first hex digit");
+                                let h2 = chars.next().expect("missing second hex digit");
+                                assert!(
+                                    h1.is_ascii_hexdigit() && h2.is_ascii_hexdigit(),
+                                    "non-hex digits after \\x in {quoted:?}"
+                                );
+                                if let Some(&next) = chars.peek() {
+                                    assert!(
+                                        !next.is_ascii_hexdigit(),
+                                        "hex digit {next:?} immediately follows \\x{h1}{h2} in \
+                                         {quoted:?}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    assert!(closed, "unclosed $'...' in {quoted:?}");
+                }
+                _ => {}
+            }
+        }
+    }
+
     #[test]
     fn a_word_with_a_control_character_is_escaped_byte_by_byte() {
-        assert_eq!(quote("a\nb"), r"$'a\x0ab'");
+        assert_eq!(quote("a\nb"), r"$'a\x0a'$'b'");
+        assert_eq!(quote("a\ng"), r"$'a\x0ag'");
         assert_eq!(quote("x\x1b'\\"), r"$'x\x1b\'\\'");
         assert_eq!(quote("\u{202e}"), r"$'\xe2\x80\xae'");
+        assert_eq!(quote("\u{202e}a"), r"$'\xe2\x80\xae'$'a'");
+        assert_eq!(
+            quote("\n0\na\nF\x1b3"),
+            r"$'\x0a'$'0\x0a'$'a\x0a'$'F\x1b'$'3'"
+        );
+        assert_eq!(quote("a\n\nb"), r"$'a\x0a\x0a'$'b'");
+        assert_eq!(quote("\\x0aa\n"), r"$'\\x0aa\x0a'");
+        for sample in [
+            "a\nb",
+            "a\ng",
+            "\n0",
+            "\na",
+            "\nF",
+            "\x1b3",
+            "\u{202e}a",
+            "a\n\nb",
+            "\\x0aa\n",
+        ] {
+            let quoted = quote(sample);
+            assert_no_ambiguous_hex_escape(&quoted);
+            assert_eq!(tokenize(&quoted), Ok(vec![sample.to_owned()]), "{sample:?}");
+        }
     }
 
     fn words(items: &[&str]) -> Vec<String> {
@@ -362,6 +443,7 @@ mod tests {
     #[test]
     fn tokenizes_ansi_c_escapes() {
         assert_eq!(tokenize(r"$'a\x0ab'"), Ok(words(&["a\nb"])));
+        assert_eq!(tokenize(r"$'a\x0a'$'b'"), Ok(words(&["a\nb"])));
         assert_eq!(tokenize(r"$'x\x1b\'\\'"), Ok(words(&["x\x1b'\\"])));
         assert_eq!(tokenize(r"$'\xe2\x80\xae'"), Ok(words(&["\u{202e}"])));
         assert_eq!(tokenize(r"$'\x9g'"), Ok(words(&["\tg"])));
@@ -438,7 +520,37 @@ mod tests {
     proptest! {
         #[test]
         fn quote_round_trips_through_tokenize(word in any::<String>()) {
-            prop_assert_eq!(tokenize(&quote(&word)), Ok(vec![word]));
+            let quoted = quote(&word);
+            assert_no_ambiguous_hex_escape(&quoted);
+            prop_assert_eq!(tokenize(&quoted), Ok(vec![word]));
+        }
+
+        #[test]
+        fn quote_separates_hex_digits_after_hidden_chars(
+            chars in prop::collection::vec(
+                prop_oneof![
+                    Just('\n'),
+                    Just('\r'),
+                    Just('\x1b'),
+                    Just('\u{202e}'),
+                    Just('0'),
+                    Just('9'),
+                    Just('a'),
+                    Just('f'),
+                    Just('A'),
+                    Just('F'),
+                    Just('g'),
+                    Just('\\'),
+                    Just('\''),
+                    Just('$'),
+                ],
+                1..24,
+            ),
+        ) {
+            let word: String = chars.into_iter().collect();
+            let quoted = quote(&word);
+            assert_no_ambiguous_hex_escape(&quoted);
+            prop_assert_eq!(tokenize(&quoted), Ok(vec![word]));
         }
 
         #[test]
