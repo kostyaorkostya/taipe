@@ -380,8 +380,7 @@ impl QueryCommand {
     }
 
     /// Formats the command as a POSIX-quoted `taipe ...` shell line that
-    /// round-trips through [`Self::parse_shell_line`] when any [`When::Ago`]
-    /// spans are non-negative.
+    /// round-trips through [`Self::parse_shell_line`].
     pub fn format_cli(&self) -> String {
         shell::command(&self.format_words())
     }
@@ -900,8 +899,12 @@ mod tests {
 
     fn arb_when() -> impl Strategy<Value = Option<When>> {
         prop::option::of(prop_oneof![
-            Just("7d".parse::<When>().unwrap()),
-            Just("2h 30m".parse::<When>().unwrap()),
+            Just(When::ago(jiff::Span::new()).unwrap()),
+            Just(When::ago(jiff::Span::new().days(7)).unwrap()),
+            Just(When::ago(jiff::Span::new().hours(2).minutes(30)).unwrap()),
+            Just(When::at(jiff::Timestamp::MIN)),
+            Just(When::at(jiff::Timestamp::UNIX_EPOCH)),
+            Just(When::at(jiff::Timestamp::MAX)),
             Just("2026-11-09".parse::<When>().unwrap()),
             Just("2026-11-09T14:30:00Z".parse::<When>().unwrap()),
         ])
