@@ -2653,3 +2653,210 @@ fn dom_view_transitions_cancel_stale_auxiliary_requests() {
             .is_none()
     );
 }
+
+struct DeferredClipboardCall {
+    text: String,
+    resolve: js_sys::Function,
+    reject: js_sys::Function,
+}
+
+impl DeferredClipboardCall {
+    fn resolve(&self) {
+        let _ = self.resolve.call0(&JsValue::UNDEFINED);
+    }
+
+    fn reject(&self, reason: &str) {
+        let _ = self
+            .reject
+            .call1(&JsValue::UNDEFINED, &JsValue::from_str(reason));
+    }
+}
+
+struct ClipboardStubGuard {
+    navigator: web_sys::Navigator,
+    calls: Rc<RefCell<Vec<DeferredClipboardCall>>>,
+    _write_text: wasm_bindgen::closure::Closure<dyn FnMut(String) -> js_sys::Promise>,
+}
+
+impl ClipboardStubGuard {
+    fn install(win: &web_sys::Window) -> Self {
+        let navigator = win.navigator();
+        let calls: Rc<RefCell<Vec<DeferredClipboardCall>>> = Rc::new(RefCell::new(Vec::new()));
+        let calls_ref = Rc::clone(&calls);
+
+        let write_text =
+            wasm_bindgen::closure::Closure::<dyn FnMut(String) -> js_sys::Promise>::new(
+                move |text: String| {
+                    let resolve_slot = Rc::new(RefCell::new(None));
+                    let reject_slot = Rc::new(RefCell::new(None));
+                    let r1 = Rc::clone(&resolve_slot);
+                    let r2 = Rc::clone(&reject_slot);
+                    let promise = js_sys::Promise::new(&mut |resolve, reject| {
+                        *r1.borrow_mut() = Some(resolve);
+                        *r2.borrow_mut() = Some(reject);
+                    });
+                    calls_ref.borrow_mut().push(DeferredClipboardCall {
+                        text,
+                        resolve: resolve_slot.borrow_mut().take().unwrap(),
+                        reject: reject_slot.borrow_mut().take().unwrap(),
+                    });
+                    promise
+                },
+            );
+
+        let ctor = js_sys::Reflect::get(win, &JsValue::from_str("Clipboard")).unwrap();
+        let proto = js_sys::Reflect::get(&ctor, &JsValue::from_str("prototype")).unwrap();
+        let stub = js_sys::Object::create(&proto.unchecked_into::<js_sys::Object>());
+        js_sys::Reflect::set(
+            &stub,
+            &JsValue::from_str("writeText"),
+            write_text.as_ref().unchecked_ref(),
+        )
+        .unwrap();
+
+        let desc = js_sys::Object::new();
+        js_sys::Reflect::set(&desc, &JsValue::from_str("value"), &stub).unwrap();
+        js_sys::Reflect::set(&desc, &JsValue::from_str("configurable"), &JsValue::TRUE).unwrap();
+        js_sys::Object::define_property(&navigator, &JsValue::from_str("clipboard"), &desc);
+
+        Self {
+            navigator,
+            calls,
+            _write_text: write_text,
+        }
+    }
+
+    fn take_call(&self) -> DeferredClipboardCall {
+        self.calls.borrow_mut().remove(0)
+    }
+}
+
+impl Drop for ClipboardStubGuard {
+    fn drop(&mut self) {
+        let _ = js_sys::Reflect::delete_property(&self.navigator, &JsValue::from_str("clipboard"));
+    }
+}
+
+async fn flush_microtasks() {
+    for _ in 0..4 {
+        let _ = wasm_bindgen_futures::JsFuture::from(js_sys::Promise::resolve(&JsValue::UNDEFINED))
+            .await;
+    }
+}
+
+fn toast_text(root: &Element) -> Option<String> {
+    root.query_selector(".toast-pill")
+        .unwrap()
+        .and_then(|el| el.text_content())
+}
+
+#[wasm_bindgen_test]
+async fn dom_clipboard_async_toast_resolve_reject_races_and_drop() {
+    clear_storage();
+    let win = web_sys::window().unwrap();
+    let stub = ClipboardStubGuard::install(&win);
+
+    let server_priv = [0x6f; KEY_LEN];
+    let network = MockNetwork::new(server_priv, Limits { max_in_flight: 2 }, 60_000_000_000);
+    let clock = ManualClock::new(1_000);
+
+    {
+        let m = mount_app(&network, &clock, LocalTimeFormatter::browser(), None);
+        let _ = sign_in_with_json(&m.root, server_priv);
+
+        click(&m.root, "[data-action=\"copy-cli\"]");
+        assert_eq!(
+            toast_text(&m.root),
+            None,
+            "copy must not show an optimistic toast before writeText settles"
+        );
+        let call = stub.take_call();
+        assert_eq!(
+            m.app.last_copied_text().as_deref(),
+            Some(call.text.as_str())
+        );
+        call.reject("NotAllowedError");
+        flush_microtasks().await;
+        assert_eq!(
+            toast_text(&m.root).as_deref(),
+            Some("Copy failed (clipboard permission denied)")
+        );
+    }
+
+    {
+        let m = mount_app(&network, &clock, LocalTimeFormatter::browser(), None);
+        let _ = sign_in_with_json(&m.root, server_priv);
+
+        set_input(&m.root, "[data-role=\"jump-input\"]", "zzzzzzzz");
+        submit_form(&m.root, "form[data-action=\"jump-submit\"]");
+
+        click(&m.root, "[data-action=\"show-copy-cli\"]");
+        assert_eq!(toast_text(&m.root), None);
+        let ok_call = stub.take_call();
+        ok_call.resolve();
+        flush_microtasks().await;
+        assert_eq!(toast_text(&m.root).as_deref(), Some("Copied CLI command"));
+
+        click(&m.root, "[data-action=\"show-copy-cli\"]");
+        let older = stub.take_call();
+        click(&m.root, "[data-action=\"show-copy-ref\"]");
+        let newer = stub.take_call();
+        assert_eq!(newer.text, "zzzzzzzz");
+
+        newer.resolve();
+        flush_microtasks().await;
+        assert_eq!(toast_text(&m.root).as_deref(), Some("Copied entry ref"));
+
+        older.reject("stale failure");
+        flush_microtasks().await;
+        assert_eq!(
+            toast_text(&m.root).as_deref(),
+            Some("Copied entry ref"),
+            "stale copy rejection must not overwrite a newer toast"
+        );
+
+        click(&m.root, "[data-action=\"show-copy-link\"]");
+        let stale_first = stub.take_call();
+        click(&m.root, "[data-action=\"show-copy-text\"]");
+        let latest = stub.take_call();
+
+        stale_first.reject("early stale failure");
+        flush_microtasks().await;
+        assert_eq!(
+            toast_text(&m.root).as_deref(),
+            Some("Copied entry ref"),
+            "superseded copy settling early must not overwrite current toast"
+        );
+
+        latest.resolve();
+        flush_microtasks().await;
+        assert_eq!(toast_text(&m.root).as_deref(), Some("Copied doc text"));
+
+        click(&m.root, "[data-action=\"show-copy-cli\"]");
+        let before_disconnect = stub.take_call();
+        click(&m.root, "[data-action=\"disconnect\"]");
+        assert!(!m.app.is_authenticated());
+        before_disconnect.resolve();
+        flush_microtasks().await;
+        assert_eq!(toast_text(&m.root), None);
+    }
+
+    {
+        let m = mount_app(&network, &clock, LocalTimeFormatter::browser(), None);
+        let _ = sign_in_with_json(&m.root, server_priv);
+        click(&m.root, "[data-action=\"copy-cli\"]");
+        let pending_ok = stub.take_call();
+        drop(m);
+        pending_ok.resolve();
+        flush_microtasks().await;
+    }
+    {
+        let m = mount_app(&network, &clock, LocalTimeFormatter::browser(), None);
+        let _ = sign_in_with_json(&m.root, server_priv);
+        click(&m.root, "[data-action=\"copy-cli\"]");
+        let pending_err = stub.take_call();
+        drop(m);
+        pending_err.reject("dropped");
+        flush_microtasks().await;
+    }
+}

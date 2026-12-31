@@ -4,7 +4,6 @@ use std::rc::Rc;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
 use wasm_bindgen::closure::Closure;
-use wasm_bindgen_futures::spawn_local;
 use web_sys::{
     Clipboard, Document, Element, Event, EventTarget, HtmlButtonElement, HtmlElement,
     HtmlInputElement, MediaQueryList, MediaQueryListEvent, Node, Window,
@@ -252,18 +251,11 @@ pub fn save_prefs_to_storage(window: &Window, json: &str) {
     }
 }
 
-pub fn write_to_clipboard(window: &Window, text: &str) -> bool {
-    let clipboard = js_sys::Reflect::get(&window.navigator(), &JsValue::from_str("clipboard"))
-        .ok()
-        .and_then(|val| val.dyn_into::<Clipboard>().ok());
-    let Some(clipboard) = clipboard else {
-        return false;
-    };
-    let promise = clipboard.write_text(text);
-    // Attach a rejection handler so permission denials in headless or
-    // unfocused contexts never trigger unhandled promise rejections.
-    spawn_local(async move {
-        let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
-    });
-    true
+pub fn write_to_clipboard(window: &Window, text: &str) -> Option<js_sys::Promise> {
+    let val = js_sys::Reflect::get(&window.navigator(), &JsValue::from_str("clipboard")).ok()?;
+    if val.is_undefined() || val.is_null() {
+        return None;
+    }
+    let clipboard = val.dyn_into::<Clipboard>().ok()?;
+    Some(clipboard.write_text(text))
 }

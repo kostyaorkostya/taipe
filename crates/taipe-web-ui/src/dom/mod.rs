@@ -14,6 +14,7 @@ use jiff::Timestamp as JiffTimestamp;
 use taipe_core::search::TextPosition;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::{JsCast, JsValue};
+use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{Document, EventTarget, HtmlElement, HtmlInputElement, Window};
 
 use crate::dom::el::{
@@ -156,6 +157,7 @@ pub(crate) struct UiRuntime {
     pub aux_contexts: BTreeMap<RequestSlot, AuxContext>,
     pub dragging_split: bool,
     pub toast_timer: Option<ToastTimerGuard>,
+    pub toast_seq: u64,
 }
 
 impl UiRuntime {
@@ -171,10 +173,12 @@ impl UiRuntime {
         self.topics_loading_more = false;
         self.dragging_split = false;
         self.toast_timer = None;
+        self.toast_seq = self.toast_seq.wrapping_add(1);
     }
 }
 
 pub(crate) struct AppInner {
+    pub self_weak: Weak<AppInner>,
     pub window: Window,
     pub document: Document,
     pub root: HtmlElement,
@@ -246,7 +250,8 @@ impl WebUiApp {
             .as_ref()
             .is_some_and(web_sys::MediaQueryList::matches);
 
-        let inner = Rc::new(AppInner {
+        let inner = Rc::new_cyclic(|weak| AppInner {
+            self_weak: Weak::clone(weak),
             window: window.clone(),
             document,
             root: root.clone(),
@@ -271,6 +276,7 @@ impl WebUiApp {
                 aux_contexts: BTreeMap::new(),
                 dragging_split: false,
                 toast_timer: None,
+                toast_seq: 0,
             }),
             unmounted: Cell::new(false),
         });
@@ -711,6 +717,10 @@ impl AppInner {
 
     pub(crate) fn show_toast(&self, label: &str) {
         const TOAST_DISMISS_MS: i32 = 3_000;
+        {
+            let mut rt = self.runtime.borrow_mut();
+            rt.toast_seq = rt.toast_seq.wrapping_add(1);
+        }
         if let Ok(Some(host)) = self.root.query_selector("[data-slot=\"toast-host\"]") {
             clear_children(&host);
             let pill = el_text(&self.document, "div", "toast-pill", label);
@@ -722,12 +732,37 @@ impl AppInner {
     }
 
     pub(crate) fn copy_text(&self, text: &str, label: &str) {
-        self.runtime.borrow_mut().last_copied = Some(text.to_owned());
-        if write_to_clipboard(&self.window, text) {
-            self.show_toast(label);
-        } else {
+        let seq = {
+            let mut rt = self.runtime.borrow_mut();
+            rt.last_copied = Some(text.to_owned());
+            rt.toast_seq = rt.toast_seq.wrapping_add(1);
+            rt.toast_seq
+        };
+        let Some(promise) = write_to_clipboard(&self.window, text) else {
             self.show_toast("Clipboard unavailable (requires HTTPS or localhost)");
-        }
+            return;
+        };
+        let weak = Weak::clone(&self.self_weak);
+        let label = label.to_owned();
+        spawn_local(async move {
+            let result = JsFuture::from(promise).await;
+            let Some(app) = weak.upgrade() else {
+                return;
+            };
+            if app.unmounted.get() {
+                return;
+            }
+            {
+                let rt = app.runtime.borrow();
+                if rt.toast_seq != seq || !rt.state.auth.is_authenticated() {
+                    return;
+                }
+            }
+            match result {
+                Ok(_) => app.show_toast(&label),
+                Err(_) => app.show_toast("Copy failed (clipboard permission denied)"),
+            }
+        });
     }
 
     pub(crate) fn cancel_aux_contexts(&self) {
