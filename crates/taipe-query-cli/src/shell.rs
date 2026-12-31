@@ -371,6 +371,9 @@ mod tests {
     fn a_word_with_a_control_character_is_escaped_byte_by_byte() {
         assert_eq!(quote("a\nb"), r"$'a\x0a'$'b'");
         assert_eq!(quote("a\ng"), r"$'a\x0ag'");
+        assert_eq!(quote("a\ngb"), r"$'a\x0agb'");
+        assert_eq!(quote("a\nba"), r"$'a\x0a'$'ba'");
+        assert_eq!(quote("a\n'b"), r"$'a\x0a\'b'");
         assert_eq!(quote("x\x1b'\\"), r"$'x\x1b\'\\'");
         assert_eq!(quote("\u{202e}"), r"$'\xe2\x80\xae'");
         assert_eq!(quote("\u{202e}a"), r"$'\xe2\x80\xae'$'a'");
@@ -383,6 +386,9 @@ mod tests {
         for sample in [
             "a\nb",
             "a\ng",
+            "a\ngb",
+            "a\nba",
+            "a\n'b",
             "\n0",
             "\na",
             "\nF",
