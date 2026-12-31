@@ -53,8 +53,8 @@ eventually() {
 
 journal() {
   journalctl --unit=taipe-server.service --unit=taipe-server-restore.service \
-    --unit=taipe-collector.service --unit=srv-taipe-roots-claude.mount \
-    --output=short-precise --no-pager || true
+    --unit=taipe-web.socket --unit=taipe-collector.service \
+    --unit=srv-taipe-roots-claude.mount --output=short-precise --no-pager || true
 }
 
 trap 'if (($? || failed)); then journal; fi' EXIT
@@ -376,6 +376,7 @@ web_enabled_inactive() {
 }
 check "enabling taipe-web.socket without --now leaves it inactive while the server runs" web_enabled_inactive
 
+systemctl stop taipe-collector.service
 server_before=$(systemctl show --property=MainPID --value taipe-server.service)
 dpkg -i "$server_package"
 check "reinstalling taipe-server with taipe-web.socket enabled restarts the running server" \
@@ -425,9 +426,9 @@ web_pid_in_cgroup() {
   done
   return 1
 }
-check "the server's cgroup includes the web process" web_pid_in_cgroup
+check "the server's cgroup includes the web server" web_pid_in_cgroup
 for pid in "${server_pids_with_web[@]}"; do
-  check "$(tr '\0' ' ' <"/proc/$pid/cmdline" | cut -c1-60) has no capability and a seccomp filter" sandboxed "$pid"
+  check "$(tr '\0' ' ' 2>/dev/null <"/proc/$pid/cmdline" | cut -c1-60 || printf 'pid %s' "$pid") has no capability and a seccomp filter" sandboxed "$pid"
 done
 
 web_get() {
@@ -475,7 +476,6 @@ server_and_web_units_stopped() {
     }
   done
 }
-systemctl stop taipe-collector.service
 check "the restore unit refuses a data directory that holds something with taipe-web.socket enabled" restore_refused
 check "the refused restore unit leaves the server, its sockets and taipe-web.socket stopped" server_and_web_units_stopped
 
