@@ -581,6 +581,18 @@ fn wait_for_report(
     }
 }
 
+fn find_wasm_asset(bundle: &taipe_web::AssetBundle) -> &taipe_web::Asset {
+    bundle
+        .as_slice()
+        .iter()
+        .find(|a| {
+            Path::new(a.path())
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("wasm"))
+        })
+        .expect("wasm asset in bundle")
+}
+
 fn assert_http_static_and_origin_routes(web_sock: &Path) {
     let (head_zstd, body_zstd) = http_exchange(
         web_sock,
@@ -632,11 +644,7 @@ fn assert_http_static_and_origin_routes(web_sock: &Path) {
     let (head_304_id, _) = http_exchange(web_sock, req_304_id.as_bytes());
     assert!(head_304_id.starts_with("HTTP/1.1 304 Not Modified\r\n"));
 
-    let wasm_asset = bundle
-        .as_slice()
-        .iter()
-        .find(|a| a.path().ends_with(".wasm"))
-        .expect("wasm asset in bundle");
+    let wasm_asset = find_wasm_asset(&bundle);
     let req_wasm = format!(
         "GET {} HTTP/1.1\r\nHost: taipe.example\r\n\r\n",
         wasm_asset.path()
