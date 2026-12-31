@@ -33,8 +33,8 @@ use tempfile::TempDir;
 mod support;
 
 use support::{
-    BIN, Collector, Deadline, Server, TOPIC, WITHIN, WRITER_KEY, prompt, register, wait_for,
-    write_key,
+    BIN, Collector, Deadline, HANDSHAKE_WAIT, Server, TOPIC, WITHIN, WRITER_KEY, prompt, register,
+    wait_for, write_key,
 };
 
 const READER: IdentityId = IdentityId([9; 16]);
@@ -137,8 +137,16 @@ struct WsClient {
 }
 
 impl WsClient {
-    fn connect(sock: &Path, host: &str, origin: &str, extra_headers: &str) -> (Self, String) {
-        let mut stream = wait_for_socket(sock);
+    fn try_connect(
+        sock: &Path,
+        host: &str,
+        origin: &str,
+        extra_headers: &str,
+        timeout: Duration,
+    ) -> std::io::Result<Option<(Self, String)>> {
+        let mut stream = UnixStream::connect(sock)?;
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
         let req = format!(
             "GET /ws HTTP/1.1\r\n\
              Host: {host}\r\n\
@@ -149,12 +157,14 @@ impl WsClient {
              Origin: {origin}\r\n\
              {extra_headers}\r\n"
         );
-        stream.write_all(req.as_bytes()).unwrap();
+        stream.write_all(req.as_bytes())?;
         let mut raw = Vec::new();
         let mut tmp = [0u8; 4096];
         let split = loop {
-            let n = stream.read(&mut tmp).unwrap();
-            assert!(n > 0, "EOF before 101 Switching Protocols");
+            let n = stream.read(&mut tmp)?;
+            if n == 0 {
+                return Ok(None);
+            }
             raw.extend_from_slice(&tmp[..n]);
             if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
                 break pos;
@@ -171,7 +181,24 @@ impl WsClient {
         );
         assert_security_headers(&head);
         let buf = raw[split + 4..].to_vec();
-        (Self { stream, buf }, head)
+        Ok(Some((Self { stream, buf }, head)))
+    }
+
+    fn connect(sock: &Path, host: &str, origin: &str, extra_headers: &str) -> (Self, String) {
+        let deadline = SystemClock.now() + WITHIN;
+        loop {
+            if let Ok(Some(connected)) =
+                Self::try_connect(sock, host, origin, extra_headers, WITHIN)
+            {
+                return connected;
+            }
+            assert!(
+                SystemClock.now() < deadline,
+                "WS connect to {} timed out",
+                sock.display()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 
     fn encode_masked(opcode: u8, payload: &[u8]) -> Vec<u8> {
@@ -207,7 +234,7 @@ impl WsClient {
         self.send_masked(0x9, payload);
     }
 
-    fn read_frame(&mut self) -> Option<(u8, Vec<u8>)> {
+    fn try_read_frame(&mut self) -> std::io::Result<Option<(u8, Vec<u8>)>> {
         let mut tmp = [0u8; 4096];
         loop {
             if self.buf.len() >= 2 {
@@ -219,9 +246,9 @@ impl WsClient {
                     (2, usize::from(len7))
                 } else if len7 == 126 {
                     if self.buf.len() < 4 {
-                        let n = self.stream.read(&mut tmp).unwrap();
+                        let n = self.stream.read(&mut tmp)?;
                         if n == 0 {
-                            return None;
+                            return Ok(None);
                         }
                         self.buf.extend_from_slice(&tmp[..n]);
                         continue;
@@ -236,15 +263,19 @@ impl WsClient {
                 if self.buf.len() >= hdr_len + payload_len {
                     let payload = self.buf[hdr_len..hdr_len + payload_len].to_vec();
                     self.buf.drain(..hdr_len + payload_len);
-                    return Some((opcode, payload));
+                    return Ok(Some((opcode, payload)));
                 }
             }
-            let n = self.stream.read(&mut tmp).unwrap();
+            let n = self.stream.read(&mut tmp)?;
             if n == 0 {
-                return None;
+                return Ok(None);
             }
             self.buf.extend_from_slice(&tmp[..n]);
         }
+    }
+
+    fn read_frame(&mut self) -> Option<(u8, Vec<u8>)> {
+        self.try_read_frame().unwrap()
     }
 
     fn read_binary(&mut self) -> Vec<u8> {
@@ -263,8 +294,8 @@ struct NoiseOverWs {
 }
 
 impl NoiseOverWs {
-    fn connect(sock: &Path, server_public: [u8; 32], host: &str, origin: &str) -> Self {
-        let (mut ws, _) = WsClient::connect(sock, host, origin, "");
+    fn try_connect(sock: &Path, server_public: [u8; 32], host: &str, origin: &str) -> Option<Self> {
+        let (mut ws, _) = WsClient::try_connect(sock, host, origin, "", HANDSHAKE_WAIT).ok()??;
         let (mut handshake, hello) = ClientHandshake::<query::Limits>::start(
             &READER_KEY,
             &server_public,
@@ -272,14 +303,21 @@ impl NoiseOverWs {
             Arc::new(OsRandom),
         )
         .unwrap();
-        ws.send_binary(&hello);
+        ws.stream
+            .write_all(&WsClient::encode_masked(0x2, &hello))
+            .ok()?;
         let established = loop {
-            let chunk = ws.read_binary();
+            let (opcode, chunk) = ws.try_read_frame().ok()??;
+            if opcode != 0x2 {
+                return None;
+            }
             handshake.push(&chunk);
-            if let Some(est) = handshake.finish().unwrap() {
+            if let Some(est) = handshake.finish().ok()? {
                 break est;
             }
         };
+        ws.stream.set_read_timeout(Some(WITHIN)).ok()?;
+        ws.stream.set_write_timeout(Some(WITHIN)).ok()?;
         let Established {
             transport,
             limits,
@@ -287,10 +325,25 @@ impl NoiseOverWs {
             ..
         } = established;
         let client = QueryClient::new(limits, keys);
-        Self {
+        Some(Self {
             ws,
             transport,
             client,
+        })
+    }
+
+    fn connect(sock: &Path, server_public: [u8; 32], host: &str, origin: &str) -> Self {
+        let deadline = SystemClock.now() + WITHIN;
+        loop {
+            if let Some(client) = Self::try_connect(sock, server_public, host, origin) {
+                return client;
+            }
+            assert!(
+                SystemClock.now() < deadline,
+                "Noise-over-WS handshake to {} timed out",
+                sock.display()
+            );
+            thread::sleep(Duration::from_millis(50));
         }
     }
 
@@ -392,7 +445,8 @@ async fn ingest_one_line(addr: SocketAddr, server_public: [u8; 32], line: &str) 
             ..
         },
     ) = loop {
-        if let Ok(mut stream) = TcpStream::connect(addr).await {
+        let attempt = compio::time::timeout(HANDSHAKE_WAIT, async {
+            let mut stream = TcpStream::connect(addr).await.ok()?;
             let (mut hs, hello) = ClientHandshake::<ingest::Limits>::start(
                 &WRITER_KEY,
                 &server_public,
@@ -401,25 +455,24 @@ async fn ingest_one_line(addr: SocketAddr, server_public: [u8; 32], line: &str) 
             )
             .unwrap();
             let BufResult(res, _) = stream.write_all(hello).await;
-            if res.is_ok() {
-                let mut ok = None;
-                let mut chunk = Vec::with_capacity(1 << 16);
-                while ok.is_none() {
-                    chunk.clear();
-                    let BufResult(read, back) = stream.read(chunk).await;
-                    chunk = back;
-                    if read.unwrap_or(0) == 0 {
-                        break;
-                    }
-                    hs.push(&chunk);
-                    if let Ok(Some(est)) = hs.finish() {
-                        ok = Some(est);
-                    }
+            res.ok()?;
+            let mut chunk = Vec::with_capacity(1 << 16);
+            loop {
+                chunk.clear();
+                let BufResult(read, back) = stream.read(chunk).await;
+                chunk = back;
+                if read.ok()? == 0 {
+                    return None;
                 }
-                if let Some(est) = ok {
-                    break (stream, est);
+                hs.push(&chunk);
+                if let Some(est) = hs.finish().ok()? {
+                    return Some((stream, est));
                 }
             }
+        })
+        .await;
+        if let Ok(Some(established)) = attempt {
+            break established;
         }
         assert!(SystemClock.now() < deadline, "ingest handshake timed out");
         compio::time::sleep(Duration::from_millis(50)).await;
