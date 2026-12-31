@@ -632,16 +632,22 @@ fn assert_http_static_and_origin_routes(web_sock: &Path) {
     let (head_304_id, _) = http_exchange(web_sock, req_304_id.as_bytes());
     assert!(head_304_id.starts_with("HTTP/1.1 304 Not Modified\r\n"));
 
-    let (head_wasm, body_wasm) = http_exchange(
-        web_sock,
-        b"GET /assets/app.wasm HTTP/1.1\r\nHost: taipe.example\r\n\r\n",
+    let wasm_asset = bundle
+        .as_slice()
+        .iter()
+        .find(|a| a.path().ends_with(".wasm"))
+        .expect("wasm asset in bundle");
+    let req_wasm = format!(
+        "GET {} HTTP/1.1\r\nHost: taipe.example\r\n\r\n",
+        wasm_asset.path()
     );
-    assert!(head_wasm.starts_with("HTTP/1.1 200 OK\r\n"));
+    let (head_wasm, body_wasm) = http_exchange(web_sock, req_wasm.as_bytes());
+    assert!(head_wasm.starts_with("HTTP/1.1 200 OK\r\n"), "{head_wasm}");
     assert_eq!(
         header_value(&head_wasm, "Cache-Control"),
         Some("public, max-age=31536000, immutable")
     );
-    assert_eq!(body_wasm, b"\0asm\x01\0\0\0");
+    assert_eq!(body_wasm, wasm_asset.identity_bytes().unwrap());
 
     let (head_404, _) = http_exchange(
         web_sock,
