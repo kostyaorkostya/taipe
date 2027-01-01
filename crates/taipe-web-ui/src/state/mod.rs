@@ -2674,4 +2674,99 @@ mod tests {
         assert!(app.search_form.filters_expanded);
         assert!(effects_right.contains(&AppEffect::FocusSearchInput));
     }
+
+    #[test]
+    fn set_timezone_and_search_show_pane_navigation_edge_cases() {
+        let mut app = AppState::default();
+        let _ = app.on_authenticated(now());
+        let topic_a = RouteTopic::Id(TOPIC_A.parse().unwrap());
+        let key = |k: &'static str| KeyInput {
+            key: k,
+            ctrl: false,
+            alt: false,
+            meta: false,
+            input_focused: false,
+        };
+
+        let tz_effects =
+            app.set_timezone(crate::format::TimezoneMode::Named("Asia/Tokyo".to_owned()));
+        assert!(matches!(
+            tz_effects.as_slice(),
+            [AppEffect::SavePrefs(json)] if json.contains("Asia/Tokyo")
+        ));
+
+        let _ = app.on_search_page(
+            Page {
+                hits: vec![sample_hit("zzzzzzzz"), sample_hit("yyyyyyyy")],
+                next: None,
+            },
+            false,
+        );
+        app.apply_show_initial(Shown {
+            entries: vec![ShownEntry {
+                reference: Printed("zzzzzzzz".to_owned()),
+                named: true,
+                redacted: false,
+                docs: vec![
+                    ShownDoc {
+                        kind: Kind::Prompt,
+                        ts: None,
+                        session: None,
+                        tool: None,
+                        text: "d0".to_owned(),
+                        start: 0,
+                        len: 2,
+                        truncated: false,
+                    },
+                    ShownDoc {
+                        kind: Kind::Response,
+                        ts: None,
+                        session: None,
+                        tool: None,
+                        text: "d1".to_owned(),
+                        start: 0,
+                        len: 2,
+                        truncated: false,
+                    },
+                ],
+                more: None,
+            }],
+            more_before: false,
+            more_after: false,
+        });
+        let _ = app.handle_key(key("l"), now());
+        assert_eq!(app.active_pane, ActivePane::Right);
+        assert_eq!(app.handle_key(key("j"), now()), []);
+        assert_eq!(
+            app.show.as_ref().unwrap().focused_doc,
+            Some(("zzzzzzzz".to_owned(), 1))
+        );
+        assert_eq!(app.handle_key(key("k"), now()), []);
+        assert_eq!(
+            app.show.as_ref().unwrap().focused_doc,
+            Some(("zzzzzzzz".to_owned(), 0))
+        );
+        assert_eq!(app.handle_key(key("Enter"), now()), []);
+        let _ = app.handle_key(key("h"), now());
+        let _ = app.handle_key(key("j"), now());
+        assert_eq!(app.hits.selected_index, Some(1));
+        let _ = app.handle_key(key("k"), now());
+        assert_eq!(app.hits.selected_index, Some(0));
+
+        let _ = app.navigate(Route::Show(ShowRoute::new(topic_a, "zzzzzzzz")), now());
+        let _ = app.handle_key(key("h"), now());
+        assert_eq!(app.active_pane, ActivePane::Right);
+
+        let _ = app.navigate(
+            Route::Session(SessionRoute::new(topic_a, "aaaa1111")),
+            now(),
+        );
+        let mut sess = sample_hit("zzzzzzzz");
+        sess.session = Some(Printed("aaaa1111".to_owned()));
+        app.sessions.apply_list_first_page(Page {
+            hits: vec![sess],
+            next: None,
+        });
+        assert_eq!(app.handle_key(key("j"), now()), []);
+    }
 }

@@ -1067,4 +1067,39 @@ mod tests {
         };
         assert_eq!(prompt_args.entry, "xxxxxxxx");
     }
+
+    #[test]
+    fn focus_entry_and_session_stepping_handle_empty_none_and_clamping() {
+        let prefs = UiPrefs::default();
+        let mut reader =
+            SessionReaderState::from_route(&SessionRoute::new(RouteTopic::Default, "0d54d8fc"));
+        assert_eq!(reader.focus_initial_entry(), None);
+        assert_eq!(reader.focus_next_entry(), None);
+        assert_eq!(reader.focus_prev_entry(), None);
+
+        reader.apply_first_page(
+            Page {
+                hits: vec![hit("zzzzzzzz", Kind::Prompt, "0d54d8fc", "one", 3)],
+                next: None,
+            },
+            &prefs,
+        );
+        assert_eq!(reader.focus_next_entry(), Some(0));
+        assert_eq!(reader.focus_next_entry(), Some(0));
+        assert_eq!(reader.focus_initial_entry(), Some(0));
+        reader.focused_entry = None;
+        assert_eq!(reader.focus_prev_entry(), Some(0));
+
+        let mut sessions = SessionsState::default();
+        sessions.apply_list_first_page(Page {
+            hits: vec![hit("zzzzzzzz", Kind::Prompt, "aaaa1111", "one", 3)],
+            next: None,
+        });
+        assert_eq!(sessions.prev_session_handle().as_deref(), Some("aaaa1111"));
+        sessions.reader = Some(SessionReaderState::from_route(&SessionRoute::new(
+            RouteTopic::Default,
+            "aaaa1111",
+        )));
+        assert_eq!(sessions.next_session_handle().as_deref(), Some("aaaa1111"));
+    }
 }

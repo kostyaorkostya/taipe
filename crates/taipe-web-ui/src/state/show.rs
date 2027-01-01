@@ -1046,4 +1046,60 @@ mod tests {
         assert!(!show.entries[0].loading_more);
         assert!(show.entries[0].load_more_error.is_some());
     }
+
+    #[test]
+    fn focus_doc_navigation_handles_empty_missing_unnamed_and_prefix_extension() {
+        let prefs = UiPrefs::default();
+        let mut show = ShowState::new(&ShowRoute::new(RouteTopic::Default, "mmmmmmmm"));
+        assert_eq!(show.focus_next_doc(), None);
+        assert_eq!(show.focus_prev_doc(), None);
+        assert_eq!(show.toggle_focused_doc_collapse(), None);
+
+        show.apply_initial(
+            Shown {
+                entries: vec![entry(
+                    "zzzzzzzz",
+                    false,
+                    vec![doc(Kind::Prompt, "a", 0, 1, false)],
+                    Some(TextPosition { doc: 0, offset: 1 }),
+                )],
+                more_before: false,
+                more_after: false,
+            },
+            &prefs,
+        );
+        assert_eq!(show.focus_initial_doc(), Some(("zzzzzzzz", 0)));
+        assert_eq!(show.focus_initial_doc(), Some(("zzzzzzzz", 0)));
+
+        show.focused_doc = Some(("stale".to_owned(), 9));
+        assert_eq!(show.toggle_focused_doc_collapse(), None);
+        assert_eq!(show.focus_next_doc(), Some(("zzzzzzzz", 0)));
+
+        show.focused_doc = Some(("zzzzzzzz".to_owned(), 9));
+        assert_eq!(show.toggle_focused_doc_collapse(), None);
+        assert_eq!(show.focus_prev_doc(), Some(("zzzzzzzz", 0)));
+
+        show.focused_doc = None;
+        assert_eq!(show.focus_next_doc(), Some(("zzzzzzzz", 0)));
+        show.focused_doc = None;
+        assert_eq!(show.focus_prev_doc(), Some(("zzzzzzzz", 0)));
+
+        let req = show.begin_load_more_entry("zzzzzzzz").unwrap();
+        show.apply_entry_continuation(
+            "zzzzzzzz",
+            req.from.unwrap(),
+            Shown {
+                entries: vec![entry(
+                    "zzzzzzzzkkkk",
+                    true,
+                    vec![doc(Kind::Prompt, "b", 1, 2, false)],
+                    None,
+                )],
+                more_before: false,
+                more_after: false,
+            },
+            &prefs,
+        );
+        assert_eq!(show.focused_doc, Some(("zzzzzzzzkkkk".to_owned(), 0)));
+    }
 }

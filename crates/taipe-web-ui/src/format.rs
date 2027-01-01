@@ -287,6 +287,7 @@ mod tests {
             "new york"
         ));
         assert!(!matches_timezone_filter("Europe/Berlin", "", "tokyo"));
+        assert!(serde_json::from_str::<TimezoneMode>("123").is_err());
     }
 
     #[test]
