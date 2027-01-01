@@ -3463,17 +3463,27 @@ fn dom_sticky_overscroll_triggers_earlier_later_and_load_more() {
         "momentum tail within edge-pause must not arm overscroll"
     );
 
-    clock.advance(300);
+    clock.advance(200);
     dispatch_wheel(&show_pane, 100.0);
     assert!(later_host.class_list().contains("is-overscrolling"));
-    assert!(
+    assert_eq!(
         later_host
-            .query_selector("[data-slot=\"overscroll-hint\"]")
+            .query_selector("button")
             .unwrap()
-            .is_some()
+            .unwrap()
+            .text_content()
+            .as_deref(),
+        Some("Keep scrolling to load 10 later...")
+    );
+    show_pane
+        .dispatch_event(&make_event("scroll", false))
+        .unwrap();
+    assert!(
+        later_host.class_list().contains("is-overscrolling"),
+        "spurious edge scroll event must not wipe overscroll progress"
     );
     clock.advance(50);
-    dispatch_wheel(&show_pane, 120.0);
+    dispatch_wheel(&show_pane, 100.0);
     assert!(
         show_pane
             .text_content()

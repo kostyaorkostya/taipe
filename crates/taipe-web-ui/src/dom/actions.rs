@@ -12,8 +12,8 @@ use zeroize::Zeroizing;
 
 use crate::credential::WebCredential;
 use crate::dom::el::{
-    CallbackTimerGuard, append, closest_with_attr, el_text, has_selection_inside,
-    is_editable_target, is_interactive_focus_target, set_attr, toggle_class,
+    CallbackTimerGuard, closest_with_attr, has_selection_inside, is_editable_target,
+    is_interactive_focus_target, set_attr, toggle_class,
 };
 use crate::dom::views::common::apply_split_width_cssom;
 use crate::dom::views::search::{patch_selected_hit, render_hits_footer_into};
@@ -1063,10 +1063,26 @@ impl AppInner {
         let Ok(el) = target.dyn_into::<Element>() else {
             return;
         };
+        let Some(slot) = el.get_attribute("data-slot") else {
+            return;
+        };
         if !matches!(
-            el.get_attribute("data-slot").as_deref(),
-            Some("show-pane" | "hits-pane" | "sessions-list-pane" | "session-reader-pane")
+            slot.as_str(),
+            "show-pane" | "hits-pane" | "sessions-list-pane" | "session-reader-pane"
         ) {
+            return;
+        }
+        let (at_top, at_bottom) = pane_scroll_edges(&el);
+        let active = self.runtime.borrow().overscroll.active_target();
+        let still_at_active_edge = match active {
+            Some(OverscrollTarget::ShowEarlier) if slot == "show-pane" => at_top,
+            Some(OverscrollTarget::ShowLater) if slot == "show-pane" => at_bottom,
+            Some(OverscrollTarget::SearchMore) if slot == "hits-pane" => at_bottom,
+            Some(OverscrollTarget::SessionsMore) if slot == "sessions-list-pane" => at_bottom,
+            Some(OverscrollTarget::SessionMore) if slot == "session-reader-pane" => at_bottom,
+            _ => false,
+        };
+        if still_at_active_edge {
             return;
         }
         let now_ms = self.now_ms_u64();
@@ -1097,8 +1113,7 @@ impl AppInner {
             return;
         };
 
-        let at_top = pane.scroll_top() <= 0;
-        let at_bottom = pane.scroll_top() + pane.client_height() >= pane.scroll_height() - 1;
+        let (at_top, at_bottom) = pane_scroll_edges(&pane);
         let now_ms = self.now_ms_u64();
 
         let Some(target) = self.resolve_overscroll_target(slot, delta_y, at_top, at_bottom) else {
@@ -1226,17 +1241,12 @@ impl AppInner {
             let pct = format!("{:.1}%", ratio.clamp(0.0, 1.0) * 100.0);
             let _ = html.style().set_property("--overscroll-progress", &pct);
         }
-        if let Ok(Some(hint)) = footer.query_selector("[data-slot=\"overscroll-hint\"]") {
-            hint.set_text_content(Some(target.prompt_label()));
-        } else {
-            let hint = el_text(
-                &self.document,
-                "span",
-                "overscroll-hint",
-                target.prompt_label(),
-            );
-            set_attr(&hint, "data-slot", "overscroll-hint");
-            append(&footer, &hint);
+        if let Ok(Some(btn)) = footer.query_selector("button") {
+            if btn.get_attribute("data-idle-label").is_none() {
+                let idle = btn.text_content().unwrap_or_default();
+                set_attr(&btn, "data-idle-label", &idle);
+            }
+            btn.set_text_content(Some(target.prompt_label()));
         }
     }
 
@@ -1249,8 +1259,11 @@ impl AppInner {
         if let Ok(html) = footer.clone().dyn_into::<HtmlElement>() {
             let _ = html.style().remove_property("--overscroll-progress");
         }
-        if let Ok(Some(hint)) = footer.query_selector("[data-slot=\"overscroll-hint\"]") {
-            hint.remove();
+        if let Ok(Some(btn)) = footer.query_selector("button")
+            && let Some(idle) = btn.get_attribute("data-idle-label")
+        {
+            btn.set_text_content(Some(&idle));
+            let _ = btn.remove_attribute("data-idle-label");
         }
     }
 
@@ -2140,6 +2153,18 @@ enum ShowDocToggle {
     Collapse,
     Pretty,
     Wrap,
+}
+
+fn pane_scroll_edges(pane: &Element) -> (bool, bool) {
+    let scroll_top = js_sys::Reflect::get(pane, &wasm_bindgen::JsValue::from_str("scrollTop"))
+        .ok()
+        .and_then(|v| v.as_f64())
+        .unwrap_or_else(|| f64::from(pane.scroll_top()));
+    let client_h = f64::from(pane.client_height());
+    let scroll_h = f64::from(pane.scroll_height());
+    let at_top = scroll_top <= 2.0;
+    let at_bottom = scroll_top + client_h >= scroll_h - 4.0;
+    (at_top, at_bottom)
 }
 
 fn closest_scroll_pane(target: Option<web_sys::EventTarget>) -> Option<(Element, &'static str)> {

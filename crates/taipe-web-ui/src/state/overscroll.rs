@@ -47,13 +47,15 @@ pub struct OverscrollTracker {
     active: Option<OverscrollTarget>,
     accumulated: f64,
     last_event_ms: Option<u64>,
+    momentum_started_ms: Option<u64>,
     in_momentum_tail: bool,
 }
 
 impl OverscrollTracker {
-    pub const EDGE_PAUSE_MS: u64 = 220;
-    pub const IDLE_RESET_MS: u64 = 350;
-    pub const THRESHOLD_PX: f64 = 200.0;
+    pub const MOMENTUM_GAP_MS: u64 = 120;
+    pub const MAX_MOMENTUM_MS: u64 = 500;
+    pub const IDLE_RESET_MS: u64 = 800;
+    pub const THRESHOLD_PX: f64 = 160.0;
 
     pub fn active_target(&self) -> Option<OverscrollTarget> {
         self.active
@@ -67,6 +69,7 @@ impl OverscrollTracker {
 
     pub fn on_scroll_move(&mut self, now_ms: u64) -> OverscrollUpdate {
         self.in_momentum_tail = true;
+        self.momentum_started_ms = Some(now_ms);
         self.last_event_ms = Some(now_ms);
         self.reset()
             .map_or(OverscrollUpdate::None, OverscrollUpdate::Cleared)
@@ -83,14 +86,18 @@ impl OverscrollTracker {
         }
 
         if self.in_momentum_tail {
-            let elapsed = self
+            let gap = self
                 .last_event_ms
-                .map_or(Self::EDGE_PAUSE_MS, |prev| now_ms.saturating_sub(prev));
-            if elapsed < Self::EDGE_PAUSE_MS {
+                .map_or(Self::MOMENTUM_GAP_MS, |prev| now_ms.saturating_sub(prev));
+            let since_scroll = self
+                .momentum_started_ms
+                .map_or(Self::MAX_MOMENTUM_MS, |start| now_ms.saturating_sub(start));
+            if gap < Self::MOMENTUM_GAP_MS && since_scroll < Self::MAX_MOMENTUM_MS {
                 self.last_event_ms = Some(now_ms);
                 return OverscrollUpdate::None;
             }
             self.in_momentum_tail = false;
+            self.momentum_started_ms = None;
         }
 
         let timed_out = self
@@ -108,6 +115,7 @@ impl OverscrollTracker {
             self.active = None;
             self.accumulated = 0.0;
             self.in_momentum_tail = true;
+            self.momentum_started_ms = Some(now_ms);
             return OverscrollUpdate::Trigger(target);
         }
 
@@ -137,11 +145,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn absorbs_flick_momentum_until_edge_pause_then_triggers_at_threshold() {
+    fn absorbs_flick_momentum_until_gap_or_cap_then_triggers_at_threshold() {
         let mut tracker = OverscrollTracker::default();
         assert_eq!(tracker.on_scroll_move(1_000), OverscrollUpdate::None);
 
-        for t in [1_050, 1_150, 1_250, 1_350] {
+        for t in [1_020, 1_060, 1_120, 1_200] {
             assert_eq!(
                 tracker.on_edge_wheel(OverscrollTarget::ShowLater, 120.0, t),
                 OverscrollUpdate::None,
@@ -150,7 +158,7 @@ mod tests {
         }
 
         assert_eq!(
-            tracker.on_edge_wheel(OverscrollTarget::ShowLater, 100.0, 1_600),
+            tracker.on_edge_wheel(OverscrollTarget::ShowLater, 80.0, 1_350),
             OverscrollUpdate::Progress {
                 target: OverscrollTarget::ShowLater,
                 ratio: 0.5,
@@ -159,15 +167,38 @@ mod tests {
         assert_eq!(tracker.active_target(), Some(OverscrollTarget::ShowLater));
 
         assert_eq!(
-            tracker.on_edge_wheel(OverscrollTarget::ShowLater, 100.0, 1_700),
+            tracker.on_edge_wheel(OverscrollTarget::ShowLater, 80.0, 1_450),
             OverscrollUpdate::Trigger(OverscrollTarget::ShowLater)
         );
         assert_eq!(tracker.active_target(), None);
 
         assert_eq!(
-            tracker.on_edge_wheel(OverscrollTarget::ShowLater, 250.0, 1_750),
+            tracker.on_edge_wheel(OverscrollTarget::ShowLater, 250.0, 1_500),
             OverscrollUpdate::None,
             "post-trigger inertia must be absorbed"
+        );
+    }
+
+    #[test]
+    fn repeated_fast_wheel_ticks_exit_momentum_after_cap() {
+        let mut tracker = OverscrollTracker::default();
+        assert_eq!(tracker.on_scroll_move(1_000), OverscrollUpdate::None);
+        for t in [1_080, 1_160, 1_240, 1_320, 1_400, 1_480] {
+            assert_eq!(
+                tracker.on_edge_wheel(OverscrollTarget::SessionMore, 90.0, t),
+                OverscrollUpdate::None
+            );
+        }
+        assert_eq!(
+            tracker.on_edge_wheel(OverscrollTarget::SessionMore, 80.0, 1_560),
+            OverscrollUpdate::Progress {
+                target: OverscrollTarget::SessionMore,
+                ratio: 0.5,
+            }
+        );
+        assert_eq!(
+            tracker.on_edge_wheel(OverscrollTarget::SessionMore, 90.0, 1_640),
+            OverscrollUpdate::Trigger(OverscrollTarget::SessionMore)
         );
     }
 
@@ -178,15 +209,15 @@ mod tests {
             tracker.on_edge_wheel(OverscrollTarget::ShowEarlier, 80.0, 100),
             OverscrollUpdate::Progress {
                 target: OverscrollTarget::ShowEarlier,
-                ratio: 0.4,
+                ratio: 0.5,
             }
         );
-        assert_eq!(tracker.on_idle_check(300), OverscrollUpdate::None);
+        assert_eq!(tracker.on_idle_check(500), OverscrollUpdate::None);
         assert_eq!(
-            tracker.on_idle_check(450),
+            tracker.on_idle_check(900),
             OverscrollUpdate::Cleared(OverscrollTarget::ShowEarlier)
         );
-        assert_eq!(tracker.on_idle_check(600), OverscrollUpdate::None);
+        assert_eq!(tracker.on_idle_check(1_200), OverscrollUpdate::None);
 
         let _ = tracker.on_edge_wheel(OverscrollTarget::SearchMore, 80.0, 1_000);
         assert_eq!(
@@ -196,7 +227,7 @@ mod tests {
 
         let _ = tracker.on_edge_wheel(OverscrollTarget::SessionsMore, 60.0, 2_000);
         assert_eq!(
-            tracker.on_edge_wheel(OverscrollTarget::SessionMore, 100.0, 2_050),
+            tracker.on_edge_wheel(OverscrollTarget::SessionMore, 80.0, 2_050),
             OverscrollUpdate::Progress {
                 target: OverscrollTarget::SessionMore,
                 ratio: 0.5,
