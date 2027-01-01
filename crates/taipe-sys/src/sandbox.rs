@@ -461,6 +461,7 @@ impl Allowed {
             libc::SYS_mprotect,
             libc::SYS_mremap,
             libc::SYS_madvise,
+            libc::SYS_msync,
             libc::SYS_brk,
             libc::SYS_futex,
             libc::SYS_set_robust_list,

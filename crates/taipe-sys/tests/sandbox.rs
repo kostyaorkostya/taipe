@@ -112,6 +112,11 @@ const CASES: &[(&str, Case, Outcome)] = &[
         Outcome::Exits,
     ),
     (
+        "msync_probes_a_mapping_after_narrowing",
+        msync_probes_mapping,
+        Outcome::Exits,
+    ),
+    (
         "a_descriptor_sent_without_ancillary_kills",
         send_rights_without_ancillary,
         Outcome::KilledBySigsys,
@@ -463,6 +468,34 @@ fn monotonic_clock(_: &Path) {
     Sandbox::new().apply().unwrap();
     let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
     assert!(now.tv_sec > 0 || now.tv_nsec > 0);
+}
+
+fn msync_probes_mapping(_: &Path) {
+    use rustix::io::Errno;
+    use rustix::mm::{MapFlags, MsyncFlags, ProtFlags, mmap_anonymous, msync, munmap};
+
+    // SAFETY: `sysconf(_SC_PAGESIZE)` takes no pointers and returns the system page size.
+    let len = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+    // SAFETY: anonymous private mapping of one page at a kernel-chosen address.
+    let page = unsafe {
+        mmap_anonymous(
+            std::ptr::null_mut(),
+            len,
+            ProtFlags::READ | ProtFlags::WRITE,
+            MapFlags::PRIVATE,
+        )
+    }
+    .unwrap();
+    Sandbox::new().apply().unwrap();
+    // SAFETY: `page` is a page-aligned mapping of `len` bytes.
+    unsafe { msync(page, len, MsyncFlags::ASYNC) }.unwrap();
+    // SAFETY: `page` was returned by `mmap_anonymous` with length `len`.
+    unsafe { munmap(page, len) }.unwrap();
+    // SAFETY: `msync` with `MS_ASYNC` only checks whether `[page, page + len)` is mapped.
+    assert_eq!(
+        unsafe { msync(page, len, MsyncFlags::ASYNC) },
+        Err(Errno::NOMEM)
+    );
 }
 
 /// Sends one byte on `socket`, with `fd` in an `SCM_RIGHTS` message.
