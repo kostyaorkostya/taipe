@@ -112,6 +112,12 @@ mod tests {
         let json = prefs.to_json();
         assert_eq!(UiPrefs::from_json(&json), prefs);
 
+        let named_prefs = UiPrefs {
+            timezone: TimezoneMode::Named("Asia/Tokyo".to_owned()),
+            ..prefs
+        };
+        assert_eq!(UiPrefs::from_json(&named_prefs.to_json()), named_prefs);
+
         let clamped_low = UiPrefs::from_json(r#"{"split_ratio": 0.01}"#);
         assert!((clamped_low.split_ratio - UiPrefs::MIN_SPLIT_RATIO).abs() < f64::EPSILON);
 

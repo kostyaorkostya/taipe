@@ -4,42 +4,82 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 pub use taipe_query_cli::text::{escape, is_hidden};
 
-#[derive(Clone, Copy, PartialEq, Eq, Default, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, PartialEq, Eq, Default, Debug)]
 pub enum TimezoneMode {
     #[default]
     Local,
     Utc,
+    Named(String),
 }
 
 impl TimezoneMode {
-    #[must_use]
-    pub fn toggle(self) -> Self {
-        match self {
-            Self::Local => Self::Utc,
-            Self::Utc => Self::Local,
+    pub fn from_stored(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("local") {
+            Self::Local
+        } else if trimmed.eq_ignore_ascii_case("utc") {
+            Self::Utc
+        } else {
+            Self::Named(trimmed.to_owned())
         }
     }
 
-    pub fn label(self) -> &'static str {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Local => "local",
+            Self::Utc => "utc",
+            Self::Named(tz) => tz.as_str(),
+        }
+    }
+
+    pub fn label(&self) -> &str {
         match self {
             Self::Local => "Local",
             Self::Utc => "UTC",
+            Self::Named(tz) => tz.as_str(),
         }
     }
 
-    /// Formats `ts_ms` using [`format_utc_timestamp`] in [`Self::Utc`] or
-    /// the injected `local` formatter (e.g. browser `Intl.DateTimeFormat`) in
-    /// [`Self::Local`].
-    pub fn format(self, ts_ms: i64, local: impl FnOnce(i64) -> String) -> String {
+    pub fn format(
+        &self,
+        ts_ms: i64,
+        format_zone: impl FnOnce(Option<&str>, i64) -> String,
+    ) -> String {
         match self {
             Self::Utc => format_utc_timestamp(ts_ms),
-            Self::Local => local(ts_ms),
+            Self::Local => format_zone(None, ts_ms),
+            Self::Named(tz) => format_zone(Some(tz.as_str()), ts_ms),
         }
     }
+}
+
+impl Serialize for TimezoneMode {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for TimezoneMode {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Ok(Self::from_stored(&raw))
+    }
+}
+
+pub fn matches_timezone_filter(label: &str, detail: &str, query: &str) -> bool {
+    let needle = query.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return true;
+    }
+    let label_lc = label.to_ascii_lowercase();
+    if label_lc.contains(&needle) || label_lc.replace('_', " ").contains(&needle) {
+        return true;
+    }
+    let detail_lc = detail.to_ascii_lowercase();
+    detail_lc.contains(&needle) || detail_lc.replace('_', " ").contains(&needle)
 }
 
 /// Formats `ts_ms` (Unix epoch milliseconds) as `YYYY-MM-DD HH:MM:SSZ`, falling
@@ -200,22 +240,53 @@ mod tests {
         assert_eq!(format_utc_rfc3339(ts_ms), "2026-11-09T14:30:45.123Z");
 
         assert_eq!(
-            TimezoneMode::Utc.format(ts_ms, |_| {
+            TimezoneMode::Utc.format(ts_ms, |_, _| {
                 panic!("local formatter must not run in UTC mode")
             }),
             "2026-11-09 14:30:45Z"
         );
         assert_eq!(
-            TimezoneMode::Local.format(ts_ms, |ms| { format!("2026-11-09 06:30:45 PST ({ms})") }),
+            TimezoneMode::Local.format(ts_ms, |tz, ms| {
+                assert_eq!(tz, None);
+                format!("2026-11-09 06:30:45 PST ({ms})")
+            }),
             format!("2026-11-09 06:30:45 PST ({ts_ms})")
+        );
+        assert_eq!(
+            TimezoneMode::Named("Asia/Tokyo".to_owned()).format(ts_ms, |tz, ms| {
+                assert_eq!(tz, Some("Asia/Tokyo"));
+                format!("2026-11-09 23:30:45 JST ({ms})")
+            }),
+            format!("2026-11-09 23:30:45 JST ({ts_ms})")
         );
 
         assert_eq!(format_utc_timestamp(i64::MAX), i64::MAX.to_string());
         assert_eq!(format_utc_rfc3339(i64::MIN), i64::MIN.to_string());
-        assert_eq!(TimezoneMode::Local.toggle(), TimezoneMode::Utc);
-        assert_eq!(TimezoneMode::Utc.toggle(), TimezoneMode::Local);
+        assert_eq!(TimezoneMode::from_stored(""), TimezoneMode::Local);
+        assert_eq!(TimezoneMode::from_stored("local"), TimezoneMode::Local);
+        assert_eq!(TimezoneMode::from_stored("UTC"), TimezoneMode::Utc);
+        assert_eq!(
+            TimezoneMode::from_stored(" Europe/Berlin "),
+            TimezoneMode::Named("Europe/Berlin".to_owned())
+        );
         assert_eq!(TimezoneMode::Local.label(), "Local");
         assert_eq!(TimezoneMode::Utc.label(), "UTC");
+        assert_eq!(
+            TimezoneMode::Named("Europe/Berlin".to_owned()).label(),
+            "Europe/Berlin"
+        );
+        assert!(matches_timezone_filter("America/Los_Angeles", "", ""));
+        assert!(matches_timezone_filter(
+            "America/Los_Angeles",
+            "",
+            "los angeles"
+        ));
+        assert!(matches_timezone_filter(
+            "Local",
+            "America/New_York",
+            "new york"
+        ));
+        assert!(!matches_timezone_filter("Europe/Berlin", "", "tokyo"));
     }
 
     #[test]

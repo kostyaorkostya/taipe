@@ -24,7 +24,7 @@ pub fn kind_badge(doc: &Document, kind: Kind) -> Element {
 pub fn timestamp_span(
     doc: &Document,
     ts_ms: i64,
-    tz: TimezoneMode,
+    tz: &TimezoneMode,
     time_fmt: &LocalTimeFormatter,
 ) -> Element {
     let span = el_text(doc, "span", "mono muted", &time_fmt.format(tz, ts_ms));
@@ -32,7 +32,7 @@ pub fn timestamp_span(
     span
 }
 
-pub fn update_all_timestamps(root: &Element, tz: TimezoneMode, time_fmt: &LocalTimeFormatter) {
+pub fn update_all_timestamps(root: &Element, tz: &TimezoneMode, time_fmt: &LocalTimeFormatter) {
     let Ok(nodes) = root.query_selector_all("[data-ts-ms]") else {
         return;
     };
@@ -147,7 +147,7 @@ pub fn render_ambiguous_picker(
     doc: &Document,
     ambiguous: &AmbiguousState,
     target: AmbiguousTarget,
-    tz: TimezoneMode,
+    tz: &TimezoneMode,
     time_fmt: &LocalTimeFormatter,
 ) -> Element {
     let target_name = match target {

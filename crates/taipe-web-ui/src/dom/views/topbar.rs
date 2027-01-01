@@ -4,14 +4,25 @@ use web_sys::{Document, Element};
 use crate::dom::el::{
     append, button, clear_children, el_class, el_text, input, set_attr, submit_button, toggle_class,
 };
-use crate::format::escape;
+use crate::dom::time::LocalTimeFormatter;
+use crate::format::{TimezoneMode, escape, matches_timezone_filter};
 use crate::route::{Route, RouteTopic};
 use crate::state::{AppState, AuthState, ConnectionStatus, TopicsState};
+
+pub struct TzPickerView<'a> {
+    pub open: bool,
+    pub filter: &'a str,
+    pub error: Option<&'a str>,
+    pub supported_zones: &'a [String],
+    pub time_fmt: &'a LocalTimeFormatter,
+    pub now_ms: i64,
+}
 
 pub fn render_top_bar(
     doc: &Document,
     state: &AppState,
     topic_menu_open: bool,
+    tz_picker: &TzPickerView<'_>,
     jump_value: &str,
     jump_error: Option<&str>,
     manual_topic_error: Option<&str>,
@@ -86,15 +97,10 @@ pub fn render_top_bar(
     append(&conn, &conn_label);
     append(&controls, &conn);
 
-    let tz_btn = button(
-        doc,
-        "btn-sm",
-        state.prefs.timezone.label(),
-        "toggle-timezone",
-    );
-    set_attr(&tz_btn, "data-slot", "tz-toggle");
-    set_attr(&tz_btn, "title", "Toggle Local / UTC timestamps");
-    append(&controls, &tz_btn);
+    let tz_host = el_class(doc, "div", "tz-selector");
+    set_attr(&tz_host, "data-slot", "tz-selector");
+    render_tz_selector_into(doc, &tz_host, &state.prefs.timezone, tz_picker);
+    append(&controls, &tz_host);
 
     let theme_btn = button(doc, "btn-sm", state.prefs.theme.label(), "cycle-theme");
     set_attr(&theme_btn, "data-slot", "theme-toggle");
@@ -111,6 +117,155 @@ pub fn render_top_bar(
 
     append(&header, &controls);
     header
+}
+
+pub fn render_tz_selector_into(
+    doc: &Document,
+    host: &Element,
+    tz: &TimezoneMode,
+    picker: &TzPickerView<'_>,
+) {
+    clear_children(host);
+    let short = picker.time_fmt.short_label(tz, picker.now_ms);
+    let trigger = button(
+        doc,
+        "btn-sm tz-trigger",
+        &format!("{short} \u{25be}"),
+        "toggle-tz-menu",
+    );
+    set_attr(&trigger, "data-slot", "tz-toggle");
+    set_attr(&trigger, "aria-haspopup", "listbox");
+    set_attr(
+        &trigger,
+        "aria-expanded",
+        if picker.open { "true" } else { "false" },
+    );
+    let title = match tz {
+        TimezoneMode::Local => picker.time_fmt.local_zone_name().map_or_else(
+            || "Display timezone: Local".to_owned(),
+            |name| format!("Display timezone: Local ({name})"),
+        ),
+        TimezoneMode::Utc => "Display timezone: UTC".to_owned(),
+        TimezoneMode::Named(zone) => format!("Display timezone: {zone}"),
+    };
+    set_attr(&trigger, "title", &title);
+    append(host, &trigger);
+
+    if picker.open {
+        let menu = el_class(doc, "div", "tz-menu");
+        set_attr(&menu, "role", "listbox");
+
+        let form = el_class(doc, "form", "tz-filter-form");
+        set_attr(&form, "data-action", "tz-filter-submit");
+        let filter_in = input(doc, "text", "tz-filter-input", "tz_filter");
+        set_attr(&filter_in, "data-role", "tz-filter-input");
+        set_attr(&filter_in, "data-action-input", "tz-filter-input");
+        set_attr(
+            &filter_in,
+            "placeholder",
+            "Filter timezone (e.g. Tokyo, Berlin)...",
+        );
+        set_attr(&filter_in, "aria-label", "Filter timezones");
+        set_attr(&filter_in, "spellcheck", "false");
+        filter_in.set_value(picker.filter);
+        append(&form, &filter_in);
+        let err_el = el_text(doc, "span", "jump-error", picker.error.unwrap_or(""));
+        set_attr(&err_el, "data-slot", "tz-error");
+        append(&form, &err_el);
+        append(&menu, &form);
+
+        let options = el_class(doc, "div", "tz-options");
+        set_attr(&options, "data-slot", "tz-options");
+        render_tz_options_into(
+            doc,
+            &options,
+            tz,
+            picker.filter,
+            picker.supported_zones,
+            picker.time_fmt,
+        );
+        append(&menu, &options);
+        append(host, &menu);
+    }
+}
+
+pub fn render_tz_options_into(
+    doc: &Document,
+    host: &Element,
+    selected: &TimezoneMode,
+    filter: &str,
+    supported_zones: &[String],
+    time_fmt: &LocalTimeFormatter,
+) {
+    clear_children(host);
+    let local_name = time_fmt.local_zone_name().unwrap_or_default();
+    let mut count = 0usize;
+
+    if matches_timezone_filter("Local", &local_name, filter) {
+        append(
+            host,
+            &build_tz_option(
+                doc,
+                "local",
+                "Local",
+                &local_name,
+                *selected == TimezoneMode::Local,
+            ),
+        );
+        count += 1;
+    }
+
+    if matches_timezone_filter("UTC", "+00:00", filter) {
+        append(
+            host,
+            &build_tz_option(doc, "utc", "UTC", "+00:00", *selected == TimezoneMode::Utc),
+        );
+        count += 1;
+    }
+
+    for zone in supported_zones {
+        if zone.eq_ignore_ascii_case("UTC") {
+            continue;
+        }
+        if !matches_timezone_filter(zone, "", filter) {
+            continue;
+        }
+        let is_selected = matches!(selected, TimezoneMode::Named(active) if active == zone);
+        append(host, &build_tz_option(doc, zone, zone, "", is_selected));
+        count += 1;
+    }
+
+    if count == 0 {
+        append(
+            host,
+            &el_text(
+                doc,
+                "div",
+                "muted tz-empty",
+                "No matching timezones. Press Enter to try an IANA name.",
+            ),
+        );
+    }
+}
+
+fn build_tz_option(
+    doc: &Document,
+    value: &str,
+    label: &str,
+    detail: &str,
+    is_selected: bool,
+) -> Element {
+    let opt = el_class(doc, "button", "topic-option");
+    set_attr(&opt, "type", "button");
+    set_attr(&opt, "role", "option");
+    set_attr(&opt, "data-action", "select-tz");
+    set_attr(&opt, "data-tz", value);
+    toggle_class(&opt, "is-selected", is_selected);
+    append(&opt, &el_text(doc, "span", "topic-option-name", label));
+    if !detail.is_empty() {
+        append(&opt, &el_text(doc, "span", "topic-option-caps", detail));
+    }
+    opt
 }
 
 pub fn update_connection_status_in(root: &Element, status: ConnectionStatus) {

@@ -130,7 +130,7 @@ pub fn render_sessions_list_into(
     for hit in &state.sessions.sessions {
         append(
             &list,
-            &build_session_list_item(doc, hit, active_handle, state.prefs.timezone, time_fmt),
+            &build_session_list_item(doc, hit, active_handle, &state.prefs.timezone, time_fmt),
         );
     }
     append(pane, &list);
@@ -153,7 +153,7 @@ pub fn append_sessions_page(
         for hit in state.sessions.sessions.iter().skip(prev_len) {
             append(
                 &list,
-                &build_session_list_item(doc, hit, active_handle, state.prefs.timezone, time_fmt),
+                &build_session_list_item(doc, hit, active_handle, &state.prefs.timezone, time_fmt),
             );
         }
     }
@@ -184,7 +184,7 @@ fn build_session_list_item(
     doc: &Document,
     hit: &Hit,
     active_handle: Option<&str>,
-    tz: TimezoneMode,
+    tz: &TimezoneMode,
     time_fmt: &LocalTimeFormatter,
 ) -> Element {
     let handle = hit.session.as_ref().map_or("", |s| s.0.as_str());
@@ -304,7 +304,7 @@ pub fn render_session_reader_into(
                 doc,
                 ambiguous,
                 AmbiguousTarget::Session,
-                state.prefs.timezone,
+                &state.prefs.timezone,
                 time_fmt,
             ),
         );
@@ -338,7 +338,7 @@ pub fn render_session_reader_into(
     for (idx, item) in reader.entries.iter().enumerate() {
         append(
             &entries_el,
-            &build_session_entry_card(doc, idx, item, state.prefs.timezone, time_fmt),
+            &build_session_entry_card(doc, idx, item, &state.prefs.timezone, time_fmt),
         );
     }
     append(pane, &entries_el);
@@ -395,7 +395,7 @@ pub fn append_session_entries(
     pane: &Element,
     reader: &SessionReaderState,
     prev_len: usize,
-    tz: TimezoneMode,
+    tz: &TimezoneMode,
     time_fmt: &LocalTimeFormatter,
 ) {
     if let Ok(Some(list)) = pane.query_selector("[data-slot=\"session-entries\"]") {
@@ -418,7 +418,7 @@ fn build_session_entry_card(
     doc: &Document,
     index: usize,
     item: &SessionEntryItem,
-    tz: TimezoneMode,
+    tz: &TimezoneMode,
     time_fmt: &LocalTimeFormatter,
 ) -> Element {
     let card = el_class(

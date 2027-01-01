@@ -14,7 +14,7 @@ pub fn render_show_into(
     container: &Element,
     show: Option<&ShowState>,
     in_split: bool,
-    tz: TimezoneMode,
+    tz: &TimezoneMode,
     time_fmt: &LocalTimeFormatter,
 ) {
     clear_children(container);
@@ -155,7 +155,7 @@ pub fn render_context_button_into(
 pub fn build_entry_element(
     doc: &Document,
     entry: &ShowEntryState,
-    tz: TimezoneMode,
+    tz: &TimezoneMode,
     time_fmt: &LocalTimeFormatter,
 ) -> Element {
     let wrap = el_class(
@@ -208,7 +208,7 @@ pub fn build_doc_card(
     doc: &Document,
     entry_ref: &str,
     doc_state: &ShowDocState,
-    tz: TimezoneMode,
+    tz: &TimezoneMode,
     time_fmt: &LocalTimeFormatter,
 ) -> Element {
     let card = el_class(
@@ -500,7 +500,7 @@ pub fn patch_entry_continuation(
     container: &Element,
     previous_ref: &str,
     entry: &ShowEntryState,
-    tz: TimezoneMode,
+    tz: &TimezoneMode,
     time_fmt: &LocalTimeFormatter,
 ) {
     let Some(entry_el) = find_entry_element(container, previous_ref)
@@ -595,7 +595,7 @@ pub fn patch_earlier_entries(
     container: &Element,
     show: &ShowState,
     existing_refs: &[String],
-    tz: TimezoneMode,
+    tz: &TimezoneMode,
     time_fmt: &LocalTimeFormatter,
 ) {
     let old_scroll_height = container.scroll_height();
@@ -636,7 +636,7 @@ pub fn patch_later_entries(
     container: &Element,
     show: &ShowState,
     existing_refs: &[String],
-    tz: TimezoneMode,
+    tz: &TimezoneMode,
     time_fmt: &LocalTimeFormatter,
 ) {
     if let Ok(Some(entries_host)) = container.query_selector("[data-slot=\"show-entries\"]") {

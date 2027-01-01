@@ -310,8 +310,8 @@ impl AppState {
         vec![AppEffect::SavePrefs(self.prefs.to_json())]
     }
 
-    pub fn toggle_timezone(&mut self) -> Vec<AppEffect> {
-        self.prefs.timezone = self.prefs.timezone.toggle();
+    pub fn set_timezone(&mut self, timezone: crate::format::TimezoneMode) -> Vec<AppEffect> {
+        self.prefs.timezone = timezone;
         vec![AppEffect::SavePrefs(self.prefs.to_json())]
     }
 

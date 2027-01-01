@@ -23,6 +23,7 @@ use crate::dom::views::show::{
     patch_entry_loading_more, render_show_into,
 };
 use crate::dom::{AppInner, AuxContext};
+use crate::format::{TimezoneMode, matches_timezone_filter};
 use crate::queue::{QueryPayload, RequestSlot};
 use crate::route::{Route, RouteTopic, SearchRoute, SessionRoute, SessionsRoute, ShowRoute};
 use crate::state::{
@@ -47,6 +48,27 @@ impl AppInner {
             if !inside_selector {
                 self.runtime.borrow_mut().topic_menu_open = false;
                 self.refresh_topic_selector_only();
+            }
+        }
+        if self.runtime.borrow().tz_menu_open {
+            let inside_tz = ev
+                .target()
+                .and_then(|t| t.dyn_into::<web_sys::Node>().ok())
+                .and_then(|n| {
+                    n.clone()
+                        .dyn_into::<Element>()
+                        .ok()
+                        .or_else(|| n.parent_element())
+                })
+                .and_then(|el| el.closest("[data-slot=\"tz-selector\"]").ok().flatten())
+                .is_some();
+            if !inside_tz {
+                let mut rt = self.runtime.borrow_mut();
+                rt.tz_menu_open = false;
+                rt.tz_filter.clear();
+                rt.tz_error = None;
+                drop(rt);
+                self.refresh_tz_selector_only();
             }
         }
 
@@ -96,7 +118,34 @@ impl AppInner {
             "retry-topics" => self.retry_topics(),
             "tab-search" => self.switch_tab(false),
             "tab-sessions" => self.switch_tab(true),
-            "toggle-timezone" => self.toggle_timezone_surgically(),
+            "toggle-tz-menu" => {
+                let now_open = {
+                    let mut rt = self.runtime.borrow_mut();
+                    rt.tz_menu_open = !rt.tz_menu_open;
+                    rt.tz_filter.clear();
+                    rt.tz_error = None;
+                    rt.tz_menu_open
+                };
+                self.refresh_tz_selector_only();
+                if now_open
+                    && let Ok(Some(el)) =
+                        self.root.query_selector("[data-role=\"tz-filter-input\"]")
+                    && let Ok(html) = el.dyn_into::<HtmlElement>()
+                {
+                    let _ = html.focus();
+                }
+            }
+            "select-tz" => {
+                if let Some(raw) = action_el.get_attribute("data-tz") {
+                    let mode = TimezoneMode::from_stored(&raw);
+                    if let TimezoneMode::Named(ref zone) = mode
+                        && !self.time_fmt.is_valid_time_zone(zone)
+                    {
+                        return true;
+                    }
+                    self.select_timezone_surgically(mode);
+                }
+            }
             "cycle-theme" => self.cycle_theme_surgically(),
             "toggle-shortcuts" => {
                 {
@@ -452,6 +501,7 @@ impl AppInner {
             "login-submit" => self.handle_login_submit(&form_el),
             "manual-topic-submit" => self.handle_manual_topic_submit(&form_el),
             "jump-submit" => self.handle_jump_submit(&form_el),
+            "tz-filter-submit" => self.handle_tz_filter_submit(),
             "search-submit" => self.submit_search_form(),
             "sessions-filter-submit" => self.submit_sessions_filter(),
             _ => {}
@@ -501,6 +551,14 @@ impl AppInner {
             }
             "sessions-until-input" => {
                 self.runtime.borrow_mut().state.sessions.until = val;
+            }
+            "tz-filter-input" => {
+                {
+                    let mut rt = self.runtime.borrow_mut();
+                    rt.tz_filter = val;
+                    rt.tz_error = None;
+                }
+                self.refresh_tz_options_only();
             }
             _ => {}
         }
@@ -587,6 +645,7 @@ impl AppInner {
         let authed = self.runtime.borrow().state.auth.is_authenticated();
         let modal_was_open = self.runtime.borrow().state.shortcuts_modal_open;
         let menu_was_open = self.runtime.borrow().topic_menu_open;
+        let tz_menu_was_open = self.runtime.borrow().tz_menu_open;
 
         if action == ShortcutAction::Escape {
             if modal_was_open {
@@ -599,6 +658,17 @@ impl AppInner {
                 ev.prevent_default();
                 self.runtime.borrow_mut().topic_menu_open = false;
                 self.refresh_topic_selector_only();
+                return;
+            }
+            if tz_menu_was_open {
+                ev.prevent_default();
+                {
+                    let mut rt = self.runtime.borrow_mut();
+                    rt.tz_menu_open = false;
+                    rt.tz_filter.clear();
+                    rt.tz_error = None;
+                }
+                self.refresh_tz_selector_only();
                 return;
             }
             if input_focused
@@ -662,7 +732,7 @@ impl AppInner {
                             &show_pane,
                             rt.state.show.as_ref(),
                             true,
-                            rt.state.prefs.timezone,
+                            &rt.state.prefs.timezone,
                             &self.time_fmt,
                         );
                     }
@@ -840,6 +910,40 @@ impl AppInner {
         match resolved {
             Ok(topic) => self.select_topic(topic),
             Err(()) => self.refresh_topic_selector_only(),
+        }
+    }
+
+    fn handle_tz_filter_submit(&self) {
+        let query = self.runtime.borrow().tz_filter.trim().to_owned();
+        if query.is_empty() {
+            return;
+        }
+        let direct = TimezoneMode::from_stored(&query);
+        let resolved = match direct {
+            TimezoneMode::Local | TimezoneMode::Utc => Some(direct),
+            TimezoneMode::Named(ref zone) if self.time_fmt.is_valid_time_zone(zone) => Some(direct),
+            TimezoneMode::Named(_) => {
+                let local_name = self.time_fmt.local_zone_name().unwrap_or_default();
+                if matches_timezone_filter("Local", &local_name, &query) {
+                    Some(TimezoneMode::Local)
+                } else if matches_timezone_filter("UTC", "+00:00", &query) {
+                    Some(TimezoneMode::Utc)
+                } else {
+                    self.supported_time_zones
+                        .iter()
+                        .find(|zone| {
+                            !zone.eq_ignore_ascii_case("UTC")
+                                && matches_timezone_filter(zone, "", &query)
+                        })
+                        .map(|zone| TimezoneMode::Named(zone.clone()))
+                }
+            }
+        };
+        if let Some(mode) = resolved {
+            self.select_timezone_surgically(mode);
+        } else {
+            self.runtime.borrow_mut().tz_error = Some("Unknown timezone".to_owned());
+            self.refresh_tz_options_only();
         }
     }
 
@@ -1074,7 +1178,7 @@ impl AppInner {
                 &show_pane,
                 rt.state.show.as_ref(),
                 true,
-                rt.state.prefs.timezone,
+                &rt.state.prefs.timezone,
                 &self.time_fmt,
             );
         }
@@ -1474,7 +1578,7 @@ impl AppInner {
                 &pane,
                 rt.state.show.as_ref(),
                 in_split,
-                rt.state.prefs.timezone,
+                &rt.state.prefs.timezone,
                 &self.time_fmt,
             );
         }
@@ -1531,7 +1635,7 @@ impl AppInner {
                             &pane,
                             rt.state.show.as_ref(),
                             in_split,
-                            rt.state.prefs.timezone,
+                            &rt.state.prefs.timezone,
                             &self.time_fmt,
                         );
                     }

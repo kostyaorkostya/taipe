@@ -1,13 +1,15 @@
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+
 use js_sys::{Array, Date, Function, Intl, Object, Reflect};
 use wasm_bindgen::{JsCast, JsValue};
 
 use crate::format::{TimezoneMode, format_utc_timestamp};
 
-/// Browser `Intl.DateTimeFormat`-backed local timestamp formatter using host
-/// timezone rules for DST accuracy without bundling `jiff-tzdb`.
 #[derive(Clone)]
 pub struct LocalTimeFormatter {
     formatter: Option<Intl::DateTimeFormat>,
+    named_cache: RefCell<BTreeMap<String, Option<Intl::DateTimeFormat>>>,
 }
 
 impl LocalTimeFormatter {
@@ -15,14 +17,80 @@ impl LocalTimeFormatter {
     const MIN_FOUR_DIGIT_YEAR_MS: i64 = -30_610_224_000_000;
 
     pub fn browser() -> Self {
-        Self::build(None)
+        Self {
+            formatter: Self::build_formatter(None),
+            named_cache: RefCell::new(BTreeMap::new()),
+        }
     }
 
     pub fn for_time_zone(time_zone: &str) -> Self {
-        Self::build(Some(time_zone))
+        Self {
+            formatter: Self::build_formatter(Some(time_zone)),
+            named_cache: RefCell::new(BTreeMap::new()),
+        }
     }
 
-    fn build(time_zone: Option<&str>) -> Self {
+    pub fn supported_time_zones() -> Vec<String> {
+        let Ok(intl) = Reflect::get(&js_sys::global(), &JsValue::from_str("Intl")) else {
+            return Vec::new();
+        };
+        let Ok(func_val) = Reflect::get(&intl, &JsValue::from_str("supportedValuesOf")) else {
+            return Vec::new();
+        };
+        let Ok(func) = func_val.dyn_into::<Function>() else {
+            return Vec::new();
+        };
+        let Ok(result) = func.call1(&intl, &JsValue::from_str("timeZone")) else {
+            return Vec::new();
+        };
+        let Ok(array) = result.dyn_into::<Array>() else {
+            return Vec::new();
+        };
+        let mut zones = Vec::with_capacity(array.length() as usize);
+        for item in array.iter() {
+            if let Some(name) = item.as_string() {
+                zones.push(name);
+            }
+        }
+        zones
+    }
+
+    pub fn local_zone_name(&self) -> Option<String> {
+        let formatter = self.formatter.as_ref()?;
+        let opts = formatter.resolved_options();
+        Reflect::get(&opts, &JsValue::from_str("timeZone"))
+            .ok()
+            .and_then(|v| v.as_string())
+    }
+
+    pub fn is_valid_time_zone(&self, time_zone: &str) -> bool {
+        self.cached_formatter(time_zone).is_some()
+    }
+
+    pub fn short_label(&self, mode: &TimezoneMode, now_ms: i64) -> String {
+        match mode {
+            TimezoneMode::Local => "Local".to_owned(),
+            TimezoneMode::Utc => "UTC".to_owned(),
+            TimezoneMode::Named(tz) => self
+                .cached_formatter(tz)
+                .and_then(|fmt| Self::extract_tz_name(&fmt, now_ms))
+                .filter(|abbr| !abbr.is_empty())
+                .unwrap_or_else(|| tz.clone()),
+        }
+    }
+
+    fn cached_formatter(&self, time_zone: &str) -> Option<Intl::DateTimeFormat> {
+        if let Some(found) = self.named_cache.borrow().get(time_zone) {
+            return found.clone();
+        }
+        let built = Self::build_formatter(Some(time_zone));
+        self.named_cache
+            .borrow_mut()
+            .insert(time_zone.to_owned(), built.clone());
+        built
+    }
+
+    fn build_formatter(time_zone: Option<&str>) -> Option<Intl::DateTimeFormat> {
         let locales = Array::new();
         locales.push(&JsValue::from_str("en-US"));
 
@@ -39,7 +107,7 @@ impl LocalTimeFormatter {
         ];
         for (key, val) in pairs {
             if Reflect::set(&options, &JsValue::from_str(key), &JsValue::from_str(val)).is_err() {
-                return Self { formatter: None };
+                return None;
             }
         }
         if let Some(tz) = time_zone
@@ -50,34 +118,57 @@ impl LocalTimeFormatter {
             )
             .is_err()
         {
-            return Self { formatter: None };
+            return None;
         }
 
-        let intl = Reflect::get(&js_sys::global(), &JsValue::from_str("Intl")).ok();
-        let ctor = intl
-            .and_then(|v| Reflect::get(&v, &JsValue::from_str("DateTimeFormat")).ok())
-            .and_then(|v| v.dyn_into::<Function>().ok());
-        let Some(ctor) = ctor else {
-            return Self { formatter: None };
-        };
+        let intl = Reflect::get(&js_sys::global(), &JsValue::from_str("Intl")).ok()?;
+        let ctor = Reflect::get(&intl, &JsValue::from_str("DateTimeFormat"))
+            .ok()?
+            .dyn_into::<Function>()
+            .ok()?;
         let args = Array::of2(&locales, &options);
-        let formatter = Reflect::construct(&ctor, &args)
+        Reflect::construct(&ctor, &args)
+            .ok()?
+            .dyn_into::<Intl::DateTimeFormat>()
             .ok()
-            .and_then(|v| v.dyn_into::<Intl::DateTimeFormat>().ok());
-        Self { formatter }
     }
 
     #[expect(
         clippy::cast_precision_loss,
         reason = "JS Date milliseconds use f64; i64 timestamps within ECMA-262 Date bounds are exact"
     )]
-    pub fn format_local(&self, ts_ms: i64) -> String {
+    fn extract_tz_name(formatter: &Intl::DateTimeFormat, ts_ms: i64) -> Option<String> {
+        if !(-Self::MAX_JS_DATE_MS..=Self::MAX_JS_DATE_MS).contains(&ts_ms) {
+            return None;
+        }
+        let date = Date::new(&JsValue::from_f64(ts_ms as f64));
+        if date.get_time().is_nan() {
+            return None;
+        }
+        for part in formatter.format_to_parts(&date).iter() {
+            let Ok(kind) = Reflect::get(&part, &JsValue::from_str("type")) else {
+                continue;
+            };
+            if kind.as_string().as_deref() == Some("timeZoneName") {
+                return Reflect::get(&part, &JsValue::from_str("value"))
+                    .ok()
+                    .and_then(|v| v.as_string());
+            }
+        }
+        None
+    }
+
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "JS Date milliseconds use f64; i64 timestamps within ECMA-262 Date bounds are exact"
+    )]
+    fn format_with(formatter: Option<&Intl::DateTimeFormat>, ts_ms: i64) -> String {
         if !(-Self::MAX_JS_DATE_MS..=Self::MAX_JS_DATE_MS).contains(&ts_ms)
             || ts_ms < Self::MIN_FOUR_DIGIT_YEAR_MS
         {
             return format_utc_timestamp(ts_ms);
         }
-        let Some(formatter) = &self.formatter else {
+        let Some(formatter) = formatter else {
             return format_utc_timestamp(ts_ms);
         };
         let date = Date::new(&JsValue::from_f64(ts_ms as f64));
@@ -130,7 +221,17 @@ impl LocalTimeFormatter {
         }
     }
 
-    pub fn format(&self, mode: TimezoneMode, ts_ms: i64) -> String {
-        mode.format(ts_ms, |ms| self.format_local(ms))
+    pub fn format_local(&self, ts_ms: i64) -> String {
+        Self::format_with(self.formatter.as_ref(), ts_ms)
+    }
+
+    pub fn format(&self, mode: &TimezoneMode, ts_ms: i64) -> String {
+        mode.format(ts_ms, |tz, ms| match tz {
+            None => self.format_local(ms),
+            Some(zone) => match self.cached_formatter(zone) {
+                Some(fmt) => Self::format_with(Some(&fmt), ms),
+                None => self.format_local(ms),
+            },
+        })
     }
 }

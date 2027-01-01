@@ -147,7 +147,7 @@ fn render_search_split(doc: &Document, state: &AppState, time_fmt: &LocalTimeFor
         &right,
         state.show.as_ref(),
         true,
-        state.prefs.timezone,
+        &state.prefs.timezone,
         time_fmt,
     );
     append(&split, &right);
@@ -387,7 +387,7 @@ pub fn render_hits_into(
                 doc,
                 ambiguous,
                 AmbiguousTarget::Search,
-                state.prefs.timezone,
+                &state.prefs.timezone,
                 time_fmt,
             ),
         );
@@ -421,7 +421,7 @@ pub fn render_hits_into(
         let selected = state.hits.selected_index == Some(idx);
         append(
             &list,
-            &build_hit_card(doc, idx, hit, selected, state.prefs.timezone, time_fmt),
+            &build_hit_card(doc, idx, hit, selected, &state.prefs.timezone, time_fmt),
         );
     }
     append(pane, &list);
@@ -444,7 +444,7 @@ pub fn append_hits_page(
             let selected = state.hits.selected_index == Some(idx);
             append(
                 &list,
-                &build_hit_card(doc, idx, hit, selected, state.prefs.timezone, time_fmt),
+                &build_hit_card(doc, idx, hit, selected, &state.prefs.timezone, time_fmt),
             );
         }
     }
@@ -493,7 +493,7 @@ fn build_hit_card(
     index: usize,
     hit: &Hit,
     selected: bool,
-    tz: TimezoneMode,
+    tz: &TimezoneMode,
     time_fmt: &LocalTimeFormatter,
 ) -> Element {
     let card = el_class(

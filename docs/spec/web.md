@@ -512,8 +512,9 @@ same-origin `/ws` (`wss://` on `https:`, `ws://` on `http:`).
     entries, and loading earlier/later context.
   - Clickable disambiguation for `REASON_AMBIGUOUS`, preserving the cursor
     when `Candidate.opens_cursor` is true.
-  - Local timezone display (using browser timezone rules for DST accuracy)
-    with a `UTC` toggle, and `System`/`Light`/`Dark` theme selection.
+  - Local, `UTC`, and IANA named timezone display (using browser
+    `Intl.DateTimeFormat` timezone rules for DST accuracy), and
+    `System`/`Light`/`Dark` theme selection.
 - Bidirectional `Copy CLI` and `Paste CLI` share the query CLI's grammar,
   time parser, token rules and POSIX shell quoting
   (`crates/taipe-query-cli`, [search.md](search.md#query-cli)), stripping

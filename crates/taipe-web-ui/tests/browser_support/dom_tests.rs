@@ -800,7 +800,8 @@ fn dom_search_show_surgical_updates_continuations_and_dst_timestamps() {
         "expected PDT UTC-7 summer time, got {summer_local}"
     );
 
-    click(&m.root, "[data-action=\"toggle-timezone\"]");
+    click(&m.root, "[data-action=\"toggle-tz-menu\"]");
+    click(&m.root, "[data-action=\"select-tz\"][data-tz=\"utc\"]");
     assert_eq!(
         winter_el.text_content().as_deref(),
         Some("2026-01-15 20:00:00Z")
@@ -809,6 +810,43 @@ fn dom_search_show_surgical_updates_continuations_and_dst_timestamps() {
         summer_el.text_content().as_deref(),
         Some("2026-07-15 20:00:00Z")
     );
+
+    click(&m.root, "[data-action=\"toggle-tz-menu\"]");
+    set_input(&m.root, "[data-role=\"tz-filter-input\"]", "tokyo");
+    submit_form(&m.root, "form[data-action=\"tz-filter-submit\"]");
+    assert!(
+        winter_el
+            .text_content()
+            .unwrap()
+            .starts_with("2026-01-16 05:00:00"),
+        "expected JST UTC+9 time, got {:?}",
+        winter_el.text_content()
+    );
+    assert_eq!(
+        m.root
+            .query_selector("[data-slot=\"tz-toggle\"]")
+            .unwrap()
+            .unwrap()
+            .get_attribute("title")
+            .as_deref(),
+        Some("Display timezone: Asia/Tokyo")
+    );
+
+    click(&m.root, "[data-action=\"toggle-tz-menu\"]");
+    set_input(&m.root, "[data-role=\"tz-filter-input\"]", "Mars/Olympus");
+    submit_form(&m.root, "form[data-action=\"tz-filter-submit\"]");
+    assert_eq!(
+        m.root
+            .query_selector("[data-slot=\"tz-error\"]")
+            .unwrap()
+            .unwrap()
+            .text_content()
+            .as_deref(),
+        Some("Unknown timezone")
+    );
+    let win = web_sys::window().unwrap();
+    press_key(&win, "Escape");
+    assert!(m.root.query_selector(".tz-menu").unwrap().is_none());
     assert!(named_card_0.class_list().contains("is-collapsed"));
     assert!(
         named_card_1

@@ -37,8 +37,10 @@ use crate::dom::views::show::{
     render_show_into,
 };
 use crate::dom::views::topbar::{
-    render_shortcuts_modal, render_top_bar, render_topic_selector_into, update_connection_status_in,
+    TzPickerView, render_shortcuts_modal, render_top_bar, render_topic_selector_into,
+    render_tz_options_into, render_tz_selector_into, update_connection_status_in,
 };
+use crate::format::TimezoneMode;
 use crate::queue::{
     ConnectionPhase, DeliverError, QueryAnswer, QueryPayload, RequestSlot, RetryStatus,
 };
@@ -145,6 +147,9 @@ pub(crate) struct UiRuntime {
     pub state: AppState,
     pub system_prefers_dark: bool,
     pub topic_menu_open: bool,
+    pub tz_menu_open: bool,
+    pub tz_filter: String,
+    pub tz_error: Option<String>,
     pub full_session_reader: bool,
     pub jump_input: String,
     pub jump_error: Option<String>,
@@ -165,6 +170,9 @@ impl UiRuntime {
         self.active_retry = None;
         self.aux_contexts.clear();
         self.topic_menu_open = false;
+        self.tz_menu_open = false;
+        self.tz_filter.clear();
+        self.tz_error = None;
         self.full_session_reader = false;
         self.jump_input.clear();
         self.jump_error = None;
@@ -183,6 +191,7 @@ pub(crate) struct AppInner {
     pub document: Document,
     pub root: HtmlElement,
     pub time_fmt: LocalTimeFormatter,
+    pub supported_time_zones: Vec<String>,
     pub now_fn: Box<dyn Fn() -> JiffTimestamp>,
     pub sync_location_hash: bool,
     pub apply_document_theme: bool,
@@ -230,7 +239,13 @@ impl WebUiApp {
             .document()
             .ok_or_else(|| JsValue::from_str("document is unavailable"))?;
 
-        let prefs = load_prefs_from_storage(&window);
+        let mut prefs = load_prefs_from_storage(&window);
+        if let TimezoneMode::Named(zone) = &prefs.timezone
+            && !options.time_formatter.is_valid_time_zone(zone)
+        {
+            prefs.timezone = TimezoneMode::Local;
+        }
+        let supported_time_zones = LocalTimeFormatter::supported_time_zones();
         let initial_hash = options.initial_hash.unwrap_or_else(|| {
             if options.sync_location_hash {
                 window.location().hash().unwrap_or_default()
@@ -256,6 +271,7 @@ impl WebUiApp {
             document,
             root: root.clone(),
             time_fmt: options.time_formatter,
+            supported_time_zones,
             now_fn: options.now_fn,
             sync_location_hash: options.sync_location_hash,
             apply_document_theme: options.apply_document_theme,
@@ -264,6 +280,9 @@ impl WebUiApp {
                 state,
                 system_prefers_dark,
                 topic_menu_open: false,
+                tz_menu_open: false,
+                tz_filter: String::new(),
+                tz_error: None,
                 full_session_reader: false,
                 jump_input: String::new(),
                 jump_error: None,
@@ -475,12 +494,16 @@ impl AppInner {
         let effects = {
             let mut rt = self.runtime.borrow_mut();
             rt.topic_menu_open = false;
+            rt.tz_menu_open = false;
+            rt.tz_filter.clear();
+            rt.tz_error = None;
             if !matches!(route, Route::Session(_)) {
                 rt.full_session_reader = false;
             }
             rt.state.navigate(route, now)
         };
         self.execute_effects(effects, write_hash);
+        self.refresh_tz_selector_only();
         self.render_authenticated_workspace();
     }
 
@@ -502,12 +525,22 @@ impl AppInner {
         set_attr(&top_host, "data-slot", "top-bar-host");
         {
             let rt = self.runtime.borrow();
+            let now_ms = self.now().as_millisecond();
+            let tz_picker = TzPickerView {
+                open: rt.tz_menu_open,
+                filter: &rt.tz_filter,
+                error: rt.tz_error.as_deref(),
+                supported_zones: &self.supported_time_zones,
+                time_fmt: &self.time_fmt,
+                now_ms,
+            };
             append(
                 &top_host,
                 &render_top_bar(
                     &self.document,
                     &rt.state,
                     rt.topic_menu_open,
+                    &tz_picker,
                     &rt.jump_input,
                     rt.jump_error.as_deref(),
                     rt.manual_topic_error.as_deref(),
@@ -596,7 +629,7 @@ impl AppInner {
                         &pane,
                         rt.state.show.as_ref(),
                         false,
-                        rt.state.prefs.timezone,
+                        &rt.state.prefs.timezone,
                         &self.time_fmt,
                     );
                     append(&workspace, &pane);
@@ -652,6 +685,40 @@ impl AppInner {
                 rt.topic_menu_open,
                 rt.manual_topic_error.as_deref(),
             );
+        }
+    }
+
+    pub(crate) fn refresh_tz_selector_only(&self) {
+        if let Ok(Some(tz_host)) = self.root.query_selector("[data-slot=\"tz-selector\"]") {
+            let rt = self.runtime.borrow();
+            let now_ms = self.now().as_millisecond();
+            let picker = TzPickerView {
+                open: rt.tz_menu_open,
+                filter: &rt.tz_filter,
+                error: rt.tz_error.as_deref(),
+                supported_zones: &self.supported_time_zones,
+                time_fmt: &self.time_fmt,
+                now_ms,
+            };
+            render_tz_selector_into(&self.document, &tz_host, &rt.state.prefs.timezone, &picker);
+        }
+    }
+
+    pub(crate) fn refresh_tz_options_only(&self) {
+        if let Ok(Some(opts_host)) = self.root.query_selector("[data-slot=\"tz-options\"]") {
+            let rt = self.runtime.borrow();
+            render_tz_options_into(
+                &self.document,
+                &opts_host,
+                &rt.state.prefs.timezone,
+                &rt.tz_filter,
+                &self.supported_time_zones,
+                &self.time_fmt,
+            );
+        }
+        if let Ok(Some(err_el)) = self.root.query_selector("[data-slot=\"tz-error\"]") {
+            let rt = self.runtime.borrow();
+            err_el.set_text_content(Some(rt.tz_error.as_deref().unwrap_or("")));
         }
     }
 
@@ -1003,7 +1070,7 @@ impl AppInner {
                 &show_pane,
                 rt.state.show.as_ref(),
                 true,
-                rt.state.prefs.timezone,
+                &rt.state.prefs.timezone,
                 &self.time_fmt,
             );
         }
@@ -1092,7 +1159,7 @@ impl AppInner {
                     &pane,
                     reader,
                     prev_len,
-                    rt.state.prefs.timezone,
+                    &rt.state.prefs.timezone,
                     &self.time_fmt,
                 );
             } else {
@@ -1125,7 +1192,7 @@ impl AppInner {
                 &pane,
                 rt.state.show.as_ref(),
                 in_split,
-                rt.state.prefs.timezone,
+                &rt.state.prefs.timezone,
                 &self.time_fmt,
             );
         }
@@ -1204,7 +1271,14 @@ impl AppInner {
         if let (Some(entry), tz) = updated_entry
             && let Ok(Some(pane)) = self.root.query_selector("[data-slot=\"show-pane\"]")
         {
-            patch_entry_continuation(&self.document, &pane, entry_ref, &entry, tz, &self.time_fmt);
+            patch_entry_continuation(
+                &self.document,
+                &pane,
+                entry_ref,
+                &entry,
+                &tz,
+                &self.time_fmt,
+            );
         }
     }
 
@@ -1250,7 +1324,7 @@ impl AppInner {
                         &pane,
                         show,
                         &existing_refs,
-                        rt.state.prefs.timezone,
+                        &rt.state.prefs.timezone,
                         &self.time_fmt,
                     );
                 } else {
@@ -1259,7 +1333,7 @@ impl AppInner {
                         &pane,
                         show,
                         &existing_refs,
-                        rt.state.prefs.timezone,
+                        &rt.state.prefs.timezone,
                         &self.time_fmt,
                     );
                 }
@@ -1271,7 +1345,7 @@ impl AppInner {
                         &pane,
                         Some(show),
                         in_split,
-                        rt.state.prefs.timezone,
+                        &rt.state.prefs.timezone,
                         &self.time_fmt,
                     );
                 } else {
@@ -1345,17 +1419,18 @@ impl AppInner {
         }
     }
 
-    pub(crate) fn toggle_timezone_surgically(&self) {
+    pub(crate) fn select_timezone_surgically(&self, mode: TimezoneMode) {
         let (effects, tz) = {
             let mut rt = self.runtime.borrow_mut();
-            let effects = rt.state.toggle_timezone();
-            (effects, rt.state.prefs.timezone)
+            rt.tz_menu_open = false;
+            rt.tz_filter.clear();
+            rt.tz_error = None;
+            let effects = rt.state.set_timezone(mode);
+            (effects, rt.state.prefs.timezone.clone())
         };
         self.execute_effects(effects, false);
-        if let Ok(Some(btn)) = self.root.query_selector("[data-slot=\"tz-toggle\"]") {
-            btn.set_text_content(Some(tz.label()));
-        }
-        update_all_timestamps(&self.root, tz, &self.time_fmt);
+        self.refresh_tz_selector_only();
+        update_all_timestamps(&self.root, &tz, &self.time_fmt);
     }
 
     pub(crate) fn cycle_theme_surgically(&self) {
