@@ -2967,3 +2967,186 @@ async fn dom_clipboard_drop_before_settlement_has_no_errors_or_toast() {
         assert_eq!(toast_text(&detached_root), None);
     }
 }
+
+#[wasm_bindgen_test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end header toggle test verifies Show and 3-state Session reader cycling"
+)]
+fn dom_doc_header_click_toggles_show_and_cycles_session_excerpt() {
+    clear_storage();
+    let full_text = "full-tool-output-body-past-snippet".to_owned();
+    let full_len = full_text.len() as u64;
+    let full_text_clone = full_text.clone();
+    let show_calls = Rc::new(RefCell::new(0usize));
+    let show_calls_resp = Rc::clone(&show_calls);
+
+    let server_priv = [0x71; KEY_LEN];
+    let network = MockNetwork::new(server_priv, Limits { max_in_flight: 2 }, 60_000_000_000);
+    network.set_responder(move |req| match req {
+        DecodedRequest::List => MockReply::Answer(Answer::List(TopicPage {
+            topics: vec![ListedTopic {
+                id: TopicId([0xaa; 16]),
+                name: "agents".to_owned(),
+                capabilities: Capabilities {
+                    read: true,
+                    search: true,
+                },
+            }],
+            more: false,
+        })),
+        DecodedRequest::Search { args, .. } => {
+            if args.query.collapse.is_some() {
+                MockReply::Answer(Answer::Search(Page {
+                    hits: vec![Hit {
+                        reference: Printed("zzzzzzzz".to_owned()),
+                        kind: Kind::Prompt,
+                        tool: None,
+                        session: Some(Printed("0d54d8fc".to_owned())),
+                        ts: Some(DocTimestamp(1_768_507_200_000)),
+                        snippet: Snippet {
+                            text: "session prompt".to_owned(),
+                            start: 0,
+                            matches: Vec::new(),
+                        },
+                        len: 14,
+                        truncated: false,
+                    }],
+                    next: None,
+                }))
+            } else {
+                MockReply::Answer(Answer::Search(Page {
+                    hits: vec![Hit {
+                        reference: Printed("mmmmmmmm".to_owned()),
+                        kind: Kind::ToolOutput,
+                        tool: Some("Bash".to_owned()),
+                        session: Some(Printed("0d54d8fc".to_owned())),
+                        ts: Some(DocTimestamp(1_768_507_200_000)),
+                        snippet: Snippet {
+                            text: "full-tool".to_owned(),
+                            start: 0,
+                            matches: Vec::new(),
+                        },
+                        len: full_len,
+                        truncated: false,
+                    }],
+                    next: None,
+                }))
+            }
+        }
+        DecodedRequest::Show { .. } => {
+            *show_calls_resp.borrow_mut() += 1;
+            MockReply::Answer(Answer::Show(Shown {
+                entries: vec![ShownEntry {
+                    reference: Printed("mmmmmmmm".to_owned()),
+                    named: true,
+                    redacted: false,
+                    docs: vec![ShownDoc {
+                        kind: Kind::ToolOutput,
+                        tool: Some("Bash".to_owned()),
+                        session: Some(Printed("0d54d8fc".to_owned())),
+                        ts: Some(DocTimestamp(1_768_507_200_000)),
+                        text: full_text_clone.clone(),
+                        start: 0,
+                        len: full_len,
+                        truncated: false,
+                    }],
+                    more: None,
+                }],
+                more_before: false,
+                more_after: false,
+            }))
+        }
+    });
+
+    let clock = ManualClock::new(1_000);
+    let m = mount_app(&network, &clock, LocalTimeFormatter::browser(), None);
+    let _ = sign_in_with_json(&m.root, server_priv);
+
+    set_input(&m.root, "[data-role=\"search-query-input\"]", "tool");
+    submit_form(&m.root, "form[data-action=\"search-submit\"]");
+    let show_card = m
+        .root
+        .query_selector(".doc-card[data-entry-ref=\"mmmmmmmm\"][data-doc-index=\"0\"]")
+        .unwrap()
+        .unwrap();
+    assert!(!show_card.class_list().contains("is-collapsed"));
+    assert!(
+        show_card
+            .query_selector(".doc-card-header > .card-meta > button.disclosure-btn")
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        show_card
+            .query_selector(".doc-controls [data-action=\"show-toggle-collapse\"]")
+            .unwrap()
+            .is_none()
+    );
+    click(
+        &m.root,
+        ".doc-card[data-entry-ref=\"mmmmmmmm\"][data-doc-index=\"0\"] .doc-card-header",
+    );
+    assert!(show_card.class_list().contains("is-collapsed"));
+    click(
+        &m.root,
+        ".doc-card[data-entry-ref=\"mmmmmmmm\"][data-doc-index=\"0\"] .doc-card-header",
+    );
+    assert!(!show_card.class_list().contains("is-collapsed"));
+
+    *show_calls.borrow_mut() = 0;
+    click(&m.root, "[data-action=\"tab-sessions\"]");
+    click(&m.root, ".session-item[data-session-handle=\"0d54d8fc\"]");
+    let sess_card = m
+        .root
+        .query_selector(".session-entry[data-session-entry-idx=\"0\"]")
+        .unwrap()
+        .unwrap();
+    assert!(sess_card.class_list().contains("is-collapsed"));
+
+    click(
+        &m.root,
+        ".session-entry[data-session-entry-idx=\"0\"] .session-entry-header",
+    );
+    assert!(!sess_card.class_list().contains("is-collapsed"));
+    assert_eq!(*show_calls.borrow(), 0);
+    assert_eq!(
+        sess_card
+            .query_selector(".doc-body")
+            .unwrap()
+            .unwrap()
+            .text_content()
+            .as_deref(),
+        Some("full-tool")
+    );
+
+    click(
+        &m.root,
+        ".session-entry[data-session-entry-idx=\"0\"] .session-entry-header",
+    );
+    assert!(!sess_card.class_list().contains("is-collapsed"));
+    assert_eq!(*show_calls.borrow(), 1);
+    assert_eq!(
+        sess_card
+            .query_selector(".doc-body")
+            .unwrap()
+            .unwrap()
+            .text_content()
+            .as_deref(),
+        Some(full_text.as_str())
+    );
+
+    click(
+        &m.root,
+        ".session-entry[data-session-entry-idx=\"0\"] .session-entry-header",
+    );
+    assert!(sess_card.class_list().contains("is-collapsed"));
+    assert_eq!(*show_calls.borrow(), 1);
+
+    click(
+        &m.root,
+        ".session-entry[data-session-entry-idx=\"0\"] .session-entry-header",
+    );
+    assert!(!sess_card.class_list().contains("is-collapsed"));
+    assert_eq!(*show_calls.borrow(), 1);
+}

@@ -430,10 +430,40 @@ fn build_session_entry_card(
             "session-entry"
         },
     );
-    set_attr(&card, "data-session-entry-idx", &index.to_string());
+    let idx_str = index.to_string();
+    set_attr(&card, "data-session-entry-idx", &idx_str);
 
     let header = el_class(doc, "div", "session-entry-header");
+    set_attr(&header, "data-action", "session-toggle-collapse");
+    set_attr(&header, "data-session-entry-idx", &idx_str);
+
     let meta = el_class(doc, "div", "card-meta");
+    let collapse_btn = button(
+        doc,
+        "btn-sm btn-ghost disclosure-btn",
+        if item.collapsed {
+            "\u{25b8}"
+        } else {
+            "\u{25be}"
+        },
+        "session-toggle-collapse",
+    );
+    set_attr(&collapse_btn, "data-session-entry-idx", &idx_str);
+    set_attr(
+        &collapse_btn,
+        "aria-expanded",
+        if item.collapsed { "false" } else { "true" },
+    );
+    set_attr(
+        &collapse_btn,
+        "aria-label",
+        if item.collapsed {
+            "Expand entry"
+        } else {
+            "Collapse entry"
+        },
+    );
+    append(&meta, &collapse_btn);
     append(&meta, &kind_badge(doc, item.hit.kind));
     if let Some(tool) = &item.hit.tool {
         append(
@@ -471,22 +501,6 @@ fn build_session_entry_card(
         &el_text(doc, "span", "mono muted", &format!("{} B", item.hit.len)),
     );
     append(&header, &meta);
-
-    let controls = el_class(doc, "div", "doc-controls");
-    let collapse_btn = button(
-        doc,
-        "btn-sm",
-        if item.collapsed { "Expand" } else { "Collapse" },
-        "session-toggle-collapse",
-    );
-    set_attr(&collapse_btn, "data-session-entry-idx", &index.to_string());
-    set_attr(
-        &collapse_btn,
-        "aria-expanded",
-        if item.collapsed { "false" } else { "true" },
-    );
-    append(&controls, &collapse_btn);
-    append(&header, &controls);
     append(&card, &header);
 
     let body = el_class(doc, "div", "session-entry-body");
@@ -615,12 +629,21 @@ pub fn patch_session_entry_collapse(pane: &Element, index: usize, collapsed: boo
         return;
     };
     toggle_class(&card, "is-collapsed", collapsed);
-    if let Ok(Some(btn)) = card.query_selector("[data-action=\"session-toggle-collapse\"]") {
-        btn.set_text_content(Some(if collapsed { "Expand" } else { "Collapse" }));
+    if let Ok(Some(btn)) = card.query_selector("button[data-action=\"session-toggle-collapse\"]") {
+        btn.set_text_content(Some(if collapsed { "\u{25b8}" } else { "\u{25be}" }));
         set_attr(
             &btn,
             "aria-expanded",
             if collapsed { "false" } else { "true" },
+        );
+        set_attr(
+            &btn,
+            "aria-label",
+            if collapsed {
+                "Expand entry"
+            } else {
+                "Collapse entry"
+            },
         );
     }
 }
@@ -635,12 +658,25 @@ pub fn patch_session_entry_inline(
         return;
     };
     toggle_class(&card, "is-collapsed", item.collapsed);
-    if let Ok(Some(btn)) = card.query_selector("[data-action=\"session-toggle-collapse\"]") {
-        btn.set_text_content(Some(if item.collapsed { "Expand" } else { "Collapse" }));
+    if let Ok(Some(btn)) = card.query_selector("button[data-action=\"session-toggle-collapse\"]") {
+        btn.set_text_content(Some(if item.collapsed {
+            "\u{25b8}"
+        } else {
+            "\u{25be}"
+        }));
         set_attr(
             &btn,
             "aria-expanded",
             if item.collapsed { "false" } else { "true" },
+        );
+        set_attr(
+            &btn,
+            "aria-label",
+            if item.collapsed {
+                "Expand entry"
+            } else {
+                "Collapse entry"
+            },
         );
     }
     if let Ok(Some(body)) = card.query_selector(".session-entry-body") {

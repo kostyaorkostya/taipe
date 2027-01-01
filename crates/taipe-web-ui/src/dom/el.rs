@@ -235,6 +235,18 @@ pub fn is_editable_target(target: Option<EventTarget>, doc: &Document) -> bool {
     doc.active_element().is_some_and(|active| check_el(&active))
 }
 
+pub fn has_selection_inside(window: &Window, container: &Element) -> bool {
+    let Ok(Some(selection)) = window.get_selection() else {
+        return false;
+    };
+    if selection.is_collapsed() {
+        return false;
+    }
+    selection
+        .anchor_node()
+        .is_some_and(|node| container.contains(Some(&node)))
+}
+
 pub fn load_prefs_from_storage(window: &Window) -> UiPrefs {
     let Ok(Some(storage)) = window.local_storage() else {
         return UiPrefs::default();

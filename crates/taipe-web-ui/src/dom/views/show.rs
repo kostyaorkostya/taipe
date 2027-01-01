@@ -223,8 +223,40 @@ pub fn build_doc_card(
     set_attr(&card, "data-entry-ref", entry_ref);
     set_attr(&card, "data-doc-index", &doc_state.doc_index.to_string());
 
+    let doc_idx = doc_state.doc_index.to_string();
     let header = el_class(doc, "div", "doc-card-header");
+    set_attr(&header, "data-action", "show-toggle-collapse");
+    set_attr(&header, "data-entry-ref", entry_ref);
+    set_attr(&header, "data-doc-index", &doc_idx);
+
     let meta = el_class(doc, "div", "card-meta");
+    let collapse_btn = button(
+        doc,
+        "btn-sm btn-ghost disclosure-btn",
+        if doc_state.collapsed {
+            "\u{25b8}"
+        } else {
+            "\u{25be}"
+        },
+        "show-toggle-collapse",
+    );
+    set_attr(&collapse_btn, "data-entry-ref", entry_ref);
+    set_attr(&collapse_btn, "data-doc-index", &doc_idx);
+    set_attr(
+        &collapse_btn,
+        "aria-expanded",
+        if doc_state.collapsed { "false" } else { "true" },
+    );
+    set_attr(
+        &collapse_btn,
+        "aria-label",
+        if doc_state.collapsed {
+            "Expand doc"
+        } else {
+            "Collapse doc"
+        },
+    );
+    append(&meta, &collapse_btn);
     append(&meta, &kind_badge(doc, doc_state.kind));
     if let Some(tool) = &doc_state.tool {
         append(
@@ -275,25 +307,6 @@ pub fn build_doc_card(
 fn build_doc_controls(doc: &Document, entry_ref: &str, doc_state: &ShowDocState) -> Element {
     let controls = el_class(doc, "div", "doc-controls");
     let doc_idx = doc_state.doc_index.to_string();
-
-    let collapse_btn = button(
-        doc,
-        "btn-sm",
-        if doc_state.collapsed {
-            "Expand"
-        } else {
-            "Collapse"
-        },
-        "show-toggle-collapse",
-    );
-    set_attr(&collapse_btn, "data-entry-ref", entry_ref);
-    set_attr(&collapse_btn, "data-doc-index", &doc_idx);
-    set_attr(
-        &collapse_btn,
-        "aria-expanded",
-        if doc_state.collapsed { "false" } else { "true" },
-    );
-    append(&controls, &collapse_btn);
 
     let pretty_btn = button(
         doc,
@@ -403,12 +416,21 @@ pub fn patch_doc_collapse(container: &Element, entry_ref: &str, doc_index: u32, 
         return;
     };
     toggle_class(&card, "is-collapsed", collapsed);
-    if let Ok(Some(btn)) = card.query_selector("[data-action=\"show-toggle-collapse\"]") {
-        btn.set_text_content(Some(if collapsed { "Expand" } else { "Collapse" }));
+    if let Ok(Some(btn)) = card.query_selector("button[data-action=\"show-toggle-collapse\"]") {
+        btn.set_text_content(Some(if collapsed { "\u{25b8}" } else { "\u{25be}" }));
         set_attr(
             &btn,
             "aria-expanded",
             if collapsed { "false" } else { "true" },
+        );
+        set_attr(
+            &btn,
+            "aria-label",
+            if collapsed {
+                "Expand doc"
+            } else {
+                "Collapse doc"
+            },
         );
     }
 }

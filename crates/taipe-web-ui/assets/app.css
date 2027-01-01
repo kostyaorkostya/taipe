@@ -1005,6 +1005,19 @@ button:focus-visible,
   padding: 5px 8px;
   border-bottom: 1px solid var(--border);
   background: var(--bg-subtle);
+  cursor: pointer;
+}
+
+.doc-card-header:hover,
+.session-entry-header:hover {
+  background: var(--bg-hover);
+}
+
+.disclosure-btn {
+  min-width: 20px;
+  padding: 1px 4px;
+  font-size: 12px;
+  line-height: 1;
 }
 
 .doc-card.is-collapsed .doc-card-header,

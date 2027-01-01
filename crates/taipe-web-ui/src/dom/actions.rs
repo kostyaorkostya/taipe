@@ -11,7 +11,7 @@ use web_sys::{
 use zeroize::Zeroizing;
 
 use crate::credential::WebCredential;
-use crate::dom::el::{closest_with_attr, is_editable_target, toggle_class};
+use crate::dom::el::{closest_with_attr, has_selection_inside, is_editable_target, toggle_class};
 use crate::dom::views::common::apply_split_width_cssom;
 use crate::dom::views::search::{patch_selected_hit, render_hits_footer_into};
 use crate::dom::views::sessions::{
@@ -25,7 +25,10 @@ use crate::dom::views::show::{
 use crate::dom::{AppInner, AuxContext};
 use crate::queue::{QueryPayload, RequestSlot};
 use crate::route::{Route, RouteTopic, SearchRoute, SessionRoute, SessionsRoute, ShowRoute};
-use crate::state::{AmbiguousTarget, AuthState, KeyInput, ShortcutAction, TermInputMode, UiPrefs};
+use crate::state::{
+    AmbiguousTarget, AuthState, KeyInput, SessionEntryToggle, ShortcutAction, TermInputMode,
+    UiPrefs,
+};
 
 impl AppInner {
     pub(crate) fn on_click(self: &Rc<Self>, ev: &Event) {
@@ -275,21 +278,13 @@ impl AppInner {
                 }
             }
             "session-toggle-collapse" => {
+                if !action_el.tag_name().eq_ignore_ascii_case("BUTTON")
+                    && has_selection_inside(&self.window, action_el)
+                {
+                    return true;
+                }
                 if let Some(idx) = parse_usize_attr(action_el, "data-session-entry-idx") {
-                    let collapsed = {
-                        let mut rt = self.runtime.borrow_mut();
-                        rt.state.sessions.reader.as_mut().and_then(|reader| {
-                            reader.toggle_collapse(idx);
-                            reader.entries.get(idx).map(|item| item.collapsed)
-                        })
-                    };
-                    if let Some(collapsed) = collapsed
-                        && let Ok(Some(pane)) = self
-                            .root
-                            .query_selector("[data-slot=\"session-reader-pane\"]")
-                    {
-                        patch_session_entry_collapse(&pane, idx, collapsed);
-                    }
+                    self.cycle_session_entry(idx);
                 }
             }
             "session-inline-expand" => {
@@ -375,7 +370,14 @@ impl AppInner {
                     self.copy_text(&reference, "Copied entry ref");
                 }
             }
-            "show-toggle-collapse" => self.toggle_show_doc(action_el, ShowDocToggle::Collapse),
+            "show-toggle-collapse" => {
+                if !action_el.tag_name().eq_ignore_ascii_case("BUTTON")
+                    && has_selection_inside(&self.window, action_el)
+                {
+                    return;
+                }
+                self.toggle_show_doc(action_el, ShowDocToggle::Collapse);
+            }
             "show-toggle-pretty" => self.toggle_show_doc(action_el, ShowDocToggle::Pretty),
             "show-toggle-wrap" => self.toggle_show_doc(action_el, ShowDocToggle::Wrap),
             "show-copy-text" => self.copy_show_doc_text(action_el),
@@ -1200,6 +1202,70 @@ impl AppInner {
         };
         if let Some(route) = route {
             self.navigate_to(route, true);
+        }
+    }
+
+    pub(crate) fn cycle_session_entry(&self, entry_index: usize) {
+        enum Outcome {
+            Collapsed(bool),
+            ExpandFull(
+                Box<(
+                    RequestSlot,
+                    Option<taipe_core::log::TopicId>,
+                    taipe_wire::query::ShowArgs,
+                    Option<crate::state::SessionEntryItem>,
+                )>,
+            ),
+            NoOp,
+        }
+        let outcome = {
+            let mut rt = self.runtime.borrow_mut();
+            let topic = rt.state.topics.selected;
+            let Some(reader) = &mut rt.state.sessions.reader else {
+                return;
+            };
+            let handle = reader.handle.clone();
+            match reader.cycle_entry(entry_index) {
+                SessionEntryToggle::Collapsed(collapsed) => Outcome::Collapsed(collapsed),
+                SessionEntryToggle::ExpandFull(args) => {
+                    let item = reader.entries.get(entry_index).cloned();
+                    let slot = rt.state.alloc_auxiliary_slot();
+                    rt.aux_contexts.insert(
+                        slot,
+                        AuxContext::SessionInlineExpand {
+                            topic,
+                            session_handle: handle,
+                            entry_index,
+                        },
+                    );
+                    Outcome::ExpandFull(Box::new((slot, topic.topic_id(), args, item)))
+                }
+                SessionEntryToggle::NoOp => Outcome::NoOp,
+            }
+        };
+        match outcome {
+            Outcome::Collapsed(collapsed) => {
+                if let Ok(Some(pane)) = self
+                    .root
+                    .query_selector("[data-slot=\"session-reader-pane\"]")
+                {
+                    patch_session_entry_collapse(&pane, entry_index, collapsed);
+                }
+            }
+            Outcome::ExpandFull(boxed) => {
+                let (slot, topic, args, item) = *boxed;
+                if let Some(item) = item
+                    && let Ok(Some(pane)) = self
+                        .root
+                        .query_selector("[data-slot=\"session-reader-pane\"]")
+                {
+                    patch_session_entry_inline(&self.document, &pane, entry_index, &item);
+                }
+                if let Some(transport) = self.transport.borrow().as_ref() {
+                    let _ = transport.enqueue(slot, QueryPayload::Show { topic, args });
+                }
+            }
+            Outcome::NoOp => {}
         }
     }
 

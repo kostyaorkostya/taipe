@@ -23,7 +23,9 @@ pub use search::{
     AmbiguousState, HitsState, SearchForm, SearchValidationError, TermInputMode, TermParseError,
     ViewError, ViewErrorKind, format_search_terms, parse_search_terms,
 };
-pub use sessions::{InlineExpansion, SessionEntryItem, SessionReaderState, SessionsState};
+pub use sessions::{
+    InlineExpansion, SessionEntryItem, SessionEntryToggle, SessionReaderState, SessionsState,
+};
 pub use shortcuts::{KeyInput, ShortcutAction};
 pub use show::{ShowDocState, ShowEntryState, ShowState};
 

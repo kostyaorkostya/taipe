@@ -38,6 +38,13 @@ pub struct InlineExpansion {
 }
 
 #[derive(Clone, PartialEq, Debug)]
+pub enum SessionEntryToggle {
+    Collapsed(bool),
+    ExpandFull(ShowArgs),
+    NoOp,
+}
+
+#[derive(Clone, PartialEq, Debug)]
 pub struct SessionEntryItem {
     pub hit: Hit,
     pub collapsed: bool,
@@ -186,10 +193,21 @@ impl SessionReaderState {
         self.next_cursor = page.next;
     }
 
-    pub fn toggle_collapse(&mut self, index: usize) {
-        if let Some(item) = self.entries.get_mut(index) {
-            item.collapsed = !item.collapsed;
+    pub fn cycle_entry(&mut self, index: usize) -> SessionEntryToggle {
+        let Some(item) = self.entries.get_mut(index) else {
+            return SessionEntryToggle::NoOp;
+        };
+        if item.collapsed {
+            item.collapsed = false;
+            return SessionEntryToggle::Collapsed(false);
         }
+        if item.is_excerpt() && item.inline_expansion.is_none() {
+            return self
+                .begin_inline_expand(index)
+                .map_or(SessionEntryToggle::NoOp, SessionEntryToggle::ExpandFull);
+        }
+        item.collapsed = true;
+        SessionEntryToggle::Collapsed(true)
     }
 
     pub fn toggle_kind(&mut self, kind: Kind) {
@@ -900,5 +918,77 @@ mod tests {
         let stagnant_exp = reader2.entries[0].inline_expansion.as_ref().unwrap();
         assert!(!stagnant_exp.loading);
         assert!(stagnant_exp.error.is_some());
+    }
+
+    #[test]
+    fn cycle_entry_steps_through_collapsed_snippet_full_and_collapsed() {
+        let prefs = UiPrefs::default();
+        let mut reader =
+            SessionReaderState::from_route(&SessionRoute::new(RouteTopic::Default, "0d54d8fc"));
+        reader.apply_first_page(
+            Page {
+                hits: vec![
+                    hit("zzzzzzzz", Kind::Prompt, "0d54d8fc", "short", 5),
+                    hit("yyyyyyyy", Kind::ToolOutput, "0d54d8fc", "part1", 10),
+                    hit("xxxxxxxx", Kind::Prompt, "0d54d8fc", "head", 12),
+                ],
+                next: None,
+            },
+            &prefs,
+        );
+
+        assert_eq!(reader.cycle_entry(99), SessionEntryToggle::NoOp);
+
+        assert_eq!(reader.cycle_entry(0), SessionEntryToggle::Collapsed(true));
+        assert!(reader.entries[0].collapsed);
+        assert_eq!(reader.cycle_entry(0), SessionEntryToggle::Collapsed(false));
+        assert!(!reader.entries[0].collapsed);
+
+        assert!(reader.entries[1].collapsed);
+        assert_eq!(reader.cycle_entry(1), SessionEntryToggle::Collapsed(false));
+        assert!(!reader.entries[1].collapsed);
+        assert!(reader.entries[1].inline_expansion.is_none());
+
+        let SessionEntryToggle::ExpandFull(args) = reader.cycle_entry(1) else {
+            panic!("expected ExpandFull on second cycle of excerpt");
+        };
+        assert_eq!(args.entry, "yyyyyyyy");
+        assert_eq!(args.before, 0);
+        assert_eq!(args.after, 0);
+        assert_eq!(args.from, None);
+
+        reader.apply_inline_expand(
+            1,
+            Shown {
+                entries: vec![ShownEntry {
+                    reference: Printed("yyyyyyyy".to_owned()),
+                    named: true,
+                    redacted: false,
+                    docs: vec![ShownDoc {
+                        kind: Kind::ToolOutput,
+                        ts: None,
+                        session: Some(Printed("0d54d8fc".to_owned())),
+                        tool: Some("Bash".to_owned()),
+                        text: "part1part2".to_owned(),
+                        start: 0,
+                        len: 10,
+                        truncated: false,
+                    }],
+                    more: None,
+                }],
+                more_before: false,
+                more_after: false,
+            },
+        );
+
+        assert_eq!(reader.cycle_entry(1), SessionEntryToggle::Collapsed(true));
+        assert!(reader.entries[1].collapsed);
+        assert_eq!(reader.cycle_entry(1), SessionEntryToggle::Collapsed(false));
+        assert!(!reader.entries[1].collapsed);
+
+        let SessionEntryToggle::ExpandFull(prompt_args) = reader.cycle_entry(2) else {
+            panic!("expected ExpandFull on first cycle of expanded prompt excerpt");
+        };
+        assert_eq!(prompt_args.entry, "xxxxxxxx");
     }
 }
