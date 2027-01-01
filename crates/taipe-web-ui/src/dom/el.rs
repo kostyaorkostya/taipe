@@ -5,8 +5,8 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
 use wasm_bindgen::closure::Closure;
 use web_sys::{
-    Clipboard, Document, Element, Event, EventTarget, HtmlButtonElement, HtmlElement,
-    HtmlInputElement, MediaQueryList, MediaQueryListEvent, Node, Window,
+    AddEventListenerOptions, Clipboard, Document, Element, Event, EventTarget, HtmlButtonElement,
+    HtmlElement, HtmlInputElement, MediaQueryList, MediaQueryListEvent, Node, Window,
 };
 
 use crate::state::UiPrefs;
@@ -14,6 +14,7 @@ use crate::state::UiPrefs;
 pub struct ListenerGuard {
     target: EventTarget,
     event_type: &'static str,
+    capture: bool,
     closure: Option<Closure<dyn FnMut(Event)>>,
 }
 
@@ -31,6 +32,33 @@ impl ListenerGuard {
         Ok(Self {
             target: target.clone(),
             event_type,
+            capture: false,
+            closure: Some(closure),
+        })
+    }
+
+    pub fn attach_passive<F>(
+        target: &EventTarget,
+        event_type: &'static str,
+        capture: bool,
+        mut handler: F,
+    ) -> Result<Self, JsValue>
+    where
+        F: FnMut(Event) + 'static,
+    {
+        let closure = Closure::<dyn FnMut(Event)>::new(move |ev: Event| handler(ev));
+        let opts = AddEventListenerOptions::new();
+        opts.set_capture(capture);
+        opts.set_passive(true);
+        target.add_event_listener_with_callback_and_add_event_listener_options(
+            event_type,
+            closure.as_ref().unchecked_ref(),
+            &opts,
+        )?;
+        Ok(Self {
+            target: target.clone(),
+            event_type,
+            capture,
             closure: Some(closure),
         })
     }
@@ -39,10 +67,18 @@ impl ListenerGuard {
 impl Drop for ListenerGuard {
     fn drop(&mut self) {
         if let Some(closure) = self.closure.take() {
-            let _ = self.target.remove_event_listener_with_callback(
-                self.event_type,
-                closure.as_ref().unchecked_ref(),
-            );
+            if self.capture {
+                let _ = self.target.remove_event_listener_with_callback_and_bool(
+                    self.event_type,
+                    closure.as_ref().unchecked_ref(),
+                    true,
+                );
+            } else {
+                let _ = self.target.remove_event_listener_with_callback(
+                    self.event_type,
+                    closure.as_ref().unchecked_ref(),
+                );
+            }
         }
     }
 }
@@ -76,6 +112,52 @@ impl Drop for MediaQueryGuard {
                 .query
                 .remove_event_listener_with_callback("change", closure.as_ref().unchecked_ref());
         }
+    }
+}
+
+pub struct CallbackTimerGuard {
+    window: Window,
+    id: Option<i32>,
+    cancelled: Rc<Cell<bool>>,
+    closure: Option<Closure<dyn FnMut()>>,
+}
+
+impl CallbackTimerGuard {
+    pub fn schedule<F>(window: &Window, delay_ms: i32, cb: F) -> Self
+    where
+        F: FnOnce() + 'static,
+    {
+        let cancelled = Rc::new(Cell::new(false));
+        let closure = {
+            let cancelled = Rc::clone(&cancelled);
+            Closure::once(move || {
+                if !cancelled.get() {
+                    cb();
+                }
+            })
+        };
+        let id = window
+            .set_timeout_with_callback_and_timeout_and_arguments_0(
+                closure.as_ref().unchecked_ref(),
+                delay_ms,
+            )
+            .ok();
+        Self {
+            window: window.clone(),
+            id,
+            cancelled,
+            closure: Some(closure),
+        }
+    }
+}
+
+impl Drop for CallbackTimerGuard {
+    fn drop(&mut self) {
+        self.cancelled.set(true);
+        if let Some(id) = self.id.take() {
+            self.window.clear_timeout_with_handle(id);
+        }
+        self.closure = None;
     }
 }
 

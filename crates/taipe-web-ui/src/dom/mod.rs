@@ -18,8 +18,9 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{Document, EventTarget, HtmlElement, HtmlInputElement, Window};
 
 use crate::dom::el::{
-    ListenerGuard, MediaQueryGuard, ToastTimerGuard, append, clear_children, el_class, el_text,
-    load_prefs_from_storage, save_prefs_to_storage, set_attr, write_to_clipboard,
+    CallbackTimerGuard, ListenerGuard, MediaQueryGuard, ToastTimerGuard, append, clear_children,
+    el_class, el_text, load_prefs_from_storage, save_prefs_to_storage, set_attr,
+    write_to_clipboard,
 };
 use crate::dom::time::LocalTimeFormatter;
 use crate::dom::views::common::{render_retry_banner, update_all_timestamps};
@@ -45,7 +46,7 @@ use crate::queue::{
     ConnectionPhase, DeliverError, QueryAnswer, QueryPayload, RequestSlot, RetryStatus,
 };
 use crate::route::{Route, RouteTopic};
-use crate::state::{AppEffect, AppState, AuthState};
+use crate::state::{AppEffect, AppState, AuthState, OverscrollTracker};
 use crate::transport::{QueryTransport, TransportError, TransportEvent};
 
 thread_local! {
@@ -161,6 +162,8 @@ pub(crate) struct UiRuntime {
     pub topics_loading_more: bool,
     pub aux_contexts: BTreeMap<RequestSlot, AuxContext>,
     pub dragging_split: bool,
+    pub overscroll: OverscrollTracker,
+    pub overscroll_timer: Option<CallbackTimerGuard>,
     pub toast_timer: Option<ToastTimerGuard>,
     pub toast_seq: u64,
 }
@@ -180,6 +183,8 @@ impl UiRuntime {
         self.last_copied = None;
         self.topics_loading_more = false;
         self.dragging_split = false;
+        self.overscroll = OverscrollTracker::default();
+        self.overscroll_timer = None;
         self.toast_timer = None;
         self.toast_seq = self.toast_seq.wrapping_add(1);
     }
@@ -294,6 +299,8 @@ impl WebUiApp {
                 topics_loading_more: false,
                 aux_contexts: BTreeMap::new(),
                 dragging_split: false,
+                overscroll: OverscrollTracker::default(),
+                overscroll_timer: None,
                 toast_timer: None,
                 toast_seq: 0,
             }),
@@ -389,6 +396,24 @@ impl WebUiApp {
                 app.on_pointer_up(&ev);
             },
         )?);
+        guards.push(Self::bind_passive(
+            inner,
+            root_target,
+            "wheel",
+            false,
+            |app, ev| {
+                app.on_wheel(&ev);
+            },
+        )?);
+        guards.push(Self::bind_passive(
+            inner,
+            root_target,
+            "scroll",
+            true,
+            |app, ev| {
+                app.on_scroll(&ev);
+            },
+        )?);
 
         guards.push(Self::bind_root(inner, win_target, "keydown", |app, ev| {
             app.on_keydown(&ev);
@@ -427,6 +452,26 @@ impl WebUiApp {
         })
     }
 
+    fn bind_passive<F>(
+        inner: &Rc<AppInner>,
+        target: &EventTarget,
+        event_type: &'static str,
+        capture: bool,
+        mut cb: F,
+    ) -> Result<ListenerGuard, JsValue>
+    where
+        F: FnMut(&Rc<AppInner>, web_sys::Event) + 'static,
+    {
+        let weak: Weak<AppInner> = Rc::downgrade(inner);
+        ListenerGuard::attach_passive(target, event_type, capture, move |ev| {
+            if let Some(app) = weak.upgrade()
+                && !app.unmounted.get()
+            {
+                cb(&app, ev);
+            }
+        })
+    }
+
     pub fn last_copied_text(&self) -> Option<String> {
         self.inner.runtime.borrow().last_copied.clone()
     }
@@ -443,7 +488,10 @@ impl WebUiApp {
 impl Drop for WebUiApp {
     fn drop(&mut self) {
         self.inner.unmounted.set(true);
-        self.inner.runtime.borrow_mut().toast_timer = None;
+        let mut rt = self.inner.runtime.borrow_mut();
+        rt.toast_timer = None;
+        rt.overscroll_timer = None;
+        drop(rt);
         let _ = self.inner.transport.borrow_mut().take();
     }
 }
@@ -497,6 +545,8 @@ impl AppInner {
             rt.tz_menu_open = false;
             rt.tz_filter.clear();
             rt.tz_error = None;
+            rt.overscroll = OverscrollTracker::default();
+            rt.overscroll_timer = None;
             if !matches!(route, Route::Session(_)) {
                 rt.full_session_reader = false;
             }

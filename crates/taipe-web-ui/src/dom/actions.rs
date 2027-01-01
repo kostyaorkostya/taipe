@@ -6,12 +6,15 @@ use taipe_query_cli::HexTopicId;
 use wasm_bindgen::JsCast;
 use web_sys::{
     Element, Event, HtmlElement, HtmlFormElement, HtmlInputElement, HtmlSelectElement,
-    KeyboardEvent, PointerEvent,
+    KeyboardEvent, PointerEvent, WheelEvent,
 };
 use zeroize::Zeroizing;
 
 use crate::credential::WebCredential;
-use crate::dom::el::{closest_with_attr, has_selection_inside, is_editable_target, toggle_class};
+use crate::dom::el::{
+    CallbackTimerGuard, append, closest_with_attr, el_text, has_selection_inside,
+    is_editable_target, set_attr, toggle_class,
+};
 use crate::dom::views::common::apply_split_width_cssom;
 use crate::dom::views::search::{patch_selected_hit, render_hits_footer_into};
 use crate::dom::views::sessions::{
@@ -27,8 +30,8 @@ use crate::format::{TimezoneMode, matches_timezone_filter};
 use crate::queue::{QueryPayload, RequestSlot};
 use crate::route::{Route, RouteTopic, SearchRoute, SessionRoute, SessionsRoute, ShowRoute};
 use crate::state::{
-    AmbiguousTarget, AuthState, KeyInput, SessionEntryToggle, ShortcutAction, TermInputMode,
-    UiPrefs,
+    AmbiguousTarget, AuthState, KeyInput, OverscrollTarget, OverscrollTracker, OverscrollUpdate,
+    SessionEntryToggle, ShortcutAction, TermInputMode, UiPrefs,
 };
 
 impl AppInner {
@@ -813,6 +816,224 @@ impl AppInner {
         let ratio = self.runtime.borrow().state.prefs.split_ratio;
         let effects = self.runtime.borrow_mut().state.set_split_ratio(ratio);
         self.execute_effects(effects, false);
+    }
+
+    pub(crate) fn on_scroll(self: &Rc<Self>, ev: &Event) {
+        let Some(target) = ev.target() else {
+            return;
+        };
+        let Ok(el) = target.dyn_into::<Element>() else {
+            return;
+        };
+        if !matches!(
+            el.get_attribute("data-slot").as_deref(),
+            Some("show-pane" | "hits-pane" | "sessions-list-pane" | "session-reader-pane")
+        ) {
+            return;
+        }
+        let now_ms = self.now_ms_u64();
+        let update = self.runtime.borrow_mut().overscroll.on_scroll_move(now_ms);
+        if let OverscrollUpdate::Cleared(prev) = update {
+            self.runtime.borrow_mut().overscroll_timer = None;
+            self.clear_overscroll_visual(prev);
+        }
+    }
+
+    pub(crate) fn on_wheel(self: &Rc<Self>, ev: &Event) {
+        let Ok(wev) = ev.clone().dyn_into::<WheelEvent>() else {
+            return;
+        };
+        if wev.ctrl_key() {
+            return;
+        }
+        let raw_dy = wev.delta_y();
+        if !raw_dy.is_finite() || raw_dy == 0.0 || wev.delta_x().abs() > raw_dy.abs() {
+            return;
+        }
+        let delta_y = match wev.delta_mode() {
+            WheelEvent::DOM_DELTA_LINE => raw_dy * 24.0,
+            WheelEvent::DOM_DELTA_PAGE => raw_dy * 200.0,
+            _ => raw_dy,
+        };
+        let Some((pane, slot)) = closest_scroll_pane(ev.target()) else {
+            return;
+        };
+
+        let at_top = pane.scroll_top() <= 0;
+        let at_bottom = pane.scroll_top() + pane.client_height() >= pane.scroll_height() - 1;
+        let now_ms = self.now_ms_u64();
+
+        let Some(target) = self.resolve_overscroll_target(slot, delta_y, at_top, at_bottom) else {
+            let moving_inside = (delta_y < 0.0 && !at_top) || (delta_y > 0.0 && !at_bottom);
+            let cleared = {
+                let mut rt = self.runtime.borrow_mut();
+                if moving_inside {
+                    match rt.overscroll.on_scroll_move(now_ms) {
+                        OverscrollUpdate::Cleared(prev) => Some(prev),
+                        _ => None,
+                    }
+                } else {
+                    rt.overscroll.reset()
+                }
+            };
+            if let Some(prev) = cleared {
+                self.runtime.borrow_mut().overscroll_timer = None;
+                self.clear_overscroll_visual(prev);
+            }
+            return;
+        };
+
+        let (prev_target, update) = {
+            let mut rt = self.runtime.borrow_mut();
+            let prev = rt.overscroll.active_target();
+            let update = rt.overscroll.on_edge_wheel(target, delta_y.abs(), now_ms);
+            (prev, update)
+        };
+        if let Some(prev) = prev_target
+            && prev != target
+        {
+            self.clear_overscroll_visual(prev);
+        }
+
+        match update {
+            OverscrollUpdate::None => {}
+            OverscrollUpdate::Progress { target, ratio } => {
+                self.apply_overscroll_visual(target, ratio);
+                self.schedule_overscroll_idle_reset();
+            }
+            OverscrollUpdate::Cleared(target) => {
+                self.runtime.borrow_mut().overscroll_timer = None;
+                self.clear_overscroll_visual(target);
+            }
+            OverscrollUpdate::Trigger(target) => {
+                self.runtime.borrow_mut().overscroll_timer = None;
+                self.clear_overscroll_visual(target);
+                match target {
+                    OverscrollTarget::ShowEarlier => self.trigger_show_context(true),
+                    OverscrollTarget::ShowLater => self.trigger_show_context(false),
+                    OverscrollTarget::SearchMore => self.search_load_more(),
+                    OverscrollTarget::SessionsMore => self.sessions_load_more(),
+                    OverscrollTarget::SessionMore => self.session_load_more(),
+                }
+            }
+        }
+    }
+
+    fn resolve_overscroll_target(
+        &self,
+        slot: &str,
+        delta_y: f64,
+        at_top: bool,
+        at_bottom: bool,
+    ) -> Option<OverscrollTarget> {
+        let rt = self.runtime.borrow();
+        if !rt.state.auth.is_authenticated() {
+            return None;
+        }
+        match slot {
+            "show-pane" => rt.state.show.as_ref().and_then(|show| {
+                if delta_y < 0.0
+                    && at_top
+                    && show.more_before
+                    && !show.loading_earlier
+                    && !show.loading
+                {
+                    Some(OverscrollTarget::ShowEarlier)
+                } else if delta_y > 0.0
+                    && at_bottom
+                    && show.more_after
+                    && !show.loading_later
+                    && !show.loading
+                {
+                    Some(OverscrollTarget::ShowLater)
+                } else {
+                    None
+                }
+            }),
+            "hits-pane" => (delta_y > 0.0
+                && at_bottom
+                && rt.state.hits.next_cursor.is_some()
+                && !rt.state.hits.loading_more
+                && !rt.state.hits.loading)
+                .then_some(OverscrollTarget::SearchMore),
+            "sessions-list-pane" => (delta_y > 0.0
+                && at_bottom
+                && rt.state.sessions.next_cursor.is_some()
+                && !rt.state.sessions.loading_more
+                && !rt.state.sessions.loading)
+                .then_some(OverscrollTarget::SessionsMore),
+            "session-reader-pane" => rt.state.sessions.reader.as_ref().and_then(|reader| {
+                (delta_y > 0.0
+                    && at_bottom
+                    && reader.next_cursor.is_some()
+                    && !reader.loading_more
+                    && !reader.loading)
+                    .then_some(OverscrollTarget::SessionMore)
+            }),
+            _ => None,
+        }
+    }
+
+    fn now_ms_u64(&self) -> u64 {
+        u64::try_from(self.now().as_millisecond()).unwrap_or(0)
+    }
+
+    fn apply_overscroll_visual(&self, target: OverscrollTarget, ratio: f64) {
+        let selector = format!("[data-slot=\"{}\"]", target.footer_slot());
+        let Ok(Some(footer)) = self.root.query_selector(&selector) else {
+            return;
+        };
+        toggle_class(&footer, "is-overscrolling", true);
+        if let Ok(html) = footer.clone().dyn_into::<HtmlElement>() {
+            let pct = format!("{:.1}%", ratio.clamp(0.0, 1.0) * 100.0);
+            let _ = html.style().set_property("--overscroll-progress", &pct);
+        }
+        if let Ok(Some(hint)) = footer.query_selector("[data-slot=\"overscroll-hint\"]") {
+            hint.set_text_content(Some(target.prompt_label()));
+        } else {
+            let hint = el_text(
+                &self.document,
+                "span",
+                "overscroll-hint",
+                target.prompt_label(),
+            );
+            set_attr(&hint, "data-slot", "overscroll-hint");
+            append(&footer, &hint);
+        }
+    }
+
+    fn clear_overscroll_visual(&self, target: OverscrollTarget) {
+        let selector = format!("[data-slot=\"{}\"]", target.footer_slot());
+        let Ok(Some(footer)) = self.root.query_selector(&selector) else {
+            return;
+        };
+        toggle_class(&footer, "is-overscrolling", false);
+        if let Ok(html) = footer.clone().dyn_into::<HtmlElement>() {
+            let _ = html.style().remove_property("--overscroll-progress");
+        }
+        if let Ok(Some(hint)) = footer.query_selector("[data-slot=\"overscroll-hint\"]") {
+            hint.remove();
+        }
+    }
+
+    fn schedule_overscroll_idle_reset(&self) {
+        let weak = std::rc::Weak::clone(&self.self_weak);
+        let delay =
+            i32::try_from(OverscrollTracker::IDLE_RESET_MS.saturating_add(20)).unwrap_or(370);
+        let guard = CallbackTimerGuard::schedule(&self.window, delay, move || {
+            let Some(app) = weak.upgrade() else {
+                return;
+            };
+            if app.unmounted.get() {
+                return;
+            }
+            let now_ms = app.now_ms_u64();
+            let update = app.runtime.borrow_mut().overscroll.on_idle_check(now_ms);
+            if let OverscrollUpdate::Cleared(target) = update {
+                app.clear_overscroll_visual(target);
+            }
+        });
+        self.runtime.borrow_mut().overscroll_timer = Some(guard);
     }
 
     fn apply_split_ratio(&self, raw_ratio: f64, persist: bool) {
@@ -1659,6 +1880,29 @@ enum ShowDocToggle {
     Collapse,
     Pretty,
     Wrap,
+}
+
+fn closest_scroll_pane(target: Option<web_sys::EventTarget>) -> Option<(Element, &'static str)> {
+    let el = closest_with_attr(target, "data-slot")?;
+    let mut cur = Some(el);
+    while let Some(node) = cur {
+        if let Some(slot) = node.get_attribute("data-slot") {
+            let matched = match slot.as_str() {
+                "show-pane" => Some("show-pane"),
+                "hits-pane" => Some("hits-pane"),
+                "sessions-list-pane" => Some("sessions-list-pane"),
+                "session-reader-pane" => Some("session-reader-pane"),
+                _ => None,
+            };
+            if let Some(found) = matched {
+                return Some((node, found));
+            }
+        }
+        cur = node
+            .parent_element()
+            .and_then(|p| p.closest("[data-slot]").ok().flatten());
+    }
+    None
 }
 
 fn parse_usize_attr(el: &Element, name: &str) -> Option<usize> {

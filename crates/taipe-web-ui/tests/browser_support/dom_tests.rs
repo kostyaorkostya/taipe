@@ -3188,3 +3188,349 @@ fn dom_doc_header_click_toggles_show_and_cycles_session_excerpt() {
     assert!(!sess_card.class_list().contains("is-collapsed"));
     assert_eq!(*show_calls.borrow(), 1);
 }
+
+fn dispatch_wheel(target: &Element, delta_y: f64) {
+    let ctor: js_sys::Function =
+        js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("WheelEvent"))
+            .unwrap()
+            .unchecked_into();
+    let opts = js_sys::Object::new();
+    js_sys::Reflect::set(
+        &opts,
+        &JsValue::from_str("deltaY"),
+        &JsValue::from_f64(delta_y),
+    )
+    .unwrap();
+    js_sys::Reflect::set(&opts, &JsValue::from_str("bubbles"), &JsValue::TRUE).unwrap();
+    js_sys::Reflect::set(&opts, &JsValue::from_str("cancelable"), &JsValue::TRUE).unwrap();
+    let args = js_sys::Array::of2(&JsValue::from_str("wheel"), &opts);
+    let ev: Event = js_sys::Reflect::construct(&ctor, &args)
+        .unwrap()
+        .unchecked_into();
+    target.dispatch_event(&ev).unwrap();
+}
+
+#[wasm_bindgen_test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies sticky overscroll across Show earlier/later and Search/Sessions/Session load-more panes"
+)]
+fn dom_sticky_overscroll_triggers_earlier_later_and_load_more() {
+    clear_storage();
+    let c_hits = SealedCursor::new(b"hits-p2".to_vec().into()).unwrap();
+    let c_sessions = SealedCursor::new(b"sessions-p2".to_vec().into()).unwrap();
+    let c_session = SealedCursor::new(b"session-p2".to_vec().into()).unwrap();
+
+    let server_priv = [0x72; KEY_LEN];
+    let network = MockNetwork::new(server_priv, Limits { max_in_flight: 2 }, 60_000_000_000);
+    network.set_responder(move |req| match req {
+        DecodedRequest::List => MockReply::Answer(Answer::List(TopicPage {
+            topics: vec![ListedTopic {
+                id: TopicId([0xaa; 16]),
+                name: "agents".to_owned(),
+                capabilities: Capabilities {
+                    read: true,
+                    search: true,
+                },
+            }],
+            more: false,
+        })),
+        DecodedRequest::Search { args, .. } => {
+            if args.query.collapse.is_some() {
+                if args.query.after.is_some() {
+                    MockReply::Answer(Answer::Search(Page {
+                        hits: vec![Hit {
+                            reference: Printed("ssssssss".to_owned()),
+                            kind: Kind::Prompt,
+                            tool: None,
+                            session: Some(Printed("11223344".to_owned())),
+                            ts: Some(DocTimestamp(1_768_507_200_000)),
+                            snippet: Snippet {
+                                text: "second session".to_owned(),
+                                start: 0,
+                                matches: Vec::new(),
+                            },
+                            len: 14,
+                            truncated: false,
+                        }],
+                        next: None,
+                    }))
+                } else {
+                    MockReply::Answer(Answer::Search(Page {
+                        hits: vec![Hit {
+                            reference: Printed("rrrrrrrr".to_owned()),
+                            kind: Kind::Prompt,
+                            tool: None,
+                            session: Some(Printed("0d54d8fc".to_owned())),
+                            ts: Some(DocTimestamp(1_768_507_200_000)),
+                            snippet: Snippet {
+                                text: "first session".to_owned(),
+                                start: 0,
+                                matches: Vec::new(),
+                            },
+                            len: 13,
+                            truncated: false,
+                        }],
+                        next: Some(c_sessions.clone()),
+                    }))
+                }
+            } else if !args.query.filter.sessions.is_empty() {
+                if args.query.after.is_some() {
+                    MockReply::Answer(Answer::Search(Page {
+                        hits: vec![Hit {
+                            reference: Printed("qqqqqqqq".to_owned()),
+                            kind: Kind::Response,
+                            tool: None,
+                            session: Some(Printed("0d54d8fc".to_owned())),
+                            ts: Some(DocTimestamp(1_768_507_200_000)),
+                            snippet: Snippet {
+                                text: "session-page-2".to_owned(),
+                                start: 0,
+                                matches: Vec::new(),
+                            },
+                            len: 14,
+                            truncated: false,
+                        }],
+                        next: None,
+                    }))
+                } else {
+                    MockReply::Answer(Answer::Search(Page {
+                        hits: vec![Hit {
+                            reference: Printed("pppppppp".to_owned()),
+                            kind: Kind::Prompt,
+                            tool: None,
+                            session: Some(Printed("0d54d8fc".to_owned())),
+                            ts: Some(DocTimestamp(1_768_507_200_000)),
+                            snippet: Snippet {
+                                text: "session-page-1".to_owned(),
+                                start: 0,
+                                matches: Vec::new(),
+                            },
+                            len: 14,
+                            truncated: false,
+                        }],
+                        next: Some(c_session.clone()),
+                    }))
+                }
+            } else if args.query.after.is_some() {
+                MockReply::Answer(Answer::Search(Page {
+                    hits: vec![Hit {
+                        reference: Printed("nnnnnnnn".to_owned()),
+                        kind: Kind::Response,
+                        tool: None,
+                        session: Some(Printed("0d54d8fc".to_owned())),
+                        ts: Some(DocTimestamp(1_768_507_200_000)),
+                        snippet: Snippet {
+                            text: "hits-page-2".to_owned(),
+                            start: 0,
+                            matches: Vec::new(),
+                        },
+                        len: 11,
+                        truncated: false,
+                    }],
+                    next: None,
+                }))
+            } else {
+                MockReply::Answer(Answer::Search(Page {
+                    hits: vec![Hit {
+                        reference: Printed("mmmmmmmm".to_owned()),
+                        kind: Kind::Prompt,
+                        tool: None,
+                        session: Some(Printed("0d54d8fc".to_owned())),
+                        ts: Some(DocTimestamp(1_768_507_200_000)),
+                        snippet: Snippet {
+                            text: "hits-page-1".to_owned(),
+                            start: 0,
+                            matches: Vec::new(),
+                        },
+                        len: 11,
+                        truncated: false,
+                    }],
+                    next: Some(c_hits.clone()),
+                }))
+            }
+        }
+        DecodedRequest::Show { args, .. } => {
+            if args.before > 0 && args.after == 0 {
+                MockReply::Answer(Answer::Show(Shown {
+                    entries: vec![
+                        ShownEntry {
+                            reference: Printed("yyyyyyyy".to_owned()),
+                            named: false,
+                            redacted: false,
+                            docs: vec![ShownDoc {
+                                kind: Kind::Prompt,
+                                tool: None,
+                                session: Some(Printed("0d54d8fc".to_owned())),
+                                ts: Some(DocTimestamp(1_768_507_200_000)),
+                                text: "earlier-overscroll-entry".to_owned(),
+                                start: 0,
+                                len: 24,
+                                truncated: false,
+                            }],
+                            more: None,
+                        },
+                        ShownEntry {
+                            reference: Printed("mmmmmmmm".to_owned()),
+                            named: true,
+                            redacted: false,
+                            docs: vec![],
+                            more: None,
+                        },
+                    ],
+                    more_before: false,
+                    more_after: false,
+                }))
+            } else if args.after > 0 && args.before == 0 {
+                MockReply::Answer(Answer::Show(Shown {
+                    entries: vec![
+                        ShownEntry {
+                            reference: Printed("mmmmmmmm".to_owned()),
+                            named: true,
+                            redacted: false,
+                            docs: vec![],
+                            more: None,
+                        },
+                        ShownEntry {
+                            reference: Printed("kkkkkkkk".to_owned()),
+                            named: false,
+                            redacted: false,
+                            docs: vec![ShownDoc {
+                                kind: Kind::Response,
+                                tool: None,
+                                session: Some(Printed("0d54d8fc".to_owned())),
+                                ts: Some(DocTimestamp(1_768_507_200_000)),
+                                text: "later-overscroll-entry".to_owned(),
+                                start: 0,
+                                len: 22,
+                                truncated: false,
+                            }],
+                            more: None,
+                        },
+                    ],
+                    more_before: false,
+                    more_after: false,
+                }))
+            } else {
+                MockReply::Answer(Answer::Show(Shown {
+                    entries: vec![ShownEntry {
+                        reference: Printed("mmmmmmmm".to_owned()),
+                        named: true,
+                        redacted: false,
+                        docs: vec![ShownDoc {
+                            kind: Kind::Prompt,
+                            tool: None,
+                            session: Some(Printed("0d54d8fc".to_owned())),
+                            ts: Some(DocTimestamp(1_768_507_200_000)),
+                            text: "middle-entry".to_owned(),
+                            start: 0,
+                            len: 12,
+                            truncated: false,
+                        }],
+                        more: None,
+                    }],
+                    more_before: true,
+                    more_after: true,
+                }))
+            }
+        }
+    });
+
+    let clock = ManualClock::new(1_000);
+    let m = mount_app(&network, &clock, LocalTimeFormatter::browser(), None);
+    let _ = sign_in_with_json(&m.root, server_priv);
+
+    set_input(&m.root, "[data-role=\"search-query-input\"]", "hits");
+    submit_form(&m.root, "form[data-action=\"search-submit\"]");
+
+    let show_pane = m
+        .root
+        .query_selector("[data-slot=\"show-pane\"]")
+        .unwrap()
+        .unwrap();
+    show_pane
+        .dispatch_event(&make_event("scroll", false))
+        .unwrap();
+    clock.advance(50);
+    dispatch_wheel(&show_pane, 150.0);
+    let later_host = m
+        .root
+        .query_selector("[data-slot=\"show-later-host\"]")
+        .unwrap()
+        .unwrap();
+    assert!(
+        !later_host.class_list().contains("is-overscrolling"),
+        "momentum tail within edge-pause must not arm overscroll"
+    );
+
+    clock.advance(300);
+    dispatch_wheel(&show_pane, 100.0);
+    assert!(later_host.class_list().contains("is-overscrolling"));
+    assert!(
+        later_host
+            .query_selector("[data-slot=\"overscroll-hint\"]")
+            .unwrap()
+            .is_some()
+    );
+    clock.advance(50);
+    dispatch_wheel(&show_pane, 120.0);
+    assert!(
+        show_pane
+            .text_content()
+            .unwrap()
+            .contains("later-overscroll-entry")
+    );
+    assert!(!later_host.class_list().contains("is-overscrolling"));
+
+    clock.advance(300);
+    dispatch_wheel(&show_pane, -120.0);
+    clock.advance(50);
+    dispatch_wheel(&show_pane, -120.0);
+    assert!(
+        show_pane
+            .text_content()
+            .unwrap()
+            .contains("earlier-overscroll-entry")
+    );
+
+    let hits_pane = m
+        .root
+        .query_selector("[data-slot=\"hits-pane\"]")
+        .unwrap()
+        .unwrap();
+    clock.advance(300);
+    dispatch_wheel(&hits_pane, 120.0);
+    clock.advance(50);
+    dispatch_wheel(&hits_pane, 120.0);
+    assert!(hits_pane.text_content().unwrap().contains("hits-page-2"));
+
+    click(&m.root, "[data-action=\"tab-sessions\"]");
+    let sessions_pane = m
+        .root
+        .query_selector("[data-slot=\"sessions-list-pane\"]")
+        .unwrap()
+        .unwrap();
+    clock.advance(300);
+    dispatch_wheel(&sessions_pane, 220.0);
+    assert!(
+        sessions_pane
+            .text_content()
+            .unwrap()
+            .contains("second session")
+    );
+
+    click(&m.root, ".session-item[data-session-handle=\"0d54d8fc\"]");
+    let reader_pane = m
+        .root
+        .query_selector("[data-slot=\"session-reader-pane\"]")
+        .unwrap()
+        .unwrap();
+    clock.advance(300);
+    dispatch_wheel(&reader_pane, 220.0);
+    assert!(
+        reader_pane
+            .text_content()
+            .unwrap()
+            .contains("session-page-2")
+    );
+}

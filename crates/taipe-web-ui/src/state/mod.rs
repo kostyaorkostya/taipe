@@ -1,5 +1,6 @@
 //! Pure-Rust Web UI application state machine.
 
+pub mod overscroll;
 pub mod prefs;
 pub mod search;
 pub mod sessions;
@@ -18,6 +19,7 @@ use crate::route::{
     SessionsRoute, ShowRoute,
 };
 
+pub use overscroll::{OverscrollTarget, OverscrollTracker, OverscrollUpdate};
 pub use prefs::{ThemeMode, UiPrefs};
 pub use search::{
     AmbiguousState, HitsState, SearchForm, SearchValidationError, TermInputMode, TermParseError,
