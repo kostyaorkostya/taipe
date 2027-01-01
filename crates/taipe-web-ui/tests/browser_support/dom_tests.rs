@@ -3629,3 +3629,205 @@ fn dom_brand_click_navigates_to_clean_search_on_current_topic() {
     assert_eq!(query_in.value(), "");
     assert!(m.root.query_selector(".hit-card").unwrap().is_none());
 }
+
+#[wasm_bindgen_test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies vim-style h/l/j/k/Enter/Space navigation across Search and Sessions panes"
+)]
+fn dom_vim_navigation_in_sessions_and_show_panes() {
+    clear_storage();
+    let full_text = "full-session-tool-output-body-longer-than-snippet".to_owned();
+    let full_len = full_text.len() as u64;
+    let full_text_clone = full_text.clone();
+
+    let server_priv = [0x74; KEY_LEN];
+    let network = MockNetwork::new(server_priv, Limits { max_in_flight: 2 }, 60_000_000_000);
+    network.set_responder(move |req| match req {
+        DecodedRequest::List => MockReply::Answer(Answer::List(TopicPage {
+            topics: vec![ListedTopic {
+                id: TopicId([0xaa; 16]),
+                name: "agents".to_owned(),
+                capabilities: Capabilities {
+                    read: true,
+                    search: true,
+                },
+            }],
+            more: false,
+        })),
+        DecodedRequest::Search { args, .. } => {
+            if args.query.collapse.is_some() {
+                MockReply::Answer(Answer::Search(Page {
+                    hits: vec![
+                        Hit {
+                            reference: Printed("aaaaaaaa".to_owned()),
+                            kind: Kind::Prompt,
+                            tool: None,
+                            session: Some(Printed("1111aaaa".to_owned())),
+                            ts: Some(DocTimestamp(1_768_507_200_000)),
+                            snippet: Snippet {
+                                text: "session one".to_owned(),
+                                start: 0,
+                                matches: Vec::new(),
+                            },
+                            len: 11,
+                            truncated: false,
+                        },
+                        Hit {
+                            reference: Printed("bbbbbbbb".to_owned()),
+                            kind: Kind::Prompt,
+                            tool: None,
+                            session: Some(Printed("2222bbbb".to_owned())),
+                            ts: Some(DocTimestamp(1_768_507_200_000)),
+                            snippet: Snippet {
+                                text: "session two".to_owned(),
+                                start: 0,
+                                matches: Vec::new(),
+                            },
+                            len: 11,
+                            truncated: false,
+                        },
+                    ],
+                    next: None,
+                }))
+            } else {
+                let handle = args
+                    .query
+                    .filter
+                    .sessions
+                    .first()
+                    .map_or_else(|| "1111aaaa".to_owned(), ToString::to_string);
+                MockReply::Answer(Answer::Search(Page {
+                    hits: vec![
+                        Hit {
+                            reference: Printed("mmmmmmmm".to_owned()),
+                            kind: Kind::Prompt,
+                            tool: None,
+                            session: Some(Printed(handle.clone())),
+                            ts: Some(DocTimestamp(1_768_507_200_000)),
+                            snippet: Snippet {
+                                text: format!("prompt-{handle}"),
+                                start: 0,
+                                matches: Vec::new(),
+                            },
+                            len: 15,
+                            truncated: false,
+                        },
+                        Hit {
+                            reference: Printed("nnnnnnnn".to_owned()),
+                            kind: Kind::ToolOutput,
+                            tool: Some("Bash".to_owned()),
+                            session: Some(Printed(handle)),
+                            ts: Some(DocTimestamp(1_768_507_200_000)),
+                            snippet: Snippet {
+                                text: "full-session".to_owned(),
+                                start: 0,
+                                matches: Vec::new(),
+                            },
+                            len: full_len,
+                            truncated: false,
+                        },
+                    ],
+                    next: None,
+                }))
+            }
+        }
+        DecodedRequest::Show { .. } => MockReply::Answer(Answer::Show(Shown {
+            entries: vec![ShownEntry {
+                reference: Printed("nnnnnnnn".to_owned()),
+                named: true,
+                redacted: false,
+                docs: vec![ShownDoc {
+                    kind: Kind::ToolOutput,
+                    tool: Some("Bash".to_owned()),
+                    session: Some(Printed("2222bbbb".to_owned())),
+                    ts: Some(DocTimestamp(1_768_507_200_000)),
+                    text: full_text_clone.clone(),
+                    start: 0,
+                    len: full_len,
+                    truncated: false,
+                }],
+                more: None,
+            }],
+            more_before: false,
+            more_after: false,
+        })),
+    });
+
+    let clock = ManualClock::new(1_000);
+    let m = mount_app(&network, &clock, LocalTimeFormatter::browser(), None);
+    let _ = sign_in_with_json(&m.root, server_priv);
+    let win = web_sys::window().unwrap();
+
+    press_key(&win, "2");
+    let first_list_node = m
+        .root
+        .query_selector(".session-item[data-session-handle=\"1111aaaa\"]")
+        .unwrap()
+        .unwrap();
+
+    press_key(&win, "j");
+    assert!(m.app.current_hash().ends_with("/session/1111aaaa"));
+    assert!(first_list_node.class_list().contains("is-selected"));
+
+    press_key(&win, "j");
+    assert!(m.app.current_hash().ends_with("/session/2222bbbb"));
+    assert!(
+        m.root
+            .query_selector(".session-item[data-session-handle=\"1111aaaa\"]")
+            .unwrap()
+            .unwrap()
+            .is_same_node(Some(&first_list_node)),
+        "j/k in sessions list must surgically patch selection without recreating list nodes"
+    );
+
+    press_key(&win, "l");
+    let card_0 = m
+        .root
+        .query_selector(".session-entry[data-session-entry-idx=\"0\"]")
+        .unwrap()
+        .unwrap();
+    let card_1 = m
+        .root
+        .query_selector(".session-entry[data-session-entry-idx=\"1\"]")
+        .unwrap()
+        .unwrap();
+    assert!(card_0.class_list().contains("is-focused"));
+
+    press_key(&win, "j");
+    assert!(!card_0.class_list().contains("is-focused"));
+    assert!(card_1.class_list().contains("is-focused"));
+    assert!(card_1.class_list().contains("is-collapsed"));
+
+    press_key(&win, "Enter");
+    assert!(!card_1.class_list().contains("is-collapsed"));
+    assert_eq!(
+        card_1
+            .query_selector(".doc-body")
+            .unwrap()
+            .unwrap()
+            .text_content()
+            .as_deref(),
+        Some("full-session")
+    );
+
+    press_key(&win, " ");
+    assert!(!card_1.class_list().contains("is-collapsed"));
+    assert_eq!(
+        card_1
+            .query_selector(".doc-body")
+            .unwrap()
+            .unwrap()
+            .text_content()
+            .as_deref(),
+        Some(full_text.as_str())
+    );
+
+    press_key(&win, "Enter");
+    assert!(card_1.class_list().contains("is-collapsed"));
+
+    press_key(&win, "h");
+    assert!(!card_1.class_list().contains("is-focused"));
+    press_key(&win, "k");
+    assert!(m.app.current_hash().ends_with("/session/1111aaaa"));
+}

@@ -13,25 +13,26 @@ use zeroize::Zeroizing;
 use crate::credential::WebCredential;
 use crate::dom::el::{
     CallbackTimerGuard, append, closest_with_attr, el_text, has_selection_inside,
-    is_editable_target, set_attr, toggle_class,
+    is_editable_target, is_interactive_focus_target, set_attr, toggle_class,
 };
 use crate::dom::views::common::apply_split_width_cssom;
 use crate::dom::views::search::{patch_selected_hit, render_hits_footer_into};
 use crate::dom::views::sessions::{
-    patch_session_entry_collapse, patch_session_entry_inline, render_session_reader_footer_into,
-    render_session_reader_into, render_sessions_footer_into, render_sessions_list_into,
+    patch_focused_session_entry, patch_selected_session, patch_session_entry_collapse,
+    patch_session_entry_inline, render_session_reader_footer_into, render_session_reader_into,
+    render_sessions_footer_into, render_sessions_list_into,
 };
 use crate::dom::views::show::{
     patch_context_loading, patch_doc_collapse, patch_doc_pretty, patch_doc_wrap,
-    patch_entry_loading_more, render_show_into,
+    patch_entry_loading_more, patch_focused_show_doc, render_show_into,
 };
 use crate::dom::{AppInner, AuxContext};
 use crate::format::{TimezoneMode, matches_timezone_filter};
 use crate::queue::{QueryPayload, RequestSlot};
 use crate::route::{Route, RouteTopic, SearchRoute, SessionRoute, SessionsRoute, ShowRoute};
 use crate::state::{
-    AmbiguousTarget, AuthState, KeyInput, OverscrollTarget, OverscrollTracker, OverscrollUpdate,
-    SessionEntryToggle, ShortcutAction, TermInputMode, UiPrefs,
+    ActivePane, AmbiguousTarget, AuthState, KeyInput, OverscrollTarget, OverscrollTracker,
+    OverscrollUpdate, SessionEntryToggle, ShortcutAction, TermInputMode, UiPrefs,
 };
 
 impl AppInner {
@@ -74,6 +75,8 @@ impl AppInner {
                 self.refresh_tz_selector_only();
             }
         }
+
+        self.sync_pane_focus_from_click(ev.target());
 
         let Some(action_el) = closest_with_attr(ev.target(), "data-action") else {
             return;
@@ -315,6 +318,9 @@ impl AppInner {
                 let full = {
                     let mut rt = self.runtime.borrow_mut();
                     rt.full_session_reader = !rt.full_session_reader;
+                    if rt.full_session_reader {
+                        rt.state.focus_pane(ActivePane::Right);
+                    }
                     rt.full_session_reader
                 };
                 if let Ok(Some(split)) = self.root.query_selector("[data-slot=\"sessions-split\"]")
@@ -322,6 +328,7 @@ impl AppInner {
                     toggle_class(&split, "is-full-reader", full);
                 }
                 action_el.set_text_content(Some(if full { "Split" } else { "Full" }));
+                self.patch_pane_and_card_focus();
             }
             "session-toggle-kind" => {
                 if let Some(name) = action_el.get_attribute("data-kind")
@@ -646,45 +653,22 @@ impl AppInner {
             return;
         };
 
-        let authed = self.runtime.borrow().state.auth.is_authenticated();
-        let modal_was_open = self.runtime.borrow().state.shortcuts_modal_open;
-        let menu_was_open = self.runtime.borrow().topic_menu_open;
-        let tz_menu_was_open = self.runtime.borrow().tz_menu_open;
-
         if action == ShortcutAction::Escape {
-            if modal_was_open {
-                ev.prevent_default();
-                self.runtime.borrow_mut().state.shortcuts_modal_open = false;
-                self.refresh_shortcuts_modal_only();
-                return;
-            }
-            if menu_was_open {
-                ev.prevent_default();
-                self.runtime.borrow_mut().topic_menu_open = false;
-                self.refresh_topic_selector_only();
-                return;
-            }
-            if tz_menu_was_open {
-                ev.prevent_default();
-                {
-                    let mut rt = self.runtime.borrow_mut();
-                    rt.tz_menu_open = false;
-                    rt.tz_filter.clear();
-                    rt.tz_error = None;
-                }
-                self.refresh_tz_selector_only();
-                return;
-            }
-            if input_focused
-                && let Some(active) = self.document.active_element()
-                && let Ok(html) = active.dyn_into::<HtmlElement>()
-            {
-                let _ = html.blur();
-            }
+            self.handle_escape(ev, input_focused);
             return;
         }
 
-        if !authed {
+        if !self.runtime.borrow().state.auth.is_authenticated() {
+            return;
+        }
+        if action == ShortcutAction::ToggleFocusedCard {
+            if is_interactive_focus_target(ev.target(), &self.document) {
+                return;
+            }
+            if !self.try_toggle_focused_card() {
+                return;
+            }
+            ev.prevent_default();
             return;
         }
         ev.prevent_default();
@@ -699,6 +683,176 @@ impl AppInner {
             (prev_route, prev_filters, prev_selected, effects)
         };
         self.apply_shortcut_ui(action, &prev_route, prev_filters, prev_selected, effects);
+    }
+
+    fn handle_escape(&self, ev: &Event, input_focused: bool) {
+        let (modal_open, topic_open, tz_open) = {
+            let rt = self.runtime.borrow();
+            (
+                rt.state.shortcuts_modal_open,
+                rt.topic_menu_open,
+                rt.tz_menu_open,
+            )
+        };
+        if modal_open {
+            ev.prevent_default();
+            self.runtime.borrow_mut().state.shortcuts_modal_open = false;
+            self.refresh_shortcuts_modal_only();
+            return;
+        }
+        if topic_open {
+            ev.prevent_default();
+            self.runtime.borrow_mut().topic_menu_open = false;
+            self.refresh_topic_selector_only();
+            return;
+        }
+        if tz_open {
+            ev.prevent_default();
+            {
+                let mut rt = self.runtime.borrow_mut();
+                rt.tz_menu_open = false;
+                rt.tz_filter.clear();
+                rt.tz_error = None;
+            }
+            self.refresh_tz_selector_only();
+            return;
+        }
+        if input_focused
+            && let Some(active) = self.document.active_element()
+            && let Ok(html) = active.dyn_into::<HtmlElement>()
+        {
+            let _ = html.blur();
+        }
+    }
+
+    fn sync_pane_focus_from_click(&self, target: Option<web_sys::EventTarget>) {
+        let Some((_pane, slot)) = closest_scroll_pane(target.clone()) else {
+            return;
+        };
+        let mut changed = false;
+        match slot {
+            "hits-pane" | "sessions-list-pane" => {
+                let mut rt = self.runtime.borrow_mut();
+                if rt.state.auth.is_authenticated() && rt.state.active_pane != ActivePane::Left {
+                    rt.state.focus_pane(ActivePane::Left);
+                    changed = true;
+                }
+            }
+            "show-pane" => {
+                if let Some(el) = closest_with_attr(target, "data-doc-index")
+                    && let Some(entry_ref) = el.get_attribute("data-entry-ref")
+                    && let Some(doc_idx) = el
+                        .get_attribute("data-doc-index")
+                        .and_then(|s| s.parse::<u32>().ok())
+                {
+                    let mut rt = self.runtime.borrow_mut();
+                    if rt.state.active_pane == ActivePane::Right
+                        && let Some(show) = &mut rt.state.show
+                    {
+                        show.focused_doc = Some((entry_ref, doc_idx));
+                        changed = true;
+                    }
+                }
+            }
+            "session-reader-pane" => {
+                if let Some(el) = closest_with_attr(target, "data-session-entry-idx")
+                    && let Some(idx) = parse_usize_attr(&el, "data-session-entry-idx")
+                {
+                    let mut rt = self.runtime.borrow_mut();
+                    if rt.state.active_pane == ActivePane::Right
+                        && let Some(reader) = &mut rt.state.sessions.reader
+                    {
+                        reader.focused_entry = Some(idx);
+                        changed = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        if changed {
+            self.patch_pane_and_card_focus();
+        }
+    }
+
+    fn patch_pane_and_card_focus(&self) {
+        let (active_pane, focused_doc, focused_entry) = {
+            let rt = self.runtime.borrow();
+            let pane = rt.state.active_pane;
+            let doc = (pane == ActivePane::Right)
+                .then(|| rt.state.show.as_ref().and_then(|s| s.focused_doc.clone()))
+                .flatten();
+            let entry = (pane == ActivePane::Right)
+                .then(|| {
+                    rt.state
+                        .sessions
+                        .reader
+                        .as_ref()
+                        .and_then(|r| r.focused_entry)
+                })
+                .flatten();
+            (pane, doc, entry)
+        };
+        if let Ok(Some(left)) = self.root.query_selector(".split-left") {
+            toggle_class(&left, "is-pane-active", active_pane == ActivePane::Left);
+        }
+        if let Ok(Some(right)) = self.root.query_selector(".split-right") {
+            toggle_class(&right, "is-pane-active", active_pane == ActivePane::Right);
+        }
+        if let Ok(Some(show_pane)) = self.root.query_selector("[data-slot=\"show-pane\"]") {
+            let focused_ref = focused_doc.as_ref().map(|(r, idx)| (r.as_str(), *idx));
+            patch_focused_show_doc(&show_pane, focused_ref);
+        }
+        if let Ok(Some(reader_pane)) = self
+            .root
+            .query_selector("[data-slot=\"session-reader-pane\"]")
+        {
+            patch_focused_session_entry(&reader_pane, focused_entry);
+        }
+    }
+
+    fn try_toggle_focused_card(&self) -> bool {
+        enum CardAction {
+            ShowDoc(String, u32, bool),
+            SessionEntry(usize),
+            None,
+        }
+        let action = {
+            let mut rt = self.runtime.borrow_mut();
+            if rt.state.shortcuts_modal_open || rt.state.active_pane != ActivePane::Right {
+                return false;
+            }
+            match rt.state.route {
+                Route::Search(_) | Route::Show(_) => rt
+                    .state
+                    .show
+                    .as_mut()
+                    .and_then(crate::state::ShowState::toggle_focused_doc_collapse)
+                    .map_or(CardAction::None, |(r, idx, collapsed)| {
+                        CardAction::ShowDoc(r, idx, collapsed)
+                    }),
+                Route::Session(_) => rt
+                    .state
+                    .sessions
+                    .reader
+                    .as_ref()
+                    .and_then(|r| r.focused_entry)
+                    .map_or(CardAction::None, CardAction::SessionEntry),
+                Route::Sessions(_) => CardAction::None,
+            }
+        };
+        match action {
+            CardAction::ShowDoc(entry_ref, doc_index, collapsed) => {
+                if let Ok(Some(pane)) = self.root.query_selector("[data-slot=\"show-pane\"]") {
+                    patch_doc_collapse(&pane, &entry_ref, doc_index, collapsed);
+                }
+                true
+            }
+            CardAction::SessionEntry(idx) => {
+                self.cycle_session_entry(idx);
+                true
+            }
+            CardAction::None => false,
+        }
     }
 
     fn apply_shortcut_ui(
@@ -716,32 +870,11 @@ impl AppInner {
                     self.refresh_search_toolbar_only(None);
                 }
             }
+            ShortcutAction::FocusLeftPane | ShortcutAction::FocusRightPane => {
+                self.patch_pane_and_card_focus();
+            }
             ShortcutAction::SelectNext | ShortcutAction::SelectPrev => {
-                if !effects.is_empty() {
-                    self.cancel_aux_contexts();
-                }
-                let selected = self.runtime.borrow().state.hits.selected_index;
-                if selected != prev_selected {
-                    if let Ok(Some(hits_pane)) =
-                        self.root.query_selector("[data-slot=\"hits-pane\"]")
-                    {
-                        patch_selected_hit(&hits_pane, selected);
-                    }
-                    if let Ok(Some(show_pane)) =
-                        self.root.query_selector("[data-slot=\"show-pane\"]")
-                    {
-                        let rt = self.runtime.borrow();
-                        render_show_into(
-                            &self.document,
-                            &show_pane,
-                            rt.state.show.as_ref(),
-                            true,
-                            &rt.state.prefs.timezone,
-                            &self.time_fmt,
-                        );
-                    }
-                }
-                self.execute_effects(effects, true);
+                self.apply_selection_shortcut_ui(prev_route, prev_selected, effects);
             }
             ShortcutAction::LoadEarlier | ShortcutAction::LoadLater => {
                 if let Ok(Some(show_pane)) = self.root.query_selector("[data-slot=\"show-pane\"]")
@@ -768,9 +901,85 @@ impl AppInner {
             ShortcutAction::FocusSearch
             | ShortcutAction::FocusJump
             | ShortcutAction::CopyCli
+            | ShortcutAction::ToggleFocusedCard
             | ShortcutAction::Escape => {
                 self.execute_effects(effects, true);
             }
+        }
+    }
+
+    fn apply_selection_shortcut_ui(
+        &self,
+        prev_route: &Route,
+        prev_selected: Option<usize>,
+        effects: Vec<crate::state::AppEffect>,
+    ) {
+        let (route, active_pane, selected_hit, active_session) = {
+            let rt = self.runtime.borrow();
+            (
+                rt.state.route.clone(),
+                rt.state.active_pane,
+                rt.state.hits.selected_index,
+                rt.state.sessions.reader.as_ref().map(|r| r.handle.clone()),
+            )
+        };
+        match route {
+            Route::Search(_) if active_pane == ActivePane::Left => {
+                if !effects.is_empty() {
+                    self.cancel_aux_contexts();
+                }
+                if selected_hit != prev_selected {
+                    if let Ok(Some(hits_pane)) =
+                        self.root.query_selector("[data-slot=\"hits-pane\"]")
+                    {
+                        patch_selected_hit(&hits_pane, selected_hit);
+                    }
+                    if let Ok(Some(show_pane)) =
+                        self.root.query_selector("[data-slot=\"show-pane\"]")
+                    {
+                        let rt = self.runtime.borrow();
+                        render_show_into(
+                            &self.document,
+                            &show_pane,
+                            rt.state.show.as_ref(),
+                            true,
+                            false,
+                            &rt.state.prefs.timezone,
+                            &self.time_fmt,
+                        );
+                    }
+                }
+                self.execute_effects(effects, true);
+            }
+            Route::Session(_) if active_pane == ActivePane::Left => {
+                if &route != prev_route {
+                    self.cancel_aux_contexts();
+                    if let Ok(Some(list_pane)) = self
+                        .root
+                        .query_selector("[data-slot=\"sessions-list-pane\"]")
+                    {
+                        patch_selected_session(&list_pane, active_session.as_deref());
+                    }
+                    if let Ok(Some(reader_pane)) = self
+                        .root
+                        .query_selector("[data-slot=\"session-reader-pane\"]")
+                    {
+                        let rt = self.runtime.borrow();
+                        render_session_reader_into(
+                            &self.document,
+                            &reader_pane,
+                            &rt.state,
+                            rt.full_session_reader,
+                            &self.time_fmt,
+                        );
+                    }
+                }
+                self.execute_effects(effects, true);
+            }
+            Route::Search(_) | Route::Show(_) | Route::Session(_) => {
+                self.patch_pane_and_card_focus();
+            }
+            Route::Sessions(_) => {}
         }
     }
 
@@ -1419,6 +1628,7 @@ impl AppInner {
                 &show_pane,
                 rt.state.show.as_ref(),
                 true,
+                rt.state.active_pane == ActivePane::Right,
                 &rt.state.prefs.timezone,
                 &self.time_fmt,
             );
@@ -1819,6 +2029,7 @@ impl AppInner {
                 &pane,
                 rt.state.show.as_ref(),
                 in_split,
+                rt.state.active_pane == ActivePane::Right,
                 &rt.state.prefs.timezone,
                 &self.time_fmt,
             );
@@ -1876,6 +2087,7 @@ impl AppInner {
                             &pane,
                             rt.state.show.as_ref(),
                             in_split,
+                            rt.state.active_pane == ActivePane::Right,
                             &rt.state.prefs.timezone,
                             &self.time_fmt,
                         );

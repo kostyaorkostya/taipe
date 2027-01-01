@@ -1,7 +1,10 @@
 use wasm_bindgen::JsCast;
 use web_sys::{Document, Element, HtmlButtonElement};
 
-use crate::dom::el::{append, button, clear_children, el_class, el_text, set_attr, toggle_class};
+use crate::dom::el::{
+    append, button, clear_children, el_class, el_text, scroll_into_view_nearest, set_attr,
+    toggle_class,
+};
 use crate::dom::time::LocalTimeFormatter;
 use crate::dom::views::common::{
     kind_badge, render_ambiguous_picker, render_error_banner, timestamp_span,
@@ -14,6 +17,7 @@ pub fn render_show_into(
     container: &Element,
     show: Option<&ShowState>,
     in_split: bool,
+    show_focus: bool,
     tz: &TimezoneMode,
     time_fmt: &LocalTimeFormatter,
 ) {
@@ -101,10 +105,14 @@ pub fn render_show_into(
 
     let entries_host = el_class(doc, "div", "show-entries");
     set_attr(&entries_host, "data-slot", "show-entries");
+    let focused = show_focus
+        .then_some(show.focused_doc.as_ref())
+        .flatten()
+        .map(|(r, idx)| (r.as_str(), *idx));
     for entry in &show.entries {
         append(
             &entries_host,
-            &build_entry_element(doc, entry, tz, time_fmt),
+            &build_entry_element(doc, entry, focused, tz, time_fmt),
         );
     }
     append(container, &entries_host);
@@ -155,6 +163,7 @@ pub fn render_context_button_into(
 pub fn build_entry_element(
     doc: &Document,
     entry: &ShowEntryState,
+    focused: Option<(&str, u32)>,
     tz: &TimezoneMode,
     time_fmt: &LocalTimeFormatter,
 ) -> Element {
@@ -190,9 +199,12 @@ pub fn build_entry_element(
 
     let docs_el = el_class(doc, "div", "entry-docs");
     for doc_state in &entry.docs {
+        let is_focused = focused.is_some_and(|(r, idx)| {
+            entry.reference.eq_ignore_ascii_case(r) && doc_state.doc_index == idx
+        });
         append(
             &docs_el,
-            &build_doc_card(doc, &entry.reference, doc_state, tz, time_fmt),
+            &build_doc_card(doc, &entry.reference, doc_state, is_focused, tz, time_fmt),
         );
     }
     append(&wrap, &docs_el);
@@ -208,18 +220,17 @@ pub fn build_doc_card(
     doc: &Document,
     entry_ref: &str,
     doc_state: &ShowDocState,
+    focused: bool,
     tz: &TimezoneMode,
     time_fmt: &LocalTimeFormatter,
 ) -> Element {
-    let card = el_class(
-        doc,
-        "section",
-        if doc_state.collapsed {
-            "doc-card is-collapsed"
-        } else {
-            "doc-card"
-        },
-    );
+    let class = match (doc_state.collapsed, focused) {
+        (true, true) => "doc-card is-collapsed is-focused",
+        (true, false) => "doc-card is-collapsed",
+        (false, true) => "doc-card is-focused",
+        (false, false) => "doc-card",
+    };
+    let card = el_class(doc, "section", class);
     set_attr(&card, "data-entry-ref", entry_ref);
     set_attr(&card, "data-doc-index", &doc_state.doc_index.to_string());
 
@@ -411,6 +422,31 @@ fn find_doc_card(container: &Element, entry_ref: &str, doc_index: u32) -> Option
     None
 }
 
+pub fn patch_focused_show_doc(container: &Element, focused: Option<(&str, u32)>) {
+    let Ok(nodes) = container.query_selector_all(".doc-card[data-entry-ref][data-doc-index]")
+    else {
+        return;
+    };
+    let target_idx = focused.map(|(_, idx)| idx.to_string());
+    for i in 0..nodes.length() {
+        let Some(node) = nodes.item(i) else {
+            continue;
+        };
+        let Ok(card) = node.dyn_into::<Element>() else {
+            continue;
+        };
+        let is_focused = focused.is_some_and(|(target_ref, _)| {
+            card.get_attribute("data-entry-ref")
+                .is_some_and(|r| r.eq_ignore_ascii_case(target_ref))
+                && card.get_attribute("data-doc-index").as_deref() == target_idx.as_deref()
+        });
+        toggle_class(&card, "is-focused", is_focused);
+        if is_focused {
+            scroll_into_view_nearest(&card);
+        }
+    }
+}
+
 pub fn patch_doc_collapse(container: &Element, entry_ref: &str, doc_index: u32, collapsed: bool) {
     let Some(card) = find_doc_card(container, entry_ref, doc_index) else {
         return;
@@ -579,7 +615,7 @@ pub fn patch_entry_continuation(
             } else {
                 append(
                     &docs_el,
-                    &build_doc_card(doc, &entry.reference, doc_state, tz, time_fmt),
+                    &build_doc_card(doc, &entry.reference, doc_state, false, tz, time_fmt),
                 );
             }
         }
@@ -610,7 +646,7 @@ pub fn patch_earlier_entries(
             {
                 break;
             }
-            let node = build_entry_element(doc, entry, tz, time_fmt);
+            let node = build_entry_element(doc, entry, None, tz, time_fmt);
             let _ = entries_host.insert_before(&node, first_existing.as_ref());
         }
     }
@@ -649,7 +685,7 @@ pub fn patch_later_entries(
             }
             append(
                 &entries_host,
-                &build_entry_element(doc, entry, tz, time_fmt),
+                &build_entry_element(doc, entry, None, tz, time_fmt),
             );
         }
     }

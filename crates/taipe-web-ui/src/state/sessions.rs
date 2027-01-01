@@ -88,6 +88,7 @@ pub struct SessionReaderState {
     pub loading_more: bool,
     pub error: Option<ViewError>,
     pub ambiguous: Option<AmbiguousState>,
+    pub focused_entry: Option<usize>,
 }
 
 impl SessionReaderState {
@@ -177,6 +178,7 @@ impl SessionReaderState {
             .map(|hit| SessionEntryItem::from_hit(hit, &self.handle, prefs))
             .collect();
         self.next_cursor = page.next;
+        self.focused_entry = None;
     }
 
     pub fn apply_next_page(&mut self, page: Page, prefs: &UiPrefs) {
@@ -191,6 +193,43 @@ impl SessionReaderState {
                 .map(|hit| SessionEntryItem::from_hit(hit, &handle, prefs)),
         );
         self.next_cursor = page.next;
+    }
+
+    pub fn focus_initial_entry(&mut self) -> Option<usize> {
+        if let Some(idx) = self.focused_entry
+            && idx < self.entries.len()
+        {
+            return Some(idx);
+        }
+        self.focused_entry = (!self.entries.is_empty()).then_some(0);
+        self.focused_entry
+    }
+
+    pub fn focus_next_entry(&mut self) -> Option<usize> {
+        if self.entries.is_empty() {
+            self.focused_entry = None;
+            return None;
+        }
+        let next = match self.focused_entry {
+            Some(idx) if idx + 1 < self.entries.len() => idx + 1,
+            Some(idx) => idx,
+            None => 0,
+        };
+        self.focused_entry = Some(next);
+        Some(next)
+    }
+
+    pub fn focus_prev_entry(&mut self) -> Option<usize> {
+        if self.entries.is_empty() {
+            self.focused_entry = None;
+            return None;
+        }
+        let prev = match self.focused_entry {
+            Some(idx) => idx.saturating_sub(1),
+            None => 0,
+        };
+        self.focused_entry = Some(prev);
+        Some(prev)
     }
 
     pub fn cycle_entry(&mut self, index: usize) -> SessionEntryToggle {
@@ -540,6 +579,43 @@ impl SessionsState {
         self.error = None;
         self.sessions.extend(page.hits);
         self.next_cursor = page.next;
+    }
+
+    pub fn selected_session_index(&self) -> Option<usize> {
+        let active = self.reader.as_ref()?.handle.to_ascii_lowercase();
+        self.sessions.iter().position(|hit| {
+            hit.session.as_ref().is_some_and(|session| {
+                let h = session.0.to_ascii_lowercase();
+                !h.is_empty() && (active.starts_with(&h) || h.starts_with(&active))
+            })
+        })
+    }
+
+    pub fn next_session_handle(&self) -> Option<String> {
+        if self.sessions.is_empty() {
+            return None;
+        }
+        let next_idx = match self.selected_session_index() {
+            Some(idx) if idx + 1 < self.sessions.len() => idx + 1,
+            Some(idx) => idx,
+            None => 0,
+        };
+        self.sessions
+            .get(next_idx)
+            .and_then(|hit| hit.session.as_ref().map(|s| s.0.clone()))
+    }
+
+    pub fn prev_session_handle(&self) -> Option<String> {
+        if self.sessions.is_empty() {
+            return None;
+        }
+        let prev_idx = match self.selected_session_index() {
+            Some(idx) => idx.saturating_sub(1),
+            None => 0,
+        };
+        self.sessions
+            .get(prev_idx)
+            .and_then(|hit| hit.session.as_ref().map(|s| s.0.clone()))
     }
 
     pub fn to_route(

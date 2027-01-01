@@ -20,8 +20,11 @@ pub enum ShortcutAction {
     ToggleFilters,
     SwitchToSearch,
     SwitchToSessions,
+    FocusLeftPane,
+    FocusRightPane,
     SelectNext,
     SelectPrev,
+    ToggleFocusedCard,
     LoadEarlier,
     LoadLater,
     CopyCli,
@@ -50,8 +53,11 @@ impl ShortcutAction {
             "f" => Some(Self::ToggleFilters),
             "1" => Some(Self::SwitchToSearch),
             "2" => Some(Self::SwitchToSessions),
+            "h" => Some(Self::FocusLeftPane),
+            "l" => Some(Self::FocusRightPane),
             "j" => Some(Self::SelectNext),
             "k" => Some(Self::SelectPrev),
+            "Enter" | " " => Some(Self::ToggleFocusedCard),
             "[" => Some(Self::LoadEarlier),
             "]" => Some(Self::LoadLater),
             "c" => Some(Self::CopyCli),
@@ -83,8 +89,12 @@ mod tests {
             ("f", ShortcutAction::ToggleFilters),
             ("1", ShortcutAction::SwitchToSearch),
             ("2", ShortcutAction::SwitchToSessions),
+            ("h", ShortcutAction::FocusLeftPane),
+            ("l", ShortcutAction::FocusRightPane),
             ("j", ShortcutAction::SelectNext),
             ("k", ShortcutAction::SelectPrev),
+            ("Enter", ShortcutAction::ToggleFocusedCard),
+            (" ", ShortcutAction::ToggleFocusedCard),
             ("[", ShortcutAction::LoadEarlier),
             ("]", ShortcutAction::LoadLater),
             ("c", ShortcutAction::CopyCli),
@@ -100,7 +110,9 @@ mod tests {
 
     #[test]
     fn ignores_shortcuts_when_input_focused_except_escape_and_ignores_modifiers() {
-        for raw in ["/", "g", "f", "1", "2", "j", "k", "[", "]", "c", "?"] {
+        for raw in [
+            "/", "g", "f", "1", "2", "h", "l", "j", "k", "Enter", " ", "[", "]", "c", "?",
+        ] {
             let focused = KeyInput {
                 input_focused: true,
                 ..key(raw)

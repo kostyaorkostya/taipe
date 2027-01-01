@@ -4,7 +4,8 @@ use wasm_bindgen::JsCast;
 use web_sys::{Document, Element, HtmlElement};
 
 use crate::dom::el::{
-    append, button, clear_children, el_class, el_text, input, set_attr, submit_button, toggle_class,
+    append, button, clear_children, el_class, el_text, input, scroll_into_view_nearest, set_attr,
+    submit_button, toggle_class,
 };
 use crate::dom::time::LocalTimeFormatter;
 use crate::dom::views::common::{
@@ -12,7 +13,9 @@ use crate::dom::views::common::{
     render_error_banner, timestamp_span,
 };
 use crate::format::{PrettyJson, TimezoneMode, escape};
-use crate::state::{AmbiguousTarget, AppState, SessionEntryItem, SessionReaderState, UiPrefs};
+use crate::state::{
+    ActivePane, AmbiguousTarget, AppState, SessionEntryItem, SessionReaderState, UiPrefs,
+};
 
 pub fn render_sessions_into(
     doc: &Document,
@@ -72,7 +75,15 @@ pub fn render_sessions_into(
         );
     }
 
-    let left = el_class(doc, "div", "split-left");
+    let left = el_class(
+        doc,
+        "div",
+        if state.active_pane == ActivePane::Left {
+            "split-left is-pane-active"
+        } else {
+            "split-left"
+        },
+    );
     set_attr(&left, "data-slot", "sessions-list-pane");
     render_sessions_list_into(doc, &left, state, time_fmt);
     append(&split, &left);
@@ -85,7 +96,15 @@ pub fn render_sessions_into(
     set_attr(&divider, "data-role", "split-divider");
     append(&split, &divider);
 
-    let right = el_class(doc, "div", "split-right");
+    let right = el_class(
+        doc,
+        "div",
+        if state.active_pane == ActivePane::Right {
+            "split-right is-pane-active"
+        } else {
+            "split-right"
+        },
+    );
     set_attr(&right, "data-slot", "session-reader-pane");
     render_session_reader_into(doc, &right, state, full_reader, time_fmt);
     append(&split, &right);
@@ -335,10 +354,12 @@ pub fn render_session_reader_into(
 
     let entries_el = el_class(doc, "div", "session-entries");
     set_attr(&entries_el, "data-slot", "session-entries");
+    let show_focus = state.active_pane == ActivePane::Right;
     for (idx, item) in reader.entries.iter().enumerate() {
+        let focused = show_focus && reader.focused_entry == Some(idx);
         append(
             &entries_el,
-            &build_session_entry_card(doc, idx, item, &state.prefs.timezone, time_fmt),
+            &build_session_entry_card(doc, idx, item, focused, &state.prefs.timezone, time_fmt),
         );
     }
     append(pane, &entries_el);
@@ -402,7 +423,7 @@ pub fn append_session_entries(
         for (idx, item) in reader.entries.iter().enumerate().skip(prev_len) {
             append(
                 &list,
-                &build_session_entry_card(doc, idx, item, tz, time_fmt),
+                &build_session_entry_card(doc, idx, item, false, tz, time_fmt),
             );
         }
     }
@@ -418,18 +439,17 @@ fn build_session_entry_card(
     doc: &Document,
     index: usize,
     item: &SessionEntryItem,
+    focused: bool,
     tz: &TimezoneMode,
     time_fmt: &LocalTimeFormatter,
 ) -> Element {
-    let card = el_class(
-        doc,
-        "section",
-        if item.collapsed {
-            "session-entry is-collapsed"
-        } else {
-            "session-entry"
-        },
-    );
+    let class = match (item.collapsed, focused) {
+        (true, true) => "session-entry is-collapsed is-focused",
+        (true, false) => "session-entry is-collapsed",
+        (false, true) => "session-entry is-focused",
+        (false, false) => "session-entry",
+    };
+    let card = el_class(doc, "section", class);
     let idx_str = index.to_string();
     set_attr(&card, "data-session-entry-idx", &idx_str);
 
@@ -613,6 +633,53 @@ fn render_session_entry_body_into(
             append(&footer, &expand_btn);
         }
         append(body, &footer);
+    }
+}
+
+pub fn patch_selected_session(pane: &Element, active_handle: Option<&str>) {
+    let Ok(nodes) = pane.query_selector_all(".session-item[data-session-handle]") else {
+        return;
+    };
+    let active_lc = active_handle.map(str::to_ascii_lowercase);
+    for i in 0..nodes.length() {
+        let Some(node) = nodes.item(i) else {
+            continue;
+        };
+        let Ok(item) = node.dyn_into::<Element>() else {
+            continue;
+        };
+        let handle_lc = item
+            .get_attribute("data-session-handle")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let selected = active_lc.as_deref().is_some_and(|a| {
+            !handle_lc.is_empty() && (a.starts_with(&handle_lc) || handle_lc.starts_with(a))
+        });
+        toggle_class(&item, "is-selected", selected);
+        if selected {
+            scroll_into_view_nearest(&item);
+        }
+    }
+}
+
+pub fn patch_focused_session_entry(pane: &Element, focused_index: Option<usize>) {
+    let Ok(nodes) = pane.query_selector_all(".session-entry[data-session-entry-idx]") else {
+        return;
+    };
+    let target = focused_index.map(|i| i.to_string());
+    for i in 0..nodes.length() {
+        let Some(node) = nodes.item(i) else {
+            continue;
+        };
+        let Ok(card) = node.dyn_into::<Element>() else {
+            continue;
+        };
+        let is_focused =
+            target.as_deref() == card.get_attribute("data-session-entry-idx").as_deref();
+        toggle_class(&card, "is-focused", is_focused);
+        if is_focused {
+            scroll_into_view_nearest(&card);
+        }
     }
 }
 

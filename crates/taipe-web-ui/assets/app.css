@@ -798,6 +798,11 @@ button:focus-visible,
   background: var(--bg-elevated);
 }
 
+.split-pane:not(.is-full-reader) .split-left.is-pane-active,
+.split-pane:not(.is-full-reader) .split-right.is-pane-active {
+  box-shadow: inset 0 2px 0 var(--accent);
+}
+
 .split-divider {
   background: var(--border);
   cursor: col-resize;
@@ -1064,6 +1069,12 @@ button:focus-visible,
   border-radius: var(--radius-sm);
   background: var(--bg-elevated);
   overflow: hidden;
+}
+
+.doc-card.is-focused,
+.session-entry.is-focused {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
 }
 
 .doc-card-header,

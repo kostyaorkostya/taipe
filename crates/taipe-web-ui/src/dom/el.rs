@@ -6,7 +6,8 @@ use wasm_bindgen::JsValue;
 use wasm_bindgen::closure::Closure;
 use web_sys::{
     AddEventListenerOptions, Clipboard, Document, Element, Event, EventTarget, HtmlButtonElement,
-    HtmlElement, HtmlInputElement, MediaQueryList, MediaQueryListEvent, Node, Window,
+    HtmlElement, HtmlInputElement, MediaQueryList, MediaQueryListEvent, Node,
+    ScrollIntoViewOptions, ScrollLogicalPosition, Window,
 };
 
 use crate::state::UiPrefs;
@@ -315,6 +316,38 @@ pub fn is_editable_target(target: Option<EventTarget>, doc: &Document) -> bool {
         return true;
     }
     doc.active_element().is_some_and(|active| check_el(&active))
+}
+
+pub fn is_interactive_focus_target(target: Option<EventTarget>, doc: &Document) -> bool {
+    let check_el = |el: &Element| -> bool {
+        let tag = el.tag_name();
+        if tag.eq_ignore_ascii_case("BUTTON")
+            || tag.eq_ignore_ascii_case("A")
+            || tag.eq_ignore_ascii_case("INPUT")
+            || tag.eq_ignore_ascii_case("TEXTAREA")
+            || tag.eq_ignore_ascii_case("SELECT")
+        {
+            return true;
+        }
+        el.get_attribute("data-role").as_deref() == Some("split-divider")
+    };
+    if let Some(el) = target.and_then(|t| {
+        let node: Node = t.dyn_into().ok()?;
+        node.clone()
+            .dyn_into::<Element>()
+            .ok()
+            .or_else(|| node.parent_element())
+    }) && check_el(&el)
+    {
+        return true;
+    }
+    doc.active_element().is_some_and(|active| check_el(&active))
+}
+
+pub fn scroll_into_view_nearest(el: &Element) {
+    let opts = ScrollIntoViewOptions::new();
+    opts.set_block(ScrollLogicalPosition::Nearest);
+    el.scroll_into_view_with_scroll_into_view_options(&opts);
 }
 
 pub fn has_selection_inside(window: &Window, container: &Element) -> bool {

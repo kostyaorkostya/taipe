@@ -170,6 +170,13 @@ impl TopicsState {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub enum ActivePane {
+    #[default]
+    Left,
+    Right,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AmbiguousTarget {
     Search,
@@ -211,6 +218,7 @@ pub struct AppState {
     pub hits: HitsState,
     pub sessions: SessionsState,
     pub show: Option<ShowState>,
+    pub active_pane: ActivePane,
     pub shortcuts_modal_open: bool,
     next_aux_slot: u64,
 }
@@ -236,6 +244,7 @@ impl AppState {
             hits: HitsState::default(),
             sessions: SessionsState::default(),
             show: None,
+            active_pane: ActivePane::Left,
             shortcuts_modal_open: false,
             next_aux_slot: 1,
         };
@@ -303,6 +312,7 @@ impl AppState {
         self.hits = HitsState::default();
         self.sessions = SessionsState::default();
         self.show = None;
+        self.active_pane = ActivePane::Left;
         self.shortcuts_modal_open = false;
         vec![AppEffect::DisconnectTransport]
     }
@@ -386,6 +396,11 @@ impl AppState {
         self.topics.selected = self.route.topic();
         let mut effects = vec![AppEffect::SetHash(self.route.to_hash())];
         self.clear_stale_state_on_navigate(prev_topic, &prev_route, &mut effects);
+        if matches!(self.route, Route::Session(_))
+            && !matches!(prev_route, Route::Sessions(_) | Route::Session(_))
+        {
+            self.active_pane = ActivePane::Left;
+        }
         self.sync_views_to_current_route();
         if self.auth.is_authenticated() {
             effects.extend(self.dispatch_current_route(now));
@@ -1033,24 +1048,16 @@ impl AppState {
             }
             ShortcutAction::SwitchToSearch => self.switch_to_search_tab(now),
             ShortcutAction::SwitchToSessions => self.switch_to_sessions_tab(now),
-            ShortcutAction::SelectNext => {
-                if !matches!(self.route, Route::Search(_)) {
-                    return Vec::new();
-                }
-                self.hits
-                    .select_next()
-                    .map(|hit| hit.reference.0.clone())
-                    .map_or_else(Vec::new, |r| self.open_split_show(r))
+            ShortcutAction::FocusLeftPane => {
+                self.focus_pane(ActivePane::Left);
+                Vec::new()
             }
-            ShortcutAction::SelectPrev => {
-                if !matches!(self.route, Route::Search(_)) {
-                    return Vec::new();
-                }
-                self.hits
-                    .select_prev()
-                    .map(|hit| hit.reference.0.clone())
-                    .map_or_else(Vec::new, |r| self.open_split_show(r))
+            ShortcutAction::FocusRightPane => {
+                self.focus_pane(ActivePane::Right);
+                Vec::new()
             }
+            ShortcutAction::SelectNext => self.step_selection(true, now),
+            ShortcutAction::SelectPrev => self.step_selection(false, now),
             ShortcutAction::LoadEarlier => {
                 if matches!(self.route, Route::Search(_) | Route::Show(_)) {
                     self.enqueue_show_context(true)
@@ -1066,7 +1073,98 @@ impl AppState {
                 }
             }
             ShortcutAction::CopyCli => vec![AppEffect::CopyToClipboard(self.copy_cli())],
-            ShortcutAction::Escape | ShortcutAction::ToggleShortcutsHelp => Vec::new(),
+            ShortcutAction::ToggleFocusedCard
+            | ShortcutAction::Escape
+            | ShortcutAction::ToggleShortcutsHelp => Vec::new(),
+        }
+    }
+
+    pub fn focus_pane(&mut self, pane: ActivePane) {
+        match (&self.route, pane) {
+            (Route::Show(_), _) => {
+                self.active_pane = ActivePane::Right;
+                if let Some(show) = &mut self.show {
+                    let _ = show.focus_initial_doc();
+                }
+            }
+            (Route::Search(_) | Route::Session(_), ActivePane::Left) | (Route::Sessions(_), _) => {
+                self.active_pane = ActivePane::Left;
+            }
+            (Route::Search(_), ActivePane::Right) => {
+                if let Some(show) = &mut self.show {
+                    self.active_pane = ActivePane::Right;
+                    let _ = show.focus_initial_doc();
+                }
+            }
+            (Route::Session(_), ActivePane::Right) => {
+                if let Some(reader) = &mut self.sessions.reader {
+                    self.active_pane = ActivePane::Right;
+                    let _ = reader.focus_initial_entry();
+                }
+            }
+        }
+    }
+
+    fn step_selection(&mut self, next: bool, now: JiffTimestamp) -> Vec<AppEffect> {
+        match self.route {
+            Route::Search(_) => {
+                if self.active_pane == ActivePane::Right {
+                    if let Some(show) = &mut self.show {
+                        if next {
+                            let _ = show.focus_next_doc();
+                        } else {
+                            let _ = show.focus_prev_doc();
+                        }
+                    }
+                    return Vec::new();
+                }
+                let hit_ref = if next {
+                    self.hits.select_next()
+                } else {
+                    self.hits.select_prev()
+                }
+                .map(|hit| hit.reference.0.clone());
+                hit_ref.map_or_else(Vec::new, |r| self.open_split_show(r))
+            }
+            Route::Show(_) => {
+                self.active_pane = ActivePane::Right;
+                if let Some(show) = &mut self.show {
+                    if next {
+                        let _ = show.focus_next_doc();
+                    } else {
+                        let _ = show.focus_prev_doc();
+                    }
+                }
+                Vec::new()
+            }
+            Route::Sessions(_) | Route::Session(_) => {
+                if self.active_pane == ActivePane::Right && matches!(self.route, Route::Session(_))
+                {
+                    if let Some(reader) = &mut self.sessions.reader {
+                        if next {
+                            let _ = reader.focus_next_entry();
+                        } else {
+                            let _ = reader.focus_prev_entry();
+                        }
+                    }
+                    return Vec::new();
+                }
+                let handle = if next {
+                    self.sessions.next_session_handle()
+                } else {
+                    self.sessions.prev_session_handle()
+                };
+                let Some(handle) = handle else {
+                    return Vec::new();
+                };
+                if let Route::Session(existing) = &self.route
+                    && existing.handle.eq_ignore_ascii_case(&handle)
+                {
+                    return Vec::new();
+                }
+                let topic = self.topics.selected;
+                self.navigate(Route::Session(SessionRoute::new(topic, handle)), now)
+            }
         }
     }
 
@@ -1154,6 +1252,7 @@ impl AppState {
     fn sync_views_to_current_route(&mut self) {
         match &self.route {
             Route::Search(search_route) => {
+                self.active_pane = ActivePane::Left;
                 self.search_form = SearchForm::from_route(search_route);
                 if let Some(selected) = &search_route.selected {
                     self.show = Some(ShowState::new(&ShowRoute::new(
@@ -1163,6 +1262,7 @@ impl AppState {
                 }
             }
             Route::Sessions(sessions_route) => {
+                self.active_pane = ActivePane::Left;
                 self.sessions.apply_route(sessions_route);
                 self.sessions.reader = None;
             }
@@ -1170,6 +1270,7 @@ impl AppState {
                 self.sessions.reader = Some(SessionReaderState::from_route(session_route));
             }
             Route::Show(show_route) => {
+                self.active_pane = ActivePane::Right;
                 self.show = Some(ShowState::new(show_route));
             }
         }
@@ -1329,6 +1430,9 @@ impl AppState {
     pub fn apply_show_initial(&mut self, shown: Shown) {
         if let Some(show) = &mut self.show {
             show.apply_initial(shown, &self.prefs);
+            if self.active_pane == ActivePane::Right {
+                let _ = show.focus_initial_doc();
+            }
         }
     }
 
@@ -2394,5 +2498,121 @@ mod tests {
         assert_eq!(app.hits.hits.len(), 0);
         assert!(app.show.is_none());
         assert!(effects.contains(&AppEffect::SetHash(format!("#/t/{TOPIC_A}/search"))));
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers h/l/j/k pane switching across Sessions, Session reader, and Show"
+    )]
+    fn vim_navigation_steps_sessions_and_switches_panes_with_h_l_j_k() {
+        let mut app = AppState::default();
+        let _ = app.on_authenticated(now());
+        let key = |k: &'static str| KeyInput {
+            key: k,
+            ctrl: false,
+            alt: false,
+            meta: false,
+            input_focused: false,
+        };
+
+        let _ = app.navigate(Route::Sessions(SessionsRoute::default()), now());
+        let mut sess_a = sample_hit("zzzzzzzz");
+        sess_a.session = Some(Printed("aaaa1111".to_owned()));
+        let mut sess_b = sample_hit("yyyyyyyy");
+        sess_b.session = Some(Printed("bbbb2222".to_owned()));
+        app.sessions.apply_list_first_page(Page {
+            hits: vec![sess_a, sess_b],
+            next: None,
+        });
+
+        let effects = app.handle_key(key("j"), now());
+        assert_eq!(app.active_pane, ActivePane::Left);
+        assert!(matches!(&app.route, Route::Session(r) if r.handle == "aaaa1111"));
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            AppEffect::Enqueue {
+                slot: RequestSlot::Session,
+                ..
+            }
+        )));
+
+        let _ = app.handle_key(key("j"), now());
+        assert!(matches!(&app.route, Route::Session(r) if r.handle == "bbbb2222"));
+        let _ = app.handle_key(key("k"), now());
+        assert!(matches!(&app.route, Route::Session(r) if r.handle == "aaaa1111"));
+
+        let prefs = app.prefs.clone();
+        app.sessions.reader.as_mut().unwrap().apply_first_page(
+            Page {
+                hits: vec![sample_hit("kkkkkkkk"), sample_hit("mmmmmmmm")],
+                next: None,
+            },
+            &prefs,
+        );
+
+        let _ = app.handle_key(key("l"), now());
+        assert_eq!(app.active_pane, ActivePane::Right);
+        assert_eq!(app.sessions.reader.as_ref().unwrap().focused_entry, Some(0));
+        let _ = app.handle_key(key("j"), now());
+        assert_eq!(app.sessions.reader.as_ref().unwrap().focused_entry, Some(1));
+        let _ = app.handle_key(key("k"), now());
+        assert_eq!(app.sessions.reader.as_ref().unwrap().focused_entry, Some(0));
+        let _ = app.handle_key(key("h"), now());
+        assert_eq!(app.active_pane, ActivePane::Left);
+
+        let _ = app.navigate(
+            Route::Show(ShowRoute::new(RouteTopic::Default, "mmmmmmmm")),
+            now(),
+        );
+        assert_eq!(app.active_pane, ActivePane::Right);
+        app.apply_show_initial(Shown {
+            entries: vec![ShownEntry {
+                reference: Printed("mmmmmmmm".to_owned()),
+                named: true,
+                redacted: false,
+                docs: vec![
+                    ShownDoc {
+                        kind: Kind::Prompt,
+                        ts: None,
+                        session: None,
+                        tool: None,
+                        text: "doc0".to_owned(),
+                        start: 0,
+                        len: 4,
+                        truncated: false,
+                    },
+                    ShownDoc {
+                        kind: Kind::Response,
+                        ts: None,
+                        session: None,
+                        tool: None,
+                        text: "doc1".to_owned(),
+                        start: 0,
+                        len: 4,
+                        truncated: false,
+                    },
+                ],
+                more: None,
+            }],
+            more_before: false,
+            more_after: false,
+        });
+        assert_eq!(
+            app.show.as_ref().unwrap().focused_doc,
+            Some(("mmmmmmmm".to_owned(), 0))
+        );
+        let _ = app.handle_key(key("j"), now());
+        assert_eq!(
+            app.show.as_ref().unwrap().focused_doc,
+            Some(("mmmmmmmm".to_owned(), 1))
+        );
+        let toggled = app.show.as_mut().unwrap().toggle_focused_doc_collapse();
+        assert_eq!(toggled, Some(("mmmmmmmm".to_owned(), 1, true)));
+        let _ = app.handle_key(key("k"), now());
+        assert_eq!(
+            app.show.as_ref().unwrap().focused_doc,
+            Some(("mmmmmmmm".to_owned(), 0))
+        );
     }
 }

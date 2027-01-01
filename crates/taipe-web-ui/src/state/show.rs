@@ -204,6 +204,7 @@ pub struct ShowState {
     pub loading_later: bool,
     pub error: Option<ViewError>,
     pub ambiguous: Option<AmbiguousState>,
+    pub focused_doc: Option<(String, u32)>,
 }
 
 impl ShowState {
@@ -224,6 +225,7 @@ impl ShowState {
             loading_later: false,
             error: None,
             ambiguous: None,
+            focused_doc: None,
         }
     }
 
@@ -257,6 +259,96 @@ impl ShowState {
             .collect();
         self.more_before = shown.more_before;
         self.more_after = shown.more_after;
+        self.focused_doc = None;
+    }
+
+    pub fn focus_initial_doc(&mut self) -> Option<(&str, u32)> {
+        if let Some((ref entry_ref, doc_idx)) = self.focused_doc
+            && self.entries.iter().any(|e| {
+                e.reference.eq_ignore_ascii_case(entry_ref)
+                    && e.docs.iter().any(|d| d.doc_index == doc_idx)
+            })
+        {
+            return self.focused_doc.as_ref().map(|(r, idx)| (r.as_str(), *idx));
+        }
+        let target = self
+            .entries
+            .iter()
+            .find(|e| e.named)
+            .and_then(|e| e.docs.first().map(|d| (e.reference.clone(), d.doc_index)))
+            .or_else(|| {
+                self.entries
+                    .iter()
+                    .find_map(|e| e.docs.first().map(|d| (e.reference.clone(), d.doc_index)))
+            });
+        self.focused_doc = target;
+        self.focused_doc.as_ref().map(|(r, idx)| (r.as_str(), *idx))
+    }
+
+    pub fn focus_next_doc(&mut self) -> Option<(&str, u32)> {
+        let keys = self.doc_keys();
+        if keys.is_empty() {
+            self.focused_doc = None;
+            return None;
+        }
+        let next = match &self.focused_doc {
+            Some((r, idx)) => {
+                let pos = keys
+                    .iter()
+                    .position(|(kr, ki)| kr.eq_ignore_ascii_case(r) && *ki == *idx);
+                match pos {
+                    Some(i) if i + 1 < keys.len() => keys[i + 1].clone(),
+                    Some(i) => keys[i].clone(),
+                    None => keys[0].clone(),
+                }
+            }
+            None => keys[0].clone(),
+        };
+        self.focused_doc = Some(next);
+        self.focused_doc.as_ref().map(|(r, idx)| (r.as_str(), *idx))
+    }
+
+    pub fn focus_prev_doc(&mut self) -> Option<(&str, u32)> {
+        let keys = self.doc_keys();
+        if keys.is_empty() {
+            self.focused_doc = None;
+            return None;
+        }
+        let prev = match &self.focused_doc {
+            Some((r, idx)) => {
+                let pos = keys
+                    .iter()
+                    .position(|(kr, ki)| kr.eq_ignore_ascii_case(r) && *ki == *idx);
+                match pos {
+                    Some(i) => keys[i.saturating_sub(1)].clone(),
+                    None => keys[0].clone(),
+                }
+            }
+            None => keys[0].clone(),
+        };
+        self.focused_doc = Some(prev);
+        self.focused_doc.as_ref().map(|(r, idx)| (r.as_str(), *idx))
+    }
+
+    pub fn toggle_focused_doc_collapse(&mut self) -> Option<(String, u32, bool)> {
+        let (entry_ref, doc_index) = self.focused_doc.clone()?;
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|e| e.reference.eq_ignore_ascii_case(&entry_ref))?;
+        let doc = entry.docs.iter_mut().find(|d| d.doc_index == doc_index)?;
+        doc.toggle_collapse();
+        Some((entry.reference.clone(), doc_index, doc.collapsed))
+    }
+
+    fn doc_keys(&self) -> Vec<(String, u32)> {
+        let mut keys = Vec::new();
+        for entry in &self.entries {
+            for doc in &entry.docs {
+                keys.push((entry.reference.clone(), doc.doc_index));
+            }
+        }
+        keys
     }
 
     /// Builds a continuation request (`[Load next 32 KiB]`) for either the
@@ -305,7 +397,13 @@ impl ShowState {
         };
 
         if incoming.reference.0.len() > entry.reference.len() {
+            let old_ref = entry.reference.clone();
             entry.reference = incoming.reference.0;
+            if let Some((focused_ref, _)) = &mut self.focused_doc
+                && focused_ref.eq_ignore_ascii_case(&old_ref)
+            {
+                focused_ref.clone_from(&entry.reference);
+            }
         }
         entry.redacted |= incoming.redacted;
         entry.more = incoming.more;

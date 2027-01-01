@@ -46,7 +46,7 @@ use crate::queue::{
     ConnectionPhase, DeliverError, QueryAnswer, QueryPayload, RequestSlot, RetryStatus,
 };
 use crate::route::{Route, RouteTopic};
-use crate::state::{AppEffect, AppState, AuthState, OverscrollTracker};
+use crate::state::{ActivePane, AppEffect, AppState, AuthState, OverscrollTracker};
 use crate::transport::{QueryTransport, TransportError, TransportEvent};
 
 thread_local! {
@@ -679,6 +679,7 @@ impl AppInner {
                         &pane,
                         rt.state.show.as_ref(),
                         false,
+                        rt.state.active_pane == ActivePane::Right,
                         &rt.state.prefs.timezone,
                         &self.time_fmt,
                     );
@@ -1120,6 +1121,7 @@ impl AppInner {
                 &show_pane,
                 rt.state.show.as_ref(),
                 true,
+                rt.state.active_pane == ActivePane::Right,
                 &rt.state.prefs.timezone,
                 &self.time_fmt,
             );
@@ -1180,11 +1182,15 @@ impl AppInner {
             match outcome {
                 Ok(QueryAnswer::Search(page)) => {
                     let prefs = rt.state.prefs.clone();
+                    let focus_right = rt.state.active_pane == ActivePane::Right;
                     if let Some(reader) = &mut rt.state.sessions.reader {
                         if is_load_more {
                             reader.apply_next_page(page, &prefs);
                         } else {
                             reader.apply_first_page(page, &prefs);
+                            if focus_right {
+                                let _ = reader.focus_initial_entry();
+                            }
                         }
                     }
                 }
@@ -1242,6 +1248,7 @@ impl AppInner {
                 &pane,
                 rt.state.show.as_ref(),
                 in_split,
+                rt.state.active_pane == ActivePane::Right,
                 &rt.state.prefs.timezone,
                 &self.time_fmt,
             );
@@ -1395,6 +1402,7 @@ impl AppInner {
                         &pane,
                         Some(show),
                         in_split,
+                        rt.state.active_pane == ActivePane::Right,
                         &rt.state.prefs.timezone,
                         &self.time_fmt,
                     );

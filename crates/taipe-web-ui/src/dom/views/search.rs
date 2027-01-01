@@ -5,8 +5,8 @@ use wasm_bindgen::JsCast;
 use web_sys::{Document, Element, HtmlElement, HtmlOptionElement, HtmlSelectElement};
 
 use crate::dom::el::{
-    append, button, clear_children, el, el_class, el_text, input, set_attr, submit_button,
-    toggle_class,
+    append, button, clear_children, el, el_class, el_text, input, scroll_into_view_nearest,
+    set_attr, submit_button, toggle_class,
 };
 use crate::dom::time::LocalTimeFormatter;
 use crate::dom::views::common::{
@@ -15,7 +15,7 @@ use crate::dom::views::common::{
 };
 use crate::dom::views::show::render_show_into;
 use crate::format::{TimezoneMode, escape};
-use crate::state::{AmbiguousTarget, AppState, TermInputMode, UiPrefs};
+use crate::state::{ActivePane, AmbiguousTarget, AppState, TermInputMode, UiPrefs};
 
 pub fn render_search_into(
     doc: &Document,
@@ -127,7 +127,15 @@ fn render_search_split(doc: &Document, state: &AppState, time_fmt: &LocalTimeFor
         );
     }
 
-    let left = el_class(doc, "div", "split-left");
+    let left = el_class(
+        doc,
+        "div",
+        if state.active_pane == ActivePane::Left {
+            "split-left is-pane-active"
+        } else {
+            "split-left"
+        },
+    );
     set_attr(&left, "data-slot", "hits-pane");
     render_hits_into(doc, &left, state, time_fmt);
     append(&split, &left);
@@ -140,13 +148,22 @@ fn render_search_split(doc: &Document, state: &AppState, time_fmt: &LocalTimeFor
     set_attr(&divider, "data-role", "split-divider");
     append(&split, &divider);
 
-    let right = el_class(doc, "div", "split-right");
+    let right = el_class(
+        doc,
+        "div",
+        if state.active_pane == ActivePane::Right {
+            "split-right is-pane-active"
+        } else {
+            "split-right"
+        },
+    );
     set_attr(&right, "data-slot", "show-pane");
     render_show_into(
         doc,
         &right,
         state.show.as_ref(),
         true,
+        state.active_pane == ActivePane::Right,
         &state.prefs.timezone,
         time_fmt,
     );
@@ -467,6 +484,9 @@ pub fn patch_selected_hit(pane: &Element, selected_index: Option<usize>) {
         };
         let is_selected = target.as_deref() == card.get_attribute("data-hit-index").as_deref();
         toggle_class(&card, "is-selected", is_selected);
+        if is_selected {
+            scroll_into_view_nearest(&card);
+        }
     }
 }
 
