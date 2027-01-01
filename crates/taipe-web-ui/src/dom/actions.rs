@@ -143,13 +143,11 @@ impl AppInner {
                 }
             }
             "select-tz" => {
-                if let Some(raw) = action_el.get_attribute("data-tz") {
-                    let mode = TimezoneMode::from_stored(&raw);
-                    if let TimezoneMode::Named(ref zone) = mode
-                        && !self.time_fmt.is_valid_time_zone(zone)
-                    {
-                        return true;
-                    }
+                if let Some(raw) = action_el.get_attribute("data-tz")
+                    && let Some(mode) = self
+                        .time_fmt
+                        .canonicalize_mode(TimezoneMode::from_stored(&raw))
+                {
                     self.select_timezone_surgically(mode);
                 }
             }
@@ -306,11 +304,12 @@ impl AppInner {
                     self.cancel_aux_contexts();
                     let effects = {
                         let mut rt = self.runtime.borrow_mut();
-                        rt.topic_menu_open = false;
+                        rt.reset_view_ephemeral();
                         rt.full_session_reader = false;
                         rt.state.search_in_session(&handle, now)
                     };
                     self.execute_effects(effects, true);
+                    self.refresh_tz_selector_only();
                     self.render_authenticated_workspace();
                 }
             }
@@ -658,7 +657,23 @@ impl AppInner {
             return;
         }
 
-        if !self.runtime.borrow().state.auth.is_authenticated() {
+        let (authed, modal_open, full_reader) = {
+            let rt = self.runtime.borrow();
+            (
+                rt.state.auth.is_authenticated(),
+                rt.state.shortcuts_modal_open,
+                rt.full_session_reader,
+            )
+        };
+        if !authed {
+            return;
+        }
+        if modal_open && action != ShortcutAction::ToggleShortcutsHelp {
+            ev.prevent_default();
+            return;
+        }
+        if action == ShortcutAction::FocusLeftPane && full_reader {
+            ev.prevent_default();
             return;
         }
         if action == ShortcutAction::ToggleFocusedCard {
@@ -884,6 +899,7 @@ impl AppInner {
                 );
             }
             ShortcutAction::LoadEarlier | ShortcutAction::LoadLater => {
+                self.clear_active_overscroll();
                 if let Ok(Some(show_pane)) = self.root.query_selector("[data-slot=\"show-pane\"]")
                     && let Some(show) = &self.runtime.borrow().state.show
                 {
@@ -896,9 +912,12 @@ impl AppInner {
                 if route_changed {
                     self.cancel_aux_contexts();
                     let mut rt = self.runtime.borrow_mut();
+                    rt.reset_view_ephemeral();
                     if !matches!(rt.state.route, Route::Session(_)) {
                         rt.full_session_reader = false;
                     }
+                    drop(rt);
+                    self.refresh_tz_selector_only();
                 }
                 self.execute_effects(effects, true);
                 if route_changed {
@@ -1252,6 +1271,17 @@ impl AppInner {
         u64::try_from(self.now().as_millisecond()).unwrap_or(0)
     }
 
+    fn clear_active_overscroll(&self) {
+        let prev = {
+            let mut rt = self.runtime.borrow_mut();
+            rt.overscroll_timer = None;
+            rt.overscroll.reset()
+        };
+        if let Some(target) = prev {
+            self.clear_overscroll_visual(target);
+        }
+    }
+
     fn apply_overscroll_visual(&self, target: OverscrollTarget, ratio: f64) {
         let selector = format!("[data-slot=\"{}\"]", target.footer_slot());
         let Ok(Some(footer)) = self.root.query_selector(&selector) else {
@@ -1411,12 +1441,7 @@ impl AppInner {
         self.cancel_aux_contexts();
         let effects = {
             let mut rt = self.runtime.borrow_mut();
-            rt.topic_menu_open = false;
-            rt.tz_menu_open = false;
-            rt.tz_filter.clear();
-            rt.tz_error = None;
-            rt.overscroll = OverscrollTracker::default();
-            rt.overscroll_timer = None;
+            rt.reset_view_ephemeral();
             rt.full_session_reader = false;
             rt.state.go_home(now)
         };
@@ -1431,26 +1456,21 @@ impl AppInner {
             return;
         }
         let direct = TimezoneMode::from_stored(&query);
-        let resolved = match direct {
-            TimezoneMode::Local | TimezoneMode::Utc => Some(direct),
-            TimezoneMode::Named(ref zone) if self.time_fmt.is_valid_time_zone(zone) => Some(direct),
-            TimezoneMode::Named(_) => {
-                let local_name = self.time_fmt.local_zone_name().unwrap_or_default();
-                if matches_timezone_filter("Local", &local_name, &query) {
-                    Some(TimezoneMode::Local)
-                } else if matches_timezone_filter("UTC", "+00:00", &query) {
-                    Some(TimezoneMode::Utc)
-                } else {
-                    self.supported_time_zones
-                        .iter()
-                        .find(|zone| {
-                            !zone.eq_ignore_ascii_case("UTC")
-                                && matches_timezone_filter(zone, "", &query)
-                        })
-                        .map(|zone| TimezoneMode::Named(zone.clone()))
-                }
+        let resolved = self.time_fmt.canonicalize_mode(direct).or_else(|| {
+            let local_name = self.time_fmt.local_zone_name().unwrap_or_default();
+            if matches_timezone_filter("Local", &local_name, &query) {
+                Some(TimezoneMode::Local)
+            } else if matches_timezone_filter("UTC", "+00:00", &query) {
+                Some(TimezoneMode::Utc)
+            } else {
+                self.supported_time_zones
+                    .iter()
+                    .find(|z| {
+                        !z.eq_ignore_ascii_case("UTC") && matches_timezone_filter(z, "", &query)
+                    })
+                    .map(|z| TimezoneMode::Named(z.clone()))
             }
-        };
+        });
         if let Some(mode) = resolved {
             self.select_timezone_surgically(mode);
         } else {
@@ -1472,6 +1492,7 @@ impl AppInner {
             rt.jump_input.clone_from(&raw);
             match rt.state.apply_jump(&raw, now) {
                 Ok(effects) => {
+                    rt.reset_view_ephemeral();
                     rt.jump_error = None;
                     rt.jump_input.clear();
                     if !matches!(rt.state.route, Route::Session(_)) {
@@ -1501,6 +1522,7 @@ impl AppInner {
                     err_el.set_text_content(Some(""));
                 }
                 self.execute_effects(effects, true);
+                self.refresh_tz_selector_only();
                 self.render_authenticated_workspace();
             }
             Err(msg) => {
@@ -1516,11 +1538,12 @@ impl AppInner {
         self.cancel_aux_contexts();
         let effects = {
             let mut rt = self.runtime.borrow_mut();
-            rt.topic_menu_open = false;
+            rt.reset_view_ephemeral();
             rt.full_session_reader = false;
             rt.state.select_topic(topic, now)
         };
         self.execute_effects(effects, true);
+        self.refresh_tz_selector_only();
         self.render_authenticated_workspace();
     }
 
@@ -1661,6 +1684,7 @@ impl AppInner {
         match result {
             Ok(effects) => {
                 self.cancel_aux_contexts();
+                self.clear_active_overscroll();
                 self.render_authenticated_workspace();
                 self.execute_effects(effects, true);
             }
@@ -1699,6 +1723,7 @@ impl AppInner {
     }
 
     fn search_load_more(&self) {
+        self.clear_active_overscroll();
         let req = {
             let mut rt = self.runtime.borrow_mut();
             let topic = rt.state.topics.selected.topic_id();
@@ -1748,6 +1773,7 @@ impl AppInner {
     }
 
     fn sessions_load_more(&self) {
+        self.clear_active_overscroll();
         let req = {
             let mut rt = self.runtime.borrow_mut();
             let topic = rt.state.topics.selected.topic_id();
@@ -1782,6 +1808,7 @@ impl AppInner {
     }
 
     fn session_load_more(&self) {
+        self.clear_active_overscroll();
         let req = {
             let mut rt = self.runtime.borrow_mut();
             let topic = rt.state.topics.selected.topic_id();
@@ -2034,6 +2061,7 @@ impl AppInner {
     }
 
     fn trigger_show_context(&self, earlier: bool) {
+        self.clear_active_overscroll();
         let req = {
             let mut rt = self.runtime.borrow_mut();
             let Some(show) = &mut rt.state.show else {

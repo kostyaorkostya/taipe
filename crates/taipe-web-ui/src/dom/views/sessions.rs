@@ -602,6 +602,10 @@ fn render_session_entry_body_into(
             let more_btn = button(doc, "btn-sm", "Load next 32 KiB", "session-inline-expand");
             set_attr(&more_btn, "data-session-entry-idx", &index.to_string());
             append(&footer, &more_btn);
+        } else if exp.error.is_some() && exp.text.is_empty() {
+            let retry_btn = button(doc, "btn-sm", "Retry full doc", "session-inline-expand");
+            set_attr(&retry_btn, "data-session-entry-idx", &index.to_string());
+            append(&footer, &retry_btn);
         }
         if let Some(err) = &exp.error {
             append(&footer, &el_text(doc, "span", "jump-error", err));

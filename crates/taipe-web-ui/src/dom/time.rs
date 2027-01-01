@@ -63,8 +63,28 @@ impl LocalTimeFormatter {
             .and_then(|v| v.as_string())
     }
 
-    pub fn is_valid_time_zone(&self, time_zone: &str) -> bool {
-        self.cached_formatter(time_zone).is_some()
+    pub fn canonical_time_zone(&self, time_zone: &str) -> Option<String> {
+        let fmt = self.cached_formatter(time_zone)?;
+        let opts = fmt.resolved_options();
+        Reflect::get(&opts, &JsValue::from_str("timeZone"))
+            .ok()
+            .and_then(|v| v.as_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn canonicalize_mode(&self, mode: TimezoneMode) -> Option<TimezoneMode> {
+        match mode {
+            TimezoneMode::Local => Some(TimezoneMode::Local),
+            TimezoneMode::Utc => Some(TimezoneMode::Utc),
+            TimezoneMode::Named(zone) => {
+                let canon = self.canonical_time_zone(&zone)?;
+                if canon.eq_ignore_ascii_case("UTC") || canon.eq_ignore_ascii_case("Etc/UTC") {
+                    Some(TimezoneMode::Utc)
+                } else {
+                    Some(TimezoneMode::Named(canon))
+                }
+            }
+        }
     }
 
     pub fn short_label(&self, mode: &TimezoneMode, now_ms: i64) -> String {

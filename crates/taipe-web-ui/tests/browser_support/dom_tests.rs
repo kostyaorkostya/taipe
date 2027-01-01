@@ -3959,3 +3959,216 @@ fn dom_slash_focuses_search_from_sessions_show_and_session_reader() {
         .unwrap();
     assert_eq!(doc.active_element().as_ref(), Some(&from_show_in));
 }
+
+#[wasm_bindgen_test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies Full-mode h lock, modal shortcut gating, canonical TZ, manual load overscroll clear, and inline expand retry"
+)]
+fn dom_review_edge_cases_full_mode_modal_canonical_tz_and_inline_retry() {
+    clear_storage();
+    let fail_next_show = Rc::new(RefCell::new(true));
+    let fail_next_show_resp = Rc::clone(&fail_next_show);
+    let full_text = "full-recovered-body-after-retry-past-snippet".to_owned();
+    let full_len = full_text.len() as u64;
+    let full_text_clone = full_text.clone();
+    let c_next = SealedCursor::new(b"sess-p2".to_vec().into()).unwrap();
+
+    let server_priv = [0x76; KEY_LEN];
+    let network = MockNetwork::new(server_priv, Limits { max_in_flight: 2 }, 60_000_000_000);
+    network.set_responder(move |req| match req {
+        DecodedRequest::List => MockReply::Answer(Answer::List(TopicPage {
+            topics: vec![ListedTopic {
+                id: TopicId([0xaa; 16]),
+                name: "agents".to_owned(),
+                capabilities: Capabilities {
+                    read: true,
+                    search: true,
+                },
+            }],
+            more: false,
+        })),
+        DecodedRequest::Search { args, .. } => {
+            if args.query.collapse.is_some() {
+                MockReply::Answer(Answer::Search(Page {
+                    hits: vec![
+                        Hit {
+                            reference: Printed("aaaaaaaa".to_owned()),
+                            kind: Kind::Prompt,
+                            tool: None,
+                            session: Some(Printed("1111aaaa".to_owned())),
+                            ts: Some(DocTimestamp(1_768_507_200_000)),
+                            snippet: Snippet {
+                                text: "session one".to_owned(),
+                                start: 0,
+                                matches: Vec::new(),
+                            },
+                            len: 11,
+                            truncated: false,
+                        },
+                        Hit {
+                            reference: Printed("bbbbbbbb".to_owned()),
+                            kind: Kind::Prompt,
+                            tool: None,
+                            session: Some(Printed("2222bbbb".to_owned())),
+                            ts: Some(DocTimestamp(1_768_507_200_000)),
+                            snippet: Snippet {
+                                text: "session two".to_owned(),
+                                start: 0,
+                                matches: Vec::new(),
+                            },
+                            len: 11,
+                            truncated: false,
+                        },
+                    ],
+                    next: None,
+                }))
+            } else {
+                MockReply::Answer(Answer::Search(Page {
+                    hits: vec![Hit {
+                        reference: Printed("mmmmmmmm".to_owned()),
+                        kind: Kind::ToolOutput,
+                        tool: Some("Bash".to_owned()),
+                        session: Some(Printed("1111aaaa".to_owned())),
+                        ts: Some(DocTimestamp(1_768_507_200_000)),
+                        snippet: Snippet {
+                            text: "full-recovered".to_owned(),
+                            start: 0,
+                            matches: Vec::new(),
+                        },
+                        len: full_len,
+                        truncated: false,
+                    }],
+                    next: Some(c_next.clone()),
+                }))
+            }
+        }
+        DecodedRequest::Show { .. } => {
+            if *fail_next_show_resp.borrow() {
+                *fail_next_show_resp.borrow_mut() = false;
+                MockReply::Fail(Unauthenticated::Deadline)
+            } else {
+                MockReply::Answer(Answer::Show(Shown {
+                    entries: vec![ShownEntry {
+                        reference: Printed("mmmmmmmm".to_owned()),
+                        named: true,
+                        redacted: false,
+                        docs: vec![ShownDoc {
+                            kind: Kind::ToolOutput,
+                            tool: Some("Bash".to_owned()),
+                            session: Some(Printed("1111aaaa".to_owned())),
+                            ts: Some(DocTimestamp(1_768_507_200_000)),
+                            text: full_text_clone.clone(),
+                            start: 0,
+                            len: full_len,
+                            truncated: false,
+                        }],
+                        more: None,
+                    }],
+                    more_before: false,
+                    more_after: false,
+                }))
+            }
+        }
+    });
+
+    let clock = ManualClock::new(1_000);
+    let m = mount_app(&network, &clock, LocalTimeFormatter::browser(), None);
+    let _ = sign_in_with_json(&m.root, server_priv);
+    let win = web_sys::window().unwrap();
+
+    click(&m.root, "[data-action=\"toggle-tz-menu\"]");
+    set_input(
+        &m.root,
+        "[data-role=\"tz-filter-input\"]",
+        "america/new_york",
+    );
+    submit_form(&m.root, "form[data-action=\"tz-filter-submit\"]");
+    assert_eq!(
+        m.root
+            .query_selector("[data-slot=\"tz-toggle\"]")
+            .unwrap()
+            .unwrap()
+            .get_attribute("title")
+            .as_deref(),
+        Some("Display timezone: America/New_York")
+    );
+
+    click(&m.root, "[data-action=\"toggle-tz-menu\"]");
+    assert!(
+        m.root
+            .query_selector("[data-action=\"select-tz\"][data-tz=\"America/New_York\"].is-selected")
+            .unwrap()
+            .is_some()
+    );
+    press_key(&win, "Escape");
+
+    press_key(&win, "2");
+    click(&m.root, ".session-item[data-session-handle=\"1111aaaa\"]");
+    click(&m.root, "[data-action=\"session-toggle-full\"]");
+    press_key(&win, "h");
+    press_key(&win, "j");
+    assert!(
+        m.app.current_hash().ends_with("/session/1111aaaa"),
+        "h in Full session reader must not switch focus to the hidden left sessions list"
+    );
+
+    let reader_pane = m
+        .root
+        .query_selector("[data-slot=\"session-reader-pane\"]")
+        .unwrap()
+        .unwrap();
+    clock.advance(200);
+    dispatch_wheel(&reader_pane, 100.0);
+    let footer = m
+        .root
+        .query_selector("[data-slot=\"session-reader-footer\"]")
+        .unwrap()
+        .unwrap();
+    assert!(footer.class_list().contains("is-overscrolling"));
+    click(&m.root, "[data-action=\"session-load-more\"]");
+    assert!(
+        !footer.class_list().contains("is-overscrolling"),
+        "clicking Load more manually must clear active overscroll indicator"
+    );
+
+    let card = m
+        .root
+        .query_selector(".session-entry[data-session-entry-idx=\"0\"]")
+        .unwrap()
+        .unwrap();
+    click(
+        &m.root,
+        ".session-entry[data-session-entry-idx=\"0\"] .session-entry-header",
+    );
+    click(
+        &m.root,
+        ".session-entry[data-session-entry-idx=\"0\"] .session-entry-header",
+    );
+    assert!(
+        card.query_selector("[data-action=\"session-inline-expand\"]")
+            .unwrap()
+            .is_some(),
+        "failed inline expansion must expose a Retry full doc button"
+    );
+    click(
+        &m.root,
+        ".session-entry[data-session-entry-idx=\"0\"] [data-action=\"session-inline-expand\"]",
+    );
+    assert_eq!(
+        card.query_selector(".doc-body")
+            .unwrap()
+            .unwrap()
+            .text_content()
+            .as_deref(),
+        Some(full_text.as_str())
+    );
+
+    press_key(&win, "?");
+    press_key(&win, "/");
+    assert!(
+        m.app.current_hash().ends_with("/session/1111aaaa"),
+        "shortcuts must not run while shortcuts modal is open"
+    );
+    press_key(&win, "Escape");
+}

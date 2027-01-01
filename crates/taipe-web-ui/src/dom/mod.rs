@@ -169,13 +169,19 @@ pub(crate) struct UiRuntime {
 }
 
 impl UiRuntime {
-    pub(crate) fn reset_session_ephemeral(&mut self) {
-        self.active_retry = None;
-        self.aux_contexts.clear();
+    pub(crate) fn reset_view_ephemeral(&mut self) {
         self.topic_menu_open = false;
         self.tz_menu_open = false;
         self.tz_filter.clear();
         self.tz_error = None;
+        self.overscroll = OverscrollTracker::default();
+        self.overscroll_timer = None;
+    }
+
+    pub(crate) fn reset_session_ephemeral(&mut self) {
+        self.active_retry = None;
+        self.aux_contexts.clear();
+        self.reset_view_ephemeral();
         self.full_session_reader = false;
         self.jump_input.clear();
         self.jump_error = None;
@@ -183,8 +189,6 @@ impl UiRuntime {
         self.last_copied = None;
         self.topics_loading_more = false;
         self.dragging_split = false;
-        self.overscroll = OverscrollTracker::default();
-        self.overscroll_timer = None;
         self.toast_timer = None;
         self.toast_seq = self.toast_seq.wrapping_add(1);
     }
@@ -245,11 +249,10 @@ impl WebUiApp {
             .ok_or_else(|| JsValue::from_str("document is unavailable"))?;
 
         let mut prefs = load_prefs_from_storage(&window);
-        if let TimezoneMode::Named(zone) = &prefs.timezone
-            && !options.time_formatter.is_valid_time_zone(zone)
-        {
-            prefs.timezone = TimezoneMode::Local;
-        }
+        prefs.timezone = options
+            .time_formatter
+            .canonicalize_mode(prefs.timezone)
+            .unwrap_or(TimezoneMode::Local);
         let supported_time_zones = LocalTimeFormatter::supported_time_zones();
         let initial_hash = options.initial_hash.unwrap_or_else(|| {
             if options.sync_location_hash {
@@ -541,12 +544,7 @@ impl AppInner {
         self.cancel_aux_contexts();
         let effects = {
             let mut rt = self.runtime.borrow_mut();
-            rt.topic_menu_open = false;
-            rt.tz_menu_open = false;
-            rt.tz_filter.clear();
-            rt.tz_error = None;
-            rt.overscroll = OverscrollTracker::default();
-            rt.overscroll_timer = None;
+            rt.reset_view_ephemeral();
             if !matches!(route, Route::Session(_)) {
                 rt.full_session_reader = false;
             }
