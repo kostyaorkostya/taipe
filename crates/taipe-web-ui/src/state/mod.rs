@@ -479,6 +479,17 @@ impl AppState {
         }
     }
 
+    pub fn go_home(&mut self, now: JiffTimestamp) -> Vec<AppEffect> {
+        let topic = self.topics.selected;
+        self.navigate(
+            Route::Search(SearchRoute {
+                topic,
+                ..SearchRoute::default()
+            }),
+            now,
+        )
+    }
+
     /// Selects `topic`, resetting cursor and split selection on `Search` and
     /// `Sessions`, or switching from `Session` and `Show` to an empty `Search`
     /// on `topic`.
@@ -2351,5 +2362,37 @@ mod tests {
             AppEffect::Enqueue { slot: RequestSlot::Sessions, payload }
                 if matches!(payload.as_ref(), QueryPayload::Search { topic: Some(id), .. } if *id == topic_a_id)
         )));
+    }
+
+    #[test]
+    fn go_home_resets_to_empty_search_on_current_topic() {
+        let mut app = AppState::default();
+        let _ = app.on_authenticated(now());
+        let topic_a = RouteTopic::Id(TOPIC_A.parse().unwrap());
+        let _ = app.navigate(
+            Route::Search(SearchRoute {
+                topic: topic_a,
+                terms: vec!["panic".to_owned()],
+                selected: Some("mmmmmmmm".to_owned()),
+                ..SearchRoute::default()
+            }),
+            now(),
+        );
+        app.search_form.filters_expanded = true;
+
+        let effects = app.go_home(now());
+        assert_eq!(
+            app.route,
+            Route::Search(SearchRoute {
+                topic: topic_a,
+                ..SearchRoute::default()
+            })
+        );
+        assert_eq!(app.topics.selected, topic_a);
+        assert_eq!(app.search_form.query_input, "");
+        assert!(!app.search_form.filters_expanded);
+        assert_eq!(app.hits.hits.len(), 0);
+        assert!(app.show.is_none());
+        assert!(effects.contains(&AppEffect::SetHash(format!("#/t/{TOPIC_A}/search"))));
     }
 }

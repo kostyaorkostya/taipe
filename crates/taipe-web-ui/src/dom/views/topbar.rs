@@ -28,7 +28,9 @@ pub fn render_top_bar(
     manual_topic_error: Option<&str>,
 ) -> Element {
     let header = el_class(doc, "header", "top-bar");
-    append(&header, &el_text(doc, "span", "brand", "taipe"));
+    let brand = button(doc, "btn-ghost brand", "taipe", "go-home");
+    set_attr(&brand, "title", "Go to clean search");
+    append(&header, &brand);
 
     let topic_host = el_class(doc, "div", "topic-selector");
     set_attr(&topic_host, "data-slot", "topic-selector");

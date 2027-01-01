@@ -101,6 +101,7 @@ impl AppInner {
 
     fn dispatch_chrome_click(&self, action: &str, action_el: &Element) -> bool {
         match action {
+            "go-home" => self.go_home(),
             "toggle-topic-menu" => {
                 let mut rt = self.runtime.borrow_mut();
                 rt.topic_menu_open = !rt.topic_menu_open;
@@ -1132,6 +1133,25 @@ impl AppInner {
             Ok(topic) => self.select_topic(topic),
             Err(()) => self.refresh_topic_selector_only(),
         }
+    }
+
+    fn go_home(&self) {
+        let now = self.now();
+        self.cancel_aux_contexts();
+        let effects = {
+            let mut rt = self.runtime.borrow_mut();
+            rt.topic_menu_open = false;
+            rt.tz_menu_open = false;
+            rt.tz_filter.clear();
+            rt.tz_error = None;
+            rt.overscroll = OverscrollTracker::default();
+            rt.overscroll_timer = None;
+            rt.full_session_reader = false;
+            rt.state.go_home(now)
+        };
+        self.execute_effects(effects, true);
+        self.refresh_tz_selector_only();
+        self.render_authenticated_workspace();
     }
 
     fn handle_tz_filter_submit(&self) {

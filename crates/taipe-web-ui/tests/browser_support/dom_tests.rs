@@ -3534,3 +3534,98 @@ fn dom_sticky_overscroll_triggers_earlier_later_and_load_more() {
             .contains("session-page-2")
     );
 }
+
+#[wasm_bindgen_test]
+fn dom_brand_click_navigates_to_clean_search_on_current_topic() {
+    clear_storage();
+    let topic_b = "ffeeddccbbaa99887766554433221100";
+    let server_priv = [0x73; KEY_LEN];
+    let network = MockNetwork::new(server_priv, Limits { max_in_flight: 2 }, 60_000_000_000);
+    network.set_responder(move |req| match req {
+        DecodedRequest::List => MockReply::Answer(Answer::List(TopicPage {
+            topics: vec![
+                ListedTopic {
+                    id: TopicId([0xaa; 16]),
+                    name: "topic-a".to_owned(),
+                    capabilities: Capabilities {
+                        read: true,
+                        search: true,
+                    },
+                },
+                ListedTopic {
+                    id: topic_b.parse::<taipe_query_cli::HexTopicId>().unwrap().0,
+                    name: "topic-b".to_owned(),
+                    capabilities: Capabilities {
+                        read: true,
+                        search: true,
+                    },
+                },
+            ],
+            more: false,
+        })),
+        DecodedRequest::Search { .. } => MockReply::Answer(Answer::Search(Page {
+            hits: vec![Hit {
+                reference: Printed("mmmmmmmm".to_owned()),
+                kind: Kind::Prompt,
+                tool: None,
+                session: Some(Printed("0d54d8fc".to_owned())),
+                ts: Some(DocTimestamp(1_768_507_200_000)),
+                snippet: Snippet {
+                    text: "hello".to_owned(),
+                    start: 0,
+                    matches: Vec::new(),
+                },
+                len: 5,
+                truncated: false,
+            }],
+            next: None,
+        })),
+        DecodedRequest::Show { .. } => MockReply::Answer(Answer::Show(Shown {
+            entries: vec![ShownEntry {
+                reference: Printed("mmmmmmmm".to_owned()),
+                named: true,
+                redacted: false,
+                docs: vec![ShownDoc {
+                    kind: Kind::Prompt,
+                    tool: None,
+                    session: Some(Printed("0d54d8fc".to_owned())),
+                    ts: Some(DocTimestamp(1_768_507_200_000)),
+                    text: "hello".to_owned(),
+                    start: 0,
+                    len: 5,
+                    truncated: false,
+                }],
+                more: None,
+            }],
+            more_before: false,
+            more_after: false,
+        })),
+    });
+
+    let clock = ManualClock::new(1_000);
+    let m = mount_app(&network, &clock, LocalTimeFormatter::browser(), None);
+    let _ = sign_in_with_json(&m.root, server_priv);
+
+    click(&m.root, "[data-action=\"toggle-topic-menu\"]");
+    click(
+        &m.root,
+        &format!("[data-action=\"select-topic-item\"][data-topic-id=\"{topic_b}\"]"),
+    );
+    click(&m.root, "[data-action=\"tab-sessions\"]");
+    click(&m.root, ".session-item[data-session-handle=\"0d54d8fc\"]");
+    assert_eq!(
+        m.app.current_hash(),
+        format!("#/t/{topic_b}/session/0d54d8fc")
+    );
+
+    click(&m.root, "[data-action=\"go-home\"]");
+    assert_eq!(m.app.current_hash(), format!("#/t/{topic_b}/search"));
+    let query_in: HtmlInputElement = m
+        .root
+        .query_selector("[data-role=\"search-query-input\"]")
+        .unwrap()
+        .unwrap()
+        .unchecked_into();
+    assert_eq!(query_in.value(), "");
+    assert!(m.root.query_selector(".hit-card").unwrap().is_none());
+}
