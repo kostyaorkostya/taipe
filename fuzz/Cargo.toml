@@ -12,7 +12,7 @@ cargo-fuzz = true
 blake3 = "1.8.9"
 bytes = "1.12.2"
 httparse = "1.10.1"
-jiff = "1.1.1"
+jiff = "1.2.0"
 libfuzzer-sys = "0.4.13"
 prost = "0.14.6"
 serde = { version = "1.0.230", features = ["derive"] }
@@ -27,7 +27,7 @@ taipe-roles = { path = "../crates/taipe-roles" }
 taipe-web = { path = "../crates/taipe-web" }
 taipe-wire = { path = "../crates/taipe-wire" }
 zeroize = "1.9.2"
-zstd = { version = "0.14.5", default-features = false }
+zstd = { version = "0.14.6", default-features = false }
 
 [[bin]]
 name = "parse_claude_code"

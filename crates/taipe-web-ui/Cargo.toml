@@ -22,10 +22,10 @@ zeroize.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { workspace = true, features = ["wasm_js"] }
-js-sys = "0.3.107"
-wasm-bindgen = "0.2.130"
-wasm-bindgen-futures = "0.4.80"
-web-sys = { version = "0.3.107", features = [
+js-sys = "0.3.109"
+wasm-bindgen = "0.2.132"
+wasm-bindgen-futures = "0.4.82"
+web-sys = { version = "0.3.109", features = [
     "AddEventListenerOptions",
     "BinaryType",
     "Clipboard",
@@ -80,7 +80,7 @@ web-sys = { version = "0.3.107", features = [
 proptest.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
-wasm-bindgen-test = "0.3.80"
+wasm-bindgen-test = "0.3.82"
 
 [lints]
 workspace = true
