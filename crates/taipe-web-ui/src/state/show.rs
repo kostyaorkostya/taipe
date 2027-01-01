@@ -330,6 +330,12 @@ impl ShowState {
         self.focused_doc.as_ref().map(|(r, idx)| (r.as_str(), *idx))
     }
 
+    pub fn focus_last_doc(&mut self) -> Option<(&str, u32)> {
+        let last = self.doc_keys().pop()?;
+        self.focused_doc = Some(last);
+        self.focused_doc.as_ref().map(|(r, idx)| (r.as_str(), *idx))
+    }
+
     pub fn toggle_focused_doc_collapse(&mut self) -> Option<(String, u32, bool)> {
         let (entry_ref, doc_index) = self.focused_doc.clone()?;
         let entry = self
@@ -1053,6 +1059,7 @@ mod tests {
         let mut show = ShowState::new(&ShowRoute::new(RouteTopic::Default, "mmmmmmmm"));
         assert_eq!(show.focus_next_doc(), None);
         assert_eq!(show.focus_prev_doc(), None);
+        assert_eq!(show.focus_last_doc(), None);
         assert_eq!(show.toggle_focused_doc_collapse(), None);
 
         show.apply_initial(

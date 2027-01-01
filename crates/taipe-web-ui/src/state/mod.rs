@@ -1058,6 +1058,7 @@ impl AppState {
             }
             ShortcutAction::SelectNext => self.step_selection(true, now),
             ShortcutAction::SelectPrev => self.step_selection(false, now),
+            ShortcutAction::SelectLast => self.select_last(now),
             ShortcutAction::LoadEarlier => {
                 if matches!(self.route, Route::Search(_) | Route::Show(_)) {
                     self.enqueue_show_context(true)
@@ -1155,6 +1156,51 @@ impl AppState {
                     self.sessions.prev_session_handle()
                 };
                 let Some(handle) = handle else {
+                    return Vec::new();
+                };
+                if let Route::Session(existing) = &self.route
+                    && existing.handle.eq_ignore_ascii_case(&handle)
+                {
+                    return Vec::new();
+                }
+                let topic = self.topics.selected;
+                self.navigate(Route::Session(SessionRoute::new(topic, handle)), now)
+            }
+        }
+    }
+
+    fn select_last(&mut self, now: JiffTimestamp) -> Vec<AppEffect> {
+        match self.route {
+            Route::Search(_) => {
+                if self.active_pane == ActivePane::Right {
+                    if let Some(show) = &mut self.show {
+                        let _ = show.focus_last_doc();
+                    }
+                    return Vec::new();
+                }
+                let prev = self.hits.selected_index;
+                let hit_ref = self.hits.select_last().map(|hit| hit.reference.0.clone());
+                if self.hits.selected_index == prev {
+                    return Vec::new();
+                }
+                hit_ref.map_or_else(Vec::new, |r| self.open_split_show(r))
+            }
+            Route::Show(_) => {
+                self.active_pane = ActivePane::Right;
+                if let Some(show) = &mut self.show {
+                    let _ = show.focus_last_doc();
+                }
+                Vec::new()
+            }
+            Route::Sessions(_) | Route::Session(_) => {
+                if self.active_pane == ActivePane::Right && matches!(self.route, Route::Session(_))
+                {
+                    if let Some(reader) = &mut self.sessions.reader {
+                        let _ = reader.focus_last_entry();
+                    }
+                    return Vec::new();
+                }
+                let Some(handle) = self.sessions.last_session_handle() else {
                     return Vec::new();
                 };
                 if let Route::Session(existing) = &self.route
@@ -2768,5 +2814,158 @@ mod tests {
             next: None,
         });
         assert_eq!(app.handle_key(key("j"), now()), []);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies Shift+G jump-to-last across Search hits, Show docs, Sessions list, and Session reader"
+    )]
+    fn shift_g_jumps_focus_to_last_item_in_active_pane() {
+        let mut app = AppState::default();
+        let _ = app.on_authenticated(now());
+        let topic_a = RouteTopic::Id(TOPIC_A.parse().unwrap());
+        let key = |k: &'static str| KeyInput {
+            key: k,
+            ctrl: false,
+            alt: false,
+            meta: false,
+            input_focused: false,
+        };
+
+        let _ = app.navigate(
+            Route::Search(SearchRoute {
+                topic: topic_a,
+                terms: vec!["q".to_owned()],
+                ..SearchRoute::default()
+            }),
+            now(),
+        );
+        assert_eq!(app.handle_key(key("G"), now()), []);
+        let _ = app.on_search_page(
+            Page {
+                hits: vec![
+                    sample_hit("zzzzzzzz"),
+                    sample_hit("yyyyyyyy"),
+                    sample_hit("xxxxxxxx"),
+                ],
+                next: None,
+            },
+            false,
+        );
+        let effects = app.handle_key(key("G"), now());
+        assert_eq!(app.hits.selected_index, Some(2));
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            AppEffect::Enqueue {
+                slot: RequestSlot::Show,
+                ..
+            }
+        )));
+        assert_eq!(app.handle_key(key("G"), now()), []);
+
+        app.apply_show_initial(Shown {
+            entries: vec![ShownEntry {
+                reference: Printed("xxxxxxxx".to_owned()),
+                named: true,
+                redacted: false,
+                docs: vec![
+                    ShownDoc {
+                        kind: Kind::Prompt,
+                        ts: None,
+                        session: None,
+                        tool: None,
+                        text: "d0".to_owned(),
+                        start: 0,
+                        len: 2,
+                        truncated: false,
+                    },
+                    ShownDoc {
+                        kind: Kind::Response,
+                        ts: None,
+                        session: None,
+                        tool: None,
+                        text: "d1".to_owned(),
+                        start: 0,
+                        len: 2,
+                        truncated: false,
+                    },
+                ],
+                more: None,
+            }],
+            more_before: false,
+            more_after: false,
+        });
+        let _ = app.handle_key(key("l"), now());
+        assert_eq!(app.handle_key(key("G"), now()), []);
+        assert_eq!(
+            app.show.as_ref().unwrap().focused_doc,
+            Some(("xxxxxxxx".to_owned(), 1))
+        );
+
+        let _ = app.navigate(Route::Show(ShowRoute::new(topic_a, "xxxxxxxx")), now());
+        app.apply_show_initial(Shown {
+            entries: vec![ShownEntry {
+                reference: Printed("xxxxxxxx".to_owned()),
+                named: true,
+                redacted: false,
+                docs: vec![
+                    ShownDoc {
+                        kind: Kind::Prompt,
+                        ts: None,
+                        session: None,
+                        tool: None,
+                        text: "d0".to_owned(),
+                        start: 0,
+                        len: 2,
+                        truncated: false,
+                    },
+                    ShownDoc {
+                        kind: Kind::Response,
+                        ts: None,
+                        session: None,
+                        tool: None,
+                        text: "d1".to_owned(),
+                        start: 0,
+                        len: 2,
+                        truncated: false,
+                    },
+                ],
+                more: None,
+            }],
+            more_before: false,
+            more_after: false,
+        });
+        assert_eq!(app.handle_key(key("G"), now()), []);
+        assert_eq!(
+            app.show.as_ref().unwrap().focused_doc,
+            Some(("xxxxxxxx".to_owned(), 1))
+        );
+
+        let _ = app.navigate(Route::Sessions(SessionsRoute::default()), now());
+        assert_eq!(app.handle_key(key("G"), now()), []);
+        let mut s1 = sample_hit("zzzzzzzz");
+        s1.session = Some(Printed("aaaa1111".to_owned()));
+        let mut s2 = sample_hit("yyyyyyyy");
+        s2.session = Some(Printed("bbbb2222".to_owned()));
+        app.sessions.apply_list_first_page(Page {
+            hits: vec![s1, s2],
+            next: None,
+        });
+        let _ = app.handle_key(key("G"), now());
+        assert!(matches!(&app.route, Route::Session(r) if r.handle == "bbbb2222"));
+        assert_eq!(app.handle_key(key("G"), now()), []);
+
+        let prefs = app.prefs.clone();
+        app.sessions.reader.as_mut().unwrap().apply_first_page(
+            Page {
+                hits: vec![sample_hit("kkkkkkkk"), sample_hit("mmmmmmmm")],
+                next: None,
+            },
+            &prefs,
+        );
+        let _ = app.handle_key(key("l"), now());
+        assert_eq!(app.handle_key(key("G"), now()), []);
+        assert_eq!(app.sessions.reader.as_ref().unwrap().focused_entry, Some(1));
     }
 }

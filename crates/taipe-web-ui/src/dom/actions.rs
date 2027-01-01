@@ -873,8 +873,15 @@ impl AppInner {
             ShortcutAction::FocusLeftPane | ShortcutAction::FocusRightPane => {
                 self.patch_pane_and_card_focus();
             }
-            ShortcutAction::SelectNext | ShortcutAction::SelectPrev => {
-                self.apply_selection_shortcut_ui(prev_route, prev_selected, effects);
+            ShortcutAction::SelectNext
+            | ShortcutAction::SelectPrev
+            | ShortcutAction::SelectLast => {
+                self.apply_selection_shortcut_ui(
+                    prev_route,
+                    prev_selected,
+                    action == ShortcutAction::SelectLast,
+                    effects,
+                );
             }
             ShortcutAction::LoadEarlier | ShortcutAction::LoadLater => {
                 if let Ok(Some(show_pane)) = self.root.query_selector("[data-slot=\"show-pane\"]")
@@ -940,6 +947,7 @@ impl AppInner {
         &self,
         prev_route: &Route,
         prev_selected: Option<usize>,
+        scroll_to_bottom: bool,
         effects: Vec<crate::state::AppEffect>,
     ) {
         let (route, active_pane, selected_hit, active_session) = {
@@ -951,7 +959,7 @@ impl AppInner {
                 rt.state.sessions.reader.as_ref().map(|r| r.handle.clone()),
             )
         };
-        match route {
+        let active_pane_slot = match route {
             Route::Search(_) if active_pane == ActivePane::Left => {
                 if !effects.is_empty() {
                     self.cancel_aux_contexts();
@@ -978,6 +986,7 @@ impl AppInner {
                     }
                 }
                 self.execute_effects(effects, true);
+                Some("hits-pane")
             }
             Route::Session(_) if active_pane == ActivePane::Left => {
                 if &route != prev_route {
@@ -1003,11 +1012,23 @@ impl AppInner {
                     }
                 }
                 self.execute_effects(effects, true);
+                Some("sessions-list-pane")
             }
-            Route::Search(_) | Route::Show(_) | Route::Session(_) => {
+            Route::Search(_) | Route::Show(_) => {
                 self.patch_pane_and_card_focus();
+                Some("show-pane")
             }
-            Route::Sessions(_) => {}
+            Route::Session(_) => {
+                self.patch_pane_and_card_focus();
+                Some("session-reader-pane")
+            }
+            Route::Sessions(_) => None,
+        };
+        if scroll_to_bottom
+            && let Some(slot) = active_pane_slot
+            && let Ok(Some(pane)) = self.root.query_selector(&format!("[data-slot=\"{slot}\"]"))
+        {
+            pane.set_scroll_top(pane.scroll_height());
         }
     }
 

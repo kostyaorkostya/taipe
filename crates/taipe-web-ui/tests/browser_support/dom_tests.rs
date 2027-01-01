@@ -3840,6 +3840,17 @@ fn dom_vim_navigation_in_sessions_and_show_panes() {
     assert!(!card_1.class_list().contains("is-focused"));
     press_key(&win, "k");
     assert!(m.app.current_hash().ends_with("/session/1111aaaa"));
+
+    press_key(&win, "G");
+    assert!(m.app.current_hash().ends_with("/session/2222bbbb"));
+    press_key(&win, "l");
+    press_key(&win, "G");
+    let last_card = m
+        .root
+        .query_selector(".session-entry[data-session-entry-idx=\"1\"]")
+        .unwrap()
+        .unwrap();
+    assert!(last_card.class_list().contains("is-focused"));
 }
 
 #[wasm_bindgen_test]

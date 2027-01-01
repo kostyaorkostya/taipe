@@ -464,6 +464,7 @@ pub fn render_shortcuts_modal(doc: &Document, open: bool) -> Element {
         ("1 / 2", "Switch between Search and Sessions"),
         ("h / l", "Focus left list / right reader pane"),
         ("j / k", "Select next / previous item in active pane"),
+        ("G", "Jump to last item in active pane"),
         ("Enter / Space", "Expand / collapse focused card"),
         ("[ / ]", "Load 10 earlier / later entries in Show"),
         ("c", "Copy current view as taipe CLI command"),

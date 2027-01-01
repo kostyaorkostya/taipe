@@ -24,6 +24,7 @@ pub enum ShortcutAction {
     FocusRightPane,
     SelectNext,
     SelectPrev,
+    SelectLast,
     ToggleFocusedCard,
     LoadEarlier,
     LoadLater,
@@ -57,6 +58,7 @@ impl ShortcutAction {
             "l" => Some(Self::FocusRightPane),
             "j" => Some(Self::SelectNext),
             "k" => Some(Self::SelectPrev),
+            "G" => Some(Self::SelectLast),
             "Enter" | " " => Some(Self::ToggleFocusedCard),
             "[" => Some(Self::LoadEarlier),
             "]" => Some(Self::LoadLater),
@@ -93,6 +95,7 @@ mod tests {
             ("l", ShortcutAction::FocusRightPane),
             ("j", ShortcutAction::SelectNext),
             ("k", ShortcutAction::SelectPrev),
+            ("G", ShortcutAction::SelectLast),
             ("Enter", ShortcutAction::ToggleFocusedCard),
             (" ", ShortcutAction::ToggleFocusedCard),
             ("[", ShortcutAction::LoadEarlier),
@@ -111,7 +114,7 @@ mod tests {
     #[test]
     fn ignores_shortcuts_when_input_focused_except_escape_and_ignores_modifiers() {
         for raw in [
-            "/", "g", "f", "1", "2", "h", "l", "j", "k", "Enter", " ", "[", "]", "c", "?",
+            "/", "g", "f", "1", "2", "h", "l", "j", "k", "G", "Enter", " ", "[", "]", "c", "?",
         ] {
             let focused = KeyInput {
                 input_focused: true,

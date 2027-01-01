@@ -232,6 +232,12 @@ impl SessionReaderState {
         Some(prev)
     }
 
+    pub fn focus_last_entry(&mut self) -> Option<usize> {
+        let last = self.entries.len().checked_sub(1)?;
+        self.focused_entry = Some(last);
+        Some(last)
+    }
+
     pub fn cycle_entry(&mut self, index: usize) -> SessionEntryToggle {
         let Some(item) = self.entries.get_mut(index) else {
             return SessionEntryToggle::NoOp;
@@ -615,6 +621,12 @@ impl SessionsState {
         };
         self.sessions
             .get(prev_idx)
+            .and_then(|hit| hit.session.as_ref().map(|s| s.0.clone()))
+    }
+
+    pub fn last_session_handle(&self) -> Option<String> {
+        self.sessions
+            .last()
             .and_then(|hit| hit.session.as_ref().map(|s| s.0.clone()))
     }
 
@@ -1076,6 +1088,7 @@ mod tests {
         assert_eq!(reader.focus_initial_entry(), None);
         assert_eq!(reader.focus_next_entry(), None);
         assert_eq!(reader.focus_prev_entry(), None);
+        assert_eq!(reader.focus_last_entry(), None);
 
         reader.apply_first_page(
             Page {

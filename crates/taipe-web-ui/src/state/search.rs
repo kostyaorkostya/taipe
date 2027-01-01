@@ -738,6 +738,12 @@ impl HitsState {
         self.hits.get(prev)
     }
 
+    pub fn select_last(&mut self) -> Option<&Hit> {
+        let last = self.hits.len().checked_sub(1)?;
+        self.selected_index = Some(last);
+        self.hits.get(last)
+    }
+
     pub fn selected_reference(&self) -> Option<&str> {
         self.selected_index
             .and_then(|idx| self.hits.get(idx))
