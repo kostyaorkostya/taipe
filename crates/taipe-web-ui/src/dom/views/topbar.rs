@@ -458,7 +458,7 @@ pub fn render_shortcuts_modal(doc: &Document, open: bool) -> Element {
     let table = el_class(doc, "table", "shortcuts-table");
     let tbody = el_class(doc, "tbody", "");
     let rows = [
-        ("/", "Focus search input"),
+        ("/", "Focus search (or search in session from reader)"),
         ("g", "Focus Jump / Paste CLI box"),
         ("f", "Toggle search filters"),
         ("1 / 2", "Switch between Search and Sessions"),

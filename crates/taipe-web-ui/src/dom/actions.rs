@@ -898,8 +898,36 @@ impl AppInner {
                     self.render_authenticated_workspace();
                 }
             }
-            ShortcutAction::FocusSearch
-            | ShortcutAction::FocusJump
+            ShortcutAction::FocusSearch => {
+                let (route_changed, closed_topic, closed_tz) = {
+                    let mut rt = self.runtime.borrow_mut();
+                    let route_changed = &rt.state.route != prev_route;
+                    let closed_topic = std::mem::replace(&mut rt.topic_menu_open, false);
+                    let closed_tz = std::mem::replace(&mut rt.tz_menu_open, false);
+                    if closed_tz {
+                        rt.tz_filter.clear();
+                        rt.tz_error = None;
+                    }
+                    if route_changed {
+                        rt.full_session_reader = false;
+                        rt.overscroll = OverscrollTracker::default();
+                        rt.overscroll_timer = None;
+                    }
+                    (route_changed, closed_topic, closed_tz)
+                };
+                if closed_topic {
+                    self.refresh_topic_selector_only();
+                }
+                if closed_tz {
+                    self.refresh_tz_selector_only();
+                }
+                if route_changed {
+                    self.cancel_aux_contexts();
+                    self.render_authenticated_workspace();
+                }
+                self.execute_effects(effects, true);
+            }
+            ShortcutAction::FocusJump
             | ShortcutAction::CopyCli
             | ShortcutAction::ToggleFocusedCard
             | ShortcutAction::Escape => {

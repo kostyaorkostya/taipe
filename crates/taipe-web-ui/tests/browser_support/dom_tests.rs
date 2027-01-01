@@ -3831,3 +3831,110 @@ fn dom_vim_navigation_in_sessions_and_show_panes() {
     press_key(&win, "k");
     assert!(m.app.current_hash().ends_with("/session/1111aaaa"));
 }
+
+#[wasm_bindgen_test]
+fn dom_slash_focuses_search_from_sessions_show_and_session_reader() {
+    clear_storage();
+    let server_priv = [0x75; KEY_LEN];
+    let network = MockNetwork::new(server_priv, Limits { max_in_flight: 2 }, 60_000_000_000);
+    network.set_responder(move |req| match req {
+        DecodedRequest::List => MockReply::Answer(Answer::List(TopicPage {
+            topics: vec![ListedTopic {
+                id: TopicId([0xaa; 16]),
+                name: "agents".to_owned(),
+                capabilities: Capabilities {
+                    read: true,
+                    search: true,
+                },
+            }],
+            more: false,
+        })),
+        DecodedRequest::Search { .. } => MockReply::Answer(Answer::Search(Page {
+            hits: vec![Hit {
+                reference: Printed("mmmmmmmm".to_owned()),
+                kind: Kind::Prompt,
+                tool: None,
+                session: Some(Printed("0d54d8fc".to_owned())),
+                ts: Some(DocTimestamp(1_768_507_200_000)),
+                snippet: Snippet {
+                    text: "hello".to_owned(),
+                    start: 0,
+                    matches: Vec::new(),
+                },
+                len: 5,
+                truncated: false,
+            }],
+            next: None,
+        })),
+        DecodedRequest::Show { .. } => MockReply::Answer(Answer::Show(Shown {
+            entries: vec![ShownEntry {
+                reference: Printed("mmmmmmmm".to_owned()),
+                named: true,
+                redacted: false,
+                docs: vec![ShownDoc {
+                    kind: Kind::Prompt,
+                    tool: None,
+                    session: Some(Printed("0d54d8fc".to_owned())),
+                    ts: Some(DocTimestamp(1_768_507_200_000)),
+                    text: "hello".to_owned(),
+                    start: 0,
+                    len: 5,
+                    truncated: false,
+                }],
+                more: None,
+            }],
+            more_before: false,
+            more_after: false,
+        })),
+    });
+
+    let clock = ManualClock::new(1_000);
+    let m = mount_app(&network, &clock, LocalTimeFormatter::browser(), None);
+    let _ = sign_in_with_json(&m.root, server_priv);
+    let win = web_sys::window().unwrap();
+    let doc = win.document().unwrap();
+
+    press_key(&win, "2");
+    click(&m.root, ".session-item[data-session-handle=\"0d54d8fc\"]");
+    assert!(m.app.current_hash().ends_with("/session/0d54d8fc"));
+
+    press_key(&win, "/");
+    assert!(m.app.current_hash().ends_with("/search"));
+    let search_in = m
+        .root
+        .query_selector("[data-role=\"search-query-input\"]")
+        .unwrap()
+        .unwrap();
+    assert_eq!(doc.active_element().as_ref(), Some(&search_in));
+    let _ = search_in.clone().unchecked_into::<HtmlElement>().blur();
+
+    press_key(&win, "2");
+    click(&m.root, ".session-item[data-session-handle=\"0d54d8fc\"]");
+    press_key(&win, "l");
+    press_key(&win, "/");
+    assert!(m.app.current_hash().contains("session=0d54d8fc"));
+    let scoped_in = m
+        .root
+        .query_selector("[data-role=\"search-query-input\"]")
+        .unwrap()
+        .unwrap();
+    assert_eq!(doc.active_element().as_ref(), Some(&scoped_in));
+    assert!(
+        m.root
+            .query_selector("[data-slot=\"search-filters-panel\"]")
+            .unwrap()
+            .is_some()
+    );
+    let _ = scoped_in.unchecked_into::<HtmlElement>().blur();
+
+    click(&m.root, "[data-action=\"show-open-full\"]");
+    assert!(m.app.current_hash().contains("/show/mmmmmmmm"));
+    press_key(&win, "/");
+    assert!(m.app.current_hash().contains("/search"));
+    let from_show_in = m
+        .root
+        .query_selector("[data-role=\"search-query-input\"]")
+        .unwrap()
+        .unwrap();
+    assert_eq!(doc.active_element().as_ref(), Some(&from_show_in));
+}

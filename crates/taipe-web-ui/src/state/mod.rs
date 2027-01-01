@@ -1038,7 +1038,7 @@ impl AppState {
 
     fn run_shortcut(&mut self, action: ShortcutAction, now: JiffTimestamp) -> Vec<AppEffect> {
         match action {
-            ShortcutAction::FocusSearch => vec![AppEffect::FocusSearchInput],
+            ShortcutAction::FocusSearch => self.focus_search_context(now),
             ShortcutAction::FocusJump => vec![AppEffect::FocusJumpInput],
             ShortcutAction::ToggleFilters => {
                 if matches!(self.route, Route::Search(_)) {
@@ -1166,6 +1166,21 @@ impl AppState {
                 self.navigate(Route::Session(SessionRoute::new(topic, handle)), now)
             }
         }
+    }
+
+    fn focus_search_context(&mut self, now: JiffTimestamp) -> Vec<AppEffect> {
+        let mut effects = match &self.route {
+            Route::Search(_) => Vec::new(),
+            Route::Session(route) if self.active_pane == ActivePane::Right => {
+                let handle = route.handle.clone();
+                self.search_in_session(&handle, now)
+            }
+            Route::Sessions(_) | Route::Session(_) | Route::Show(_) => {
+                self.switch_to_search_tab(now)
+            }
+        };
+        effects.push(AppEffect::FocusSearchInput);
+        effects
     }
 
     fn switch_to_search_tab(&mut self, now: JiffTimestamp) -> Vec<AppEffect> {
@@ -2614,5 +2629,49 @@ mod tests {
             app.show.as_ref().unwrap().focused_doc,
             Some(("mmmmmmmm".to_owned(), 0))
         );
+    }
+
+    #[test]
+    fn slash_shortcut_switches_to_search_or_scopes_to_session_when_reading() {
+        let mut app = AppState::default();
+        let _ = app.on_authenticated(now());
+        let topic_a = RouteTopic::Id(TOPIC_A.parse().unwrap());
+        let key = |k: &'static str| KeyInput {
+            key: k,
+            ctrl: false,
+            alt: false,
+            meta: false,
+            input_focused: false,
+        };
+
+        let _ = app.navigate(Route::Show(ShowRoute::new(topic_a, "mmmmmmmm")), now());
+        let effects = app.handle_key(key("/"), now());
+        assert!(matches!(&app.route, Route::Search(r) if r.topic == topic_a));
+        assert!(effects.contains(&AppEffect::FocusSearchInput));
+
+        let _ = app.navigate(
+            Route::Session(SessionRoute::new(topic_a, "0d54d8fc")),
+            now(),
+        );
+        assert_eq!(app.active_pane, ActivePane::Left);
+        let effects_left = app.handle_key(key("/"), now());
+        assert!(matches!(
+            &app.route,
+            Route::Search(r) if r.topic == topic_a && r.sessions.is_empty()
+        ));
+        assert!(effects_left.contains(&AppEffect::FocusSearchInput));
+
+        let _ = app.navigate(
+            Route::Session(SessionRoute::new(topic_a, "0d54d8fc")),
+            now(),
+        );
+        app.focus_pane(ActivePane::Right);
+        let effects_right = app.handle_key(key("/"), now());
+        assert!(matches!(
+            &app.route,
+            Route::Search(r) if r.topic == topic_a && r.sessions == vec!["0d54d8fc".to_owned()]
+        ));
+        assert!(app.search_form.filters_expanded);
+        assert!(effects_right.contains(&AppEffect::FocusSearchInput));
     }
 }

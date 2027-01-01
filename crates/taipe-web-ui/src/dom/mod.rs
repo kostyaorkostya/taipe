@@ -956,9 +956,13 @@ impl AppInner {
                     if let Ok(Some(el)) = self
                         .root
                         .query_selector("[data-role=\"search-query-input\"]")
-                        && let Ok(html) = el.dyn_into::<HtmlElement>()
                     {
-                        let _ = html.focus();
+                        if let Ok(html) = el.clone().dyn_into::<HtmlElement>() {
+                            let _ = html.focus();
+                        }
+                        if let Ok(inp) = el.dyn_into::<HtmlInputElement>() {
+                            inp.select();
+                        }
                     }
                 }
                 AppEffect::FocusJumpInput => {
